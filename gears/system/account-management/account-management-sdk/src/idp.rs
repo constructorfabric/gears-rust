@@ -517,6 +517,11 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     ///   pretend a timed-out request succeeded.
     /// * MUST own retry / backoff / rate-limiting policy (see trait-
     ///   level doc). AM issues exactly one call per saga attempt.
+    /// * The returned metadata MUST NOT carry the tenant's name: AM keeps
+    ///   it until the hard delete, and an erasure does not rewrite it. A
+    ///   plugin that keeps the name elsewhere (a realm's display name, say)
+    ///   MUST register a principal-lifecycle hook that replaces it on
+    ///   [`crate::PrincipalLifecycleEvent::TenantErased`].
     async fn provision_tenant(
         &self,
         ctx: &SecurityContext,

@@ -74,8 +74,8 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-435 | M | An approval-policy override can be reset; the default cannot be deleted (twin of products P-D-216) | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2 |
 | D-436 | M | Dimension values edit one at a time and show their use | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2 |
 | D-437 | M | Tenant default rounding (superseded by D-535) | SUPERSEDED 2026-10-12 by D-535 · Owner, 2026-09-27; phase 6 plan rev 2 |
-| D-438 | M | The settings offer currencies and say who changed them | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2; extended by D-519; amended by D-529, D-557, D-558, D-559 |
-| D-439 | M | Closed sets are enums on the responses; requests keep strings and their codes (twin of products P-D-217) | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2; amended by D-467 and the phase 9 review (C, fix run 9.5d-1); amended by D-535; amended by D-558, D-559 |
+| D-438 | M | The settings offer currencies and say who changed them | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2; extended by D-519; amended by D-529, D-557, D-558, D-559, D-573 |
+| D-439 | M | Closed sets are enums on the responses; requests keep strings and their codes (twin of products P-D-217) | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2; amended by D-467 and the phase 9 review (C, fix run 9.5d-1); amended by D-535; amended by D-558, D-559, D-573 |
 | D-440 | M | An entry's prices, its price in force and its approved prices by date | DECIDED 2026-09-28 · Owner, 2026-09-28; phase 7 plan rev 2; amends D-428, D-434; extended by D-456; amended by D-472, D-473 |
 | D-441 | M | Every book read carries its stats | DECIDED 2026-09-28 · Owner, 2026-09-28; phase 7 plan rev 2; amended by D-453 |
 | D-442 | M | The book list pages on the toolkit's OData pager, searched by q and sku_id | DECIDED 2026-09-28 · Owner, 2026-09-28; phase 7 plan rev 2; extended by D-522 |
@@ -105,7 +105,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-466 | M | Each check row names its items and its blocking prices | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 5); phase 9 plan rev 2 (decision 7); extends D-408; amended by the phase 9 review (fix run 9.5d-2); extended by D-565 |
 | D-467 | H | A plan item is a SKU and its entry: no treatment, no included quantity, no minimum quantity | DECIDED 2026-09-30 · Owner, 2026-09-30 (the included quantity, then the treatment, then qty_min removed); phase 9 plan rev 2 (run 9.2); amends D-388, D-394, D-407, D-413, D-419, D-420, D-421, D-439; amended by the phase 9 review (G, fix run 9.5d-1); amended by D-512 |
 | D-468 | M | A new plan's code follows a declared rule | DECIDED 2026-09-30 · Owner, 2026-09-30 (ask 39, "do it"); phase 9 run 9.2 scope addition; extends D-456, D-457 |
-| D-469 | M | The served contract declares every door's 503, every ETag it sets and the refusals of the plan doors | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 2); phase 9 plan rev 2 (M1 and W1, binding; decisions 8 and 9; L8); extended by D-470; amended by the phase 9 review (fix run 9.5d-2); amended by D-512; extended by D-518; amended by D-558 |
+| D-469 | M | The served contract declares every door's 503, every ETag it sets and the refusals of the plan doors | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 2); phase 9 plan rev 2 (M1 and W1, binding; decisions 8 and 9; L8); extended by D-470; amended by the phase 9 review (fix run 9.5d-2); amended by D-512; extended by D-518; amended by D-558, D-573 |
 | D-470 | M | The approval units are counted by state and kind, list newest first on request, and skip the live impact on request | DECIDED 2026-09-30 · Owner, 2026-09-30 (the approvals option 1, "ok"); phase 9 plan rev 2 (decision 10; plan review M3, M4, L11); amends D-458, extends D-469; amended by the phase 9 review (C, R32; fix run 9.5d-1; I, fix run 9.5d-2); amended by D-490 |
 | D-471 | M | A unit says whether its reader may approve it | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 4, "ok"); phase 9 plan rev 2 (decision 11; W2; plan review M2); amended by the phase 9 review (E, fix run 9.5d-1) |
 | D-472 | M | An entry names its next price | DECIDED 2026-10-01 · Owner, 2026-09-30 (validation 3 item 7, "ok"); phase 9 plan rev 2 (decision 12; plan review M5, L7); amends D-434, D-440; amended by D-473 |
@@ -138,8 +138,8 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-515 | M | A plan row's book carries its id and validity | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 67); amends D-485 |
 | D-516 | M | A named book carries its identity beside its id | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 54); amends D-460, D-408 |
 | D-517 | M | Entries can be read by id | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 68); amends D-486; amended 2026-10-03 (the filter's length and its declaration) |
-| D-518 | M | The plan list, the plan counts, the book list and the settings answer 304 | DECIDED 2026-10-03 · Owner, 2026-10-03 (asks 56, 57); extends D-469; amended 2026-10-04 (`no-cache`, not `no-store`); amended by D-558 |
-| D-519 | M | Every actor id a read shows carries its current name | DECIDED 2026-10-03 · Owner, 2026-10-02 (ask 32: names on the server, through AM); extends D-438, D-460, D-461; amended 2026-10-04 (a resolved name is reused for five minutes per caller); amended by D-558 |
+| D-518 | M | The plan list, the plan counts, the book list and the settings answer 304 | DECIDED 2026-10-03 · Owner, 2026-10-03 (asks 56, 57); extends D-469; amended 2026-10-04 (`no-cache`, not `no-store`); amended by D-558, D-573 |
+| D-519 | M | Every actor id a read shows carries its current name | DECIDED 2026-10-03 · Owner, 2026-10-02 (ask 32: names on the server, through AM); extends D-438, D-460, D-461; amended 2026-10-04 (a resolved name is reused for five minutes per caller); amended by D-558, D-573 |
 | D-520 | H | A scheduled price is cancelled through the prices unit | DECIDED 2026-10-03 · Owner, 2026-10-03; asks 19, 58a; amends D-390, D-393, D-422; amended 2026-10-03 (the event, the reads, the binding guard, the pairing CHECKs); amended 2026-10-04 (the pinned price's one-value status; the binding guard's scan noted as deferred) |
 | D-521 | H | A live price is ended through the prices unit | DECIDED 2026-10-03 · Owner, 2026-10-03; ask 58a; amends D-390, D-393; amended 2026-10-03 (the event) |
 | D-522 | H | A finished book can be archived, and archiving it releases its entries' SKU references (twin of products P-D-263) | DECIDED 2026-10-03 · Owner, 2026-10-03 ("archived"; ask 58b); amends D-408, D-444; extends D-407, D-442; amended 2026-10-03 (the submit's 409, the door's drive, the unarchive's answer, the op's reason, the mark's pairing); amended 2026-10-04 (the unarchive waits for open reference work; the plan revisions' references noted as deferred) |
@@ -165,8 +165,8 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-542 | L | A listed plan names the currency of its revision in effect | DECIDED 2026-12-04 · Orders, 2026-12-04 (the buyer's plan picker shows and checks the currency); extends D-540 |
 | D-555 | M | A service principal reads an acceptance receipt and checks its fulfilment in the catalog's tenant (`service_read`) | DECIDED 2026-11-19 · Owner, 2026-11-19 (Subscriptions' root-homed principal could not read a receipt); extended 2026-12-03 (the fulfilment check; its SKU read judged by products P-D-283); amends D-523, D-506 (the receipt gate), D-511 (the price read); extended by D-567, which shares its path's predicate (a nil catalog tenant keeps the `read` gate) |
 | D-556 | M | The tenant settings are declared in the Settings Service | DECIDED 2026-11-20 · Owner, 2026-11-20 (the tenant settings move to the Settings Service); relates to D-438, D-457, D-529; amended by D-557, D-558, D-559 |
-| D-557 | H | Pricing reads the tenant settings from the Settings Service, outside its transactions | DECIDED 2026-11-21 · Owner, 2026-11-21 (read on demand, once per decision, no second read); amends D-421, D-438, D-482, D-507, D-529, D-556; amended by D-558, D-559 |
-| D-558 | H | The /settings doors are removed; the tenant settings are edited through the Settings Service | DECIDED 2026-11-26 · Owner, 2026-11-26 (the doors go with the console's move to the Settings Service; no facade over it); amends D-421, D-438, D-439, D-457, D-469, D-518, D-519, D-528, D-529, D-534, D-537, D-538, D-556, D-557; amended by D-559 |
+| D-557 | H | Pricing reads the tenant settings from the Settings Service, outside its transactions | DECIDED 2026-11-21 · Owner, 2026-11-21 (read on demand, once per decision, no second read); amends D-421, D-438, D-482, D-507, D-529, D-556; amended by D-558, D-559, D-573 |
+| D-558 | H | The /settings doors are removed; the tenant settings are edited through the Settings Service | DECIDED 2026-11-26 · Owner, 2026-11-26 (the doors go with the console's move to the Settings Service; no facade over it); amends D-421, D-438, D-439, D-457, D-469, D-518, D-519, D-528, D-529, D-534, D-537, D-538, D-556, D-557; amended by D-559, D-573 |
 | D-559 | M | The pricing_settings table is dropped | DECIDED 2026-11-27 · Owner, 2026-11-27 (the table goes in the same change as the doors); amends D-438, D-439, D-534, D-556, D-557, D-558 |
 | D-564 | M | An acceptance freezes the plan's code, name and revision number for display | DECIDED 2026-12-09 · Orders and Subscriptions, 2026-12 (an order line and a subscription show the plan they were sold under); extends D-505, D-507; follows D-514; relates to D-541 |
 | D-565 | H | A price per unit needs a SKU with a unit, and its author reads the refusal | DECIDED 2026-12-13 · Owner, 2026-12-13; twin of products P-D-286; extends D-403, D-427, D-466, D-504 |
@@ -175,6 +175,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-569 | L | The seller hold policy is a read: `PricingAssessmentV1::hold_policy`, in a named catalog | DECIDED 2026-12-07 · Orders, 2026-12-07 (the acceptance-policy port needed the deployment's hold duration and its observation time); extends D-506; amended by D-571 |
 | D-571 | M | A service principal reads plans for assessment, hold policy and acceptance in a seller's catalog | DECIDED 2026-12-08 · Orders. Extends D-567, D-568 and D-569 |
 | D-572 | M | A service principal accepts a sale in the seller's catalog (`acceptance` `service_create`) | DECIDED 2026-12-08 · Orders, 2026-12-08 (submit phase B as one Orders service principal); amends D-523, D-506 (the command gate), D-511 (the price read) |
+| D-573 | M | GET /settings is served again for a time, read from the Settings Service | DECIDED 2026-12-22 · Console, 2026-12-22 (its settings page does not read the Settings Service yet); amends D-438, D-439, D-469, D-518, D-519, D-557, D-558; ends when the console reads the Settings Service itself |
 
 ## Entries
 
@@ -696,11 +697,13 @@ Breaking: the PUT's body (currencies required), and a GET answer is a PUT body o
 
 D-519 extends this entry: `GET /settings` also carries `updated_by_name`, the writer's current name through Account Management, null when it is not available now. The PUT answer's is null.
 
-**Source:** Owner, 2026-09-27; phase 6 plan rev 2 (asks 11f, 11g; plan review L6, L7). Extended by D-519. Amended by D-529 (2026-10-12): the currency table judges the codes. Amended by D-557 (2026-11-21): a new book is judged by the `offered_currencies` setting in the Settings Service, read before the book's transaction; the `currencies` a `PUT /settings` stores no longer narrow a book, and a book is not created (503 `SETTINGS_UNAVAILABLE`) while the list cannot be read. Amended by D-558 (2026-11-26): the two doors are removed. Amended by D-559 (2026-11-27): the table is dropped.
+**Source:** Owner, 2026-09-27; phase 6 plan rev 2 (asks 11f, 11g; plan review L6, L7). Extended by D-519. Amended by D-529 (2026-10-12): the currency table judges the codes. Amended by D-557 (2026-11-21): a new book is judged by the `offered_currencies` setting in the Settings Service, read before the book's transaction; the `currencies` a `PUT /settings` stores no longer narrow a book, and a book is not created (503 `SETTINGS_UNAVAILABLE`) while the list cannot be read. Amended by D-558 (2026-11-26): the two doors are removed. Amended by D-559 (2026-11-27): the table is dropped. Amended by D-573 (2026-12-22): the read is served again for a time.
 
 D-558 amends this entry: `GET` and `PUT /bss-pricing/v1/settings` are removed. Nothing reads or writes the `pricing_settings` row, so `currencies`, `version`, `updated_at`, `updated_by` and `updated_by_name` are served nowhere, and no door answers `CURRENCY_INVALID`. m20260927_000014 and its two columns stay as they are; its upgrade tests still prove the two added columns and the surviving row, and no longer read or write the row through the application (tests/settings_migration.rs). The offered currencies are the `offered_currencies` setting (D-557), edited through the Settings Service; `CURRENCY_NOT_OFFERED` is unchanged.
 
 D-559 amends this entry: `pricing_settings` is dropped by m20261127_000024, so the two columns of m20260927_000014 exist only between the two migrations. m20260927_000014 stays in the chain as it is, and its upgrade test still proves it on a seeded row before the drop runs.
+
+D-573 amends this entry: `GET /settings` is served again for a time, so its fields are on a response again. `currencies` is the `offered_currencies` setting; `version` is always 0, and `updated_at`, `updated_by` and `updated_by_name` are always null, so it does not say who changed the settings.
 
 #### D-439 [M] Closed sets are enums on the responses; requests keep strings and their codes (twin of products P-D-217)
 
@@ -716,11 +719,13 @@ D-467 amends this entry: a plan item's treatment is no longer on any response or
 
 The phase 9 review's theme C amends this entry (fix run 9.5d-1): an approval unit's kind is an enum on every response, PricingApprovalKind (prices, plan_revision). No CHECK holds the column still; the repository reads it through the set, so a unit of another kind is a corrupt row (500), never served (D-470). A unit's ref_type stays a string.
 
-**Source:** Owner, 2026-09-27; phase 6 plan rev 2 (ask 12; plan review M5). Amended by D-467 and by the phase 9 review, theme C (fix run 9.5d-1). Amended by D-535 (2026-10-12): the settings and resolve carry no rounding. Amended by D-558 (2026-11-26): the settings' default_timing leaves the contract. Amended by D-559 (2026-11-27): its column is dropped with the table.
+**Source:** Owner, 2026-09-27; phase 6 plan rev 2 (ask 12; plan review M5). Amended by D-467 and by the phase 9 review, theme C (fix run 9.5d-1). Amended by D-535 (2026-10-12): the settings and resolve carry no rounding. Amended by D-558 (2026-11-26): the settings' default_timing leaves the contract. Amended by D-559 (2026-11-27): its column is dropped with the table. Amended by D-573 (2026-12-22): the settings' default_timing is on a response again for a time.
 
 D-558 amends this entry: the settings' default_timing is on no response and no request, so its enum (PricingBillingTiming) and TIMING_INVALID are gone with `PUT /settings`. The column's CHECK stays on `pricing_settings`, which nothing writes.
 
 D-559 amends this entry: the column and its CHECK are gone with `pricing_settings`. The values `advance` and `arrears` are the enum of the declared type `setting_billing_timing` (D-556).
+
+D-573 amends this entry: while the temporary `GET /settings` is served, its default_timing carries the enum PricingBillingTiming (advance, arrears) again. No request carries it, so TIMING_INVALID stays gone.
 
 #### D-440 [M] An entry's prices, its price in force and its approved prices by date
 
@@ -1237,9 +1242,11 @@ The phase 9 review (fix run 9.5d-2; R27, R28): tests/read_contract.rs measures t
 
 D-518 extends this entry: the plan list, the plan counts and the book list declare a weak ETag of their JSON body on their 200 and their 304, and the settings read declares its version ETag on its 304 too. module_test counts 34 ETag declarations, not 27.
 
-**Source:** Owner, 2026-09-30 (validation 3 item 2, approved); phase 9 plan rev 2 (M1 and W1, binding: 503 on every op; decisions 8 and 9; L8: the contracts notes correct served texts to match the code). Extended by D-470. Amended by the phase 9 review (fix run 9.5d-2). Extended by D-518. Amended by D-558 (2026-11-26).
+**Source:** Owner, 2026-09-30 (validation 3 item 2, approved); phase 9 plan rev 2 (M1 and W1, binding: 503 on every op; decisions 8 and 9; L8: the contracts notes correct served texts to match the code). Extended by D-470. Amended by the phase 9 review (fix run 9.5d-2). Extended by D-518. Amended by D-558 (2026-11-26). Amended by D-573 (2026-12-22): the read is served again for a time.
 
 D-558 amends this entry: the census is two ops fewer, `GET` and `PUT /settings`. `PUT /settings` leaves the write answers that set an ETag, and `GET /settings` leaves the reads that declare one, on its 200 and on its 304 (D-518): three ETag declarations fewer.
+
+D-573 amends this entry: the census is one op more, the temporary `GET /settings`. It declares its 503 and no ETag, so the ETag declarations stay as D-558 leaves them.
 
 #### D-470 [M] The approval units are counted by state and kind, list newest first on request, and skip the live impact on request
 
@@ -2194,9 +2201,11 @@ A screen that shows a revision, or a price unit, had only the book's id. It coul
 - **What still holds.** `private` keeps every answer out of shared caches: a proxy or a CDN stores none of them. `no-cache` makes the browser ask the server before each use of its copy, so the caller is authenticated and authorized again on every read. A list's tag is the caller's own body, so a `304` confirms only a copy that this caller would be served now, never another caller's view. The settings' tag is the row version (above): a `304` confirms the stored settings, and the copy's `updated_by_name` is the one read when the copy was stored (D-519).
 - **What stays.** Every other read keeps the headers it had.
 
-**Source:** Owner, 2026-10-03 (asks 56 and 57). Extends D-469. The 2026-10-04 amendment: the owner's answer to the branch review's question ("ok" to the recommendation). Amended by D-558 (2026-11-26): the settings read is removed.
+**Source:** Owner, 2026-10-03 (asks 56 and 57). Extends D-469. The 2026-10-04 amendment: the owner's answer to the branch review's question ("ok" to the recommendation). Amended by D-558 (2026-11-26): the settings read is removed. Amended by D-573 (2026-12-22): the read is served again for a time, with no `ETag` and no `304`.
 
 D-558 amends this entry: `GET /settings` is removed, so "The settings" no longer holds: pricing answers no settings read, and no single document revalidates on its version tag. The three list reads are unchanged, and the accepted trade-off covers those three only; no stored copy carries `updated_by_name`.
+
+D-573 amends this entry: `GET /settings` is served again for a time, with no `ETag` and no `304`. "The settings" still does not hold, and this entry still covers the three list reads only.
 
 #### D-519 [M] Every actor id a read shows carries its current name
 
@@ -2245,9 +2254,11 @@ an Account Management read per id of its own.
 
 **Source:** Owner, 2026-10-02 (ask 32: "there was already code that resolves the names through AM; do it that way on
 the server"). Ported from the approval participant names of commit `7da21fb75`. Extends D-438, D-460 and D-461.
-Amended by D-558 (2026-11-26): the settings read is removed.
+Amended by D-558 (2026-11-26): the settings read is removed. Amended by D-573 (2026-12-22): the read is served again for a time.
 
 D-558 amends this entry: `PricingSettingsDto` and `GET /settings` are removed. `updated_by` is no longer one of the fields, the settings are no longer one of the reads, and "The settings PUT" and the settings sentence of "Caching" no longer hold. Every other field and read is unchanged. Who set a tenant setting is the Settings Service's record (D-558).
+
+D-573 amends this entry: `PricingSettingsDto` and `GET /settings` are served again for a time. Its `updated_by` and `updated_by_name` are always null, so that read resolves no name and does not ask AM.
 
 #### D-520 [H] A scheduled price is cancelled through the prices unit
 
@@ -2657,11 +2668,13 @@ D-559 amends this entry: there is no `pricing_settings` row any more; the table 
 - **Stored values are not carried over.** A value a tenant wrote through `PUT /settings` does not reach the Settings Service: no migration, script or import copies the `pricing_settings` rows. A tenant that had a row reads the declared defaults (D-556) until it writes its values through the Settings Service, and a sale accepted before then freezes those defaults in its receipt. Pricing had no real users when this was built, so no stored value was in use.
 - **The tests.** `src/infra/tenant_settings_tests.rs` holds the adapter to one bulk read, the scope, the actor and each way of being unavailable. `tests/settings_declarations.rs` runs the same read against the real Settings Service: the declared defaults, then values stored through its write path. `tests/tenant_settings_reads.rs` holds resolve, acceptance, book creation and the checks to the above. The contract goldens are unchanged: the same sale gives the same invoice inputs and sources.
 
-**Source:** Owner, 2026-11-21 (read on demand and not by subscription; once per decision, no second read; refuse while unavailable); pricing owner, 2026-11-26 (stored values are not carried over). Amends D-421, D-438, D-482, D-507, D-529 and D-556. Amended by D-558 and D-559.
+**Source:** Owner, 2026-11-21 (read on demand and not by subscription; once per decision, no second read; refuse while unavailable); pricing owner, 2026-11-26 (stored values are not carried over). Amends D-421, D-438, D-482, D-507, D-529 and D-556. Amended by D-558, D-559 and D-573.
 
 D-558 amends this entry: the later change is made. `GET` and `PUT /bss-pricing/v1/settings` are removed; the `pricing_settings` table stays in the schema, read and written by nothing, until a later migration drops it. In "Currency codes", no door is left that answers `CURRENCY_INVALID`.
 
 D-559 amends this entry: the `pricing_settings` table is dropped, and its rows with it. "Stored values are not carried over" holds as written: nothing copies a row before the drop.
+
+D-573 amends this entry: `GET /bss-pricing/v1/settings` is served again for a time. It makes no decision; it answers the values of the same one bulk read, and it is one more door that answers 503 `SETTINGS_UNAVAILABLE` while they cannot be read.
 
 #### D-558 [H] The /settings doors are removed; the tenant settings are edited through the Settings Service
 
@@ -2682,9 +2695,11 @@ D-559 amends this entry: the `pricing_settings` table is dropped, and its rows w
 - **Unchanged.** When a written value takes effect, and what pricing answers while the settings cannot be read, are as D-557 gives them.
 - **The tests.** The route censuses hold 59 ops, not 61 (tests/module_test.rs, tests/rest_authz.rs, tests/rest_support/mod.rs), and tests/read_contract.rs measures 33 write ops, not 34. tests/settings_doors.rs is removed, and so are the settings cases of tests/conditional_reads.rs and tests/actor_names.rs. tests/settings_migration.rs and its Postgres twin still prove m20260927_000014 on a seeded row. The reads of the settings are held by the tests D-557 names.
 
-**Source:** Owner, 2026-11-26 (the doors go with the console's move to the Settings Service; no facade over it). Amends D-421, D-438, D-439, D-457, D-469, D-518, D-519, D-528, D-529, D-534, D-537, D-538, D-556 and D-557. Amended by D-559 (2026-11-27): the table is dropped.
+**Source:** Owner, 2026-11-26 (the doors go with the console's move to the Settings Service; no facade over it). Amends D-421, D-438, D-439, D-457, D-469, D-518, D-519, D-528, D-529, D-534, D-537, D-538, D-556 and D-557. Amended by D-559 (2026-11-27): the table is dropped. Amended by D-573 (2026-12-22): the read is served again for a time.
 
 D-559 amends this entry: in "The table", the later migration is m20261127_000024, so the migration chain and the schema goldens do change. In "The tests", tests/settings_migration.rs and its Postgres twin prove m20260927_000014 on a seeded row and then the drop.
+
+D-573 amends this entry: `GET /bss-pricing/v1/settings` is served again, read-only and for a time, from the values the Settings Service answers. While it is, "No facade" holds for writes only, `config:read` gates that read too, and the served contract holds the operation, `PricingSettingsDto` and `PricingBillingTiming`. `PUT /settings` and `PricingSettingsPut` stay removed, and everything this entry says about where a setting is written, by whom and under what version holds as written.
 
 #### D-559 [M] The pricing_settings table is dropped
 
@@ -2815,3 +2830,19 @@ A `per_unit` price is a rate for one of something. On a usage entry the meter sa
 - **The tests.** `tests/fulfilment_holds.rs`: `a_service_principal_of_another_tenant_accepts_in_the_catalog_tenant` (the two decisions in the seller's tenant and no price read; the SKUs and the meter read in the seller's catalog; the replay; the receipt read back on D-555's path), `a_service_create_scope_without_the_catalog_tenant_is_refused` and `other_callers_keep_the_create_question`. `authz_tests` and `rest_authz`: the permission catalog.
 
 **Source:** Orders, 2026-12-08 (submit phase B as one Orders service principal, in place of the per-seller commercial identities of Orders D-194). Follows D-555 and D-571. Amends D-523 and D-506 for the command gate, and D-511 for the price read on this path.
+
+#### D-573 [M] GET /settings is served again for a time, read from the Settings Service
+
+**Status:** DECIDED 2026-12-22. Temporary: this entry ends when the console reads the Settings Service itself.
+
+- **Why.** D-558 removed the two `/settings` doors together with the console's move to the Settings Service. The console has not moved yet: its settings page does not load, a new book offers every currency, and the SKU and price dialogs show none of the tenant's defaults. The move needs more than a changed path. The roles that work with pricing hold no read grant in the Settings Service, and the console has no editor there for these values.
+- **The read.** `GET /bss-pricing/v1/settings` answers the five settings of the caller's tenant in the shape the removed door had, `PricingSettingsDto`: `default_timing`, `default_gl`, `default_tax_category`, `invoice_line_templates` and `currencies` (the `offered_currencies` setting). The values are the ones every pricing decision acts on: the one bulk read of D-557, made when the door is asked, as pricing's system actor and outside any transaction. A setting nobody set answers its declared default (D-556). An absent field or an empty text is null, or no template for the SKU type (D-557). Pricing keeps no copy and stores nothing.
+- **Who reads.** A caller with `config:read`, as before D-558. It needs no grant in the Settings Service. The values are read under an actor that could read any tenant's, and no storage read narrows them by the caller's scope, so the scope the decision point answers must itself hold the caller's tenant; else 403. The permission is judged first: a caller without it is 403 and the Settings Service is not asked.
+- **What has no source.** The Settings Service's reader answers a value and where it comes from. It tells no version, time or author, and the five settings have no common version (D-558). So `version` is always 0, and `updated_at`, `updated_by` and `updated_by_name` are always null. The fields stay because the console's client reads them. A null `updated_at` no longer means that nothing was ever changed; who changed a setting, and when, is in the Settings Service.
+- **No ETag, no 304.** The removed door answered the row version as a strong `ETag` and 304 on a match (D-518). There is no version to answer now, and a constant tag would confirm a stale copy for ever. The body is one small document, so it takes no weak tag of itself either, as the lists of D-518 do.
+- **Unavailable.** Settings that cannot be read are 503 `SETTINGS_UNAVAILABLE`, as D-557 gives it for the decisions. The door shows no default in place of an unread value.
+- **Read-only.** `PUT /settings` stays removed, for the reasons D-558 gives: any other method on the path is 405. A value is changed through the Settings Service, under its permissions and a step-up.
+- **When it goes.** With the change that moves the console to the Settings Service. The operation, `PricingSettingsDto` and `PricingBillingTiming` leave the contract then, and D-558 holds as written. The operation's summary and description say that it is temporary. A new client reads the Settings Service.
+- **The tests.** `tests/tenant_settings_reads.rs` holds the answer with nothing set and with every setting set, the one bulk read and its actor, `config:read` judged first, and 503 in each outage. `tests/module_test.rs` holds that the path has no write, and that a scope without the caller's tenant is refused. The route censuses hold 60 ops, not 59.
+
+**Source:** Console, 2026-12-22 (its settings page moves to the Settings Service in a later release). Amends D-438, D-439, D-469, D-518, D-519, D-557 and D-558.

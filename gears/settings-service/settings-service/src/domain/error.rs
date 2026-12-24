@@ -136,6 +136,24 @@ pub enum DomainError {
     },
 }
 
+/// The members of a value write request a rejection event may name.
+const EVENT_FIELDS: [&str; 5] = ["value", "value_type_id", "key", "tenant", "changes"];
+
+/// The top-level request member `field` lies in, as one of [`EVENT_FIELDS`];
+/// [`field::REQUEST_FIELD`] for anything else. `field` may be a path into the
+/// submitted value (`value/<key>/0`, `value.pending_id`): what follows the
+/// member's name is the caller's data and is dropped.
+fn event_field(field: &str) -> &'static str {
+    let member = field
+        .split(|c: char| !(c.is_ascii_lowercase() || c == '_'))
+        .next()
+        .unwrap_or_default();
+    EVENT_FIELDS
+        .into_iter()
+        .find(|known| *known == member)
+        .unwrap_or(field::REQUEST_FIELD)
+}
+
 impl DomainError {
     /// The error as text that may leave the process.
     ///
@@ -153,21 +171,36 @@ impl DomainError {
         }
     }
 
-    /// The error as a rejection event carries it: [`Self::wire_message`],
-    /// except that a validation failure is reduced to its field and code.
+    /// The error as a rejection event carries it: a stable code, never the
+    /// error's text.
     ///
-    /// A validation message answers the caller who submitted the value, and
-    /// some name part of it — an enum member, a reference, a number. The event
-    /// goes further than that answer: into the log, and in R2 onto a broker,
-    /// where the value's classification is not the reader's to see. Where and
-    /// why the change failed is what the event needs; the caller has the rest.
+    /// The kind of the refusal — and, for a validation failure, the request's
+    /// top-level field and the rule's code: `validation:value:value_schema`.
+    /// Every part is one of this gear's own constants.
+    ///
+    /// The text answers the caller who submitted the value, and names part of
+    /// it: a validation message quotes an enum member, a reference, a number,
+    /// and its field is a path into the value, whose segments are the keys the
+    /// caller wrote — an address, when the value is a map keyed by one. The
+    /// event goes further than that answer: into the log and onto the broker,
+    /// read by gears that hold no read grant on the setting. Which kind of
+    /// refusal, and which rule on which member of the request, is what the
+    /// event needs; the caller has the rest.
     #[must_use]
     pub fn event_reason(&self) -> String {
         match self {
             Self::Validation { field, code, .. } => {
-                format!("validation failed on `{field}`: {code}")
+                format!("validation:{}:{code}", event_field(field))
             }
-            other => other.wire_message(),
+            Self::PreconditionRequired { .. } => "precondition_required".to_owned(),
+            Self::PreconditionFailed { .. } => "precondition_failed".to_owned(),
+            Self::Conflict { .. } => "conflict".to_owned(),
+            Self::Unauthorized { .. } => "not_authorized".to_owned(),
+            Self::Retired { .. } => "retired".to_owned(),
+            Self::StepUpRequired { .. } => "step_up_required".to_owned(),
+            Self::NotFound { .. } => "not_found".to_owned(),
+            Self::Unavailable { .. } => "unavailable".to_owned(),
+            Self::Internal { .. } => "internal".to_owned(),
         }
     }
 

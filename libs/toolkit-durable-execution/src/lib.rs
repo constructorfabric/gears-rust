@@ -3,7 +3,7 @@
 //! A gear embeds an [`Engine`] to run workflows whose progress survives process
 //! restarts: sequential steps, fixed parallel branches, runtime fan-out, retries,
 //! and saga compensation. Checkpoints are stored in the gear's own database; work
-//! is delivered through a PostgreSQL queue. The library does not expose a
+//! is delivered through a PostgreSQL or SQLite queue. The library does not expose a
 //! distributed transaction: external effects run at least once, so activities must
 //! deduplicate with [`ActivityContext::idempotency_key`].
 //!
@@ -78,8 +78,9 @@
 //!   [`ActivityContext::cancellation`] on shutdown and may run again elsewhere.
 //! - **Storage.** Tables use the fixed `durable_execution__` prefix, so a database
 //!   or schema hosts one engine. [`migrations()`] records the journal and the
-//!   delivery outbox migrations separately in the gear's history. The queue uses the
-//!   shared `apalis` schema; every engine needs its own queue names.
+//!   delivery outbox migrations separately in the gear's history. A PostgreSQL queue
+//!   uses the shared `apalis` schema; every engine needs its own queue names. A
+//!   SQLite queue needs a file of its own and serves one process.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

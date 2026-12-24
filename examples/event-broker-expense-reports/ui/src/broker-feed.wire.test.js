@@ -33,8 +33,7 @@ const TENANT_ACTIVITY = "/reports/v1/tenant-activity";
 // The storage seam's key prefix (`page.js:11`).
 const BROKER_KEY_PREFIX = "expense-reports.broker-feed.";
 
-// Deterministic ids and timestamps, as the broker mints the shapes
-// (`testing/process-tests/tests/common/calls.rs:167-181` mints the group id).
+// Deterministic ids and timestamps, in the shapes the broker mints.
 const TENANT = "12000000-0000-4000-8000-000000000001";
 const OWNER = "13000000-0000-4000-8000-000000000001";
 const CREATED_AT = "2026-12-03T10:00:00Z";
@@ -491,7 +490,8 @@ class BrokerFake {
     const stream = { res, subscriptionId: id };
     this.#streams.push(stream);
     // The open stream starts with the assignment as a `topology` frame, as
-    // the process tests meet it (`calls.rs:145-152`).
+    // the process tests read it (`next_frame` in
+    // `testing/e2e/suites/event_broker_expense_reports/processes/broker_events.py`).
     this.topology(stream);
   }
 

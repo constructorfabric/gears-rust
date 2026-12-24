@@ -14,6 +14,7 @@
   - [List Children (Paginated, Status-Filterable)](#list-children-paginated-status-filterable)
   - [Update Tenant Mutable Fields](#update-tenant-mutable-fields)
   - [Soft-Delete Tenant](#soft-delete-tenant)
+  - [Erase Tenant](#erase-tenant)
 - [3. Processes / Business Logic (CDSL)](#3-processes--business-logic-cdsl)
   - [Create-Tenant Saga](#create-tenant-saga)
   - [Closure-Table Maintenance](#closure-table-maintenance)
@@ -41,6 +42,7 @@
   - [Hierarchy-Integrity Diagnostics](#hierarchy-integrity-diagnostics)
   - [Data Remediation Telemetry + Documented Path](#data-remediation-telemetry--documented-path)
   - [Data Lifecycle — Soft/Hard Delete + IdP Deprovision](#data-lifecycle--softhard-delete--idp-deprovision)
+  - [Tenant Erasure](#tenant-erasure)
   - [Production Scale Envelope](#production-scale-envelope)
   - [Concurrency Serializability](#concurrency-serializability)
 - [6. Acceptance Criteria](#6-acceptance-criteria)
@@ -64,13 +66,13 @@
 
 ### 1.1 Overview
 
-Full lifecycle of tenants inside the canonical tree owned by Account Management — create child tenants, read and list children, enforce a configurable advisory depth threshold (with an opt-in strict mode), transition status between `active` and `suspended`, soft-delete (leaf-first, with retention window) and hard-delete, and transactionally maintain the platform-canonical `tenant_closure` table so every downstream reader observes tree and closure as one consistent state. Tenant-side IdP operations (provision on create, deprovision on hard-delete, and provision-failure reconciliation) are first-class side effects of this feature's CRUD paths.
+Full lifecycle of tenants inside the canonical tree owned by Account Management — create child tenants, read and list children, enforce a configurable advisory depth threshold (with an opt-in strict mode), transition status between `active` and `suspended`, soft-delete (leaf-first, with retention window) and hard-delete, erase a soft-deleted tenant's name, and transactionally maintain the platform-canonical `tenant_closure` table so every downstream reader observes tree and closure as one consistent state. Tenant-side IdP operations (provision on create, deprovision on hard-delete, and provision-failure reconciliation) are first-class side effects of this feature's CRUD paths.
 
 ### 1.2 Purpose
 
 Provides the core tenant CRUD surface the platform is built around: the hierarchy the root bootstrap establishes, the sub-tree every other feature reasons over (mode conversions, metadata, user operations, tenant-resolver plugin), and the canonical transitive-ancestry storage that lets barrier-aware readers answer subtree and ancestor queries in a single indexed lookup. Soft-delete plus retention + leaf-first hard-delete keep the tree referentially sound through tenant end-of-life.
 
-**Requirements**: `cpt-cf-account-management-fr-create-child-tenant`, `cpt-cf-account-management-fr-hierarchy-depth-limit`, `cpt-cf-account-management-fr-tenant-status-change`, `cpt-cf-account-management-fr-tenant-soft-delete`, `cpt-cf-account-management-fr-children-query`, `cpt-cf-account-management-fr-tenant-read`, `cpt-cf-account-management-fr-tenant-update`, `cpt-cf-account-management-fr-tenant-closure`, `cpt-cf-account-management-fr-idp-tenant-provision`, `cpt-cf-account-management-fr-idp-tenant-provision-failure`, `cpt-cf-account-management-fr-idp-tenant-deprovision`, `cpt-cf-account-management-nfr-production-scale`, `cpt-cf-account-management-nfr-data-lifecycle`, `cpt-cf-account-management-nfr-data-quality`, `cpt-cf-account-management-nfr-data-integrity-diagnostics`, `cpt-cf-account-management-nfr-data-remediation`
+**Requirements**: `cpt-cf-account-management-fr-create-child-tenant`, `cpt-cf-account-management-fr-hierarchy-depth-limit`, `cpt-cf-account-management-fr-tenant-status-change`, `cpt-cf-account-management-fr-tenant-soft-delete`, `cpt-cf-account-management-fr-tenant-erasure`, `cpt-cf-account-management-fr-children-query`, `cpt-cf-account-management-fr-tenant-read`, `cpt-cf-account-management-fr-tenant-update`, `cpt-cf-account-management-fr-tenant-closure`, `cpt-cf-account-management-fr-idp-tenant-provision`, `cpt-cf-account-management-fr-idp-tenant-provision-failure`, `cpt-cf-account-management-fr-idp-tenant-deprovision`, `cpt-cf-account-management-nfr-production-scale`, `cpt-cf-account-management-nfr-data-lifecycle`, `cpt-cf-account-management-nfr-data-quality`, `cpt-cf-account-management-nfr-data-integrity-diagnostics`, `cpt-cf-account-management-nfr-data-remediation`
 
 **Principles**: `cpt-cf-account-management-principle-source-of-truth`, `cpt-cf-account-management-principle-tree-invariant`
 
@@ -79,7 +81,7 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
 | Actor | Role in Feature |
 |-------|-----------------|
 | `cpt-cf-account-management-actor-tenant-admin` | Primary lifecycle caller — creates child tenants, reads/lists, updates mutable fields, changes status, initiates soft-delete. |
-| `cpt-cf-account-management-actor-platform-admin` | Cross-tenant operator for deletion, retention oversight, and root-scoped reads not reachable by tenant-admin scope. |
+| `cpt-cf-account-management-actor-platform-admin` | Cross-tenant operator for deletion, erasure under account deletion, retention oversight, and root-scoped reads not reachable by tenant-admin scope. |
 | `cpt-cf-account-management-actor-idp` | Downstream provider invoked by the create saga (`provision_tenant`), by the provisioning reaper (`deprovision_tenant` on compensation), and by hard-delete (`deprovision_tenant`). |
 | `cpt-cf-account-management-actor-tenant-resolver` | Read-only consumer of the `tenant_closure` output — reads via a dedicated database role, not through this feature's algorithms; referenced to anchor the data-publication contract. |
 | `cpt-cf-account-management-actor-authz-resolver` | Read-only consumer of barrier and status columns in `tenant_closure` for policy evaluation; referenced to anchor the publication contract. |
@@ -111,6 +113,7 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
 
 - Parent is not `active` → `FailedPrecondition` (child creation under a suspended or deleted parent is rejected).
 - `name` is empty/all-whitespace or exceeds 255 Unicode scalars after trimming → `InvalidArgument` (HTTP 400), before any DB write or IdP call. `CreateTenantRequest::validate` checks the normalized name using fixed SDK bounds, independently of the Tenant resource schema.
+- `name` equals the new tenant's own id → `InvalidArgument` (HTTP 400), before any DB write or IdP call: that value marks an erased name (`dod-tenant-erasure`).
 - Tenant-type validation fails (invalid type, parent type not in `allowed_parent_types`) → classified at `tenant-type-enforcement`'s boundary; surfaced here as `InvalidArgument` (`reason=INVALID_TENANT_TYPE`) or `FailedPrecondition` (`reason=TYPE_NOT_ALLOWED`) without modification.
 - Strict-mode depth exceedance → `FailedPrecondition` (HTTP 400) with `reason=TENANT_DEPTH_EXCEEDED`.
 - IdP `provision_tenant` fails with a clean compensable error → compensating transaction deletes the `provisioning` row; caller receives `ServiceUnavailable` (HTTP 503).
@@ -193,6 +196,7 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
 **Error Scenarios**:
 
 - Attempt to modify an immutable field (`id`, `parent_id`, `tenant_type`, `self_managed`, `depth`) → `CanonicalError::InvalidArgument` (HTTP 400).
+- `name` equals the tenant's own id → `CanonicalError::InvalidArgument` (HTTP 400); the row is unchanged, since that value marks an erased name (`dod-tenant-erasure`).
 - `name` is empty/all-whitespace or exceeds 255 Unicode scalars after trimming → `CanonicalError::InvalidArgument` (HTTP 400); the row is unchanged. Every supplied name passes `UpdateTenantRequest::validate` after trimming, including same-name requests, before repo no-op detection and persistence. No Tenant resource schema lookup is required.
 - Attempt to transition `status=deleted` via PATCH → `CanonicalError::FailedPrecondition` (HTTP 400) — deletion goes through DELETE.
 - Attempt to create a child / provision a user / write metadata / initiate a mode conversion on a suspended tenant (enforced at the respective feature's boundary, not here) surfaces as `CanonicalError::FailedPrecondition` (HTTP 400).
@@ -236,6 +240,34 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
 4. [ ] - `p1` - Begin transaction; set `tenants.status = deleted`; rewrite `tenant_closure.descendant_status = deleted` for every row where `descendant_id = {tenant_id}` via `algo-closure-maintenance` status-change branch; commit - `inst-flow-sdel-tx`
 5. [ ] - `p1` - Schedule the tenant for hard-delete via `algo-hard-delete-leaf-first-scheduler` - `inst-flow-sdel-schedule-hard-delete`
 6. [ ] - `p1` - **RETURN** `200` (or `204`) acknowledging the soft-delete - `inst-flow-sdel-return-ok`
+
+### Erase Tenant
+
+- [ ] `p1` - **ID**: `cpt-cf-account-management-flow-tenant-hierarchy-management-erase-tenant`
+
+**Actor**: `cpt-cf-account-management-actor-platform-admin`, `cpt-cf-account-management-actor-tenant-admin`
+
+**Success Scenarios**:
+
+- A soft-deleted tenant's `name` is replaced by its id, on the tenant and on its conversion requests; `status`, `deleted_at` and the retention timer are unchanged, and every later read, the parent's child-conversion listing included, carries the id where the name was.
+- Every registered principal-lifecycle hook receives `TenantErased { tenant_id }` after the write; the caller gets `200` with the post-erasure projection only once every hook has succeeded.
+- A repeated call writes nothing and delivers `TenantErased` again.
+
+**Error Scenarios**:
+
+- Tenant not `deleted` (including the root, which can never be deleted) → `FailedPrecondition` (HTTP 400); nothing is written or delivered.
+- Tenant missing, outside the caller's scope, or internal `provisioning` → `NotFound` (HTTP 404).
+- PDP denies `erase` → `PermissionDenied` (HTTP 403, `cross_tenant_denied`).
+- A hook fails retryably → `ServiceUnavailable` (HTTP 503); terminally → `Internal` (HTTP 500). The name stays erased and the retry delivers the event again.
+
+**Steps**:
+
+1. [ ] - `p1` - Authorize `erase` on the tenant with `OWNER_TENANT_ID = RESOURCE_ID = {tenant_id}` - `inst-flow-erase-authorize`
+2. [ ] - `p1` - Read the tenant under the caller's scope; **IF** missing or `provisioning` **RETURN** `NotFound` - `inst-flow-erase-read`
+3. [ ] - `p1` - **IF** `status != deleted` **RETURN** `FailedPrecondition` - `inst-flow-erase-not-deleted`
+4. [ ] - `p1` - Under SERIALIZABLE retry, re-check `status = deleted`, set `conversion_requests.child_tenant_name = {tenant_id}` on every request with `tenant_id = {tenant_id}`, and set `tenants.name = {tenant_id}` unless it already is - `inst-flow-erase-tx`
+5. [ ] - `p1` - Deliver `TenantErased { tenant_id }` to every principal-lifecycle hook; **IF** any failed **RETURN** the mapped `503` / `500` - `inst-flow-erase-notify`
+6. [ ] - `p1` - **RETURN** `200` with the erased tenant - `inst-flow-erase-return-ok`
 
 ## 3. Processes / Business Logic (CDSL)
 
@@ -364,20 +396,23 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
 
 **Input**: Clock tick (background job invocation); configured retention period (default 90 days).
 
-**Output**: Tenants whose retention window has elapsed are hard-deleted in `depth DESC` order, each with its IdP deprovision hook invoked before row removal; no orphan child rows are left.
+**Output**: Tenants whose retention window has elapsed are hard-deleted in `depth DESC` order, each with its IdP deprovision hook invoked before row removal, and an erased tenant only after every principal-lifecycle hook took `TenantErased` once more; no orphan child rows are left.
 
 **Steps**:
 
 1. [ ] - `p1` - Scan `dbtable-tenants` for rows with `status=deleted` whose soft-delete timestamp + retention period ≤ now - `inst-algo-hdel-scan-due`
 2. [ ] - `p1` - **FOR EACH** due tenant, ordered by `depth DESC` (leaf-first) - `inst-algo-hdel-for-each`
-   1. [ ] - `p1` - Invoke `IdpPluginClient::deprovision_tenant({tenant_id})` per `fr-idp-tenant-deprovision`; treat already-absent as success - `inst-algo-hdel-idp-deprovision`
-   2. [ ] - `p1` - **IF** deprovision returned a terminal failure - `inst-algo-hdel-idp-fail`
+   1. [ ] - `p1` - **IF** the tenant's name is erased (equals its own id), deliver `PrincipalLifecycleEvent::TenantErased` to every principal-lifecycle hook as AM's system actor, before the cascade hooks and the IdP deprovision run (per `dod-tenant-erasure`) - `inst-algo-hdel-erasure-redelivery`
+      1. [ ] - `p1` - **IF** a hook failed, defer the tenant to the next tick (retryable) or park it for an operator (terminal), as for a failing cascade hook; nothing else runs for it on this tick - `inst-algo-hdel-erasure-redelivery-fail`
+   2. [ ] - `p1` - Invoke `IdpPluginClient::deprovision_tenant({tenant_id})` per `fr-idp-tenant-deprovision`; treat already-absent as success - `inst-algo-hdel-idp-deprovision`
+   3. [ ] - `p1` - **IF** deprovision returned a terminal failure - `inst-algo-hdel-idp-fail`
       1. [ ] - `p1` - Emit `dependency_health` metric increment with `target=idp` and `op=deprovision_tenant`; emit `actor=system` audit via `errors-observability` `algo-audit-emission`; defer to next tick (do not proceed to DB delete on this tenant) - `inst-algo-hdel-idp-defer`
-   3. [ ] - `p1` - **ELSE** begin transaction and re-check whether any child row still references this tenant as its parent under the same write isolation used for the delete - `inst-algo-hdel-child-guard`
+   4. [ ] - `p1` - **ELSE** begin transaction and re-check whether any child row still references this tenant as its parent under the same write isolation used for the delete - `inst-algo-hdel-child-guard`
       1. [ ] - `p1` - **IF** any child row still exists, roll back or skip the delete, emit the same `dependency_health`/retention telemetry class as a deferred cleanup, and defer the parent to a later tick - `inst-algo-hdel-child-guard-defer`
-   4. [ ] - `p1` - **ELSE** invoke `algo-closure-maintenance` hard-delete branch (deletes every `tenant_closure` row where `descendant_id = {tenant_id}`); delete the `tenants` row; commit - `inst-algo-hdel-tx`
-   5. [ ] - `p1` - Emit `actor=system` audit for the hard-deletion event via `errors-observability` `algo-audit-emission` - `inst-algo-hdel-audit`
-3. [ ] - `p1` - **RETURN** — scheduler yields until the next tick; any tenant deferred due to IdP failure remains eligible on subsequent ticks - `inst-algo-hdel-return`
+      2. [ ] - `p1` - **IF** the tenant's name became erased after step 2.1 checked it (re-read in this transaction), roll back and defer the tenant; the next tick delivers `TenantErased` before the cleanup runs again - `inst-algo-hdel-erasure-fence`
+   5. [ ] - `p1` - **ELSE** invoke `algo-closure-maintenance` hard-delete branch (deletes every `tenant_closure` row where `descendant_id = {tenant_id}`); delete the `tenants` row; commit - `inst-algo-hdel-tx`
+   6. [ ] - `p1` - Emit `actor=system` audit for the hard-deletion event via `errors-observability` `algo-audit-emission` - `inst-algo-hdel-audit`
+3. [ ] - `p1` - **RETURN** — scheduler yields until the next tick; any tenant deferred due to an IdP failure, a retryable hook failure or the erasure fence remains eligible on subsequent ticks - `inst-algo-hdel-return`
 
 ### Provisioning Reaper Compensation
 
@@ -439,13 +474,15 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
 4. [ ] - `p1` - **FROM** `suspended` **TO** `active` **WHEN** administrator invokes PATCH `status=active`; closure `descendant_status` rewritten atomically - `inst-state-tenant-status-suspended-to-active`
 5. [ ] - `p1` - **FROM** `active` **TO** `deleted` **WHEN** DELETE succeeds and `algo-soft-delete-preconditions` passes; closure `descendant_status` rewritten atomically to `deleted`; retention timer started - `inst-state-tenant-status-active-to-deleted`
 6. [ ] - `p1` - **FROM** `suspended` **TO** `deleted` **WHEN** DELETE succeeds and preconditions pass; closure `descendant_status` rewritten atomically - `inst-state-tenant-status-suspended-to-deleted`
-7. [ ] - `p1` - **FROM** `deleted` **TO** `(hard-deleted)` **WHEN** retention period elapses and `algo-hard-delete-leaf-first-scheduler` processes the tenant (leaf-first, IdP deprovision succeeded); closure rows for this tenant are removed atomically with the `tenants` row delete - `inst-state-tenant-status-deleted-to-removed`
+7. [ ] - `p1` - **FROM** `deleted` **TO** `(hard-deleted)` **WHEN** retention period elapses and `algo-hard-delete-leaf-first-scheduler` processes the tenant (leaf-first, every principal-lifecycle hook took the repeated `TenantErased` when the tenant is erased, every cascade hook succeeded, IdP deprovision succeeded, and the tenant did not become erased after that check); closure rows for this tenant are removed atomically with the `tenants` row delete - `inst-state-tenant-status-deleted-to-removed`
 
 **Forbidden transitions**:
 
 - `deleted → active` / `deleted → suspended` — deletion is terminal for the SDK surface until hard-delete removes the row; resurrection is not in v1.
 - `* → provisioning` — `provisioning` is the initial state only.
 - Any status change to/from `deleted` via PATCH — deletion is reached only through the DELETE flow (`flow-soft-delete-tenant`).
+
+Erasure (`flow-erase-tenant`) is not a status transition: an erased tenant stays `deleted` and follows transition 7 at the end of its retention window.
 
 ## 5. Definitions of Done
 
@@ -561,7 +598,7 @@ The DELETE flow **MUST** reject root-tenant deletion with `CanonicalError::Inval
 
 - [x] `p1` - **ID**: `cpt-cf-account-management-dod-tenant-hierarchy-management-hard-delete-leaf-first`
 
-Hard-deletion **MUST** run after the configurable retention period (default 90 days) via a background job that processes due tenants in `depth DESC` order so a parent is never hard-deleted while it still has `tenants` children (avoids FK violation and orphan rows). Each tenant **MUST** have `IdpPluginClient::deprovision_tenant` invoked before its `tenants` row is removed; an IdP terminal failure **MUST** defer the DB delete to the next tick, emit the `dependency_health` metric, and emit `actor=system` audit. On success, the `tenant_closure` rows where this tenant is descendant **MUST** be removed atomically with the `tenants` row.
+Hard-deletion **MUST** run after the configurable retention period (default 90 days) via a background job that processes due tenants in `depth DESC` order so a parent is never hard-deleted while it still has `tenants` children (avoids FK violation and orphan rows). Each tenant **MUST** have `IdpPluginClient::deprovision_tenant` invoked before its `tenants` row is removed; an IdP terminal failure **MUST** defer the DB delete to the next tick, emit the `dependency_health` metric, and emit `actor=system` audit. An erased tenant **MUST** first have `TenantErased` delivered once more to every principal-lifecycle hook, and a hook failure **MUST** defer (retryable) or park (terminal) the tenant before any cascade hook runs (per `dod-tenant-erasure`); so a hook that keeps failing holds the tenant past its window, and the hook's own log line names the tenant. On success, the `tenant_closure` rows where this tenant is descendant **MUST** be removed atomically with the `tenants` row.
 
 **Implements**:
 
@@ -715,6 +752,23 @@ Tenant end-of-life **MUST** flow soft-delete → retention window → leaf-first
 - DB: `cpt-cf-account-management-dbtable-tenants`, `cpt-cf-account-management-dbtable-tenant-closure`, `dbtable-tenant-metadata` (cascade)
 - IdP contract: `IdpPluginClient::deprovision_tenant`
 
+### Tenant Erasure
+
+- [x] `p1` - **ID**: `cpt-cf-account-management-dod-tenant-hierarchy-management-tenant-erasure`
+
+`POST /tenants/{tenant_id}/erase` **MUST** accept only a `deleted` tenant and reject any other with `CanonicalError::FailedPrecondition` (HTTP 400) without writing or delivering anything. On a `deleted` tenant it **MUST** replace `tenants.name` with the tenant id under SERIALIZABLE retry, re-checking the status on every retry, and in the same transaction **MUST** replace the copy of the name on the tenant's conversion requests (`conversion_requests.child_tenant_name` where `tenant_id` is the tenant, whatever the request's status), which the parent-side conversion reads fall back to once the tenant is deleted. It **MUST NOT** change `status`, `deleted_at`, the retention columns or `tenant_closure`. After the write it **MUST** deliver `PrincipalLifecycleEvent::TenantErased` to every registered principal-lifecycle hook and report success only when all succeeded; a hook failure **MUST** surface as HTTP 503 (retryable) or HTTP 500 (terminal) while the erased name stays, so that the idempotent retry delivers the event again. The PEP action is `erase`, declared as its own grantable permission. The soft-delete flow **MUST NOT** deliver `TenantErased`, and the hard-delete scheduler **MUST NOT** deliver it for a tenant that was never erased. An erasure **MUST NOT** run the tenant-lifecycle cleanup (`TenantLifecycleHookV1::cleanup_tenant`). For a tenant whose name is erased, the hard-delete scheduler **MUST** deliver `TenantErased` again before its cascade hooks (the tenant-lifecycle cleanup among them) run, and a failure **MUST** defer (retryable) or park (terminal) the tenant as a cascade-hook failure does: a client that saw the erasure fail may never retry it, and once the tenant is gone nothing else could deliver the event. The teardown transaction **MUST** defer when the tenant became erased after that check, so an erasure that commits mid-pipeline is delivered on the next tick, followed by the cleanup again, before the tenant goes; the cleanup that ran before such an erasure stands, and hooks handle a `TenantErased` that follows it. A tenant whose name equals its own id counts as erased, so create and rename **MUST** reject that name with `Validation`; any other name, a UUID-shaped one included, stays valid. A tenant that carried that name before the rule counts as erased too, so its hard delete delivers `TenantErased`. Copies of an earlier name can remain, such as the snapshot on a conversion request filed before the rename, which the parent-side reads can fall back to until the hard delete removes the request; an explicit erasure **MUST** rewrite that snapshot even when `tenants.name` already holds the id.
+
+**Implements**:
+
+- `cpt-cf-account-management-flow-tenant-hierarchy-management-erase-tenant`
+
+**Touches**:
+
+- API: `POST /api/account-management/v1/tenants/{tenant_id}/erase` (`eraseTenant`)
+- DB: `cpt-cf-account-management-dbtable-tenants` (`name` only), `cpt-cf-account-management-dbtable-conversion-requests` (`child_tenant_name` only)
+- SDK: `PrincipalLifecycleEvent::TenantErased`, delivered through the principal-lifecycle hook dispatcher
+- IdP: the copy of the name an IdP plugin keeps goes through the same hook. The Keycloak plugin registers one and replaces the `displayName` of the realm it created for the tenant (`mode=created`) with the tenant id; `shared` and `adopted` realms carry no copy
+
 ### Production Scale Envelope
 
 - [ ] `p1` - **ID**: `cpt-cf-account-management-dod-tenant-hierarchy-management-production-scale`
@@ -764,6 +818,8 @@ Hierarchy-mutating operations on overlapping scopes **MUST** resolve with determ
 - [ ] GET `/tenants/{id}/children` returns direct children only by default (no transitive descendants) and, with `recursive=true`, every visible descendant with its `ancestors` chain; both modes are paginated with a next-cursor, filtered by the optional `status` filter, and never surface `provisioning` rows.
 - [ ] After retention expiry, the hard-delete background job processes due tenants in `depth DESC` order; a parent is not hard-deleted while any `tenants` child still exists; `IdpPluginClient::deprovision_tenant` is invoked exactly once per tenant before its `tenants` row is removed; closure rows where `descendant_id = tenant_id` are deleted in the same transaction as the `tenants` row delete.
 - [ ] A synthetic IdP `deprovision_tenant` terminal failure during hard-delete leaves the `tenants` row intact, emits a `dependency_health` metric increment labeled `target=idp, op=deprovision_tenant`, emits an `actor=system` audit via `errors-observability`, and retries on the next scheduler tick.
+- [ ] `POST /tenants/{id}/erase` on a soft-deleted tenant returns `200` with `name` equal to the tenant id and `status=deleted`, leaves `deleted_at` and the retention timer unchanged, and delivers exactly one `TenantErased` per call to each registered principal-lifecycle hook, after the name is replaced; on an `active` or `suspended` tenant it returns `CanonicalError::FailedPrecondition` (HTTP 400) and changes nothing; a hook failure returns 503 or 500 with the name already erased, and the retry succeeds and delivers again.
+- [ ] A soft delete and a hard delete of a tenant that was never erased deliver no `TenantErased`; an erased tenant is still hard-deleted at the end of its retention window, with `TenantErased` delivered once more before its cleanup hooks run as for any other tenant, and a hook failing that `TenantErased` holds the hard delete back.
 - [ ] A retention tick where a due child is deferred because `deprovision_tenant` failed and the parent is also due keeps the parent `tenants` row intact because the in-transaction child-existence guard observes the remaining child; the parent emits deferred-cleanup telemetry and is retried on a later tick.
 - [ ] A synthetic IdP `deprovision_tenant` retryable or terminal failure during provisioning-reaper compensation retains the `status=provisioning` row, emits `dependency_health` and `tenant_retention` telemetry, and retries or requires operator remediation without deleting AM's compensating state. The full `actor=system` audit via `errors-observability` is **deferred to a follow-up** pending the platform append-only audit sink; the v1 stand-in is the structured `am.events` log emitted from the defer path (see `inst-algo-reap-defer`).
 - [ ] `TenantService::check_hierarchy_integrity()` returns a structured report with non-empty per-category arrays on a deliberately seeded dataset covering each anomaly category, and clean (`[]`) arrays on a known-good hierarchy; the report is produced by 8 pure-Rust classifiers over a `(tenants, tenant_closure)` snapshot loaded once via SecureSelect inside a `REPEATABLE READ` read-only transaction; the `integrity_check_runs` single-flight gate is acquired and released in **separate** committed transactions outside the snapshot tx (`lock::acquire_committed` → snapshot/classify → `lock::release_committed`) so contenders observe the gate immediately; the `am.hierarchy_integrity_violations` gauge carries the `category` label for every one of the 10 fixed-shape categories (zero-valued on a clean run).
@@ -783,7 +839,7 @@ Hierarchy-mutating operations on overlapping scopes **MUST** resolve with determ
 - **Cross-cutting error taxonomy, RFC 9457 envelope, audit pipeline, reliability/SLA policy, data-classification policy, metric catalog naming-alignment contract** — *Owned by `errors-observability`* (DECOMPOSITION §2.8). This FEATURE emits metric samples and audit events per the catalogs registered there; the public `code` identifiers and metric-family canonical names are catalog-resolved, not redefined here.
 - **Tenant lifecycle CloudEvents / event bus integration** — *Deferred to a future EVT gear* (DESIGN §4.1). v1 remains synchronous and request-driven; advisory depth threshold is an operator-visible warning signal (metric + structured log), not a CloudEvent.
 - **Subtree moves (reparenting)** — *Not supported in v1* (DESIGN §3.2 `TenantService`). `update_tenant` accepts only `name` and `status`; no subtree-wide closure rebuild is required because no subtree-move mutator exists.
-- **Barrier filtering and `BarrierMode` reductions on read-time queries** — *Owned by `tenant-resolver-plugin`* (DECOMPOSITION §2.9). Hierarchical-action authorization is wired in this feature: every `TenantService` CRUD method calls `PolicyEnforcer::access_scope_with` on `gts.cf.core.am.tenant.v1~` (exported as `account_management_sdk::gts::TENANT_RESOURCE_TYPE`) with the action vocabulary from DESIGN §4.2 line 1363 (`create`, `read`, `update`, `delete`, `list_children`) before any structural precondition. The PDP gate is the single authority on cross-tenant authorization for `tenants` rows in the current PR — the `tenants` entity is declared `#[secure(no_tenant, no_resource, no_owner, no_type)]`, so the SecureORM applies no automatic `WHERE` filter on its reads or writes (a `no_*` entity zero-rows on any narrowed scope by construction; the `TenantRepo` trait contract therefore requires callers to pass `AccessScope::allow_all` until `InTenantSubtree` lands — see `domain/tenant/repo.rs` trait doc). AM-local saga-internal structural reads (parent-status precondition, `count_children`) explicitly use `allow_all` per DESIGN §4.2 line 1370 (structural-read carve-out). The ownership probe (`ResourceOwnershipChecker::find_blocker`) is likewise caller-independent: it goes to RG's un-gated tenant-ownership surface and to the registered tenant-lifecycle hooks, never under the caller's PDP scope, because a caller-scoped answer let a caller who could not see a tenant's resources delete the tenant and refused a caller who could. PDP transport failures fail closed (`service_unavailable` HTTP 503) per DESIGN §4.3.
+- **Barrier filtering and `BarrierMode` reductions on read-time queries** — *Owned by `tenant-resolver-plugin`* (DECOMPOSITION §2.9). Hierarchical-action authorization is wired in this feature: every `TenantService` CRUD method calls `PolicyEnforcer::access_scope_with` on `gts.cf.core.am.tenant.v1~` (exported as `account_management_sdk::gts::TENANT_RESOURCE_TYPE`) with the action vocabulary from DESIGN §4.2 line 1363 (`create`, `read`, `update`, `delete`, `erase`, `list_children`) before any structural precondition. The PDP gate is the single authority on cross-tenant authorization for `tenants` rows in the current PR — the `tenants` entity is declared `#[secure(no_tenant, no_resource, no_owner, no_type)]`, so the SecureORM applies no automatic `WHERE` filter on its reads or writes (a `no_*` entity zero-rows on any narrowed scope by construction; the `TenantRepo` trait contract therefore requires callers to pass `AccessScope::allow_all` until `InTenantSubtree` lands — see `domain/tenant/repo.rs` trait doc). AM-local saga-internal structural reads (parent-status precondition, `count_children`) explicitly use `allow_all` per DESIGN §4.2 line 1370 (structural-read carve-out). The ownership probe (`ResourceOwnershipChecker::find_blocker`) is likewise caller-independent: it goes to RG's un-gated tenant-ownership surface and to the registered tenant-lifecycle hooks, never under the caller's PDP scope, because a caller-scoped answer let a caller who could not see a tenant's resources delete the tenant and refused a caller who could. PDP transport failures fail closed (`service_unavailable` HTTP 503) per DESIGN §4.3.
 
   *Current AM-side state* (this PR, gears-rust#1813 AM half): the subtree clamp **is** wired on `tenants` reads through the `InTenantSubtree` predicate type (mirror of the existing `InGroupSubtree` stack — `authz-resolver-sdk` + `toolkit-security` + `toolkit-db secure`). The `tenants` entity is now declared `#[secure(no_tenant, resource_col = "id", no_owner, no_type)]`; `TenantService::gear init` advertises `Capability::TenantHierarchy` on the `PolicyEnforcer` (see `account-management/src/gear.rs::init`); the secure builder compiles `InTenantSubtree(RESOURCE_ID, root, BarrierMode::Respect)` into the canonical `tenants.id IN (SELECT descendant_id FROM tenant_closure WHERE ancestor_id = :root AND barrier = 0)` JOIN at query time; and `TenantRepo`'s trait doc drops the "MUST pass `allow_all`" requirement on caller-driven reads (`get_tenant`, `list_children`, `update_tenant`, `delete_tenant`, plus the new metadata / user-ops / conversion tenant-visibility fences that load via `tenant_repo.find_by_id(&scope, …)`). AM-local saga-internal structural reads (`count_children`, retention sweep) still use `allow_all` per DESIGN §4.2 line 1370 — the structural-read carve-out is unchanged.
 

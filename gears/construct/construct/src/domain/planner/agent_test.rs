@@ -1,7 +1,11 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::time::Instant;
+use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::agent::{AgentMessage, Planner, PlannerCaps};
@@ -428,7 +432,7 @@ async fn what_a_subject_told_an_agent_becomes_a_plan_with_the_agent_as_origin() 
     let planner = Planner::new(model.clone(), Arc::new(catalog()), events.clone(), caps());
 
     let plan = planner
-        .plan_message(&context_in(TENANT), &agent_message(), profile())
+        .plan_message(&context_in(TENANT), &agent_message(), profile(), None)
         .await
         .expect("a plan");
 
@@ -458,9 +462,72 @@ async fn a_message_the_planner_drops_answers_its_reason_and_sends_no_drop_event(
     let planner = Planner::new(model, Arc::new(catalog()), events.clone(), caps());
 
     let dropped = planner
-        .plan_message(&context_in(TENANT), &agent_message(), profile())
+        .plan_message(&context_in(TENANT), &agent_message(), profile(), None)
         .await;
 
     assert_eq!(dropped, Err(DropReason::ModelFailed));
     assert!(events.taken().is_empty());
+}
+
+/// Answers the first round at once and then never answers.
+struct StallsAfterFirstRound {
+    first: ModelResponse,
+    asked: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl crate::domain::model_client::ModelClient for StallsAfterFirstRound {
+    async fn complete(
+        &self,
+        _: &SecurityContext,
+        _: &crate::domain::model_client::ModelRequest,
+    ) -> Result<ModelResponse, ModelError> {
+        if self.asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending().await
+        } else {
+            Ok(self.first.clone())
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_message_planned_out_of_time_keeps_the_steps_made_so_far() {
+    let model = Arc::new(StallsAfterFirstRound {
+        first: tool_calls(&[add_go()], 900),
+        asked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let events = Arc::new(RecordingEvents::default());
+    let planner = Planner::new(model, Arc::new(catalog()), events, caps());
+    let until = Instant::now() + Duration::from_millis(100);
+
+    let plan = planner
+        .plan_message(
+            &context_in(TENANT),
+            &agent_message(),
+            profile(),
+            Some(until),
+        )
+        .await
+        .expect("the steps made before the time ran out");
+
+    assert_eq!(plan.steps.len(), 1);
+}
+
+#[tokio::test]
+async fn a_message_with_nothing_planned_yet_keeps_waiting_past_the_planning_time() {
+    let model = ScriptedModel::answering(vec![Ok(tool_calls(&[add_go()], 900)), Ok(done(950))]);
+    let planner = Planner::new(
+        model,
+        Arc::new(catalog()),
+        Arc::new(RecordingEvents::default()),
+        caps(),
+    );
+    let over = Instant::now();
+
+    let plan = planner
+        .plan_message(&context_in(TENANT), &agent_message(), profile(), Some(over))
+        .await
+        .expect("a plan");
+
+    assert_eq!(plan.steps.len(), 1);
 }

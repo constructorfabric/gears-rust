@@ -54,6 +54,7 @@ fn cfg_no_transport_retries(base: &str) -> KeycloakConfig {
         tls_ca_bundle_ref: None,
         admin_token_lifetime_safety_ms: 30_000,
         http_request_timeout_ms: 5_000,
+        realm_create_timeout_ms: Some(15_000),
         credential_refresh_interval: None,
         http_retry_policy: HttpRetryPolicy {
             max_retries: 0,
@@ -251,7 +252,7 @@ async fn pre_warm_exhausts_budget_on_persistent_transient() {
 /// The publication is config-only: the runtime builds it before any `init`,
 /// without `CredStore` or Keycloak.
 mod publication {
-    use account_management_sdk::IdpPluginSpecV1;
+    use account_management_sdk::{IdpPluginSpecV1, PrincipalLifecycleHookSpecV1};
     use serde_json::{Value, json};
     use toolkit::ConfigProvider;
     use toolkit::gts::PluginV1;
@@ -277,6 +278,17 @@ mod publication {
         (id.as_ref().to_owned(), content)
     }
 
+    /// The principal-lifecycle hook instance, published beside the plugin.
+    fn hook_instance() -> (String, Value) {
+        let (id, content) = PluginV1::<PrincipalLifecycleHookSpecV1>::build_registration(
+            "cf.builtin.keycloak_idp.lifecycle_hook.v1",
+            "keycloak",
+            0,
+        )
+        .expect("hook instance serializes");
+        (id.as_ref().to_owned(), content)
+    }
+
     /// Only the knobs of the instance; no Keycloak section, no secret.
     fn manifest(config: &Value) -> GtsManifest {
         KeycloakIdpPluginGear
@@ -289,12 +301,12 @@ mod publication {
     fn the_manifest_is_the_configured_instance_without_any_secret() {
         assert_eq!(
             manifest(&json!({ "priority": 10 })).documents(),
-            [instance(10)]
+            [hook_instance(), instance(10)]
                 .map(|(id, document)| (types_registry_sdk::GtsId::try_new(&id).unwrap(), document))
         );
         assert_eq!(
             manifest(&json!({})).documents(),
-            [instance(50)]
+            [hook_instance(), instance(50)]
                 .map(|(id, document)| (types_registry_sdk::GtsId::try_new(&id).unwrap(), document)),
             "defaults"
         );

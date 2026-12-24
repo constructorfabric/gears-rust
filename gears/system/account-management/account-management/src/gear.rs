@@ -852,8 +852,11 @@ impl Gear for AccountManagementGear {
         self.register_hard_delete_hook(tenant_lifecycle.cleanup_hook());
 
         // Principal-lifecycle hooks: other gears register a hook to hear
-        // about user deletions on the `delete_user` path (wired into
-        // `UserService` below). The dispatcher resolves hooks on every
+        // about user deletions and tenant erasures. One dispatcher serves the
+        // `delete_user` path (wired into `UserService` below) and the tenant
+        // erasure (wired into `TenantService` below), which also delivers
+        // `TenantErased` again from the hard-delete pipeline before the
+        // cleanup hooks above run. The dispatcher resolves hooks on every
         // delivery, so it is safe to build before the registry has committed
         // the hooks' instances.
         let principal_lifecycle: Arc<dyn PrincipalLifecycleNotifier> =
@@ -923,10 +926,12 @@ impl Gear for AccountManagementGear {
             enforcer,
             cfg,
         );
-        service = service.with_types_registry(
-            Arc::clone(&request_registry),
-            Arc::clone(&platform_registry),
-        );
+        service = service
+            .with_types_registry(
+                Arc::clone(&request_registry),
+                Arc::clone(&platform_registry),
+            )
+            .with_principal_lifecycle(Arc::clone(&principal_lifecycle));
 
         // The TR plugin is opt-in (`cfg.tr_plugin.enabled`, default false), so an
         // incidental AM dependency cannot become the sole resolver candidate.

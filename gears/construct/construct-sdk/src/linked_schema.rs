@@ -573,9 +573,9 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "product",
-            "A product the person works on, uses or follows.",
+            "A product the person works on, uses or follows. A thing people use, often every day, is a product, with or without a goal or a deadline, even when its name has a word such as rollout, relaunch, migration or study.",
             vec![
-                name("The product's name."),
+                name("The product's name, with every word the person gives it."),
                 status("Where the product stands, in a word or two."),
                 opt("platform", text("The platform the product runs on.", 200)),
                 summary("What the product is."),
@@ -594,7 +594,7 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "team",
-            "A team of people the person works with.",
+            "A team of people the person works with, or an internal group they meet or hand work to or get work from (\"sync with Finance\", \"handoff for Research\"), even in one short message and when the word is a plain one. A customer, a partner or one person is not a team.",
             vec![name("The team's name."), summary("What the team does.")],
         ),
         thing(
@@ -623,7 +623,7 @@ fn default_things() -> Vec<NodeKind> {
         ),
         thing(
             "competitor",
-            "A competitor of a product.",
+            "A competitor of a product: a company the person compares their own product with, even in one short message.",
             vec![
                 name("The competitor's name."),
                 opt("price", text("What the competitor charges.", 200)),

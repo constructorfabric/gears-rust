@@ -339,22 +339,6 @@ jobs:
           PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/oop.xml -o junit_suite_name=e2e-oop"
         run: tools/scripts/with_rust_annotations.sh make e2e-oop
 
-      # Self-managed suite (launcher: pytest): its own server binary. The whole
-      # suite runs on the in-process memory backend; the `backend_sensitive`
-      # tests run again on PostgreSQL (a container, so the second step needs a
-      # reachable Docker daemon).
-      - name: Run event-broker E2E tests (memory backend)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        env:
-          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/event-broker.xml -o junit_suite_name=e2e-event-broker"
-        run: tools/scripts/with_rust_annotations.sh make e2e-event-broker
-
-      - name: Run event-broker E2E tests (PostgreSQL backend)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        env:
-          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/event-broker-pg.xml -o junit_suite_name=e2e-event-broker-pg"
-        run: tools/scripts/with_rust_annotations.sh make e2e-event-broker-pg
-
       # pytest records the assertion but not where it failed; take that from
       # the traceback so the report can annotate the test's source line.
       # --github also annotates the failures on this job and writes the job
@@ -401,7 +385,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_NIGHTLY_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_NIGHTLY_APP_PRIVATE_KEY }}
@@ -506,10 +490,11 @@ jobs:
           result: success
           github-token: ${{ steps.app.outputs.token || github.token }}
 
-  # The four event-broker process steps (~25 min) run as their own job so the
-  # `e2e` job stays under its 75-minute timeout (#6461); setup mirrors the
-  # `e2e` job (the moved steps gate on its `setup` step id) and post/nightly
-  # steps are duplicated because a failure here no longer fails the `e2e` job.
+  # The event-broker steps run as their own job: their `e2e-event-broker-build`
+  # binaries are compiled once per run, and the `e2e` job stays under its
+  # 75-minute timeout (#6461); setup mirrors the `e2e` job (the steps gate on
+  # its `setup` step id) and post/nightly steps are duplicated because a failure
+  # here no longer fails the `e2e` job.
   # Accepted nightly race: the two jobs run in parallel, so on a nightly where
   # one succeeds and the other fails, the succeeding job's close step may close
   # the nightly issue while the failing job's create step comments on it; once
@@ -517,7 +502,9 @@ jobs:
   # search is:open only).
   e2e-event-broker-process:
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
-    timeout-minutes: 45
+    # PR runs take about 40 minutes. On slow runners on 2026-12-23 the job took
+    # up to 54 without the event-broker E2E suites.
+    timeout-minutes: 75
 
     steps:
       - name: Checkout
@@ -564,16 +551,35 @@ jobs:
         id: setup
         run: pip install -r testing/e2e/requirements.txt
 
-      - name: Run event-broker split-process Rust tests
+      - name: Run event-broker default-build refusal test
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-event-broker-cutover
 
       # Builds flight-control, the broker and the expense-reports example's two
       # binaries, then runs the example's processes together on loopback (no
-      # Docker).
-      - name: Run event-broker expense-reports process tests
+      # Docker). The tests run in four pytest-xdist workers, and each worker has
+      # its own stack.
+      - name: Run event-broker expense-reports pytest process tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: tools/scripts/with_rust_annotations.sh make test-event-broker-expense-reports
+        env:
+          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/event-broker-expense-reports.xml -o junit_suite_name=e2e-event-broker-expense-reports --basetemp=${{ runner.temp }}/ebxr"
+        run: tools/scripts/with_rust_annotations.sh make e2e-event-broker-expense-reports-processes
+
+      # Self-managed suite (launcher: pytest): its own server binary. The whole
+      # suite runs on the in-process memory backend; the `backend_sensitive`
+      # tests run again on PostgreSQL (a container, so the second step needs a
+      # reachable Docker daemon).
+      - name: Run event-broker E2E tests (memory backend)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/event-broker.xml -o junit_suite_name=e2e-event-broker"
+        run: tools/scripts/with_rust_annotations.sh make e2e-event-broker
+
+      - name: Run event-broker E2E tests (PostgreSQL backend)
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        env:
+          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/event-broker-pg.xml -o junit_suite_name=e2e-event-broker-pg"
+        run: tools/scripts/with_rust_annotations.sh make e2e-event-broker-pg
 
       - name: Set up Node for the expense-reports page
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -621,6 +627,10 @@ jobs:
           path: |
             ${{ github.workspace }}/testing/e2e/logs/**
             ${{ runner.home }}/.constructorfabric/logs/**
+            ${{ runner.temp }}/ebxr/popen-gw*/expense-reports-*[0-9]/*/output.log
+            ${{ runner.temp }}/ebxr/popen-gw*/expense-reports-*[0-9]/*/logs/*
+            ${{ runner.temp }}/ebxr/popen-gw*/test_*[0-9]/output.log
+            ${{ runner.temp }}/ebxr/popen-gw*/test_*[0-9]/logs/*
 
       - name: Mint gears-rust-nightly app token
         id: app
@@ -632,7 +642,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_NIGHTLY_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_NIGHTLY_APP_PRIVATE_KEY }}

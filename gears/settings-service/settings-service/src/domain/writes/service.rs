@@ -528,13 +528,8 @@ where
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-gates:p1:inst-vw-gate-6
         let caller = actor.ctx.subject_tenant_id();
         let tenant_id = requested.unwrap_or(caller);
-        if tenant_id != caller {
-            let hierarchy = self.resolver.hierarchy();
-            if !hierarchy.is_within_subtree(caller, tenant_id).await?
-                || hierarchy.is_standalone(tenant_id).await?
-            {
-                return Err(denied());
-            }
+        if !self.has_authority_over(caller, tenant_id).await? {
+            return Err(denied());
         }
         // @cpt-end:cpt-cf-settings-service-algo-value-writes-gates:p1:inst-vw-gate-6
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-gates:p1:inst-vw-gate-7
@@ -603,6 +598,32 @@ where
         // @cpt-end:cpt-cf-settings-service-algo-value-writes-gates:p1:inst-vw-gate-9
     }
 
+    /// Whether a caller at `caller` may act at `tenant_id`: its own tenant, or
+    /// a descendant that is not standalone. The one predicate of the gate, of
+    /// [`Self::target_for`] and of [`Self::rejection_tenant`].
+    async fn has_authority_over(&self, caller: Uuid, tenant_id: Uuid) -> Result<bool, DomainError> {
+        if tenant_id == caller {
+            return Ok(true);
+        }
+        let hierarchy = self.resolver.hierarchy();
+        Ok(hierarchy.is_within_subtree(caller, tenant_id).await?
+            && !hierarchy.is_standalone(tenant_id).await?)
+    }
+
+    /// The tenant a refusal is attributed to when its target was never gated:
+    /// the tenant asked for only when the caller has authority over it, the
+    /// caller's own otherwise — and when the hierarchy cannot tell. A refusal
+    /// is published as `value_change_failed` under this tenant, so a caller
+    /// must not be able to put one into the events of a tenant it only named.
+    pub async fn rejection_tenant(&self, actor: &WriteActor, requested: Option<Uuid>) -> Uuid {
+        let caller = actor.ctx.subject_tenant_id();
+        let asked = requested.unwrap_or(caller);
+        match self.has_authority_over(caller, asked).await {
+            Ok(true) => asked,
+            Ok(false) | Err(_) => caller,
+        }
+    }
+
     /// The target of a read-only write-path operation: the caller's own
     /// tenant, or a descendant that is not standalone.
     ///
@@ -616,13 +637,8 @@ where
         let root = self.resolver.root_tenant().await?;
         let caller = actor.ctx.subject_tenant_id();
         let tenant_id = requested.unwrap_or(caller);
-        if tenant_id != caller {
-            let hierarchy = self.resolver.hierarchy();
-            if !hierarchy.is_within_subtree(caller, tenant_id).await?
-                || hierarchy.is_standalone(tenant_id).await?
-            {
-                return Err(denied());
-            }
+        if !self.has_authority_over(caller, tenant_id).await? {
+            return Err(denied());
         }
         Ok((
             ScopeTarget::Tenant(tenant_id).normalize(root),
@@ -1246,6 +1262,7 @@ where
                 key: committed.key.clone(),
                 tenant_id: committed.tenant_id,
                 actor: actor.subject(),
+                actor_tenant: actor.tenant(),
                 change_set_id: committed.change_set_id,
             })
             .await;
@@ -1279,7 +1296,7 @@ where
         // @cpt-end:cpt-cf-settings-service-flow-secret-values-remove:p1:inst-sv-remove-3
     }
 
-    /// What follows a rejection: a durable notification and a count.
+    /// What follows a rejection: a best-effort notification and a count.
     ///
     /// `change_type` is the kind of change that was refused, when it can be
     /// told; `None` — an unrecognised operation, a refusal on the entry's
@@ -1308,6 +1325,7 @@ where
                 key: key.to_owned(),
                 tenant_id,
                 actor: actor.subject(),
+                actor_tenant: actor.tenant(),
                 reason: reason.event_reason(),
                 change_set_id,
             })

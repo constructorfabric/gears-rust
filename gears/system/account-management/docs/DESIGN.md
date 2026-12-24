@@ -85,6 +85,7 @@ graph LR
 | `cpt-cf-account-management-fr-hierarchy-depth-limit` | Configurable advisory threshold with optional strict mode; depth computed from parent at creation time. |
 | `cpt-cf-account-management-fr-tenant-status-change` | `TenantService::update_status` applies `active` ↔ `suspended` transitions without cascading to children. Transition to `deleted` is rejected — deletion goes through `TenantService::delete_tenant` which enforces child/resource-ownership preconditions. |
 | `cpt-cf-account-management-fr-tenant-soft-delete` | `TenantService::delete_tenant` validates the target tenant is non-root, has no non-deleted children, and owns nothing that blocks deletion before soft delete; schedules hard deletion after retention period. Ownership is answered without the caller's context by a `ResourceOwnershipChecker`: always whether the tenant owns a Resource Group group whose type blocks tenant deletion (every type unless its publisher sets the `blocks_tenant_deletion` type trait to `false`), read through RG's un-gated `ResourceGroupTenantOwnership`, and every tenant-lifecycle hook other gears register (`TenantLifecycleHookV1::find_blocker`); any of them refuses the delete. Each hook's `cleanup_tenant` runs during the hard delete. |
+| `cpt-cf-account-management-fr-tenant-erasure` | `TenantService::erase_tenant` gates on the separately grantable `erase` action, accepts only a `deleted` tenant, replaces `tenants.name` with the tenant id under SERIALIZABLE retry (status, `deleted_at` and retention untouched), together with the copy of the name on the tenant's conversion requests (`conversion_requests.child_tenant_name`), which the parent-side conversion reads fall back to for a deleted child, then delivers `PrincipalLifecycleEvent::TenantErased` through the principal-lifecycle dispatcher; a hook failure fails the request as 503 or 500 with the erased name kept, so the idempotent retry re-delivers. A soft delete, and the hard delete of a tenant that was never erased, deliver no `TenantErased`, and an erasure runs no `TenantLifecycleHookV1::cleanup_tenant`; the hard delete of an erased tenant delivers `TenantErased` once more before its cascade hooks (the tenant-lifecycle cleanup among them) run, so a delivery that failed at erasure time still reaches every hook before the tenant is gone. An erasure that commits after the hard delete checked the name reaches the hooks while the hard delete goes on, possibly after the cleanup; the teardown transaction then defers (it re-reads the name under the claim), and the next tick delivers `TenantErased` and runs the cleanup again, in that order. The erased marker is the name's value (the tenant id), which create and rename reject; a tenant that carried that name before the rule counts as erased, so its hard delete delivers `TenantErased` too. Such a tenant can still have copies of an earlier name: a conversion request it filed before renaming itself keeps the name it had then, and the parent-side reads can fall back to it until the hard delete removes the request; an explicit erasure rewrites that copy even when `tenants.name` already holds the id. |
 | `cpt-cf-account-management-fr-children-query` | Paginated children query with status filtering via OData `$filter` on the `parent_id` index. `recursive=true` widens the depth pin to `parent_id IN` the tenants of `tenant_id`'s closure subtree that are visible under the caller's PDP-emitted scope (which carries the barrier mode and any `descendant_status` restriction) — the direct-child carve-out generalised over the visible subtree — attaches per-row ancestor chains read from `tenant_closure`, and drops any row whose chain is not fully visible, so the result equals level-by-level iteration. A cursor is bound to its mode through the filter fingerprint. |
 | `cpt-cf-account-management-fr-tenant-read` | `TenantService::get_tenant` returns tenant details by identifier within the caller's authorized scope. |
 | `cpt-cf-account-management-fr-tenant-update` | `TenantService::update_tenant` mutates only `name` and `status` (`active` ↔ `suspended`); immutable hierarchy-defining fields are rejected with `CanonicalError::InvalidArgument` (HTTP 400); `status=deleted` is rejected with `CanonicalError::FailedPrecondition` (HTTP 400) — use `DELETE` endpoint. |
@@ -320,6 +321,9 @@ Legacy system integration is handled through the pluggable IdP provider contract
 `UpdateTenantRequest::validate` enforce the shared SDK name bound of 1–255 Unicode
 scalars. The service trims request names and rejects all-whitespace values before
 validating; every supplied update name is checked, including same-name requests.
+Both also refuse the tenant's own id (lowercase hyphenated) as its name with
+`InvalidArgument` (HTTP 400): that value marks an erased name (see
+`cpt-cf-account-management-fr-tenant-erasure`); any other UUID-shaped name is accepted.
 Bootstrap uses the same bound on its raw `root_name`, which is persisted unchanged,
 plus the existing configuration non-whitespace check. Both paths enforce the opaque
 IdP metadata size cap before side effects. These checks do not read or extract fields
@@ -545,7 +549,7 @@ Central domain service for all tenant lifecycle operations. Encapsulates tree in
 
 TenantService owns tenant lifecycle orchestration, tenant-related IdP operations, and hierarchy integrity rules.
 
-- Tenant CRUD: create child tenant, read tenant, update mutable tenant fields, and soft-delete tenants.
+- Tenant CRUD: create child tenant, read tenant, update mutable tenant fields, and soft-delete tenants; erase a soft-deleted tenant's name.
 - Tenant creation saga: insert the tenant in `provisioning`, call `IdpPluginClient::provision_tenant` outside the transaction, then persist provider-returned metadata and finalize the tenant as `active`. If provisioning returns a clean compensable failure proving no IdP-side state was retained, a compensating transaction removes the `provisioning` row. Ambiguous provisioning outcomes leave the row for reaper compensation.
 - Provisioning recovery: if finalization fails after the IdP step succeeds, or an ambiguous provisioning outcome leaves external state uncertain, the tenant remains in internal `provisioning` state. A background provisioning reaper compensates by calling `deprovision_tenant` and deletes the row only after deprovision succeeds or reports already-absent state; failed deprovision retains the row for retry/remediation. The reaper does not retry finalization. `provisioning` tenants are hidden from API queries and rejected for all normal operations.
 - Hierarchy and lifecycle rules: validate depth against advisory and strict thresholds, allow only `active` ↔ `suspended` status changes on PATCH, and require the `DELETE` flow for deletion so child and resource-ownership preconditions are enforced.
@@ -826,6 +830,7 @@ This interface owns tenant CRUD, direct-child discovery, and the public tenant v
 - tenant creation is externally observable only after the provisioning saga finalizes; transient `provisioning` state is internal and hidden from public reads
 - generic update operations may change mutable presentation and lifecycle fields only; hierarchy-defining fields and mode changes remain outside the generic update path
 - soft delete is the public delete boundary; retention cleanup, IdP deprovision, and RG cleanup remain background responsibilities
+- erasure (`POST /tenants/{tenant_id}/erase`) is a separate, explicit operation on a soft-deleted tenant: it replaces the tenant's name with its id and tells other gears through the principal-lifecycle `TenantErased` event; no delete, soft or hard, erases
 - all tenant reads and writes require framework-authenticated `SecurityContext`; token parsing, session renewal, and federation remain platform-owned and are documented in Section 4
 
 #### Mode Conversion Interface
@@ -925,6 +930,7 @@ This interface exposes raw and resolved tenant metadata keyed by registered GTS 
 |-------------------|----------------|---------|
 | [Resource Group](../../resource-group/docs/PRD.md) | `ResourceGroupClient`, `ResourceGroupTenantOwnership`, `ResourceGroupTenantCleanup` (SDK traits via ClientHub) | Before soft deletion AM asks the un-gated tenant-ownership surface whether the tenant still owns a group whose type blocks tenant deletion; during hard-deletion it removes the tenant's user groups through the un-gated tenant-cleanup surface. Neither soft-delete check nor hard-delete cleanup carries the caller's context: their answers must not depend on who deletes the tenant, nor on how a deployment's PDP treats a deleted tenant. Unavailable RG reads fail deletion validation with `service_unavailable`. Consumers call RG directly for groups and memberships. |
 | Tenant-lifecycle hooks (optional, registered by other gears) | `TenantLifecycleHookV1` (SDK trait via scoped ClientHub; every registered instance of `TenantLifecycleHookSpecV1` is called, as for the principal-lifecycle hooks) | Each answers whether a tenant still owns something of its gear before soft deletion and cleans up the gear's leftovers during hard-deletion. They are asked in addition to the Resource Group check, never instead of it. A registered hook that cannot be reached, fails or times out fails soft-delete with `service_unavailable` and defers hard-delete; AM never reads a missing answer as "owns nothing". |
+| Principal-lifecycle hooks (optional, registered by other gears) | `PrincipalLifecycleHookV1` (SDK trait via scoped ClientHub; every registered instance of `PrincipalLifecycleHookSpecV1` is called, one after another, each under a 30 s budget) | Each hears of a user deletion (`UserDeprovisioned`) and of a tenant name erasure (`TenantErased`), in-band: a failing hook fails the user delete or the erasure as 503 or 500, and holds an erased tenant's hard delete back (deferred or parked), since that hard delete delivers `TenantErased` once more first. A hook that depends on an external system (the Keycloak plugin's reads its realm for every tenant, `shared` and `adopted` ones included) makes erasure depend on that system too. Only hooks bound in AM's process at delivery time hear an event. |
 | GTS Types Registry | `PlatformTypesRegistryApi` (SDK trait via ClientHub) | Startup publication of AM declarations (including its user-group and membership schemas), runtime tenant type definitions, parent-child constraint validation, and metadata schema validation. |
 
 **Dependency Rules** (per project conventions):
@@ -1440,7 +1446,7 @@ Plugin-private state returned by IdP `provision_tenant` is **not** stored here �
 - at-most-one pending conversion per tenant
 - atomic approval of the request and the barrier-mode flip
 - scoped historical reads for child-side and parent-side conversion discovery
-- expiry and retention cleanup without mutating tenant history in place
+- expiry and retention cleanup without mutating tenant history in place (the one in-place rewrite is a tenant erasure, which replaces `child_tenant_name` on the erased tenant's own requests with its id)
 
 #### Cross-Table Storage Invariants
 
@@ -1561,13 +1567,15 @@ AM uses `PolicyEnforcer` as the PEP boundary. AuthZ decisions are delegated to t
 
 | Action | Resource Type | Purpose |
 |--------|---------------|---------|
-| `create`, `read`, `update`, `delete`, `list_children` | Tenant | Tenant lifecycle and child discovery (direct, or recursive over the visible subtree) |
+| `create`, `read`, `update`, `delete`, `erase`, `list_children` | Tenant | Tenant lifecycle, erasure of a deleted tenant's name, and child discovery (direct, or recursive over the visible subtree) |
 | `request`, `cancel`, `reject`, `approve`, `list_own`, `list_inbound` | ConversionRequest | Create, discover, and resolve dual-consent conversion requests |
 | `create`, `update`, `delete`, `list` | User | IdP-backed user lifecycle operations exposed through the AM user proxy surface |
 | `read`, `write`, `delete`, `list` | TenantMetadata | Schema-scoped metadata CRUD and listing |
 | `create`, `list`, `rotate_secret`, `revoke` | ServiceAccount | IdP-backed machine-identity lifecycle. Per-verb rather than a read/write/delete triad: minting a credential and re-keying an existing account are separately grantable, so an operator who may rotate need not be able to create |
 
 `Tenant.list_children` remains separate from `Tenant.read` because hierarchy enumeration exposes collection-level structure and barrier-sensitive topology, not just one tenant object.
+
+`Tenant.erase` remains separate from `Tenant.delete` because an erasure is irreversible for every gear that keeps a copy of the name, not just for AM: a policy can let an administrator delete accounts without letting it erase them.
 
 `ServiceAccount` is a resource type of its own rather than a flavour of `User`, and the separation is a security boundary rather than taxonomy: a grant over users must not confer machine-credential minting, and `rotate_secret` has no user-side action to inherit a permission from. It is also distinct from the service-account *subject* classification type (`cf.core.security.subject_service.v1~`) — that is what an account IS when it authenticates, this is what RBAC protects when it is managed — and the two sit in separate namespaces (`cf.core.am` vs `cf.core.security`) and are compared for equality wherever either is classified, so neither can stand in for the other. The per-account `client_id` is not policy-visible: it is an IdP-side identifier in an adapter-chosen format, so a policy keyed on it could not be written portably; `RESOURCE_ID` carries the tenant id, which is also what lets the compiled subtree clamp resolve through the `tenants` entity.
 
@@ -1587,7 +1595,8 @@ The following bundles are design guidance for policy authors. They are not hardc
 
 | Policy bundle | Intended holder | Allowed actions | Explicit exclusions |
 |---------------|-----------------|-----------------|---------------------|
-| Tenant lifecycle admin | Tenant administrator in a scoped subtree | `Tenant.create`, `Tenant.read`, `Tenant.update`, `Tenant.delete`, `Tenant.list_children` | No user lifecycle, no metadata beyond separately granted schemas, no barrier bypass outside normal scope |
+| Tenant lifecycle admin | Tenant administrator in a scoped subtree | `Tenant.create`, `Tenant.read`, `Tenant.update`, `Tenant.delete`, `Tenant.list_children` | No user lifecycle, no metadata beyond separately granted schemas, no barrier bypass outside normal scope, no `Tenant.erase` |
+| Account erasure operator | Platform administrator, or the service that carries out an account's deletion | `Tenant.read`, `Tenant.erase` on the deleted tenants of the account | No create, update or delete; erasure is granted apart from deletion so that deleting a tenant does not by itself allow erasing its name |
 | Child-side conversion initiator | Administrator of the tenant whose mode is changing | `ConversionRequest.request`, `ConversionRequest.cancel`, `ConversionRequest.reject`, `ConversionRequest.approve`, `ConversionRequest.list_own` on child-scope collection | No parent-scope discovery of other tenants, no implicit approval right on self-initiated requests |
 | Parent oversight admin | Administrator of the parent tenant | `ConversionRequest.request`, `ConversionRequest.cancel`, `ConversionRequest.reject`, `ConversionRequest.approve`, `ConversionRequest.list_inbound` on parent-scope collection | No raw reads through self-managed barriers beyond the minimal conversion metadata projection |
 | User administrator | Tenant admin or delegated identity operator | `User.create`, `User.update`, `User.delete`, `User.list` | No tenant-topology mutation, no metadata write unless separately granted |
@@ -1602,7 +1611,7 @@ The following bundles are design guidance for policy authors. They are not hardc
 | Audit retention, tamper evidence, immutable storage | [docs/security/SECURITY.md](../../../../docs/security/SECURITY.md) and platform audit sink | AM emits request-driven and `actor=system` lifecycle audit records with tenant and resource context |
 | Encryption in transit and at rest, secret management | [docs/security/SECURITY.md](../../../../docs/security/SECURITY.md) | AM relies on shared TLS, DB protection, and provider-managed credentials rather than custom gear crypto |
 | Security monitoring and alert routing | Platform SRE / security monitoring | AM exports domain metrics and traces so platform monitoring can detect IdP failures, integrity anomalies, and cleanup failures |
-| Privacy / legal process handling | Platform compliance program | AM minimizes persisted identity data, keeps audit user identities UUID-based, and does not store DSAR-heavy profile data locally |
+| Privacy / legal process handling | Platform compliance program | AM minimizes persisted identity data, keeps audit user identities UUID-based, and does not store DSAR-heavy profile data locally. On an erasure under account deletion AM replaces the deleted tenant's name with its id and delivers `TenantErased` to the gears that keep copies of it; a deletion alone erases nothing outside AM |
 
 ### Threat Modeling
 
@@ -1638,6 +1647,7 @@ AM is the foundational multi-tenancy gear handling tenant hierarchy, barrier sta
 | IdP provider path | Deployment-specific external dependency | Tenant creation, user ops, and bootstrap fail or retry by contract; AM-owned tenant and metadata reads continue | IdP failure-rate and latency metrics |
 | AuthZ / PEP path | Platform shared service | Protected operations fail closed; AM does not provide a local authorization fallback | Authorization error rate and platform auth alerts |
 | Resource Group or tenant-lifecycle hook dependency for delete prechecks and cleanup | Platform gear / hooks of other gears | Tenant deletion waits until the ownership check and cleanup steps succeed; AM does not guess missing ownership state | Delete failure metrics and background cleanup failures (`am.dependency_health`) |
+| Principal-lifecycle hooks | Hooks of other gears | A user delete or a tenant erasure fails as 503 or 500 until every hook takes its event; an erased tenant's hard delete is deferred or parked until every hook takes `TenantErased` again, and with every failing tick the hooks run again (worst case one delivery per hook per tick, each up to 30 s) | `am.principal_lifecycle` hook failures (hook and tenant), retention deferrals (`am.retention`) |
 | Background-job coordination | Platform runtime plus AM idempotent jobs | Missed or duplicated schedules may delay cleanup, but jobs must remain idempotent and safe to rerun | Cleanup lag, expired-row backlog, integrity diagnostics |
 
 #### Replica and Background-Job Coordination
@@ -1709,6 +1719,7 @@ AM-owned data quality expectations:
 Data classification and privacy posture:
 
 - tenant hierarchy and tenant metadata are business-sensitive control-plane data
+- a tenant's name can be a natural person's name, so `tenants.name` (and its copy on conversion requests) is treated as possible personal data: an erasure replaces it in AM's tables, while copies already written to logs and audit records (the rename audit line records both names) follow the platform's log and audit retention
 - AM persists no credentials and no local user profiles
 - audit records emitted by AM use platform actor identifiers and tenant/resource context; when a human user is referenced, AM uses the IdP-issued UUID rather than a provider-specific opaque token
 

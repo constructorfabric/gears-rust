@@ -436,9 +436,53 @@ impl DeliveringBroker {
             .collect()
     }
 
-    /// Every event the broker accepted, in order.
-    pub fn published(&self) -> Vec<EventV1> {
-        self.state.lock().unwrap().published.clone()
+    /// The two signals the broker accepted — `cache_invalidate` and
+    /// `change_notification` — in order. The domain events are left out: they
+    /// are delivered by a background task, so one of an earlier write may
+    /// arrive at any later moment ([`Self::domain_events`]).
+    pub fn signals(&self) -> Vec<EventV1> {
+        self.state
+            .lock()
+            .unwrap()
+            .published
+            .iter()
+            .filter(|e| is_signal(e))
+            .cloned()
+            .collect()
+    }
+
+    /// The domain events the broker accepted, in order.
+    pub fn domain_events(&self) -> Vec<EventV1> {
+        self.state
+            .lock()
+            .unwrap()
+            .published
+            .iter()
+            .filter(|e| !is_signal(e))
+            .cloned()
+            .collect()
+    }
+
+    /// The domain events of `event_type`, once at least `count` of them were
+    /// accepted: the delivery is a background task, so a write returns before
+    /// its event is published.
+    pub async fn await_domain_events(&self, event_type: &str, count: usize) -> Vec<EventV1> {
+        let deadline = Instant::now() + JOIN_DEADLINE;
+        loop {
+            let found: Vec<EventV1> = self
+                .domain_events()
+                .into_iter()
+                .filter(|e| *e.event_type() == event_type)
+                .collect();
+            if found.len() >= count {
+                return found;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{count} `{event_type}` expected within the deadline, got {found:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// The `change_notification` events the broker accepted, in order.
@@ -507,6 +551,12 @@ pub fn unsupported() -> EventBrokerError {
 fn admitted(client_agent: &str) -> Result<(), EventBrokerError> {
     event_broker_sdk::validate::client_agent(client_agent)
         .map_err(|e| EventBrokerError::invalid_text_field(&e))
+}
+
+/// Whether `event` is one of the gear's two signals, not a domain event.
+fn is_signal(event: &EventV1) -> bool {
+    *event.event_type() == CACHE_INVALIDATE_EVENT_TYPE
+        || *event.event_type() == CHANGE_NOTIFICATION_EVENT_TYPE
 }
 
 event_broker_impl! {

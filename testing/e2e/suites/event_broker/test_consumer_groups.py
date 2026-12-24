@@ -230,6 +230,78 @@ async def test_list_groups_returns_paged_list(api):
         assert empty.json() == {"items": [], "page_info": page_info}
 
 
+async def test_group_listing_walks_forward_and_back_in_pages(api):
+    """scenario: consumer/groups/1.03-positive-list-groups.md"""
+    async with api() as client:
+        groups = {}
+        for description in ("first", "second", "third"):
+            created = await client.post(
+                "/consumer-groups",
+                json={"client_agent": "e2e-test", "description": description},
+            )
+            assert (created.status_code, created.headers["content-type"]) == (
+                201, "application/json",
+            ), created.text
+            group = created.json()
+            assert group == {
+                "id": group["id"],
+                "kind": "anonymous",
+                "tenant": DEFAULT_TENANT_ID,
+                "owner_principal": DEFAULT_SUBJECT_ID,
+                "description": description,
+                "created_at": _subscription_created_at(group),
+            }
+            groups[group["id"]] = group
+        assert len(groups) == 3
+        query = {
+            "$filter": "id in ({})".format(", ".join(f"'{group_id}'" for group_id in groups)),
+            "limit": 2,
+        }
+
+        first = await client.get("/consumer-groups", params=query)
+        assert (first.status_code, first.headers["content-type"]) == (
+            200, "application/json",
+        ), first.text
+        first_page = first.json()
+        next_cursor = first_page["page_info"]["next_cursor"]
+        assert isinstance(next_cursor, str) and next_cursor
+        assert first_page == {
+            "items": first_page["items"],
+            "page_info": {"next_cursor": next_cursor, "prev_cursor": None, "limit": 2},
+        }
+        assert len(first_page["items"]) == 2
+
+        second = await client.get("/consumer-groups", params={**query, "cursor": next_cursor})
+        assert (second.status_code, second.headers["content-type"]) == (
+            200, "application/json",
+        ), second.text
+        second_page = second.json()
+        prev_cursor = second_page["page_info"]["prev_cursor"]
+        assert isinstance(prev_cursor, str) and prev_cursor
+        assert second_page == {
+            "items": second_page["items"],
+            "page_info": {"next_cursor": None, "prev_cursor": prev_cursor, "limit": 2},
+        }
+        assert len(second_page["items"]) == 1
+        listed = first_page["items"] + second_page["items"]
+        assert {item["id"]: item for item in listed} == groups
+
+        back = await client.get("/consumer-groups", params={**query, "cursor": prev_cursor})
+        assert (back.status_code, back.headers["content-type"]) == (
+            200, "application/json",
+        ), back.text
+        back_page = back.json()
+        assert back_page == {
+            "items": first_page["items"],
+            "page_info": {
+                "next_cursor": back_page["page_info"]["next_cursor"],
+                "prev_cursor": None,
+                "limit": 2,
+            },
+        }
+        assert isinstance(back_page["page_info"]["next_cursor"], str)
+
+
 async def test_delete_empty_group_returns_204(api):
     """scenario: consumer/groups/1.04-positive-delete-empty-group.md"""
     async with api() as client:

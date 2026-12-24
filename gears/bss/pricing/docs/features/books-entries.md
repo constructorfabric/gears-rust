@@ -162,7 +162,7 @@ request must resolve its own evidence. Confirmation recovery preserves the origi
 
 - [ ] `p1` - **ID**: `cpt-cf-bss-pricing-algo-books-entries-settings-and-export`
 
-1. [ ] - `p1` - Mount no settings door: the tenant settings are edited through the Settings Service, under its own authorization and If-Match (D-558). - `inst-books-entries-settings-and-export-1`
+1. [ ] - `p1` - Mount no door that writes the tenant settings: they are edited through the Settings Service, under its own authorization and If-Match (D-558). Serve the temporary `GET /settings` from the Settings Service under config read (D-573). - `inst-books-entries-settings-and-export-1`
 2. [ ] - `p1` - Resolve defaults by SKU billing-timing override then tenant timing; preserve per-type template inputs for binding. - `inst-books-entries-settings-and-export-2`
 3. [ ] - `p1` - For export, authorize read and select only the scoped book, entries and prices; preserve price identities and chain windows. - `inst-books-entries-settings-and-export-3`
 4. [ ] - `p1` - Return JSON without modifying state, submitting units or evaluating totals. - `inst-books-entries-settings-and-export-4`
@@ -214,7 +214,7 @@ Requirement: `cpt-cf-bss-pricing-fr-dimension-registry`; PRD AC #1.
 
 - [ ] `p1` - **ID**: `cpt-cf-bss-pricing-dod-settings-defaults`
 
-Tenant timing, GL, tax and per-type invoice templates are settings declared in the Settings Service (D-556) and read from it (D-557). SKU timing overrides tenant timing at binding. Pricing mounts no settings door: a change is made on the Settings Service's own surface, under its permissions, a step-up and its per-setting If-Match (D-558). An invoice line always rounds HALF_EVEN, so the settings carry no rounding (D-535); the `offered_currencies` setting holds the currencies a new book may take (D-438). GET /currencies lists the currency table those codes come from, each with the scale a new price takes, to any authenticated caller without a permission (D-537). Who changed a setting, and when, is the Settings Service's record (D-558).
+Tenant timing, GL, tax and per-type invoice templates are settings declared in the Settings Service (D-556) and read from it (D-557). SKU timing overrides tenant timing at binding. Pricing mounts no door that writes them: a change is made on the Settings Service's own surface, under its permissions, a step-up and its per-setting If-Match (D-558). GET /settings answers them read-only, under config read, until the console reads the Settings Service itself (D-573). An invoice line always rounds HALF_EVEN, so the settings carry no rounding (D-535); the `offered_currencies` setting holds the currencies a new book may take (D-438). GET /currencies lists the currency table those codes come from, each with the scale a new price takes, to any authenticated caller without a permission (D-537). Who changed a setting, and when, is the Settings Service's record (D-558).
 
 Requirement: `cpt-cf-bss-pricing-fr-settings`; PRD AC #13.
 

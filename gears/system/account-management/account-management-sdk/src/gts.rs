@@ -253,8 +253,8 @@ pub struct IdpPluginSpecV1;
 
 /// GTS type definition for principal-lifecycle hook instances.
 ///
-/// A gear that wants AM to tell it about user deletions
-/// registers an instance of this type and a scoped
+/// A gear that wants AM to tell it about user deletions and tenant name
+/// erasures registers an instance of this type and a scoped
 /// [`crate::PrincipalLifecycleHookV1`] client under the same instance id.
 /// Unlike [`IdpPluginSpecV1`], which AM narrows to one plugin by vendor and
 /// priority, every registered instance receives every event; `vendor` and

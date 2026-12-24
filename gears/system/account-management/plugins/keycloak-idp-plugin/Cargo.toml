@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-keycloak-idp-plugin"
-version = "0.2.10"
+version = "0.2.11"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -55,7 +55,7 @@ regex.workspace = true
 rand.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["registry"] }
 serde-saphyr = { workspace = true }
 wiremock.workspace = true

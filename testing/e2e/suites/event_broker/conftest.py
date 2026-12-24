@@ -47,10 +47,9 @@ SUBJECT_TYPE_OTHER = "gts.cf.e2e.event_broker.subject_other.v1~"
 # Active streaming topic: tests publish events here and verify delivery via
 # the SSE or multipart stream. Each test generates a unique tenant_id so
 # events from different tests never mix in the same subscription filter.
-# A fresh subscription replays the topic's whole history from offset 0
-# (`domain/delivery.rs`'s `stream()` seeds the cursor from the join-time
-# `assigned.offset`, not from whatever seek() last persisted), so tests must
-# use a unique tenant_id to isolate their own events from prior test runs.
+# A subscription that seeks "earliest" replays the topic's whole history, so
+# tests must use a unique tenant_id to isolate their own events from prior
+# test runs.
 TOPIC_STREAM = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.stream.v1"
 EVENT_TYPE_STREAM = "gts.cf.core.events.event.v1~cf.e2e.event_broker.stream.v1~"
 
@@ -152,6 +151,13 @@ PROGRESS_MIN_INTERVAL_S = 1
 TOPIC_KEYED = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.keyed.v1"
 EVENT_TYPE_KEYED = "gts.cf.core.events.event.v1~cf.e2e.event_broker.keyed.v1~"
 KEYED_POINTER = "/data/k"
+
+# Group-keyed topic: four partitions, and an event type partitioned on `/data/k`,
+# so a consumer-group test can publish to a partition it picks. The broker does not
+# promise which partition a key maps to, only that it is always the same one;
+# `group_keys` finds a key of each partition.
+TOPIC_GROUP_KEYED = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.group_keyed.v1"
+EVENT_TYPE_GROUP_KEYED = "gts.cf.core.events.event.v1~cf.e2e.event_broker.group_keyed.v1~"
 
 # Subject-selector topic: one partition, and an event type admitting both
 # SUBJECT_TYPE and SUBJECT_TYPE_OTHER, so a test publishes one event of each in
@@ -286,6 +292,7 @@ _TOPIC_PARTITIONS = {
     TOPIC_BYTES: 1,
     TOPIC_PROGRESS: 1,
     TOPIC_KEYED: 1,
+    TOPIC_GROUP_KEYED: 4,
     TOPIC_SUBJECT_SELECTOR: 1,
     TOPIC_SEL_EXACT: 1,
     TOPIC_SEL_FAMILY: 1,
@@ -459,6 +466,8 @@ _EXTRA_ENTITIES = [
     _derived_event_type(EVENT_TYPE_PROGRESS, TOPIC_PROGRESS),
     _topic_instance(TOPIC_KEYED),
     _keyed_event_type(EVENT_TYPE_KEYED, TOPIC_KEYED),
+    _topic_instance(TOPIC_GROUP_KEYED),
+    _keyed_event_type(EVENT_TYPE_GROUP_KEYED, TOPIC_GROUP_KEYED),
     _topic_instance(TOPIC_SUBJECT_SELECTOR),
     _derived_event_type(
         EVENT_TYPE_SUBJECT_SELECTOR,
@@ -504,10 +513,12 @@ _EXTRA_ENTITIES = [
 # the MySQL backend) or `kafka`.
 # The make targets are `e2e-event-broker` (the whole suite) and
 # `e2e-event-broker-<backend>` (the `backend_sensitive` tests only).
-# Tests that need events to outlive the process run on every durable backend.
+# Tests that need events to outlive the process run on every durable backend;
+# one of them, in `test_restart_durability.py`, also runs when the suite is on
+# memory, with a SQLite file on its own server.
 # The committed config names sqlite with a file in the real home, so every
-# server the suite starts has that entry replaced (`patch_backend`), memory
-# included.
+# server the suite starts has that path replaced, memory included
+# (`patch_backend`).
 
 MEMORY_BACKEND = "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~"
 POSTGRES_BACKEND = "gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~"
@@ -944,6 +955,7 @@ _TOPIC_EVENT_TYPES = {
     TOPIC_BYTES: EVENT_TYPE_BYTES,
     TOPIC_PROGRESS: EVENT_TYPE_PROGRESS,
     TOPIC_KEYED: EVENT_TYPE_KEYED,
+    TOPIC_GROUP_KEYED: EVENT_TYPE_GROUP_KEYED,
     TOPIC_SUBJECT_SELECTOR: EVENT_TYPE_SUBJECT_SELECTOR,
     TOPIC_SEL_EXACT: EVENT_TYPE_SEL_EXACT,
     TOPIC_SEL_FAMILY: EVENT_TYPE_SEL_BASE,
@@ -1159,6 +1171,70 @@ async def prefilled_topic(test_env) -> Prefilled:
     sequences = [e["sequence"] for e in delivered]
     assert sequences == sorted(set(sequences)) and sequences[0] >= 1, sequences
     return Prefilled(events=delivered)
+
+
+GROUP_KEY_ATTEMPTS = 64
+# How long a stored event may take to show in its partition's `end_sequence`.
+GROUP_KEY_VISIBLE_TIMEOUT = 5.0
+
+
+@pytest.fixture(scope="session")
+async def group_keys(test_env) -> dict[int, str]:
+    """One partition key per partition of TOPIC_GROUP_KEYED: `{partition: key}`.
+
+    Publishes keys `k-0`, `k-1`, ... and takes each key's partition from the one
+    `end_sequence` its event moved.
+    """
+    async with httpx.AsyncClient(
+        base_url=f"{test_env.base_url}{API_BASE}", timeout=REQUEST_TIMEOUT,
+        headers=public_headers(), trust_env=False,
+    ) as client:
+
+        async def heads() -> dict[int, int]:
+            found = {}
+            for partition in range(_TOPIC_PARTITIONS[TOPIC_GROUP_KEYED]):
+                manifest = await client.get(
+                    "/topics/segments",
+                    params={"topic": TOPIC_GROUP_KEYED, "partition": partition},
+                )
+                assert manifest.status_code == 200, manifest.text
+                found[partition] = manifest.json()["end_sequence"]
+            return found
+
+        clock = asyncio.get_running_loop().time
+        keys: dict[int, str] = {}
+        before = await heads()
+        for attempt in range(GROUP_KEY_ATTEMPTS):
+            key = f"k-{attempt}"
+            published = await client.post(
+                "/events",
+                json={
+                    "id": f"6b0e0000-0000-4000-8000-{attempt:012d}",
+                    "type": EVENT_TYPE_GROUP_KEYED,
+                    "subject_tenant": OWNER_TENANT,
+                    "source": "e2e-group-keys",
+                    "subject": "s1",
+                    "subject_type": SUBJECT_TYPE,
+                    "occurred_at": "2026-01-19T10:20:30Z",
+                    "data": {"k": key},
+                },
+                headers={"Prefer": "wait=10"},
+                timeout=12,
+            )
+            assert published.status_code == 201, published.text
+            deadline = clock() + GROUP_KEY_VISIBLE_TIMEOUT
+            while (after := await heads()) == before:
+                assert clock() < deadline, f"no end_sequence moved for the stored key {key!r}"
+                await asyncio.sleep(0.05)
+            moved = [partition for partition in after if after[partition] != before[partition]]
+            assert len(moved) == 1, f"key {key!r} moved partitions {moved}"
+            keys.setdefault(moved[0], key)
+            before = after
+            if len(keys) == len(before):
+                return keys
+    raise AssertionError(
+        f"{GROUP_KEY_ATTEMPTS} keys reached only partitions {sorted(keys)} of {TOPIC_GROUP_KEYED}"
+    )
 
 
 class FrameReader:

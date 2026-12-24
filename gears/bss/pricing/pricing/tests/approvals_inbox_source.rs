@@ -1174,11 +1174,12 @@ async fn q_keeps_the_units_with_a_string_value_containing_it_in_the_page_and_the
                 at(1),
                 json!({"items": [{"label": "GOLDEN", "book_id": c.book}]}),
             ),
-            // A key, a number and a boolean are not searched.
+            // A key, a number and a boolean are not searched. The number has a point: the book id
+            // above is a random UUID and is searched, and digits alone are in some of them.
             (
                 "prices",
                 at(2),
-                json!({"gold": 1, "rate": 42, "goldish": true}),
+                json!({"gold": 1, "rate": 42.5, "goldish": true}),
             ),
             ("prices", at(3), json!({"note": "save 100%_off \\ now"})),
             ("prices", at(4), json!({"note": "save 1000 off"})),
@@ -1192,7 +1193,7 @@ async fn q_keeps_the_units_with_a_string_value_containing_it_in_the_page_and_the
         ("GoLd PLAN", vec![gold]),
         ("StANDARD", vec![plan_revision]),
         ("EUR", vec![plan_revision]),
-        ("42", vec![]),
+        ("42.5", vec![]),
         // `%`, `_` and `\` are matched literally, never as wildcards.
         ("100%", vec![literal]),
         ("%_", vec![literal]),

@@ -72,6 +72,41 @@ pub mod ast {
         pub fn not(self) -> Expr {
             !self
         }
+
+        /// Split a chain of `and`/`or` into its first operand and, in the order of the
+        /// text, each operator with the operand on its right.
+        ///
+        /// A chain is a tree that is as deep as the chain is long, so a reader that calls
+        /// itself for the left side needs stack for each operator, and a long filter can
+        /// overflow it. Read a chain with this method instead: it walks the left side in a
+        /// loop, and only groups in parentheses are left to nest.
+        ///
+        /// Operators apply from left to right: `(a or b) and c` gives `a` and
+        /// `[(Or, b), (And, c)]`. An operand on the right can be a chain itself. The first
+        /// one never is. An expression that is not a chain is its own first operand.
+        #[must_use]
+        pub fn split_chain(&self) -> (&Expr, Vec<(LogicalOperator, &Expr)>) {
+            let mut rest = Vec::new();
+            let mut first = self;
+            loop {
+                let (op, left, right) = match first {
+                    Expr::And(left, right) => (LogicalOperator::And, left, right),
+                    Expr::Or(left, right) => (LogicalOperator::Or, left, right),
+                    _ => break,
+                };
+                rest.push((op, &**right));
+                first = left;
+            }
+            rest.reverse();
+            (first, rest)
+        }
+    }
+
+    /// An operator that joins two expressions. See [`Expr::split_chain`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LogicalOperator {
+        And,
+        Or,
     }
 
     impl std::ops::Not for Expr {
@@ -609,12 +644,30 @@ mod convert_odata_filters {
         }
     }
 
+    /// Makes one `and` or `or` of its two operands.
+    type Join = fn(Box<Expr>, Box<Expr>) -> Expr;
+
     impl From<od::Expr> for Expr {
-        fn from(e: od::Expr) -> Self {
+        fn from(mut e: od::Expr) -> Self {
             use od::Expr::{And, Compare, Function, Identifier, In, Not, Or, Value};
-            match e {
-                And(a, b) => Expr::And(Box::new((*a).into()), Box::new((*b).into())),
-                Or(a, b) => Expr::Or(Box::new((*a).into()), Box::new((*b).into())),
+            // A chain of `and`/`or` is as deep as it is long, so its left side is read
+            // in a loop.
+            let mut chain: Vec<(Join, od::Expr)> = Vec::new();
+            let first = loop {
+                match e {
+                    And(a, b) => {
+                        chain.push((Expr::And, *b));
+                        e = *a;
+                    }
+                    Or(a, b) => {
+                        chain.push((Expr::Or, *b));
+                        e = *a;
+                    }
+                    other => break other,
+                }
+            };
+            let first = match first {
+                And(..) | Or(..) => first.into(),
                 Not(x) => Expr::Not(Box::new((*x).into())),
                 Compare(l, op, r) => {
                     Expr::Compare(Box::new((*l).into()), op.into(), Box::new((*r).into()))
@@ -626,7 +679,10 @@ mod convert_odata_filters {
                 Function(n, args) => Expr::Function(n, args.into_iter().map(Into::into).collect()),
                 Identifier(s) => Expr::Identifier(s),
                 Value(v) => Expr::Value(v.into()),
-            }
+            };
+            chain.into_iter().rev().fold(first, |left, (join, right)| {
+                join(Box::new(left), Box::new(right.into()))
+            })
         }
     }
 }
@@ -676,15 +732,27 @@ pub fn parse_filter_string(raw: &str) -> Result<ParsedFilter, Error> {
     use crate::odata_filters as od;
 
     /// Count nodes in AST for complexity budget enforcement.
-    fn count_ast_nodes(e: &od::Expr) -> usize {
+    fn count_ast_nodes(mut e: &od::Expr) -> usize {
         use od::Expr::{And, Compare, Function, Identifier, In, Not, Or, Value};
-        match e {
-            Value(_) | Identifier(_) => 1,
-            Not(x) => 1 + count_ast_nodes(x),
-            And(a, b) | Or(a, b) | Compare(a, _, b) => 1 + count_ast_nodes(a) + count_ast_nodes(b),
-            In(a, list) => 1 + count_ast_nodes(a) + list.iter().map(count_ast_nodes).sum::<usize>(),
-            Function(_, args) => 1 + args.iter().map(count_ast_nodes).sum::<usize>(),
+        // The left side of an `and`/`or` chain is read in a loop: it is as deep as the
+        // chain is long.
+        let mut chain = 0;
+        while let And(a, b) | Or(a, b) = e {
+            chain += 1 + count_ast_nodes(b);
+            e = a;
         }
+        chain
+            + match e {
+                Value(_) | Identifier(_) => 1,
+                Not(x) => 1 + count_ast_nodes(x),
+                And(a, b) | Or(a, b) | Compare(a, _, b) => {
+                    1 + count_ast_nodes(a) + count_ast_nodes(b)
+                }
+                In(a, list) => {
+                    1 + count_ast_nodes(a) + list.iter().map(count_ast_nodes).sum::<usize>()
+                }
+                Function(_, args) => 1 + args.iter().map(count_ast_nodes).sum::<usize>(),
+            }
     }
 
     let ast_src = od::parse_str(raw).map_err(|e| Error::InvalidFilter(format!("{e}")))?;

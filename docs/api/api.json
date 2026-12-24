@@ -15364,6 +15364,14 @@
         ],
         "type": "object"
       },
+      "PricingBillingTiming": {
+        "description": "When a charge is billed: in advance of its period or in arrears.",
+        "enum": [
+          "advance",
+          "arrears"
+        ],
+        "type": "string"
+      },
       "PricingBookIdentity": {
         "description": "A book named beside its id (D-516): id, code, name and currency. Validity stays on\n[`PricingPlanBook`].",
         "properties": {
@@ -18375,6 +18383,78 @@
           "superseded"
         ],
         "type": "string"
+      },
+      "PricingSettingsDto": {
+        "description": "The response of the temporary `GET /settings` (D-573): the tenant settings the Settings Service\nanswers, in the shape the door had while pricing stored them.",
+        "properties": {
+          "currencies": {
+            "description": "The currencies a new book may take; empty means any (D-438).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "default_gl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_tax_category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_timing": {
+            "$ref": "#/components/schemas/PricingBillingTiming"
+          },
+          "invoice_line_templates": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "One template per SKU type; a type without a template is absent.",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "updated_at": {
+            "description": "Always null: the Settings Service's own record of a setting says when it was changed. Null\ndoes not mean that nothing was changed.",
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_by": {
+            "description": "Always null: the Settings Service's own record of a setting says who changed it.",
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_by_name": {
+            "description": "Always null, as `updated_by` is.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "Always 0: the settings have no common version, and no write takes one here.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "default_timing",
+          "invoice_line_templates",
+          "currencies",
+          "version"
+        ],
+        "type": "object"
       },
       "PricingSkuEntryDto": {
         "allOf": [
@@ -31545,6 +31625,124 @@
         "summary": "Resolve a conversion request (child-side)",
         "tags": [
           "Tenant Conversions"
+        ]
+      }
+    },
+    "/account-management/v1/tenants/{tenant_id}/erase": {
+      "post": {
+        "description": "Erase a soft-deleted tenant's name under its account's deletion: AM replaces `name` with the tenant id, then tells the gears that keep a copy of the name to drop it. `status`, `deleted_at` and the retention timer are unchanged. The tenant is still hard-deleted when its retention window ends, but only after every hook has taken `TenantErased` once more; a hook that keeps failing holds the hard delete back, as a failing cleanup hook does for any tenant. Only a `deleted` tenant can be erased (`failed_precondition` otherwise, the root tenant included), and only until its hard delete removes it (`not_found` after that), so an account's deletion erases its tenants within their retention window. A deletion alone never erases. Idempotent: a second call writes nothing and tells the other gears again, so a 503 is retried with the same call. Sub-resource fallback for the AIP-136 colon-method -- same axum/matchit constraint as the `suspend` endpoint.",
+        "operationId": "account_management.erase_tenant",
+        "parameters": [
+          {
+            "description": "Tenant UUID",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TenantDto"
+                }
+              }
+            },
+            "description": "Erased tenant"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "PDP / DB transport failure, or a gear that keeps the name could not drop it yet"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Erase the name of a deleted tenant",
+        "tags": [
+          "Tenants"
         ]
       }
     },
@@ -52608,6 +52806,113 @@
           }
         ],
         "summary": "Resolve a plan revision on a date",
+        "tags": [
+          "Pricing"
+        ]
+      }
+    },
+    "/bss-pricing/v1/settings": {
+      "get": {
+        "description": "Temporary, read-only: it is removed when the console reads the Settings Service itself, so a new client reads the settings there (D-573). Returns the tenant's billing defaults (timing, GL code, tax category), invoice-line templates by SKU type and the currencies a new book may take (empty: any), as the Settings Service answers them now; a setting nobody set answers its declared default. The caller needs config read here and no grant in the Settings Service. version is always 0, and updated_at, updated_by and updated_by_name are always null: who changed a setting, and when, is in the Settings Service. There is no write here: a setting is changed through the Settings Service (D-558). Refusals: 403 without config read; 503 SETTINGS_UNAVAILABLE when the settings cannot be read.",
+        "operationId": "bss_pricing.get_settings",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PricingSettingsDto"
+                }
+              }
+            },
+            "description": "Response"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read the tenant settings (temporary)",
         "tags": [
           "Pricing"
         ]

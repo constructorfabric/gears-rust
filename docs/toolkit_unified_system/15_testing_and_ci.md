@@ -316,12 +316,12 @@ The `e2e.yml` workflow runs:
   PRs that touch the files its `docker-changes` filter lists.
 - **Specialized lanes**: the same workflow also runs the mini-chat E2E suite, the
   RG + AuthZ end-to-end chain tests, the OAGW SQLite suite (`make e2e-oagw-sqlite`), the usage-collector suite, the quota-enforcement suite,
-  the OoP (loopback) suite (`make e2e-oop`) and the event-broker suites (`make e2e-event-broker`,
-  `make e2e-event-broker-pg`).
+  and the OoP (loopback) suite (`make e2e-oop`).
 - **Event-broker process job** (`e2e-event-broker-process`): a separate job that runs the
-  split-process Rust tests (`make test-event-broker-cutover`), the expense-reports example
-  (`make test-event-broker-expense-reports`) and the current-source cutover matrix
-  (`make test-event-broker-cutover-current`).
+  default-build refusal test (`make test-event-broker-cutover`), the expense-reports example in pytest
+  (`make e2e-event-broker-expense-reports-processes`) and the current-source cutover matrix
+  (`make test-event-broker-cutover-current`). It also runs the event-broker suites
+  (`make e2e-event-broker`, `make e2e-event-broker-pg`).
 
 The `tr-authz` lane is ordinary local mode with a full-config profile
 (`testing/e2e/suites/resource_group/e2e.yaml`, profile `tr-authz`, applied over
@@ -508,9 +508,9 @@ PR opened / updated
   ├── clusterfuzzlite.yml — fuzzing (PRs to main/develop matching its path filter, 6.1)
   └── e2e.yml (PRs to main only)
         ├── e2e           — full E2E suite (local mode), plus mini-chat, TR/AuthZ,
-        │                   OAGW SQLite, usage-collector, quota-enforcement, OoP and event-broker lanes
+        │                   OAGW SQLite, usage-collector, quota-enforcement and OoP lanes (event-broker suites: e2e-event-broker-process)
         ├── e2e-docker    — make e2e-docker-smoke (PRs touching the Docker lane)
-        └── e2e-event-broker-process — event-broker split-process and cutover tests
+        └── e2e-event-broker-process - event-broker cutover and expense-reports tests
 
 Additional quality workflows
   ├── codeql.yml          — security and quality code scanning

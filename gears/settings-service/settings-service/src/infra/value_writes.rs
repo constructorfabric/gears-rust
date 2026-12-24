@@ -379,7 +379,7 @@ impl WriteCoordinator {
     ///
     /// # Errors
     /// The first gate's refusal, or the commit's rejection; a rejection is also
-    /// published as a durable failure notification.
+    /// published as a best-effort failure notification.
     pub async fn change(
         &self,
         actor: &WriteActor,
@@ -411,9 +411,9 @@ impl WriteCoordinator {
         {
             Ok(gated) => gated,
             Err(err) => {
-                // The target was not resolved: the scope is the one asked
-                // for, or the caller's own.
-                let tenant_id = requested.unwrap_or_else(|| actor.ctx.subject_tenant_id());
+                // The target was not gated: the refusal is attributed to the
+                // tenant asked for only when the caller has authority over it.
+                let tenant_id = self.writer.rejection_tenant(actor, requested).await;
                 self.writer
                     .after_rejection(
                         key.as_str(),
@@ -948,7 +948,7 @@ impl WriteCoordinator {
             let change = match entry {
                 Ok(change) => change,
                 // Refused on the surface: published like a refusal at the gate,
-                // at the scope asked for or the caller's own, so the events
+                // under a tenant the caller has authority over, so the events
                 // alone still tell the whole outcome of the batch.
                 Err(refused) => {
                     results.push(self.refuse_entry(actor, refused, change_set_id).await);
@@ -1014,10 +1014,10 @@ impl WriteCoordinator {
                 },
                 // Refused at the gate: published like any other refusal, so
                 // the events alone tell the whole outcome of the batch. The
-                // target was not resolved, so the scope is the one asked for,
-                // or the caller's own.
+                // target was not gated, so the refusal is attributed to the
+                // tenant asked for only when the caller has authority over it.
                 Err(err) => {
-                    let tenant_id = tenant.unwrap_or_else(|| actor.ctx.subject_tenant_id());
+                    let tenant_id = self.writer.rejection_tenant(actor, tenant).await;
                     self.writer
                         .after_rejection(
                             key.as_str(),
@@ -1083,9 +1083,9 @@ impl WriteCoordinator {
         refused: RefusedEntry,
         change_set_id: Uuid,
     ) -> Result<Committed, DomainError> {
-        let tenant_id = refused
-            .tenant
-            .unwrap_or_else(|| actor.ctx.subject_tenant_id());
+        // The entry never reached a gate: its tenant is only what the request
+        // named.
+        let tenant_id = self.writer.rejection_tenant(actor, refused.tenant).await;
         self.writer
             .after_rejection(
                 &refused.key,
@@ -1405,13 +1405,13 @@ impl WriteCoordinator {
         // refusal anywhere — the source, the target, the copy — is published
         // and counted under it, as a set's refusals are.
         let change_set_id = Uuid::new_v4();
-        // Until the target is gated, a refusal is published at the scope
-        // asked for, or the caller's own.
-        let asked = to.unwrap_or_else(|| actor.ctx.subject_tenant_id());
         // @cpt-begin:cpt-cf-settings-service-flow-value-writes-clone:p1:inst-vw-clone-2
+        // Until the target is gated, a refusal is attributed to the tenant
+        // asked for only when the caller has authority over it.
         let source = match self.writer.target_for(actor, from).await {
             Ok((source, _, _)) => source,
             Err(err) => {
+                let asked = self.writer.rejection_tenant(actor, to).await;
                 return Err(self
                     .clone_rejected(key, asked, actor, err, change_set_id)
                     .await);
@@ -1434,6 +1434,7 @@ impl WriteCoordinator {
         {
             Ok(gated) => gated,
             Err(err) => {
+                let asked = self.writer.rejection_tenant(actor, to).await;
                 return Err(self
                     .clone_rejected(key, asked, actor, err, change_set_id)
                     .await);

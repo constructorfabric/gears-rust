@@ -101,11 +101,15 @@ pub fn emit_tenant_bound(
 }
 
 /// `kind = "tenant.unbound"` — fired on every `deprovision_tenant` success
-/// (including 404/410 "already gone" branches). `already_absent = true` when
-/// the deprovision short-circuited because metadata was `None` (the
-/// `am.system` missing-metadata branch) or the tenant group came back
-/// 404/410. `removed_realm = true` when Created-mode last-tenant teardown
-/// also `DELETE`d the realm.
+/// (including 404/410 "already gone" branches). `already_absent` is about the
+/// tenant's binding, not about any realm: it is `true` when the tenant group
+/// came back 404/410, or when metadata was `None` (the tenant was never
+/// bound) and the missing-metadata branch removed nothing, whether it found
+/// no realm of the tenant's or kept one (a foreign realm, or one another
+/// tenant is bound to; a WARN names that realm). `removed_realm = true` when
+/// the deprovision `DELETE`d the realm: Created-mode last-tenant teardown, or
+/// the missing-metadata branch removing the realm a failed create left
+/// behind.
 pub fn emit_tenant_unbound(
     actor: &SecurityContext,
     tenant_id: Uuid,
@@ -186,6 +190,33 @@ pub fn emit_realm_created(actor: &SecurityContext, tenant_id: Uuid, realm_name: 
         realm_name,
         realm_binding = "created",
         "realm created"
+    );
+}
+
+/// `kind = "realm.name_erased"` — emitted when the plugin handled
+/// `TenantErased`: `realm_updated` is `true` when it replaced the display
+/// name of the tenant's created realm with the tenant id, `false` when no
+/// realm of the tenant held the name (absent, or not created for it). The
+/// former name is never recorded.
+pub fn emit_realm_name_erased(
+    actor: &SecurityContext,
+    tenant_id: Uuid,
+    realm_name: &str,
+    realm_updated: bool,
+) {
+    let (actor_subject_id, actor_subject_type, actor_subject_type_raw, actor_tenant_id) =
+        common_fields(actor);
+    tracing::info!(
+        target: "keycloak_idp_plugin.events",
+        kind = "realm.name_erased",
+        %actor_subject_id,
+        actor_subject_type,
+        actor_subject_type_raw,
+        %actor_tenant_id,
+        %tenant_id,
+        realm_name,
+        realm_updated,
+        "realm name erased"
     );
 }
 
