@@ -154,7 +154,8 @@ pub use db::{
 };
 
 // Transaction configuration (no SeaORM types leaked)
-pub use tx_config::{TxAccessMode, TxConfig, TxIsolationLevel};
+pub use db::TransactionConfig;
+pub use tx_config::{NoRetry, RetryPolicy, TxAccessMode, TxConfig, TxIsolationLevel};
 
 // Select operations
 pub use select::{

@@ -7139,11 +7139,14 @@ pub(super) async fn run_tx_exit(
             .await
         }
         TxExit::WithRetry => db
-            .transaction_with_retry(crate::secure::TxConfig::default(), async |tx| {
-                tx_exit_body(tx, outbox, partition, commit)
-                    .await
-                    .map_err(crate::DbError::Other)
-            })
+            .transaction_with_config(
+                crate::secure::TxConfig::default().with_retry(),
+                async |tx| {
+                    tx_exit_body(tx, outbox, partition, commit)
+                        .await
+                        .map_err(crate::DbError::Other)
+                },
+            )
             .await
             .map_err(Into::into),
         TxExit::TransactionWithConfig => {
@@ -7170,11 +7173,14 @@ pub(super) async fn run_tx_exit_commit_fail(
             .await
         }
         TxExit::WithRetry => db
-            .transaction_with_retry(crate::secure::TxConfig::default(), async |tx| {
-                tx_exit_commit_fail_body(tx, outbox)
-                    .await
-                    .map_err(crate::DbError::Other)
-            })
+            .transaction_with_config(
+                crate::secure::TxConfig::default().with_retry(),
+                async |tx| {
+                    tx_exit_commit_fail_body(tx, outbox)
+                        .await
+                        .map_err(crate::DbError::Other)
+                },
+            )
             .await
             .map_err(Into::into),
         TxExit::TransactionWithConfig => {
@@ -7683,7 +7689,7 @@ impl From<crate::DbError> for RetryError {
     }
 }
 
-/// Under `transaction_with_retry`, only the wakes of the attempt that commits
+/// Under the retry loop, only the wakes of the attempt that commits
 /// fire: attempt 1 enqueues into one partition and fails with a constructed
 /// `SQLite` BUSY error, attempt 2 enqueues into another and commits.
 #[tokio::test]
@@ -7696,31 +7702,34 @@ async fn a_retried_attempt_fires_only_the_wakes_of_the_attempt_that_commits() {
     let attempts = Arc::new(AtomicU32::new(0));
     let outbox = Arc::clone(&t.outbox);
     let result: Result<crate::outbox::Wake, RetryError> = db
-        .transaction_with_retry(crate::secure::TxConfig::default(), async |tx| {
-            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-            let partition = match attempt {
-                0 => 0,
-                _ => 1,
-            };
-            let attempt_wake = outbox
-                .enqueue(tx, commit_wake_record(partition))
-                .await
-                .map_err(|e| RetryError::Db(crate::DbError::Other(anyhow::anyhow!("{e}"))))?;
-            if attempt == 0 {
-                // Attempt 1's wake is dropped with its collector when the
-                // attempt fails and is retried.
-                drop(attempt_wake);
-                Err(RetryError::Retryable(sea_orm::DbErr::Exec(
-                    sea_orm::RuntimeErr::Internal(
-                        "Execution Error: error returned from database: \
+        .transaction_with_config(
+            crate::secure::TxConfig::default().with_retry(),
+            async |tx| {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                let partition = match attempt {
+                    0 => 0,
+                    _ => 1,
+                };
+                let attempt_wake = outbox
+                    .enqueue(tx, commit_wake_record(partition))
+                    .await
+                    .map_err(|e| RetryError::Db(crate::DbError::Other(anyhow::anyhow!("{e}"))))?;
+                if attempt == 0 {
+                    // Attempt 1's wake is dropped with its collector when the
+                    // attempt fails and is retried.
+                    drop(attempt_wake);
+                    Err(RetryError::Retryable(sea_orm::DbErr::Exec(
+                        sea_orm::RuntimeErr::Internal(
+                            "Execution Error: error returned from database: \
                                  (code: 5) database is locked"
-                            .to_owned(),
-                    ),
-                )))
-            } else {
-                Ok(attempt_wake)
-            }
-        })
+                                .to_owned(),
+                        ),
+                    )))
+                } else {
+                    Ok(attempt_wake)
+                }
+            },
+        )
         .await;
     let committed_wake = result.expect("attempt 2 commits");
     assert_eq!(

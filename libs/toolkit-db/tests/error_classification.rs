@@ -527,7 +527,7 @@ async fn sqlite_busy_is_classified_as_retryable_contention() -> Result<()> {
 /// abort *either* side once it sees the conflict — not necessarily "whichever
 /// commits second" — so this races both transactions and asserts on whichever
 /// one actually failed, rather than assuming which one it will be. This is the
-/// exact condition `Db::transaction_with_retry` absorbs, and it only works
+/// exact condition `TxConfig::with_retry` absorbs, and it only works
 /// because that retry helper asks `is_retryable_contention`.
 #[cfg(feature = "pg")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -553,6 +553,7 @@ async fn pg_serialization_failure_is_classified_as_retryable_contention() -> Res
     let serializable = || toolkit_db::secure::TxConfig {
         isolation: Some(toolkit_db::secure::TxIsolationLevel::Serializable),
         access_mode: None,
+        ..toolkit_db::secure::TxConfig::default()
     };
 
     let (a_read_tx, a_read_rx) = oneshot::channel::<()>();

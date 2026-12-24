@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 
-use crate::secure::{DbConn, DbTx, ScopeError, TxConfig};
+use crate::secure::{DbConn, DbTx, ScopeError, TransactionConfig};
 use crate::{Db, DbError};
 
 /// Thin, reusable DB entrypoint for application services.
@@ -75,53 +75,27 @@ where
         self.db.transaction(f).await
     }
 
-    /// Execute a closure inside a database transaction with custom configuration.
+    /// Set isolation, access mode and optional retries via [`crate::secure::TxConfig`].
+    /// [`crate::secure::TxConfig::with_retry`] requires a `Copy` closure and [`HasRetrySource`].
+    /// Borrow shared inputs and keep external effects outside a replayable body.
     ///
-    /// This variant allows specifying isolation level and access mode via [`TxConfig`].
-    /// Use this for operations requiring stronger isolation guarantees (e.g.,
-    /// `SERIALIZABLE` for hierarchy mutations).
+    /// # Cancellation
+    ///
+    /// This operation is not cancel-safe. See [`Db::transaction_with_config`].
     ///
     /// # Errors
     ///
-    /// Returns `E` if:
-    /// - starting the transaction fails (mapped from `DbError`)
-    /// - the closure returns an error
-    /// - commit fails (mapped from `DbError`)
-    pub async fn transaction_with_config<T, F>(&self, tx_config: TxConfig, f: F) -> Result<T, E>
+    /// Returns the last domain or database error.
+    pub fn transaction_with_config<T, F>(
+        &self,
+        config: impl TransactionConfig<F, T, E>,
+        body: F,
+    ) -> impl Future<Output = Result<T, E>>
     where
         T: Send + 'static,
         F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Send,
     {
-        self.db.transaction_with_config(tx_config, f).await
-    }
-
-    /// Retry an async transaction on contention, using [`Db::transaction_with_retry`]'s policy.
-    ///
-    /// Pass an `async |tx| { ... }` closure that borrows its inputs. Each attempt
-    /// copies the references and receives a fresh transaction. The domain
-    /// error selects which failures to classify via [`HasRetrySource`].
-    /// Keep external side effects outside the body so it is safe to replay.
-    ///
-    /// # Cancellation
-    ///
-    /// NOT cancel-safe.
-    /// Each attempt has the cancellation behavior of [`Self::transaction`].
-    /// Dropping the future during backoff stops retries with no attempt in flight.
-    ///
-    /// # Errors
-    ///
-    /// Returns the last domain or database error if the transaction fails.
-    pub fn transaction_with_retry<T, F>(
-        &self,
-        tx_config: TxConfig,
-        body: F,
-    ) -> impl Future<Output = Result<T, E>>
-    where
-        E: HasRetrySource,
-        T: Send + 'static,
-        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Copy + Send,
-    {
-        self.db.transaction_with_retry(tx_config, body)
+        self.db.transaction_with_config(config, body)
     }
 }
 
@@ -141,7 +115,7 @@ impl<'a> From<&'a sea_orm::DbErr> for RetrySource<'a> {
     }
 }
 
-/// Identify database errors for [`DBProvider::transaction_with_retry`].
+/// Identify database errors for [`crate::secure::TxConfig::with_retry`].
 pub trait HasRetrySource: From<DbError> {
     /// Return `Some` to let the backend classify contention, or `None` to stop retries.
     /// Begin and commit errors arrive via `From<DbError>`. Delegate to the wrapped

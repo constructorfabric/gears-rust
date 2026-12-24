@@ -8,7 +8,7 @@ For security-scoped database access (`AccessScope`, `.secure().scope_with(..)`, 
 
 - **Rule**: No plain SQL in handlers/services/repos. Raw SQL is allowed only in migration infrastructure.
 - **Rule**: Repository methods accept `runner: &impl DBRunner`, so they run on a connection or inside a transaction.
-- **Rule**: Run transactional work through `DBProvider::transaction` (or `transaction_with_config`); use `DBProvider::transaction_with_retry` when the transaction can hit serialization or lock contention.
+- **Rule**: Run transactional work through `DBProvider::transaction` (or `transaction_with_config`); enable `TxConfig::with_retry` when the transaction can hit serialization or lock contention.
 - **Rule**: Each gear gets its own isolated migration history table.
 - **Rule**: CTEs go through `with_ctes()` / `cte()` / `recursive_cte()`. A raw `WITH`
   string — recursive or not — is forbidden in gear code, as is reaching a raw-SQL sink
@@ -100,12 +100,14 @@ Use `transaction_with_config(config, body)` for explicit isolation and access mo
 
 ### Retrying on contention
 
-Both `DBProvider` and `Db` accept `transaction_with_retry(config, body)`. Each attempt runs in a fresh transaction. Borrow inputs so the closure implements `Copy`. The retry loop copies the references. Keep external effects outside the closure ([R1](14_db_behavior_testing.md#r1-a-retried-closure-is-safe-to-run-again)).
+Both `DBProvider` and `Db` accept `transaction_with_config(config, body)`. A plain `TxConfig` runs once and permits a closure that consumes owned inputs. Calling `.with_retry()` or `.with_max_attempts(n)` changes the type from `TxConfig<NoRetry>` to `TxConfig<RetryPolicy>`. Only the latter requires a `Copy` closure and an error implementing `HasRetrySource`.
+
+Each attempt runs in a fresh transaction. Borrow inputs so the closure implements `Copy`. The retry loop copies the references. Keep external effects outside the closure ([R1](14_db_behavior_testing.md#r1-a-retried-closure-is-safe-to-run-again)).
 
 This excerpt from [file-storage](../../gears/file-storage/file-storage/src/infra/storage/store/metadata.rs) shows the version check and audit write in the same transaction.
 
 ```rust
-self.db.transaction_with_retry(TxConfig::default(), async |tx| {
+self.db.transaction_with_config(TxConfig::default().with_retry(), async |tx| {
     let bumped = self.repos.files
         .touch_meta(tx, scope, file_id, expected_meta_version, now).await?;
     if !bumped {
@@ -117,7 +119,7 @@ self.db.transaction_with_retry(TxConfig::default(), async |tx| {
 }).await
 ```
 
-Implement [`HasRetrySource`](../../libs/toolkit-db/src/db_provider.rs) once on the [domain error](../../gears/file-storage/file-storage/src/domain/error_convert.rs). Return a borrowed `RetrySource` for driver errors and `None` to stop immediately. The backend classifier decides whether a failure warrants another attempt ([R2](14_db_behavior_testing.md#r2-the-retry-can-fire)). The default limit is `DEFAULT_TX_RETRY_ATTEMPTS`. `Db::transaction_with_retry_max` accepts an explicit attempt budget including the first attempt.
+Implement [`HasRetrySource`](../../libs/toolkit-db/src/db_provider.rs) once on the [domain error](../../gears/file-storage/file-storage/src/domain/error_convert.rs). Return a borrowed `RetrySource` for driver errors and `None` to stop immediately. The backend classifier decides whether a failure warrants another attempt ([R2](14_db_behavior_testing.md#r2-the-retry-can-fire)). The default limit is `DEFAULT_TX_RETRY_ATTEMPTS`. `TxConfig::serializable().with_max_attempts(5)` allows five attempts including the first one. Zero is treated as one.
 
 ### SQLite: `transaction_mode`
 
@@ -248,7 +250,7 @@ Raw SQL is **allowed only in migration infrastructure** (migration runner + migr
 ## Quick checklist
 
 - [ ] Use `runner: &impl DBRunner` in repository method signatures.
-- [ ] Use `DBProvider::transaction` for multi-step mutations, and `Db::transaction_with_retry` where contention is expected.
+- [ ] Use `DBProvider::transaction` for multi-step mutations, and `TxConfig::with_retry` where contention is expected.
 - [ ] Use raw SQL only in migration infrastructure (migration runner + migration
       definitions) — including raw `WITH`.
 - [ ] Build CTEs with `with_ctes()`/`cte()`/`recursive_cte()`, and reference them with

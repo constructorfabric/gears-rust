@@ -79,7 +79,7 @@ impl Store {
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_retry(TxConfig::default(), async |tx| {
+            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
                 let removed = self.repos.files.delete(tx, scope, file_id).await?;
                 if removed {
                     self.repos.audit.insert(tx, &audit).await?;
@@ -103,54 +103,19 @@ impl Store {
         now: OffsetDateTime,
         audit: AuditEntry,
     ) -> Result<(), DomainError> {
-        let file = File {
-            file_id,
-            tenant_id,
-            owner_kind: new.owner_kind,
-            owner_id: new.owner_id,
-            name: new.name.clone(),
-            gts_file_type: new.gts_file_type.clone(),
-            content_id: None,
-            meta_version: 0,
-            created_at: now,
-            last_modified_at: now,
-        };
-        let pending = pending_version(
+        self.create_file_with_pending_version_and_event(
+            new,
             file_id,
             version_id,
-            &new.mime_type,
+            tenant_id,
             backend_id,
             backend_path,
             now,
-        );
-
-        self.db
-            .transaction_with_retry(TxConfig::default(), async |tx| {
-                self.repos
-                    .files
-                    .create(tx, &AccessScope::allow_all(), &file)
-                    .await?;
-                self.repos
-                    .versions
-                    .insert(tx, &AccessScope::allow_all(), &pending)
-                    .await?;
-                for entry in &new.custom_metadata {
-                    self.repos
-                        .metadata
-                        .upsert(
-                            tx,
-                            &AccessScope::allow_all(),
-                            file_id,
-                            &entry.key,
-                            &entry.value,
-                            now,
-                        )
-                        .await?;
-                }
-                self.repos.audit.insert(tx, &audit).await?;
-                Ok(())
-            })
-            .await
+            audit,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Delete a file row (FK cascade removes versions and custom metadata), optionally
@@ -164,7 +129,7 @@ impl Store {
         event: Option<FileEvent>,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_retry(TxConfig::default(), async |tx| {
+            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
                 let removed = self.repos.files.delete(tx, scope, file_id).await?;
                 if removed {
                     self.repos.audit.insert(tx, &audit).await?;
@@ -190,7 +155,7 @@ impl Store {
         event: Option<FileEvent>,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_retry(TxConfig::default(), async |tx| {
+            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
                 let scope = AccessScope::allow_all();
                 // Re-check the orphan guard inside the transaction, not on the
                 // caller's earlier snapshot.
@@ -236,18 +201,6 @@ impl Store {
         event: Option<FileEvent>,
         idempotency: Option<IdempotencyInsert>,
     ) -> Result<(), DomainError> {
-        let file = File {
-            file_id,
-            tenant_id,
-            owner_kind: new.owner_kind,
-            owner_id: new.owner_id,
-            name: new.name.clone(),
-            gts_file_type: new.gts_file_type.clone(),
-            content_id: None,
-            meta_version: 0,
-            created_at: now,
-            last_modified_at: now,
-        };
         let pending = pending_version(
             file_id,
             version_id,
@@ -258,10 +211,10 @@ impl Store {
         );
 
         self.db
-            .transaction_with_retry(TxConfig::default(), async |tx| {
+            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
                 self.repos
                     .files
-                    .create(tx, &AccessScope::allow_all(), &file)
+                    .create_new(tx, &AccessScope::allow_all(), new, file_id, tenant_id, now)
                     .await?;
                 self.repos
                     .versions

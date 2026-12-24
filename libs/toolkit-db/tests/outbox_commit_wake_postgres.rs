@@ -576,11 +576,14 @@ async fn run_tx_exit_commit_fail(
             .await
         }
         TxExit::WithRetry => db
-            .transaction_with_retry(toolkit_db::secure::TxConfig::default(), async |tx| {
-                tx_exit_commit_fail_body(tx, outbox, payload)
-                    .await
-                    .map_err(toolkit_db::DbError::Other)
-            })
+            .transaction_with_config(
+                toolkit_db::secure::TxConfig::default().with_retry(),
+                async |tx| {
+                    tx_exit_commit_fail_body(tx, outbox, payload)
+                        .await
+                        .map_err(toolkit_db::DbError::Other)
+                },
+            )
             .await
             .map_err(Into::into),
         TxExit::TransactionWithConfig => {
@@ -752,7 +755,7 @@ fn pg_serialization_failure() -> sea_orm::DbErr {
     ))
 }
 
-/// Under `transaction_with_retry`, only the wakes of the attempt that commits
+/// Under the retry loop, only the wakes of the attempt that commits
 /// fire: attempt 1 enqueues into one partition and fails with a constructed
 /// SQLSTATE `40001` error, attempt 2 enqueues into another and commits.
 #[tokio::test]
@@ -769,7 +772,7 @@ async fn a_retried_attempt_fires_only_the_wakes_of_the_attempt_that_commits() ->
 
     let attempts = Arc::new(AtomicU32::new(0));
     let result: Result<Wake, RetryError> = db
-        .transaction_with_retry(TxConfig::default(), async |tx| {
+        .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
             let attempt = attempts.fetch_add(1, Ordering::SeqCst);
             let (partition, payload) = match attempt {
                 0 => (0, PAYLOAD_RETRY_ATTEMPT_1),

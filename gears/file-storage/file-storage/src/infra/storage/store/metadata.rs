@@ -39,7 +39,7 @@ impl Store {
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_retry(TxConfig::default(), async |tx| {
+            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
                 let bumped = self
                     .repos
                     .files

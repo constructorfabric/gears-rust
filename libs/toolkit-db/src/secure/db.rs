@@ -31,11 +31,11 @@ use std::{
 use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
 use super::runner::SeaOrmRunner;
-use super::tx_config::{TxConfig, TxIsolationLevel};
+use super::tx_config::{NoRetry, RetryPolicy, TxConfig, TxIsolationLevel};
 use crate::outbox::OnCommit;
 use crate::{DbError, DbHandle};
 
-/// Default attempt budget for [`Db::transaction_with_retry`].
+/// Default attempt budget for [`TxConfig::with_retry`].
 ///
 /// Three attempts is the canonical "small bounded retry" used across
 /// CF/Gears that wrap writes in retry-aware transactions
@@ -83,7 +83,7 @@ const RETRY_BACKOFF_MAX: Duration = Duration::from_millis(100);
 ///
 /// # Why back off at all
 ///
-/// Before this, [`Db::transaction_with_retry_max`] looped straight back to
+/// Previously a failed attempt went straight back to
 /// `BEGIN` on a retryable contention error, with no delay whatsoever. Two
 /// transactions that collide once (e.g. both inserting a first row under
 /// the same predicate lock) restart at essentially the same instant; with
@@ -150,7 +150,7 @@ fn retry_backoff_delay(next_attempt: u32) -> Duration {
 
 /// Where inside a transaction attempt an error originated.
 ///
-/// Exists only so [`Db::transaction_with_retry_max`]'s give-up diagnostics
+/// Exists only so the retry loop's give-up diagnostics
 /// can answer "did this fail inside the transactional work, or at commit?"
 /// -- the two are indistinguishable from the returned error type `E` alone,
 /// since both surface as a plain `Err(e)` to the caller.
@@ -564,20 +564,29 @@ impl Db {
             .await
     }
 
-    /// Run [`Self::transaction`] with a specific isolation level and access mode.
+    /// Execute once by default, or retry on contention with [`TxConfig::with_retry`].
+    /// Only retryable configurations require a `Copy` closure and [`crate::HasRetrySource`].
+    /// Each attempt has a fresh transaction. Keep external effects outside the closure.
+    ///
+    /// # Cancellation
+    ///
+    /// This operation is not cancel-safe. Dropping the future during commit can
+    /// leave the outcome unknown. Dropping it during backoff stops further attempts.
     ///
     /// # Errors
     ///
-    /// Returns the closure error or a begin or commit failure mapped into `E`.
-    pub async fn transaction_with_config<F, T, E>(&self, config: TxConfig, body: F) -> Result<T, E>
+    /// Returns the last closure, begin or commit error.
+    pub fn transaction_with_config<F, T, E>(
+        &self,
+        config: impl TransactionConfig<F, T, E>,
+        body: F,
+    ) -> impl Future<Output = Result<T, E>>
     where
         F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Send,
         T: Send + 'static,
         E: From<DbError> + Send + 'static,
     {
-        self.run_transaction(config, body)
-            .await
-            .map_err(|(error, _)| error)
+        config.execute(self, body)
     }
 
     /// Keep the failure phase for retry diagnostics.
@@ -588,7 +597,7 @@ impl Db {
         T: Send + 'static,
     {
         let txn = self
-            .begin_tx_with_config(tx_config.clone())
+            .begin_tx_with_config(tx_config)
             .await
             .map_err(DbError::from)
             .map_err(E::from)
@@ -618,98 +627,7 @@ impl Db {
         }
     }
 
-    /// Execute a closure inside a transaction with bounded retries on transient
-    /// lock-contention failures.
-    ///
-    /// Retry detection is delegated to [`crate::contention::is_retryable_contention`],
-    /// which is backend-aware (`PostgreSQL` serialization failure / deadlock,
-    /// `MySQL`/`InnoDB` deadlock, `SQLite` `BUSY` / `BUSY_SNAPSHOT`). The domain error implements
-    /// [`crate::HasRetrySource`] to expose the underlying driver error.
-    ///
-    /// Uses [`DEFAULT_TX_RETRY_ATTEMPTS`] as the attempt budget. Use
-    /// [`Self::transaction_with_retry_max`] if you need to override the budget
-    /// (typically only in tests).
-    ///
-    /// # Parameters
-    ///
-    /// - `tx_config`: Transaction configuration (isolation level + access
-    ///   mode). The helper itself is isolation-agnostic — pick whichever
-    ///   level the operation needs:
-    ///   - [`TxConfig::default()`] — engine default. Right for retry on
-    ///     `SQLite` (BUSY) or `MySQL`/`InnoDB` (deadlocks happen at any
-    ///     isolation level), or for `PostgreSQL` work that doesn't need
-    ///     stronger guarantees than `READ COMMITTED`.
-    ///   - [`TxConfig::serializable()`] — full `SERIALIZABLE`. Right when
-    ///     the body relies on predicate-level invariants (closure-table
-    ///     mutations, hierarchy or uniqueness checks across rows that
-    ///     concurrent writers could insert), so that conflicting reads
-    ///     surface as `40001` and get retried by this helper.
-    ///   - Custom `TxConfig` (e.g. `RepeatableRead` + `ReadOnly`) for
-    ///     reporting paths that want repeatable snapshots without paying
-    ///     the cost of `SERIALIZABLE`.
-    ///
-    /// Borrow shared inputs so that the closure is `Copy` and can be replayed.
-    /// - `body`: The transactional work. Called with a fresh `&DbTx` per
-    ///   attempt. Each retry runs in a brand-new transaction, so the
-    ///   closure must be idempotent across attempts (any in-memory state
-    ///   mutated by an earlier attempt must be reset by the closure
-    ///   itself before re-running).
-    ///
-    /// # Behaviour
-    ///
-    /// 1. Begin a transaction with the given `tx_config` and invoke `body`.
-    /// 2. On `Ok`, commit and return.
-    /// 3. On `Err(e)`:
-    ///    - if `e.retry_source()` yields a `DbErr` that
-    ///      [`crate::contention::is_retryable_contention`] flags as
-    ///      retryable for the active backend, and attempts remain, log at
-    ///      `WARN`, wait a small jittered backoff (see
-    ///      `retry_backoff_delay`), and retry;
-    ///    - otherwise, return the error.
-    ///
-    /// On exhausting all attempts the **last** error is returned. The
-    /// backoff only ever runs between a failed attempt and the next retry —
-    /// the success path (first-try or otherwise) never waits.
-    ///
-    /// # Errors
-    ///
-    /// Returns `E` if the transaction fails (after retries) or if any
-    /// infrastructure error mapped from `DbError` occurs.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let result: Result<MyType, MyError> = db
-    ///     .transaction_with_retry(
-    ///         TxConfig::serializable(),
-    ///         async |tx| {
-    ///             repo.do_atomic_work(tx).await?;
-    ///             Ok(MyType::default())
-    ///         },
-    ///     )
-    ///     .await;
-    /// ```
-    pub fn transaction_with_retry<T, E, F>(
-        &self,
-        tx_config: TxConfig,
-        body: F,
-    ) -> impl Future<Output = Result<T, E>>
-    where
-        E: crate::HasRetrySource + Send + 'static,
-        T: Send + 'static,
-        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Copy + Send,
-    {
-        self.transaction_with_retry_max(tx_config, DEFAULT_TX_RETRY_ATTEMPTS, body)
-    }
-
-    /// Like [`Self::transaction_with_retry`] but with an explicit attempt
-    /// budget. See that method for behaviour and parameter semantics.
-    ///
-    /// `max_attempts` includes the first try (so `1` disables retries). Values
-    /// below `1` are clamped to `1`. Production code should call the default
-    /// variant instead of hard-coding a number here; this method exists mainly
-    /// for tests and for the rare case where a service has a justified reason
-    /// to deviate from the workspace-wide default.
+    /// Retry with a fresh transaction and commit collector on each attempt.
     ///
     /// # Give-up diagnostics
     ///
@@ -736,7 +654,7 @@ impl Db {
     ///
     /// Returns `E` if the transaction fails (after retries) or if any
     /// infrastructure error mapped from `DbError` occurs.
-    pub async fn transaction_with_retry_max<T, E, F>(
+    async fn retry_transaction<T, E, F>(
         &self,
         tx_config: TxConfig,
         max_attempts: u32,
@@ -747,12 +665,12 @@ impl Db {
         T: Send + 'static,
         F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Copy + Send,
     {
-        let max = max_attempts.max(1);
+        let max = max_attempts;
         let backend = self.backend();
         let mut attempt: u32 = 1;
 
         loop {
-            let result = self.run_transaction(tx_config.clone(), body).await;
+            let result = self.run_transaction(tx_config, body).await;
 
             match result {
                 Ok(value) => return Ok(value),
@@ -859,6 +777,56 @@ impl Db {
             DbBackend::Sqlite => "sqlite",
             _ => "unknown",
         }
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::TxConfig {}
+    impl Sealed for super::TxConfig<super::RetryPolicy> {}
+}
+
+/// The supported [`TxConfig`] states for a particular transaction body and error.
+/// The compiler selects the implementation from the configuration.
+#[diagnostic::on_unimplemented(
+    note = "Retries require a Copy closure and an error implementing HasRetrySource. Borrow shared inputs or use a one-shot TxConfig."
+)]
+pub trait TransactionConfig<F, T, E>: sealed::Sealed {
+    #[doc(hidden)]
+    fn execute(self, db: &Db, body: F) -> impl Future<Output = Result<T, E>>;
+}
+
+impl<F, T, E> TransactionConfig<F, T, E> for TxConfig
+where
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Send,
+    T: Send + 'static,
+    E: From<DbError> + Send + 'static,
+{
+    async fn execute(self, db: &Db, body: F) -> Result<T, E> {
+        db.run_transaction(self, body)
+            .await
+            .map_err(|(error, _)| error)
+    }
+}
+
+impl<F, T, E> TransactionConfig<F, T, E> for TxConfig<RetryPolicy>
+where
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Copy + Send,
+    T: Send + 'static,
+    E: crate::HasRetrySource + Send + 'static,
+{
+    fn execute(self, db: &Db, body: F) -> impl Future<Output = Result<T, E>> {
+        let TxConfig {
+            isolation,
+            access_mode,
+            retry,
+        } = self;
+        let config = TxConfig {
+            isolation,
+            access_mode,
+            retry: NoRetry,
+        };
+        db.retry_transaction(config, retry.max_attempts, body)
     }
 }
 

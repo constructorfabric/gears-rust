@@ -68,7 +68,7 @@ present; "None." is written only where a rule really costs nothing. `rec` is the
 ### Transactions and retries
 
 #### R1. A retried closure is safe to run again
-- **Rule.** Everything inside a closure passed to `transaction_with_retry` either rolls back with the transaction or is
+- **Rule.** Everything inside a transaction with retries enabled either rolls back with the transaction or is
   idempotent: no external call, no direct publish, no change to state outside the closure.
 - **Why.** The closure re-runs on PostgreSQL `40001`/`40P01`, MySQL deadlocks and lock wait timeouts, and SQLite
   `SQLITE_BUSY`; anything outside the transaction repeats.
@@ -104,7 +104,7 @@ present; "None." is written only where a rule really costs nothing. `rec` is the
 - **Cost.** Sorting the keys before the loop.
 - **How to find it.** A loop of `update`/`delete`/locking `select` inside a transaction over an unsorted collection.
 - **How to test it.** A looped PostgreSQL barrier test running two opposite-order inputs without retry
-  (`transaction_with_retry_max` with `max_attempts` 1, or a plain transaction, so a `40P01` surfaces) and asserting
+  (`TxConfig::serializable().with_max_attempts(1)`, or a plain transaction, so a `40P01` surfaces) and asserting
   both complete.
 
 ### Queries
@@ -151,7 +151,7 @@ present; "None." is written only where a rule really costs nothing. `rec` is the
 #### R6. Unique and FK violations are recognized by the toolkit helpers
 - **Rule.** Unique and FK violations are recognized with `ScopeError::is_unique_violation()` /
   `is_foreign_key_violation()`, not by matching message text in gear code; contention is left to
-  `transaction_with_retry`. CHECK violations (`23514`) have no helper yet and are outside this rule.
+  the retry policy. CHECK violations (`23514`) have no helper yet and are outside this rule.
 - **Why.** Message text differs per backend and version; the helpers try the structured SQLSTATE (`sql_err()`) first
   and keep their message fallback in one place.
 - **Cost.** None for unique and FK violations.

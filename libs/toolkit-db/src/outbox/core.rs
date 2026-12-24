@@ -371,6 +371,7 @@ impl Outbox {
             .begin_tx_with_config(TxConfig {
                 isolation,
                 access_mode: None,
+                ..TxConfig::default()
             })
             .await?;
         let store = OutboxStore::new(self.statements());

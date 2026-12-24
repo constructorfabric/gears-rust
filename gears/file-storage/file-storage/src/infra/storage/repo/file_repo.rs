@@ -10,7 +10,7 @@ use toolkit_db::secure::{
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use file_storage_sdk::{File, OwnerFilter};
+use file_storage_sdk::{File, NewFile, OwnerFilter};
 
 use crate::domain::error::DomainError;
 use crate::infra::storage::entity::file::{ActiveModel, Column, Entity};
@@ -23,6 +23,32 @@ impl FileRepo {
     #[must_use]
     pub fn new() -> Self {
         Self
+    }
+
+    /// Build the insert directly from the request. Only the ORM row owns the strings.
+    pub(crate) async fn create_new<C: DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        new: &NewFile,
+        file_id: Uuid,
+        tenant_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<(), DomainError> {
+        let row = ActiveModel {
+            file_id: Set(file_id),
+            tenant_id: Set(tenant_id),
+            owner_kind: Set(new.owner_kind.as_str().to_owned()),
+            owner_id: Set(new.owner_id),
+            name: Set(new.name.clone()),
+            gts_file_type: Set(new.gts_file_type.clone()),
+            content_id: Set(None),
+            meta_version: Set(0),
+            created_at: Set(now),
+            last_modified_at: Set(now),
+        };
+        secure_insert::<Entity>(row, scope, conn).await?;
+        Ok(())
     }
 
     /// Insert a brand-new file row (no content bound yet).

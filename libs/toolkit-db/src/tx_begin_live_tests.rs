@@ -213,6 +213,7 @@ async fn drop_a_transaction_in_its_begin(
             TxConfig {
                 isolation: Some(TxIsolationLevel::RepeatableRead),
                 access_mode: Some(TxAccessMode::ReadOnly),
+                ..TxConfig::default()
             },
             noop,
         )
@@ -392,6 +393,7 @@ async fn postgres_a_subscriber_set_for_the_caller_sees_the_begins_statements() {
         TxConfig {
             isolation: Some(TxIsolationLevel::RepeatableRead),
             access_mode: Some(TxAccessMode::ReadOnly),
+            ..TxConfig::default()
         },
         select_one,
     )

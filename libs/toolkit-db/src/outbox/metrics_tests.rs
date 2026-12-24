@@ -3649,17 +3649,20 @@ async fn retried_attempts(db: &TestDb, probe: &Arc<CommitProbe>) {
         .expect("the attempt that commits", true, || async {
             let attempts = Arc::new(AtomicI64::new(0));
             db.db
-                .transaction_with_retry(crate::secure::TxConfig::default(), async |tx| {
-                    let wake = probe.enqueue(tx, 0).await.map_err(crate::DbError::Other)?;
-                    let ids = raw_ids(&wake);
-                    if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
-                        rolled_back.lock().unwrap().extend(ids);
-                        return Err(crate::DbError::Sea(sea_orm::DbErr::Custom(
-                            contention.to_owned(),
-                        )));
-                    }
-                    Ok(ids)
-                })
+                .transaction_with_config(
+                    crate::secure::TxConfig::default().with_retry(),
+                    async |tx| {
+                        let wake = probe.enqueue(tx, 0).await.map_err(crate::DbError::Other)?;
+                        let ids = raw_ids(&wake);
+                        if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                            rolled_back.lock().unwrap().extend(ids);
+                            return Err(crate::DbError::Sea(sea_orm::DbErr::Custom(
+                                contention.to_owned(),
+                            )));
+                        }
+                        Ok(ids)
+                    },
+                )
                 .await
                 .unwrap()
         })
