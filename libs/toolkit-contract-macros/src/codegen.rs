@@ -32,14 +32,20 @@ pub fn generate(model: &ContractModel) -> TokenStream {
 fn has_lazy_client(model: &ContractModel) -> bool {
     let plain_supertraits = model.supertraits.iter().all(|bound| match bound {
         syn::TypeParamBound::Lifetime(_) => true,
-        syn::TypeParamBound::Trait(t) => t
-            .path
-            .segments
-            .last()
-            .is_some_and(|s| s.ident == "Send" || s.ident == "Sync"),
+        syn::TypeParamBound::Trait(t) => is_marker(&t.path),
         _ => false,
     });
     plain_supertraits && model.methods.iter().all(is_forwardable)
+}
+
+/// `Send` or `Sync` of the standard library, and not `other::Send`.
+fn is_marker(path: &syn::Path) -> bool {
+    let path = quote!(#path).to_string().replace(' ', "");
+    let name = ["std::marker::", "core::marker::"]
+        .iter()
+        .find_map(|module| path.trim_start_matches("::").strip_prefix(module))
+        .unwrap_or(&path);
+    name == "Send" || name == "Sync"
 }
 
 /// See [`has_lazy_client`]. A lifetime hidden in a type of the author, as in
@@ -289,6 +295,8 @@ fn generate_lazy_client(model: &ContractModel, support: &TokenStream) -> TokenSt
     let name = &model.trait_name;
     let resolver = quote!(#support::contract::LazyResolver<dyn #name>);
     let resolver_error = quote!(<__R as #resolver>::Error);
+    // Hygienic: a parameter of the contract with this name is another variable.
+    let provider = syn::Ident::new("__provider", proc_macro2::Span::mixed_site());
 
     let mut bounds: Vec<TokenStream> = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -300,12 +308,12 @@ fn generate_lazy_client(model: &ContractModel, support: &TokenStream) -> TokenSt
         let error = &method.error_type;
         // Through the trait, not method syntax on the `Arc`: a contract method
         // named like an `Arc` method still reaches the provider.
-        let call = quote!(<dyn #name as #name>::#m(&*__provider, #(#args),*));
+        let call = quote!(<dyn #name as #name>::#m(&*#provider, #(#args),*));
 
         let mut method_bounds = vec![quote!(#error: ::std::convert::From<#resolver_error>)];
         let body = if sig.asyncness.is_some() {
             quote! {
-                let __provider = <__R as #resolver>::resolve_async(&self.0).await?;
+                let #provider = <__R as #resolver>::resolve_async(&self.0).await?;
                 <__R as #resolver>::call(&self.0, #call).await
             }
         } else if method.kind == MethodKind::ServerStreaming {
@@ -314,7 +322,7 @@ fn generate_lazy_client(model: &ContractModel, support: &TokenStream) -> TokenSt
             method_bounds.push(quote!(__R: #error_stream));
             quote! {
                 match <__R as #resolver>::resolve(&self.0) {
-                    ::std::result::Result::Ok(__provider) => #call,
+                    ::std::result::Result::Ok(#provider) => #call,
                     ::std::result::Result::Err(__err) => {
                         <__R as #error_stream>::error_stream(::std::convert::From::from(__err))
                     }
@@ -322,7 +330,7 @@ fn generate_lazy_client(model: &ContractModel, support: &TokenStream) -> TokenSt
             }
         } else {
             quote! {
-                let __provider = <__R as #resolver>::resolve(&self.0)?;
+                let #provider = <__R as #resolver>::resolve(&self.0)?;
                 #call
             }
         };
@@ -778,6 +786,9 @@ mod lazy_client_tests {
     fn a_contract_the_adapter_cannot_forward_has_no_lazy_client() {
         for item in [
             "trait FooApi: Send + Sync + Debug { async fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync + other::Send { async fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync + other::std::marker::Sync { async fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: Send + Sync<u8> { async fn a(&self) -> Result<(), E>; }",
             "trait FooApi: Send + Sync { async fn a(self: Arc<Self>) -> Result<(), E>; }",
             "trait FooApi: Send + Sync { async fn a(&mut self) -> Result<(), E>; }",
             "trait FooApi: Send + Sync { async fn a(&self) -> Result<(), E> where Self: Sized; }",
@@ -817,6 +828,7 @@ mod lazy_client_tests {
         }
         for item in [
             "trait FooApi: Send + Sync + 'static { async fn a(&self) -> Result<(), E>; }",
+            "trait FooApi: std::marker::Send + ::core::marker::Sync { async fn a(&self) -> Result<(), E>; }",
             "trait FooApi: Send + Sync { async fn a<'a>(&'a self, s: &'a str) -> Result<(), E>; }",
             "trait FooApi: Send + Sync { fn a<'a>(&self, s: &'a str) -> Result<&'a str, E>; }",
             "trait FooApi: Send + Sync { fn a<'a: 'b, 'b>(&'b self, s: &'a str) -> Result<&'a str, E>; }",

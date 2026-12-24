@@ -539,6 +539,57 @@ fn an_explicit_scoped_client_belongs_to_one_consumer_and_scope() {
     assert_eq!(ask(&local[0]), Ok(3));
 }
 
+/// The gear registers its scoped client between the two steps of a first
+/// `bind_scoped`: after it claimed its plan, before it installs the handle.
+#[test]
+fn a_scoped_client_registered_during_the_bind_is_used() {
+    let installer: Installer = |hub, scope, target| {
+        let eu = scope.clone().expect("scoped");
+        hub.register_scoped_remote_proxy::<dyn BillingApi>(eu, client(1))?;
+        install::<dyn BillingApi>(hub, scope, target)
+    };
+    let target = BindingTarget::Local("billing");
+    let hub = planned([BindingPlan {
+        route: Ok((target, installer)),
+        ..plan_of("orders", "billing", target)
+    }]);
+    let handle = hub
+        .for_gear("orders")
+        .bind_scoped::<dyn BillingApi>(&ClientScope::new("eu"))
+        .unwrap();
+    assert_eq!(ask(&handle), Ok(1));
+    // Startup does not ask for the in-process client it replaced.
+    assert!(hub.missing_target(BindingCheck::Registered).is_none());
+}
+
+/// The same with real threads: the scoped client is refused or used.
+#[test]
+fn concurrent_scoped_bind_and_client_agree_on_the_target() {
+    let eu = ClientScope::new("eu");
+    for _ in 0..2000 {
+        let hub = planned([plan_of(
+            "orders",
+            "billing",
+            BindingTarget::Local("billing"),
+        )]);
+        hub.for_gear("billing")
+            .register_scoped::<dyn BillingApi>(eu.clone(), client(2));
+        let orders = hub.for_gear("orders");
+        let start = std::sync::Barrier::new(2);
+        let (handle, registered) = std::thread::scope(|threads| {
+            let bind = threads.spawn(|| {
+                start.wait();
+                orders.bind_scoped::<dyn BillingApi>(&eu).unwrap()
+            });
+            start.wait();
+            let registered =
+                orders.register_scoped_remote_proxy::<dyn BillingApi>(eu.clone(), client(1));
+            (bind.join().unwrap(), registered)
+        });
+        assert_eq!(ask(&handle), Ok(if registered.is_ok() { 1 } else { 2 }));
+    }
+}
+
 /// Consumer wiring creates no scoped proxy, so a remote provider needs an
 /// explicit one, and the unscoped one does not stand in.
 #[test]
@@ -683,6 +734,12 @@ fn a_dropped_client_can_use_the_hub() {
                 hub.register::<str>(Arc::from("dropped"));
                 hub.register_scoped::<str>(ClientScope::new("s"), Arc::from("dropped"));
                 hub.register_remote_proxy::<str>(Arc::from("dropped"));
+                hub.for_gear("orders")
+                    .register_scoped_remote_proxy::<str>(
+                        ClientScope::new("s"),
+                        Arc::from("dropped"),
+                    )
+                    .unwrap();
             }
         }
     }
@@ -694,6 +751,9 @@ fn a_dropped_client_can_use_the_hub() {
         hub.register_with_local(new(), Ok(new()));
         hub.register_scoped(scope.clone(), new());
         hub.register_remote_proxy(new());
+        hub.for_gear("orders")
+            .register_scoped_remote_proxy(scope.clone(), new())
+            .unwrap();
     }
     drop(hub.remove::<UsesHub>());
     drop(hub.remove_scoped::<UsesHub>(&scope));
@@ -814,6 +874,36 @@ async fn a_spent_or_cancelled_deadline_never_starts_the_call() {
         Err("BINDING_CANCELLED".to_owned())
     );
     assert_eq!(provider.calls(), 0);
+}
+
+/// A task without budget left is scheduled again before anything is polled. If
+/// the call ends in between, it was never started.
+#[tokio::test(start_paused = true)]
+async fn a_call_that_ends_before_its_first_poll_was_not_started() {
+    for (cancelled, expected) in [
+        (true, "BINDING_CANCELLED"),
+        (false, "BINDING_DEADLINE_EXCEEDED"),
+    ] {
+        let started = AtomicBool::new(false);
+        let cancel = CancellationToken::new();
+        let operation = async {
+            started.store(true, Ordering::SeqCst);
+            std::future::pending::<Result<(), CanonicalError>>().await
+        };
+        let deadline = Instant::now() + SECOND;
+        let mut call = std::pin::pin!(with_binding_deadline(deadline, cancel.clone(), operation));
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::coop::consume_budget().await;
+        }
+        assert!(futures_util::poll!(call.as_mut()).is_pending());
+        if cancelled {
+            cancel.cancel();
+        } else {
+            tokio::time::advance(SECOND).await;
+        }
+        assert_eq!(reason(&call.await.unwrap_err()), expected);
+        assert!(!started.load(Ordering::SeqCst));
+    }
 }
 
 /// Once a target was handed out the call may have executed, whatever it waits

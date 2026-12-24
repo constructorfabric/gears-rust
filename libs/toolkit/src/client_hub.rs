@@ -255,6 +255,7 @@ struct Plans {
 struct BoundInInit {
     key: BindingKey,
     plan: BindingPlan,
+    /// As planned; see [`Storage::effective_target`].
     target: BindingTarget,
     has_target: fn(&Storage, &BindingKey, BindingTarget) -> bool,
 }
@@ -370,6 +371,16 @@ impl Storage {
         T: ?Sized + Send + Sync + 'static,
     {
         self.target::<T>(key, target).1.is_some()
+    }
+
+    /// The target of a binding planned to `planned`: an explicit scoped client
+    /// of the consumer takes its place. Final only under the lock of `handles`.
+    fn effective_target(&self, key: &BindingKey, planned: BindingTarget) -> BindingTarget {
+        if key.scope.is_some() && self.proxies.read().contains_key(key) {
+            BindingTarget::OwnProxy
+        } else {
+            planned
+        }
     }
 
     fn handle<T>(&self, key: &BindingKey) -> Option<Arc<T>>
@@ -587,19 +598,19 @@ impl ClientHub {
     where
         T: ?Sized + Send + Sync + 'static,
     {
-        self.insert_proxy::<T>(None, client);
+        drop(self.insert_proxy::<T>(None, client));
     }
 
-    fn insert_proxy<T>(&self, scope: Option<ClientScope>, client: Arc<T>)
+    /// Returns the proxy it replaced, to be dropped with no lock held.
+    #[must_use]
+    fn insert_proxy<T>(&self, scope: Option<ClientScope>, client: Arc<T>) -> Option<Boxed>
     where
         T: ?Sized + Send + Sync + 'static,
     {
         let key = self.key::<T>(scope);
         let client: Boxed = Box::new(client);
-        drop(
-            self.storage
-                .update(&self.storage.proxies, |map| map.insert(key, client)),
-        );
+        self.storage
+            .update(&self.storage.proxies, |map| map.insert(key, client))
     }
 
     /// Register this gear's own remote client of `T` in `scope`, for example
@@ -621,13 +632,9 @@ impl ClientHub {
     {
         let owner = self.consumer::<T>()?;
         let key = self.key::<T>(Some(scope.clone()));
-        let bound = self
-            .storage
-            .handles
-            .read()
-            .entries
-            .get(&key)
-            .map(|handle| handle.target);
+        // Held until the client is in, so `install_handle` sees it or is seen.
+        let handles = self.storage.handles.write();
+        let bound = handles.entries.get(&key).map(|handle| handle.target);
         if let Some(target @ BindingTarget::Local(_)) = bound {
             anyhow::bail!(
                 "gear '{owner}' already bound `{}` in scope '{}' to {target}: register the \
@@ -636,7 +643,9 @@ impl ClientHub {
                 scope.as_str(),
             );
         }
-        self.insert_proxy::<T>(Some(scope), client);
+        let replaced = self.insert_proxy::<T>(Some(scope), client);
+        drop(handles);
+        drop(replaced);
         Ok(())
     }
 
@@ -774,9 +783,6 @@ impl ClientHub {
     {
         let name = type_name::<T>();
         let owner = self.owner().unwrap_or_default();
-        // An explicit scoped client takes the place of the planned target.
-        let pinned =
-            key.scope.is_some() && self.storage.has_target::<T>(key, BindingTarget::OwnProxy);
         let (plan, target, install) = {
             let mut plans = self.storage.plans.write();
             match plans.phase {
@@ -807,11 +813,6 @@ impl ClientHub {
             let (target, install) = plan
                 .route
                 .map_err(|refusal| anyhow::anyhow!(plan.refused(refusal)))?;
-            let target = if pinned {
-                BindingTarget::OwnProxy
-            } else {
-                target
-            };
             if plans.phase == Phase::Init {
                 plans.bound.push(BoundInInit {
                     key: key.clone(),
@@ -823,6 +824,7 @@ impl ClientHub {
             }
             (plan, target, install)
         };
+        let target = self.storage.effective_target(key, target);
         anyhow::ensure!(
             self.storage.has_target::<T>(key, target),
             "{} (first bound after application `init`)",
@@ -833,6 +835,10 @@ impl ClientHub {
 
     /// Create the handle of this view's binding, unless it exists with the same
     /// target. `make` wraps the resolver into the contract's lazy client.
+    ///
+    /// The target is `target`, or this gear's own scoped client if it registered
+    /// one by now. [`Self::register_scoped_remote_proxy`] holds the same lock, so
+    /// it does not register one that the binding ignores.
     ///
     /// Refused after shutdown. The phase is read under the lock of the handles,
     /// and [`Self::take_bindings`] changes it before it takes them. So a handle
@@ -853,8 +859,10 @@ impl ClientHub {
             "gear '{owner}' cannot bind `{}`: the runtime shut down",
             type_name::<T>()
         );
+        let key = self.key::<T>(scope);
+        let target = self.storage.effective_target(&key, target);
         let Handles { retired, entries } = &mut *handles;
-        match entries.entry(self.key::<T>(scope)) {
+        match entries.entry(key) {
             Entry::Vacant(slot) => {
                 let binding = LazyBinding::new(&self.storage, retired, slot.key().clone(), target);
                 let client = Box::new(make(binding));
@@ -917,7 +925,10 @@ impl ClientHub {
     pub(crate) fn missing_target(&self, check: BindingCheck) -> Option<MissingTarget> {
         // Copied out: a looked-up client may be dropped here, and its drop code
         // must not run under the lock.
-        let bound = self.storage.plans.read().bound.clone();
+        let mut bound = self.storage.plans.read().bound.clone();
+        for b in &mut bound {
+            b.target = self.storage.effective_target(&b.key, b.target);
+        }
         let missing = bound.iter().find(|b| {
             let wired = b.target == BindingTarget::OwnProxy && b.key.scope.is_none();
             wired == (check == BindingCheck::Wired)

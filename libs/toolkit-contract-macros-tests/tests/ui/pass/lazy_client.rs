@@ -46,6 +46,11 @@ pub trait DemoApi: Send + Sync {
     /// Borrows from an argument, not from the provider.
     fn head<'a>(&self, text: &'a str) -> Result<&'a str, DemoError>;
     async fn tail<'s, 'a>(&'s self, text: &'a str) -> Result<&'a str, DemoError>;
+    /// Arguments named like the variables of the client.
+    fn echo(&self, __provider: u64, __err: u64) -> Result<u64, DemoError>;
+    async fn echo_later(&self, __provider: u64, __err: u64) -> Result<u64, DemoError>;
+    #[streaming]
+    fn echoes(&self, __provider: u64, __err: u64) -> Result<u64, DemoError>;
     /// Shares the provider's lifetime, which the client can shorten.
     fn total<'a>(&'a self, words: &[&'a str], last: Option<&'a str>) -> Result<usize, DemoError>;
     async fn copy<'a>(&'a self, text: Cow<'a, str>, to: &'a mut String) -> Result<(), DemoError>;
@@ -110,6 +115,15 @@ impl DemoApi for Provider {
     async fn copy<'a>(&'a self, text: Cow<'a, str>, to: &'a mut String) -> Result<(), DemoError> {
         to.push_str(&text);
         Ok(())
+    }
+    fn echo(&self, __provider: u64, __err: u64) -> Result<u64, DemoError> {
+        Ok(__provider - __err)
+    }
+    async fn echo_later(&self, __provider: u64, __err: u64) -> Result<u64, DemoError> {
+        Ok(__provider - __err)
+    }
+    fn echoes(&self, __provider: u64, __err: u64) -> Numbers {
+        Box::pin(Once(Some(Ok(__provider - __err))))
     }
     fn print<'a>(&'a self, to: &'a mut dyn Write) -> Result<(), DemoError> {
         to.write_str("now ").map_err(|_| DemoError("write"))
@@ -212,6 +226,9 @@ fn main() {
     assert_eq!(DemoApi::clone(&*client), Ok(2));
     assert_eq!(first(client.ticks(3)), Some(Ok(3)));
     assert_eq!(ready(client.opened(3)).ok().and_then(first), Some(Ok(3)));
+    assert_eq!(client.echo(7, 3), Ok(4));
+    assert_eq!(ready(client.echo_later(7, 3)), Ok(4));
+    assert_eq!(first(client.echoes(7, 3)), Some(Ok(4)));
     let text = String::from("abc");
     assert_eq!(client.head(&text), Ok("a"));
     assert_eq!(ready(client.tail(&text)), Ok("bc"));

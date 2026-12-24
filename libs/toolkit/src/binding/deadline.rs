@@ -14,6 +14,8 @@ const UNKNOWN: u8 = 0;
 const WAITING: u8 = 1;
 /// A lazy client got its target, so the call may have executed. Final.
 const HANDED_OFF: u8 = 2;
+/// The operation was not polled yet, so nothing was called.
+const NOT_STARTED: u8 = 3;
 
 /// How far the operation of one [`with_binding_deadline`] got. A nested scope
 /// reports to the enclosing ones too.
@@ -42,8 +44,43 @@ impl Progress {
         }
     }
 
-    fn is_waiting(&self) -> bool {
-        self.state.load(Ordering::Acquire) == WAITING
+    /// The operation is polled for the first time. The enclosing scopes keep
+    /// their state: theirs started before.
+    fn start(&self) {
+        self.state.store(UNKNOWN, Ordering::Release);
+    }
+
+    /// Why the operation ended at its deadline.
+    fn deadline_passed(&self) -> CanonicalError {
+        match self.state.load(Ordering::Acquire) {
+            NOT_STARTED => unavailable(
+                "BINDING_DEADLINE_EXCEEDED",
+                "The deadline passed before the call started",
+            ),
+            WAITING => unavailable(
+                "BINDING_DEADLINE_EXCEEDED",
+                "The deadline passed while waiting for the service provider",
+            ),
+            _ => unavailable(
+                "CALL_DEADLINE_OUTCOME_UNKNOWN",
+                "The deadline passed during the call; it may have been executed",
+            ),
+        }
+    }
+
+    /// Why the cancelled operation ended.
+    fn cancelled(&self) -> CanonicalError {
+        match self.state.load(Ordering::Acquire) {
+            NOT_STARTED => unavailable("BINDING_CANCELLED", "Cancelled before the call started"),
+            WAITING => unavailable(
+                "BINDING_CANCELLED",
+                "Cancelled while waiting for the service provider",
+            ),
+            _ => unavailable(
+                "CALL_CANCELLED_OUTCOME_UNKNOWN",
+                "Cancelled during the call; it may have been executed",
+            ),
+        }
     }
 }
 
@@ -138,51 +175,32 @@ pub async fn with_binding_deadline<T, E: From<CanonicalError>>(
     let deadline = outer
         .as_ref()
         .map_or(deadline, |outer| outer.deadline.min(deadline));
-    if Instant::now() >= deadline {
-        return Err(E::from(unavailable(
-            "BINDING_DEADLINE_EXCEEDED",
-            "The deadline passed before the call started",
-        )));
-    }
-    if cancel.is_cancelled() {
-        return Err(E::from(unavailable(
-            "BINDING_CANCELLED",
-            "Cancelled before the call started",
-        )));
-    }
     let progress = Arc::new(Progress {
-        state: AtomicU8::new(UNKNOWN),
+        state: AtomicU8::new(NOT_STARTED),
         outer: outer.map(|outer| outer.progress),
     });
+    if Instant::now() >= deadline {
+        return Err(E::from(progress.deadline_passed()));
+    }
+    if cancel.is_cancelled() {
+        return Err(E::from(progress.cancelled()));
+    }
     let scope = Scope {
         deadline,
         progress: Arc::clone(&progress),
     };
     // Pinned here, so an interrupted operation is dropped only after its
     // progress was read.
-    let operation = SCOPE.scope(scope, operation);
+    let operation = SCOPE.scope(scope, async {
+        progress.start();
+        operation.await
+    });
     tokio::pin!(operation);
+    // It can yield before it polls anything, when the task has no budget left.
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(E::from(if progress.is_waiting() {
-            unavailable("BINDING_CANCELLED", "Cancelled while waiting for the service provider")
-        } else {
-            unavailable(
-                "CALL_CANCELLED_OUTCOME_UNKNOWN",
-                "Cancelled during the call; it may have been executed",
-            )
-        })),
-        () = tokio::time::sleep_until(deadline) => Err(E::from(if progress.is_waiting() {
-            unavailable(
-                "BINDING_DEADLINE_EXCEEDED",
-                "The deadline passed while waiting for the service provider",
-            )
-        } else {
-            unavailable(
-                "CALL_DEADLINE_OUTCOME_UNKNOWN",
-                "The deadline passed during the call; it may have been executed",
-            )
-        })),
+        () = cancel.cancelled() => Err(E::from(progress.cancelled())),
+        () = tokio::time::sleep_until(deadline) => Err(E::from(progress.deadline_passed())),
         result = &mut operation => result,
     }
 }

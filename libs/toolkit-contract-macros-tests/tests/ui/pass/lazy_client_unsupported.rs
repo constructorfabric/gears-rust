@@ -196,6 +196,17 @@ pub trait AsyncSinkApi: Send + Sync {
     async fn drain<'a>(&'a self, to: Option<&'a mut (dyn Sink + Send)>) -> Result<(), DemoError>;
 }
 
+// ----- A supertrait that is only named like a marker trait -------------------
+
+pub mod other {
+    pub trait Send {}
+}
+
+#[contract(gear = "demo", version = "v1")]
+pub trait OtherSendApi: std::marker::Send + Sync + other::Send {
+    async fn ping(&self) -> Result<(), DemoError>;
+}
+
 // ----- None of them has a lazy client ----------------------------------------
 
 /// Resolves every contract, so a missing client is not the resolver's fault.
@@ -258,4 +269,5 @@ fn main() {
     assert!(!Probe::<dyn TupleSinkApi>::LAZY);
     assert!(!Probe::<dyn SliceSinkApi>::LAZY);
     assert!(!Probe::<dyn AsyncSinkApi>::LAZY);
+    assert!(!Probe::<dyn OtherSendApi>::LAZY);
 }
