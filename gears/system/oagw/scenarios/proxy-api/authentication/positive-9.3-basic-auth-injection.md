@@ -39,8 +39,8 @@ Authorization: Bearer <tenant-token>
 Expected on create or update of the upstream, without the reference in the response:
 
 - `username_ref` or `password_ref` missing: `400` `...invalid_argument...`, field `auth.config.<key>`, reason `REQUIRED`.
-- A malformed reference (for example `cred://legacy/basic`): the same with reason `VALIDATION`.
-- A reference that does not resolve for the caller: `400` `...failed_precondition...`, violation `type` = `STATE`, `subject` = `auth.config.<key>`.
+- A malformed reference (for example `cred://legacy/basic`), or one the credential store refuses (for example access denied): the same with reason `VALIDATION`.
+- A reference the credential store does not find for the caller: `400` `...failed_precondition...`, violation `type` = `STATE`, `subject` = `auth.config.<key>`.
 
 ## Unusable credentials
 
