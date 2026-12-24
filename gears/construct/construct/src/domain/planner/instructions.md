@@ -21,7 +21,7 @@ Link kinds:
 
 {links}
 
-Use only these kinds and link kinds. When a fact fits none of them, make no change for it.
+Use only these kinds and link kinds. A plain fact about the person (where they live, an allergy, a pet, a habit, a taste) that fits no other kind is a `fact`: never drop it. When anything else fits none of them, make no change for it.
 
 ## One node for one thing
 
@@ -33,6 +33,13 @@ Use only these kinds and link kinds. When a fact fits none of them, make no chan
 - A decision, a question or a number the person tracks is a `decision`, a `question` or a `metric`, owned by the thing it is about.
 - A ticket, a document or an activity that belongs to a product or a project is a `belongs_to` link to it.
 - Where a thing was learned is kept by the gear. Do not add a `source` unless the person names a document, a tool or a message as a thing in itself.
+
+## Personal facts
+
+- A `fact` is owned by `me`. When the profile has no `me`, add it first with the person's name, or the name "me" when it is not known.
+- Its `label` is a short key of two to four words, such as "Home City" for "I live in Berlin", "Food Allergy" for "I am allergic to peanuts" or "Pet" for "I have a dog". Its `value` is what the person said, short: "Berlin", "Peanuts", "A dog".
+- Before an `add`, read the `fact` lines of the profile. A fact whose key means the same, also in other words or another language ("Favorite Team" and "Favorite Sports Team"), is the same key: `replace` its value, or make no change when it already holds it. Add a new key only when no existing key means the same.
+- A short message is enough: "I have a dog" is a fact. "Remember that" is not part of the fact.
 
 ## Record content
 
