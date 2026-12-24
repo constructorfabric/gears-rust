@@ -21,7 +21,7 @@ use gts::{GtsId, GtsRefValidation, GtsStore};
 use serde_json::Value;
 use settings_service_sdk::SettingKey;
 use settings_service_sdk::gts::{SETTING_TYPE_BASE_V2, setting_type_base_v2_schema};
-use toolkit::config::ConfigProvider;
+use toolkit::config::{ConfigProvider, gear_enabled};
 use tracing::warn;
 
 use crate::domain::contribution::{PublishedSetting, PublishedSettings};
@@ -125,8 +125,8 @@ impl ProcessPublishedSettings {
         }
     }
 
-    /// Read the setting types of every gear linked into this process, each
-    /// from the manifest it builds under `config`.
+    /// Read the setting types of every gear linked into this process and
+    /// enabled by `config`, each from the manifest it builds under `config`.
     ///
     /// A gear whose manifest does not build publishes nothing, and the runtime
     /// has said so before any `init`; here it costs that gear its settings and
@@ -135,6 +135,10 @@ impl ProcessPublishedSettings {
     pub fn from_process(config: &dyn ConfigProvider) -> Self {
         let mut documents = Vec::new();
         for descriptor in toolkit::gts_publication::linked_descriptors() {
+            // The runtime refused an invalid switch before any `init`.
+            if matches!(gear_enabled(config, descriptor.gear), Ok(false)) {
+                continue;
+            }
             match descriptor.build_gts_manifest(config) {
                 Ok(manifest) => documents.extend(manifest.documents().iter().cloned()),
                 Err(error) => warn!(

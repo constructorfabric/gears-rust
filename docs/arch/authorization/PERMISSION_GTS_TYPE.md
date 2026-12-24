@@ -128,12 +128,13 @@ The base Type Schema `gts.cf.toolkit.authz.permission.v1~` is shipped by the `cf
 
 ```rust
 // gears/system/types-registry/types-registry/src/gear.rs (init)
-use toolkit_gts::{all_inventory_instances, all_inventory_type_schemas};
+use toolkit_gts::inventory_documents_except;
 
-let type_schemas = all_inventory_type_schemas()?;
-let instances = all_inventory_instances()?;
-let mut entries = type_schemas;
-entries.extend(instances);
+// What only the crates of disabled gears declare.
+let withheld = toolkit::gts_publication::disabled_declarations(ctx.config_provider())?;
+let inventory = inventory_documents_except(&withheld)?;
+let mut entries = inventory.type_schemas;
+entries.extend(inventory.instances);
 let results = service.register(entries); // internal service call, no ClientHub hop
 RegisterResult::ensure_all_ok(&results)?;
 // ...then publish client to ClientHub
@@ -174,7 +175,7 @@ The struct literal must contain exactly one of `id` / `gts_id` / `gtsId`, given 
 ## Ownership Rationale
 
 - **`libs/toolkit-gts` (not `libs/toolkit`, not `toolkit-security`).** The permission base type is OoP-friendly (any process linking toolkit transitively gets this crate), keeps `toolkit-security` lean (no `gts` / `gts-macros` deps in a security-primitives library), and doesn't mix authz domain content into the framework crate.
-- **`types-registry` stays content-agnostic at the code level** (spirit of [issue #156](https://github.com/constructorfabric/gears-rust/issues/156)). It imports `toolkit-gts` for bootstrap but never references specific type names — only calls `all_inventory_type_schemas()` / `all_inventory_instances()` aggregators. Adding a new GTS Type requires zero edits in `types-registry`.
+- **`types-registry` stays content-agnostic at the code level** (spirit of [issue #156](https://github.com/constructorfabric/gears-rust/issues/156)). It imports `toolkit-gts` for bootstrap but never references specific type names — only calls the `inventory_documents_except()` aggregator. Adding a new GTS Type requires zero edits in `types-registry`.
 - **Rust struct is the single source of truth** for the Type Schema. No hand-written JSON — the macro-generated `gts_schema_with_refs_as_string()` accessor is invoked at startup to produce the JSON Schema document on demand. Zero drift possible.
 
 ## Out of Scope

@@ -23,6 +23,42 @@ The runtime starts two groups in dependency order within each group:
 [Core gears](00_gear_overview.md#gear-categories) means all gears under `gears/system/`;
 repository placement does not select a startup group.
 
+### Selecting gears by configuration
+
+A host runs every gear it links or spawns unless the configuration disables it:
+
+```yaml
+gears:
+  static-authn-plugin:
+    enabled: false
+```
+
+`enabled` defaults to `true`, also for a gear absent from the configuration. It must be a
+boolean; any other value fails startup. The host owns it. It is not `gears.<name>.config.enabled`,
+which only some gears define and interpret themselves.
+
+The runtime removes disabled gears before it validates dependencies, in every mode: `run`,
+`migrate`, `publish-gts` and OoP serving. A `GearRegistry` passed to `HostRuntime::new` is filtered
+too. A disabled gear:
+
+- runs no hook and no migration, opens no database, registers no REST route or gRPC service, and
+  is not spawned when its `runtime.type` is `oop`;
+- publishes no GTS document itself. This does not remove shared library types: an embedded Types
+  Registry seeds itself from everything linked into the process, and leaves out only what the
+  gear's own crate (`crates = [crate]`) alone declares. Documents of the SDK crates the gear lists
+  stay available, because the gears that link the SDK may derive from them;
+- gets no client for its `#[toolkit::consumes]` contracts, and `/readyz` does not wait for them;
+- may have `deps` that are missing, disabled or cyclic. Its other settings are not validated by
+  the runtime.
+
+An enabled gear that lists a disabled one in its `deps` fails startup, before any gear runs, with
+an error naming both. `#[toolkit::consumes]` is not such a dependency: a disabled provider is
+resolved like one that is not linked, through static configuration or the directory. An OoP
+process whose own gear is disabled refuses to start.
+
+Two gears that provide the REST host or the gRPC hub can be linked together if the configuration
+leaves one of them enabled. Disabling a gear does not undo its earlier migrations or publications.
+
 ### The system capability
 
 1. **Early startup.** The system gear group completes startup before application preparation.
@@ -42,8 +78,9 @@ repository placement does not select a startup group.
 
 ### Startup sequence
 
-1. **Validate.** Build GTS manifests and publication policies; reject invalid input,
-   duplicate GTS owners and invalid startup dependencies before any gear initializes.
+1. **Validate.** Remove [disabled gears](#selecting-gears-by-configuration). Build GTS
+   manifests and publication policies; reject invalid input, duplicate GTS owners and
+   invalid startup dependencies before any gear initializes.
    Bind framework probes early in both embedded and OoP hosts.
 2. **Start the system gear group.** Run `pre_init`, migrations, `init`, client wiring,
    `post_init`, initial gRPC installation and `start`. Attach its bootstrap REST routes

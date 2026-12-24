@@ -892,6 +892,30 @@ async fn init_declares_every_setting_a_gear_of_this_process_published_as_a_type(
     assert!(gear.published_watch().is_ok());
 }
 
+#[test]
+fn a_disabled_gear_of_this_process_declares_no_setting() {
+    // The gear is linked, but the host does not run it: nothing would read
+    // the setting it declares.
+    let (id, document) = published_setting(
+        "cf.bss.pricing.default_timing.v1~",
+        &json!({ "type": "string", "default": "advance" }),
+    );
+    let process = |enabled: bool| {
+        crate::infra::process_published_settings::ProcessPublishedSettings::from_process(
+            &ProcessConfig {
+                settings: json!({ "config": {} }),
+                fixture: json!({
+                    "enabled": enabled,
+                    "config": { "setting_types": [document.clone()] },
+                }),
+            },
+        )
+    };
+
+    assert!(process(true).authored(&id).is_some());
+    assert!(process(false).authored(&id).is_none());
+}
+
 #[tokio::test]
 async fn init_does_not_ask_the_registry_for_its_setting_types() {
     // The comparison with the registry decides nothing about what is

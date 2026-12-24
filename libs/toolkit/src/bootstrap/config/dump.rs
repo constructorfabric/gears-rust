@@ -7,7 +7,7 @@ use super::{AppConfig, RuntimeKind, build_final_db_for_gear, parse_gear_config};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-/// List all gear names present in the configuration.
+/// List all gear names present in the configuration, disabled ones included.
 ///
 /// Returns a sorted vector of gear names that are configured in the `AppConfig`.
 /// This is useful for discovering available gears before dumping their configuration.
@@ -35,6 +35,7 @@ pub fn list_gear_names(app: &AppConfig) -> Vec<String> {
 /// for each gear that is successfully loaded in the `GearRegistry`.
 ///
 /// For each gear, it includes:
+/// - `enabled`: `false` for a disabled gear; omitted for an enabled one
 /// - `runtime`: Gear runtime type (local/oop) if configured
 /// - `config`: Gear-specific configuration section (as-is from config file)
 /// - `database`: Final resolved database configuration with redacted DSN (if applicable)
@@ -78,6 +79,10 @@ pub fn render_effective_gears_config(app: &AppConfig) -> Result<serde_json::Valu
                 continue;
             }
         };
+
+        if !crate::config::gear_enabled(app, gear_name)? {
+            gear_entry.insert("enabled".to_owned(), json!(false));
+        }
 
         // Get runtime configuration if present
         if let Some(runtime_config) = parsed_config.runtime {

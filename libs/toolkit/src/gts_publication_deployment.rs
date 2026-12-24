@@ -1,5 +1,5 @@
-//! Deployment publication: publish every linked gear's manifest to an explicit
-//! remote registry, without running any gear.
+//! Deployment publication: publish the manifest of every linked and enabled gear to an
+//! explicit remote registry, without running any gear.
 //!
 //! The job uses only the [`GtsPublicationDescriptor`]s and the effective
 //! configuration: no gear instance, `init`, database, bootstrap or plugin
