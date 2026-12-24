@@ -10879,6 +10879,7 @@ dependencies = [
  "cf-gears-authn-resolver",
  "cf-gears-authn-resolver-sdk",
  "cf-gears-authz-resolver-sdk",
+ "cf-gears-event-broker",
  "cf-gears-event-broker-sdk",
  "cf-gears-oidc-authn-plugin",
  "cf-gears-toolkit",
