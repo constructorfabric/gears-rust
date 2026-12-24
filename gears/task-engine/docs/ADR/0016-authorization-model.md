@@ -86,7 +86,7 @@ How it works:
 * Operators can grant `create`, `claim`, and `read` per task type and per queue.
 * Workers serving tenants behind a barrier need a platform-operated queue and PDP consent, or must run inside those tenants.
 * Downstream gears authorize the worker's own subject for the task's tenant; there is no acting as the creator until AuthN offers it. Creator checks bound what the worker may do for the task to what the creator was allowed to do at creation.
-* Creator checks run once, at creation: the engine holds no creator credential later, so a right revoked afterwards is not seen by existing tasks. Accepted; types that need a short window keep their lifetime timeout short.
+* Creator checks run at creation, and again only when the creator retries the task by hand: the engine holds no creator credential at any other time, so a right revoked afterwards is not seen by existing tasks. Accepted; types that need a short window keep their lifetime timeout short.
 * A PDP result that only the resource's owning gear can evaluate makes creation fail closed. Such work uses gear-mediated creation, which puts the decision where the data is.
 * Creation of a checked type costs one PDP call per checked reference, run concurrently and bounded by `trust_limits.max_creator_checks` and `max_resource_refs_per_task`; unchecked types cost nothing extra.
 * Losing `claim` stops a worker at its next PDP-checked call. Heartbeats are not checked, so they keep the session alive until then; the assignment and execution deadlines still bound the task.

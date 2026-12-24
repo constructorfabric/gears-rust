@@ -918,6 +918,9 @@ The creator of a task (`created_by`, a user or an API client) and its owner subj
 - for a type with a derived dedup identity, take the identity again, or fail with `409` naming the task that now holds it;
 - for a type with supersession, fail with `400` (`STALE_ORDER`) if the group has a newer order value;
 - for a type with a license requirement, check it again (§5.12 Task Type License Requirement);
+- for a type with creator checks (§5.11 Worker Principals), keep the retry from starting a run that can only fail with `AUTHORITY_EXPIRED`:
+  - when the caller is the task's creator, run the creator checks again with the caller's rights, and record the new `checked_at` and `verified_until`; a failed check rejects the retry (`403`) and changes nothing;
+  - when the caller is someone else, the checks cannot be repeated and stay as they are; if a verified reference has passed its `verified_until`, the retry is rejected (`400`, `failed_precondition`, `AUTHORITY_EXPIRED`), and the creator has to retry the task;
 - pass queue depth admission (may be refused with `429`);
 - move the task to `queued` and publish `taskQueued` with reason `reenqueued`, the actor, and the optional `reason` given in the call.
 
@@ -930,7 +933,7 @@ The retried task starts without a pause (§5.1 Task Pause). Successors already c
 
 A caller that can read the task but does not have `retry` (or `create`) gets `403`. A caller that cannot read the task gets `404`. Retrying many tasks in one request is a bulk operation (§5.18).
 
-- **Rationale**: A user or API client whose task failed for a passing reason (an outage, a quota, a bug fixed since) needs to run it again. Creating a new task loses the history, the checkpoint, and the links of the old one. A separate `retry` action lets creators retry their own failed tasks without any administrator right. The `create` check, the limits, the license check, and the dedup rules keep a retry from doing anything a new create could not do.
+- **Rationale**: A user or API client whose task failed for a passing reason (an outage, a quota, a bug fixed since) needs to run it again. Creating a new task loses the history, the checkpoint, and the links of the old one. A separate `retry` action lets creators retry their own failed tasks without any administrator right. The `create` check, the limits, the license check, the dedup rules, and the renewed creator checks keep a retry from doing anything a new create could not do. Renewing the checks for the creator matters because the default check age is one day: without it, a task retried a day after it was created would fail again at once.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
 
 #### Dead Letter Queue
@@ -1130,7 +1133,7 @@ A creator check (§5.11 Worker Principals) proves the creator's rights only at c
 - Each verified resource reference **MUST** record the checked `action`, the time of the check (`checked_at`), and the time when the check stops counting (`verified_until`).
 - `verified_until` is `checked_at` plus the verification age. A task type **MAY** set the age in its `authority` trait. Without it, the engine default applies (default 1 day). A type that asks for more than the trust limit (§5.12; default 30 days for platform-owned types, 7 days for tenant-owned types) cannot be created.
 - After `verified_until`, the reference **MUST** be treated as not verified. Reads, search, and the claim response show both `verified` and `verified_until`, so every reader can see the age.
-- Retries, requeues, waits, pauses, and re-enqueue **MUST NOT** extend `verified_until`. Only a new task, with a new creator check, gets a new one.
+- Automatic retries, requeues, waits, and pauses **MUST NOT** extend `verified_until`. Only a new creator check sets a new one, and the engine can make one only while the creator is the caller: when the task is created, and when **the creator** retries it by hand (§5.8 Manual Retry). A manual retry by anyone else (the owner subject, a tenant administrator) cannot renew the check.
 - The SDK **MUST** give a worker only references that are verified, not expired, and checked for the action the worker asks for. A worker that needs an expired reference **MUST NOT** use it. It fails the task with a non-retryable error (code `AUTHORITY_EXPIRED`, fault `task`), so the creator can submit the task again.
 
 - **Rationale**: Without a limit, a check made once stays "verified" for the whole life of the task, even after the creator lost access. A time limit bounds that window. Recording the action stops a check for one action (for example `read`) from being used for another (for example `delete`).
@@ -1390,7 +1393,7 @@ The system **MUST** provide paged search over tasks with:
 
 The system **MUST** support bulk cancel, bulk reprioritize, bulk retry (manual retry of `dead_lettered` or `failed` tasks, §5.8 Manual Retry), and bulk move between queues, each on an explicit list of task IDs:
 
-- **Per-task authorization**: each task is authorized on its own. The response lists an outcome per task — `succeeded`, `unauthorized`, `not_found`, or `invalid_state` — so allowed tasks proceed even if others are refused.
+- **Per-task authorization**: each task is authorized on its own. The response lists an outcome per task — `succeeded`, `unauthorized`, `not_found`, `invalid_state`, or `rejected` — so allowed tasks proceed even if others are refused. `rejected` covers every other refusal a single-task call can give (for a retry: a full queue, a dedup identity held by another task, a newer order value, a missing license, expired creator checks) and carries that call's error, so the caller can tell them apart.
 - **Size limit**: at most a configurable number of IDs per request (default 1,000); a larger request is rejected as a whole (`400`, `BATCH_TOO_LARGE`). Each task is applied independently, so one request never locks the whole batch.
 - **Move**: only `queued`, `scheduled`, or `blocked` tasks can be moved; a task with an active lease returns `invalid_state`. A moved task takes the destination queue's settings at once. Source and destination **MUST** be in the same task domain.
 - **Reprioritize**: changes priority and/or urgency; raising to `critical` also needs `expedite` (else `unauthorized`).
@@ -1739,7 +1742,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] Supersession: a newer order value cancels the in-flight task (result `superseded`, `superseded_by` set, capacity freed) atomically with the new insert; an equal value is a replay; a lower value is rejected `STALE_ORDER`, even after the newer task finished; a caller without `cancel` on the old task gets `403` and nothing changes
 - [ ] A child paused on its own stays paused when its paused parent is resumed; a held child of a parent with a child limit that is paused does not become `queued` when the limit has room; a child created under a paused parent without `run_after` or unmet dependencies starts in `paused` and its `taskCreated` event says so
 - [ ] No worker can claim a paused task. A resumed task keeps its priority and age. A leased task keeps its lease and shows `pause_requested`. The creator, the owner subject, and a tenant administrator can pause and resume a task; another subject of the tenant without `pause` gets `403` (or `404` without `read`)
-- [ ] After `verified_until`, a reference is reported as not verified, the SDK does not give it to the worker, and no retry, requeue, or re-enqueue extends it
+- [ ] After `verified_until`, a reference is reported as not verified, the SDK does not give it to the worker, and no automatic retry, requeue, wait, or pause extends it; a manual retry by the creator runs the checks again and sets a new `verified_until`, and a manual retry by another subject is rejected with `AUTHORITY_EXPIRED` once a verified reference has expired
 - [ ] The task lookup returns only the listed fields, only for tasks that have not ended, and only with `lookup`; the resource gear helper refuses a task context from a worker that is not the current lease holder or has an old lease epoch
 - [ ] The creator, the owner subject, and a tenant administrator can trash and restore a task; a trashed task is missing from reads and search unless `include_deleted=true` or `deleted=include|only` is given; trashing an unfinished task cancels it and needs `cancel`; trashing a parent trashes its children and restoring it restores only those; a restored task keeps its state; another subject without `delete` gets `403` (or `404` without `read`)
 - [ ] Tenant A cannot see or change tenant B's tasks
