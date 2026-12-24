@@ -626,7 +626,23 @@ async fn case_a_stale_revision_changes_nothing(f: &Fixture) {
         assert_eq!(f.routes.get_by_id(tenant, route.id).await.unwrap(), route);
     }
 
+    // A stale write is stale even when its content would overlap another
+    // route; a current one reports the overlap. Neither changes the row.
+    let taken = add_route(f, http_route(tenant, up.id, "/taken", 0)).await;
+    let overlapping = Route {
+        id: route.id,
+        ..taken.clone()
+    };
     let current = Some(Revision::new(2));
+    let stale = Some(Revision::INITIAL);
+    assert_stale(f.routes.update(overlapping.clone(), stale).await, route.id);
+    let result = f.routes.update(overlapping, current).await;
+    assert!(
+        matches!(&result, Err(RepositoryError::RouteOverlap(o)) if o.id == taken.id),
+        "{result:?}"
+    );
+    assert_eq!(f.routes.get_by_id(tenant, route.id).await.unwrap(), route);
+
     f.routes.delete(tenant, route.id, current).await.unwrap();
     assert_not_found(f.routes.get_by_id(tenant, route.id).await);
     f.upstreams.delete(tenant, up.id, current).await.unwrap();

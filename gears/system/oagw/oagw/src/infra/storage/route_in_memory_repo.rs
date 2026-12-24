@@ -277,7 +277,10 @@ impl RouteRepository for InMemoryRouteRepo {
         let _writes = self.writes.lock();
         // Before the route's guard: the check reads other routes, which may
         // share its shard.
-        self.check_overlap(&route)?;
+        let overlap = self.check_overlap(&route);
+        if expected.is_none() {
+            overlap.clone()?;
+        }
         let mut stored = self
             .store
             .get_mut(&route.id)
@@ -292,6 +295,8 @@ impl RouteRepository for InMemoryRouteRepo {
                 id: route.id,
             });
         }
+        // After the revision, as on the database.
+        overlap?;
         route.managed_by = stored.managed_by;
         route.revision = Revision::new(stored.revision.get() + 1);
         if stored.upstream_id != route.upstream_id {

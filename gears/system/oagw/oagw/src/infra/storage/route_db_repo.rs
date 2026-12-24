@@ -714,7 +714,20 @@ impl RouteRepository for DbRouteRepo {
                 let hold = hold.clone();
                 Box::pin(async move {
                     // A move checks, and locks, the upstream it moves to.
-                    lock_and_check_overlap(tx, backend, &stored).await?;
+                    let overlap = match lock_and_check_overlap(tx, backend, &stored).await {
+                        // The update below tells first whether the caller's
+                        // revision is still current: a stale one is a
+                        // mismatch, whatever its content overlaps.
+                        Err(WriteTxError::Repo(e @ RepositoryError::RouteOverlap(_)))
+                            if expected.is_some() =>
+                        {
+                            Some(e)
+                        }
+                        checked => {
+                            checked?;
+                            None
+                        }
+                    };
                     let rows = route_rows(&stored, now).map_err(WriteTxError::Repo)?;
                     let scope = AccessScope::for_tenant(stored.tenant_id);
                     // The key, the owner and `created_at` stay as stored; the
@@ -756,6 +769,10 @@ impl RouteRepository for DbRouteRepo {
                         .await?;
                         return Err(WriteTxError::Repo(error));
                     };
+                    if let Some(overlap) = overlap {
+                        // Rolls the update back.
+                        return Err(WriteTxError::Repo(overlap));
+                    }
 
                     delete_children!(
                         tx,
