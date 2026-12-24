@@ -4,15 +4,16 @@
 
 # -------- Settings for gears.mk --------
 
-# Fast two-pass clippy used in PR CI (target: <5 min with sccache).
-# Pass 1 covers the 80+ "leaf" crates (gears, plugins, SDKs): they use `dep:`
-# guards only, so --all-features is sufficient — no --each-feature needed.
-# Pass 2 runs cargo-hack --each-feature on the crates with real
-# #[cfg(feature = "...")] guards (mutually-exclusive DB backends, otel, fips, db;
-# OAGW's in-memory-only build without `cluster`). These account for >95% of all
-# cfg-gated lines in the repo. See GH issue #1574.
-CLIPPY_HACK_CRATES := -p cf-gears-toolkit -p cf-gears-toolkit-db -p cf-gears-toolkit-http \
-	-p cf-gears-oagw
+# `make clippy` and PR CI lint in two passes. Pass 1 lints the whole workspace
+# with all features. Pass 2 lints every changed package feature by feature, to
+# catch a build that breaks only with some features off. `make clippy-features`
+# runs pass 2 alone and continues after a failure. With CLIPPY_AFFECTED set,
+# pass 2 also lints the packages the change affects, as PR CI does. The nightly
+# run does that for the whole workspace. With GEAR, both passes cover the gear's
+# packages and CLIPPY_AFFECTED has no effect.
+# `=`, not `:=`: gears.mk, included later, defines PYTHON_BOOTSTRAP.
+CLIPPY_AFFECTED ?=
+CLIPPY_HACK_SELECT = $(PYTHON_BOOTSTRAP) tools/scripts/clippy_feature_crates.py$(if $(CLIPPY_AFFECTED), --affected)
 # `_any-backend` is toolkit-db's internal "some backend is on" marker (see its
 # [features] block); enabling it *alone* asserts a driver exists while none does,
 # which the outbox benchmarks reject with a compile_error!. Not a configuration
@@ -361,6 +362,10 @@ help.GEAR_BUILD_ARGS.text = Extra cargo build arguments for GEAR= builds.
 help.GEAR_RUN_ARGS.usage := GEAR_RUN_ARGS="<args>"
 help.GEAR_RUN_ARGS.targets := run
 help.GEAR_RUN_ARGS.text = Extra arguments for the example server, after its run command.
+HELP_PARAMS += CLIPPY_AFFECTED
+help.CLIPPY_AFFECTED.usage := CLIPPY_AFFECTED=1
+help.CLIPPY_AFFECTED.targets := clippy clippy-features
+help.CLIPPY_AFFECTED.text = Also lint, feature by feature, the packages the change affects. The pass can take hours on one machine.
 
 # -------- API and docs --------
 
@@ -1656,9 +1661,9 @@ check: fmt cfs-validate docker-pins clippy lychee security dylint gts-docs test
 	$(call print_target_banner)
 
 # Lightweight quality check for gear-scoped CI (gear-scoped-ci.yml).
-# Runs only targets that need no extra tools beyond cargo, rustfmt, clippy,
-# nextest, and cargo-gears. Skips cfs-validate, lychee, security, dylint,
-# gts-docs, test-integration, e2e-local, and openapi.
+# Needs cargo, rustfmt, clippy, nextest and cargo-gears, plus cargo-hack unless
+# CLIPPY_HACK_SELECT is empty, as in gear-scoped-ci.yml. Skips cfs-validate,
+# lychee, security, dylint, gts-docs, test-integration, e2e-local, and openapi.
 gear-ci: fmt clippy test
 	$(call print_target_banner)
 

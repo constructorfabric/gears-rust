@@ -82,6 +82,15 @@ jobs:
             rust:
               - '**/*.rs'
               - '**/Cargo.toml'
+              # Every file of a workspace crate: a build script, a macro or include_str! can
+              # read one that is not Rust, and Clippy must see a change to it.
+              - 'gears/**'
+              - 'libs/**'
+              - 'apps/**'
+              - 'examples/**'
+              - 'testing/e2e/test-flight-control/**'
+              - 'tools/gts-analyze/**'
+              - 'tools/xtask/**'
               - 'Cargo.lock'
               - 'Makefile'
               - '.gears-dna/gears.mk'
@@ -91,6 +100,12 @@ jobs:
               - 'tools/scripts/check_crypto_facade.py'
               - 'tools/scripts/tests/test_crypto_facade.py'
               - 'tools/scripts/tests/test_ci_filters.py'
+              - 'tools/scripts/clippy_feature_crates.py'
+              - 'tools/scripts/tests/test_clippy_feature_crates.py'
+              - '**/clippy.toml'
+              - '**/.clippy.toml'
+              - 'tools/scripts/clippy_feature_ci.py'
+              - 'tools/scripts/tests/test_clippy_feature_ci.py'
               # Input to `make check-release-config` in the repo-checks job: a config-only
               # edit must still get the release configuration validated.
               - 'release-plz.toml'
@@ -170,7 +185,9 @@ jobs:
 
   # ── Jobs ──────────────────────────────────────────────────────────────
 
-  # Fast clippy: ubuntu only, 2-pass strategy (~5-6 min vs 30-40 min before).
+  # Clippy: ubuntu only, the whole workspace with all features. The
+  # `clippy-features` jobs below lint feature by feature: the affected packages,
+  # or every package on a manual run.
   # Linting output is platform-independent; platform-specific paths (fips) are
   # covered by the test-fips job. Full feature matrix runs nightly (clippy-nightly.yml).
   clippy:
@@ -253,12 +270,6 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup show
 
-      - name: Install cargo-hack
-        if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
-        with:
-          tool: cargo-hack
-
       - name: Set up the shared build cache
         id: cache
         uses: ./.github/actions/ci-cache
@@ -307,7 +318,7 @@ jobs:
       # The wrapper turns compiler/lint errors into annotations titled by
       # their code (E0308, DE0904, clippy::...) when the command fails.
       - name: cargo clippy
-        run: tools/scripts/with_rust_annotations.sh make clippy
+        run: tools/scripts/with_rust_annotations.sh make clippy CLIPPY_HACK_SELECT=
 
       - name: Hint that the git hooks catch this
         if: failure() && github.event_name == 'pull_request'
@@ -316,6 +327,241 @@ jobs:
           check: Clippy
           hook: pre-push
           reproduce: make clippy
+
+  # The per-feature pass of Clippy on up to 8 runners: a plan, one job for each
+  # part, and one list of the failures of all parts.
+  clippy-features-plan:
+    name: Clippy features (plan)
+    needs: changes
+    if: >-
+      !cancelled()
+      && (needs.changes.result != 'success'
+      || needs.changes.outputs.rust == 'true'
+      || needs.changes.outputs.ci == 'true'
+      || github.event_name == 'workflow_dispatch')
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small-vm' }}
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+      partitions: ${{ steps.plan.outputs.partitions }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The plan needs the base commit (HEAD^1), except on a manual run.
+          fetch-depth: 2
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup show
+
+      - name: Install cargo-hack
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-hack
+
+      # The plan reads the manifests of all dependencies and compiles nothing.
+      # It passes no write key, so it only reads the cache.
+      - name: Set up the shared build cache
+        uses: ./.github/actions/ci-cache
+        with:
+          downloads: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          downloads-key: cargo-${{ hashFiles('**/Cargo.lock') }}
+          downloads-restore-keys: cargo-
+
+      - name: Select the packages and the number of runners
+        id: plan
+        shell: bash
+        env:
+          # A pull request checks out the merge commit, so HEAD^1 is the target
+          # branch; on a push to main it is the previous main.
+          GEARS_HOOKS_BASE: HEAD^1
+        run: |
+          scope=()
+          # A manual run has no base: HEAD^1 would cover only the last commit of the branch.
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then scope=(--workspace); fi
+          python3 tools/scripts/clippy_feature_ci.py plan "${scope[@]}" | tee -a "$GITHUB_OUTPUT"
+
+  clippy-features:
+    name: Clippy features (${{ matrix.partition }})
+    needs: clippy-features-plan
+    # `!cancelled()` replaces the implied `success()`, which would also look at
+    # `changes`. GitHub rejects an empty matrix.
+    if: >-
+      !cancelled()
+      && needs.clippy-features-plan.result == 'success'
+      && needs.clippy-features-plan.outputs.partitions != '[]'
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: ${{ fromJSON(needs.clippy-features-plan.outputs.partitions) }}
+    # The same as the Clippy job, so that both use the same build cache entries.
+    environment: *ci-cache-env
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Free disk space
+        if: runner.environment == 'github-hosted'
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install protoc
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: protoc@3.34.1
+
+      # Own App budget, separate from the shared GITHUB_TOKEN pool (GitHub App per workflow family)
+      - name: Mint gears-rust-ci app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          vars.GEARS_CI_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
+          permission-contents: read
+      - name: Report API token source
+        shell: bash
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-ci; echo "::notice::GitHub API token: gears-rust-ci app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-ci app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-ci app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
+      - name: Install Go (required for aws-lc-fips-sys FIPS build)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          token: ${{ steps.app.outputs.token || github.token }}
+          go-version: '1.21.x'  # pinned - see docs/security/fips/TOOLCHAIN.md
+          cache: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup show
+
+      - name: Install cargo-hack
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-hack
+
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with: *ci-cache-inputs
+
+      # GitHub-hosted runs (fork pull requests, the kill switch) keep the
+      # registry cache; on the self-hosted runners ci-cache covers it.
+      - name: Cache Cargo/target
+        if: ${{ steps.cache.outputs.mode == 'none' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          cache-targets: false
+          shared-key: pr-clippy-${{ hashFiles('rust-toolchain.toml') }}
+          # Restores what the Clippy job saves.
+          save-if: false
+
+      - name: cargo clippy, feature by feature
+        shell: bash
+        # GitHub cancels a job after 360 minutes, and a cancelled job uploads no log.
+        timeout-minutes: 330
+        env:
+          PACKAGES: ${{ needs.clippy-features-plan.outputs.packages }}
+          PARTITION: ${{ matrix.partition }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/clippy-features"
+          tools/scripts/with_rust_annotations.sh make clippy-features CLIPPY_HACK_SELECT= \
+            CLIPPY_HACK_CRATES="$PACKAGES" CLIPPY_HACK_ARGS="--partition $PARTITION" 2>&1 \
+            | tee "$RUNNER_TEMP/clippy-features/${PARTITION%/*}.log"
+
+      # An artifact name cannot hold the `/` of a partition.
+      - name: Upload the log for the list of failures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clippy-features-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/clippy-features/*.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Red unless every planned runner gave a complete result without a failure.
+  clippy-features-report:
+    name: Clippy features
+    needs: [clippy-features-plan, clippy-features]
+    if: >-
+      !cancelled()
+      && needs.clippy-features-plan.result != 'skipped'
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the logs of the runners
+        if: ${{ needs.clippy-features.result != 'skipped' }}
+        # A missing log is a finding of the next step.
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: clippy-features-*
+          # One folder for all logs, also when only one artifact matches.
+          merge-multiple: true
+          path: ${{ runner.temp }}/clippy-features
+
+      - name: List every failure
+        shell: bash
+        env:
+          PLAN_RESULT: ${{ needs.clippy-features-plan.result }}
+          PARTITIONS: ${{ needs.clippy-features-plan.outputs.partitions }}
+          RUNNERS_RESULT: ${{ needs.clippy-features.result }}
+        run: |
+          summary() { tee -a "$GITHUB_STEP_SUMMARY"; }
+          if [ "$PLAN_RESULT" != success ] || [ -z "$PARTITIONS" ]; then
+            printf '%s\n\n%s\n' '### Per-feature Clippy: no plan' \
+              'See the log of the "Clippy features (plan)" job.' | summary
+            exit 1
+          fi
+          if [ "$PARTITIONS" = '[]' ]; then
+            echo '### Per-feature Clippy: no crate to check' | summary
+            exit 0
+          fi
+          runners=$(python3 -c 'import json, os; print(len(json.loads(os.environ["PARTITIONS"])))')
+          status=0
+          python3 tools/scripts/clippy_feature_ci.py report --runners "$runners" "$RUNNER_TEMP/clippy-features" \
+            | summary || status=1
+          if [ "$status" -ne 0 ]; then
+            printf '\n%s\n' 'Reproduce with a command of the list, or run `make clippy-features CLIPPY_AFFECTED=1`.' | summary
+          elif [ "$RUNNERS_RESULT" != success ]; then
+            printf '\n%s\n' 'A runner failed outside the per-feature pass; see its log.' | summary
+            status=1
+          fi
+          exit "$status"
 
   # Python checks of repo files. They need no Rust toolchain, so they run in
   # their own short job.

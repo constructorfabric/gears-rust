@@ -1,8 +1,10 @@
 name: Clippy (full feature matrix)
 
 # Full cargo-hack --each-feature run across the entire workspace.
-# ~182 runs, ~30-40 min. Not suitable for PRs or for every push to main
-# (most push runs were cancelled by the next merge anyway); runs nightly.
+# The pass takes hours in total, so 8 runners share it. Each continues after a
+# failure, and the last job lists every failing crate and feature. Not suitable
+# for PRs or for every push to main (most push runs were cancelled by the next
+# merge anyway); runs nightly.
 #
 # To manually trigger: Actions → Clippy (full feature matrix) → Run workflow.
 on:
@@ -24,7 +26,11 @@ env:
 
 jobs:
   clippy-deep:
-    name: Clippy deep (all features × all crates)
+    name: Clippy deep (${{ matrix.partition }})
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: ["1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"]
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
     # Only the scheduled run enters the environment, whose read-write key for
     # the shared build cache GitHub releases to main alone; every other run
@@ -86,4 +92,49 @@ jobs:
           shared-key: nightly-clippy-${{ hashFiles('rust-toolchain.toml') }}
 
       - name: cargo clippy (full feature matrix)
-        run: make clippy-deep
+        shell: bash
+        # GitHub cancels a job after 360 minutes, and a cancelled job uploads no log.
+        timeout-minutes: 330
+        env:
+          PARTITION: ${{ matrix.partition }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/clippy-deep"
+          tools/scripts/with_rust_annotations.sh make clippy-features CLIPPY_HACK_SELECT= \
+            CLIPPY_HACK_CRATES=--workspace CLIPPY_HACK_ARGS="--partition $PARTITION" 2>&1 \
+            | tee "$RUNNER_TEMP/clippy-deep/${PARTITION%/*}.log"
+
+      # An artifact name cannot hold the `/` of a partition.
+      - name: Upload the log for the list of failures
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clippy-deep-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/clippy-deep/*.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Red unless all 8 runners gave a complete result without a failure.
+  clippy-deep-report:
+    name: Clippy deep (report)
+    needs: clippy-deep
+    if: ${{ !cancelled() }}
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small' }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the logs of the runners
+        # A missing log is a finding of the next step.
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: clippy-deep-*
+          # One folder for all logs, also when only one artifact matches.
+          merge-multiple: true
+          path: ${{ runner.temp }}/clippy-deep
+
+      - name: List every failure
+        shell: bash
+        run: |
+          python3 tools/scripts/clippy_feature_ci.py report --runners 8 "$RUNNER_TEMP/clippy-deep" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
