@@ -462,7 +462,7 @@ The `basic` plugin sets `Authorization: Basic base64(username ":" password)` ([R
 | `username_ref` | yes | CredStore reference of the user name. |
 | `password_ref` | yes | CredStore reference of the password. |
 
-- **On write**: a missing key is a 400 field violation with reason `REQUIRED`, a malformed reference one with reason `VALIDATION`, and a reference the writer cannot read a 400 `failed_precondition`; each names `auth.config.<key>`. What the secrets hold is not checked.
+- **On write**: a missing key is a 400 field violation with reason `REQUIRED`, a malformed reference, or one the credential store refuses (for example access denied), one with reason `VALIDATION`, and a reference the store does not find for the writer a 400 `failed_precondition`; each names `auth.config.<key>`. What the secrets hold is not checked.
 - **On each request**: both secrets are read as the caller and are not cached, so a rotated password is used from the next request.
 - **Encoding**: the bytes as stored, UTF-8, without Unicode normalization, in standard base64 with padding. Either value may be empty.
 - **Unusable values**: a `:` in the user name, or a control character in either value (a trailing newline included), is a plugin misconfiguration (500). A value that is not UTF-8 is 401 `AUTH_PLUGIN_INTERNAL`. Nothing is sent upstream.
