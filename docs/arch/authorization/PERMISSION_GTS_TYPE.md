@@ -124,13 +124,13 @@ Fine-grained domain action. The `action` field is free-form, so each gear maps i
 
 ### Base Type Schema — registered by the platform at startup
 
-The base Type Schema `gts.cf.toolkit.authz.permission.v1~` is shipped by the `cf-gears-toolkit-gts` crate (located at `libs/toolkit-gts/`) and self-registers via the `inventory` crate. `types-registry::init()` seeds its own in-memory registry with every inventory Type Schema + well-known Instance before publishing the client:
+The base Type Schema `gts.cf.toolkit.authz.permission.v1~` is shipped by the `cf-gears-toolkit-gts` crate (located at `libs/toolkit-gts/`) and self-registers via the `inventory` crate. `types-registry::init()` seeds its own in-memory registry with every inventory Type Schema + well-known Instance, except the ids withheld for [disabled gears](../../toolkit_unified_system/08_lifecycle_stateful_tasks.md#selecting-gears-by-configuration), before publishing the client:
 
 ```rust
 // gears/system/types-registry/types-registry/src/gear.rs (init)
 use toolkit_gts::inventory_documents_except;
 
-// What only the crates of disabled gears declare.
+// The ids disabled gears declare in their own crates and no enabled gear declares.
 let withheld = toolkit::gts_publication::disabled_declarations(ctx.config_provider())?;
 let inventory = inventory_documents_except(&withheld)?;
 let mut entries = inventory.type_schemas;

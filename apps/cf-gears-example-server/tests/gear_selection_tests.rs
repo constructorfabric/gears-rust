@@ -96,6 +96,8 @@ fn catalog(env: &[(&str, &str)]) -> (String, String) {
     let bind = addr.to_string();
     let mut env = env.to_vec();
     env.push(("APP__GEARS__API_GATEWAY__CONFIG__BIND_ADDR", &bind));
+    // api-gateway links the hub, whose default port may be taken.
+    env.push(("APP__GEARS__GRPC_HUB__CONFIG__LISTEN_ADDR", "127.0.0.1:0"));
     let log_path = home.path().join("output.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let mut server = Server(

@@ -142,7 +142,8 @@ toolkit_gts::local::gts_instance_raw!({ "id": "...", /* ... */ });
 ```
 
 The `local` macros submit each declaration to the crate's own collector and to the
-process-wide inventory, so an embedded registry still seeds it. The crate then exports
+process-wide inventory, so an embedded registry still seeds it, unless its id is
+[withheld](#boundary-with-types-registry). The crate then exports
 `gts_declarations() -> Vec<(String, String)>` — `(GTS id, JSON text)`, std types only. A gear
 merges its crates' declarations with `toolkit_gts::local::merge_declarations`, which sorts them,
 keeps one of canonically equal duplicates (`same_canonical_content`: key order aside, number
@@ -156,5 +157,5 @@ with the omitted IDs and migration hint. Other crates' global declarations are u
 
 ## Boundary with `types-registry`
 
-- `types-registry` is a **content-agnostic** aggregator. It calls `inventory_documents_except()`, leaving out what only a disabled gear's own crate declares, and registers whatever it finds. It never names specific types, so adding a new GTS Type requires zero edits in `types-registry`.
+- `types-registry` is a **content-agnostic** aggregator. It calls `inventory_documents_except()` with the GTS ids withheld for [disabled gears](../../docs/toolkit_unified_system/08_lifecycle_stateful_tasks.md#selecting-gears-by-configuration) and registers whatever it finds. A withheld id is left out whichever crate or macro declares it. It never names specific types, so adding a new GTS Type requires zero edits in `types-registry`.
 - The inventory is process-global. In in-process runs, `types-registry::init()` already sees every contributing crate's entries. In the future OoP world, each process publishes its own inventory to the remote registry via the SDK; gears are not involved in that either way.

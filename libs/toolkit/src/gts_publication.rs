@@ -633,9 +633,10 @@ pub fn enabled_descriptors(
     Ok(enabled)
 }
 
-/// The GTS ids only disabled gears declare in their own crates (`crates = [crate]`), for a
-/// registry that seeds itself from the link-time inventory: those declarations are linked
-/// although their gear does not run.
+/// The GTS ids disabled gears declare in their own crates (`crates = [crate]`) and no enabled
+/// gear's descriptor declares, for a registry that seeds itself from the link-time inventory:
+/// those declarations are linked although their gear does not run. Declarations outside the
+/// descriptors (crate-root macros) are not considered: they do not keep an id out of the set.
 ///
 /// What a disabled gear lists from its SDK crates is not included. An SDK is linked by the
 /// gear's consumers too, and their documents may derive from its types while the gear itself
