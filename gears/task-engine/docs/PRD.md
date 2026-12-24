@@ -578,9 +578,9 @@ An administrator **MUST** be able to **hold** a queue, so no new work of that qu
 - no queued task of the queue is claimed; claims skip it and keep serving the other queues they name;
 - claimed and running tasks keep their leases and finish normally — a hold never takes a task from its worker;
 - timers keep running: scheduled tasks become queued and resumed waits return to the queue, where they also stay held;
-- queue timeouts do not end tasks of the held queue; lifetime timeouts still do.
+- time spent in a held queue does not count toward a queue timeout: a queue timeout never ends a task while its queue is held, and after the release each queued task still has the part of its queue timeout that was left when the hold began. Lifetime timeouts are not extended.
 
-Holding and releasing need the queue `configure` action (§5.11), take a `reason`, apply on every engine node within a short refresh interval (a claim already in progress on another node may still complete), are shown by queue introspection (held, since when, by whom, why, until when), and are recorded as `queueHeld` and `queueReleased` events. A hold deliberately blocks the head of its queue; the "no head-of-line blocking" rule of §5.2 is about limits.
+Holding and releasing need the queue `configure` action (§5.11) and apply on every engine node within a short refresh interval (a claim already in progress on another node may still complete), are shown by queue introspection (held, since when, by whom, why, until when), and are recorded as `queueHeld` and `queueReleased` events. A hold **MUST** carry a `reason` (1–1024 characters; a missing or longer one is rejected with `400`); a release takes none. A dead-letter queue cannot be held (`400`): it is never claimed. A hold deliberately blocks the head of its queue; the "no head-of-line blocking" rule of §5.2 is about limits.
 
 - **Rationale**: During an incident or maintenance, operators need to stop work from starting without cancelling it. Queue-level pause is standard in job systems (BullMQ, Sidekiq, Hatchet). API consumers cannot park single tasks (§5.4); a hold stops a whole queue, and Task Pause (§5.1) stops one task.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`
@@ -1780,7 +1780,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] With the PDP unreachable for longer than one lease duration, heartbeats keep sessions alive and no running task is requeued; PDP-checked calls fail with `503` and change nothing
 - [ ] A running task past its execution deadline whose session also expired ends `timed_out`, whichever expiry scan reaches it first
 - [ ] Under admission overload caused by claims and creates, heartbeats and completions are not shed
-- [ ] A held queue accepts creates, serves no claims, lets claimed and running tasks finish, does not end tasks by queue timeout, and serves claims again after release or at its `until` time
+- [ ] A held queue accepts creates, serves no claims, lets claimed and running tasks finish, does not end tasks by queue timeout, and serves claims again after release or at its `until` time; a task queued for half of its queue timeout before a hold longer than that timeout is not timed out at release and keeps the other half
 - [ ] Providing the same input twice from the same subject returns success once stored and changes nothing; a different value or another subject gets `409`; `update` alone cannot provide input
 - [ ] No read response embeds a list longer than its configured cap; a task's complete event history is readable page by page
 - [ ] For a type with a license requirement, a create or re-enqueue whose owner tenant (or creator, with `subject: creator`) is not granted the resource returns `403` `LICENSE_FEATURE_REQUIRED` and stores nothing; with the License Resolver unreachable it returns `503`; claims, retries, and completions of already admitted tasks are not affected; switching the license off applies to the next create

@@ -1246,8 +1246,8 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | `GET` | `/tasks/count` | Capped count of the tasks a search would return (same `$filter` and bounds; §3.3 Search Parameters) | `read` |
 | `GET` | `/queues` | List queues with stats, hold state (`held`, `held_since`, `held_by`, `reason`, `until`), and `domains` (the queue's domain set: primary first; one entry unless an online move is in progress, PRD §5.19) | `read` on queues (`queue_read`) |
 | `GET` | `/queues/{id}` | Queue detail with depth/counts and hold state | `read` on queues (`queue_read`) |
-| `POST` | `/admin/queues/{id}/hold` | Hold a queue (body: `reason`, optional `until`): claims skip it, creates continue (PRD §5.2 Queue Hold; §3.7 `te_queue_holds`). Idempotent: holding a held queue updates `reason`/`until` | `configure` on queues (`queue_configure`) |
-| `POST` | `/admin/queues/{id}/release` | Release a held queue; releasing an unheld queue is a no-op `200` | `configure` on queues (`queue_configure`) |
+| `POST` | `/admin/queues/{id}/hold` | Hold a queue (body: required `reason`, optional `until`; a `dead_letter` queue → `400`): claims skip it, creates continue (PRD §5.2 Queue Hold; §3.7 `te_queue_holds`). Idempotent: holding a held queue updates `reason`/`until` | `configure` on queues (`queue_configure`) |
+| `POST` | `/admin/queues/{id}/release` | Release a held queue (no body); releasing an unheld queue is a no-op `200` | `configure` on queues (`queue_configure`) |
 | `GET` | `/tasks/{id}/events` | Task event history: keyset cursor paging (`limit` ≤ `events_page_max`, default 50), filters `event_type` and `time` range, ascending by event ID | `read` |
 
 #### Bulk Operation Endpoints
@@ -1586,7 +1586,7 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `te_dedup`, `te_supersede_heads` | Creation identities | **No** | Primary key must be globally unique; narrow rows deleted in batches |
 
 - **Terminal transition** (worker complete/fail, cancel, timeout, dead-letter): in one transaction, move the row from `te_task_state` to `te_task_results` (copying the predecessor list into `predecessors`) and delete the task's live-only rows. A `cascade` timer created in that transaction stays until its cascade ends (§4.6 Cascades). A manual retry moves the state row back but does not restore dependencies. Idempotent completion replay (§3.2 TaskService) reads `te_task_results`.
-- **Partition key = `ring_slot SMALLINT NOT NULL`** = `⌊days_since_epoch(task_created_at) / bucket_days⌋ mod ring_slots`, computed once in Rust from the task's UUID v7 id, for every ring table above (PostgreSQL / MySQL `PARTITION BY LIST (ring_slot)`, exactly `ring_slots` partitions created by the migrations through a ToolKit helper, [#5481](https://github.com/constructorfabric/gears-rust/issues/5481)). All rows of one task land in one slot, a lookup by `task_id` filters `ring_slot = slot_of(id)`, and a `created_at` window filters `ring_slot IN (slots covering it)`. Engine-scoped events with no task (`configUpdated`, `workerBlacklisted`) use their own event id timestamp.
+- **Partition key = `ring_slot SMALLINT NOT NULL`** = `⌊days_since_epoch(task_created_at) / bucket_days⌋ mod ring_slots`, computed once in Rust from the task's UUID v7 id, for every ring table above (PostgreSQL / MySQL `PARTITION BY LIST (ring_slot)`, exactly `ring_slots` partitions created by the migrations through a ToolKit helper, [#5481](https://github.com/constructorfabric/gears-rust/issues/5481)). All rows of one task land in one slot, a lookup by `task_id` filters `ring_slot = slot_of(id)`, and a `created_at` window filters `ring_slot IN (slots covering it)`. Engine-scoped events with no task (`configUpdated`, `workerBlacklisted`, `queueHeld`, `queueReleased`) use their own event id timestamp.
 - **Ring fence and retained tasks**: let `c` be the current bucket. A transaction that writes a history row (event, entry, tag change, terminal result) for a task of bucket `b ≤ c + 2 − N` first reads the `te_ring_state` row of the task's slot with `lock_exclusive()`. This covers the bucket being recycled now, every older bucket, and one more bucket as a margin for clock differences between nodes. If the row is `active` for bucket `b`, the row goes to the ring. Otherwise the task is **retained**: its reads and all its new rows use the `te_*_retained` tables, never the ring. Writes for newer tasks, which are almost all writes, skip the check. Only tasks older than about `(N − 3) × W` days take this lock, so it costs nothing on the hot path. Because the mark step (§3.2 RetentionService) locks the same row, no write can land in a slot after it is marked `recycling`, whatever a node's cache or clock says. ToolKit work: [#5481](https://github.com/constructorfabric/gears-rust/issues/5481).
 - **No database foreign keys between task tables** (ADR-0009): PostgreSQL needs the partition key in a foreign key to a partitioned table, MySQL does not support them at all, and rescue moves rows to `_retained` tables. Rows that refer to a task are written and removed in that task's transactions; reconciliation reports orphans (`te_orphan_rows_total`).
 - **Reads** of a task: `te_task_state` (live) or `te_task_results` (terminal), joined with `te_tasks`, from the ring or, for a retained task, from the `_retained` tables; history/entries read the ring table `UNION ALL` its `_retained` table (the retained side is small and indexed by `task_id`).
@@ -1963,6 +1963,7 @@ Latest order value per supersede group (PRD §5.1 Task Supersession). Tenant-sco
 | `status_code` | TINYINT / SMALLINT | Stable `TimerStatus` enum discriminant (`pending`, `claimed`, `completed`) |
 | `claimed_by` | VARCHAR(128) (nullable) | Processing instance identifier |
 | `claim_until` | TIMESTAMP (nullable) | Processing lease deadline |
+| `held_base_ms` | BIGINT (nullable) | `queue` timers only: the queue's held time `H(queue, now)` when the timer was set, so the time the queue is held afterwards is not counted toward the queue timeout (§3.7 `te_queue_holds`, *Queue timeouts*) |
 | `cascade_kind` | TINYINT / SMALLINT (nullable) | `cascade` timers only: `children`, `successors`, `pause`, `unpause`, `trash`, `untrash`, or `offboarding` (§4.6 Cascades; §3.1 Task pause; §3.1 Recycle bin) |
 | `cascade_generation` | TIMESTAMP (nullable) | `pause` and `trash` cascade timers only: the root's `paused_at` (or `deleted_at`) when the cascade started; a batch whose root no longer carries it stops (§3.1 Task pause, *Order*) |
 | `cascade_after_task_id` | UUID (nullable) | `cascade` timers only: resume cursor (last processed dependent) |
@@ -1978,11 +1979,11 @@ Latest order value per supersede group (PRD §5.1 Task Supersession). Tenant-sco
 | Column | Type | Notes |
 |---|---|---|
 | `id` | UUID (PK) | **Stable unique event ID** (UUID v7); the same ID travels on the published event so consumers dedup on it |
-| `task_id` | UUID (nullable) | `NULL` for engine-scoped events not tied to one task (`configUpdated`, `workerBlacklisted`) |
+| `task_id` | UUID (nullable) | `NULL` for engine-scoped events not tied to one task (`configUpdated`, `workerBlacklisted`, `queueHeld`, `queueReleased`) |
 | `event_type_code` | TINYINT / SMALLINT | Stable `TaskEventType` enum discriminant (`taskCreated`, `taskClaimed`, …, `configUpdated`); the API returns the camelCase name. Besides the published event types (§3.2 Event Producer), the enum has history-only types that are never published to the Event Broker: `taskRenamed`, `taskNotesUpdated`, `taskTrashed`, `taskRestored`, and `childLimitChanged` (§3.1 Task name, Task notes, Recycle bin, Child limit). A number, not a string, because this table holds billions of rows (§3.1 enum evolution contract) |
 | `actor_identity` | VARCHAR(256) | |
 | `payload` | BLOB | Compressed JSON event details |
-| `owner_tenant_id` | UUID | Inherited from task (Scopable); for engine-scoped events the acting subject's tenant (`configUpdated`: the admin; `workerBlacklisted`: the worker) |
+| `owner_tenant_id` | UUID | Inherited from task (Scopable); for engine-scoped events the acting subject's tenant (`configUpdated`: the admin; `workerBlacklisted`: the worker; `queueHeld` / `queueReleased`: the subject that set the hold, §3.7 `te_queue_holds`) |
 | `timestamp` | TIMESTAMP | |
 | `ring_slot` | SMALLINT NOT NULL | Partition key (ADR-0009), from `task_id`, or from `id` for engine-scoped events |
 
@@ -2068,22 +2069,32 @@ Written once at creation. **Partitioned** like `te_tags`; rescued rows move to `
 
 #### `te_queue_holds`
 
-Admin holds of queues (PRD §5.2 Queue Hold). One row per held queue, in the queue's domain database. Queues are platform-owned, so the table is not tenant-owned (`#[secure(unrestricted)]`); only the admin hold endpoints (queue `configure`) write it.
+Admin holds of queues (PRD §5.2 Queue Hold). One row per queue that is or was held, in the queue's domain database (`held_at IS NOT NULL` = held now); the row is kept after a release because it carries the queue's total held time. A dead-letter queue has no row: it is not routed (§3.8) and never claimed, so holding one is rejected (`400` `invalid_argument`). Queues are platform-owned, so the table is not tenant-owned (`#[secure(unrestricted)]`); only the admin hold endpoints (queue `configure`) write it.
 
 | Column | Type | Notes |
 |---|---|---|
-| `queue_id` | UUID (PK) | The held queue |
-| `reason` | VARCHAR(1024) | Operator's reason (required) |
-| `held_by` | VARCHAR(256) | Subject that set the hold |
-| `held_at` | TIMESTAMP | |
+| `queue_id` | UUID (PK) | The queue |
+| `reason` | VARCHAR(1024) (nullable) | Operator's reason, required on hold (1–1024 characters, else `400`); cleared on release |
+| `held_by` | VARCHAR(256) (nullable) | Subject that set the hold |
+| `held_by_tenant_id` | UUID (nullable) | That subject's tenant; the tenant of the hold's events (below) |
+| `held_at` | TIMESTAMP (nullable) | Start of the current hold (`held_since` in the API and in `queueReleased`); `NULL` = not held |
 | `until` | TIMESTAMP (nullable) | Automatic release time; `NULL` = until released by hand |
+| `held_total_ms` | BIGINT | Default 0; total length of every **ended** hold of this queue. It only grows |
+
+**Held time** `H(queue, t)` = `held_total_ms`, plus `min(t, until) − held_at` while the queue is held; `0` for a queue with no row. It is what queue timeouts subtract (below).
 
 **Behaviour**:
 - **Propagation**: each node keeps the set of held queues of its domains in memory and refreshes it every `queue_holds.refresh_ms` (default 1000); the node that serves the hold or release call updates its own set at once. A claim on another node can therefore still take tasks of a just-held queue for up to one refresh interval; the hold response says so (`propagation_ms`).
 - **Claims**: `try_claim_once` drops held queues from the claim's queue set before any read (like blacklisted queues, §4.6 Task Assignment), and a hold whose `until` has passed counts as released. A claim whose queues are all held returns `204`, never `400`.
-- **Release**: by hand (delete the row) or automatically — the maintenance loop deletes rows whose `until` has passed. Either way one `queueReleased` event is written in the same transaction (actor absent for an automatic release), and a `newTask` signal is sent for the queue after commit so parked claims wake up.
-- **Queue timeouts**: a `queue_timeout` timer that fires for a task of a held queue does not end it; it is re-armed one full queue timeout later. A queue timeout therefore never ends a task during a hold; lifetime timeouts are unaffected.
-- **Events**: `queueHeld` (written by the hold call, also when it changes `reason`/`until`) and `queueReleased`, queue-scoped like `configUpdated` (subject = the queue).
+- **Release**: by hand, or automatically — the maintenance loop (under the `te-maintenance` leader, every `queue_holds.release_sweep_secs`, default 5) releases rows whose `until` has passed. A release is one guarded update `WHERE held_at IS NOT NULL` that adds the hold's length to `held_total_ms` (ending at `now` by hand, at `until` for an automatic release, so sweep lag is not counted as held time) and clears `held_at`, `until`, `reason`, and `held_by`. One `queueReleased` event is written in the same transaction (actor absent for an automatic release), and a `newTask` signal is sent for the queue after commit so parked claims wake up. Claims, queue timeouts, and `GET /queues` all treat a hold whose `until` has passed as released, so only the `queueReleased` event can lag, by at most one sweep.
+- **Queue timeouts**: held time does not count (PRD §5.2 Queue Hold). Every `queue_timeout` timer stores `held_base_ms = H(queue, now)` when it is set (§3.7 `te_timers`). When it fires at `now`, the timer wheel reads the queue's hold row in the same transaction (the table, not the node's cached set) and computes the real deadline `d = created_at + queue timeout + (H(queue, now) − held_base_ms)`; a re-arm keeps the row, so `created_at` and `held_base_ms` stay those of the first set:
+  - queue held now → re-arm at `now + queue timeout`, no state change. This is only a re-check time; `d` keeps moving until the release;
+  - not held and `d > now` → re-arm at `d`, so the task gets back exactly the time it spent held;
+  - not held and `d <= now` → the task is timed out as usual.
+
+  A release therefore rewrites no timer: each queued task's deadline is corrected lazily, when its own timer fires. A queue timeout never ends a task during a hold, and never right after a release because of time spent held. Lifetime timeouts are unaffected.
+- **Validation**: `reason` is required on hold (1–1024 characters, else `400` `invalid_argument`); release has no body. Holding a `dead_letter` queue is rejected (`400`).
+- **Events**: `queueHeld` (written by the hold call, also when it changes `reason`/`until`) and `queueReleased`, queue-scoped like `configUpdated` (subject = the queue, no `task_id`). Their `owner_tenant_id` is the tenant of the subject that set the hold (`held_by_tenant_id`), also for a release by another administrator or an automatic one, so one hold's two events are always read under the same tenant.
 
 #### `te_worker_blacklist`
 
@@ -2353,6 +2364,7 @@ gears:
       slot_reconcile_interval_secs: 300   # recompute the counter tables' used values from task rows (§3.7)
       queue_holds:
         refresh_ms: 1000                  # how often each node reloads the held-queue set (§3.7 te_queue_holds)
+        release_sweep_secs: 5             # how often the maintenance leader releases holds whose `until` has passed; claims and timers honour `until` at once
       create_plan_retries: 3              # create restarts from the top (pre-plan, PDP checks, transaction) when the plan changed; then 409 aborted (§4.6 Task Creation Admission)
 
       max_payload_size_bytes: 65536       # 64 KiB per task/entry (uncompressed canonical JSON, aggregate input+context+output)
@@ -2999,7 +3011,10 @@ procTimers (×N workers, per shard held by this instance):
       load task (across domains if needed)
       if task is terminal, or timer.expected_state_code is set and differs from task state_code → mark timer completed and skip
       match timer.timer_type_code:                 # only durable absolute-deadline timers live here
-        queue_timeout    → if t.queue is held (§3.7 te_queue_holds): re-arm at now + queue timeout, no state change
+        queue_timeout    → h = read te_queue_holds row of t.queue                                     # §3.7 te_queue_holds
+                           d = timer.created_at + queue timeout + (H(h, now) − timer.held_base_ms)   # deadline without held time
+                           if h is held now:  re-arm at now + queue timeout, no state change        # re-check only
+                           elif d > now:      re-arm at d, no state change                           # give the held time back
                            else finalize(t, timed_out, route = dlq_or_failed, extra = [taskTimedOut])
         lifetime_timeout → TERMINAL, overrides retry/lease: finalize(t, timed_out, route = dlq_or_failed, extra = [taskTimedOut])
         sla_deadline     → outbox.enqueue(slaBreached) (task continues; non-terminal)
