@@ -511,8 +511,10 @@ impl GithubClient {
             () = cancel.cancelled() => return Err(DomainError::Cancelled),
         };
         let took = started.elapsed();
-        self.controller.record_answer_time(took).await;
-        if outcome.is_err() {
+        if outcome.is_ok() {
+            self.controller.record_answer_time(took).await;
+        } else {
+            self.controller.record_unanswered_time(took).await;
             self.count(
                 telemetry,
                 sent,

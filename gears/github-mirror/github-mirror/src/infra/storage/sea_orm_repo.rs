@@ -2417,12 +2417,11 @@ async fn pull_request_delete_stale_in<C: DBRunner>(
     Ok(result.rows_affected)
 }
 
-const PULL_REQUEST_LISTING_COLUMNS: [pull_requests::Column; 25] = [
+const PULL_REQUEST_LISTING_COLUMNS: [pull_requests::Column; 24] = [
     pull_requests::Column::AuthorLogin,
     pull_requests::Column::AuthorJson,
     pull_requests::Column::AssigneesJson,
     pull_requests::Column::LabelsJson,
-    pull_requests::Column::CommentsCount,
     pull_requests::Column::Locked,
     pull_requests::Column::RequestedReviewersJson,
     pull_requests::Column::NodeId,
@@ -2499,6 +2498,7 @@ async fn pull_request_upsert_in<C: DBRunner>(
         tenant_id,
         &record,
         PULL_REQUEST_LISTING_COLUMNS.into_iter().chain([
+            pull_requests::Column::CommentsCount,
             pull_requests::Column::LinesAdded,
             pull_requests::Column::LinesRemoved,
         ]),

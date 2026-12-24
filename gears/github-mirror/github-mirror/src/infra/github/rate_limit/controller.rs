@@ -489,6 +489,13 @@ impl RateLimitController {
             .push_back((Instant::now(), took.saturating_sub(fastest)));
     }
 
+    pub async fn record_unanswered_time(&self, took: Duration) {
+        let mut g = self.inner.lock().await;
+        let round_trip = g.fastest_answer.unwrap_or_default();
+        g.answers
+            .push_back((Instant::now(), took.saturating_sub(round_trip)));
+    }
+
     /// Wait until the answer time spent in the last 60 s leaves room for
     /// `requests` more under the 85.5 s budget. `true` when it had to wait.
     pub async fn await_answer_room(&self, requests: u32) -> bool {

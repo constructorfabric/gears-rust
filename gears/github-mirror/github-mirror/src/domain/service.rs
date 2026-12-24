@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use toolkit_macros::domain_model;
 use toolkit_odata::{CursorV1, ODataQuery, Page, PageInfo, SortDir};
+use toolkit_security::access_scope::{ScopeConstraint, ScopeFilter, ScopeValue};
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -687,6 +688,48 @@ pub(crate) const REPO_SYNC_STATUS_RESOURCE: ResourceType = ResourceType::from_st
     "github_mirror.repo_sync_status",
     &[pep_properties::OWNER_TENANT_ID, pep_properties::RESOURCE_ID],
 );
+
+const REPO_FULL_NAME: &str = "repo_full_name";
+
+fn limit_by_repo_full_name(scope: AccessScope) -> AccessScope {
+    if scope.is_unconstrained() {
+        return scope;
+    }
+    AccessScope::from_constraints(
+        scope
+            .constraints()
+            .iter()
+            .map(|constraint| {
+                ScopeConstraint::new(
+                    constraint
+                        .filters()
+                        .iter()
+                        .map(resource_id_as_repo_full_name)
+                        .collect(),
+                )
+            })
+            .collect(),
+    )
+}
+
+fn resource_id_as_repo_full_name(filter: &ScopeFilter) -> ScopeFilter {
+    match filter {
+        ScopeFilter::Eq(eq) if eq.property() == pep_properties::RESOURCE_ID => {
+            ScopeFilter::eq(REPO_FULL_NAME, ScopeValue::String(eq.value().to_string()))
+        }
+        ScopeFilter::In(within) if within.property() == pep_properties::RESOURCE_ID => {
+            ScopeFilter::r#in(
+                REPO_FULL_NAME,
+                within
+                    .values()
+                    .iter()
+                    .map(|value| ScopeValue::String(value.to_string()))
+                    .collect(),
+            )
+        }
+        other => other.clone(),
+    }
+}
 
 /// Authorization resource type `github_mirror.sync_session` (the mirrored sync session).
 pub(crate) const SYNC_SESSION_RESOURCE: ResourceType = ResourceType::from_static(
@@ -3976,6 +4019,15 @@ impl Service {
             .await?)
     }
 
+    async fn repo_status_read_scope(
+        &self,
+        ctx: &SecurityContext,
+    ) -> Result<AccessScope, DomainError> {
+        Ok(limit_by_repo_full_name(
+            self.repo_status_scope(ctx, actions::LIST).await?,
+        ))
+    }
+
     /// GitHub's ids for the repositories a cache clear covers, so the pages
     /// cached under `…/repositories/{id}/...` go with the rest.
     ///
@@ -4054,7 +4106,7 @@ impl Service {
         query: &ODataQuery,
         status: Option<RepoRunStatus>,
     ) -> Result<Page<RepoSyncStatusView>, DomainError> {
-        let scope = self.repo_status_scope(ctx, actions::LIST).await?;
+        let scope = self.repo_status_read_scope(ctx).await?;
         let limit = list_limit(query)?;
         let start_after_repo =
             cursor_keys(query, REPO_STATUS_ORDER, 1)?.map(|keys| keys[0].clone());
@@ -4111,15 +4163,20 @@ impl Service {
         ctx: &SecurityContext,
         only: Option<&str>,
     ) -> Result<Vec<String>, DomainError> {
-        if let Some(slug) = only {
-            return Ok(vec![slug.to_owned()]);
-        }
-        let scope = self.repo_status_scope(ctx, actions::LIST).await?;
-        let limit = u64::try_from(RESUME_LIMIT).unwrap_or(u64::MAX);
-        Ok(self
-            .sync_sessions
-            .list_latest_accepted(&scope, None, Some(false), limit)
-            .await?
+        let scope = self.repo_status_read_scope(ctx).await?;
+        let sessions = if let Some(slug) = only {
+            self.sync_sessions
+                .find_latest_accepted(&scope, slug)
+                .await?
+                .into_iter()
+                .collect()
+        } else {
+            let limit = u64::try_from(RESUME_LIMIT).unwrap_or(u64::MAX);
+            self.sync_sessions
+                .list_latest_accepted(&scope, None, Some(false), limit)
+                .await?
+        };
+        Ok(sessions
             .into_iter()
             .map(|session| session.repo_full_name)
             .collect())
