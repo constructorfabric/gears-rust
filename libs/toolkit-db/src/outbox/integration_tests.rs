@@ -7140,7 +7140,7 @@ pub(super) async fn run_tx_exit(
         }
         TxExit::WithRetry => db
             .transaction_with_config(
-                crate::secure::TxConfig::default().with_retry(),
+                crate::secure::TxConfig::read_write().with_retry(),
                 async |tx| {
                     tx_exit_body(tx, outbox, partition, commit)
                         .await
@@ -7151,7 +7151,7 @@ pub(super) async fn run_tx_exit(
             .map_err(Into::into),
         TxExit::TransactionWithConfig => {
             db.transaction_with_config::<_, _, anyhow::Error>(
-                crate::secure::TxConfig::default(),
+                crate::secure::TxConfig::read_write(),
                 async |tx| tx_exit_body(tx, outbox, partition, commit).await,
             )
             .await
@@ -7174,7 +7174,7 @@ pub(super) async fn run_tx_exit_commit_fail(
         }
         TxExit::WithRetry => db
             .transaction_with_config(
-                crate::secure::TxConfig::default().with_retry(),
+                crate::secure::TxConfig::read_write().with_retry(),
                 async |tx| {
                     tx_exit_commit_fail_body(tx, outbox)
                         .await
@@ -7185,7 +7185,7 @@ pub(super) async fn run_tx_exit_commit_fail(
             .map_err(Into::into),
         TxExit::TransactionWithConfig => {
             db.transaction_with_config::<_, _, anyhow::Error>(
-                crate::secure::TxConfig::default(),
+                crate::secure::TxConfig::read_write(),
                 async |tx| tx_exit_commit_fail_body(tx, outbox).await,
             )
             .await
@@ -7703,7 +7703,7 @@ async fn a_retried_attempt_fires_only_the_wakes_of_the_attempt_that_commits() {
     let outbox = Arc::clone(&t.outbox);
     let result: Result<crate::outbox::Wake, RetryError> = db
         .transaction_with_config(
-            crate::secure::TxConfig::default().with_retry(),
+            crate::secure::TxConfig::read_write().with_retry(),
             async |tx| {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                 let partition = match attempt {

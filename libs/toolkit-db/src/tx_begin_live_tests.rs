@@ -25,7 +25,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::secure::{TxAccessMode, TxConfig, TxIsolationLevel};
+use crate::secure::{TxConfig, TxIsolationLevel};
 use crate::{ConnectOpts, DbError, DbTx, connect_db};
 
 /// Upper bound on each wait, so that a hang fails the test instead of stalling the run.
@@ -187,12 +187,10 @@ async fn drop_a_transaction_in_its_begin(
     .await
     .unwrap();
     // Open the pool's one connection, so the next transaction only has to send BEGIN.
-    db.transaction_with_config(TxConfig::default(), noop)
-        .await
-        .unwrap();
+    db.transaction(noop).await.unwrap();
 
     gate.arm();
-    let mut tx = Box::pin(db.transaction_with_config(TxConfig::default(), noop));
+    let mut tx = Box::pin(db.transaction(noop));
     tokio::select! {
         () = gate.begin_held() => {}
         ended = &mut tx => panic!("the transaction ended while its BEGIN answer was held: {ended:?}"),
@@ -212,8 +210,7 @@ async fn drop_a_transaction_in_its_begin(
         .transaction_with_config(
             TxConfig {
                 isolation: Some(TxIsolationLevel::RepeatableRead),
-                access_mode: Some(TxAccessMode::ReadOnly),
-                ..TxConfig::default()
+                ..TxConfig::read_only()
             },
             noop,
         )
@@ -392,8 +389,7 @@ async fn postgres_a_subscriber_set_for_the_caller_sees_the_begins_statements() {
     db.transaction_with_config(
         TxConfig {
             isolation: Some(TxIsolationLevel::RepeatableRead),
-            access_mode: Some(TxAccessMode::ReadOnly),
-            ..TxConfig::default()
+            ..TxConfig::read_only()
         },
         select_one,
     )

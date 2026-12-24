@@ -550,11 +550,7 @@ async fn pg_serialization_failure_is_classified_as_retryable_contention() -> Res
 
     let tenant_id = Uuid::new_v4();
     let scope = AccessScope::for_tenants(vec![tenant_id]);
-    let serializable = || toolkit_db::secure::TxConfig {
-        isolation: Some(toolkit_db::secure::TxIsolationLevel::Serializable),
-        access_mode: None,
-        ..toolkit_db::secure::TxConfig::default()
-    };
+    let serializable = toolkit_db::secure::TxConfig::serializable;
 
     let (a_read_tx, a_read_rx) = oneshot::channel::<()>();
     let (b_read_tx, b_read_rx) = oneshot::channel::<()>();

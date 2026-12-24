@@ -3650,7 +3650,7 @@ async fn retried_attempts(db: &TestDb, probe: &Arc<CommitProbe>) {
             let attempts = Arc::new(AtomicI64::new(0));
             db.db
                 .transaction_with_config(
-                    crate::secure::TxConfig::default().with_retry(),
+                    crate::secure::TxConfig::read_write().with_retry(),
                     async |tx| {
                         let wake = probe.enqueue(tx, 0).await.map_err(crate::DbError::Other)?;
                         let ids = raw_ids(&wake);

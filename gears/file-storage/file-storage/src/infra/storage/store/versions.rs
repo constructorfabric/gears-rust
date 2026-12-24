@@ -167,7 +167,7 @@ impl Store {
         let now = OffsetDateTime::now_utc();
         // Retryable: auto-bind locks `file_versions` then `files`, a file delete the opposite; can deadlock.
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let scope = AccessScope::allow_all();
                 let updated = self
                     .repos
@@ -233,7 +233,7 @@ impl Store {
         let now = OffsetDateTime::now_utc();
         // Retryable: lock order `multipart_uploads` -> `file_versions` -> `files`; only the latter half can deadlock.
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let scope = AccessScope::allow_all();
                 let session_state = self
                     .repos
@@ -383,7 +383,7 @@ impl Store {
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let scope = AccessScope::allow_all();
                 // Re-read in-transaction: `is_current` mirrors `files.content_id`
                 // (both flip together in `bind_atomic`).
@@ -423,7 +423,7 @@ impl Store {
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let removed = self
                     .repos
                     .versions
@@ -459,7 +459,7 @@ impl Store {
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let swapped = self
                     .repos
                     .files
@@ -493,7 +493,7 @@ impl Store {
         event: Option<FileEvent>,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let swapped = self
                     .repos
                     .files
@@ -530,7 +530,7 @@ impl Store {
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let updated = self
                     .repos
                     .versions
@@ -567,7 +567,7 @@ impl Store {
         event: Option<FileEvent>,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let updated = self
                     .repos
                     .files

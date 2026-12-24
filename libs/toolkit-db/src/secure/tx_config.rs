@@ -15,7 +15,7 @@
 //! # Example
 //!
 //! ```ignore
-//! use toolkit_db::secure::{Db, TxConfig, TxIsolationLevel, TxAccessMode};
+//! use toolkit_db::secure::{Db, TxConfig, TxIsolationLevel};
 //!
 //! // In a domain service:
 //! pub async fn transfer_funds(
@@ -26,8 +26,7 @@
 //! ) -> anyhow::Result<()> {
 //!     let cfg = TxConfig {
 //!         isolation: Some(TxIsolationLevel::Serializable),
-//!         access_mode: Some(TxAccessMode::ReadWrite),
-//!         ..TxConfig::default()
+//!         ..TxConfig::read_write()
 //!     };
 //!
 //!     db.transaction_with_config(cfg, async |tx| {
@@ -108,20 +107,24 @@ pub struct RetryPolicy {
 /// Use this struct to specify transaction isolation level and access mode
 /// without importing `SeaORM` types.
 ///
-/// # Example
+/// Use `transaction` to inherit the database defaults. When configuring a
+/// transaction, choose its access mode or isolation level explicitly.
 ///
-/// ```ignore
-/// use toolkit_db::secure::{TxConfig, TxIsolationLevel, TxAccessMode};
+/// ```
+/// use toolkit_db::secure::{TxConfig, TxIsolationLevel};
 ///
-/// // Default configuration (database defaults)
-/// let default_cfg = TxConfig::default();
-///
-/// // Explicit configuration
-/// let cfg = TxConfig {
+/// let write = TxConfig::read_write().with_retry();
+/// let snapshot = TxConfig {
 ///     isolation: Some(TxIsolationLevel::RepeatableRead),
-///     access_mode: Some(TxAccessMode::ReadOnly),
-///     ..TxConfig::default()
+///     ..TxConfig::read_only()
 /// };
+/// ```
+///
+/// `TxConfig` deliberately has no public default.
+///
+/// ```compile_fail,E0277
+/// use toolkit_db::secure::TxConfig;
+/// let config: TxConfig = Default::default();
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct TxConfig<R = NoRetry> {
@@ -133,17 +136,14 @@ pub struct TxConfig<R = NoRetry> {
     pub retry: R,
 }
 
-impl Default for TxConfig {
-    fn default() -> Self {
-        Self {
-            isolation: None,
-            access_mode: None,
-            retry: NoRetry,
-        }
-    }
-}
-
 impl TxConfig {
+    /// Preserve the backend's isolation and access mode for unconfigured transactions.
+    pub(crate) const DATABASE_DEFAULTS: Self = Self {
+        isolation: None,
+        access_mode: None,
+        retry: NoRetry,
+    };
+
     /// Retry recognized contention failures with [`crate::DEFAULT_TX_RETRY_ATTEMPTS`].
     /// The closure must be safe to replay. Keep external effects outside it.
     /// Only a retrying transaction requires a `Copy` closure and [`crate::HasRetrySource`].
@@ -260,8 +260,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_tx_config() {
-        let cfg = TxConfig::default();
+    fn unconfigured_transactions_inherit_database_settings() {
+        let cfg = TxConfig::DATABASE_DEFAULTS;
         assert!(cfg.isolation.is_none());
         assert!(cfg.access_mode.is_none());
     }

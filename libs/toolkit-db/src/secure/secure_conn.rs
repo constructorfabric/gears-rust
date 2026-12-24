@@ -451,7 +451,8 @@ impl SecureConn {
         T: Send + 'static,
         F: for<'a, 'b> AsyncFnOnce(&'a SecureTx<'b>) -> anyhow::Result<T> + Send,
     {
-        self.transaction_with_config(TxConfig::default(), f).await
+        self.transaction_with_config(TxConfig::DATABASE_DEFAULTS, f)
+            .await
     }
 
     /// Run [`Self::transaction`] with an explicit isolation level and access mode.

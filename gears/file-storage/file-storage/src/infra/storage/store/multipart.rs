@@ -130,7 +130,7 @@ impl Store {
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 // Terminal transition from `completing`; persists the snapshot for idempotent re-completes.
                 let updated = self
                     .repos
@@ -180,7 +180,7 @@ impl Store {
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let mut updated = self
                     .repos
                     .multipart

@@ -54,7 +54,7 @@ async fn metadata_retry_only_replays_typed_contention() -> Result<(), DomainErro
     for (make_error, should_retry) in cases {
         let attempts = AtomicU32::new(0);
         let result = provider
-            .transaction_with_config(TxConfig::default().with_retry(), async |_tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |_tx| {
                 if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                     Err(make_error())
                 } else {

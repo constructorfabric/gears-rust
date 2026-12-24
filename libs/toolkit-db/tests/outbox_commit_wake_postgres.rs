@@ -577,7 +577,7 @@ async fn run_tx_exit_commit_fail(
         }
         TxExit::WithRetry => db
             .transaction_with_config(
-                toolkit_db::secure::TxConfig::default().with_retry(),
+                toolkit_db::secure::TxConfig::read_write().with_retry(),
                 async |tx| {
                     tx_exit_commit_fail_body(tx, outbox, payload)
                         .await
@@ -587,7 +587,7 @@ async fn run_tx_exit_commit_fail(
             .await
             .map_err(Into::into),
         TxExit::TransactionWithConfig => {
-            db.transaction_with_config::<_, _, anyhow::Error>(TxConfig::default(), async |tx| {
+            db.transaction_with_config::<_, _, anyhow::Error>(TxConfig::read_write(), async |tx| {
                 tx_exit_commit_fail_body(tx, outbox, payload).await
             })
             .await
@@ -772,7 +772,7 @@ async fn a_retried_attempt_fires_only_the_wakes_of_the_attempt_that_commits() ->
 
     let attempts = Arc::new(AtomicU32::new(0));
     let result: Result<Wake, RetryError> = db
-        .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+        .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
             let attempt = attempts.fetch_add(1, Ordering::SeqCst);
             let (partition, payload) = match attempt {
                 0 => (0, PAYLOAD_RETRY_ATTEMPT_1),

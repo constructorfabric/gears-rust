@@ -96,7 +96,7 @@ self.db.transaction(async |tx| {
 }).await
 ```
 
-Use `transaction_with_config(config, body)` for explicit isolation and access mode. `TxConfig::read_only()` requests read-only access, `TxConfig::read_write()` requests read-write access and `TxConfig::serializable()` requests serializable isolation. SQLite uses the access mode to select how to begin a transaction. It does not enforce read-only access.
+Use `transaction(body)` to inherit the database defaults. For `transaction_with_config(config, body)`, select an access mode or isolation level explicitly. `TxConfig::read_only()` requests read-only access, `TxConfig::read_write()` requests read-write access and `TxConfig::serializable()` requests serializable isolation. SQLite uses the access mode to select how to begin a transaction. It does not enforce read-only access.
 
 ### Retrying on contention
 
@@ -107,7 +107,7 @@ Each attempt runs in a fresh transaction. Borrow inputs so the closure implement
 This excerpt from [file-storage](../../gears/file-storage/file-storage/src/infra/storage/store/metadata.rs) shows the version check and audit write in the same transaction.
 
 ```rust
-self.db.transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+self.db.transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
     let bumped = self.repos.files
         .touch_meta(tx, scope, file_id, expected_meta_version, now).await?;
     if !bumped {

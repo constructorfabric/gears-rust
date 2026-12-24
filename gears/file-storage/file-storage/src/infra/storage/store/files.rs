@@ -79,7 +79,7 @@ impl Store {
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let removed = self.repos.files.delete(tx, scope, file_id).await?;
                 if removed {
                     self.repos.audit.insert(tx, &audit).await?;
@@ -129,7 +129,7 @@ impl Store {
         event: Option<FileEvent>,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let removed = self.repos.files.delete(tx, scope, file_id).await?;
                 if removed {
                     self.repos.audit.insert(tx, &audit).await?;
@@ -155,7 +155,7 @@ impl Store {
         event: Option<FileEvent>,
     ) -> Result<bool, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 let scope = AccessScope::allow_all();
                 // Re-check the orphan guard inside the transaction, not on the
                 // caller's earlier snapshot.
@@ -211,7 +211,7 @@ impl Store {
         );
 
         self.db
-            .transaction_with_config(TxConfig::default().with_retry(), async |tx| {
+            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
                 self.repos
                     .files
                     .create_new(tx, &AccessScope::allow_all(), new, file_id, tenant_id, now)

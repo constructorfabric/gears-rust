@@ -370,8 +370,7 @@ impl Outbox {
         let txn = db
             .begin_tx_with_config(TxConfig {
                 isolation,
-                access_mode: None,
-                ..TxConfig::default()
+                ..TxConfig::DATABASE_DEFAULTS
             })
             .await?;
         let store = OutboxStore::new(self.statements());

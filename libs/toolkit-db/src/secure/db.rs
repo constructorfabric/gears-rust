@@ -276,7 +276,7 @@ pub fn transaction_id_for_testing() -> Option<u64> {
 ///
 /// - the outer `None` means "not inside a transaction at all";
 /// - `Some(None)` means "inside a transaction opened at the backend default",
-///   which is what `TxConfig::default()` asks for;
+///   as requested by `Db::transaction`;
 /// - `Some(Some(level))` means the transaction was opened at `level`.
 ///
 /// This records the *request*, not what the backend did with it. That is the
@@ -456,10 +456,9 @@ impl Db {
         self.handle.sea_internal_ref().get_database_backend()
     }
 
-    /// Begin a transaction that may write, at the database's default isolation
-    /// ([`Self::begin_tx_with_config`] with [`TxConfig::default`]).
+    /// Begin a transaction with the database's default isolation and access mode.
     pub(crate) async fn begin_tx(&self) -> Result<DatabaseTransaction, sea_orm::DbErr> {
-        self.begin_tx_with_config(TxConfig::default()).await
+        self.begin_tx_with_config(TxConfig::DATABASE_DEFAULTS).await
     }
 
     /// Begin a transaction with `config`'s isolation and access mode. On a `SQLite`
@@ -560,7 +559,7 @@ impl Db {
         T: Send + 'static,
         E: From<DbError> + Send + 'static,
     {
-        self.transaction_with_config(TxConfig::default(), body)
+        self.transaction_with_config(TxConfig::DATABASE_DEFAULTS, body)
             .await
     }
 
