@@ -71,6 +71,25 @@ async fn scalar_text(conn: &DatabaseConnection, sql: &str) -> Option<String> {
     row.and_then(|r| r.try_get_by_index::<Option<String>>(0).unwrap())
 }
 
+/// A query for `column` of the tenant's latest `event_type` audit record. Latest by the hash
+/// chain: walked back from the tip in `audit_chain_state` through each row's `prev_hash`. Two
+/// records can carry the same `at_utc`, or a later one an earlier instant when the clock steps
+/// back, so the instant does not order them.
+fn latest_on_chain(tenant: impl std::fmt::Display, event_type: &str, column: &str) -> String {
+    format!(
+        "WITH RECURSIVE chain AS ( \
+           SELECT r.*, 0 AS depth FROM bss.secured_audit_record r \
+             JOIN bss.audit_chain_state c \
+               ON c.tenant_id = r.tenant_id AND c.last_row_hash = r.row_hash \
+            WHERE r.tenant_id = '{tenant}' \
+           UNION ALL \
+           SELECT r.*, chain.depth + 1 FROM bss.secured_audit_record r \
+             JOIN chain ON r.tenant_id = chain.tenant_id AND r.row_hash = chain.prev_hash \
+         ) \
+         SELECT {column} FROM chain WHERE event_type = '{event_type}' ORDER BY depth LIMIT 1"
+    )
+}
+
 struct Fixture {
     tenant: Uuid,
     ar_account: Uuid,
@@ -435,12 +454,7 @@ async fn annotation_set_upserts_and_leaves_journal_unchanged() {
     //     `before_after` is the ONLY place change history is kept (design decision D2).
     let ba_before = scalar_text(
         &raw,
-        &format!(
-            "SELECT before_after->>'before' FROM bss.secured_audit_record \
-             WHERE tenant_id='{0}' AND event_type='metadata-change' \
-             ORDER BY at_utc DESC LIMIT 1",
-            f.tenant
-        ),
+        &latest_on_chain(f.tenant, "metadata-change", "before_after->>'before'"),
     )
     .await;
     assert_eq!(
@@ -451,12 +465,7 @@ async fn annotation_set_upserts_and_leaves_journal_unchanged() {
 
     let ba_after = scalar_text(
         &raw,
-        &format!(
-            "SELECT before_after->>'after' FROM bss.secured_audit_record \
-             WHERE tenant_id='{0}' AND event_type='metadata-change' \
-             ORDER BY at_utc DESC LIMIT 1",
-            f.tenant
-        ),
+        &latest_on_chain(f.tenant, "metadata-change", "before_after->>'after'"),
     )
     .await;
     assert_eq!(

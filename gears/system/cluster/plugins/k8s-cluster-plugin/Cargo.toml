@@ -1,6 +1,6 @@
 [package]
 name = "cf-k8s-cluster-plugin"
-version = "0.1.2"
+version = "0.1.13"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -36,6 +36,7 @@ workspace = true
 integration = ["dep:testcontainers", "dep:testcontainers-modules"]
 
 [dependencies]
+toolkit-security = { workspace = true }
 # `otel` pulls in the SDK's OpenTelemetry-backed `ClusterMetrics` adapter so the
 # cache signal set is emitted for free via `InstrumentedCache` (DESIGN §9); the
 # leader/lock signals are emitted natively via `ClusterMetrics::lock_op` /
@@ -58,11 +59,12 @@ toolkit = { workspace = true }
 toolkit-macros = { workspace = true }
 # Per-key / per-prefix watcher fan-out registries (cache/watch.rs, lock/waiters.rs).
 dashmap = { workspace = true }
+# Bounded resourceVersion hints for value-guarded cache writes.
+lru = { workspace = true }
 # Full-jitter on the acquire-contention backoff (DESIGN §4.1).
 rand = { workspace = true }
 # SHA-256 for the injective object-name mapping (DESIGN §2.2). Already a workspace
 # dep at 0.10 (used by file-storage, rustls-corecrypto-provider).
-sha2 = { workspace = true }
 # base64 encode/decode for the `ClusterCacheEntry.spec.value` byte field (DESIGN
 # §2.7): the CRD declares `format: byte` and the Rust spec holds the base64 text.
 base64 = { workspace = true }
@@ -90,6 +92,9 @@ testcontainers = { workspace = true, optional = true }
 testcontainers-modules = { workspace = true, optional = true, features = ["k3s"] }
 
 [dev-dependencies]
+# The workspace's pinned k3s image (`test_containers::k3s()`, docs/TESTING.md
+# 4.4), for the L2/L3 fixture in `tests/integration/common/mod.rs`.
+test-containers = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 # Parses the shipped `deploy/crd.yaml` in the L3 fixture so the *manifest* (not a
 # derived copy) is what gets applied and asserted `Established` — a broken manifest

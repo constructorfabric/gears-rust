@@ -1,741 +1,709 @@
-//! Directory API - contract for service discovery and instance resolution
+//! Directory API contract re-exports, conversions to and from the runtime
+//! read model, and `OpenAPI` hashing.
 
-use anyhow::Result;
-use async_trait::async_trait;
-use std::hash::{Hash, Hasher};
-use std::sync::Arc;
-use uuid::Uuid;
-
-use crate::runtime::{Endpoint, GearInstance, GearManager, GrpcServiceNameConflict};
-
-/// Compute a content token for an `OpenAPI` document, used to detect changes.
+/// Compute the lowercase-hex SHA-256 of an `OpenAPI` document.
 ///
-/// This is a change-detection token (like a k8s `resourceVersion`), **not** a
-/// security digest: the edge only ever compares it against the token from the
-/// previous poll of the *same* directory to decide whether the document
-/// changed. A non-cryptographic `std` hash is therefore sufficient and avoids a
-/// dependency.
-///
-/// Determinism is scoped to a single binary: `DefaultHasher::new()` uses fixed
-/// keys, so identical input yields the same token for the lifetime of one
-/// directory process. `std` does **not** guarantee the algorithm across Rust
-/// toolchain versions, so a rebuilt/upgraded directory may emit a different
-/// token for the same spec — which is benign here, because tokens are only ever
-/// compared within one directory's poll stream (at worst an upgrade triggers a
-/// single spurious refresh). The token must therefore not be persisted or
-/// compared across binaries.
-fn openapi_spec_hash(spec: &str) -> String {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    spec.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+/// This is the stable content hash the worker advertises and the edge verifies
+/// (ADR-0011, "`OpenAPI` document"). Unlike the former `DefaultHasher` token, it
+/// is stable across binaries, so a worker and the edge compute the same value
+/// for the same document.
+#[must_use]
+pub fn openapi_spec_hash(spec: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = toolkit_security::crypto::hash::Sha256::digest(spec);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    hex
 }
 
-// Re-export all types from contracts - this is the single source of truth
 pub use cf_system_sdks::directory::{
-    DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryPermissionDenied,
-    DirectoryServiceNameConflict, GrpcServiceInfo, InstanceState, LabelSelector,
-    RegisterInstanceInfo, ServiceEndpoint, ServiceInstanceInfo,
+    DirectoryAmbiguousTarget, DirectoryClient, DirectoryExclusionsUnsupported,
+    DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied,
+    DirectoryScopeRequired, DirectoryServiceNameConflict, DirectoryUnavailable,
+    DirectoryUnsupported, EndpointExclusions, GrpcServiceInfo, InstanceState, LabelSelector,
+    RegisterAck, RegisterInstanceInfo, RegistrationLease, ReportedState, SCOPED_CONTRACT_LABEL,
+    SCOPED_SCOPE_LABEL, ScopedContract, ScopedTarget, ScopedTransport, ServiceEndpoint,
+    ServiceInstanceInfo, encode_scope,
 };
+// Used by the directory implementations; not part of the supported surface.
+#[doc(hidden)]
+pub use cf_system_sdks::directory::{validate_cross_gear_selector, validate_grpc_services};
 
-/// Project the live runtime [`crate::runtime::InstanceState`] onto the domain
-/// [`InstanceState`] carried on `ServiceInstanceInfo`, so `resolve_by_labels`
-/// callers can apply their own health policy from a single resolve.
-fn runtime_state_to_domain(state: crate::runtime::InstanceState) -> InstanceState {
-    use crate::runtime::InstanceState as Rt;
-    match state {
-        Rt::Registered => InstanceState::Registered,
-        Rt::Ready => InstanceState::Ready,
-        Rt::Healthy => InstanceState::Healthy,
-        Rt::Quarantined => InstanceState::Quarantined,
-        Rt::Draining => InstanceState::Draining,
+use crate::runtime::{
+    Endpoint, GearInstance, GrpcServiceNameConflict, InstanceState as RuntimeInstanceState,
+    ReportedState as RuntimeReportedState,
+};
+use uuid::Uuid;
+
+impl From<ReportedState> for RuntimeReportedState {
+    fn from(state: ReportedState) -> Self {
+        match state {
+            ReportedState::Starting => Self::Starting,
+            ReportedState::Serving => Self::Serving,
+            ReportedState::Draining => Self::Draining,
+        }
     }
 }
 
-/// Project a live [`GearInstance`] into a [`ServiceInstanceInfo`].
-///
-/// `endpoint` prefers gRPC and falls back to REST; an instance advertising
-/// neither yields `endpoint: None` (never an empty-URI sentinel), which the
-/// label paths surface as *no-endpoint, not an error*. Always **spec-free**:
-/// only the `OpenAPI` spec *hash* rides along, never the document (fetched via
-/// `get_openapi_spec`).
-fn project_instance(gear: &str, inst: &GearInstance) -> ServiceInstanceInfo {
-    let endpoint = inst
+impl From<RuntimeInstanceState> for InstanceState {
+    fn from(state: RuntimeInstanceState) -> Self {
+        match state {
+            RuntimeInstanceState::Registered => Self::Registered,
+            RuntimeInstanceState::Ready => Self::Ready,
+            RuntimeInstanceState::Healthy => Self::Healthy,
+            RuntimeInstanceState::Quarantined => Self::Quarantined,
+            RuntimeInstanceState::Draining => Self::Draining,
+        }
+    }
+}
+
+impl From<GrpcServiceNameConflict> for DirectoryServiceNameConflict {
+    fn from(conflict: GrpcServiceNameConflict) -> Self {
+        Self {
+            service_name: conflict.service_name,
+            owner: conflict.owner,
+            recoverable: conflict.recoverable,
+        }
+    }
+}
+
+/// Build the [`GearInstance`] a `RegisterInstance` request describes, with
+/// `instance_id` already parsed from `info.instance_id`.
+pub fn instance_from_registration(info: RegisterInstanceInfo, instance_id: Uuid) -> GearInstance {
+    let mut instance = GearInstance::new(info.gear, instance_id);
+    if let Some(version) = info.version {
+        instance = instance.with_version(version);
+    }
+    for (service_name, endpoint) in info.grpc_services {
+        instance = instance.with_grpc_service(service_name, Endpoint::from_uri(endpoint.uri));
+    }
+    if let Some(endpoint) = info.rest_endpoint {
+        instance = instance.with_rest_endpoint(Endpoint::from_uri(endpoint.uri));
+    }
+    if let Some(hash) = info.openapi_spec_hash {
+        instance = instance.with_openapi_spec_hash(hash);
+    }
+    if !info.labels.is_empty() {
+        instance = instance.with_labels(info.labels);
+    }
+    if let Some(reported) = info.reported_state {
+        instance = instance.with_reported_state(reported.into());
+    }
+    instance
+}
+
+/// Project a stored [`GearInstance`] onto the SDK's [`ServiceInstanceInfo`],
+/// with its current observable state.
+#[must_use]
+pub fn project_instance(
+    manager: &crate::runtime::GearManager,
+    instance: &GearInstance,
+) -> Option<ServiceInstanceInfo> {
+    let cutoff = Some(manager.confirmed_route_cutoff(instance)?);
+    let endpoint = instance
         .grpc_services
         .values()
         .next()
-        .or(inst.rest_endpoint.as_ref())
-        .map(|ep| ServiceEndpoint::new(ep.uri.clone()));
+        .or(instance.rest_endpoint.as_ref())
+        .map(|endpoint| ServiceEndpoint::new(endpoint.uri.clone()).with_route_cutoff(cutoff));
 
-    ServiceInstanceInfo::new(gear, inst.instance_id.to_string())
-        .with_endpoint(endpoint)
-        .with_version(inst.version.clone())
-        .with_rest_endpoint(
-            inst.rest_endpoint
-                .as_ref()
-                .map(|ep| ServiceEndpoint::new(ep.uri.clone())),
-        )
-        .with_openapi_spec_hash(inst.openapi_spec.as_deref().map(openapi_spec_hash))
-        // Carry every published gRPC service back so the directory-register
-        // phase can augment (not clobber) this instance when it adds a REST
-        // endpoint.
-        .with_grpc_services(
-            inst.grpc_services
-                .iter()
-                .map(|(name, e)| (name.clone(), ServiceEndpoint::new(e.uri.clone())))
-                .collect(),
-        )
-        .with_labels(inst.labels.clone())
-        .with_state(runtime_state_to_domain(inst.state()))
+    Some(
+        ServiceInstanceInfo::new(&instance.gear, instance.instance_id.to_string())
+            .with_endpoint(endpoint)
+            .with_version(instance.version.clone())
+            .with_rest_endpoint(instance.rest_endpoint.as_ref().map(|endpoint| {
+                ServiceEndpoint::new(endpoint.uri.clone()).with_route_cutoff(cutoff)
+            }))
+            .with_openapi_spec_hash(instance.openapi_spec_hash.clone())
+            .with_grpc_services(
+                instance
+                    .grpc_services
+                    .iter()
+                    .map(|(name, endpoint)| {
+                        (
+                            name.clone(),
+                            ServiceEndpoint::new(endpoint.uri.clone()).with_route_cutoff(cutoff),
+                        )
+                    })
+                    .collect(),
+            )
+            .with_labels(instance.labels.clone())
+            .with_state(instance.state().into()),
+    )
 }
 
-/// Local implementation of `DirectoryClient` that delegates to `GearManager`
+/// Answer [`DirectoryClient::resolve_instances`] from the runtime read model.
 ///
-/// This is the in-process implementation used by gears running in the same
-/// process as the gear orchestrator.
-pub struct LocalDirectoryClient {
-    mgr: Arc<GearManager>,
+/// A record whose scoped claim the current policy does not allow is omitted. A
+/// shared store can hold one written by a replica without this policy.
+///
+/// # Errors
+/// Returns [`DirectoryInvalidArgument`] for an empty or malformed selector and
+/// [`DirectoryUnavailable`] when the directory cannot evaluate its leases.
+pub fn resolve_instances(
+    manager: &crate::runtime::GearManager,
+    selector: &LabelSelector,
+) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
+    validate_cross_gear_selector(selector)?;
+    let policy = manager.scoped_contracts();
+    let mut found = Vec::new();
+    for instance in manager.snapshot_matching(selector)? {
+        if let Err(error) = policy.check_claim(&instance.gear, &instance.labels) {
+            // Labels come from the publisher, so the log leaves them out.
+            tracing::debug!(
+                gear = %instance.gear,
+                instance_id = %instance.instance_id,
+                %error,
+                "omitting instance whose scoped claim is not allowed from cross-gear lookup"
+            );
+            continue;
+        }
+        match project_instance(manager, &instance) {
+            Some(info) => found.push(info),
+            // Either the lease just ran out, or the clock lost its trust after
+            // the snapshot. Only the first means that the instance is gone.
+            None => manager.require_usable_directory_clock()?,
+        }
+    }
+    Ok(found)
 }
 
-impl LocalDirectoryClient {
-    #[must_use]
-    pub fn new(mgr: Arc<GearManager>) -> Self {
-        Self { mgr }
-    }
-}
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use anyhow::Result;
+    use async_trait::async_trait;
+    use std::sync::Arc;
+    use uuid::Uuid;
 
-#[async_trait]
-impl DirectoryClient for LocalDirectoryClient {
-    // Every lookup below is an in-memory `GearManager` map read, so `None` can
-    // only ever mean "nothing registered under that name" — this client has no
-    // backend and therefore no failure mode. Returning the typed
-    // `DirectoryNotFound` sentinel rather than a bare `anyhow` is what lets
-    // `DirectoryEndpointResolver` report `Ok(None)` ("provider not up yet")
-    // instead of `Err` ("the directory is broken"); the difference decides
-    // whether a routine startup race is logged at `debug` or `warn`.
-    async fn resolve_grpc_service(&self, service_name: &str) -> Result<ServiceEndpoint> {
-        if let Some((_gear, _inst, ep)) = self.mgr.pick_service_round_robin(service_name) {
-            return Ok(ServiceEndpoint::new(ep.uri));
+    use super::{
+        DirectoryClient, DirectoryInvalidArgument, DirectoryNotFound, DirectoryScopeRequired,
+        EndpointExclusions, LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease,
+        ReportedState, ServiceEndpoint, ServiceInstanceInfo, instance_from_registration,
+        project_instance, validate_grpc_services,
+    };
+    use crate::runtime::GearManager;
+
+    /// Test-only in-process `DirectoryClient` backed by a `GearManager`.
+    ///
+    /// Runtime code should use the adapter owned by the service-discovery gear.
+    pub struct ManagerDirectoryClient(Arc<GearManager>);
+
+    impl ManagerDirectoryClient {
+        /// Create a test client backed by `manager`.
+        #[must_use]
+        pub fn new(manager: Arc<GearManager>) -> Self {
+            Self(manager)
         }
-
-        Err(DirectoryNotFound::new(format!("service {service_name}")).into())
     }
 
-    async fn resolve_rest_service(&self, gear_name: &str) -> Result<ServiceEndpoint> {
-        if let Some(ep) = self.mgr.pick_rest_endpoint_round_robin(gear_name) {
-            return Ok(ServiceEndpoint::new(ep.uri));
-        }
-
-        Err(DirectoryNotFound::new(format!("gear {gear_name}")).into())
-    }
-
-    async fn get_openapi_spec(&self, gear_name: &str) -> Result<String> {
-        self.mgr.openapi_spec_of(gear_name).ok_or_else(|| {
-            DirectoryNotFound::new(format!("openapi spec for gear {gear_name}")).into()
+    fn registration_id(instance_id: &str) -> Result<Uuid> {
+        Uuid::parse_str(instance_id).map_err(|error| {
+            anyhow::Error::from(DirectoryInvalidArgument::new(format!(
+                "invalid instance_id '{instance_id}': {error}"
+            )))
         })
     }
 
-    async fn list_instances(&self, gear: &str) -> Result<Vec<ServiceInstanceInfo>> {
-        // Base label-targeting enumeration: project every instance, including
-        // endpoint-less ones (no-endpoint contract; see `project_instance`).
-        Ok(self
-            .mgr
-            .instances_of(gear)
-            .iter()
-            .map(|inst| project_instance(gear, inst))
-            .collect())
-    }
-
-    async fn resolve_by_labels(
-        &self,
-        gear: &str,
-        selector: &LabelSelector,
-    ) -> Result<Vec<ServiceInstanceInfo>> {
-        // Filter by selector only: no health/endpoint filtering, so a matched
-        // endpoint-less instance is still returned for the caller to fall back on.
-        Ok(self
-            .mgr
-            .instances_of(gear)
-            .iter()
-            .map(|inst| project_instance(gear, inst))
-            .filter(|i| selector.matches(&i.labels))
-            .collect())
-    }
-
-    async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {
-        // Edge snapshot: drop labels (shared `without_labels`) and, unlike the
-        // label paths, skip endpoint-less instances — the edge needs a dialable
-        // URI — with a `debug!` so the omission is observable.
-        Ok(self
-            .mgr
-            .all_instances()
-            .iter()
-            .filter_map(|inst| {
-                let info = project_instance(&inst.gear, inst);
-                if info.endpoint.is_none() {
-                    tracing::debug!(
-                        gear = %inst.gear,
-                        instance_id = %inst.instance_id,
-                        "skipping instance with no gRPC or REST endpoint from cross-gear snapshot"
-                    );
-                    return None;
-                }
-                Some(info.without_labels())
-            })
-            .collect())
-    }
-
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> Result<()> {
-        // Parse instance_id from string to Uuid
-        let instance_id = Uuid::parse_str(&info.instance_id).map_err(|e| {
-            // A malformed instance_id is a client error, not a server fault:
-            // return the typed `DirectoryInvalidArgument` so a gRPC front-end
-            // maps it to `InvalidArgument` (and the caller stops retrying)
-            // rather than a bare `anyhow!` reported as `Internal`.
-            anyhow::Error::from(DirectoryInvalidArgument::new(format!(
-                "invalid instance_id '{}': {e}",
-                info.instance_id
-            )))
-        })?;
-
-        // Validate labels at the store boundary, not just at the gRPC
-        // front-end: this is the single point every registration path (remote
-        // gRPC, in-process, or a future transport) funnels through, so
-        // enforcing the shared rules here means an invalid label can never be
-        // stored regardless of how it arrived. The typed error maps to
-        // `InvalidArgument` at the wire boundary.
-        cf_system_sdks::directory::validate_labels(&info.labels)
-            .map_err(|e| anyhow::Error::from(DirectoryInvalidArgument::new(e.to_string())))?;
-
-        // Build a GearInstance from RegisterInstanceInfo
-        let mut instance = GearInstance::new(info.gear.clone(), instance_id);
-
-        // Apply version if provided
-        if let Some(version) = info.version {
-            instance = instance.with_version(version);
-        }
-
-        // Add all gRPC services
-        for (service_name, endpoint) in info.grpc_services {
-            instance = instance.with_grpc_service(service_name, Endpoint::from_uri(endpoint.uri));
-        }
-
-        // Apply REST endpoint if provided
-        if let Some(rest) = info.rest_endpoint {
-            instance = instance.with_rest_endpoint(Endpoint::from_uri(rest.uri));
-        }
-
-        // Apply OpenAPI spec if provided
-        if let Some(spec) = info.openapi_spec {
-            instance = instance.with_openapi_spec(spec);
-        }
-
-        // Apply stable addressing labels if provided
-        if !info.labels.is_empty() {
-            instance = instance.with_labels(info.labels);
-        }
-
-        // Register the instance, enforcing single-gear ownership of every gRPC
-        // service name it advertises atomically (check + insert under one lock)
-        // so two gears cannot race to claim the same name. A conflict is a typed
-        // sentinel the gRPC boundary maps to a status whose code reflects whether
-        // the conflict is recoverable (`recoverable` is carried across).
-        self.mgr.register_instance(Arc::new(instance)).map_err(
-            |GrpcServiceNameConflict {
-                 service_name,
-                 owner,
-                 recoverable,
-             }| {
-                anyhow::Error::from(DirectoryServiceNameConflict {
-                    service_name,
-                    owner,
-                    recoverable,
+    #[async_trait]
+    impl DirectoryClient for ManagerDirectoryClient {
+        async fn resolve_grpc_service(&self, service_name: &str) -> Result<ServiceEndpoint> {
+            if self.0.scoped_contracts().is_scoped_service(service_name) {
+                return Err(DirectoryScopeRequired::new(service_name).into());
+            }
+            self.0
+                .pick_service_round_robin(service_name)
+                .and_then(|(_, instance, endpoint)| {
+                    let cutoff = self.0.confirmed_route_cutoff(&instance)?;
+                    Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
                 })
-            },
-        )?;
+                .ok_or_else(|| DirectoryNotFound::new(format!("service {service_name}")).into())
+        }
 
-        Ok(())
-    }
+        async fn resolve_rest_service(&self, gear_name: &str) -> Result<ServiceEndpoint> {
+            self.0
+                .pick_rest_route_round_robin(gear_name)
+                .and_then(|(instance, endpoint)| {
+                    let cutoff = self.0.confirmed_route_cutoff(&instance)?;
+                    Some(ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff)))
+                })
+                .ok_or_else(|| DirectoryNotFound::new(format!("gear {gear_name}")).into())
+        }
 
-    async fn deregister_instance(&self, gear: &str, instance_id: &str) -> Result<()> {
-        let instance_id = Uuid::parse_str(instance_id)
-            .map_err(|e| anyhow::anyhow!("Invalid instance_id '{instance_id}': {e}"))?;
-        self.mgr.deregister(gear, instance_id);
-        Ok(())
-    }
+        async fn resolve_grpc_service_excluding(
+            &self,
+            service_name: &str,
+            excluded: &EndpointExclusions,
+        ) -> Result<ServiceEndpoint> {
+            if self.0.scoped_contracts().is_scoped_service(service_name) {
+                return Err(DirectoryScopeRequired::new(service_name).into());
+            }
+            self.0
+                .resolve_service_excluding(service_name, excluded)?
+                .map(|(endpoint, cutoff)| {
+                    ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff))
+                })
+                .ok_or_else(|| {
+                    DirectoryNotFound::new(format!(
+                        "alternative endpoint for service {service_name}"
+                    ))
+                    .into()
+                })
+        }
 
-    async fn send_heartbeat(&self, gear: &str, instance_id: &str) -> Result<()> {
-        let instance_id = Uuid::parse_str(instance_id)
-            .map_err(|e| anyhow::anyhow!("Invalid instance_id '{instance_id}': {e}"))?;
-        self.mgr
-            .update_heartbeat(gear, instance_id, std::time::Instant::now());
-        Ok(())
+        async fn resolve_rest_service_excluding(
+            &self,
+            gear_name: &str,
+            excluded: &EndpointExclusions,
+        ) -> Result<ServiceEndpoint> {
+            self.0
+                .resolve_rest_route_excluding(gear_name, excluded)?
+                .map(|(endpoint, cutoff)| {
+                    ServiceEndpoint::new(endpoint.uri).with_route_cutoff(Some(cutoff))
+                })
+                .ok_or_else(|| {
+                    DirectoryNotFound::new(format!("alternative endpoint for gear {gear_name}"))
+                        .into()
+                })
+        }
+
+        async fn list_instances(&self, gear: &str) -> Result<Vec<ServiceInstanceInfo>> {
+            Ok(self
+                .0
+                .instances_of(gear)
+                .iter()
+                .filter_map(|instance| project_instance(&self.0, instance))
+                .collect())
+        }
+
+        async fn resolve_by_labels(
+            &self,
+            gear: &str,
+            selector: &LabelSelector,
+        ) -> Result<Vec<ServiceInstanceInfo>> {
+            Ok(self
+                .0
+                .instances_of(gear)
+                .iter()
+                .filter_map(|instance| project_instance(&self.0, instance))
+                .filter(|instance| selector.matches(&instance.labels))
+                .collect())
+        }
+
+        async fn resolve_instances(
+            &self,
+            selector: &LabelSelector,
+        ) -> Result<Vec<ServiceInstanceInfo>> {
+            super::resolve_instances(&self.0, selector)
+        }
+
+        async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {
+            Ok(self
+                .0
+                .all_instances()
+                .iter()
+                .filter_map(|instance| {
+                    let info = project_instance(&self.0, instance)?;
+                    info.endpoint.is_some().then(|| info.without_labels())
+                })
+                .collect())
+        }
+
+        async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck> {
+            cf_system_sdks::directory::validate_labels(&info.labels).map_err(|error| {
+                anyhow::Error::from(DirectoryInvalidArgument::new(error.to_string()))
+            })?;
+            validate_grpc_services(&info.grpc_services)?;
+            let id = registration_id(&info.instance_id)?;
+            let session_id = info.session_id;
+            let lease = info.lease;
+            self.0.register_leased(
+                Arc::new(instance_from_registration(info, id)),
+                session_id,
+                lease,
+            )
+        }
+
+        async fn deregister_instance(
+            &self,
+            gear: &str,
+            instance_id: &str,
+            lease: RegistrationLease,
+        ) -> Result<()> {
+            self.0
+                .deregister_leased(gear, registration_id(instance_id)?, lease)
+        }
+
+        async fn heartbeat(
+            &self,
+            gear: &str,
+            instance_id: &str,
+            lease: RegistrationLease,
+            reported: Option<ReportedState>,
+        ) -> Result<()> {
+            self.0.heartbeat_leased(
+                gear,
+                registration_id(instance_id)?,
+                lease,
+                reported.map(Into::into),
+            )
+        }
     }
 }
 
 #[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    use super::*;
+    use super::{DirectoryClient, DirectoryInvalidArgument, RegistrationLease, openapi_spec_hash};
+    use crate::directory::test_support::ManagerDirectoryClient;
+    use crate::runtime::GearManager;
+    use std::sync::Arc;
+
+    #[test]
+    fn openapi_hash_is_sha256_hex() {
+        assert_eq!(
+            openapi_spec_hash(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
 
     #[tokio::test]
-    async fn test_resolve_grpc_service_not_found() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(dir);
+    async fn clock_loss_after_selection_prevents_export_of_endpoint_validity() {
+        use crate::runtime::{Endpoint, GearInstance};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, SystemTime};
 
-        let err = api
-            .resolve_grpc_service("nonexistent.Service")
+        let manager = Arc::new(GearManager::new());
+        let client = ManagerDirectoryClient::new(Arc::clone(&manager));
+        manager
+            .upsert_record(
+                Arc::new(
+                    GearInstance::new("worker", uuid::Uuid::now_v7())
+                        .with_rest_endpoint(Endpoint::http("worker", 8080))
+                        .with_grpc_service("worker.Svc", Endpoint::http("worker", 8081)),
+                ),
+                SystemTime::now() + Duration::from_secs(10),
+            )
+            .unwrap();
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let check = Arc::clone(&calls);
+        manager
+            .set_directory_clock_check(Arc::new(move || check.fetch_add(1, Ordering::SeqCst) == 0));
+        assert!(client.resolve_rest_service("worker").await.is_err());
+        calls.store(0, Ordering::SeqCst);
+        assert!(client.resolve_grpc_service("worker.Svc").await.is_err());
+        calls.store(0, Ordering::SeqCst);
+        assert!(client.list_all_instances().await.unwrap().is_empty());
+    }
+
+    /// A lookup that cannot evaluate leases must not look like a missing
+    /// provider, whether the clock fails before the snapshot or after it.
+    #[tokio::test]
+    async fn cross_gear_lookup_reports_an_untrusted_clock_as_unavailable() {
+        use super::{DirectoryNotFound, DirectoryUnavailable, ScopedContract, ScopedTransport};
+        use crate::runtime::{Endpoint, GearInstance, ReportedState, ScopedContractPolicy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let manager = Arc::new(GearManager::new());
+        let publishers = [("ecb".to_owned(), vec!["gts:ecb".to_owned()])].into();
+        manager.set_scoped_contracts(Arc::new(
+            ScopedContractPolicy::default()
+                .with_contract("billing.Rates.v1", None, &publishers)
+                .unwrap(),
+        ));
+        let claim = ScopedContract::new("billing.Rates.v1", "gts:ecb").unwrap();
+        manager
+            .register_instance(Arc::new(
+                GearInstance::new("ecb", uuid::Uuid::now_v7())
+                    .with_rest_endpoint(Endpoint::http("ecb", 8080))
+                    .with_labels(claim.labels())
+                    .with_reported_state(ReportedState::Serving),
+            ))
+            .unwrap();
+        let client = ManagerDirectoryClient::new(Arc::clone(&manager));
+
+        let checks = Arc::new(AtomicUsize::new(0));
+        for trusted_checks in [0, 1] {
+            checks.store(0, Ordering::SeqCst);
+            let made = Arc::clone(&checks);
+            manager.set_directory_clock_check(Arc::new(move || {
+                made.fetch_add(1, Ordering::SeqCst) < trusted_checks
+            }));
+            let error = claim
+                .resolve(&client, ScopedTransport::Rest)
+                .await
+                .unwrap_err();
+            assert!(error.is::<DirectoryUnavailable>(), "{error:#}");
+        }
+
+        manager.set_directory_clock_check(Arc::new(|| true));
+        claim.resolve(&client, ScopedTransport::Rest).await.unwrap();
+        let absent = ScopedContract::new("billing.Rates.v1", "gts:bank").unwrap();
+        let error = absent
+            .resolve(&client, ScopedTransport::Rest)
             .await
             .unwrap_err();
-        // Asserting `is_err()` alone would pass for a bare `anyhow` too, which
-        // is what this client used to return — and which
-        // `DirectoryEndpointResolver` reads as "the directory is broken".
-        assert!(
-            err.downcast_ref::<DirectoryNotFound>().is_some(),
-            "expected the typed not-found sentinel, got: {err:?}"
-        );
+        assert!(error.is::<DirectoryNotFound>(), "{error:#}");
     }
 
     #[tokio::test]
-    async fn test_register_instance_via_api() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(dir.clone());
+    #[tracing_test::traced_test]
+    async fn cross_gear_lookup_returns_authorized_claims_only() {
+        use super::{
+            DirectoryScopeRequired, LabelSelector, RegisterInstanceInfo, ReportedState,
+            ScopedContract, ScopedTransport, ServiceEndpoint,
+        };
+        use crate::runtime::{Endpoint, GearInstance, ScopedContractPolicy};
+        use std::time::{Duration, SystemTime};
 
-        let instance_id = Uuid::new_v4();
-        // Register an instance through the API
-        let register_info = RegisterInstanceInfo::new("test_gear", instance_id.to_string())
-            .with_grpc_services(vec![(
-                "test.Service".to_owned(),
-                ServiceEndpoint::http("127.0.0.1", 8001),
-            )])
-            .with_version("1.0.0");
-
-        api.register_instance(register_info).await.unwrap();
-
-        // Verify the instance was registered
-        let instances = dir.instances_of("test_gear");
-        assert_eq!(instances.len(), 1);
-        assert_eq!(instances[0].instance_id, instance_id);
-        assert_eq!(instances[0].version, Some("1.0.0".to_owned()));
-        assert!(instances[0].grpc_services.contains_key("test.Service"));
-    }
-
-    #[tokio::test]
-    async fn register_rejects_invalid_labels_at_store_boundary() {
-        // Validation is enforced at the store, not only at the gRPC front-end:
-        // an invalid label registered in-process must be rejected here (typed
-        // as DirectoryInvalidArgument) and never reach the manager.
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(Arc::clone(&dir));
-
-        let err = api
+        const SERVICE: &str = "billing.v1.Rates";
+        let manager = Arc::new(GearManager::new());
+        let publishers = [("ecb".to_owned(), vec!["gts:ecb".to_owned()])].into();
+        manager.set_scoped_contracts(Arc::new(
+            ScopedContractPolicy::default()
+                .with_contract("billing.Rates.v1", Some(SERVICE), &publishers)
+                .unwrap(),
+        ));
+        let client = ManagerDirectoryClient::new(Arc::clone(&manager));
+        let claim = ScopedContract::new("billing.Rates.v1", "gts:ecb").unwrap();
+        client
             .register_instance(
-                RegisterInstanceInfo::new("worker", Uuid::new_v4().to_string())
-                    .with_rest_endpoint(ServiceEndpoint::new("http://worker:8080"))
-                    .with_labels(labels(&[("bad key", "7")])),
-            )
-            .await
-            .expect_err("an invalid label must be rejected at the store boundary");
-        assert!(
-            err.downcast_ref::<DirectoryInvalidArgument>().is_some(),
-            "store-boundary label rejection must be typed InvalidArgument, got: {err}"
-        );
-        assert!(
-            dir.instances_of("worker").is_empty(),
-            "a rejected registration must not be stored"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_register_and_resolve_rest_and_openapi() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(dir.clone());
-
-        let instance_id = Uuid::new_v4();
-        let register_info = RegisterInstanceInfo::new("billing", instance_id.to_string())
-            .with_version("1.0.0")
-            .with_rest_endpoint(ServiceEndpoint::http("billing", 8080))
-            .with_openapi_spec("{\"openapi\":\"3.1.0\"}");
-
-        api.register_instance(register_info).await.unwrap();
-
-        // REST endpoint resolves to the registered base URL.
-        let resolved = api.resolve_rest_service("billing").await.unwrap();
-        assert_eq!(resolved.uri, concat!("http", "://billing:8080"));
-
-        // OpenAPI spec can be retrieved.
-        let spec = api.get_openapi_spec("billing").await.unwrap();
-        assert!(spec.contains("openapi"));
-    }
-
-    #[tokio::test]
-    async fn test_resolve_rest_and_openapi_not_found() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(dir);
-
-        // The typed sentinel is what distinguishes "provider not up yet" from
-        // a directory failure — see `DirectoryEndpointResolver`.
-        let rest_err = api.resolve_rest_service("missing").await.unwrap_err();
-        assert!(
-            rest_err.downcast_ref::<DirectoryNotFound>().is_some(),
-            "expected the typed not-found sentinel, got: {rest_err:?}"
-        );
-
-        let spec_err = api.get_openapi_spec("missing").await.unwrap_err();
-        assert!(
-            spec_err.downcast_ref::<DirectoryNotFound>().is_some(),
-            "expected the typed not-found sentinel, got: {spec_err:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_deregister_instance_via_api() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(dir.clone());
-
-        let instance_id = Uuid::new_v4();
-        // Register an instance first
-        let inst = Arc::new(GearInstance::new("test_gear", instance_id));
-        dir.register_instance(inst).unwrap();
-
-        // Verify it exists
-        assert_eq!(dir.instances_of("test_gear").len(), 1);
-
-        // Deregister via API
-        api.deregister_instance("test_gear", &instance_id.to_string())
-            .await
-            .unwrap();
-
-        // Verify it's gone
-        assert_eq!(dir.instances_of("test_gear").len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_send_heartbeat_via_api() {
-        use crate::runtime::InstanceState;
-
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(dir.clone());
-
-        let instance_id = Uuid::new_v4();
-        // Register an instance first
-        let inst = Arc::new(GearInstance::new("test_gear", instance_id));
-        dir.register_instance(inst).unwrap();
-
-        // Verify initial state is Registered
-        let instances = dir.instances_of("test_gear");
-        assert_eq!(instances[0].state(), InstanceState::Registered);
-
-        // Send heartbeat via API
-        api.send_heartbeat("test_gear", &instance_id.to_string())
-            .await
-            .unwrap();
-
-        // Verify state transitioned to Healthy
-        let instances = dir.instances_of("test_gear");
-        assert_eq!(instances[0].state(), InstanceState::Healthy);
-    }
-
-    #[tokio::test]
-    async fn test_list_all_instances_across_gears() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(Arc::clone(&dir));
-
-        // Two REST-only OoP gears (no gRPC services) + one gRPC-only gear.
-        for (gear, port) in [("billing", 8080u16), ("catalog", 8081u16)] {
-            api.register_instance(
-                RegisterInstanceInfo::new(gear, Uuid::new_v4().to_string())
-                    .with_version("1.0.0")
-                    .with_rest_endpoint(ServiceEndpoint::http(gear, port))
-                    .with_openapi_spec(format!("{{\"openapi\":\"3.1.0\",\"x\":\"{gear}\"}}")),
-            )
-            .await
-            .unwrap();
-        }
-
-        // gRPC-only gear: gRPC service metadata and no REST endpoint / spec. This
-        // exercises gRPC endpoint selection in `list_all_instances` (which prefers
-        // a gRPC endpoint for the primary `endpoint`).
-        api.register_instance(
-            RegisterInstanceInfo::new("reporting", Uuid::new_v4().to_string())
-                .with_grpc_services(vec![(
-                    "reporting.Service".to_owned(),
-                    ServiceEndpoint::new("http://reporting:7000"),
-                )])
-                .with_version("1.0.0"),
-        )
-        .await
-        .unwrap();
-
-        let all = api.list_all_instances().await.unwrap();
-        assert_eq!(all.len(), 3);
-
-        let billing = all.iter().find(|i| i.gear == "billing").expect("billing");
-        assert_eq!(
-            billing.rest_endpoint.as_ref().map(|e| e.uri.as_str()),
-            Some("http://billing:8080")
-        );
-        // The cross-gear snapshot never inlines the OpenAPI document; it carries
-        // only the hash, and consumers fetch the document per gear via
-        // `get_openapi_spec`.
-        assert!(billing.openapi_spec_hash.is_some());
-        assert!(
-            api.get_openapi_spec("billing")
-                .await
-                .expect("billing spec")
-                .contains("billing")
-        );
-
-        // The gRPC-only gear resolves its primary endpoint from gRPC metadata and
-        // carries no REST endpoint or OpenAPI spec.
-        let reporting = all
-            .iter()
-            .find(|i| i.gear == "reporting")
-            .expect("reporting");
-        assert_eq!(
-            reporting.endpoint.as_ref().map(|e| e.uri.as_str()),
-            Some("http://reporting:7000")
-        );
-        assert!(reporting.rest_endpoint.is_none());
-        assert!(reporting.openapi_spec_hash.is_none());
-    }
-
-    fn labels(pairs: &[(&str, &str)]) -> std::collections::BTreeMap<String, String> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn register_carries_labels_into_list_instances() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(Arc::clone(&dir));
-
-        api.register_instance(
-            RegisterInstanceInfo::new("worker", Uuid::new_v4().to_string())
-                .with_grpc_services(vec![(
-                    "worker.Svc".to_owned(),
-                    ServiceEndpoint::new("http://worker:7000"),
-                )])
-                .with_labels(labels(&[("shard", "7")])),
-        )
-        .await
-        .unwrap();
-
-        let listed = api.list_instances("worker").await.unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].labels.get("shard"), Some(&"7".to_owned()));
-    }
-
-    #[tokio::test]
-    async fn resolve_by_labels_selects_matching_instances() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(Arc::clone(&dir));
-
-        for (id, shard) in [("a", "7"), ("b", "8"), ("c", "7")] {
-            api.register_instance(
-                RegisterInstanceInfo::new("worker", Uuid::new_v4().to_string())
+                RegisterInstanceInfo::new("ecb", uuid::Uuid::now_v7().to_string())
+                    .with_rest_endpoint(ServiceEndpoint::new("http://ecb:8080"))
                     .with_grpc_services(vec![(
-                        format!("worker.{id}"),
-                        ServiceEndpoint::new(format!("http://worker-{id}:7000")),
+                        SERVICE.to_owned(),
+                        ServiceEndpoint::new("http://ecb:9000"),
                     )])
-                    .with_labels(labels(&[("shard", shard)])),
+                    .with_labels(claim.labels())
+                    .with_reported_state(ReportedState::Serving),
             )
             .await
             .unwrap();
-        }
-
-        let matched = api
-            .resolve_by_labels("worker", &LabelSelector::new().with("shard", "7"))
-            .await
+        // A store shared with a replica that lacks the policy can deliver a
+        // record claiming a scope its gear may not publish.
+        let intruder = uuid::Uuid::now_v7();
+        manager
+            .upsert_record(
+                Arc::new(
+                    GearInstance::new("intruder", intruder)
+                        .with_rest_endpoint(Endpoint::http("intruder", 8080))
+                        .with_labels(claim.labels())
+                        .with_reported_state(crate::runtime::ReportedState::Serving),
+                ),
+                SystemTime::now() + Duration::from_secs(60),
+            )
             .unwrap();
-        assert_eq!(matched.len(), 2, "two instances carry shard=7");
-        assert!(
-            matched
+
+        let rest = claim.resolve(&client, ScopedTransport::Rest).await.unwrap();
+        assert_eq!(rest.endpoint.uri, "http://ecb:8080");
+        assert!(rest.endpoint.route_valid_until.is_some());
+        let grpc = ScopedTransport::Grpc {
+            service_name: SERVICE,
+        };
+        let grpc = claim.resolve(&client, grpc).await.unwrap();
+        assert_eq!(grpc.endpoint.uri, "http://ecb:9000");
+
+        // The omission is visible to an operator, without the published labels.
+        logs_assert(|lines: &[&str]| {
+            lines
                 .iter()
-                .all(|i| i.labels.get("shard") == Some(&"7".to_owned()))
-        );
+                .any(|line| {
+                    line.contains("DEBUG") && line.contains("omitting instance whose scoped claim")
+                })
+                .then_some(())
+                .ok_or_else(|| "the omission is not logged at debug level".to_owned())
+        });
+        assert!(logs_contain("gear=intruder"));
+        assert!(logs_contain(&intruder.to_string()));
+        assert!(logs_contain(
+            "not a configured publisher of the claimed scope"
+        ));
+        assert!(!logs_contain(&claim.labels()[super::SCOPED_SCOPE_LABEL]));
+
+        let empty = client.resolve_instances(&LabelSelector::new()).await;
+        assert!(empty.unwrap_err().is::<DirectoryInvalidArgument>());
+        let unqualified = client.resolve_grpc_service(SERVICE).await;
+        assert!(unqualified.unwrap_err().is::<DirectoryScopeRequired>());
+    }
+
+    /// The clock check runs between the snapshot and the projection of the
+    /// second record. Here it moves that record to another scope, so it also
+    /// deadlocks if the lookup still holds a guard on the records.
+    #[test]
+    fn cross_gear_lookup_never_pairs_an_old_scope_with_a_renewed_lease() {
+        use super::{InstanceState, ScopedContract, ScopedTransport, resolve_instances};
+        use crate::runtime::{Endpoint, GearInstance, ReportedState, ScopedContractPolicy};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let grace = Duration::from_secs(10);
+        let manager = Arc::new(GearManager::new().with_lease_policy(grace, grace));
+        let scopes = ["gts:old", "gts:new"].map(str::to_owned).to_vec();
+        manager.set_scoped_contracts(Arc::new(
+            ScopedContractPolicy::default()
+                .with_contract(
+                    "billing.Rates.v1",
+                    None,
+                    &[("ecb".to_owned(), scopes)].into(),
+                )
+                .unwrap(),
+        ));
+        let [old, new] = ["gts:old", "gts:new"]
+            .map(|scope| ScopedContract::new("billing.Rates.v1", scope).unwrap());
+        let record = |id, host: &str, claim: &ScopedContract, state| {
+            Arc::new(
+                GearInstance::new("ecb", id)
+                    .with_rest_endpoint(Endpoint::http(host, 8080))
+                    .with_labels(claim.labels())
+                    .with_reported_state(state),
+            )
+        };
+        let [first, moved] = [uuid::Uuid::now_v7(), uuid::Uuid::now_v7()];
+        for id in [first, moved] {
+            manager
+                .register_instance(record(id, "old", &old, ReportedState::Starting))
+                .unwrap();
+        }
+        let old_cutoff = manager.instances_of("ecb")[1].route_cutoff();
+
+        manager.set_lease_policy(Duration::from_mins(5), grace);
+        let update = record(moved, "new", &new, ReportedState::Serving);
+        let calls = AtomicUsize::new(0);
+        let weak = Arc::downgrade(&manager);
+        manager.set_directory_clock_check(Arc::new(move || {
+            if calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                let manager = weak.upgrade().unwrap();
+                manager.register_instance(Arc::clone(&update)).unwrap();
+            }
+            true
+        }));
+
+        let found = resolve_instances(&manager, &old.selector()).unwrap();
+        let stale = found
+            .iter()
+            .find(|instance| instance.instance_id == moved.to_string())
+            .unwrap();
+        assert_eq!(stale.state, InstanceState::Registered);
+        let endpoint = stale.rest_endpoint.as_ref().unwrap();
+        assert_eq!(endpoint.uri, "http://old:8080");
+        assert_eq!(endpoint.route_valid_until, Some(old_cutoff));
+        assert!(old.select(found, ScopedTransport::Rest).is_err());
+
+        // The next lookup sees the complete update.
+        let left = resolve_instances(&manager, &old.selector()).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].instance_id, first.to_string());
+        let found = resolve_instances(&manager, &new.selector()).unwrap();
+        let target = new.select(found, ScopedTransport::Rest).unwrap();
+        assert_eq!(target.endpoint.uri, "http://new:8080");
+        assert!(target.endpoint.route_valid_until > Some(old_cutoff));
     }
 
     #[tokio::test]
-    async fn labelless_reregister_preserves_labels_through_api() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(Arc::clone(&dir));
+    async fn manager_directory_client_uses_directory_invalid_argument_for_bad_request_ids() {
+        let client = ManagerDirectoryClient::new(Arc::new(GearManager::new()));
 
-        let instance_id = Uuid::new_v4().to_string();
-        api.register_instance(
-            RegisterInstanceInfo::new("worker", instance_id.clone())
-                .with_rest_endpoint(ServiceEndpoint::new("http://worker:8080"))
-                .with_labels(labels(&[("shard", "7")])),
-        )
-        .await
-        .unwrap();
+        let lease = RegistrationLease {
+            session_id: uuid::Uuid::new_v4(),
+            lease_id: uuid::Uuid::new_v4(),
+            generation: 1,
+        };
+        assert!(matches!(
+            client.deregister_instance("gear", "not-a-uuid", lease).await,
+            Err(error) if error.is::<DirectoryInvalidArgument>()
+        ));
+        assert!(matches!(
+            client.heartbeat("gear", "not-a-uuid", lease, None).await,
+            Err(error) if error.is::<DirectoryInvalidArgument>()
+        ));
+    }
+    #[tokio::test]
+    async fn direct_directory_rejects_all_stale_actions_after_replacement() {
+        use super::{DirectoryLeaseConflict, RegisterInstanceInfo, ReportedState, ServiceEndpoint};
 
-        // A label-less re-registration (e.g. self-heal) must not wipe the shard.
-        api.register_instance(
-            RegisterInstanceInfo::new("worker", instance_id)
-                .with_rest_endpoint(ServiceEndpoint::new("http://worker:8080"))
-                .with_version("2.0.0"),
-        )
-        .await
-        .unwrap();
-
-        let listed = api.list_instances("worker").await.unwrap();
-        assert_eq!(listed.len(), 1);
+        let directory = ManagerDirectoryClient::new(Arc::new(GearManager::new()));
+        let id = uuid::Uuid::now_v7().to_string();
+        let initial = RegisterInstanceInfo::new("worker", &id)
+            .with_rest_endpoint(ServiceEndpoint::new("http://old"));
+        let old = directory
+            .register_with_lease(initial.clone())
+            .await
+            .unwrap()
+            .lease;
         assert_eq!(
-            listed[0].labels.get("shard"),
-            Some(&"7".to_owned()),
-            "label-less re-registration must not wipe stored labels"
+            directory
+                .register_with_lease(initial.clone())
+                .await
+                .unwrap()
+                .lease,
+            old
         );
 
-        // And it is still selectable by the shard label.
-        let matched = api
-            .resolve_by_labels("worker", &LabelSelector::new().with("shard", "7"))
+        directory
+            .deregister_instance("worker", &id, old)
             .await
             .unwrap();
-        assert_eq!(matched.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn resolve_by_labels_carries_live_serving_state() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(Arc::clone(&dir));
-
-        let instance_id = Uuid::new_v4();
-        api.register_instance(
-            RegisterInstanceInfo::new("worker", instance_id.to_string())
-                .with_grpc_services(vec![(
-                    "worker.Svc".to_owned(),
-                    ServiceEndpoint::new("http://worker:7000"),
-                )])
-                .with_labels(labels(&[("shard", "7")])),
-        )
-        .await
-        .unwrap();
-
-        // A freshly-registered instance is not yet serving.
-        let matched = api
-            .resolve_by_labels("worker", &LabelSelector::new().with("shard", "7"))
+        let successor = RegisterInstanceInfo::new("worker", &id)
+            .with_rest_endpoint(ServiceEndpoint::new("http://new"))
+            .with_reported_state(ReportedState::Serving);
+        let current = directory
+            .register_with_lease(successor)
             .await
-            .unwrap();
-        assert_eq!(matched.len(), 1);
-        assert_eq!(matched[0].state, InstanceState::Registered);
-        assert!(!matched[0].state.is_serving());
-
-        // A heartbeat transitions it to Healthy; the state must be projected
-        // onto the resolve result so a caller can filter on it.
-        dir.update_heartbeat("worker", instance_id, std::time::Instant::now());
-        let matched = api
-            .resolve_by_labels("worker", &LabelSelector::new().with("shard", "7"))
-            .await
-            .unwrap();
-        assert_eq!(matched[0].state, InstanceState::Healthy);
-        assert!(matched[0].state.is_serving());
-    }
-
-    #[tokio::test]
-    async fn resolve_by_labels_omits_openapi_spec() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(Arc::clone(&dir));
-
-        api.register_instance(
-            RegisterInstanceInfo::new("worker", Uuid::new_v4().to_string())
-                .with_rest_endpoint(ServiceEndpoint::new("http://worker:8080"))
-                .with_openapi_spec("{\"openapi\":\"3.1.0\"}")
-                .with_labels(labels(&[("shard", "7")])),
-        )
-        .await
-        .unwrap();
-
-        // The in-process label path is spec-free, matching the gRPC client.
-        let matched = api
-            .resolve_by_labels("worker", &LabelSelector::new().with("shard", "7"))
-            .await
-            .unwrap();
-        assert_eq!(matched.len(), 1);
-        assert!(
-            matched[0].openapi_spec_hash.is_some(),
-            "in-process resolve_by_labels carries only the spec hash, never the document"
-        );
-
-        // The plain enumeration path is spec-free too: only the hash rides
-        // along, the document is fetched via `get_openapi_spec`.
-        let listed = api.list_instances("worker").await.unwrap();
-        assert!(
-            listed[0].openapi_spec_hash.is_some(),
-            "list_instances must carry the spec hash, never the document"
-        );
-    }
-
-    #[tokio::test]
-    async fn list_all_instances_skips_endpoint_less() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(Arc::clone(&dir));
-
-        // One instance advertises a REST endpoint; the other advertises neither
-        // gRPC nor REST and must be skipped (no empty-URI sentinel).
-        api.register_instance(
-            RegisterInstanceInfo::new("worker", Uuid::new_v4().to_string())
-                .with_rest_endpoint(ServiceEndpoint::new("http://worker:8080")),
-        )
-        .await
-        .unwrap();
-        api.register_instance(RegisterInstanceInfo::new(
-            "placeholder",
-            Uuid::new_v4().to_string(),
-        ))
-        .await
-        .unwrap();
-
-        let all = api.list_all_instances().await.unwrap();
-        assert_eq!(all.len(), 1, "the endpoint-less instance is skipped");
-        assert_eq!(all[0].gear, "worker");
-        assert!(
-            all.iter()
-                .all(|i| i.endpoint.as_ref().is_some_and(|e| !e.uri.is_empty())),
-            "no instance may carry an absent or empty-URI endpoint"
-        );
-    }
-
-    #[tokio::test]
-    async fn label_path_returns_endpoint_less_match() {
-        let dir = Arc::new(GearManager::new());
-        let api = LocalDirectoryClient::new(Arc::clone(&dir));
-
-        // A matched instance that has not advertised any endpoint yet: treated
-        // as no-endpoint (not an error), so the label-targeting paths must still
-        // return the match (endpoint absent) rather than dropping it — the
-        // caller owns the fall-back decision.
-        api.register_instance(
-            RegisterInstanceInfo::new("worker", Uuid::new_v4().to_string())
-                .with_labels(labels(&[("shard", "7")])),
-        )
-        .await
-        .unwrap();
-
-        let matched = api
-            .resolve_by_labels("worker", &LabelSelector::new().with("shard", "7"))
-            .await
-            .unwrap();
+            .unwrap()
+            .lease;
+        assert!(current.generation > old.generation);
+        for result in [
+            directory
+                .register_with_lease(initial.clone())
+                .await
+                .map(|_| ()),
+            directory
+                .register_with_lease(initial.with_lease(old))
+                .await
+                .map(|_| ()),
+            directory.heartbeat("worker", &id, old, None).await,
+            directory
+                .heartbeat("worker", &id, old, Some(ReportedState::Draining))
+                .await,
+            directory.deregister_instance("worker", &id, old).await,
+        ] {
+            assert!(result.unwrap_err().is::<DirectoryLeaseConflict>());
+        }
         assert_eq!(
-            matched.len(),
-            1,
-            "resolve_by_labels must return a matched instance even with no endpoint"
+            directory.resolve_rest_service("worker").await.unwrap().uri,
+            "http://new"
         );
-        assert!(
-            matched[0].endpoint.is_none(),
-            "a no-endpoint match carries endpoint = None, not an empty-URI sentinel"
-        );
-        assert!(matched[0].rest_endpoint.is_none());
-        assert_eq!(matched[0].labels.get("shard"), Some(&"7".to_owned()));
+        let records = directory.list_instances("worker").await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert!(records[0].state.is_serving());
+    }
 
-        // The base per-gear enumeration upholds the same contract.
-        let listed = api.list_instances("worker").await.unwrap();
-        assert_eq!(
-            listed.len(),
-            1,
-            "list_instances must not drop endpoint-less instances"
+    #[tokio::test]
+    async fn direct_directory_restart_does_not_reissue_the_same_lease() {
+        use super::{DirectoryLeaseConflict, RegisterInstanceInfo};
+        let initial = RegisterInstanceInfo::new("worker", uuid::Uuid::now_v7().to_string());
+        let client = ManagerDirectoryClient::new(Arc::new(GearManager::new()));
+        let old = client
+            .register_with_lease(initial.clone())
+            .await
+            .unwrap()
+            .lease;
+        let restarted = ManagerDirectoryClient::new(Arc::new(GearManager::new()));
+        let replayed = restarted
+            .register_with_lease(initial.clone())
+            .await
+            .unwrap()
+            .lease;
+        assert_eq!(old.generation, replayed.generation);
+        assert_ne!(old.lease_id, replayed.lease_id);
+        assert!(
+            restarted
+                .heartbeat("worker", &initial.instance_id, old, None)
+                .await
+                .unwrap_err()
+                .is::<DirectoryLeaseConflict>()
         );
-        assert!(listed[0].endpoint.is_none());
     }
 }

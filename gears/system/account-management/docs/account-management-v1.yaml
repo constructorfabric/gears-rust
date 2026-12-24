@@ -180,8 +180,10 @@ paths:
         `deleted_at` to arm the retention sweep; the row is hard-deleted
         by the background reaper once the retention window elapses.
         Preconditions: the tenant has no non-deleted children
-        (`tenant_has_children`), no resources owned in resource-group
-        (`tenant_has_resources`), and is not the platform root
+        (`tenant_has_children`), owns nothing that blocks deletion
+        (`tenant_has_resources`; answered by the tenant's resource
+        groups whose type blocks deletion and by every registered
+        tenant-lifecycle hook), and is not the platform root
         (`root_tenant_cannot_delete`). Returns 204 No Content on success;
         the post-delete projection (status=`deleted`,
         `deleted_at` set) can be re-read via
@@ -238,6 +240,41 @@ paths:
       responses:
         '200':
           description: Unsuspended tenant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Tenant'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /account-management/v1/tenants/{tenant_id}/erase:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    post:
+      operationId: eraseTenant
+      tags: [tenants]
+      summary: Erase the name of a deleted tenant
+      description: |
+        Erase a soft-deleted tenant's name under its account's deletion:
+        AM replaces `name` with the tenant id, then delivers the
+        principal-lifecycle event `TenantErased` to every gear that
+        registered a hook, so copies of the name kept elsewhere are
+        dropped too. `status`, `deleted_at` and the retention timer are
+        unchanged. The tenant is still hard-deleted when its retention
+        window ends, but only after every hook has taken `TenantErased`
+        once more; a hook that keeps failing holds the hard delete back,
+        as a failing cleanup hook does for any tenant. A deletion, soft
+        or hard, never erases. Authorized by the `erase` action, separate from
+        `delete`. Only a `deleted` tenant can be erased
+        (`failed_precondition` otherwise). Idempotent: a second call
+        writes nothing and delivers the event again. 200 is returned
+        only once every hook has handled the event; a 503 (or 500) from
+        a hook leaves the name erased, and the client retries the same
+        call. Sub-resource fallback for the AIP-136 colon-method — same
+        axum/matchit constraint as the `suspend` endpoint.
+      responses:
+        '200':
+          description: Erased tenant
           content:
             application/json:
               schema:
@@ -471,9 +508,10 @@ paths:
 
         `name` must be unique among the tenant's live accounts. A name
         already in use is rejected with 400 and the existing account is never
-        resumed, revealed, or modified. Name charset, scope-allowlist
-        membership, and per-tenant quota are enforced by the provider (surfacing
-        as 400); AM additionally caps payload size.
+        resumed, revealed, or modified. Name charset and scope-allowlist
+        membership are enforced by the provider (surfacing as 400), and so is
+        the per-tenant quota (surfacing as 429); AM additionally caps payload
+        size.
 
         A 409 whose `context.reason` is `AMBIGUOUS_OUTCOME` means the IdP
         outcome is uncertain and an account MAY have been created. Do NOT
@@ -1220,7 +1258,7 @@ components:
           type: string
           minLength: 1
           maxLength: 255
-          description: Trimmed before validation and storage; an all-whitespace value is rejected with HTTP 400.
+          description: Trimmed before validation and storage; an all-whitespace value is rejected with HTTP 400, and so is the tenant's own id in its lowercase hyphenated form, which marks an erased name (another UUID-shaped name is accepted).
         parent_id:
           type: string
           format: uuid
@@ -1243,7 +1281,7 @@ components:
           type: string
           minLength: 1
           maxLength: 255
-          description: Trimmed before validation and storage; an all-whitespace value is rejected with HTTP 400.
+          description: Trimmed before validation and storage; an all-whitespace value is rejected with HTTP 400, and so is the tenant's own id in its lowercase hyphenated form, which marks an erased name (another UUID-shaped name is accepted).
       description: |
         Only `name` is mutable via PATCH. Lifecycle transitions
         (`active <-> suspended`) go through
@@ -1693,6 +1731,14 @@ components:
           items:
             type: string
           description: Attached client scopes as reported by the IdP — includes realm-default scopes, not only the requested ones.
+        subject_id:
+          type: string
+          format: uuid
+          description: |
+            The account's subject id (`sub` of issued tokens): the id to
+            assign a role to. A role assigned to `client_id` never applies.
+            Absent, never `null`, when the provider has no subject for this
+            account: nothing can be granted to it, but it can still be revoked.
 
     ServiceAccountList:
       type: object

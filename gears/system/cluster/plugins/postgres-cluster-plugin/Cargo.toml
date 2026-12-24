@@ -1,6 +1,6 @@
 [package]
 name = "cf-postgres-cluster-plugin"
-version = "0.4.6"
+version = "0.5.10"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -100,6 +100,8 @@ testcontainers = { workspace = true, optional = true }
 testcontainers-modules = { workspace = true, optional = true }
 
 [dev-dependencies]
+# `PGPASSWORD` for the config unit test.
+temp-env = { workspace = true }
 test-containers = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 # `pg_spec_006` reads the `cluster_postgres_lock_active_names` gauge back through

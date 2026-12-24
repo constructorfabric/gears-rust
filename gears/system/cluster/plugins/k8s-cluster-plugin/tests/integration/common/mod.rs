@@ -11,6 +11,17 @@
 //! The container lives in a `static`, so it is torn down at process exit (the
 //! testcontainers reaper reclaims it).
 //!
+//! ## A pinned k3s version
+//!
+//! The image comes from `test_containers::k3s()`, pinned in `libs/test-containers`
+//! rather than the module's default (v1.28), because the API server's answers
+//! change across versions: from 1.34, a guarded `PUT` on a custom resource deleted
+//! since the read is a `404`, where 1.33 and earlier answer `409` (DESIGN.md 10).
+//! `K8S-CACHE-018`/`019` reach that `404` only on 1.34 or later. Set
+//! `GEARS_TEST_K3S_TAG` (or the deprecated `K8S_PLUGIN_K3S_TAG`) to run the
+//! suite against another version, e.g.
+//! `v1.33.5-k3s1` for the `409` path.
+//!
 //! ## Client injection rather than `KUBECONFIG`
 //!
 //! The plugin's inference path (`Config::infer()`) reads `KUBECONFIG`, but this
@@ -135,10 +146,7 @@ async fn start_k3s() -> SharedCluster {
     ));
     std::fs::create_dir_all(&conf_dir).expect("create the k3s kubeconfig mount dir");
 
-    let container = K3s::default()
-        .with_conf_mount(&conf_dir)
-        .with_privileged(true)
-        .with_userns_mode("host")
+    let container = test_containers::k3s(&conf_dir)
         // Tag the container so a leaked one can be reaped by the next run (see
         // `reap_stale_fixture_containers`).
         .with_label(FIXTURE_LABEL_KEY, FIXTURE_LABEL_VALUE)

@@ -22,7 +22,7 @@ permissions:
 jobs:
   helm_lint_template:
     name: Helm Lint & Template
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -52,3 +52,23 @@ jobs:
           helm template demo deploy/helm/toolkit-platform >/dev/null
           helm template demo deploy/helm/toolkit-platform \
             -f deploy/helm/toolkit-platform/values-dev.yaml >/dev/null
+
+      - name: Helm template (Flight Control database backends)
+        run: |
+          chart=apps/cf-gears-flight-control/deploy/helm/flight-control
+          helm template demo "$chart" >/dev/null
+          postgres_config=$(helm template demo "$chart" \
+            -f "$chart/values-postgres.yaml" --show-only templates/configmap.yaml)
+          grep -Fxq '          server: postgres' <<< "$postgres_config"
+          if grep -Eq '^[[:space:]]+storage:' <<< "$postgres_config"; then
+            echo "The Types Registry PostgreSQL preset must leave Directory storage at its default"
+            exit 1
+          fi
+
+          directory_config=$(helm template demo "$chart" \
+            -f "$chart/values-postgres.yaml" -f "$chart/values-directory-postgres.yaml" \
+            --show-only templates/configmap.yaml)
+          grep -Fxq '          server: postgres' <<< "$directory_config"
+          grep -Fxq '            backend: postgres' <<< "$directory_config"
+          grep -Fxq '              connection_string: ${DIRECTORY_DATABASE_URL}' <<< "$directory_config"
+          helm template demo "$chart" -f "$chart/values-mysql.yaml" >/dev/null

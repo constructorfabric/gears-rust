@@ -123,6 +123,18 @@ pub async fn entry_of(
     kind: &str,
     shape: (Option<&str>, Option<&str>, Option<&str>),
 ) -> Uuid {
+    let model = bss_pricing::domain::price_book_entry::default_model(kind.parse().unwrap());
+    entry_in_model(f, book, sku, kind, model.as_str(), shape).await
+}
+/// [`entry_of`] with the entry's price `model` named.
+pub async fn entry_in_model(
+    f: &Fixture,
+    book: Uuid,
+    sku: Uuid,
+    kind: &str,
+    model: &str,
+    shape: (Option<&str>, Option<&str>, Option<&str>),
+) -> Uuid {
     let (period, key, line) = shape;
     let now = time::OffsetDateTime::now_utc();
     price_book_entry_repo::insert(
@@ -135,9 +147,7 @@ pub async fn entry_of(
             sku_id: sku,
             charge_kind: kind.into(),
             period: period.map(str::to_owned),
-            model: bss_pricing::domain::price_book_entry::default_model(kind.parse().unwrap())
-                .as_str()
-                .into(),
+            model: model.into(),
             usage_policy_id: None,
             usage_policy_version: None,
             usage_policy_digest: None,
@@ -171,11 +181,26 @@ pub async fn dimension(f: &Fixture, key: &str, values: &[&str]) {
         .await;
     assert_eq!(s, 200, "{b}");
 }
-/// Write the tenant settings through their door.
-pub async fn settings(f: &Fixture, body: Value) {
-    let (_, _, tag) = f.call("GET", "/settings", json!({}), None, None).await;
-    let (s, b, _) = f.call("PUT", "/settings", body, Some(&tag), None).await;
-    assert_eq!(s, 200, "{b}");
+/// The fixture tenant sets its settings in the Settings Service. `body` names them by field,
+/// `currencies` standing for `offered_currencies`: a field it leaves out, or gives as `null`, is
+/// left as it was, and the templates are set as `invoice_line_templates` names them, one text
+/// per SKU type.
+pub fn settings(f: &Fixture, body: &Value) {
+    for (door_field, name, field) in [
+        ("default_timing", "default_timing", "timing"),
+        ("default_gl", "default_gl", "code"),
+        ("default_tax_category", "default_tax_category", "category"),
+        ("currencies", "offered_currencies", "currencies"),
+    ] {
+        if let Some(value) = body.get(door_field).filter(|v| !v.is_null()) {
+            let mut stored = serde_json::Map::new();
+            stored.insert(field.to_owned(), value.clone());
+            f.set_setting(name, Value::Object(stored));
+        }
+    }
+    if let Some(templates) = body.get("invoice_line_templates").filter(|v| v.is_object()) {
+        f.set_setting("invoice_line_templates", templates.clone());
+    }
 }
 pub async fn resolve(f: &Fixture, query: &str) -> (u16, Value) {
     let (s, b, tag) = f
@@ -271,6 +296,8 @@ pub struct ReadFixture {
     pub price_query: PriceQuery,
     pub resolve_query: ResolveQuery,
     pub fixture: Fixture,
+    /// Products as the fixture's reads see it: who read each SKU version is recorded there.
+    pub catalog: Arc<Catalog>,
 }
 impl ReadFixture {
     pub async fn new() -> Self {
@@ -298,29 +325,32 @@ impl ReadFixture {
         content.billing_timing = Some(BillingTiming::Arrears);
         catalog.version(sku, 1, "2026-09-01", content);
         let ctx = fixture.ctx.clone();
-        let catalog = CatalogRef {
+        let catalog_ref = CatalogRef {
             tenant_id: ctx.subject_tenant_id(),
         };
         let provider = PricingReadProvider::new(
             fixture.state.clone(),
-            Arc::new(plan_support::entry_support::enforcer_for(catalog.tenant_id)),
+            Arc::new(plan_support::entry_support::enforcer_for(
+                catalog_ref.tenant_id,
+            )),
         );
         Self {
             provider,
             ctx,
             denied_ctx: plan_support::holding(&fixture, "denied"),
             price_query: PriceQuery {
-                catalog: catalog.clone(),
+                catalog: catalog_ref.clone(),
                 price_id,
             },
             resolve_query: ResolveQuery {
-                catalog,
+                catalog: catalog_ref,
                 revision_id,
                 date: date("2026-09-15"),
                 item_id: None,
                 pins: vec![],
             },
             fixture,
+            catalog,
         }
     }
 }

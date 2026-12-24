@@ -33,6 +33,29 @@ impl ErrorSource {
     }
 }
 
+/// Marks a proxy response whose body the gateway cut at a limit.
+///
+/// Set on the upstream's non-101 answer to a WebSocket upgrade when its body
+/// exceeds the gateway's `websocket_rejection_body_limit_bytes` (64 KiB by
+/// default): the body holds the first `limit` bytes and `Content-Length`
+/// says so. REST callers see the same as
+/// [`BODY_TRUNCATED_HEADER`](crate::BODY_TRUNCATED_HEADER)` : true`.
+/// Available via `resp.extensions().get::<BodyTruncated>()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BodyTruncated {
+    /// The limit the body was cut at, in bytes.
+    pub limit: usize,
+}
+
+impl BodyTruncated {
+    /// A body cut at `limit` bytes.
+    #[must_use]
+    pub fn new(limit: usize) -> Self {
+        Self { limit }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Service trait
 // ---------------------------------------------------------------------------
@@ -63,24 +86,32 @@ impl ErrorSource {
 pub trait ServiceGatewayClientV1: Send + Sync {
     // -- Upstream CRUD --
 
+    /// Create an upstream. Needs `create` on `gts.cf.core.oagw.upstream.v1~`
+    /// in the caller's tenant; a refusal is `PermissionDenied` (403).
     async fn create_upstream(
         &self,
         ctx: SecurityContext,
         req: CreateUpstreamRequest,
     ) -> Result<Upstream, CanonicalError>;
 
+    /// Get an upstream of the caller's tenant. Needs `read` on it; a
+    /// refusal is `PermissionDenied` (403).
     async fn get_upstream(
         &self,
         ctx: SecurityContext,
         id: Uuid,
     ) -> Result<Upstream, CanonicalError>;
 
+    /// List the caller's tenant's upstreams. Needs `read` on
+    /// `gts.cf.core.oagw.upstream.v1~`; a refusal is `PermissionDenied` (403).
     async fn list_upstreams(
         &self,
         ctx: SecurityContext,
         query: &ListQuery,
     ) -> Result<Vec<Upstream>, CanonicalError>;
 
+    /// Replace an upstream. Needs `override` on it (not `read`); a refusal is
+    /// `PermissionDenied` (403).
     async fn update_upstream(
         &self,
         ctx: SecurityContext,
@@ -88,18 +119,26 @@ pub trait ServiceGatewayClientV1: Send + Sync {
         req: UpdateUpstreamRequest,
     ) -> Result<Upstream, CanonicalError>;
 
+    /// Delete an upstream and its routes. Needs `delete` on it; a refusal is
+    /// `PermissionDenied` (403).
     async fn delete_upstream(&self, ctx: SecurityContext, id: Uuid) -> Result<(), CanonicalError>;
 
     // -- Route CRUD --
 
+    /// Create a route. Needs `create` on `gts.cf.core.oagw.route.v1~` in the
+    /// caller's tenant; a refusal is `PermissionDenied` (403).
     async fn create_route(
         &self,
         ctx: SecurityContext,
         req: CreateRouteRequest,
     ) -> Result<Route, CanonicalError>;
 
+    /// Get a route of the caller's tenant. Needs `read` on it; a refusal is
+    /// `PermissionDenied` (403).
     async fn get_route(&self, ctx: SecurityContext, id: Uuid) -> Result<Route, CanonicalError>;
 
+    /// List the caller's tenant's routes. Needs `read` on
+    /// `gts.cf.core.oagw.route.v1~`; a refusal is `PermissionDenied` (403).
     async fn list_routes(
         &self,
         ctx: SecurityContext,
@@ -107,6 +146,8 @@ pub trait ServiceGatewayClientV1: Send + Sync {
         query: &ListQuery,
     ) -> Result<Vec<Route>, CanonicalError>;
 
+    /// Replace a route. Needs `override` on it (not `read`); a refusal is
+    /// `PermissionDenied` (403).
     async fn update_route(
         &self,
         ctx: SecurityContext,
@@ -114,6 +155,8 @@ pub trait ServiceGatewayClientV1: Send + Sync {
         req: UpdateRouteRequest,
     ) -> Result<Route, CanonicalError>;
 
+    /// Delete a route. Needs `delete` on it; a refusal is
+    /// `PermissionDenied` (403).
     async fn delete_route(&self, ctx: SecurityContext, id: Uuid) -> Result<(), CanonicalError>;
 
     // -- Resolution --
@@ -122,9 +165,27 @@ pub trait ServiceGatewayClientV1: Send + Sync {
     /// the given alias, HTTP method, and path — without executing the proxy
     /// pipeline (no auth, rate-limiting, or forwarding).
     ///
-    /// Performs a single tenant hierarchy walk, applies alias shadowing, and
-    /// returns the merged configuration. Useful for startup validation,
-    /// diagnostics, and config preview.
+    /// Applies alias shadowing and returns the merged configuration, for
+    /// diagnostics and config preview. The path is matched in the form the
+    /// proxy matches it in.
+    ///
+    /// The upstream's `rate_limit` is the tenant-merged upstream limit; the
+    /// route's is the route's own. The proxy checks each on its own bucket.
+    /// When the route shadows an ancestor's route for the same request, the
+    /// proxy also checks that route's enforced rate limit on that route's
+    /// bucket; it is not part of the answer. The enforced plugins of such a
+    /// route are in the upstream's `plugins`.
+    ///
+    /// # Errors
+    ///
+    /// - `PermissionDenied` (403) without `read` on upstreams in the
+    ///   caller's tenant (checked first), on the upstreams of every tenant
+    ///   in its chain (any of them may contribute merged settings), on the
+    ///   returned route, or on an ancestor route the returned route shadows
+    ///   at least one of whose enforced plugins the answer carries.
+    /// - `InvalidArgument` (400) for a path the proxy would reject: an
+    ///   encoded dot-segment, a `;` path parameter, a stray `%`.
+    /// - `NotFound` when no upstream or route matches.
     async fn resolve_proxy_target(
         &self,
         ctx: SecurityContext,
@@ -144,11 +205,42 @@ pub trait ServiceGatewayClientV1: Send + Sync {
     ///
     /// All three protocols map to `Request<Body> → Response<Body>`:
     ///
-    /// | Protocol  | Request Body          | Response Body          |
-    /// |-----------|-----------------------|------------------------|
-    /// | HTTP      | `Body::Bytes`/`Empty` | `Body::Bytes`          |
-    /// | SSE       | `Body::Bytes`/`Empty` | `Body::Stream`         |
-    /// | WebSocket | `Body::Stream`        | `Body::Stream`         |
+    /// | Protocol  | Request Body          | Response Body                          |
+    /// |-----------|-----------------------|----------------------------------------|
+    /// | HTTP      | `Body::Bytes`/`Empty` | `Body::Bytes`/`Stream`                 |
+    /// | SSE       | `Body::Bytes`/`Empty` | `Body::Stream`                         |
+    /// | WebSocket | ignored (`Empty`)     | 101 with `Body::Empty`; session in the extensions |
+    ///
+    /// # WebSocket
+    ///
+    /// A request with `Upgrade: websocket` and `Connection: Upgrade` is a
+    /// handshake: build it with [`crate::ws::WebSocketHandshake::request`].
+    /// It goes through the same pipeline as an HTTP call (authorization,
+    /// secrets, signing over an empty body, plugins, rate limit, circuit
+    /// breaker, guards) and goes out without a body.
+    ///
+    /// - The upstream's `101` returns `101` with `Body::Empty`, the upstream's
+    ///   `Sec-WebSocket-*` headers and the session in the extensions. Take it
+    ///   once with [`crate::ws::WebSocketHandshake::into_stream`] (checks
+    ///   `Sec-WebSocket-Accept`), [`crate::WebSocketStream::from_response`]
+    ///   or [`crate::ws::WebSocketTunnel::from_response`] (these two do not
+    ///   check `Sec-WebSocket-Accept`). The session runs from the 101 on: it
+    ///   is counted, its WebSocket idle timeout runs and the gateway sends
+    ///   Close 1001 when it stops, taken or not. Once taken, the gateway
+    ///   relays it with [`crate::ws::TUNNEL_BUFFER_BYTES`] buffered in each
+    ///   direction. Dropping the response untaken ends the session at once;
+    ///   dropping the tunnel or both stream halves ends it after what was
+    ///   already written reached the upstream, at the latest after the
+    ///   gateway's `websocket_close_timeout_secs` (5 s by default), even when
+    ///   the upstream stopped reading. The gateway's Close 1001 is best
+    ///   effort, bounded by the same timeout; the end reason is reported
+    ///   either way.
+    /// - Any other upstream answer returns `Ok` with the upstream's status,
+    ///   headers and a body of at most `websocket_rejection_body_limit_bytes`
+    ///   (64 KiB by default; a longer body is cut and marked with
+    ///   [`BodyTruncated`]), and [`ErrorSource::Upstream`].
+    /// - A refusal by the gateway itself (authorization, rate limit, guard,
+    ///   timeout) is an `Err` as for HTTP.
     async fn proxy_request(
         &self,
         ctx: SecurityContext,

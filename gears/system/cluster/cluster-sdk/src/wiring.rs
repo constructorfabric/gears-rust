@@ -1,71 +1,67 @@
 //! Cluster's hand-written `ConsumerRegistration` — how a deployed consumer finds
 //! the cluster gear (DESIGN.md).
 //!
-//! Nothing here is called from consumer code. The `inventory::submit!` at the
-//! bottom of this file is replayed by the framework's proxy-wiring phase, once,
-//! before any gear's `start` — so by the time a consumer resolves a facade in its
-//! own `start`, the process's `dyn ClusterClient` is already in the hub.
+//! The SDK submits one inventory registration on behalf of the gears that link
+//! it with the `grpc-client` feature. In normal and out-of-process startup, the
+//! host wires registrations involving local system gears after system `init`
+//! and before system `post_init` and `start`. It wires other consumers after
+//! application `init` and before application `post_init` and `start`. Registry
+//! clients can wire earlier. Facade resolution uses the client visible to the
+//! caller and can also invoke DNS registration if wiring leaves the hub empty.
 //!
-//! # Why it is hand-written
+//! # Why the SDK submits its own registration
 //!
-//! `#[toolkit::consumes]` generates a `<Contract>RestResolvingClient` and there is
-//! no gRPC counterpart planned. Cluster's data plane is gRPC (§2.2.1), so the
-//! macro cannot generate cluster's client — but `ConsumerRegistration` is a plain
-//! transport-agnostic struct, so cluster reuses the *mechanism* and writes only
-//! the one thing the macro cannot: the closure. That is a smaller deviation than
-//! it sounds, and its owner has confirmed the registration needs no rework when a
-//! generated gRPC client eventually lands (§4.9.2).
+//! The generated gRPC consumer resolves a service through the directory and
+//! applies a per-call deadline. Cluster shares one channel across its four
+//! services and supports calls without a deadline, including server-side lock
+//! waits and watches. Its synchronous closure uses the same transport-agnostic
+//! inventory mechanism and builds its own client from a static address, the
+//! Kubernetes DNS convention or the service directory.
 //!
-//! # The endpoint is derived, not resolved
+//! # Client selection and host addressing
 //!
-//! [`derive_endpoint`] builds `cluster.{namespace}.svc.cluster.local:{port}` and
-//! the framework's `EndpointResolver` is ignored. Three reasons, in descending
-//! order of how load-bearing they are:
+//! The wire function takes the first source that applies (DESIGN.md §3.17.4):
 //!
-//! - **It resolves the wrong plane.** `DirectoryEndpointResolver` calls
-//!   `resolve_rest_service`, which answers with a REST base URI. Cluster's
-//!   coordination plane is gRPC on a different port; handing that URI to
-//!   `RemoteClusterClient::connect_lazy` would build a channel to the wrong
-//!   listener.
-//! - **It cannot be consulted here.** `EndpointResolver::resolve_endpoint` is
-//!   `async` and `ConsumerRegistration::wire` is a sync `fn`. Blocking on the
-//!   future would block a runtime worker inside the wiring phase.
-//! - **Cluster knows the port and a framework resolver does not** (§4.5). DNS
-//!   returns a name, not a URI, so a generic resolver needs a port convention
-//!   that does not exist yet — decision 21, and a platform-PRD question.
+//! 1. A local client (the cluster gear in this process, or a composition's local
+//!    registration) yields `WireOutcome::Local`.
+//! 2. Any other visible client, such as a composition's remote proxy or a root
+//!    proxy inherited by an owner view, yields `WireOutcome::RemoteGrpc` for
+//!    `cluster.profile.v1.ClusterProfileApi`. The composition chose its address
+//!    and credentials. Both early returns skip client construction and
+//!    descriptor prefetch.
+//! 3. A static address, `gears.cluster-sdk.clients.consumes.cluster.grpc_endpoint`
+//!    or else `endpoint`, yields a client pinned to it and `RemoteGrpc`. The host
+//!    marks the dependency's addressing resolved without a probe.
+//! 4. `POD_NAMESPACE` yields the Kubernetes DNS client from [`derive_endpoint`]
+//!    and the legacy `WireOutcome::Remote`, exactly as before static and
+//!    directory addressing existed. The host applies its REST addressing rules.
+//! 5. A service directory in the hub yields a client that resolves
+//!    `cluster.profile.v1.ClusterProfileApi` through the directory on every RPC,
+//!    and `RemoteGrpc`. The host probes that service for readiness.
+//! 6. Otherwise wiring fails with an error that names the static address keys
+//!    and `POD_NAMESPACE`.
 //!
-//! **The cost, stated rather than buried**: the ADR-0004 static override
-//! (`gears.<owner>.config.consumer_wiring.<dep>`) therefore does not reach
-//! cluster, and §4.5 names that override as the current mechanism for a
-//! directory-less Kubernetes deployment. For cluster, DNS convention *is* that
-//! mechanism — which is the intended end state and needs no directory, so nothing
-//! is lost in Profile 3. What is lost is the ability to point a consumer at an
-//! arbitrary cluster endpoint from config, and by invariant I9 that is deliberate:
-//! there is no cluster-side endpoint key, in any form.
+//! The cluster client dials plaintext `http://` only, so steps 3 and 5 fail
+//! wiring when `require_tls` is in effect for the registration (set, or the
+//! FIPS default), as a generated client would refuse the address. Step 4 fails
+//! only when `require_tls` is set to `true` explicitly: under the FIPS default
+//! it keeps its earlier behaviour, so FIPS Kubernetes deployments that rely on
+//! a mesh keep working.
 //!
-//! **Only the *endpoint* half is inert, though — the key is still read, and it
-//! silently drops a readiness gate.** The phase's `consumer_wiring` read
-//! (`host_runtime.rs`) does not consult `known_gears`, so a
-//! `gears.cluster-sdk.config.consumer_wiring.cluster` value is picked up even
-//! though `owner_gear: "cluster-sdk"` names no registered gear. The phase then
-//! takes its `is_static` branch and calls `dep_checker.mark_resolved("cluster")`
-//! **with no probe**, while `wire` below still builds its own DNS-derived
-//! channel. Measured: with the key set, a consumer's `unresolved_deps()` at
-//! `start` is `[]`; without it, `["cluster"]`. So the override cannot redirect
-//! cluster, but it *can* put a consumer into rotation against a cluster that was
-//! never resolved — and the framework's own `warn!` on that path ("the … static
-//! override will never resolve") is, in this one respect, false. The durable repair is
-//! framework-side: skipping overrides whose `owner_gear` is unknown.
+//! The host passes the static address inside the resolver, which reports it
+//! through [`EndpointResolver::static_grpc_endpoint`] without a lookup.
 //!
-//! # What this closure must never do
+//! DNS comes before the directory so a Kubernetes deployment that sets no
+//! address keeps the client and readiness behaviour it had. Whether the
+//! directory already knows cluster at wiring time depends on start order, so it
+//! cannot decide between the two.
 //!
-//! Await, connect, or fail on cluster being absent (invariant I6, ADR-0005).
-//! `connect_lazy` touches no network, the descriptor prefetch is spawned, and the
-//! only error it can return is a genuinely permanent one: a namespace it cannot
-//! determine, or an endpoint that is not a URI.
+//! Wiring schedules descriptor prefetch on a client it builds. Connection and
+//! descriptor I/O are deferred.
 
 use std::sync::Arc;
 
+use toolkit::DirectoryClient;
 use toolkit::client_hub::ClientHub;
 use toolkit::discovery::{ConsumerRegistration, EndpointResolver, WireOutcome};
 use toolkit_contract::runtime::config::InternalTokenProvider;
@@ -86,15 +82,26 @@ pub const CLUSTER_GEAR: &str = "cluster";
 
 /// The port cluster's coordination plane is reached on, by convention.
 ///
-/// An SDK **constant**, not configuration (invariant I9), and the convention half
-/// of §4.5's "the name is derivable; the port is not". Cluster can write this
-/// where a framework resolver cannot, because cluster is what chooses the port —
-/// but only as a convention, so `D2`'s Helm chart must render the Service on this
-/// port and a deployment that changes it has no way to tell a consumer.
+/// The Kubernetes Service must expose this port for convention-derived
+/// addresses. A deployment that changes the port sets a static address
+/// ([`STATIC_ENDPOINT_KEYS`]) or supplies a client by composition.
 ///
 /// It matches the platform's conventional gRPC port, which an operator
 /// reading `grpc: { port: 50051 }` in the values file expects.
 pub const CLUSTER_GRPC_PORT: u16 = 50051;
+
+/// The gRPC service a resolved cluster address is looked up under, and the
+/// service the host probes for readiness. Every cluster service is served by
+/// the same process.
+const PROFILE_SERVICE: &str = crate::grpc::stubs::profile::cluster_profile_api_server::SERVICE_NAME;
+
+/// The configuration keys of a static cluster address. The owner segment is
+/// `cluster-sdk`, the owner of this registration, whichever gear consumes
+/// cluster.
+pub const STATIC_ENDPOINT_KEYS: [&str; 2] = [
+    "gears.cluster-sdk.clients.consumes.cluster.grpc_endpoint",
+    "gears.cluster-sdk.clients.consumes.cluster.endpoint",
+];
 
 /// The downward-API variable the namespace is read from (§4.5 source 2).
 ///
@@ -127,8 +134,7 @@ pub fn derive_endpoint() -> Result<String, ClusterError> {
         .ok_or_else(|| ClusterError::InvalidConfig {
             reason: format!(
                 "cannot derive the cluster endpoint: {POD_NAMESPACE_ENV} is unset or empty. \
-                 In Kubernetes it comes from the downward API; cluster owns no endpoint \
-                 configuration key of its own"
+                 In Kubernetes it comes from the downward API"
             ),
         })?;
 
@@ -150,21 +156,17 @@ pub fn derive_endpoint() -> Result<String, ClusterError> {
     ))
 }
 
-/// Builds and registers the process's remote cluster client, unless one is
-/// already there.
+/// Reuses a visible cluster client or registers a lazy DNS proxy in the supplied hub.
 ///
-/// Shared by the wiring closure below and by `binding::process_client`'s
-/// self-construction arm, so the two cannot drift: whichever runs first is the one
-/// that builds the channel, and the other finds it.
+/// Consumer wiring and facade binding share this helper so they use the same
+/// endpoint convention. The SDK inventory registration uses the process-wide
+/// hub when `cluster-sdk` is absent from the gear registry. Facade binding
+/// passes the caller's hub view. That view sees the shared local implementation,
+/// then its own proxy, then any root proxy.
 ///
-/// The `try_get` guard is what keeps this from ever overwriting a client that is
-/// already there, local or remote: the hub's `register` is last-write-wins with no
-/// if-absent form, so a check-then-register is the only available shape. Combined
-/// with the caller's local-wins probe, that is what keeps invariant I4's "exactly
-/// one client, local winning, decided at registration time" true. `try_get` and not
-/// `try_get_local` here on purpose - a remote proxy some other consumer's wiring
-/// registered is a perfectly good client, and building a second channel beside it
-/// would be waste, not safety.
+/// The independent `try_get` guard lets either caller reuse all visible clients.
+/// The lookup and insertion are separate operations. Concurrent misses can
+/// each build a proxy.
 ///
 /// `internal_token_provider` is the process's platform-plane credential source,
 /// forwarded to [`RemoteClusterClient::connect_lazy`] so every outbound call
@@ -189,28 +191,21 @@ pub fn register_remote_client(
         endpoint = %endpoint,
         "cluster: registered a remote client (derived from Kubernetes DNS convention)"
     );
-    // `register_remote_proxy`, not `register`: it is what makes `try_get_local`
-    // answer `None` for this registration, which is how a second consumer wiring
-    // the same contract in one process correctly reports `Remote` instead of
-    // mistaking this proxy for a co-located implementation.
+    // Keep the local map separate so later wiring can report RemoteGrpc
+    // for the visible proxy and still give a co-located implementation priority.
     hub.register_remote_proxy::<dyn ClusterClient>(Arc::clone(&client));
     Ok(client)
 }
 
-/// Fetches the whole bound-profile set in the background, so the synchronous
-/// descriptor accessors are populated before a consumer reads them (§5.5).
+/// Schedules descriptor prefetch on the client returned by the wiring fallback.
 ///
-/// Spawned, never awaited: this gates `/readyz` only, never `start` and never
-/// `resolve()` (§4.9.3 step 3). `resolve()` awaits the descriptor itself on a
-/// bounded timeout, so a prefetch that has not landed costs latency at the first
-/// resolve and nothing else.
+/// The detached task reads the inventoried profiles to report ones that are
+/// unbound or unavailable at startup. Without markers it calls
+/// `descriptor("")` once on the returned client.
 ///
-/// The inventoried profile markers are what make the log line useful: they are the
-/// profiles this *process* declared, so a profile the server does not bind is a
-/// configuration mismatch worth naming — and naming it here, at startup, is much
-/// earlier than the `CapabilityNotMet`/`ProfileNotBound` a consumer would
-/// otherwise meet at its first call. The prefetch itself needs no filter, because
-/// `DescribeProfiles` with an empty one answers with the entire bound set.
+/// Binding has its own bounded descriptor lookup and the readiness contributor
+/// checks recorded requirements independently. Prefetch supplies neither the
+/// host's address decision nor a prerequisite for `start` or `resolve()`.
 fn spawn_descriptor_prefetch(client: Arc<dyn ClusterClient>) {
     let expected = registered_profiles();
     tokio::spawn(async move {
@@ -245,46 +240,44 @@ fn spawn_descriptor_prefetch(client: Arc<dyn ClusterClient>) {
     });
 }
 
-/// The wiring closure the framework replays. See the [module docs](self).
+/// The wiring error when no source can address cluster.
+fn no_address_error() -> ClusterError {
+    let [grpc_endpoint, endpoint] = STATIC_ENDPOINT_KEYS;
+    ClusterError::InvalidConfig {
+        reason: format!(
+            "cannot address the cluster gear: no cluster client is registered in this \
+             process, no static address is configured, {POD_NAMESPACE_ENV} is unset and \
+             no service directory is available. Set `{grpc_endpoint}` (or `{endpoint}`) \
+             to the cluster process's gRPC address, for example on a VM or bare-metal \
+             host, or set {POD_NAMESPACE_ENV} to use the Kubernetes Service \
+             `{CLUSTER_GEAR}.<namespace>.svc.cluster.local:{CLUSTER_GRPC_PORT}`"
+        ),
+    }
+}
+
+/// Registers `client` as the process's remote cluster proxy and schedules
+/// descriptor prefetch on it.
+fn register_built(hub: &ClientHub, client: RemoteClusterClient) {
+    let client: Arc<dyn ClusterClient> = Arc::new(client);
+    hub.register_remote_proxy::<dyn ClusterClient>(Arc::clone(&client));
+    spawn_descriptor_prefetch(client);
+}
+
+/// The wiring closure the framework replays. See the [module docs](self) for
+/// the order of sources.
 ///
-/// `resolver` is deliberately unused — see the module docs for the three reasons,
-/// of which the binding one is that it resolves REST endpoints and cluster's
-/// coordination plane is gRPC.
-///
-/// The return type is spelled `toolkit::Result` rather than `anyhow::Result`, which
-/// it is: `ConsumerRegistration::wire` is typed in terms of `anyhow`, and going
-/// through the toolkit's own re-export means this crate needs no `anyhow`
-/// dependency of its own for one signature.
-// The platform-plane credential source is threaded in by the runtime
-// (`WireFn`, toolkit/src/discovery.rs). Every method on the cluster contract takes
-// a `PlatformSecurityContext`, so it is forwarded to the remote client, which
-// attaches `X-ToolKit-Internal-Token` at the channel — see
-// `RemoteClusterClient::connect_lazy`. `None` attaches nothing.
-//
-// It is not read on the local branch, and that is correct rather than an omission:
-// a co-located gear is reached by a direct call, so there is no wire to
-// authenticate and no channel to attach to.
+/// The signature uses the toolkit's `anyhow::Result` re-export to avoid a
+/// direct dependency on `anyhow` for this closure.
+// The runtime's platform-plane credential is used by every client this
+// function builds. The client attaches `X-ToolKit-Internal-Token` through its
+// interceptor when a provider is configured. An existing client keeps its
+// credential setup.
 fn wire(
     hub: &ClientHub,
-    _resolver: Arc<dyn EndpointResolver>,
+    resolver: Arc<dyn EndpointResolver>,
     tuning: ClientTuning,
 ) -> toolkit::Result<WireOutcome> {
-    // The signature is fixed by `toolkit::discovery::WireFn`, which hands over the
-    // whole prepared `ClientTuning` by value. Cluster's coordination plane is gRPC
-    // and reads none of the tuning knobs — `connect_lazy` builds the channel from
-    // SDK constants — so we take ownership of just the platform-plane credential
-    // source and forward it to `RemoteClusterClient::connect_lazy`. Anything else
-    // set under `consumer_wiring.cluster` has no effect (see the module docs and
-    // the `ConsumerWiring` docs). `None` attaches nothing.
-    let internal_token_provider = tuning.internal_token_provider;
-    // 1. Local wins, and `try_get_local` is the right probe: it ignores anything
-    //    registered through `register_remote_proxy`, so a second consumer in this
-    //    process cannot mistake the proxy *this* closure registered for a
-    //    co-located cluster gear. A co-located gear registers its
-    //    `LocalClusterClient` in `init`, one phase before this runs, precisely so
-    //    that this branch is taken in every process that hosts cluster - including
-    //    the `cluster-oop` binary itself, which would otherwise wire a remote
-    //    client to its own socket.
+    // Cluster registers its local client in init before consumer wiring runs.
     if hub.try_get_local::<dyn ClusterClient>().is_some() {
         tracing::debug!(
             "cluster wiring: a local cluster client is registered in this process; \
@@ -293,33 +286,114 @@ fn wire(
         return Ok(WireOutcome::Local);
     }
 
-    // 2. Build and register the remote client. Pure - no I/O, nothing awaited.
-    let client = register_remote_client(hub, internal_token_provider.as_ref())?;
+    // A gear's hub view can inherit the process-wide proxy.
+    if hub.try_get::<dyn ClusterClient>().is_some() {
+        return Ok(WireOutcome::RemoteGrpc {
+            service: PROFILE_SERVICE,
+        });
+    }
 
-    // 3. Warm the descriptor cache in the background. Readiness only.
-    spawn_descriptor_prefetch(client);
+    let tls = TlsRequirement {
+        in_effect: tuning.effective_require_tls(),
+        explicit: tuning.require_tls == Some(true),
+    };
+    let internal_token_provider = tuning.internal_token_provider;
+    build_remote(hub, resolver, tls, internal_token_provider.as_ref())
+}
 
-    Ok(WireOutcome::Remote)
+/// The registration's `require_tls`, as the two readings the sources use.
+#[derive(Clone, Copy)]
+struct TlsRequirement {
+    /// Set, or the FIPS default. Refuses the static and directory paths.
+    in_effect: bool,
+    /// Set to `true` in configuration. Also refuses the DNS path.
+    explicit: bool,
+}
+
+/// The wiring error when `require_tls` refuses a client this function would
+/// build.
+///
+/// The cluster client dials plaintext `http://` only: its channel carries no TLS
+/// connector. A generated client refuses a plaintext address under
+/// `require_tls`, so this one refuses too rather than ignoring the setting.
+fn tls_required_error(source: &str) -> ClusterError {
+    ClusterError::InvalidConfig {
+        reason: format!(
+            "cannot address the cluster gear through {source}: `require_tls` is in effect \
+             (`gears.cluster-sdk.clients.consumes.cluster.require_tls`, or the FIPS \
+             default for a static or directory address), and the cluster client supports \
+             only plaintext `http://` addresses. Set `require_tls: false` where the path \
+             to the cluster process is protected by other means (a mesh or a private \
+             network)"
+        ),
+    }
+}
+
+/// Steps 3 to 6 of the [module docs](self): builds and registers a remote
+/// client from the first address source that applies.
+fn build_remote(
+    hub: &ClientHub,
+    resolver: Arc<dyn EndpointResolver>,
+    tls: TlsRequirement,
+    internal_token_provider: Option<&InternalTokenProvider>,
+) -> toolkit::Result<WireOutcome> {
+    if let Some(endpoint) = resolver.static_grpc_endpoint() {
+        if tls.in_effect {
+            return Err(tls_required_error("the static address").into());
+        }
+        let client = RemoteClusterClient::connect_lazy(endpoint, internal_token_provider)?;
+        tracing::info!(
+            endpoint = %endpoint,
+            "cluster: registered a remote client (static address from clients.consumes)"
+        );
+        register_built(hub, client);
+        return Ok(WireOutcome::RemoteGrpc {
+            service: PROFILE_SERVICE,
+        });
+    }
+
+    if std::env::var(POD_NAMESPACE_ENV).is_ok_and(|namespace| !namespace.trim().is_empty()) {
+        // Unchanged Kubernetes path. A namespace that is not a DNS label is a
+        // wiring error from `derive_endpoint`, as before. A blank one reads as
+        // unset, as it does there. Only an explicit `require_tls: true` refuses
+        // it; the FIPS default does not, so FIPS Kubernetes deployments behind a
+        // mesh keep working.
+        if tls.explicit {
+            return Err(tls_required_error("Kubernetes DNS").into());
+        }
+        let client = register_remote_client(hub, internal_token_provider)?;
+        spawn_descriptor_prefetch(client);
+        return Ok(WireOutcome::Remote);
+    }
+
+    if hub.try_get::<dyn DirectoryClient>().is_some() {
+        if tls.in_effect {
+            return Err(tls_required_error("the service directory").into());
+        }
+        let client =
+            RemoteClusterClient::resolving(resolver, PROFILE_SERVICE, internal_token_provider);
+        tracing::info!(
+            service = PROFILE_SERVICE,
+            "cluster: registered a remote client (address resolved through the service \
+             directory on each call)"
+        );
+        register_built(hub, client);
+        return Ok(WireOutcome::RemoteGrpc {
+            service: PROFILE_SERVICE,
+        });
+    }
+
+    Err(no_address_error().into())
 }
 
 toolkit::inventory::submit! {
     ConsumerRegistration {
-        // Neither name is a free choice, and the first one is a known mismatch
-        // with the framework's model. `owner_gear` is meant to be the consuming
-        // gear's registry name, so that `gears.<owner>.config.consumer_wiring.*`
-        // resolves - but this registration is submitted by an *SDK*, once per
-        // process, on behalf of however many consumer gears link it. There is no
-        // single owner to name. The framework logs a `warn!` when `owner_gear` is
-        // not a registered gear, saying the static override will never resolve;
-        // for cluster that statement is true and harmless, since the override is
-        // unreachable here anyway (see the module docs). Recorded as a finding for
-        // ADR-0004, which already asks that an SDK-submitted registration be
-        // specified.
+        // The SDK owns this registration for every linked consumer. The host
+        // reads configuration under this owner even when the gear registry has
+        // no matching entry. In that case wiring uses the process-wide hub.
         owner_gear: "cluster-sdk",
-        // This one is exact: it is the provider gear's registry name, and the
-        // framework uses it as the readiness dependency key - so a consumer's
-        // `/readyz` gates on `cluster` resolving, which `deps = [cluster]`
-        // already means.
+        // The host tracks addressing for the provider under its gear name.
+        // This SDK registration declares the dependency for readiness.
         dep_gear: CLUSTER_GEAR,
         wire,
     }

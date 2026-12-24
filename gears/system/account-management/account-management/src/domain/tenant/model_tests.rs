@@ -88,12 +88,8 @@ fn empty_update_is_empty() {
 // `suspend_tenant` / `unsuspend_tenant` and the integration tests for
 // the soft-delete flow.
 
-// `validate_tenant_name` was deleted in favour of
-// `domain::gts_validation::validate_tenant_name_via_gts` (the
-// resource-group `validate_metadata_via_gts` pattern). The schema-
-// driven path is exercised through service-level tests that wire a
-// `MockTypesRegistryClient` with the `gts.cf.core.am.tenant.v1~`
-// schema registered.
+// Fixed name bounds live in the SDK DTO contract; this model helper
+// owns service whitespace normalization only.
 
 #[test]
 fn verify_tenant_name_rejects_empty_and_all_whitespace() {
@@ -117,5 +113,21 @@ fn verify_tenant_name_trims_surrounding_whitespace() {
             .expect("valid")
             .into_inner(),
         "acme"
+    );
+}
+
+#[test]
+fn erased_tenant_name_is_the_hyphenated_id_and_a_valid_name() {
+    let id = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+
+    let name = erased_tenant_name(id);
+
+    assert_eq!(name, "01234567-89ab-cdef-0123-456789abcdef");
+    assert_eq!(name.len(), 36, "fits the tenants.name length check");
+    assert_eq!(
+        verify_tenant_name("erase", name.clone())
+            .expect("an erased name passes the AM name rule")
+            .as_str(),
+        name
     );
 }

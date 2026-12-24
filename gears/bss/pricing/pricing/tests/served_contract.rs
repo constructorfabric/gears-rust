@@ -74,7 +74,7 @@ async fn an_op_that_is_not_served_has_no_text_to_read() {
 async fn every_op_declares_its_503() {
     let api = served().await;
     let all = ops(&api);
-    assert_eq!(all.len(), 61, "the route census holds 61 ops");
+    assert_eq!(all.len(), 60, "the route census holds 60 ops");
     let missing: Vec<_> = all
         .iter()
         .filter(|(_, _, op)| {
@@ -166,6 +166,25 @@ async fn the_texts_name_what_the_doors_refuse() {
     }
     let delete = description(&api, "delete", "/bss-pricing/v1/plan-revisions/{id}");
     assert!(delete.contains("STALE_REVISION"), "{delete}");
+    // D-565: the entry create refuses the model, and the checks name the plan item.
+    let entry = description(&api, "post", "/bss-pricing/v1/price-books/{id}/entries");
+    for code in [
+        "MODEL_INVALID",
+        "MODEL_KIND_CHARGEKIND_MISMATCH",
+        "MODEL_NEEDS_SKU_UNIT",
+    ] {
+        assert!(
+            entry.contains(code),
+            "the entry create names {code}: {entry}"
+        );
+    }
+    for (method, path) in [
+        ("get", "/bss-pricing/v1/plan-revisions/{id}/checks"),
+        ("post", "/bss-pricing/v1/plan-revisions/{id}/submit"),
+    ] {
+        let text = description(&api, method, path);
+        assert!(text.contains("ITEM_SKU_UNIT_MISSING"), "{path}: {text}");
+    }
     for path in ["/bss-pricing/v1/plans", "/bss-pricing/v1/plans/{id}/clone"] {
         let text = description(&api, "post", path);
         assert!(

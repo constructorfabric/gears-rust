@@ -6,8 +6,8 @@
 //! All tests use `start_paused = true` (tokio virtual time) so durations
 //! are realistic (hours, seconds) yet tests complete instantly.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::Notify;
@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use toolkit_taskward::{
     BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, Directive, PacingConfig,
-    PanicPolicy, TaskSet, TracingListener, WorkerAction, WorkerBuilder, poker,
+    PanicPolicy, TaskSet, TracingListener, WorkerAction, WorkerBuilder, WorkerListener, poker,
 };
 
 // ---- Scenario: Long-interval worker reschedules immediately when work
@@ -515,12 +515,13 @@ async fn vacuum_worker_self_schedules_via_sleep() {
     );
 }
 
-// ---- Scenario: Worker catches panic inside execute and keeps running ----
+// ---- Scenario: a panic inside execute ----
 //
-// A panic inside execute() is caught by the worker loop via
-// catch_unwind. The panic is treated as an error — bulkhead escalates,
-// listener gets on_error, and the worker retries with backoff.
-// The worker stays alive. Siblings are also unaffected.
+// Under PanicPolicy::CatchAndRetry the worker loop catches a panic inside
+// execute() via catch_unwind and treats it as an error: the bulkhead
+// escalates, listeners get on_error, and the worker keeps running. Under
+// PanicPolicy::Propagate, the default, the panic ends the task. Siblings
+// keep running under both policies.
 
 struct PanickingAction {
     panic_on_call: u32,
@@ -552,43 +553,431 @@ impl WorkerAction for StableAction {
     }
 }
 
+// `WorkerAction::execute` is `fn -> impl Future`, not `async fn`, so an
+// implementor may panic before it returns a future at all. This action
+// panics in that synchronous part, which no `async fn` impl can express.
+
+const PRE_FUTURE_PANIC: &str = "panic before execute returned its future";
+
+struct SyncPanicAction {
+    panic_on_call: u32,
+    call_count: Arc<AtomicU32>,
+}
+
+impl WorkerAction for SyncPanicAction {
+    type Payload = ();
+    type Error = String;
+
+    fn execute(
+        &mut self,
+        _cancel: &CancellationToken,
+    ) -> impl std::future::Future<Output = Result<Directive, String>> + Send {
+        let n = self.call_count.fetch_add(1, Ordering::SeqCst);
+        assert!(n != self.panic_on_call, "{PRE_FUTURE_PANIC}");
+        std::future::ready(Ok(Directive::idle()))
+    }
+}
+
+/// Panics with a non-string payload on its first call, to reach the
+/// `<non-string payload>` branch of the panic message.
+struct PanicAnyAction {
+    call_count: Arc<AtomicU32>,
+}
+
+impl WorkerAction for PanicAnyAction {
+    type Payload = ();
+    type Error = String;
+
+    async fn execute(&mut self, _cancel: &CancellationToken) -> Result<Directive, String> {
+        let n = self.call_count.fetch_add(1, Ordering::SeqCst);
+        if n == 0 {
+            std::panic::panic_any(42_u32);
+        }
+        Ok(Directive::idle())
+    }
+}
+
+/// Every callback a worker makes to its listener, with its arguments.
+/// `Complete` drops the directive: every action here returns `Idle`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Event {
+    Start,
+    Idle,
+    ExecuteStart,
+    Complete(Duration),
+    /// `(duration, error, consecutive_failures, backoff)`
+    Error(Duration, String, u32, Duration),
+    Stop,
+}
+
+/// Records every listener callback in order.
+#[derive(Clone, Default)]
+struct EventRecorder {
+    events: Arc<Mutex<Vec<Event>>>,
+}
+
+impl EventRecorder {
+    fn push(&self, event: Event) {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(event);
+    }
+
+    fn events(&self) -> Vec<Event> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl WorkerListener for EventRecorder {
+    fn on_start(&self) {
+        self.push(Event::Start);
+    }
+
+    fn on_stop(&self) {
+        self.push(Event::Stop);
+    }
+
+    fn on_execute_start(&self) {
+        self.push(Event::ExecuteStart);
+    }
+
+    fn on_complete(&self, duration: Duration, _directive: &Directive) {
+        self.push(Event::Complete(duration));
+    }
+
+    fn on_error(&self, duration: Duration, error: &str, failures: u32, backoff: Duration) {
+        self.push(Event::Error(duration, error.to_owned(), failures, backoff));
+    }
+
+    fn on_idle(&self) {
+        self.push(Event::Idle);
+    }
+}
+
+/// Panics in `on_execute_start`, which the worker calls outside its panic catch.
+struct PanickingListener;
+
+impl WorkerListener for PanickingListener {
+    fn on_execute_start(&self) {
+        panic!("listener panic");
+    }
+}
+
+// The tests from here to `a_panicking_listener_ends_the_worker_under_catch_and_retry`
+// start each worker on its own 1 s poker, so passes start at 1 s, 2 s and 3 s of
+// virtual time, and cancel at 3.5 s so the cancel never lands on a poke. The
+// default bulkhead has zero backoff, so a caught panic costs no wait.
+
 #[tokio::test(start_paused = true)]
-async fn panicking_worker_recovers_and_keeps_running() {
-    // The "bad" worker panics on call 0, but the worker loop catches
-    // the panic and retries with backoff. It continues executing on
-    // subsequent notifications.
-
+async fn sync_panic_before_future_is_caught_and_worker_keeps_running() {
+    let call_count = Arc::new(AtomicU32::new(0));
     let cancel = CancellationToken::new();
-    let notify = Arc::new(Notify::new());
-    let bad_count = Arc::new(AtomicU32::new(0));
-
-    let bad_action = PanickingAction {
-        panic_on_call: 0, // panic on first execute
-        call_count: bad_count.clone(),
-    };
-
+    let recorder = EventRecorder::default();
     let (poker_notify, _poker_handle) = poker(Duration::from_secs(1), cancel.clone());
 
-    let bad_worker = WorkerBuilder::new("bad", cancel.clone())
-        .notifier(notify.clone())
+    let worker = WorkerBuilder::new("sync-panic-catch", cancel.clone())
         .notifier(poker_notify)
         .pacing(PacingConfig::default())
         .on_panic(PanicPolicy::CatchAndRetry)
-        .build(bad_action);
+        .listener(recorder.clone())
+        .build(SyncPanicAction {
+            panic_on_call: 0,
+            call_count: call_count.clone(),
+        });
+    let handle = tokio::spawn(worker.run());
 
-    let handle = tokio::spawn(bad_worker.run());
-
-    // Let it run — first call panics, subsequent calls succeed.
-    tokio::time::sleep(Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
     cancel.cancel();
     handle.await.unwrap();
 
-    // The worker survived the panic and executed more times.
-    let calls = bad_count.load(Ordering::SeqCst);
-    assert!(
-        calls > 1,
-        "worker should have recovered from panic and kept running, got {calls} calls",
+    assert_eq!(
+        recorder.events(),
+        vec![
+            Event::Start,
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Error(
+                Duration::ZERO,
+                "panic: panic before execute returned its future".to_owned(),
+                1,
+                Duration::ZERO,
+            ),
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Complete(Duration::ZERO),
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Complete(Duration::ZERO),
+            Event::Idle,
+            Event::Stop,
+        ],
     );
+    assert_eq!(call_count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn panicking_worker_recovers_and_keeps_running() {
+    // The panic happens while the returned future is polled.
+    let call_count = Arc::new(AtomicU32::new(0));
+    let cancel = CancellationToken::new();
+    let recorder = EventRecorder::default();
+    let (poker_notify, _poker_handle) = poker(Duration::from_secs(1), cancel.clone());
+
+    let worker = WorkerBuilder::new("in-poll-panic-catch", cancel.clone())
+        .notifier(poker_notify)
+        .pacing(PacingConfig::default())
+        .on_panic(PanicPolicy::CatchAndRetry)
+        .listener(recorder.clone())
+        .build(PanickingAction {
+            panic_on_call: 0,
+            call_count: call_count.clone(),
+        });
+    let handle = tokio::spawn(worker.run());
+
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    cancel.cancel();
+    handle.await.unwrap();
+
+    assert_eq!(
+        recorder.events(),
+        vec![
+            Event::Start,
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Error(
+                Duration::ZERO,
+                "panic: segfault in row processor".to_owned(),
+                1,
+                Duration::ZERO,
+            ),
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Complete(Duration::ZERO),
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Complete(Duration::ZERO),
+            Event::Idle,
+            Event::Stop,
+        ],
+    );
+    assert_eq!(call_count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn sync_panic_before_future_kills_task_under_propagate() {
+    let cancel = CancellationToken::new();
+    let recorder = EventRecorder::default();
+    let (poker_notify, _poker_handle) = poker(Duration::from_secs(1), cancel.clone());
+
+    let worker = WorkerBuilder::new("sync-panic-propagate", cancel.clone())
+        .notifier(poker_notify)
+        .pacing(PacingConfig::default())
+        .on_panic(PanicPolicy::Propagate)
+        .listener(recorder.clone())
+        .build(SyncPanicAction {
+            panic_on_call: 0,
+            call_count: Arc::new(AtomicU32::new(0)),
+        });
+    let handle = tokio::spawn(worker.run());
+
+    // A swallowed panic would leave the worker running, so `unwrap_err`
+    // fails on `Ok(())` instead of hanging.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    cancel.cancel();
+    let err = handle.await.unwrap_err();
+
+    assert_eq!(
+        recorder.events(),
+        vec![Event::Start, Event::Idle, Event::ExecuteStart],
+    );
+    assert_eq!(
+        err.into_panic()
+            .downcast_ref::<String>()
+            .map(String::as_str),
+        Some(PRE_FUTURE_PANIC),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_default_policy_ends_the_task_on_an_in_poll_panic() {
+    // No `.on_panic(..)`: the default policy decides.
+    let cancel = CancellationToken::new();
+    let recorder = EventRecorder::default();
+    let (poker_notify, _poker_handle) = poker(Duration::from_secs(1), cancel.clone());
+
+    let worker = WorkerBuilder::new("default-policy", cancel.clone())
+        .notifier(poker_notify)
+        .pacing(PacingConfig::default())
+        .listener(recorder.clone())
+        .build(PanickingAction {
+            panic_on_call: 0,
+            call_count: Arc::new(AtomicU32::new(0)),
+        });
+    let handle = tokio::spawn(worker.run());
+
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    cancel.cancel();
+    let err = handle.await.unwrap_err();
+
+    assert_eq!(
+        recorder.events(),
+        vec![Event::Start, Event::Idle, Event::ExecuteStart],
+    );
+    assert_eq!(
+        err.into_panic().downcast_ref::<&str>(),
+        Some(&"segfault in row processor"),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_propagate_death_leaves_its_siblings_running() {
+    // Each worker has its own poker (a poke is `notify_one`) and recorder;
+    // both share one cancellation token.
+    let cancel = CancellationToken::new();
+    let bad_recorder = EventRecorder::default();
+    let good_recorder = EventRecorder::default();
+    let good_calls = Arc::new(AtomicU32::new(0));
+    let (bad_poker, _bad_poker_handle) = poker(Duration::from_secs(1), cancel.clone());
+    let (good_poker, _good_poker_handle) = poker(Duration::from_secs(1), cancel.clone());
+
+    let bad = WorkerBuilder::new("bad", cancel.clone())
+        .notifier(bad_poker)
+        .pacing(PacingConfig::default())
+        .listener(bad_recorder.clone())
+        .build(PanickingAction {
+            panic_on_call: 0,
+            call_count: Arc::new(AtomicU32::new(0)),
+        });
+    let good = WorkerBuilder::new("good", cancel.clone())
+        .notifier(good_poker)
+        .pacing(PacingConfig::default())
+        .listener(good_recorder.clone())
+        .build(StableAction {
+            call_count: good_calls.clone(),
+        });
+    let bad = tokio::spawn(bad.run());
+    let good = tokio::spawn(good.run());
+
+    // `bad` died at 1 s; `good` has done its 1 s pass only.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(bad.is_finished());
+    assert_eq!(good_calls.load(Ordering::SeqCst), 1);
+
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    cancel.cancel();
+    let bad_err = bad.await.unwrap_err();
+    good.await.unwrap();
+
+    assert_eq!(
+        bad_recorder.events(),
+        vec![Event::Start, Event::Idle, Event::ExecuteStart],
+    );
+    assert_eq!(
+        bad_err.into_panic().downcast_ref::<&str>(),
+        Some(&"segfault in row processor"),
+    );
+    assert_eq!(
+        good_recorder.events(),
+        vec![
+            Event::Start,
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Complete(Duration::ZERO),
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Complete(Duration::ZERO),
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Complete(Duration::ZERO),
+            Event::Idle,
+            Event::Stop,
+        ],
+    );
+    assert_eq!(good_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_non_string_panic_payload_is_reported_as_non_string() {
+    let call_count = Arc::new(AtomicU32::new(0));
+    let cancel = CancellationToken::new();
+    let recorder = EventRecorder::default();
+    let (poker_notify, _poker_handle) = poker(Duration::from_secs(1), cancel.clone());
+
+    let worker = WorkerBuilder::new("panic-any", cancel.clone())
+        .notifier(poker_notify)
+        .pacing(PacingConfig::default())
+        .on_panic(PanicPolicy::CatchAndRetry)
+        .listener(recorder.clone())
+        .build(PanicAnyAction {
+            call_count: call_count.clone(),
+        });
+    let handle = tokio::spawn(worker.run());
+
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    cancel.cancel();
+    handle.await.unwrap();
+
+    assert_eq!(
+        recorder.events(),
+        vec![
+            Event::Start,
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Error(
+                Duration::ZERO,
+                "panic: <non-string payload>".to_owned(),
+                1,
+                Duration::ZERO,
+            ),
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Complete(Duration::ZERO),
+            Event::Idle,
+            Event::ExecuteStart,
+            Event::Complete(Duration::ZERO),
+            Event::Idle,
+            Event::Stop,
+        ],
+    );
+    assert_eq!(call_count.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panicking_listener_ends_the_worker_under_catch_and_retry() {
+    let call_count = Arc::new(AtomicU32::new(0));
+    let cancel = CancellationToken::new();
+    let recorder = EventRecorder::default();
+    let (poker_notify, _poker_handle) = poker(Duration::from_secs(1), cancel.clone());
+
+    // The recorder is first, so it sees `ExecuteStart` before the panic.
+    let worker = WorkerBuilder::new("listener-panic", cancel.clone())
+        .notifier(poker_notify)
+        .pacing(PacingConfig::default())
+        .on_panic(PanicPolicy::CatchAndRetry)
+        .listener(recorder.clone())
+        .listener(PanickingListener)
+        .build(StableAction {
+            call_count: call_count.clone(),
+        });
+    let handle = tokio::spawn(worker.run());
+
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    cancel.cancel();
+    let err = handle.await.unwrap_err();
+
+    assert_eq!(
+        recorder.events(),
+        vec![Event::Start, Event::Idle, Event::ExecuteStart],
+    );
+    assert_eq!(
+        err.into_panic().downcast_ref::<&str>(),
+        Some(&"listener panic"),
+    );
+    assert_eq!(call_count.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(start_paused = true)]

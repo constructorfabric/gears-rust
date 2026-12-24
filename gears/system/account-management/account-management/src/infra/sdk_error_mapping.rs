@@ -372,10 +372,10 @@ impl From<DomainError> for CanonicalError {
                     precondition::TENANT_HAS_CHILDREN_TYPE,
                 )
                 .create(),
-            DomainError::TenantHasResources => TenantResource::failed_precondition()
+            DomainError::TenantHasResources { blocker } => TenantResource::failed_precondition()
                 .with_precondition_violation(
                     precondition::TENANT_SUBJECT,
-                    "tenant still owns resources",
+                    format!("tenant still owns resources: {blocker}"),
                     precondition::TENANT_HAS_RESOURCES_TYPE,
                 )
                 .create(),
@@ -413,6 +413,13 @@ impl From<DomainError> for CanonicalError {
                     precondition::FEATURE_DISABLED_TYPE,
                 )
                 .create(),
+
+            // ---- Unauthenticated (HTTP 401) / PermissionDenied (HTTP 403) ----
+            //
+            // The registry's own refusal of the request's caller, as it
+            // answered it: `caller_registry_failure` builds this variant
+            // from those two categories only.
+            DomainError::RegistryRefusedCaller(refusal) => refusal,
 
             // ---- PermissionDenied (HTTP 403) ----
             //

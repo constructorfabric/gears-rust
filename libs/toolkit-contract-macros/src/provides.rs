@@ -4,7 +4,7 @@
 //! inherent async method `wire_<contract_snake>(&self, &GearCtx)` that:
 //!   1. validates the contract IR (fail-fast at startup),
 //!   2. reads typed wiring config from
-//!      `gears.<gear>.config.client_wiring.<contract_snake>`,
+//!      `gears.<gear>.clients.provides.<contract_snake>`,
 //!   3. instantiates the local/REST/gRPC client per the wiring,
 //!   4. registers the resulting `Arc<dyn Trait>` in the
 //!      [`ClientHub`](toolkit::ClientHub).
@@ -12,254 +12,59 @@
 //! The struct itself is **not** modified — no fields added, no derives
 //! injected — so the attribute composes freely with `#[toolkit::gear]`
 //! and any other attribute macros. Multi-provide is supported by stacking
-//! multiple `#[toolkit::provides(...)]` attributes; each generates a
-//! distinct `wire_<contract_snake>` method.
+//! multiple `#[toolkit::provides(...)]` attributes, or by listing contracts in
+//! one: `contract = [sdk::Api(local = ...), sdk::OtherApi(local = ...)]`.
+//! `transports` and `policies` given at the top level apply to every entry
+//! unless the entry sets its own; the other keys name one contract, so with
+//! several contracts they go on the entry. Each contract generates a distinct
+//! `wire_<contract_snake>` method.
+//!
+//! The attribute is read by `toolkit_macro_model::contract::provides`, which
+//! owns its grammar, defaults and naming rules; this module generates the
+//! `wire_*` methods from it.
 
 use heck::ToSnakeCase;
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
-use syn::parse::{Parse, ParseStream};
-use syn::punctuated::Punctuated;
-use syn::{Expr, Ident, ItemStruct, Path, Result as SynResult, Token};
+use syn::{ItemStruct, Result as SynResult};
+use toolkit_macro_model::contract::provides::{ProvidedContract, Transport};
 
-use crate::support::{append_segment, parent_module};
-
-/// Parsed `#[toolkit::provides(...)]` attribute.
-pub struct ProvidesAttr {
-    /// Path of the contract trait being provided.
-    pub contract: Path,
-    /// Path of the factory function building the local (in-process) implementation.
-    pub local: Path,
-    /// Transports the contract is exposed over; defaults to local only.
-    pub transports: Vec<Transport>,
-    /// Optional override for the generated REST client type path.
-    pub rest_client: Option<Path>,
-    /// Optional override for the generated gRPC client type path.
-    pub grpc_client: Option<Path>,
-    /// Optional override for the path of the function returning the contract IR.
-    pub ir_fn: Option<Path>,
-    /// Optional override for the path of the REST binding function.
-    pub rest_binding_fn: Option<Path>,
-    /// Optional override for the path of the gRPC binding function.
-    pub grpc_binding_fn: Option<Path>,
-    /// Optional config key under which the provider's transport settings are read.
-    pub config_key: Option<String>,
-    /// Optional list of policy expressions applied to the provided contract.
-    pub policies: Option<Vec<Expr>>,
-}
-
-/// Transport over which a provided contract can be reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Transport {
-    /// In-process call through the local factory.
-    Local,
-    /// Remote call over REST.
-    Rest,
-    /// Remote call over gRPC.
-    Grpc,
-}
-
-impl Parse for ProvidesAttr {
-    fn parse(input: ParseStream) -> SynResult<Self> {
-        let mut contract: Option<Path> = None;
-        let mut local: Option<Path> = None;
-        let mut transports: Option<Vec<Transport>> = None;
-        let mut rest_client: Option<Path> = None;
-        let mut grpc_client: Option<Path> = None;
-        let mut ir_fn: Option<Path> = None;
-        let mut rest_binding_fn: Option<Path> = None;
-        let mut grpc_binding_fn: Option<Path> = None;
-        let mut config_key: Option<String> = None;
-        let mut policies: Option<Vec<Expr>> = None;
-
-        let items: Punctuated<KeyValue, Token![,]> = Punctuated::parse_terminated(input)?;
-        for kv in items {
-            let KeyValue { key, value } = kv;
-            let name = key.to_string();
-            match name.as_str() {
-                "contract" => contract = Some(value.into_path(&key)?),
-                "local" => local = Some(value.into_path(&key)?),
-                "rest_client" => rest_client = Some(value.into_path(&key)?),
-                "grpc_client" => grpc_client = Some(value.into_path(&key)?),
-                "ir_fn" => ir_fn = Some(value.into_path(&key)?),
-                "rest_binding_fn" => rest_binding_fn = Some(value.into_path(&key)?),
-                "grpc_binding_fn" => grpc_binding_fn = Some(value.into_path(&key)?),
-                "config_key" => config_key = Some(value.into_string(&key)?),
-                "transports" => transports = Some(value.into_transports(&key)?),
-                "policies" => policies = Some(value.into_exprs(&key)?),
-                other => {
-                    return Err(syn::Error::new(
-                        key.span(),
-                        format!("unknown #[toolkit::provides] arg `{other}`"),
-                    ));
-                }
-            }
-        }
-
-        let contract = contract.ok_or_else(|| {
-            syn::Error::new(
-                proc_macro2::Span::call_site(),
-                "missing required arg `contract = path::to::TraitName`",
-            )
-        })?;
-        let local = local.ok_or_else(|| {
-            syn::Error::new(
-                proc_macro2::Span::call_site(),
-                "missing required arg `local = path::to::factory_fn`",
-            )
-        })?;
-
-        Ok(Self {
-            contract,
-            local,
-            transports: transports.unwrap_or_else(|| vec![Transport::Local]),
-            rest_client,
-            grpc_client,
-            ir_fn,
-            rest_binding_fn,
-            grpc_binding_fn,
-            config_key,
-            policies,
-        })
-    }
-}
-
-/// `name = value` pair where `value` is one of: path, string literal, or
-/// bracketed list. We accept all three and disambiguate by the key.
-struct KeyValue {
-    key: Ident,
-    value: AttrValue,
-}
-
-enum AttrValue {
-    Expr(Expr),
-}
-
-impl AttrValue {
-    fn into_path(self, key: &Ident) -> SynResult<Path> {
-        match self {
-            AttrValue::Expr(Expr::Path(p)) => Ok(p.path),
-            AttrValue::Expr(other) => Err(syn::Error::new_spanned(
-                other,
-                format!("`{key}` expects a path"),
-            )),
-        }
-    }
-
-    fn into_string(self, key: &Ident) -> SynResult<String> {
-        match self {
-            AttrValue::Expr(Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(s),
-                ..
-            })) => Ok(s.value()),
-            AttrValue::Expr(other) => Err(syn::Error::new_spanned(
-                other,
-                format!("`{key}` expects a string literal"),
-            )),
-        }
-    }
-
-    fn into_exprs(self, key: &Ident) -> SynResult<Vec<Expr>> {
-        match self {
-            AttrValue::Expr(Expr::Array(arr)) => Ok(arr.elems.into_iter().collect()),
-            AttrValue::Expr(other) => Err(syn::Error::new_spanned(
-                other,
-                format!("`{key}` expects `[...]`"),
-            )),
-        }
-    }
-
-    fn into_transports(self, key: &Ident) -> SynResult<Vec<Transport>> {
-        let exprs = self.into_exprs(key)?;
-        let mut out = Vec::with_capacity(exprs.len());
-        for e in exprs {
-            let Expr::Path(p) = &e else {
-                return Err(syn::Error::new_spanned(
-                    e,
-                    "transports list expects bare idents: `local`, `rest`, `grpc`",
-                ));
-            };
-            let Some(seg) = p.path.segments.last() else {
-                return Err(syn::Error::new_spanned(p, "empty transport name"));
-            };
-            let name = seg.ident.to_string();
-            match name.as_str() {
-                "local" => out.push(Transport::Local),
-                "rest" => out.push(Transport::Rest),
-                "grpc" => out.push(Transport::Grpc),
-                other => {
-                    return Err(syn::Error::new_spanned(
-                        &seg.ident,
-                        format!("unknown transport `{other}`; expected local | rest | grpc"),
-                    ));
-                }
-            }
-        }
-        Ok(out)
-    }
-}
-
-impl Parse for KeyValue {
-    fn parse(input: ParseStream) -> SynResult<Self> {
-        let key: Ident = input.parse()?;
-        let _: Token![=] = input.parse()?;
-        let expr: Expr = input.parse()?;
-        Ok(Self {
-            key,
-            value: AttrValue::Expr(expr),
-        })
-    }
-}
+/// Parsed `#[toolkit::provides(...)]` attribute: one entry per contract.
+pub use toolkit_macro_model::contract::provides::ProvidesDecl as ProvidesAttr;
 
 /// Top-level entry point invoked by the proc-macro shim in `lib.rs`.
 pub fn generate(attr: &ProvidesAttr, item: &ItemStruct) -> SynResult<TokenStream> {
+    let impls = attr
+        .contracts
+        .iter()
+        .map(|c| generate_one(c, item))
+        .collect::<SynResult<Vec<_>>>()?;
+    Ok(quote! {
+        #item
+        #(#impls)*
+    })
+}
+
+/// The `wire_<contract_snake>` method for one provided contract.
+fn generate_one(attr: &ProvidedContract, item: &ItemStruct) -> SynResult<TokenStream> {
     let struct_ident = &item.ident;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
 
     let contract_path = &attr.contract;
-    let contract_ident = contract_path
-        .segments
-        .last()
-        .map(|s| s.ident.clone())
-        .ok_or_else(|| syn::Error::new_spanned(contract_path, "`contract` path is empty"))?;
+    let contract_ident = attr.contract_ident()?;
     let contract_snake = contract_ident.to_string().to_snake_case();
     let wire_method = format_ident!("wire_{contract_snake}");
-    let config_key = attr
-        .config_key
-        .clone()
-        .unwrap_or_else(|| contract_snake.clone());
+    // Names and defaults come from the shared model.
+    let config_key = attr.config_key()?;
+    let ir_fn_path = attr.ir_fn_path()?;
+    let rest_client_path = attr.rest_client_path()?;
+    let grpc_client_path = attr.grpc_client_path()?;
+    let rest_binding_fn_path = attr.rest_binding_fn_path()?;
 
-    let parent_mod = parent_module(contract_path)?;
-
-    let ir_fn_path = attr
-        .ir_fn
-        .clone()
-        .unwrap_or_else(|| append_segment(&parent_mod, &format_ident!("{}_ir", contract_snake)));
-
-    let rest_client_path = attr.rest_client.clone().unwrap_or_else(|| {
-        append_segment(&parent_mod, &format_ident!("{}RestClient", contract_ident))
-    });
-    let grpc_client_path = attr.grpc_client.clone().unwrap_or_else(|| {
-        append_segment(&parent_mod, &format_ident!("{}GrpcClient", contract_ident))
-    });
-    let rest_binding_fn_path = attr.rest_binding_fn.clone().unwrap_or_else(|| {
-        append_segment(
-            &parent_mod,
-            &format_ident!("{}_rest_http_binding", contract_snake),
-        )
-    });
-    let _grpc_binding_fn_path = attr.grpc_binding_fn.clone().unwrap_or_else(|| {
-        append_segment(
-            &parent_mod,
-            &format_ident!("{}_grpc_binding", contract_snake),
-        )
-    });
-
-    let local_path = &attr.local;
-    let transports = &attr.transports;
-    let enable_local = transports.contains(&Transport::Local);
-    let enable_rest = transports.contains(&Transport::Rest);
-    let enable_grpc = transports.contains(&Transport::Grpc);
+    let factory = attr.local.as_ref();
+    let enable_local = attr.offers(Transport::Local);
+    let enable_rest = attr.offers(Transport::Rest);
+    let enable_grpc = attr.offers(Transport::Grpc);
 
     // Policy stack expression. Default: `default_policy_stack()`.
     // Override: list of bare policy constructors → wrap each in `Arc::new(...)`
@@ -298,29 +103,29 @@ pub fn generate(attr: &ProvidesAttr, item: &ItemStruct) -> SynResult<TokenStream
     let rest_policy_warning = warn_policies_ignored("rest");
     let grpc_policy_warning = warn_policies_ignored("grpc");
 
-    // gRPC reads only `endpoint`, `timeout` and `require_tls`; the REST-only
-    // pool/concurrency tuning knobs on a `transport: grpc` wiring parse but go
+    // gRPC does not apply the REST-only pool/concurrency knobs or
+    // `stream_reconnect`; on a `transport: grpc` wiring they parse but go
     // nowhere. Warn at wiring time rather than dropping them silently. The
     // message is a static literal (built here) and the offending keys ride along
     // as the structured `ignored` field, mirroring `warn_policies_ignored`.
     let grpc_rest_only_warning_msg = format!(
-        "contract `{contract_ident}`: gRPC transport ignores REST-only client tuning knobs \
-         (pool_max_idle_per_host / pool_idle_timeout / max_concurrent_requests); they apply \
-         to the REST transport only"
+        "contract `{contract_ident}`: gRPC transport ignores these client tuning knobs; \
+         pool_max_idle_per_host, pool_idle_timeout and max_concurrent_requests are REST-only, \
+         and gRPC streams do not reconnect (stream_reconnect)"
     );
     let grpc_rest_only_warning = quote! {
-        let __ignored = tuning.rest_only_knobs_set();
+        let __ignored = tuning.grpc_ignored_knobs();
         if !__ignored.is_empty() {
             ::tracing::warn!(gear = ctx.gear_name(), ignored = ?__ignored, #grpc_rest_only_warning_msg);
         }
     };
 
     // Build the match arms based on enabled transports.
-    let local_arm = if enable_local {
+    let local_arm = if let (true, Some(factory)) = (enable_local, factory) {
         quote! {
             ::toolkit_contract::wiring::ClientWiring::Local => {
                 let __policies = #policy_stack_expr;
-                #local_path(ctx, __policies)?
+                #factory(ctx, __policies)?
             }
         }
     } else {
@@ -346,8 +151,12 @@ pub fn generate(attr: &ProvidesAttr, item: &ItemStruct) -> SynResult<TokenStream
                 // client config so platform-plane (`PlatformSecurityContext`)
                 // methods attach `X-ToolKit-Internal-Token`. `None` (Profile 1 /
                 // no credential) attaches nothing (cpt-cf-adr-two-plane-auth).
+                let __breaker = tuning.circuit_breaker_for(
+                    &::std::format!("{}:{}", ctx.gear_name(), stringify!(#contract_ident)),
+                );
                 let __cfg = tuning.apply_to(endpoint)
-                    .with_internal_token_provider(ctx.internal_token_provider());
+                    .with_internal_token_provider(ctx.internal_token_provider())
+                    .with_circuit_breaker(__breaker);
                 ::std::sync::Arc::new(
                     #rest_client_path::new(__cfg)
                         .map_err(|e| ::anyhow::anyhow!(
@@ -376,8 +185,12 @@ pub fn generate(attr: &ProvidesAttr, item: &ItemStruct) -> SynResult<TokenStream
                 #grpc_rest_only_warning
                 // See the REST arm: platform-plane methods attach the runtime
                 // internal credential as `x-toolkit-internal-token` metadata.
+                let __breaker = tuning.circuit_breaker_for(
+                    &::std::format!("{}:{}", ctx.gear_name(), stringify!(#contract_ident)),
+                );
                 let __cfg = tuning.apply_to(endpoint)
-                    .with_internal_token_provider(ctx.internal_token_provider());
+                    .with_internal_token_provider(ctx.internal_token_provider())
+                    .with_circuit_breaker(__breaker);
                 ::std::sync::Arc::new(
                     #grpc_client_path::connect(__cfg).await
                         .map_err(|e| ::anyhow::anyhow!(
@@ -413,8 +226,6 @@ pub fn generate(attr: &ProvidesAttr, item: &ItemStruct) -> SynResult<TokenStream
     };
 
     let expanded = quote! {
-        #item
-
         impl #impl_generics #struct_ident #ty_generics #where_clause {
             /// Auto-generated by `#[toolkit::provides]`. Validates the
             /// contract IR, reads wiring config, builds the requested
@@ -454,5 +265,75 @@ pub fn generate(attr: &ProvidesAttr, item: &ItemStruct) -> SynResult<TokenStream
     Ok(expanded)
 }
 
-// `parent_module` / `append_segment` now live in `crate::support` (shared with
-// `consumes.rs`).
+#[cfg(test)]
+mod tests {
+    use super::ProvidesAttr;
+
+    fn parse_all(args: &str) -> syn::Result<ProvidesAttr> {
+        syn::parse_str(args)
+    }
+
+    fn generate(args: &str) -> String {
+        let attr = parse_all(args).expect("parses");
+        let item: syn::ItemStruct = syn::parse_quote!(
+            struct ClusterGear;
+        );
+        super::generate(&attr, &item).unwrap().to_string()
+    }
+
+    #[test]
+    fn local_factories_can_mix_methods_and_function_paths() {
+        let out =
+            generate("contract = [sdk::A(local = self.build_a), sdk::B(local = Self::build_b)]");
+        assert!(out.contains("self . build_a (ctx , __policies)"), "{out}");
+        assert!(out.contains("Self :: build_b (ctx , __policies)"), "{out}");
+    }
+
+    #[test]
+    fn a_contract_list_generates_one_struct_and_a_method_per_contract() {
+        let out = generate("transports = [grpc], contract = [sdk::CacheApi, sdk::LockApi]");
+        assert_eq!(out.matches("struct ClusterGear").count(), 1, "{out}");
+        assert!(out.contains("fn wire_cache_api"), "{out}");
+        assert!(out.contains("fn wire_lock_api"), "{out}");
+    }
+
+    #[test]
+    fn a_one_element_list_expands_like_the_single_form() {
+        assert_eq!(
+            generate("contract = sdk::Api, local = make, transports = [local, rest]"),
+            generate("contract = [sdk::Api(local = make)], transports = [local, rest]")
+        );
+    }
+
+    /// Default names come from the model: IR fn, REST client, binding fn and
+    /// config key all derive from the trait name.
+    #[test]
+    fn generated_wiring_uses_the_model_names() {
+        let out = generate("contract = sdk::PaymentApi, transports = [rest]");
+        assert!(out.contains("sdk :: payment_api_ir ()"), "{out}");
+        assert!(out.contains("sdk :: PaymentApiRestClient :: new"), "{out}");
+        assert!(
+            out.contains("sdk :: payment_api_rest_http_binding ()"),
+            "{out}"
+        );
+        assert!(
+            out.contains(r#"read_wiring (ctx , "payment_api")"#),
+            "{out}"
+        );
+    }
+
+    /// A gRPC-only provider gets no local factory call: the local arm reports
+    /// the transport as not enabled.
+    #[test]
+    fn a_grpc_only_provider_generates_no_local_factory() {
+        let out = generate(
+            "contract = sdk::CacheApi, transports = [grpc], grpc_client = sdk::grpc::CacheClient",
+        );
+        assert!(out.contains("local transport is not enabled"), "{out}");
+        assert!(!out.contains("__policies"), "{out}");
+        assert!(
+            out.contains("sdk :: grpc :: CacheClient :: connect"),
+            "{out}"
+        );
+    }
+}

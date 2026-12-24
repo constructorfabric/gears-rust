@@ -107,11 +107,17 @@ data:
           s2s_credentials:
             - client_id: "mini-chat"
               client_secret: "mini-chat-dev-secret"
+              bearer_token: "mini-chat-dev-s2s-token"
 
       static-authz-plugin:
         config:
           vendor: "constructorfabric"
           priority: 100
+
+      types-registry:
+        # The tenant-resolver plugins publish through the database-backed registry API.
+        database:
+          server: "pg_mini_chat"
 
       tenant-resolver:
         config:

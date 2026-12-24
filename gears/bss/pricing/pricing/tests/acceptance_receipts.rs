@@ -25,8 +25,9 @@ async fn pool(dsn: &str) -> DBProvider<DbError> {
 async fn database() -> (DBProvider<DbError>, tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
     let dsn = format!(
-        "sqlite://{}?mode=rwc",
-        dir.path().join("receipts.db").display()
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.path().join("receipts.db"))
+            .expect("SQLite test path is UTF-8")
     );
     let db = toolkit_db::connect_db(&dsn, ConnectOpts::default())
         .await
@@ -45,6 +46,10 @@ use commercial_support::{command, held, row};
 fn golden_v1_decodes_and_reencodes_byte_identically_without_rehashing() {
     let raw = include_str!("commercial_receipts/acceptance-v1.json");
     let receipt = wire::decode_acceptance(raw).unwrap();
+    assert!(
+        receipt.plan_label.is_none(),
+        "a receipt written before the plan label reads without one"
+    );
     assert_eq!(wire::encode_acceptance(&receipt).unwrap(), raw);
     assert_eq!(receipt.query.order_version, u64::MAX);
     assert_eq!(receipt.accepted_at.nanosecond(), 123_456_789);
@@ -120,6 +125,7 @@ fn golden_v1_digests_recompute_from_its_content() {
     );
     assert_eq!(receipt.request_digest, request_digest(q));
     assert_eq!(receipt.terms_digest, terms_digest(q, &receipt.bindings));
+    assert!(receipt.plan_label.is_none());
     assert!(
         bss_pricing::domain::commercial_terms::validate_stored_terms(
             q,
@@ -563,6 +569,73 @@ fn a_price_scale_edited_without_its_digest_is_refused() {
     );
 }
 
+/// The labelled twin adds only the plan label. Its request and terms digests stay the unlabelled
+/// golden's, and an unknown member inside the label, or an explicit null, does not decode.
+#[test]
+fn labelled_v1_decodes_and_reencodes_without_changing_digests() {
+    use bss_pricing_sdk::{
+        acceptance::AcceptedPlanLabel,
+        digest::{request_digest, terms_digest},
+    };
+    let raw = include_str!("commercial_receipts/acceptance-v1-labelled.json");
+    let twin = include_str!("commercial_receipts/acceptance-v1.json");
+    let receipt = wire::decode_acceptance(raw).unwrap();
+    assert_eq!(wire::encode_acceptance(&receipt).unwrap(), raw);
+    assert_eq!(
+        receipt.plan_label,
+        Some(AcceptedPlanLabel {
+            code: "PLAN".into(),
+            name: "Cloud plan".into(),
+            revision_no: 1,
+        })
+    );
+    let plain = wire::decode_acceptance(twin).unwrap();
+    assert_eq!(
+        (receipt.request_digest, receipt.terms_digest),
+        (plain.request_digest, plain.terms_digest)
+    );
+    assert_eq!(receipt.request_digest, request_digest(&receipt.query));
+    assert_eq!(
+        receipt.terms_digest,
+        terms_digest(&receipt.query, &receipt.bindings)
+    );
+    let unknown = raw.replace(
+        "\"revision_no\":\"1\"",
+        "\"revision_no\":\"1\",\"extra\":true",
+    );
+    assert!(
+        wire::decode_acceptance(&unknown).is_err(),
+        "an unknown member inside the label is corrupt"
+    );
+    let null = raw.replace(
+        "\"plan_label\":{\"code\":\"PLAN\",\"name\":\"Cloud plan\",\"revision_no\":\"1\"}",
+        "\"plan_label\":null",
+    );
+    assert_ne!(null, raw);
+    assert!(
+        wire::decode_acceptance(&null).is_err(),
+        "an explicit null label is corrupt"
+    );
+}
+#[tokio::test]
+async fn labelled_receipt_bytes_survive_the_repository() {
+    let (db, _dir, _) = database().await;
+    let a = commercial_support::labelled_row();
+    let scope = AccessScope::for_tenant(a.tenant_id);
+    acceptance_repo::insert(&db.conn().unwrap(), &scope, a.clone())
+        .await
+        .unwrap();
+    let stored = acceptance_repo::find(&db.conn().unwrap(), &scope, a.tenant_id, a.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.receipt_json, a.receipt_json);
+    assert_eq!(
+        stored.receipt_json,
+        include_str!("commercial_receipts/acceptance-v1-labelled.json")
+    );
+}
+
 proptest::proptest! {
     #[test]
     fn decoders_do_not_panic(raw in "\\PC{0,80}") {
@@ -643,6 +716,20 @@ mod plan_support;
 mod seam_support;
 use acceptance_support::AcceptanceFixture;
 use bss_pricing_sdk::acceptance::SellabilityV1;
+
+/// The hold-policy read writes nothing: no receipt, command or audit row (D-569).
+#[tokio::test]
+async fn hold_policy_read_writes_nothing() {
+    let f = AcceptanceFixture::new().await;
+    let before = f.counts().await;
+    let policy = bss_pricing::config::SellerHoldPolicy {
+        version: std::num::NonZeroU64::new(7).unwrap(),
+        duration_seconds: std::num::NonZeroU32::new(3600).unwrap(),
+    };
+    let answer = f.service(policy).hold_policy(&f.ctx, None).await.unwrap();
+    assert_eq!((answer.version, answer.duration_seconds), (7, 3600));
+    assert_eq!(f.counts().await, before);
+}
 
 #[tokio::test]
 async fn acceptance_retry_does_not_refresh_the_deadline() {

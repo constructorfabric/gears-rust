@@ -90,8 +90,12 @@ config:
       advertise_uri: 'http://{{ include "toolkit-common.fullname" . }}:{{ .Values.service.port }}'
       internal_auth:
         provider: kube
-        audiences: ["toolkit-internal"]
-        token_path: '{{ .Values.saToken.mountPath }}/{{ .Values.saToken.fileName }}'
+        verify:
+          audiences: ["toolkit-internal"]
+        present:
+          token_path: '{{ .Values.saToken.mountPath }}/{{ .Values.saToken.fileName }}'
+    # No embedded types registry: AuthN publishes its plugin instance to and selects it
+    # from flight-control's registry, found in the directory (platform plane, kube auth).
     gears:
       api-contracts-consumer:
         config: {}
@@ -103,6 +107,3 @@ config:
           vendor: "constructorfabric"
           priority: 100
           mode: accept_all
-      types-registry:
-        config: {}
-

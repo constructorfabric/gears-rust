@@ -21,12 +21,18 @@ use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
 use super::{image_of, value_state_tag};
-use crate::audit::{AuditOperation, AuditRecord, AuditSink, AuditValue, ImageClass};
+use crate::audit::{ActorTenant, AuditOperation, AuditRecord, AuditSink, AuditValue, ImageClass};
 use crate::domain::access::{AccessRepository, TenantAccess};
+use crate::domain::activation::{
+    ActivationInput, ActivationRepository, NoActivation, RecordedChange, SubscriberTenant,
+};
 use crate::domain::category::{DomainVisibility, is_visible};
 use crate::domain::declaration::{Declaration, DeclarationRepository};
 use crate::domain::error::DomainError;
-use crate::domain::ports::{ChangePublisher, SecretManager, ValueEvent, WriteMetrics};
+use crate::domain::metric_labels::{ChangeType, Outcome, StepUpResult};
+use crate::domain::ports::{
+    ChangePublisher, SecretManager, StepUpOperation, ValueEvent, WriteMetrics,
+};
 use crate::domain::precondition;
 use crate::domain::resolution::{EffectiveValue, ScopeTarget, ValueResolver, scope_class};
 use crate::domain::secrets::pending::{
@@ -34,10 +40,10 @@ use crate::domain::secrets::pending::{
 };
 use crate::domain::stepup::StepUpRefusal;
 use crate::domain::stepup::{
-    INTERACTIVE_SUBJECT_TYPES, StepUpSubject, StepUpVerifier, unverified_payload,
+    StepUpSubject, StepUpVerifier, is_interactive_subject, unverified_payload,
 };
 use crate::domain::validation::{FieldViolation, TypeValidator};
-use crate::domain::value::{ValueDraft, ValueRepository};
+use crate::domain::value::{StoredValue, ValueDraft, ValueRepository};
 use crate::log_text::LogSafe;
 
 /// Who is writing, with what proof.
@@ -70,14 +76,20 @@ impl WriteActor {
         self.ctx.subject_id().to_string()
     }
 
+    /// The tenant the caller acts from, recorded beside the subject so the
+    /// upward disclosure boundary can tell whether a reader may be shown who
+    /// it was.
+    #[must_use]
+    pub fn tenant(&self) -> Uuid {
+        self.ctx.subject_tenant_id()
+    }
+
     /// Whether the caller is a human session rather than a service principal.
     /// An unlabelled subject is not: absence of a label is no evidence of a
     /// person.
     #[must_use]
     pub fn is_interactive(&self) -> bool {
-        self.ctx
-            .subject_type()
-            .is_some_and(|t| INTERACTIVE_SUBJECT_TYPES.contains(&t))
+        is_interactive_subject(&self.ctx)
     }
 
     /// Who a step-up assertion must be bound to.
@@ -121,6 +133,17 @@ pub enum Change {
     Revert,
     /// Remove the scope's own row.
     Remove,
+}
+
+/// The kind of change a [`Change`] is, for `settings_changes_total`:
+/// a stored or adopted value counts as `set`.
+#[must_use]
+pub fn change_type_of(change: &Change) -> ChangeType {
+    match change {
+        Change::Set(_) | Change::AdoptSecret { .. } => ChangeType::Set,
+        Change::Revert => ChangeType::Revert,
+        Change::Remove => ChangeType::Remove,
+    }
 }
 
 /// A change after staging: validated, and with a secret already in the store.
@@ -438,6 +461,45 @@ where
         Ok(declaration)
     }
 
+    /// Refuse a set when the declaration and the setting's own type disagree
+    /// on whether its value is a secret.
+    ///
+    /// A setting declared by its own type takes `has_secret_trait` from the
+    /// type once, when it is first declared. A later document of the same type
+    /// that says otherwise is refused as a declaration and leaves the row as
+    /// it was, so the two can disagree for as long as that build runs. The row
+    /// alone would then send a credential inline, in plaintext. A set is
+    /// refused instead; reads, reverts and removals go on.
+    ///
+    /// A setting declared by a call names a separate value type, which cannot
+    /// change under the declaration, and is not looked up again here.
+    async fn secret_boundary_holds(&self, declaration: &Declaration) -> Result<(), DomainError> {
+        let declared_by_type =
+            SettingKey::parse(&declaration.key).is_ok_and(|key| key.is_declared_by_type());
+        if !declared_by_type {
+            return Ok(());
+        }
+        let traits = self
+            .validator
+            .resolve_traits(&declaration.value_type_id)
+            .await?;
+        if traits.secret == declaration.has_secret_trait {
+            return Ok(());
+        }
+        Err(DomainError::Conflict {
+            detail: format!(
+                "secretness_changed: `{}` is declared {} and its type says otherwise; no value \
+                 is taken until the owning gear publishes a type that agrees with the declaration",
+                declaration.key,
+                if declaration.has_secret_trait {
+                    "a secret"
+                } else {
+                    "not a secret"
+                }
+            ),
+        })
+    }
+
     /// The write gate order, after authorization — which the caller decided
     /// first, without consulting step-up: the declaration, the target, the
     /// caller's own access, and step-up last.
@@ -455,7 +517,7 @@ where
         key: &SettingKey,
         requested: Option<Uuid>,
         policy: StepUpPolicy,
-        operation: &'static str,
+        operation: StepUpOperation,
     ) -> Result<Gated, DomainError> {
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-gates:p1:inst-vw-gate-1
         // Authorization was decided by the caller before this point; nothing
@@ -516,7 +578,8 @@ where
             // A setting that needs a person to confirm it is by definition not
             // one a machine may set: refused before any validation.
             if !actor.is_interactive() {
-                self.metrics.step_up(operation, "service_principal");
+                self.metrics
+                    .step_up(operation, StepUpResult::ServicePrincipal);
                 return Err(denied());
             }
             // @cpt-end:cpt-cf-settings-service-algo-value-writes-gates:p1:inst-vw-gate-4
@@ -575,7 +638,7 @@ where
     pub async fn verify_step_up(
         &self,
         actor: &WriteActor,
-        operation: &'static str,
+        operation: StepUpOperation,
     ) -> Result<(), DomainError> {
         let subject = actor.step_up_subject();
         match self
@@ -591,12 +654,13 @@ where
         {
             Ok(()) => {
                 // @cpt-begin:cpt-cf-settings-service-algo-value-writes-step-up:p1:inst-vw-su-6
-                self.metrics.step_up(operation, "verified");
+                self.metrics.step_up(operation, StepUpResult::Verified);
                 Ok(())
                 // @cpt-end:cpt-cf-settings-service-algo-value-writes-step-up:p1:inst-vw-su-6
             }
             Err(refusal) => {
-                self.metrics.step_up(operation, refusal.code());
+                self.metrics
+                    .step_up(operation, StepUpResult::from(&refusal));
                 match refusal {
                     // Not a verdict on the token: the platform's AuthN could
                     // not be asked. Unavailable tells the client to retry; a
@@ -673,6 +737,11 @@ where
                 pending_id,
             } => {
                 // @cpt-begin:cpt-cf-settings-service-flow-secret-values-stage:p1:inst-sv-stage-8
+                // Staged under the declaration as it was then. The type may
+                // have left the secret side since — a restart falls inside a
+                // token's life — and a reference is filed under no setting
+                // whose type no longer agrees with its row.
+                self.secret_boundary_holds(declaration).await?;
                 // Validated and stored when it was staged; the store leg is
                 // skipped and the reference goes on to the commit as any
                 // secret's would, the token's row consumed there.
@@ -690,6 +759,11 @@ where
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-1
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-1
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-2
+        // Where the value is held is decided by the row. For a setting
+        // declared by its own type the row is checked against that type
+        // first: a declaration the type no longer agrees with is not a rule
+        // to store a credential by.
+        self.secret_boundary_holds(declaration).await?;
         // A secret is still a typed value: validated like any other, before
         // anything is stored anywhere.
         self.validator
@@ -814,6 +888,40 @@ where
         actor: &WriteActor,
         change_set_id: Uuid,
     ) -> Result<Committed, DomainError> {
+        self.commit_in_recording::<C, NoActivation>(
+            conn,
+            gated,
+            staged,
+            if_match,
+            actor,
+            change_set_id,
+            None,
+        )
+        .await
+        .map(|(committed, _)| committed)
+    }
+
+    /// [`Self::commit_in`] that also records the change's activation state in
+    /// the same transaction, when the subscriptions that qualified under the
+    /// key's mutation lock are handed in: the audit record is minted under the
+    /// id the states name as their `change_ref`, and `record_change` runs after
+    /// the value row and that record. Returns the pairs of subscriber and tenant
+    /// the change wrote states for.
+    ///
+    /// # Errors
+    /// As [`Self::commit_in`], and any failure of the recording, which rolls the
+    /// whole transaction back.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn commit_in_recording<C: DBRunner, R: ActivationRepository>(
+        &self,
+        conn: &C,
+        gated: &Gated,
+        staged: &Staged,
+        if_match: Option<&str>,
+        actor: &WriteActor,
+        change_set_id: Uuid,
+        activation: Option<ActivationInput<'_, D, V, A, R>>,
+    ) -> Result<(Committed, Vec<SubscriberTenant>), DomainError> {
         let scope = AccessScope::allow_all();
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-2
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-3
@@ -937,6 +1045,7 @@ where
                                     inline,
                                     secret_ref,
                                     &actor.subject(),
+                                    Some(actor.tenant()),
                                     row.last_change_at,
                                 )
                                 .await?,
@@ -960,6 +1069,7 @@ where
                                         needs_review: false,
                                         needs_review_detail: None,
                                         set_by: actor.subject(),
+                                        set_by_tenant: Some(actor.tenant()),
                                     },
                                 )
                                 .await?,
@@ -1009,10 +1119,23 @@ where
             declaration.key.as_str(),
             Some(gated.tenant_id),
             actor.subject(),
+            ActorTenant::of(actor.tenant()),
             operation,
             actor.request_id.clone(),
         )
         .with_change_set(change_set_id);
+        // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-record:p1:inst-ca-record-15
+        // The id the record is stored under is minted here, before the append,
+        // when subscriptions qualified: the activation states name it as their
+        // `change_ref`, and the append writes the record under it.
+        let change_ref = activation
+            .as_ref()
+            .is_some_and(|input| !input.qualified.is_empty())
+            .then(Uuid::new_v4);
+        if let Some(id) = change_ref {
+            record = record.with_record_id(id);
+        }
+        // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-record:p1:inst-ca-record-15
         if let Some(old) = &old_value {
             record = record.with_pre_image(AuditValue::record(
                 old.clone(),
@@ -1027,12 +1150,21 @@ where
         }
         self.sink.append(conn, &scope, record).await?;
         // @cpt-end:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-6
+        let written = Self::record_activation(
+            conn,
+            declaration,
+            gated,
+            current.as_ref(),
+            change_ref,
+            activation,
+        )
+        .await?;
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-7
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-10
         // The caller commits; a failed commit is its unavailability, nothing
         // stored. What comes back is the old value, the new value, the scope
         // and the new tag.
-        Ok(Committed {
+        let committed = Committed {
             key: declaration.key.clone(),
             tenant_id: gated.tenant_id,
             scope: crate::domain::resolution::scope_path(gated.tenant_id, gated.root),
@@ -1044,13 +1176,49 @@ where
             operation,
             change_set_id,
             released_secret,
-        })
+        };
+        Ok((committed, written))
         // @cpt-end:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-10
         // @cpt-end:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-7
     }
 
-    /// What follows a durable commit, in this order: evict, then publish.
-    pub async fn after_commit(&self, committed: &Committed, actor: &WriteActor) {
+    /// The activation state of every subscription the change affects, in the
+    /// caller's transaction and under the key's lock the caller holds: it
+    /// commits with the value and its record, or not at all.
+    async fn record_activation<C: DBRunner, R: ActivationRepository>(
+        conn: &C,
+        declaration: &Declaration,
+        gated: &Gated,
+        pre_image: Option<&StoredValue>,
+        change_ref: Option<Uuid>,
+        activation: Option<ActivationInput<'_, D, V, A, R>>,
+    ) -> Result<Vec<SubscriberTenant>, DomainError> {
+        // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-record:p1:inst-ca-record-17
+        let (Some(input), Some(change_ref)) = (activation, change_ref) else {
+            return Ok(Vec::new());
+        };
+        input
+            .publisher
+            .record_change(
+                conn,
+                &RecordedChange {
+                    declaration,
+                    written: gated.tenant_id,
+                    root: gated.root,
+                    pre_image,
+                    change_ref,
+                    qualified: input.qualified,
+                    outstanding: input.outstanding,
+                    plaintext: input.plaintext,
+                },
+            )
+            .await
+        // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-record:p1:inst-ca-record-17
+    }
+
+    /// What follows a durable commit while the key's lock is still held: the
+    /// local cache eviction.
+    pub fn evict(&self, committed: &Committed) {
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-8
         self.resolver.cache().invalidate(
             &committed.key,
@@ -1058,6 +1226,20 @@ where
             Some(committed.tenant_id),
         );
         // @cpt-end:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-8
+    }
+
+    /// What follows the eviction once the key's lock is released: the change
+    /// event, and the release of the entry the change superseded. Neither
+    /// needs the lock, so neither lengthens its hold.
+    ///
+    /// `change_type` is the kind of change the coordinator knows, for
+    /// `settings_changes_total`; `None` counts nothing there.
+    pub async fn publish_and_release(
+        &self,
+        committed: &Committed,
+        actor: &WriteActor,
+        change_type: Option<ChangeType>,
+    ) {
         // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-9
         self.publisher
             .publish(ValueEvent::Changed {
@@ -1067,8 +1249,13 @@ where
                 change_set_id: committed.change_set_id,
             })
             .await;
-        self.metrics.value_write("committed");
+        self.metrics.value_write(Outcome::Committed);
         // @cpt-end:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-9
+        // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-11
+        if let Some(change_type) = change_type {
+            self.metrics.change(change_type, Outcome::Committed);
+        }
+        // @cpt-end:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-11
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-remove:p1:inst-sv-remove-3
         // @cpt-begin:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-8
         // @cpt-dod:cpt-cf-settings-service-dod-secret-values-cleanup:p1
@@ -1093,6 +1280,10 @@ where
     }
 
     /// What follows a rejection: a durable notification and a count.
+    ///
+    /// `change_type` is the kind of change that was refused, when it can be
+    /// told; `None` — an unrecognised operation, a refusal on the entry's
+    /// text — counts on the write signal only.
     pub async fn after_rejection(
         &self,
         key: &str,
@@ -1100,6 +1291,7 @@ where
         actor: &WriteActor,
         reason: &DomainError,
         change_set_id: Uuid,
+        change_type: Option<ChangeType>,
     ) {
         // An internal fault's diagnostic stays in this process's log; the event
         // may travel further than the log does.
@@ -1120,7 +1312,19 @@ where
                 change_set_id,
             })
             .await;
-        self.metrics.value_write("rejected");
+        self.metrics.value_write(Outcome::Rejected);
+        // @cpt-begin:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-11
+        if let Some(change_type) = change_type {
+            self.metrics.change(change_type, Outcome::Rejected);
+        }
+        // @cpt-end:cpt-cf-settings-service-algo-value-writes-commit:p1:inst-vw-commit-11
+    }
+
+    /// Count the refusal of a non-interactive caller before a batch's entries
+    /// are judged, as the gate counts one for a single change.
+    pub fn count_service_principal_refusal(&self, operation: StepUpOperation) {
+        self.metrics
+            .step_up(operation, StepUpResult::ServicePrincipal);
     }
 
     /// The read-only report: validity with field-level detail, the current

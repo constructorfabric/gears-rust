@@ -36,12 +36,10 @@ use api_contracts_sdk::models::{ChargeRequest, PaymentStatus};
 use toolkit::api::{OpenApiRegistry, OpenApiRegistryImpl};
 use toolkit::config::ConfigProvider;
 use toolkit::contracts::{ApiGatewayCapability, Gear, RestApiCapability, RunnableCapability};
+use toolkit::directory::test_support::ManagerDirectoryClient;
 use toolkit::registry::RegistryBuilder;
 use toolkit::runtime::HostRuntime;
-use toolkit::{
-    ClientHub, DbOptions, DependencyChecker, DirectoryClient, GearCtx, GearManager,
-    LocalDirectoryClient,
-};
+use toolkit::{ClientHub, DbOptions, DependencyChecker, DirectoryClient, GearCtx, GearManager};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_contract::policy::PolicyStack;
 use toolkit_security::SecurityContext;
@@ -218,9 +216,11 @@ async fn consumer_resolves_provider_through_runtime_phases() {
 
     // Directory backed by a GearManager, wired into the hub before phases run.
     let gear_mgr = Arc::new(GearManager::new());
-    let dir: Arc<dyn DirectoryClient> = Arc::new(LocalDirectoryClient::new(gear_mgr));
+    let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(gear_mgr));
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn DirectoryClient>(dir);
+    #[cfg(feature = "grpc-server")]
+    with_local_authn(&hub);
 
     let cancel = CancellationToken::new();
     let runtime = HostRuntime::new(
@@ -291,4 +291,13 @@ async fn consumer_resolves_provider_through_runtime_phases() {
     }
 
     tokio::time::timeout(Duration::from_secs(5), run).await.ok();
+}
+
+/// With `grpc-server`, the linked `api-contracts-grpc` gear consumes
+/// `AuthNResolverApi`. A local resolver keeps readiness independent of the directory.
+#[cfg(feature = "grpc-server")]
+fn with_local_authn(hub: &ClientHub) {
+    hub.register::<dyn authn_resolver_sdk::AuthNResolverApi>(Arc::new(
+        authn_resolver_sdk::testing::MockAuthNResolver::new(),
+    ));
 }

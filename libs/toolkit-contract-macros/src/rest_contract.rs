@@ -26,6 +26,7 @@ const HTTP_ATTRS: &[&str] = &[
     "patch",
     "delete",
     "retryable",
+    "circuit_breaker",
     "streaming",
     "server_manual",
     "exposed",
@@ -691,6 +692,18 @@ fn generate_resolving_method(
     }
 }
 
+/// Marks the request of a `#[circuit_breaker(skip)]` method so the client's
+/// circuit breaker lets it through uncounted.
+fn rest_skip_marker(method: &RestMethodModel, support: &TokenStream) -> TokenStream {
+    if method.breaker_skip {
+        quote! {
+            __builder = __builder.extension(#support::runtime::breaker::SkipCircuitBreaker);
+        }
+    } else {
+        quote! {}
+    }
+}
+
 fn resolving_struct_ident(trait_ident: &syn::Ident) -> syn::Ident {
     format_ident!("{}ResolvingClient", trait_ident)
 }
@@ -735,6 +748,7 @@ fn generate_client_method(
     let binding_fn = format_ident!("__{}_http_binding", trait_snake);
     let method_name_str = method.ident.to_string();
     let method_ident = &method.ident;
+    let skip_marker = rest_skip_marker(method, support);
 
     let sig = render_method_signature(method);
     let fields_init = build_fields_json(method, support);
@@ -840,6 +854,7 @@ fn generate_client_method(
                     // attempt (not once before the retry loop) so a
                     // rotated/refreshed token is used on retries.
                     let mut __builder = self.http.#verb_call(&__url);
+                    #skip_marker
                     if let Some(ref __t) = __bearer {
                         __builder = __builder.bearer_auth(__t);
                     }
@@ -922,6 +937,7 @@ fn streaming_request_prelude(parts: &StreamingBody<'_>, bail: &TokenStream) -> T
     let err_ty = error_type(method);
     let verb_call = http_verb_call(method.http_method);
     let accept = method.stream_framing.media_type();
+    let skip_marker = rest_skip_marker(method, support);
     let convert_err = quote! {
         |__e| <#err_ty as ::std::convert::From<#support::runtime::transport_error::TransportError>>::from(__e)
     };
@@ -1002,6 +1018,7 @@ fn streaming_request_prelude(parts: &StreamingBody<'_>, bail: &TokenStream) -> T
             let mut __builder = __http
                 .#verb_call(&__url)
                 .header("accept", #accept);
+            #skip_marker
             // Tenant bearer via a sensitive `Authorization` header, or the
             // platform-plane runtime credential via a sensitive
             // `X-ToolKit-Internal-Token` (never `Authorization`); at most one
@@ -1438,10 +1455,10 @@ fn capture_body_param(method: &RestMethodModel) -> Option<syn::Ident> {
 }
 
 fn generate_server_registration(model: &RestContractModel) -> TokenStream {
-    let fn_name = format_ident!(
-        "register_{}_routes",
-        to_snake_case(&model.trait_ident.to_string())
-    );
+    let snake = to_snake_case(&model.trait_ident.to_string());
+    let fn_name = format_ident!("register_{snake}_routes");
+    let fn_name_with = format_ident!("register_{snake}_routes_with");
+    let fn_name_inner = format_ident!("__register_{snake}_routes");
     let base_trait = &model.base_trait;
     let doc = format!(
         "Register the macro-generated REST routes for [`{}`] on the given router.\n\n\
@@ -1451,22 +1468,63 @@ fn generate_server_registration(model: &RestContractModel) -> TokenStream {
          `OperationBuilder::verb(..).register(router, openapi)` calls.",
         model.trait_ident
     );
+    let doc_with = format!(
+        "Like [`{fn_name}`], with runtime [`RestRouteOptions`](::toolkit::api::RestRouteOptions) \
+         (for example a per-operation request body limit from gear configuration, or extra \
+         documented Problem statuses). Operations are named by their contract method."
+    );
 
     // Methods marked `#[server_manual]` are excluded from generation so the
     // author can register them by hand. They remain in the client + IR.
-    let method_routes = model
+    let generated: Vec<&RestMethodModel> = model
         .methods
         .iter()
         .filter(|method| !method.server_manual)
+        .collect();
+    let method_routes = generated
+        .iter()
         .map(|method| generate_method_route(method, model));
+    let known_operations: Vec<String> = generated
+        .iter()
+        .map(|method| method.ident.to_string())
+        .collect();
 
     quote! {
         #[cfg(feature = "rest-server")]
         #[doc = #doc]
         pub fn #fn_name(
+            router: ::axum::Router,
+            openapi: &dyn ::toolkit::api::OpenApiRegistry,
+            svc: ::std::sync::Arc<dyn #base_trait>,
+        ) -> ::axum::Router {
+            #fn_name_inner(router, openapi, svc, &::toolkit::api::RestRouteOptions::default())
+        }
+
+        #[cfg(feature = "rest-server")]
+        #[doc = #doc_with]
+        ///
+        /// # Errors
+        ///
+        /// [`UnknownOperations`](::toolkit::api::UnknownOperations) when
+        /// `options` name an operation this contract does not register, in
+        /// every build profile: a misspelled operation would otherwise leave
+        /// its route without the configured limit.
+        pub fn #fn_name_with(
+            router: ::axum::Router,
+            openapi: &dyn ::toolkit::api::OpenApiRegistry,
+            svc: ::std::sync::Arc<dyn #base_trait>,
+            options: &::toolkit::api::RestRouteOptions,
+        ) -> ::std::result::Result<::axum::Router, ::toolkit::api::UnknownOperations> {
+            options.check_operations(&[#(#known_operations),*])?;
+            ::std::result::Result::Ok(#fn_name_inner(router, openapi, svc, options))
+        }
+
+        #[cfg(feature = "rest-server")]
+        fn #fn_name_inner(
             mut router: ::axum::Router,
             openapi: &dyn ::toolkit::api::OpenApiRegistry,
             svc: ::std::sync::Arc<dyn #base_trait>,
+            options: &::toolkit::api::RestRouteOptions,
         ) -> ::axum::Router {
             #(#method_routes)*
             router
@@ -1553,11 +1611,14 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
     let handler = generate_unary_handler(method, &contract_support_path());
 
     // Response schema: derive from the `Ok` type of `Result<Ok, Err>`. A unit
-    // `Ok` type (`Result<(), E>`) has no schema and is not a `ResponseApiDto`,
-    // so it uses the schema-less `.json_response(..)` — matching the generated
-    // handler, which wraps the unit value in `Json(())` (200 + `null` body).
+    // `Ok` type (`Result<(), E>`) is not a `ResponseApiDto`, so it uses
+    // `.json_null_response(..)` — matching the generated handler, which wraps
+    // the unit value in `Json(())` (200 + `null` body).
     let response_registration = match &method.result_types {
-        Some((ok_ty, _)) if !is_unit_type(ok_ty) => {
+        Some((ok_ty, _)) if is_unit_type(ok_ty) => quote! {
+            .json_null_response(::axum::http::StatusCode::OK, "")
+        },
+        Some((ok_ty, _)) => {
             // A `Vec<T>` Ok type must register the ITEM, not the vector:
             // utoipa names every `Vec<_>` `Vec`, so registering the vector
             // would collide with every other list response in the process and
@@ -1574,7 +1635,7 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
                 }
             }
         }
-        _ => quote! {
+        None => quote! {
             .json_response(::axum::http::StatusCode::OK, "")
         },
     };
@@ -1607,18 +1668,25 @@ fn generate_method_route(method: &RestMethodModel, model: &RestContractModel) ->
         quote! {}
     };
 
+    let method_name_str = method_name.to_string();
+
     quote! {
-        router = ::toolkit::api::OperationBuilder::#http_verb_method(#full_path)
-            .operation_id(#operation_id)
-            #auth_registration
-            #exposed_registration
-            #(#path_param_registrations)*
-            #query_param_registration
-            #request_registration
-            .handler(#handler)
-            #response_registration
-            .standard_errors(openapi)
-            .register(router, openapi);
+        router = {
+            let operation = ::toolkit::api::OperationBuilder::#http_verb_method(#full_path)
+                .operation_id(#operation_id)
+                #auth_registration
+                #exposed_registration
+                #(#path_param_registrations)*
+                #query_param_registration
+                #request_registration
+                .handler(#handler)
+                #response_registration
+                .standard_errors(openapi)
+                // Runtime options: the body limit and the extra Problem
+                // statuses configured for this operation.
+                .route_options(#method_name_str, options, openapi);
+            operation.register(router, openapi)
+        };
     }
 }
 
@@ -1664,8 +1732,8 @@ fn scalar_openapi_type(ty: &Type) -> Option<(&'static str, bool)> {
     leaf_ident(ty).and_then(openapi_type_for).map(|t| (t, true))
 }
 
-/// True for the unit type `()`. Server response codegen uses this to pick the
-/// schema-less `.json_response(..)` (the unit type is not a `ResponseApiDto`).
+/// True for the unit type `()`. Server response codegen uses this to pick
+/// `.json_null_response(..)` (the unit type is not a `ResponseApiDto`).
 fn is_unit_type(ty: &Type) -> bool {
     matches!(ty, Type::Tuple(t) if t.elems.is_empty())
 }
@@ -1756,9 +1824,16 @@ fn generate_unary_handler(method: &RestMethodModel, support: &TokenStream) -> To
                 path_idents.push(param_name);
                 path_tys.push(param_ty);
             }
+            // The toolkit extractor, not `axum::Json`: a malformed, oversized
+            // or wrongly typed body is rejected as a canonical problem
+            // (`InvalidArgument` keeping axum's 400/413/415/422 status), which the
+            // generated client decodes back into the same error, instead of
+            // axum's plain-text rejection, which the client can only treat as
+            // an internal error.
             FieldClass::Body => {
                 body_extractor = Some(quote! {
-                    ::axum::Json(#param_name): ::axum::Json<#param_ty>
+                    ::toolkit::api::rest::extract::Json(#param_name):
+                        ::toolkit::api::rest::extract::Json<#param_ty>
                 });
             }
             // At most one query param reaches here, and it is known to be a

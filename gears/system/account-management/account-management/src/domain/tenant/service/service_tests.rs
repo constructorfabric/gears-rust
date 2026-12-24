@@ -3,6 +3,7 @@
 //! no filesystem.
 
 use account_management_sdk::TenantStatus as PublicTenantStatus;
+use authz_resolver_sdk::test_support::EmptyScopePdp;
 use toolkit_gts::gts_id;
 use toolkit_odata::ODataQuery;
 use toolkit_odata::ast::{CompareOperator, Expr, Value as OdataValue};
@@ -37,6 +38,7 @@ use crate::domain::tenant::test_support::{
     FakeDeprovisionOutcome, FakeIdpProvisioner, FakeOutcome, FakeTenantRepo,
     constraint_bearing_enforcer, mock_enforcer,
 };
+use crate::infra::types_registry::test_helpers::{ConstantTypeRegistry, WithRegistry};
 use async_trait::async_trait;
 use std::sync::Mutex;
 use time::OffsetDateTime;
@@ -44,253 +46,10 @@ use toolkit_security::AccessScope;
 
 const CUSTOMER_TENANT_TYPE_ID: &str = gts_id!("cf.core.am.tenant_type.v1~cf.core.am.customer.v1~");
 
-/// Test-only `TypesRegistryClient` that resolves every UUID to the
-/// same hard-coded chained `GtsTypeSchema`. The reaper / retention
-/// pipelines (and `UserService::resolve_active_tenant`) call
-/// `get_type_schema_by_uuid` on the tenant's `tenant_type_uuid`
-/// before `IdpPluginClient::deprovision_tenant`; the production code
-/// surfaces a miss as `ServiceUnavailable`, but the in-memory test
-/// repo seeds an opaque `Uuid::from_u128(0xAA)` that no real
-/// registry would know about. Returning the canonical
-/// `gts.cf.core.am.tenant_type.v1~cf.core.am.customer.v1~` schema for
-/// any UUID keeps the existing fixtures viable without touching every
-/// `with_root` / `seed_tenant` call site — the precise UUID is not
-/// load-bearing for these tests, only the typed `tenant_type` on the
-/// resulting `TenantContext`.
-struct ConstantTypesRegistry;
-
-fn synth_type_schema(type_id: &str) -> types_registry_sdk::GtsTypeSchema {
-    let parent = types_registry_sdk::GtsTypeSchema::derive_parent_type_id(type_id)
-        .map(|p| std::sync::Arc::new(synth_type_schema(p.as_ref())));
-    types_registry_sdk::GtsTypeSchema::try_new(
-        types_registry_sdk::GtsTypeId::new(type_id),
-        serde_json::json!({}),
-        None,
-        parent,
-    )
-    .expect("synthetic GtsTypeSchema for test is valid")
-}
-
-#[async_trait]
-impl types_registry_sdk::TypesRegistryClient for ConstantTypesRegistry {
-    async fn register(
-        &self,
-        _entities: Vec<serde_json::Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
-    async fn register_type_schemas(
-        &self,
-        _schemas: Vec<serde_json::Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
-    async fn get_type_schema(
-        &self,
-        type_id: &str,
-    ) -> Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError> {
-        // Surface NOT_FOUND for AM-owned resource schemas
-        // (`gts.cf.core.am.tenant.v1~` / `.user.v1~`) so callers like
-        // `validate_tenant_name_via_gts` short-circuit to `Ok(())`
-        // and the AM-side `trim+empty` / DB `CHECK` constraints
-        // remain the authoritative gate in tests. The
-        // `get_type_schema_by_uuid` path below still returns a
-        // synthetic schema because `load_tenant_context` treats
-        // missing entries as a hard failure (`ServiceUnavailable`)
-        // after the IdP-metadata isolation refactor.
-        Err(types_registry_sdk::testing::not_found(type_id))
-    }
-    async fn get_type_schema_by_uuid(
-        &self,
-        _type_uuid: Uuid,
-    ) -> Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError> {
-        Ok(synth_type_schema(CUSTOMER_TENANT_TYPE_ID))
-    }
-    async fn get_type_schemas(
-        &self,
-        _ids: Vec<String>,
-    ) -> std::collections::HashMap<
-        String,
-        Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError>,
-    > {
-        std::collections::HashMap::new()
-    }
-    async fn get_type_schemas_by_uuid(
-        &self,
-        _ids: Vec<Uuid>,
-    ) -> std::collections::HashMap<
-        Uuid,
-        Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError>,
-    > {
-        std::collections::HashMap::new()
-    }
-    async fn list_type_schemas(
-        &self,
-        _query: types_registry_sdk::TypeSchemaQuery,
-    ) -> Result<Vec<types_registry_sdk::GtsTypeSchema>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
-    async fn register_instances(
-        &self,
-        _instances: Vec<serde_json::Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
-    async fn get_instance(
-        &self,
-        _id: &str,
-    ) -> Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError> {
-        Err(types_registry_sdk::testing::internal(
-            "not implemented for constant test fake",
-        ))
-    }
-    async fn get_instance_by_uuid(
-        &self,
-        _uuid: Uuid,
-    ) -> Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError> {
-        Err(types_registry_sdk::testing::internal(
-            "not implemented for constant test fake",
-        ))
-    }
-    async fn get_instances(
-        &self,
-        _ids: Vec<String>,
-    ) -> std::collections::HashMap<
-        String,
-        Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError>,
-    > {
-        std::collections::HashMap::new()
-    }
-    async fn get_instances_by_uuid(
-        &self,
-        _ids: Vec<Uuid>,
-    ) -> std::collections::HashMap<
-        Uuid,
-        Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError>,
-    > {
-        std::collections::HashMap::new()
-    }
-    async fn list_instances(
-        &self,
-        _query: types_registry_sdk::InstanceQuery,
-    ) -> Result<Vec<types_registry_sdk::GtsInstance>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
-}
-
-/// Stub registry where `get_type_schema_by_uuid` always returns
-/// `CanonicalError::NotFound`. Drives the H1 fix's catalog-drift
+/// A registry that knows no tenant type: drives the catalog-drift
 /// fallback path on `load_tenant_context`.
-struct UuidNotFoundTypesRegistry;
-
-#[async_trait]
-impl types_registry_sdk::TypesRegistryClient for UuidNotFoundTypesRegistry {
-    async fn register(
-        &self,
-        _entities: Vec<serde_json::Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
-    async fn register_type_schemas(
-        &self,
-        _schemas: Vec<serde_json::Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
-    async fn get_type_schema(
-        &self,
-        type_id: &str,
-    ) -> Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError> {
-        Err(types_registry_sdk::testing::not_found(type_id))
-    }
-    async fn get_type_schema_by_uuid(
-        &self,
-        type_uuid: Uuid,
-    ) -> Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError> {
-        Err(types_registry_sdk::testing::not_found(
-            type_uuid.as_simple().to_string(),
-        ))
-    }
-    async fn get_type_schemas(
-        &self,
-        _ids: Vec<String>,
-    ) -> std::collections::HashMap<
-        String,
-        Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError>,
-    > {
-        std::collections::HashMap::new()
-    }
-    async fn get_type_schemas_by_uuid(
-        &self,
-        _ids: Vec<Uuid>,
-    ) -> std::collections::HashMap<
-        Uuid,
-        Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError>,
-    > {
-        std::collections::HashMap::new()
-    }
-    async fn list_type_schemas(
-        &self,
-        _query: types_registry_sdk::TypeSchemaQuery,
-    ) -> Result<Vec<types_registry_sdk::GtsTypeSchema>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
-    async fn register_instances(
-        &self,
-        _instances: Vec<serde_json::Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
-    async fn get_instance(
-        &self,
-        _id: &str,
-    ) -> Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError> {
-        Err(types_registry_sdk::testing::internal(
-            "not implemented for uuid-not-found fake",
-        ))
-    }
-    async fn get_instance_by_uuid(
-        &self,
-        _uuid: Uuid,
-    ) -> Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError> {
-        Err(types_registry_sdk::testing::internal(
-            "not implemented for uuid-not-found fake",
-        ))
-    }
-    async fn get_instances(
-        &self,
-        _ids: Vec<String>,
-    ) -> std::collections::HashMap<
-        String,
-        Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError>,
-    > {
-        std::collections::HashMap::new()
-    }
-    async fn get_instances_by_uuid(
-        &self,
-        _ids: Vec<Uuid>,
-    ) -> std::collections::HashMap<
-        Uuid,
-        Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError>,
-    > {
-        std::collections::HashMap::new()
-    }
-    async fn list_instances(
-        &self,
-        _query: types_registry_sdk::InstanceQuery,
-    ) -> Result<Vec<types_registry_sdk::GtsInstance>, toolkit_canonical_errors::CanonicalError>
-    {
-        Ok(Vec::new())
-    }
+fn uuid_not_found_types_registry() -> types_registry_sdk::testing_platform::MockTypesRegistry {
+    types_registry_sdk::testing_platform::MockTypesRegistry::new()
 }
 
 fn ctx_for(tenant_id: Uuid) -> SecurityContext {
@@ -314,7 +73,7 @@ fn make_service(repo: Arc<FakeTenantRepo>, outcome: FakeOutcome) -> TenantServic
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(Arc::new(ConstantTypesRegistry))
+    .with_registry(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)))
 }
 
 fn child_input(child_id: Uuid, parent_id: Uuid) -> CreateTenantRequest {
@@ -382,7 +141,9 @@ async fn create_child_forwards_parent_context() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     svc.create_tenant(&ctx_for(root), child_input(child, root))
         .await
@@ -644,6 +405,69 @@ async fn list_children_status_filter_applies() {
         .expect("list ok");
     assert_eq!(suspended_only.items.len(), 1);
     assert_eq!(suspended_only.items[0].id.0, c2);
+}
+
+/// The page's tenant types come from one batch read for the caller. When
+/// that read fails the page is still served whole, every row without its
+/// tenant type, rather than failing the listing or dropping rows.
+#[tokio::test]
+async fn list_children_serves_the_whole_page_without_types_when_their_read_fails() {
+    use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+    let root = Uuid::from_u128(0x100);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    let creator = make_service(repo.clone(), FakeOutcome::Ok);
+    let children = [Uuid::from_u128(0x301), Uuid::from_u128(0x302)];
+    for child in children {
+        creator
+            .create_tenant(&ctx_for(root), child_input(child, root))
+            .await
+            .expect("create");
+    }
+    let registry = Arc::new(MockTypesRegistry::new());
+    registry.seed_inventory();
+    registry.seed(
+        CUSTOMER_TENANT_TYPE_ID,
+        serde_json::json!({
+            "$id": toolkit_gts::gts_uri!("cf.core.am.tenant_type.v1~cf.core.am.customer.v1~"),
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "allOf": [{ "$ref": toolkit_gts::gts_uri!("cf.core.am.tenant_type.v1~") }],
+        }),
+    );
+    let svc = make_service(repo, FakeOutcome::Ok).with_registry(Arc::clone(&registry));
+    let listed = |items: &[account_management_sdk::Tenant]| {
+        let mut rows: Vec<(Uuid, Option<String>)> = items
+            .iter()
+            .map(|t| (t.id.0, t.tenant_type.clone()))
+            .collect();
+        rows.sort();
+        rows
+    };
+
+    let typed = svc
+        .list_children(&ctx_for(root), root, &ODataQuery::default())
+        .await
+        .expect("list ok");
+    let customer = Some(CUSTOMER_TENANT_TYPE_ID.to_owned());
+    assert_eq!(
+        listed(&typed.items),
+        children.map(|id| (id, customer.clone())).to_vec()
+    );
+
+    registry.inject(
+        Fault::on(Call::BatchResolve)
+            .fail(toolkit_canonical_errors::CanonicalError::service_unavailable().create()),
+    );
+    let untyped = svc
+        .list_children(&ctx_for(root), root, &ODataQuery::default())
+        .await
+        .expect("a failed type read does not fail the page");
+    assert_eq!(
+        listed(&untyped.items),
+        children.map(|id| (id, None)).to_vec()
+    );
+    assert_eq!(untyped.page_info.next_cursor, typed.page_info.next_cursor);
 }
 
 #[tokio::test]
@@ -918,41 +742,175 @@ async fn unsuspend_tenant_rejects_provisioning_as_not_found() {
 }
 
 #[tokio::test]
-async fn update_tenant_accepts_oversized_name_when_gts_schema_unregistered() {
-    // The synchronous `validate_tenant_name` was deleted in favour
-    // of `domain::gts_validation::validate_tenant_name_via_gts`,
-    // which mirrors the resource-group `validate_metadata_via_gts`
-    // posture: when the registry has no `gts.cf.core.am.tenant.v1~`
-    // schema registered, validation short-circuits to `Ok(())` and
-    // the database `CHECK (length(name) BETWEEN 1 AND 255)`
-    // constraint declared by `m0001` becomes the authoritative
-    // gate. The unit-level fake repo does NOT enforce DB CHECK
-    // constraints, so this test pins the documented no-op
-    // behaviour for the unregistered-schema path. The
-    // schema-registered rejection path is exercised by the
-    // integration suite, which boots the real Types Registry with
-    // the AM schemas loaded.
+async fn update_tenant_rejects_oversized_name_even_when_unchanged_without_resource_schema() {
     let root = Uuid::from_u128(0x100);
     let repo = Arc::new(FakeTenantRepo::with_root(root));
-    let svc = make_service(repo, FakeOutcome::Ok);
-    let info = svc
+    let name = "x".repeat(256);
+    // A legacy row must not bypass the command bound via a same-name no-op.
+    repo.state
+        .lock()
+        .expect("lock")
+        .tenants
+        .get_mut(&root)
+        .expect("root")
+        .name = name.clone();
+    let before = repo.find_by_id_unchecked(root).expect("root");
+    let svc = make_service(repo.clone(), FakeOutcome::Ok);
+    let err = svc
         .update_tenant(
             &ctx_for(root),
             root,
-            UpdateTenantRequest::new().with_name("x".repeat(256)),
+            UpdateTenantRequest::new().with_name(name),
         )
         .await
-        .expect("rename succeeds without registered schema; DB CHECK is the prod fence");
-    assert_eq!(info.name.chars().count(), 256);
+        .expect_err("fixed bound applies even without a resource schema");
+    assert!(matches!(err, DomainError::Validation { .. }));
+    let after = repo.find_by_id_unchecked(root).expect("root");
+    assert_eq!(after.name, before.name);
+    assert_eq!(after.updated_at, before.updated_at);
+}
+
+#[tokio::test]
+async fn tenant_name_bounds_and_normalization_are_independent_of_resource_schema() {
+    use types_registry_sdk::testing_platform::MockTypesRegistry;
+    for resource in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!({
+            "type": "object", "properties": {"name": {"type": "string", "maxLength": 1}}
+        })),
+    ] {
+        let root = Uuid::from_u128(0x100);
+        let child = Uuid::from_u128(0x200);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        let type_uuid = gts::GtsId::try_new(CUSTOMER_TENANT_TYPE_ID)
+            .expect("type")
+            .to_uuid();
+        repo.state
+            .lock()
+            .expect("lock")
+            .tenants
+            .get_mut(&root)
+            .expect("root")
+            .tenant_type_uuid = type_uuid;
+        let registry = Arc::new(MockTypesRegistry::new());
+        registry.seed(
+            CUSTOMER_TENANT_TYPE_ID,
+            serde_json::json!({"type": "object"}),
+        );
+        if let Some(resource) = resource {
+            registry.seed(gts_id!("cf.core.am.tenant.v1~"), resource);
+        }
+        let idp = Arc::new(FakeIdpProvisioner::new(FakeOutcome::Ok));
+        let svc = TenantService::new(
+            repo.clone(),
+            idp.clone(),
+            Arc::new(InertResourceOwnershipChecker),
+            crate::domain::tenant_type::inert_tenant_type_checker(),
+            mock_enforcer(),
+            AccountManagementConfig::default(),
+        )
+        .with_registry(registry);
+        let mut input = child_input(child, root);
+        input.name = "\u{44f}".repeat(256);
+        let err = svc
+            .create_tenant(&ctx_for(root), input)
+            .await
+            .expect_err("256 scalars rejected");
+        assert!(matches!(err, DomainError::Validation { .. }));
+        assert!(repo.find_by_id_unchecked(child).is_none());
+        assert_eq!(idp.provision_call_count(), 0);
+
+        let name = "\u{44f}".repeat(255);
+        let mut input = child_input(child, root);
+        input.name = format!(" {name} ");
+        let created = svc
+            .create_tenant(&ctx_for(root), input)
+            .await
+            .expect("trim before bounds");
+        assert_eq!(created.name, name);
+        let name = "\u{e9}".repeat(255);
+        let updated = svc
+            .update_tenant(
+                &ctx_for(root),
+                child,
+                UpdateTenantRequest::new().with_name(format!(" {name} ")),
+            )
+            .await
+            .expect("trim patch before bounds");
+        assert_eq!(updated.name, name);
+        let before = repo.find_by_id_unchecked(child).expect("child");
+        let err = svc
+            .update_tenant(
+                &ctx_for(root),
+                child,
+                UpdateTenantRequest::new().with_name("x".repeat(256)),
+            )
+            .await
+            .expect_err("invalid rename");
+        assert!(matches!(err, DomainError::Validation { .. }));
+        let after = repo.find_by_id_unchecked(child).expect("child");
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.updated_at, before.updated_at);
+    }
+}
+
+#[tokio::test]
+async fn invalid_names_do_not_bypass_authorization_or_row_guards() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0x200);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    let idp = Arc::new(FakeIdpProvisioner::new(FakeOutcome::Ok));
+    let svc = TenantService::new(
+        repo.clone(),
+        idp.clone(),
+        Arc::new(InertResourceOwnershipChecker),
+        crate::domain::tenant_type::inert_tenant_type_checker(),
+        crate::domain::tenant::test_support::deny_all_enforcer(),
+        AccountManagementConfig::default(),
+    );
+    let mut input = child_input(child, root);
+    input.name = "x".repeat(256);
+    assert!(matches!(
+        svc.create_tenant(&ctx_for(root), input).await,
+        Err(DomainError::CrossTenantDenied { .. })
+    ));
+    assert!(matches!(
+        svc.update_tenant(
+            &ctx_for(root),
+            root,
+            UpdateTenantRequest::new().with_name("x".repeat(256))
+        )
+        .await,
+        Err(DomainError::CrossTenantDenied { .. })
+    ));
+    let svc = make_service(repo.clone(), FakeOutcome::Ok);
+    // Missing and internal provisioning rows must still surface as NotFound.
+    for provisioning in [false, true] {
+        if provisioning {
+            let mut row = repo.find_by_id_unchecked(root).expect("root");
+            row.id = child;
+            row.parent_id = Some(root);
+            row.status = TenantStatus::Provisioning;
+            repo.insert_tenant_raw(row);
+        }
+        let err = svc
+            .update_tenant(
+                &ctx_for(root),
+                child,
+                UpdateTenantRequest::new().with_name("x".repeat(256)),
+            )
+            .await
+            .expect_err("row guard precedes name validation");
+        assert!(matches!(err, DomainError::NotFound { .. }));
+    }
+    assert_eq!(idp.provision_call_count(), 0);
 }
 
 // ---- Tenant name whitespace policy -----------------------------
 //
-// An all-whitespace name passes the schema's `minLength: 1` and the
-// DB `CHECK (length(name) BETWEEN 1 AND 255)`, so the AM-side
-// trim + empty check in `verify_tenant_name` is the only gate.
-// `ConstantTypesRegistry` reports the tenant schema as unregistered,
-// which pins that the rule holds without the GTS schema.
+// The service trims and rejects whitespace-only names before applying
+// the fixed SDK bounds, independently of the resource catalogue.
 
 #[tokio::test]
 async fn create_tenant_rejects_all_whitespace_name_before_any_side_effect() {
@@ -968,7 +926,7 @@ async fn create_tenant_rejects_all_whitespace_name_before_any_side_effect() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(Arc::new(ConstantTypesRegistry));
+    .with_registry(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)));
 
     for name in ["", "   ", "\t\n "] {
         let mut input = child_input(child, root);
@@ -1166,11 +1124,13 @@ async fn create_tenant_rejects_inactive_parent() {
         state.tenants.get_mut(&root).expect("root").status = TenantStatus::Suspended;
     }
     let svc = make_service(repo, FakeOutcome::Ok);
+    let mut input = child_input(Uuid::from_u128(0x700), root);
+    input.name = "x".repeat(256);
     let err = svc
-        .create_tenant(&ctx_for(root), child_input(Uuid::from_u128(0x700), root))
+        .create_tenant(&ctx_for(root), input)
         .await
         .expect_err("suspended parent rejects");
-    assert_eq!(err.code(), "validation");
+    assert!(matches!(err, DomainError::Validation { detail } if detail.contains("not active")));
 }
 
 // =================================================================
@@ -1208,21 +1168,17 @@ fn svc_with(
         mock_enforcer(),
         cfg,
     )
-    .with_types_registry(Arc::new(ConstantTypesRegistry))
+    .with_registry(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)))
 }
 
 #[allow(unknown_lints, de0309_must_have_domain_model)]
-struct CountingChecker {
-    count: u64,
+struct BlockingChecker {
+    blocker: &'static str,
 }
 #[async_trait]
-impl ResourceOwnershipChecker for CountingChecker {
-    async fn count_ownership_links(
-        &self,
-        _ctx: &SecurityContext,
-        _id: Uuid,
-    ) -> Result<u64, DomainError> {
-        Ok(self.count)
+impl ResourceOwnershipChecker for BlockingChecker {
+    async fn find_blocker(&self, _id: Uuid) -> Result<Option<String>, DomainError> {
+        Ok(Some(self.blocker.to_owned()))
     }
 }
 
@@ -1324,7 +1280,9 @@ async fn delete_tenant_rejects_tenant_with_rg_resources() {
         repo.clone(),
         FakeOutcome::Ok,
         AccountManagementConfig::default(),
-        Arc::new(CountingChecker { count: 3 }),
+        Arc::new(BlockingChecker {
+            blocker: "a resource group remains",
+        }),
     );
     svc.create_tenant(&ctx_for(root), child_input(child, root))
         .await
@@ -1334,6 +1292,11 @@ async fn delete_tenant_rejects_tenant_with_rg_resources() {
         .await
         .expect_err("has resources");
     assert_eq!(err.code(), "tenant_has_resources");
+    // The checker's blocker travels with the refusal to the caller.
+    assert!(
+        err.to_string().contains("a resource group remains"),
+        "{err}"
+    );
 }
 
 /// `delete_tenant` is idempotent: a second call on an already-deleted
@@ -1349,13 +1312,9 @@ async fn delete_tenant_is_idempotent_on_already_deleted_tenant() {
     }
     #[async_trait]
     impl ResourceOwnershipChecker for RecordingChecker {
-        async fn count_ownership_links(
-            &self,
-            _ctx: &SecurityContext,
-            _id: Uuid,
-        ) -> Result<u64, DomainError> {
+        async fn find_blocker(&self, _id: Uuid) -> Result<Option<String>, DomainError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(0)
+            Ok(None)
         }
     }
 
@@ -1698,7 +1657,9 @@ async fn reaper_records_idp_not_found_as_already_absent_distinct_from_compensate
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
     let res = svc.reap_stuck_provisioning(StdDuration::from_secs(0)).await;
     assert_eq!(res.scanned, 1);
     assert_eq!(
@@ -1764,7 +1725,9 @@ async fn reaper_defers_on_idp_retryable_failure() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
     let res = svc.reap_stuck_provisioning(StdDuration::from_secs(0)).await;
     assert_eq!(res.scanned, 1);
     assert_eq!(res.deferred, 1, "retryable failure defers");
@@ -1823,7 +1786,9 @@ async fn reaper_redrives_on_each_tick_when_idp_keeps_failing() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let r1 = svc.reap_stuck_provisioning(StdDuration::from_secs(0)).await;
     assert_eq!(r1.scanned, 1);
@@ -1883,7 +1848,9 @@ async fn reaper_marks_terminal_failure_and_parks_row_out_of_retry_loop() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let r1 = svc.reap_stuck_provisioning(StdDuration::from_secs(0)).await;
     assert_eq!(r1.scanned, 1);
@@ -1991,7 +1958,9 @@ async fn reaper_skips_rows_already_claimed_by_another_worker() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let res = svc.reap_stuck_provisioning(StdDuration::from_secs(0)).await;
     assert_eq!(
@@ -2100,7 +2069,9 @@ async fn hard_delete_batch_skips_rows_already_claimed_by_another_worker() {
             ..AccountManagementConfig::default()
         },
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let res = svc.hard_delete_batch(64).await;
     assert_eq!(
@@ -2165,7 +2136,9 @@ async fn hard_delete_batch_skips_parent_when_child_still_exists() {
             ..AccountManagementConfig::default()
         },
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
     svc.create_tenant(&ctx_for(root), child_input(parent, root))
         .await
         .expect("p");
@@ -2249,7 +2222,9 @@ async fn hard_delete_batch_holds_claim_on_deferred_child_present() {
             ..AccountManagementConfig::default()
         },
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
     svc.create_tenant(&ctx_for(root), child_input(parent, root))
         .await
         .expect("parent");
@@ -2350,7 +2325,9 @@ async fn hard_delete_batch_invokes_cascade_hook_before_idp() {
         mock_enforcer(),
         cfg,
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     svc.create_tenant(&ctx_for(root), child_input(child, root))
         .await
@@ -2424,7 +2401,9 @@ async fn hard_delete_batch_panicking_cascade_hook_classifies_terminal_and_parks(
         mock_enforcer(),
         cfg,
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     svc.create_tenant(&ctx_for(root), child_input(child, root))
         .await
@@ -2529,7 +2508,9 @@ async fn hard_delete_batch_panicking_cascade_hook_classifies_terminal_and_parks(
             ..AccountManagementConfig::default()
         },
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
     let healthy_hook: TenantHardDeleteHook =
         Arc::new(|_id: Uuid| async move { Ok::<(), HookError>(()) }.boxed());
     svc_after_fix.register_hard_delete_hook(healthy_hook);
@@ -2589,7 +2570,9 @@ async fn hard_delete_batch_idp_terminal_parks_row_via_terminal_failure_at() {
         mock_enforcer(),
         cfg,
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     svc.create_tenant(&ctx_for(root), child_input(child, root))
         .await
@@ -2792,6 +2775,7 @@ impl FakeTenantTypeChecker {
 impl TenantTypeChecker for FakeTenantTypeChecker {
     async fn check_parent_child(
         &self,
+        _ctx: &SecurityContext,
         parent_type: Uuid,
         child_type: Uuid,
     ) -> Result<(), DomainError> {
@@ -2828,7 +2812,7 @@ fn make_service_with_type_checker(
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(Arc::new(ConstantTypesRegistry))
+    .with_registry(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)))
 }
 
 /// AC §6 first bullet -- when the parent's `tenant_type` is not in
@@ -3180,7 +3164,9 @@ async fn hard_delete_batch_marks_idp_terminal_failure_as_failed() {
             ..AccountManagementConfig::default()
         },
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let res = svc.hard_delete_batch(64).await;
     assert_eq!(res.processed, 1, "exactly one due row was processed");
@@ -3238,7 +3224,9 @@ async fn create_tenant_finalization_tx_failure_compensates_idp_and_row() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let result = svc
         .create_tenant(&ctx_for(root), child_input(child, root))
@@ -3293,7 +3281,9 @@ async fn create_tenant_finalization_failure_with_retryable_idp_leaves_row_for_re
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let result = svc
         .create_tenant(&ctx_for(root), child_input(child, root))
@@ -3353,7 +3343,9 @@ async fn create_tenant_finalization_failure_persists_idp_metadata_for_reaper() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let result = svc
         .create_tenant(&ctx_for(root), child_input(child, root))
@@ -3414,7 +3406,9 @@ async fn create_tenant_upsert_idp_metadata_failure_runs_idp_compensation() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let result = svc
         .create_tenant(&ctx_for(root), child_input(child, root))
@@ -3465,7 +3459,9 @@ async fn create_tenant_clean_compensation_removes_pre_activation_idp_metadata() 
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let result = svc
         .create_tenant(&ctx_for(root), child_input(child, root))
@@ -3535,7 +3531,9 @@ async fn create_tenant_finalization_failure_with_unsupported_idp_required_leaves
             ..AccountManagementConfig::default()
         },
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let result = svc
         .create_tenant(&ctx_for(root), child_input(child, root))
@@ -3608,7 +3606,9 @@ async fn hard_delete_batch_defers_unsupported_when_idp_required_true() {
             ..AccountManagementConfig::default()
         },
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let res = svc.hard_delete_batch(64).await;
     assert_eq!(res.processed, 1);
@@ -3664,7 +3664,9 @@ async fn reaper_marks_unsupported_terminal_when_idp_required_true() {
             ..AccountManagementConfig::default()
         },
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let r = svc.reap_stuck_provisioning(StdDuration::from_secs(0)).await;
     assert_eq!(r.scanned, 1);
@@ -3728,7 +3730,9 @@ async fn delete_tenant_propagates_rg_timeout_as_service_unavailable() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
     // Create a child to act on.
     svc.create_tenant(&ctx_for(root), child_input(child, root))
         .await
@@ -3758,18 +3762,17 @@ async fn delete_tenant_propagates_rg_timeout_as_service_unavailable() {
 #[tokio::test(start_paused = true)]
 async fn create_tenant_propagates_gts_timeout_as_service_unavailable() {
     use crate::infra::types_registry::GtsTenantTypeChecker;
-    use crate::infra::types_registry::test_helpers::SlowRegistry;
-    use std::sync::Arc as StdArc;
+    use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
 
     let root = Uuid::from_u128(0x100);
     let child = Uuid::from_u128(0x912);
     let repo = Arc::new(FakeTenantRepo::with_root(root));
     let closure_before = repo.snapshot_closure().len();
 
-    // Wire the production GTS checker around a registry whose
-    // `get_type_schemas_by_uuid` sleeps for 50 ms; checker
-    // timeout is 10 ms.
-    let slow = StdArc::new(SlowRegistry::new(StdDuration::from_millis(50)));
+    // Wire the production GTS checker around a registry whose batch
+    // reads take 50 ms; checker timeout is 10 ms.
+    let slow = Arc::new(MockTypesRegistry::new());
+    slow.inject(Fault::on(Call::BatchGet).delay(StdDuration::from_millis(50)));
     let checker = Arc::new(GtsTenantTypeChecker::with_timeout(slow, 10));
 
     let svc = TenantService::new(
@@ -3780,7 +3783,9 @@ async fn create_tenant_propagates_gts_timeout_as_service_unavailable() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let err = svc
         .create_tenant(&ctx_for(root), child_input(child, root))
@@ -3849,7 +3854,9 @@ async fn get_tenant_clamps_to_subtree_under_constraint_bearing_pdp() {
         constraint_bearing_enforcer(root),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
     svc.create_tenant(&ctx_for(root), child_input(child, root))
         .await
         .expect("create child via mock provisioning happy path");
@@ -3873,7 +3880,9 @@ async fn update_tenant_clamps_to_subtree_under_constraint_bearing_pdp() {
         constraint_bearing_enforcer(root),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
     let target = Uuid::from_u128(0x301);
     svc.create_tenant(&ctx_for(root), child_input(target, root))
         .await
@@ -3904,7 +3913,9 @@ async fn delete_tenant_clamps_to_subtree_under_constraint_bearing_pdp() {
         constraint_bearing_enforcer(root),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
     let target = Uuid::from_u128(0x401);
     svc.create_tenant(&ctx_for(root), child_input(target, root))
         .await
@@ -3948,7 +3959,7 @@ async fn get_tenant_outside_caller_subtree_returns_not_found() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(Arc::new(ConstantTypesRegistry));
+    .with_registry(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)));
     setup_svc
         .create_tenant(&ctx_for(root), child_input(child, root))
         .await
@@ -3991,7 +4002,7 @@ async fn make_cross_subtree_svc(
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(Arc::new(ConstantTypesRegistry));
+    .with_registry(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)));
     setup_svc
         .create_tenant(&ctx_for(root), child_input(child, root))
         .await
@@ -4020,7 +4031,7 @@ async fn update_tenant_outside_caller_subtree_returns_not_found() {
     let child = Uuid::from_u128(0x501);
     let (svc, _repo) = make_cross_subtree_svc(root, child).await;
 
-    let patch = account_management_sdk::UpdateTenantRequest::new().with_name("renamed");
+    let patch = account_management_sdk::UpdateTenantRequest::new().with_name("x".repeat(256));
     let err = svc
         .update_tenant(&ctx_for(root), root, patch)
         .await
@@ -4171,7 +4182,9 @@ async fn reaper_terminal_counter_does_not_bump_on_lost_claim_during_mark() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let r = svc.reap_stuck_provisioning(StdDuration::from_secs(0)).await;
     assert_eq!(r.scanned, 1);
@@ -4291,7 +4304,9 @@ async fn reaper_compensable_path_refuses_delete_when_peer_reclaimed_and_parked_t
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let r = svc.reap_stuck_provisioning(StdDuration::from_secs(0)).await;
     assert_eq!(r.scanned, 1);
@@ -4417,7 +4432,9 @@ async fn hard_delete_batch_redacts_vendor_detail_on_retryable_failure() {
             ..AccountManagementConfig::default()
         },
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let _res = svc.hard_delete_batch(64).await;
 
@@ -4475,7 +4492,9 @@ async fn hard_delete_batch_redacts_vendor_detail_on_terminal_failure() {
             ..AccountManagementConfig::default()
         },
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let _res = svc.hard_delete_batch(64).await;
 
@@ -4497,17 +4516,220 @@ async fn hard_delete_batch_redacts_vendor_detail_on_terminal_failure() {
     );
 }
 
-// ---- catalog-drift on load_tenant_context surfaces as ServiceUnavailable ---
-//
-// `CanonicalError::NotFound` on `get_type_schema_by_uuid` means the row's
-// `tenant_type_uuid` no longer resolves through the Types Registry.
-// The SDK contract on `IdpTenantContext::tenant_type` requires a
-// *resolved* chained `GtsTypeId`, so the helper surfaces
-// `ServiceUnavailable` rather than fabricating a placeholder; the
-// cleanup pipeline (`reap_stuck_provisioning` / `hard_delete_batch`)
-// already routes that variant through its existing `Defer` /
-// `context_load_failed` arm. Recovery is a registry restore or schema
-// backfill — not a silent fake.
+// Unknown tenant types fail context loading with ServiceUnavailable: the IdP
+// requires a resolved GtsTypeId. Cleanup defers via Defer/context_load_failed
+// until the registry is restored or the schema backfilled.
+
+#[tokio::test]
+async fn mandatory_tenant_type_read_preserves_caller_refusals_before_tenant_provisioning() {
+    use crate::infra::types_registry::test_helpers::{at_the_boundary, refusals};
+    use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+    for (refusal, status) in refusals() {
+        let root = Uuid::from_u128(0x100);
+        let child = Uuid::from_u128(0x200);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        let registry = Arc::new(MockTypesRegistry::new());
+        // The first read resolves the mandatory parent IdP context.
+        registry.inject(Fault::on(Call::BatchResolve).fail(refusal));
+        let idp = Arc::new(FakeIdpProvisioner::new(FakeOutcome::Ok));
+        let service = TenantService::new(
+            repo,
+            idp.clone(),
+            Arc::new(InertResourceOwnershipChecker),
+            crate::domain::tenant_type::inert_tenant_type_checker(),
+            mock_enforcer(),
+            AccountManagementConfig::default(),
+        )
+        .with_registry(registry.clone());
+
+        let error = service
+            .create_tenant(&ctx_for(root), child_input(child, root))
+            .await
+            .expect_err("the caller cannot resolve the parent type");
+
+        assert_eq!(at_the_boundary(error).1, Some(status));
+        assert_eq!(idp.provision_call_count(), 0);
+        assert_eq!(registry.calls(Call::BatchResolve), 1);
+        assert_eq!(registry.platform_calls(Call::BatchResolve), 0);
+    }
+}
+
+#[tokio::test]
+async fn mandatory_tenant_type_read_classifies_platform_credential_refusals_as_internal() {
+    use crate::infra::types_registry::test_helpers::{at_the_boundary, refusals};
+    use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+    for (refusal, _) in refusals() {
+        let root = Uuid::from_u128(0x100);
+        let registry = Arc::new(MockTypesRegistry::new());
+        registry.inject(Fault::on(Call::BatchResolve).fail(refusal));
+        let service = make_service(Arc::new(FakeTenantRepo::with_root(root)), FakeOutcome::Ok)
+            .with_registry(registry.clone());
+
+        let error = service
+            .load_tenant_context(CallerOrigin::Background, root)
+            .await
+            .expect_err("AM's own credential was refused");
+
+        assert_eq!(at_the_boundary(error).1, Some(500));
+        assert_eq!(registry.platform_calls(Call::BatchResolve), 1);
+        assert!(registry.caller_contexts(Call::BatchResolve).is_empty());
+    }
+}
+
+/// An active child of `root`, visible in `root`'s subtree, with a tenant type
+/// the registry is asked about.
+fn seed_active_child(repo: &FakeTenantRepo, root: Uuid, child: Uuid) {
+    repo.seed_closure(root, child, 0, TenantStatus::Active);
+    repo.seed_closure(child, child, 0, TenantStatus::Active);
+    let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("epoch");
+    repo.insert_tenant_raw(TenantModel {
+        id: child,
+        parent_id: Some(root),
+        name: "child".into(),
+        status: TenantStatus::Active,
+        self_managed: false,
+        tenant_type_uuid: Uuid::from_u128(0xAA),
+        depth: 1,
+        created_at: now,
+        updated_at: now,
+        deleted_at: None,
+    });
+}
+
+/// `tenant_type` on a read is optional enrichment, but a registry refusal of
+/// the request's own caller is not swallowed into `None`: GET and LIST answer
+/// the caller's 401/403, as the mandatory type reads do.
+#[tokio::test]
+async fn optional_tenant_type_hydration_preserves_caller_refusals() {
+    use crate::infra::types_registry::test_helpers::{at_the_boundary, refusals};
+    use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+    for (refusal, status) in refusals() {
+        let root = Uuid::from_u128(0x100);
+        let child = Uuid::from_u128(0x200);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        seed_active_child(&repo, root, child);
+        let registry = Arc::new(MockTypesRegistry::new());
+        registry.inject(Fault::on(Call::BatchResolve).fail(refusal.clone()));
+        let service = make_service(repo, FakeOutcome::Ok).with_registry(registry.clone());
+
+        let get = service.get_tenant(&ctx_for(root), child).await;
+        registry.inject(Fault::on(Call::BatchResolve).fail(refusal));
+        let list = service
+            .list_children(&ctx_for(root), root, &ODataQuery::default())
+            .await;
+
+        let get = get.expect_err("GET must answer the caller's refusal, not tenant_type: None");
+        let list = list.expect_err("LIST must answer the caller's refusal, not tenant_type: None");
+        assert_eq!(at_the_boundary(get).1, Some(status));
+        assert_eq!(at_the_boundary(list).1, Some(status));
+        assert_eq!(registry.platform_calls(Call::BatchResolve), 0);
+    }
+}
+
+/// A transient registry failure leaves the optional `tenant_type` empty and
+/// still answers the authorized read.
+#[tokio::test]
+async fn optional_tenant_type_hydration_stays_best_effort_on_outages() {
+    use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0x200);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    seed_active_child(&repo, root, child);
+    let registry = Arc::new(MockTypesRegistry::new());
+    let service = make_service(repo, FakeOutcome::Ok).with_registry(registry.clone());
+
+    registry.inject(
+        Fault::on(Call::BatchResolve)
+            .fail(toolkit_canonical_errors::CanonicalError::service_unavailable().create()),
+    );
+    let tenant = service
+        .get_tenant(&ctx_for(root), child)
+        .await
+        .expect("an outage does not fail the read");
+    assert_eq!(tenant.tenant_type, None);
+
+    registry.inject(
+        Fault::on(Call::BatchResolve)
+            .fail(toolkit_canonical_errors::CanonicalError::service_unavailable().create()),
+    );
+    let page = service
+        .list_children(&ctx_for(root), root, &ODataQuery::default())
+        .await
+        .expect("an outage does not fail the listing");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].tenant_type, None);
+}
+
+/// A mutation resolves the response's `tenant_type` before its side effect:
+/// a caller refusal answers the request and the row stays unchanged, never a
+/// committed change followed by a 401/403.
+#[tokio::test]
+async fn a_refused_tenant_type_read_fails_an_update_before_it_writes() {
+    use crate::infra::types_registry::test_helpers::{at_the_boundary, refusals};
+    use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+    for (refusal, status) in refusals() {
+        let root = Uuid::from_u128(0x100);
+        let child = Uuid::from_u128(0x200);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        seed_active_child(&repo, root, child);
+        let before = repo.find_by_id_unchecked(child).expect("seeded");
+        let registry = Arc::new(MockTypesRegistry::new());
+        registry.inject(Fault::on(Call::BatchResolve).fail(refusal));
+        let service = make_service(repo.clone(), FakeOutcome::Ok).with_registry(registry);
+
+        let error = service
+            .update_tenant(
+                &ctx_for(root),
+                child,
+                UpdateTenantRequest::new().with_name("renamed"),
+            )
+            .await
+            .expect_err("the caller cannot read the tenant type");
+
+        assert_eq!(at_the_boundary(error).1, Some(status));
+        let after = repo.find_by_id_unchecked(child).expect("still there");
+        assert_eq!(after.name, before.name);
+        assert_eq!(after.updated_at, before.updated_at);
+    }
+}
+
+/// Updating a deleted tenant stays the repo's `Conflict`: the response's
+/// tenant type is not read for it, so a registry refusal cannot take over.
+#[tokio::test]
+async fn updating_a_deleted_tenant_conflicts_before_any_tenant_type_read() {
+    use crate::infra::types_registry::test_helpers::refusals;
+    use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+    let (refusal, _) = refusals()[0].clone();
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0x200);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    seed_active_child(&repo, root, child);
+    let mut deleted = repo.find_by_id_unchecked(child).expect("seeded");
+    deleted.status = TenantStatus::Deleted;
+    deleted.deleted_at = Some(deleted.updated_at);
+    repo.insert_tenant_raw(deleted);
+    let registry = Arc::new(MockTypesRegistry::new());
+    registry.inject(Fault::on(Call::BatchResolve).fail(refusal));
+    let service = make_service(repo, FakeOutcome::Ok).with_registry(registry.clone());
+
+    let error = service
+        .update_tenant(
+            &ctx_for(root),
+            child,
+            UpdateTenantRequest::new().with_name("renamed"),
+        )
+        .await
+        .expect_err("a deleted tenant is read-only");
+
+    assert!(matches!(error, DomainError::Conflict { .. }), "{error:?}");
+    assert_eq!(registry.calls(Call::BatchResolve), 0);
+}
 
 #[tokio::test]
 async fn load_tenant_context_defers_on_gts_type_schema_not_found() {
@@ -4521,10 +4743,10 @@ async fn load_tenant_context_defers_on_gts_type_schema_not_found() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(Arc::new(UuidNotFoundTypesRegistry));
+    .with_registry(Arc::new(uuid_not_found_types_registry()));
 
     let err = svc
-        .load_tenant_context(root)
+        .load_tenant_context(CallerOrigin::Background, root)
         .await
         .expect_err("catalog drift on tenant_type_uuid MUST surface as ServiceUnavailable");
 
@@ -4539,6 +4761,60 @@ async fn load_tenant_context_defers_on_gts_type_schema_not_found() {
         }
         other => panic!("expected ServiceUnavailable, got {other:?}"),
     }
+}
+
+// ---- a deleted tenant type still names its tenants ----------------------
+//
+// A tenant row keeps the identifier of its type after the type is deleted:
+// request reads hydrate it on single and page results, and the background
+// context load resolves it for the IdP plugin. Only an unknown UUID is drift.
+
+#[tokio::test]
+async fn a_deleted_tenant_type_still_hydrates_on_reads_and_context_loads() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0x201);
+    let type_uuid = gts::GtsId::try_new(CUSTOMER_TENANT_TYPE_ID)
+        .expect("valid id")
+        .to_uuid();
+    let registry = Arc::new(types_registry_sdk::testing_platform::MockTypesRegistry::new());
+    registry.seed_entity(
+        types_registry_sdk::testing_platform::Seed::new(
+            CUSTOMER_TENANT_TYPE_ID,
+            serde_json::json!({}),
+        )
+        .deleted(),
+    );
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    let mut root_row = repo.find_by_id_unchecked(root).expect("root row");
+    root_row.tenant_type_uuid = type_uuid;
+    repo.insert_tenant_raw(TenantModel {
+        id: child,
+        parent_id: Some(root),
+        name: "child".into(),
+        depth: 1,
+        ..root_row.clone()
+    });
+    repo.insert_tenant_raw(root_row);
+    repo.seed_closure(root, child, 0, TenantStatus::Active);
+    repo.seed_closure(child, child, 0, TenantStatus::Active);
+    let svc = make_service(repo, FakeOutcome::Ok).with_registry(registry);
+
+    let tenant = svc.get_tenant(&ctx_for(root), root).await.expect("read ok");
+    assert_eq!(tenant.tenant_type.as_deref(), Some(CUSTOMER_TENANT_TYPE_ID));
+    let page = svc
+        .list_children(&ctx_for(root), root, &ODataQuery::default().with_limit(10))
+        .await
+        .expect("list ok");
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        page.items[0].tenant_type.as_deref(),
+        Some(CUSTOMER_TENANT_TYPE_ID)
+    );
+    let context = svc
+        .load_tenant_context(CallerOrigin::Background, root)
+        .await
+        .expect("a tombstone still resolves");
+    assert_eq!(context.tenant_type.as_ref(), CUSTOMER_TENANT_TYPE_ID);
 }
 
 // ---- H4: MAX_IDP_METADATA_BYTES boundary cap --------------------------
@@ -4567,7 +4843,9 @@ async fn create_tenant_rejects_oversize_provisioning_metadata_input() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     // Construct a blob whose serialised JSON exceeds the cap. A
     // single string of `MAX_IDP_METADATA_BYTES + 1` ASCII bytes
@@ -4617,7 +4895,9 @@ async fn create_tenant_rejects_oversize_plugin_returned_metadata_and_compensates
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     let err = svc
         .create_tenant(&ctx_for(root), child_input(child, root))
@@ -4660,7 +4940,9 @@ async fn create_tenant_accepts_metadata_at_cap_boundary() {
         mock_enforcer(),
         AccountManagementConfig::default(),
     )
-    .with_types_registry(::std::sync::Arc::new(ConstantTypesRegistry));
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
 
     // `MAX_IDP_METADATA_BYTES - 10` ASCII bytes wrapped in JSON
     // quotes lands well under the cap. Pinned that "at the cap"
@@ -4867,4 +5149,284 @@ fn chain_is_complete_rejects_a_hole() {
 fn chain_is_complete_rejects_a_chain_on_a_direct_child() {
     let chain = [ancestor_at(2)];
     assert!(!chain_is_complete(1, 2, Some(&chain)));
+}
+
+// ---------------------------------------------------------------------------
+// Who registry reads are made for
+// ---------------------------------------------------------------------------
+
+mod caller_provenance {
+    use super::*;
+    use crate::infra::types_registry::test_helpers::{CallerSpy, assert_only_caller, caller_in};
+
+    /// Records the context of every check and admits it.
+    #[derive(Default)]
+    struct RecordingChecker(Mutex<Vec<SecurityContext>>);
+
+    #[async_trait]
+    impl TenantTypeChecker for RecordingChecker {
+        async fn check_parent_child(
+            &self,
+            ctx: &SecurityContext,
+            _parent_type: Uuid,
+            _child_type: Uuid,
+        ) -> Result<(), DomainError> {
+            self.0.lock().expect("lock").push(ctx.clone());
+            Ok(())
+        }
+    }
+
+    /// Two callers drive every public tenant flow through one shared
+    /// service: each registry read — the parent's `IdP`
+    /// context, the type check and every `tenant_type` lowering — is
+    /// made for exactly the caller of the flow, and none reaches the
+    /// platform API, which the spy refuses.
+    #[tokio::test]
+    async fn every_request_read_names_the_requests_caller() {
+        let root = Uuid::from_u128(0x100);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        let spy = CallerSpy::for_requests(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)));
+        let checker = Arc::new(RecordingChecker::default());
+        let svc = TenantService::new(
+            repo,
+            Arc::new(FakeIdpProvisioner::new(FakeOutcome::Ok)),
+            Arc::new(InertResourceOwnershipChecker),
+            checker.clone(),
+            mock_enforcer(),
+            AccountManagementConfig::default(),
+        )
+        .with_types_registry(spy.clone(), spy.clone());
+
+        for n in [1, 2] {
+            let ctx = caller_in(n, root);
+            let child = Uuid::from_u128(0x200 + n);
+
+            let created = svc
+                .create_tenant(&ctx, child_input(child, root))
+                .await
+                .expect("create");
+            assert_eq!(
+                created.tenant_type.as_deref(),
+                Some(CUSTOMER_TENANT_TYPE_ID)
+            );
+            svc.get_tenant(&ctx, child).await.expect("get");
+            svc.list_children(&ctx, root, &ODataQuery::default())
+                .await
+                .expect("list children");
+            svc.list_descendants(&ctx, root, &ODataQuery::default())
+                .await
+                .expect("list descendants");
+            svc.update_tenant(&ctx, child, UpdateTenantRequest::new().with_name("renamed"))
+                .await
+                .expect("update");
+            svc.suspend_tenant(&ctx, child).await.expect("suspend");
+            svc.unsuspend_tenant(&ctx, child).await.expect("unsuspend");
+            svc.delete_tenant(&ctx, child).await.expect("delete");
+
+            // Parent context (create answers with its validated type), get,
+            // list children, list descendants, and the pre-write reads of
+            // update, suspend, unsuspend and delete.
+            assert_eq!(spy.callers().len(), 8, "every flow read the registry");
+            assert_only_caller(&spy.callers(), &ctx);
+            assert_only_caller(
+                &checker
+                    .0
+                    .lock()
+                    .expect("lock")
+                    .drain(..)
+                    .collect::<Vec<_>>(),
+                &ctx,
+            );
+            spy.clear();
+        }
+        assert_eq!(spy.platform_reads(), 0);
+    }
+
+    /// Retention has no request behind it: the `IdP` context it loads is
+    /// read through the platform API and never the tenant API.
+    #[tokio::test]
+    async fn retention_reads_through_the_platform_api() {
+        let root = Uuid::from_u128(0x100);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        repo.seed_soft_deleted_child_due_for_hard_delete(root);
+        let spy = CallerSpy::for_platform(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)));
+        let svc = make_service(repo, FakeOutcome::Ok).with_types_registry(spy.clone(), spy.clone());
+
+        let res = svc.hard_delete_batch(64).await;
+        assert_eq!(res.cleaned, 1);
+        assert_eq!(spy.platform_reads(), 1);
+        assert!(spy.callers().is_empty());
+    }
+
+    /// The provisioning reaper likewise reads through the platform API.
+    #[tokio::test]
+    async fn the_reaper_reads_through_the_platform_api() {
+        let root = Uuid::from_u128(0x100);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        let then = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("epoch");
+        repo.insert_tenant_raw(TenantModel {
+            id: Uuid::from_u128(0x215),
+            parent_id: Some(root),
+            name: "stuck".into(),
+            status: TenantStatus::Provisioning,
+            self_managed: false,
+            tenant_type_uuid: Uuid::from_u128(0xAA),
+            depth: 1,
+            created_at: then,
+            updated_at: then,
+            deleted_at: None,
+        });
+        let spy = CallerSpy::for_platform(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)));
+        let svc = make_service(repo, FakeOutcome::Ok).with_types_registry(spy.clone(), spy.clone());
+
+        let res = svc.reap_stuck_provisioning(StdDuration::from_secs(0)).await;
+        assert_eq!(res.scanned, 1);
+        assert_eq!(spy.platform_reads(), 1);
+        assert!(spy.callers().is_empty());
+    }
+
+    /// A created tenant answers with the tenant type validated before the
+    /// saga: the only registry read is the parent's `IdP` context, none
+    /// follows the activation.
+    #[tokio::test]
+    async fn create_reads_no_tenant_type_after_activation() {
+        let root = Uuid::from_u128(0x100);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        let spy = CallerSpy::for_requests(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)));
+        let svc = make_service(repo, FakeOutcome::Ok).with_types_registry(spy.clone(), spy.clone());
+        let ctx = caller_in(1, root);
+
+        let created = svc
+            .create_tenant(&ctx, child_input(Uuid::from_u128(0x201), root))
+            .await
+            .expect("create");
+
+        assert_eq!(
+            created.tenant_type.as_deref(),
+            Some(CUSTOMER_TENANT_TYPE_ID)
+        );
+        assert_eq!(spy.callers().len(), 1, "the parent's IdP context only");
+    }
+
+    /// An unknown tenant type still lowers to `tenant_type: None` for a
+    /// request, read for its caller only.
+    #[tokio::test]
+    async fn an_unknown_tenant_type_lowers_to_none_for_the_caller() {
+        let root = Uuid::from_u128(0x100);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        let spy = CallerSpy::for_requests(Arc::new(uuid_not_found_types_registry()));
+        let svc = make_service(repo, FakeOutcome::Ok).with_types_registry(spy.clone(), spy.clone());
+        let ctx = caller_in(1, root);
+
+        let tenant = svc.get_tenant(&ctx, root).await.expect("get");
+        assert_eq!(tenant.tenant_type, None);
+        assert_only_caller(&spy.callers(), &ctx);
+    }
+}
+
+#[tokio::test]
+async fn empty_scope_cannot_provision_a_tenant() {
+    for live in [false, true] {
+        let root = Uuid::from_u128(0x5852);
+        let child = Uuid::from_u128(0x5853);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        let provisioner = Arc::new(FakeIdpProvisioner::new(FakeOutcome::Ok));
+        let mut svc = make_service(repo.clone(), FakeOutcome::Ok);
+        svc.enforcer = authz_resolver_sdk::PolicyEnforcer::new(Arc::new(EmptyScopePdp { live }));
+        svc.idp = provisioner.clone();
+        let result = svc
+            .create_tenant(&ctx_for(root), child_input(child, root))
+            .await;
+        assert_eq!(result.is_ok(), live);
+        if !live {
+            assert!(matches!(result, Err(DomainError::CrossTenantDenied { .. })));
+        }
+        assert_eq!(provisioner.provision_call_count(), usize::from(live));
+        assert_eq!(
+            repo.find_by_id(&AccessScope::allow_all(), child)
+                .await
+                .expect("inspect tenant row")
+                .is_some(),
+            live
+        );
+    }
+}
+
+/// A hook whose closure panics before it returns a future is contained like
+/// one whose future panics: the pipeline calls the hook inside the spawned
+/// task, so the panic classifies as `CascadeTerminal`, the row is parked,
+/// and the hooks after it still run. Calling the hook before spawning would
+/// let this panic unwind out of the retention loop and stop the gear.
+#[tokio::test]
+async fn hard_delete_batch_hook_panicking_before_its_future_is_contained() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0x241);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    let idp = Arc::new(FakeIdpProvisioner::new(FakeOutcome::Ok));
+    let cfg = AccountManagementConfig {
+        retention: crate::config::RetentionConfig {
+            default_window_secs: 0,
+            ..crate::config::RetentionConfig::default()
+        },
+        ..AccountManagementConfig::default()
+    };
+    let svc = TenantService::new(
+        repo.clone(),
+        idp.clone(),
+        Arc::new(InertResourceOwnershipChecker),
+        crate::domain::tenant_type::inert_tenant_type_checker(),
+        mock_enforcer(),
+        cfg,
+    )
+    .with_registry(::std::sync::Arc::new(ConstantTypeRegistry(
+        CUSTOMER_TENANT_TYPE_ID,
+    )));
+
+    svc.create_tenant(&ctx_for(root), child_input(child, root))
+        .await
+        .expect("create child");
+    svc.delete_tenant(&ctx(), child).await.expect("soft delete");
+
+    let panicking: TenantHardDeleteHook = Arc::new(
+        |_id: Uuid| -> futures::future::BoxFuture<'static, Result<(), HookError>> {
+            panic!("simulated bug in a hook's synchronous body")
+        },
+    );
+    let later_runs = Arc::new(AtomicU32::new(0));
+    let counter = Arc::clone(&later_runs);
+    let later: TenantHardDeleteHook = Arc::new(move |_id: Uuid| {
+        let counter = Arc::clone(&counter);
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        .boxed()
+    });
+    svc.register_hard_delete_hook(panicking);
+    svc.register_hard_delete_hook(later);
+
+    let res = svc.hard_delete_batch(64).await;
+
+    assert_eq!(res.processed, 1);
+    assert_eq!(res.failed, 1, "the panic must classify as CascadeTerminal");
+    assert_eq!(res.deferred, 0);
+    assert_eq!(res.cleaned, 0);
+    assert_eq!(
+        later_runs.load(Ordering::SeqCst),
+        1,
+        "a panicking hook must not stop the hooks after it"
+    );
+    assert!(
+        idp.deprovision_calls.lock().expect("lock").is_empty(),
+        "IdP deprovision must NOT be called when a hook panics"
+    );
+    assert!(repo.find_by_id_unchecked(child).is_some());
+    assert!(
+        repo.is_terminally_failed_unchecked(child),
+        "row must be parked via terminal_failure_at"
+    );
+    assert!(
+        repo.find_claim_unchecked(child).is_none(),
+        "claim must be released after parking"
+    );
 }

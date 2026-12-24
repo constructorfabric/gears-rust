@@ -11,9 +11,13 @@ use crate::{DbError, DbHandle, Result};
 /// Database connection options using typed sqlx `ConnectOptions`.
 #[derive(Debug, Clone)]
 pub(crate) enum DbConnectOptions {
-    /// Connect options for a SQLite database.
+    /// Connect options for a SQLite database, and how its transactions that may write begin
+    /// (`transaction_mode`).
     #[cfg(feature = "sqlite")]
-    Sqlite(sqlx::sqlite::SqliteConnectOptions),
+    Sqlite(
+        sqlx::sqlite::SqliteConnectOptions,
+        crate::sqlite::pragmas::TransactionMode,
+    ),
     /// Connect options for a PostgreSQL database.
     #[cfg(feature = "pg")]
     Postgres(sqlx::postgres::PgConnectOptions),
@@ -26,7 +30,7 @@ impl std::fmt::Display for DbConnectOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             #[cfg(feature = "sqlite")]
-            DbConnectOptions::Sqlite(opts) => {
+            DbConnectOptions::Sqlite(opts, _) => {
                 let filename = opts.get_filename().display().to_string();
                 if filename.is_empty() {
                     write!(f, "sqlite://memory")
@@ -89,12 +93,17 @@ impl DbConnectOptions {
         let _ = lock_keepalive;
         match self {
             #[cfg(feature = "sqlite")]
-            DbConnectOptions::Sqlite(opts) => {
+            DbConnectOptions::Sqlite(opts, transaction_mode) => {
                 let mut pool_opts = pool.apply_sqlite(sqlx::sqlite::SqlitePoolOptions::new());
 
                 if is_memory_filename(opts.get_filename()) {
-                    pool_opts = pool_opts.max_connections(1).min_connections(1);
-                    tracing::info!("Using single connection pool for in-memory SQLite database");
+                    // Each connection to `:memory:` is a database of its own: keep exactly one.
+                    pool_opts = crate::sqlite::keep_memory_connections(
+                        pool_opts.max_connections(1).min_connections(1),
+                    );
+                    tracing::info!(
+                        "Using a single non-expiring connection for in-memory SQLite database"
+                    );
                 }
 
                 let sqlx_pool = pool_opts.connect_with(opts.clone()).await?;
@@ -110,6 +119,8 @@ impl DbConnectOptions {
                     dsn,
                     sea,
                     locks,
+                    sqlite_begin_immediate: *transaction_mode
+                        == crate::sqlite::pragmas::TransactionMode::Immediate,
                 };
 
                 Ok(handle)
@@ -139,6 +150,7 @@ impl DbConnectOptions {
                     dsn: format!("postgresql://<redacted>@{host}:{port}/{database}"),
                     sea,
                     locks,
+                    sqlite_begin_immediate: false,
                 };
 
                 Ok(handle)
@@ -167,6 +179,7 @@ impl DbConnectOptions {
                     dsn: format!("mysql://<redacted>@{host}:{port}/{database}"),
                     sea,
                     locks,
+                    sqlite_begin_immediate: false,
                 };
 
                 Ok(handle)
@@ -183,11 +196,18 @@ impl DbConnectOptions {
 #[cfg(feature = "sqlite")]
 pub mod sqlite_pragma {
     use crate::DbError;
+    use crate::sqlite::pragmas::TransactionMode;
     use std::collections::HashMap;
     use std::hash::BuildHasher;
 
     /// Whitelisted `SQLite` PRAGMA parameters.
-    const ALLOWED_PRAGMAS: &[&str] = &["wal", "synchronous", "busy_timeout", "journal_mode"];
+    const ALLOWED_PRAGMAS: &[&str] = &[
+        "wal",
+        "synchronous",
+        "busy_timeout",
+        "journal_mode",
+        "transaction_mode",
+    ];
 
     /// Validate and apply `SQLite` PRAGMA parameters to connection options.
     ///
@@ -222,11 +242,39 @@ pub mod sqlite_pragma {
                     let timeout = validate_busy_timeout_pragma(value)?;
                     opts = opts.pragma("busy_timeout", timeout.to_string());
                 }
+                // Not a PRAGMA: toolkit-db reads it (`transaction_mode`), the driver never sees it.
+                "transaction_mode" => {
+                    parse_transaction_mode(value)?;
+                }
                 _ => unreachable!("Checked against whitelist above"),
             }
         }
 
         Ok(opts)
+    }
+
+    /// How the database's transactions that may write begin: `params`' `transaction_mode`
+    /// (any key case), deferred when absent.
+    ///
+    /// # Errors
+    /// Returns `DbError::InvalidSqlitePragma` if the value is neither `deferred` nor `immediate`.
+    pub(crate) fn transaction_mode<S: BuildHasher>(
+        params: &HashMap<String, String, S>,
+    ) -> crate::Result<TransactionMode> {
+        params
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("transaction_mode"))
+            .map_or(Ok(TransactionMode::default()), |(_, value)| {
+                parse_transaction_mode(value)
+            })
+    }
+
+    /// Parse a `transaction_mode` value.
+    fn parse_transaction_mode(value: &str) -> crate::Result<TransactionMode> {
+        TransactionMode::parse(value).ok_or_else(|| DbError::InvalidSqlitePragma {
+            key: "transaction_mode".to_owned(),
+            message: format!("must be deferred/immediate, got '{value}'"),
+        })
     }
 
     /// Validate WAL PRAGMA value.
@@ -385,7 +433,7 @@ fn engine_from_dsn(dsn: &str) -> Result<DbEngineCfg> {
     } else if s.starts_with("sqlite:") || s.starts_with("sqlite://") {
         Ok(DbEngineCfg::Sqlite)
     } else {
-        Err(DbError::UnknownDsn(dsn.to_owned()))
+        Err(unknown_dsn(dsn))
     }
 }
 
@@ -420,8 +468,14 @@ fn build_sqlite_options(cfg: &DbConnConfig) -> Result<DbConnectOptions> {
     if let Some(params) = &cfg.params {
         opts = sqlite_pragma::apply_pragmas(opts, params)?;
     }
+    let transaction_mode = cfg
+        .params
+        .as_ref()
+        .map(sqlite_pragma::transaction_mode)
+        .transpose()?
+        .unwrap_or_default();
 
-    Ok(DbConnectOptions::Sqlite(opts))
+    Ok(DbConnectOptions::Sqlite(opts, transaction_mode))
 }
 
 #[cfg(not(feature = "sqlite"))]
@@ -726,9 +780,9 @@ fn parse_sqlite_path_from_dsn(dsn: &str) -> Result<std::path::PathBuf> {
 
         Ok(std::path::PathBuf::from(path_part))
     } else {
-        Err(DbError::InvalidParameter(format!(
-            "Invalid SQLite DSN: {dsn}"
-        )))
+        Err(DbError::InvalidParameter(
+            "Invalid SQLite DSN: expected it to start with 'sqlite:'".to_owned(),
+        ))
     }
 }
 
@@ -837,27 +891,214 @@ fn validate_config_consistency(cfg: &DbConnConfig) -> Result<()> {
 }
 
 /// Redact credentials from DSN for logging.
+///
+/// Always safe to print: the password in the userinfo part and every query
+/// value that is not known to be harmless are masked, and a DSN whose
+/// credentials cannot be located reliably becomes `***` as a whole.
 #[must_use]
 pub fn redact_credentials_in_dsn(dsn: Option<&str>) -> String {
-    match dsn {
-        Some(dsn) if dsn.contains('@') => {
-            if let Ok(mut parsed) = url::Url::parse(dsn) {
-                if parsed.password().is_some() {
-                    _ = parsed.set_password(Some("***"));
-                }
-                parsed.to_string()
-            } else {
-                "***".to_owned()
-            }
-        }
-        Some(dsn) => dsn.to_owned(),
-        None => "none".to_owned(),
+    dsn.map_or_else(|| "none".to_owned(), |dsn| redact_dsn(dsn, "***"))
+}
+
+/// Same as [`redact_credentials_in_dsn`], with the more visible
+/// `***REDACTED***` mask of the effective-config dump.
+#[must_use]
+pub fn redact_dsn_for_dump(dsn: &str) -> String {
+    redact_dsn(dsn, "***REDACTED***")
+}
+
+fn redact_dsn(dsn: &str, mask: &str) -> String {
+    redact_dsn_parts(dsn, mask).unwrap_or_else(|| mask.to_owned())
+}
+
+/// `None` when the DSN is malformed in a way that leaves no reliable way to tell
+/// where a credential is: an unescaped '/', '?' or '#' in a password moves the
+/// rest of it into the path, the query or the fragment.
+fn redact_dsn_parts(dsn: &str, mask: &str) -> Option<String> {
+    let (base, query) = match dsn.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (dsn, None),
+    };
+    // A raw '@' in the query may end a userinfo password that contains '?'. No
+    // parameter name or base tells the two apart: "app:p@1?user=pw@db" has both
+    // a userinfo part and a known parameter. A literal '@' is written as "%40".
+    if query.is_some_and(|query| query.contains('@')) {
+        return None;
     }
+
+    let base = if let Some(path) = base.trim_start().strip_prefix("sqlite:") {
+        if sqlite_path_has_userinfo(path) {
+            return None;
+        }
+        base.to_owned()
+    } else {
+        redact_server_base(base, mask).filter(|_| !dsn.contains('#'))?
+    };
+
+    Some(match query {
+        Some(query) => format!("{base}?{}", redact_query(query, mask)),
+        None => base,
+    })
+}
+
+/// Whether what follows `sqlite:` looks like `user:pw@host` rather than a path.
+/// A path may hold '@', but not after a ':' other than the one of a drive letter.
+fn sqlite_path_has_userinfo(path: &str) -> bool {
+    let path = path.trim_start_matches('/');
+    let path = path.strip_prefix("file:").unwrap_or(path);
+    let path = path.trim_start_matches('/');
+    let path = match path.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &path[2..],
+        _ => path,
+    };
+    path.rsplit_once('@')
+        .is_some_and(|(before, _)| before.contains(':'))
+}
+
+/// Mask the password of a server DSN without its query.
+fn redact_server_base(base: &str, mask: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(base).ok()?;
+    // "app:pw@host" parses as the scheme "app" with an opaque path.
+    if parsed.cannot_be_a_base() || !base.contains("://") || parsed.path().contains('@') {
+        return None;
+    }
+    if parsed.password().is_none() {
+        return Some(base.to_owned());
+    }
+    parsed.set_password(Some(mask)).ok()?;
+    Some(parsed.to_string())
+}
+
+/// Mask every query value that is not known to be harmless.
+///
+/// An unescaped '&' splits a password into further pieces, so after the first
+/// masked value a piece that is not a known parameter is masked as a whole.
+fn redact_query(query: &str, mask: &str) -> String {
+    let mut masked_one = false;
+    let mut pieces = Vec::new();
+    for piece in query.split('&') {
+        pieces.push(match piece.split_once('=') {
+            Some((key, _)) if SAFE_DSN_PARAMS.contains(&key.to_ascii_lowercase().as_str()) => {
+                piece.to_owned()
+            }
+            Some((key, _)) if !masked_one => {
+                masked_one = true;
+                format!("{key}={mask}")
+            }
+            _ => {
+                masked_one = true;
+                mask.to_owned()
+            }
+        });
+    }
+    pieces.join("&")
+}
+
+/// Query parameters that are printed as they are. An allow-list, so that a new
+/// or misspelled parameter is masked rather than leaked.
+const SAFE_DSN_PARAMS: &[&str] = &[
+    // Postgres and MySQL
+    "application_name",
+    "channel_binding",
+    "charset",
+    "collation",
+    "connect_timeout",
+    "dbname",
+    "host",
+    "hostaddr",
+    "keepalives",
+    "keepalives_count",
+    "keepalives_idle",
+    "keepalives_interval",
+    "options",
+    "port",
+    "socket",
+    "ssl-ca",
+    "ssl-cert",
+    "ssl-key",
+    "ssl-mode",
+    "ssl-root-cert",
+    "sslca",
+    "sslcert",
+    "sslkey",
+    "sslmode",
+    "sslnegotiation",
+    "sslrootcert",
+    "statement-cache-capacity",
+    "target_session_attrs",
+    "time-zone",
+    "timezone",
+    "tls-sni-servername",
+    "user",
+    // SQLite
+    "auto_vacuum",
+    "busy_timeout",
+    "cache",
+    "foreign_keys",
+    "immutable",
+    "journal_mode",
+    "locking_mode",
+    "mode",
+    "synchronous",
+    "transaction_mode",
+    "vfs",
+    "wal",
+];
+
+/// The error for a DSN of an unsupported scheme. It names the scheme only: the
+/// rest of the DSN may hold a password.
+pub(crate) fn unknown_dsn(dsn: &str) -> DbError {
+    let scheme = dsn
+        .trim_start()
+        .split_once("://")
+        .map(|(scheme, _)| scheme)
+        .filter(|scheme| {
+            !scheme.is_empty()
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        });
+    DbError::UnknownDsn(scheme.map_or_else(
+        || "missing or malformed scheme".to_owned(),
+        |scheme| format!("unsupported scheme '{scheme}'"),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `transaction_mode` is a toolkit-db parameter: validated with the pragmas, never handed to
+    /// the driver, and parsed (any case) into the mode the database's writers begin with.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn transaction_mode_is_validated_and_read_by_toolkit_db() {
+        use crate::sqlite::pragmas::TransactionMode;
+        let params = |value: &str| {
+            std::collections::HashMap::from([("transaction_mode".to_owned(), value.to_owned())])
+        };
+        let opts = sqlx::sqlite::SqliteConnectOptions::new();
+        for value in ["immediate", "Deferred"] {
+            assert!(sqlite_pragma::apply_pragmas(opts.clone(), &params(value)).is_ok());
+        }
+        assert_eq!(
+            sqlite_pragma::transaction_mode(&params("IMMEDIATE")).unwrap(),
+            TransactionMode::Immediate
+        );
+        assert_eq!(
+            sqlite_pragma::transaction_mode(&params("deferred")).unwrap(),
+            TransactionMode::Deferred
+        );
+        assert_eq!(
+            sqlite_pragma::transaction_mode(&std::collections::HashMap::<String, String>::new())
+                .unwrap(),
+            TransactionMode::Deferred
+        );
+        assert!(matches!(
+            sqlite_pragma::apply_pragmas(opts, &params("exclusive")),
+            Err(DbError::InvalidSqlitePragma { key, .. }) if key == "transaction_mode"
+        ));
+    }
 
     /// A well-formed placeholder resolves to the variable's value, and an
     /// unset one is `DbError::EnvVar` naming the variable. The value and
@@ -1008,5 +1249,112 @@ mod tests {
         validate_config_consistency(&cfg).unwrap();
         let err = determine_engine(&cfg).unwrap_err();
         assert!(matches!(err, DbError::UnknownDsn(_)));
+        assert_eq!(err.to_string(), "Unknown DSN: unsupported scheme 'unknown'");
+    }
+
+    #[test]
+    fn unknown_dsn_error_has_no_credentials() {
+        for dsn in [
+            // The single slash of https://github.com/constructorfabric/gears-rust/issues/4929
+            "postgres:/app:S3CRET@db/app",
+            "Postgres://app:S3CRET@db:5432/app",
+            "app:S3CRET@db:5432/app",
+            "app:S3CRET://x@db/app",
+            "host=db password=S3CRET",
+        ] {
+            let err = engine_from_dsn(dsn).unwrap_err();
+            assert!(!format!("{err} {err:?}").contains("S3CRET"), "{err:?}");
+            let err = crate::DbHandle::detect(dsn).unwrap_err();
+            assert!(!format!("{err} {err:?}").contains("S3CRET"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn redaction_masks_query_passwords_and_keeps_the_rest() {
+        for (dsn, expected) in [
+            (
+                "postgres://db:5432/app?user=app&password=S3CRET&sslmode=require",
+                "postgres://db:5432/app?user=app&password=***&sslmode=require",
+            ),
+            (
+                "postgres://app@db/app?pass%77ord=S3CRET",
+                "postgres://app@db/app?pass%77ord=***",
+            ),
+            (
+                "postgres://app:S3CRET@db/app?PASSWORD=S3CRET",
+                "postgres://app:***@db/app?PASSWORD=***",
+            ),
+            (
+                "postgres://db/app?password=S3&CRET&sslmode=require",
+                "postgres://db/app?password=***&***&sslmode=require",
+            ),
+            (
+                "postgres://db/app?user=app%40srv&pass=S3CRET",
+                "postgres://db/app?user=app%40srv&pass=***",
+            ),
+            (
+                "postgres://db/app?options=-c%20search_path%3Dbss,public\
+                 &target_session_attrs=read-write&channel_binding=require\
+                 &sslnegotiation=direct&keepalives=1&keepalives_idle=30&password=S3CRET",
+                "postgres://db/app?options=-c%20search_path%3Dbss,public\
+                 &target_session_attrs=read-write&channel_binding=require\
+                 &sslnegotiation=direct&keepalives=1&keepalives_idle=30&password=***",
+            ),
+            (
+                "sqlite:///data/a@b.db?mode=rwc&key=S3CRET",
+                "sqlite:///data/a@b.db?mode=rwc&key=***",
+            ),
+            ("sqlite://C:/data/a@b.db", "sqlite://C:/data/a@b.db"),
+            ("sqlite:C:\\data\\a@b.db", "sqlite:C:\\data\\a@b.db"),
+            ("sqlite:file:data/a@b.db", "sqlite:file:data/a@b.db"),
+            ("sqlite://:memory:", "sqlite://:memory:"),
+        ] {
+            assert_eq!(redact_credentials_in_dsn(Some(dsn)), expected);
+        }
+    }
+
+    #[test]
+    fn redaction_hides_a_dsn_it_cannot_take_apart() {
+        for dsn in [
+            "app:S3CRET@db:5432/app",
+            "postgres://app:S3C/RET@db/app",
+            "postgres://app:12#S3CRET@db/app",
+            "postgres://app:12?S3CRET@db/app",
+            "postgres://app:12/S3CRET@db/app",
+            "postgres://app:p@1?S3CRET@db/app",
+            "postgres://app:p@1/S3CRET@db/app",
+            "postgres://app:p@1#S3CRET@db/app",
+            "postgres://app@db/app#password=S3CRET",
+            "postgres://app:1?user=S3CRET@db/app",
+            "postgres://app:p@1?user=S3CRET@db/app",
+            "postgres://app:p@1?application_name=S3CRET@db/app",
+            "postgres:/app:S3CRET@db/app",
+            "sqlite://app:S3CRET@db/app",
+            "sqlite:app:S3CRET@db/app",
+            "sqlite:/app:S3CRET@db/app",
+            "sqlite://app:12/S3CRET@db/app",
+            "host=db password=S3CRET",
+        ] {
+            assert_eq!(redact_credentials_in_dsn(Some(dsn)), "***", "{dsn}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever unescaped characters a password has, its end never survives.
+        #[test]
+        fn redaction_never_prints_the_password(
+            prefix in "([@/?#:&=+;%1x]|[?&](user|host|application_name|options)=){0,6}",
+            query_prefix in "[@/?#:&=+;%1x]{0,6}",
+        ) {
+            for dsn in [
+                format!("postgres://app:{prefix}S3CRET@db:5432/app"),
+                format!("mysql://app:{prefix}S3CRET@db/app?ssl-mode=REQUIRED"),
+                format!("postgres://db/app?user=app&password={query_prefix}S3CRET"),
+                format!("postgres://app@db/app?password={query_prefix}S3CRET&sslmode=require"),
+            ] {
+                let redacted = redact_credentials_in_dsn(Some(&dsn));
+                proptest::prop_assert!(!redacted.contains("S3CRET"), "{} -> {}", dsn, redacted);
+            }
+        }
     }
 }

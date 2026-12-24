@@ -225,7 +225,7 @@ This PRD specializes or supersedes the following scope from predecessor document
 
 **ID**: `cpt-cf-bss-rating-actor-catalog`
 
-**Role**: the **Pricing** gear (PriceBook model, pricing D-384…D-397) — SoR for price books, entries, dated prices, plans and plan revisions, and the selector of the bound price. Rating reads it through `PricingReadV1::{resolve, price, current_revision}` (`GET /bss-pricing/v1/resolve`, `GET /bss-pricing/v1/prices/{id}`; pricing D-419…D-425) as the system subject `bss-rating.system` with pricing `plan:read` and `price:read` (D-424), with a `SecurityContext` built per work item for its seller tenant (`subject_tenant_id` = `CatalogRef.tenant_id`; pricing D-523). Pricing publishes `prices_published`, `plan_revision_published` and approval events; Rating consumes none of them (DECISIONS T-D-73).
+**Role**: the **Pricing** gear (PriceBook model, pricing D-384…D-397) — SoR for price books, entries, dated prices, plans and plan revisions, and the selector of the bound price. Rating reads it through `PricingReadV1::{resolve, price, current_revision}` (`GET /bss-pricing/v1/resolve`, `GET /bss-pricing/v1/prices/{id}`; pricing D-419…D-425) as its service principal, a platform service subject homed at the platform root, naming the work item's seller tenant as `CatalogRef.tenant_id`, with pricing `plan:service_read` and `price:service_read` decided in that tenant (pricing D-567, D-424). Pricing publishes `prices_published`, `plan_revision_published` and approval events; Rating consumes none of them (DECISIONS T-D-73).
 
 #### Contracts & Agreements
 
@@ -299,7 +299,7 @@ This PRD specializes or supersedes the following scope from predecessor document
 | CAPACITY / reservation pricing (provisioned Disks/IOPS, RI-style) | `p1` | Deferred (§5.4): no reserved-rate or reservation-match source exists. |
 | Usage dimension-population contract (BSS side owned here; OSS emission external) | `p1` | Gating dependency. Rating records and passes `dimensionKey` through; OSS emits values (external). |
 | Level-based (gauge) aggregation — `Peak` / `TimeWeighted` input folds of a derived usage type | `p1` | **Suspended** (DECISIONS R-06; usage-collector PRD and Seam Atlas R1 require emitter pre-integration into `SUM` meters). The fold is the derived usage type's per input (products P-D-229; T-D-17 amended by T-D-39); only `Sum` inputs are rated at launch; §6.2 `fr-level-aggregation`, AC 5d. |
-| Composite (derived) meter evaluation | `p1` | Products declares the derived usage type (≥ 1 input; P-D-229, P-D-259); Rating evaluates it per UTC hour (T-D-39, T-D-76); needs a Products typed read (R-31); §6.7. |
+| Composite (derived) meter evaluation | `p1` | Products declares the derived usage type (≥ 1 input; P-D-229, P-D-259); Rating evaluates it per UTC hour (T-D-39, T-D-76); reads it through Products' typed read (R-31, products P-D-287); §6.7. |
 | Minimum fee per price | `p1` | Rating applies `minimum_fee` per price, per subscription, per billing period, prorated (pricing D-388; DECISIONS T-D-38, T-D-78); §6.11. |
 | Bundle `sum_of_parts` component summing + effective rev-share pass-through | `p1` | **Superseded (2026-10-08)**: Pricing refuses bundle SKUs as priceable (`BUNDLE_SKU_NOT_PRICEABLE`); the sold-as bundle is deferred (pricing D-411). |
 | Coupon application in evaluation (order, stacking, tier/FX interaction) | `p2` | Promotions are owned by Pricing and deferred (D-409); semantics in §17.2; AC 16; deferred (§5.4). |
@@ -329,7 +329,7 @@ matrix).
 | Requirement | Priority | Gate (owner decision or contract) | Behaviour until the gate opens |
 |---|---|---|---|
 | `cpt-cf-bss-rating-fr-level-aggregation` (`Peak` / `TimeWeighted` input folds) | p1 | R-06 (usage-collector / Product) | `unsupported_input_fold`; only `Sum` inputs of a derived usage type are rated |
-| `cpt-cf-bss-rating-fr-composite-meter-eval` | p1 | R-31 (a Products typed read of a derived usage declaration) | `derived_declaration_unavailable`; usage children stay pending |
+| `cpt-cf-bss-rating-fr-composite-meter-eval` | p1 | R-31 (a Products typed read of a derived usage declaration; provided by products P-D-287, Rating's adoption pending) | `derived_declaration_unavailable`; usage children stay pending |
 | Every usage and recurring requirement | p1 | Subscriptions carries the period's pins, plan revision, quantity and `BillingTerms` on each fact (SUB-D-29; R-03; UPSTREAM_REQS §2.6) | no fact ⇒ no child; a fact without pins, revision or quantity ⇒ its children wait `pending(pins_unavailable)`; `price_uncovered` for an uncovered cell |
 | `cpt-cf-bss-rating-fr-dimensional-pricing` (several dimension values per item and line) | p1 | R-16 (dimension-key encoding) | the one value pinned at sale per item is rated; more than one value per item and line is `unsupported_primitive` |
 | `cpt-cf-bss-rating-fr-tier-aggregation-window` (`resource` aggregation scope) | p1 | R-21 (scope proofs that list resources) | `resource_scope_not_supported`; `subscription_line` scope only |
@@ -367,17 +367,48 @@ or promotion is `adjustment_unsupported`, and a billing currency other than the 
 
 Rating evaluation **MUST** expose a conceptual evaluation contract that, for a given evaluation context at timestamp `t` (UTC), prices the bindings Pricing resolved for the subscription (the binding of record) and produces a **resolved price outcome** (bound prices, model kind, tier thresholds, exact amounts) plus a `pricingSnapshotRef` and evaluation metadata. It **MUST** be replay-safe: a replay reads the stored binding of record, never a new `resolve` call.
 
+**Design**: exact amounts are written, stored and reloaded as reduced fractions with the shared money crate's exact-fraction API (`cpt-cf-bss-rating-upreq-bss-money-exact-api`, DECISIONS R-35; DESIGN §3.3), never with a Rating copy of it (money ADR rule 2).
+
 **Rationale**: Rating and Finance require a stable, reproducible outcome to reproduce charges and audits.
 
 **Actors**: `cpt-cf-bss-rating-actor-rating`
 
 #### Pre-purchase evaluation (order-time price preview)
 
-- [ ] `p2` - **ID**: `cpt-cf-bss-rating-fr-pre-purchase-evaluation`
+- [ ] `p1` - **ID**: `cpt-cf-bss-rating-fr-pre-purchase-evaluation`
 
-Rating evaluation **MUST** expose a **pre-purchase** evaluation contract for a prospective purchase that has **no subscription yet**. The request is the one Orders Lifecycle defines (Orders D-154, D-167; DECISIONS T-D-79): an `assessment_id`, a `resolve_date`, the tenant axes, the `market{currency, region}`, an optional `contract_ref`, and `lines[{line_id, plan_revision_id, term: Rolling | FixedPeriods{count}, cycle: month | year, items[{item_id, quantity, chains[{dim_value, binding}]}]}]` — `market`, `contract_ref` and the per-line `term`/`cycle` are Rating's additions pending Orders' confirmation (R-24) of the context Orders lists — the **exact bindings** Pricing resolved for the order, which Rating prices as given (no renewal walk, no `resolve` call). The contract **MUST** return, per item, per line and for the whole order, gross, discount and net amounts **decomposed by `chargeKind`** — `recurring`, `one_time` (listed once) and `usage` flagged as carrying no committed amount (it prices at rating time) — together with the minimum-fee application, the currency and `currency_scale` (no rounding mode: HALF_EVEN is Billing's, money ADR rule 7), and the **net pre-tax TCV** (rolling terms annualised ×12 for `month` and ×1 for `year`; any other cycle is refused). Amounts are returned both exact and as major-unit display decimals rounded HALF_EVEN at `currency_scale` and marked as estimates (the money ADR retires the integer minor units Orders' documents still name (`orders-lifecycle/docs/UPSTREAM_REQS.md:317, 347`); DECISIONS T-D-80, R-24). The outcome is **non-authoritative**: it **MUST NOT** be a billing input, **MUST NOT** post, and **MUST NOT** create evaluation state. `discount` and `promotion_status` **MUST** be reported `unavailable` (promotions are deferred in Pricing, D-409), never as a zero discount; brand-scoped terms and indicative tax are likewise unavailable. Access is `sellerTenantId`-scoped. A missing or inconsistent input fails with `evaluation-unavailable` (the code Orders expects).
+**Selected target reconciliation, Orders D-197 (2026-10-05); implementation remains missing.**
+Rating **MUST** expose an authorized, nonbinding pre-purchase evaluation SDK over the exact
+selected native Pricing bindings, quantities, market and Subscriptions-resolved term/BillingTerms
+specified by [the joint purchase contract](../../orders/docs/DESIGN.md#contract-03-rating-purchase-evaluation).
+No subscription, activated cohort, receipt or complete billing snapshot is invented. The request
+fixes assessment/line/revision identity and producer digests; Rating does not select a successor
+or return the obsolete catalog-version/cohort prefix as purchase authority.
 
-**Design**: `OrderEvaluationV1::evaluate` (DECISIONS T-D-54, refined by T-D-79 to Orders' D-167 contract; it replaces the Seam Atlas C06 DTO with `plan_id`, `price_ids[]` and `catalog_version`). **Orders ask (R-24)**: Orders Lifecycle requires totals at every submit and amendment and asks to raise this requirement to `p1` and drop its catalog-version prefix (`orders-lifecycle/docs/UPSTREAM_REQS.md:315-319`); the priority stays `p2` until the product owner decides.
+Rating **MUST** compute item/line/order monetary aggregation, scale conversion and rounding,
+return exact amounts and major-unit display estimates rounded HALF_EVEN at `currency_scale`
+with gross/net/discount, promotion availability, all three charge kinds,
+cycle-labelled components and one net pre-tax TCV with finite/rolling-annualized/mixed basis.
+Usage has no committed amount; one-time is counted once without synthesizing a usage evaluation
+unit. The caller **MUST NOT** sum or convert money. No implicit defaults, FX or guessed discount
+are allowed. Required unsupported scope/model/context fails explicitly; the declared subscription-
+context exclusions and Preview-only term/cycle withholding follow the joint contract.
+
+The result **MUST NOT** post, create evaluation state or become a billing input. Seller/resource/
+payer authorization and the service grant are required before disclosure. Actual period-snapshot
+composition and activation geometry remain owned downstream. This replaces only the former
+pre-purchase caller-summation/catalog-prefix contract; it does not claim delivery, producer-owner
+signoff or reconciliation of the rest of Rating's historical design. While promotions are
+deferred, `discount` and `promotion_status` remain `unavailable`, never a guessed zero;
+brand-scoped terms and indicative tax are likewise unavailable. Missing or inconsistent required
+inputs fail with `evaluation-unavailable`.
+
+**Design**: `OrderEvaluationV1::evaluate` (DECISIONS T-D-54/T-D-79), refined for the selected
+Orders D-197 purchase contract above, with exact money and display estimates (T-D-80; Orders
+D-216). Orders requires totals at submit and amendment as a `p1` dependency. Rating's historical
+`p2` priority and DTO confirmation remain tracked under R-24 in
+[`UPSTREAM_REQS.md` §2.11](./UPSTREAM_REQS.md#211-orders-lifecycle); this selected target does not
+claim producer-owner signoff.
 
 **Rationale**: A purchase must be priced, displayed and threshold-checked **before** the subscription that anchors evaluation exists; without this contract every caller would re-implement the money arithmetic and fork it. Selection stays Pricing's (the order carries the bindings); the arithmetic stays single-sourced here.
 
@@ -715,9 +746,11 @@ Pricing **declares** one dimension key per entry and binds a price per value (pr
 
 - [ ] `p1` - **ID**: `cpt-cf-bss-rating-fr-composite-meter-eval`
 
-> **Release gate (R-31)**: needs a Products typed read of a stored derived usage declaration (§5.3).
+> **Release gate (R-31)**: needs a Products typed read of a stored derived usage declaration (§5.3); Products provides it (products P-D-287) and Rating adopts it.
 
 A usage SKU sells a **derived usage type**: Products declares it as versioned data — inputs (raw collector usage types, each with its `GranuleFold`), a formula, the UTC-hour granularity, the output unit and its rounding — and the SKU's meter names it as `products.derived/<code>@<n>` (products P-D-229, P-D-259; ≥ 1 input, `MIN_INPUTS = 1`). Rating **MUST** fold each input over each UTC hour, evaluate the declared formula for the hour with `bss_products_sdk::derived::evaluate` (the one implementation Products validates with), and sum the hourly outputs into the window quantity, which it then prices by the entry's model (DECISIONS T-D-39, T-D-76). The declaration and its digest **MUST** be frozen in the binding of record; Rating **MUST NOT** author or mutate the derivation. At launch only `Sum` inputs are rated (`fr-level-aggregation`, R-06).
+
+**Design**: Rating reads the declaration and its stored digest through Products' `DerivedUsageTypeReadV1::declaration(ctx, tenant, &MeterId)`, as its service principal naming the seller's tenant, on `sku:service_read` there (`cpt-cf-bss-rating-upreq-products-derived-declaration-read`, DECISIONS R-31; products P-D-287).
 
 **Rationale**: A real VM line (vCPU + RAM as one priced unit) requires evaluating a declared composite formula deterministically; Products provides the declaration and its evaluator.
 
@@ -1010,10 +1043,10 @@ Explicit dispositions for domains not owned by this PRD (no silent omissions):
 - `resolve(ResolveQuery{catalog: {tenant_id}, revision_id, date, item_id?, pins: [PricePin{item_id, dimension_value?, price_id}]}) -> ResolvedBindings{plan_id, revision_id, cells: [ResolvedCell{selection, binding?}]}` — per item the whole chain matrix; a binding (`AcceptedBinding`: price, SKU version, unit, meter, usage rating policy, recurring period, `via_default`, invoice inputs) or uncovered; signup binds the price in force, renewal walks `all` and stops before `new` (D-420); refusals `PIN_FOREIGN`, `PIN_DUPLICATE`, `PINS_TOO_MANY`, `REVISION_NOT_PUBLISHED`, `REVISION_NOT_YET_AVAILABLE`, `REGISTRY_UNAVAILABLE`, `INCOMPLETE_COMMERCIAL_INPUTS`.
 - `price(PriceQuery{catalog, price_id}) -> ImmutablePrice` — an approved price's money served forever, a cancelled one with its state (D-422, D-520); `current_revision(PlanQuery) -> RevisionRef`.
 - Money is exact major-unit decimals per `PriceModel`; `currency_scale` is the bound price's stored scale, `price.currency.scale()` (pricing D-531; `InvoiceInputs` carries none since `958b5e2f1`). Line rounding is Billing's, always `HALF_EVEN` (money ADR rule 7); the binding's `rounding` field is stored but not used.
-- Products: a usage SKU's meter is a derived usage type `products.derived/<code>@<n>` (P-D-259) whose declaration Rating evaluates with `bss_products_sdk::derived` (P-D-229); a typed read of the stored declaration is **not** in products-sdk (UNKNOWN / EXTERNAL CONTRACT REQUIRED — DECISIONS R-31).
+- Products: a usage SKU's meter is a derived usage type `products.derived/<code>@<n>` (P-D-259) whose declaration Rating evaluates with `bss_products_sdk::derived` (P-D-229); Rating reads the stored declaration through products-sdk's `DerivedUsageTypeReadV1` in the seller's tenant, on `sku:service_read` (products P-D-287, DECISIONS R-31).
 - Pricing's events (`prices_published`, `plan_revision_published`, `approval_unit_decided`, reference-lost events) are not consumed: Rating reads by pull.
 
-**Compatibility**: Rating calls as the system subject `bss-rating.system` with pricing `plan:read` (resolve) and `price:read` (the pinned read) only (D-424), with a `SecurityContext` built per work item for its seller tenant (`subject_tenant_id` = `CatalogRef.tenant_id`; pricing D-523); it resolves on the period start and at each binding's `ends_on` with the pins the fact carries, stores the binding of record verbatim and never resolves again for a correction (DECISIONS T-D-73, ADR-0003). *Superseded (2026-10-08)*: the pricing read-model contract over the canonical scope key, `priceEligibility` + `cohort`, the `prorationBasis` and `billingAnchorPolicy` enums, plan documents at a pinned catalog version, `PriceWindow*` events, bundle `sum_of_parts` components and publish-time validator registration.
+**Compatibility**: Rating calls as its service principal homed at the platform root with pricing `plan:service_read` (resolve) and `price:service_read` (the pinned read) only, naming the work item's seller tenant as `CatalogRef.tenant_id` (pricing D-424, D-567); it resolves on the period start and at each binding's `ends_on` with the pins the fact carries, stores the binding of record verbatim and never resolves again for a correction (DECISIONS T-D-73, ADR-0003). *Superseded (2026-10-08)*: the pricing read-model contract over the canonical scope key, `priceEligibility` + `cohort`, the `prorationBasis` and `billingAnchorPolicy` enums, plan documents at a pinned catalog version, `PriceWindow*` events, bundle `sum_of_parts` components and publish-time validator registration.
 
 #### Subscriptions input contract
 
@@ -1374,7 +1407,7 @@ Explicit dispositions for domains not owned by this PRD (no silent omissions):
 |------------|-------------|-------------|
 | OSS / AMS (tenant identity & hierarchy) | `tenantId`, delegation proofs | `p1` |
 | Pricing (PriceBook model) | Price books, entries, dated prices, plans and plan revisions; the selector of the bound price; `PricingReadV1::{resolve, price, current_revision}` built and frozen (pricing D-419…D-425). Rating's adapter is designed (DECISIONS T-D-73…T-D-78, ADR-0003) | `p1` |
-| Products (SKU registry, derived usage types) | SKU versions; usage SKUs sell derived usage types (`products.derived/<code>@<n>`, P-D-259) that Rating evaluates with `bss_products_sdk::derived` (P-D-229). A typed read of a stored declaration is **missing** (DECISIONS R-31) | `p1` |
+| Products (SKU registry, derived usage types) | SKU versions; usage SKUs sell derived usage types (`products.derived/<code>@<n>`, P-D-259) that Rating evaluates with `bss_products_sdk::derived` (P-D-229). Rating reads a stored declaration through `DerivedUsageTypeReadV1` (products P-D-287, DECISIONS R-31) | `p1` |
 | OSS metering / Rating (usage dimension population) | Dimension values on each usage record; normalized usage quantity (values NOT produced here — recorded here) | `p1` |
 | **Usage-collector usage feed (launch-gating)** | The usage-collector documents a replay-safe pull feed (`cpt-cf-usage-collector-fr-billing-usage-feed`; on upstream `main`: `read_usage_feed` with an opaque cursor, interval entries, invalidation entries — DESIGN §3.3, ADR-0011); its code does not implement it yet. Gates usage rating (UPSTREAM_REQS U-1, DECISIONS R-01) | `p1` |
 | **Subscriptions pins on facts (launch-gating)** | Each commercial fact must carry the period's plan revision, pins, committed quantity and `BillingTerms` (SUB-D-29 decides the PriceBook adapter but defers it; Subscriptions has no code). Gates every rated line (DECISIONS R-03; UPSTREAM_REQS §2.6) | `p1` |
@@ -1421,7 +1454,7 @@ Explicit dispositions for domains not owned by this PRD (no silent omissions):
 | (Program NFR workshop) The "p95 < 1 s overall rating path" target cannot hold end to end: a final result also waits for the finalization delay (minutes for hourly, ≥ 48 h for monthly profiles) and completeness evidence; restate it for the Rating-internal path | Program NFR workshop | Design lock | Open (DECISIONS R-13). | — |
 | (Architecture + Pricing + Subscriptions + Billing) Reconcile the Seam Atlas v2 baseline (2026-09-30) with this repository: usage parent facts, attribution owner, one-time rating and finalization evidence; its Pricing model is now this repository's (PriceBook, T-D-37), the price-binding authority is decided by T-D-37, the floor executor by T-D-38, and Rating's pricing adapter by T-D-73…T-D-78 (R-17 closed) | Architecture with the named owners | Before Atlas contracts are implemented | Open (DECISIONS R-19…R-25). | — |
 | (Pricing + Finance) Recurring proration basis: Rating proposes covered UTC seconds / period UTC seconds (T-D-77); Pricing's unbuilt slice-07 note says calendar days | Pricing + Finance | Before recurring rating launches | Open (DECISIONS R-30). | — |
-| (Products) A typed read of a stored derived usage declaration for Rating (`DerivedUsageTypeReadV1`); today only REST `GET /bss-products/v1/derived-usage-types/{code}/versions/{n}` exists | Products | Before usage rating launches | Open (DECISIONS R-31). | — |
+| (Products) A typed read of a stored derived usage declaration for Rating (`DerivedUsageTypeReadV1`), in a named seller tenant for Rating's root-homed principal | Products | Before usage rating launches | Provided by products P-D-287; Rating adopts it (DECISIONS R-31). | — |
 | (Subscriptions) Carry each period's plan revision, pins, committed quantity and `BillingTerms` on the commercial facts; who cuts a period at an `ends_on` (Orders records it as unagreed) | Subscriptions + Rating | Before any line is rated end to end | Open (SUB-D-29 adapter deferred; DECISIONS R-03). | — |
 | (Finance + Legal) Financial-record retention and the correction cut-off: Rating defaults to at least 7 years after the later of `window_end` and the fact's last revision, and replays usage within the collector's retention floor (default 125 days). Is there a regulatory period per jurisdiction, and a shorter business cut-off for corrections? | Finance + Legal | Before the first invoice | Open: Rating's defaults apply (DESIGN §4.12). | — |
 | (Finance) Launch without FX conversion — billing currency must equal the price row's currency (per-market rows cover multi-currency catalogs) | Finance | Before cross-currency billing is sold | Deferred with price adjustments (DECISIONS R-07, T-D-81); no pinnable FX source exists. | — |

@@ -41,8 +41,6 @@
 //!
 //! # Today's call sites
 //!
-//! * [`for_gear_init`] — RG type-schema registration from
-//!   `gear::init`. Platform-scoped (no tenant binding).
 //! * [`for_bootstrap`] — `provision_tenant` / compensation
 //!   `deprovision_tenant` on the platform root inside the bootstrap
 //!   saga and its step-3 compensator.
@@ -50,8 +48,9 @@
 //!   the provisioning-reaper batch on rows stuck in retry.
 //! * [`for_retention_sweep`] — `deprovision_tenant` from the
 //!   hard-delete retention sweep on rows past their retention window.
-//! * [`for_user_groups_cascade`] — RG cascade-cleanup hook fired
-//!   when a tenant is hard-deleted.
+//! * [`for_erasure_redelivery`] — the `TenantErased` the hard-delete
+//!   retention sweep delivers again to the principal-lifecycle hooks for
+//!   an erased tenant.
 //!
 //! `delete_user`'s RG membership cleanup used to mint a `for_user_cleanup`
 //! system actor here; VHP-190 moved it to run under the caller's context
@@ -96,19 +95,6 @@ fn build_inner(scope_tenant: Option<Uuid>) -> SecurityContext {
         .expect("AM_SYSTEM_ACTOR_UUID + tenant_id are always present")
 }
 
-/// gear init — RG type-schema registration. Platform-scoped (no
-/// tenant binding; the registration is a workspace-wide operation
-/// that pre-dates any tenant).
-#[must_use]
-pub(crate) fn for_gear_init() -> SecurityContext {
-    tracing::info!(
-        target: "am.system_actor",
-        site = "gear_init",
-        "am system actor constructed",
-    );
-    build_inner(None)
-}
-
 /// Bootstrap saga — `provision_tenant` on the platform root and its
 /// compensation `deprovision_tenant` paths (steps 2 and 3 of the
 /// saga). `root_id` is the platform-root tenant id.
@@ -149,25 +135,21 @@ pub(crate) fn for_retention_sweep(tenant_id: Uuid) -> SecurityContext {
     build_inner(Some(tenant_id))
 }
 
-/// User-groups cascade-cleanup hook — fired when a tenant is
-/// hard-deleted and AM must walk its user-group memberships in RG.
-/// `tenant_id` is the tenant being deleted; it rides the audit log
-/// line only.
+/// Hard-delete retention sweep — the `TenantErased` it delivers again to
+/// the principal-lifecycle hooks before an erased tenant goes. `tenant_id`
+/// is the tenant being deleted; it rides the audit log line only.
 ///
-/// Platform-scoped, NOT scoped to `tenant_id`: the subject
-/// tenant here is by definition a `Deleted` row mid-purge, and the
-/// `AuthZ` resolver's system-actor grant would root a tenant-subtree
-/// scope at it — deleted roots are clamped out of scope
-/// materialization, the subtree resolves to zero tenants, and every
-/// RG cascade call fails closed. The reaper then defers the whole
-/// backlog forever. Platform scope (nil tenant → Global grant) is
-/// honest for this flow: the cascade addresses explicit group ids of
-/// a tenant that is being erased, not a live tenant's data.
+/// Platform-scoped, NOT scoped to `tenant_id`: the tenant is a `Deleted`
+/// row mid-purge, and the `AuthZ` resolver's system-actor grant would root
+/// a tenant-subtree scope at it, which resolves to no tenant at all (deleted
+/// roots are clamped out of scope materialization). Hooks treat the context
+/// as audit identity only and never authorize against it (see
+/// [`account_management_sdk::principal_lifecycle`]).
 #[must_use]
-pub(crate) fn for_user_groups_cascade(tenant_id: Uuid) -> SecurityContext {
+pub(crate) fn for_erasure_redelivery(tenant_id: Uuid) -> SecurityContext {
     tracing::info!(
         target: "am.system_actor",
-        site = "user_groups_cascade",
+        site = "erasure_redelivery",
         tenant_id = %tenant_id,
         "am system actor constructed",
     );
@@ -188,14 +170,6 @@ mod tests {
     //! extend this test block — otherwise the new path could drift on
     //! one of these three properties without trial-firing.
     use super::*;
-
-    #[test]
-    fn gear_init_uses_nil_tenant() {
-        let ctx = for_gear_init();
-        assert_eq!(ctx.subject_id(), AM_SYSTEM_ACTOR_UUID);
-        assert_eq!(ctx.subject_type(), Some(AM_SYSTEM_SUBJECT_TYPE));
-        assert_eq!(ctx.subject_tenant_id(), Uuid::nil());
-    }
 
     #[test]
     fn tenant_bound_factories_carry_supplied_tenant() {
@@ -223,19 +197,14 @@ mod tests {
         }
     }
 
-    // The cascade hook's subject tenant is a Deleted row
-    // mid-purge — a subtree grant rooted at it materializes to zero
-    // tenants and fails the whole reaper closed. The factory MUST be
-    // platform-scoped (nil tenant → Global grant at the resolver).
+    // The tenant is a `Deleted` row mid-purge: a subtree grant rooted at
+    // it materializes to no tenant, so the context MUST be platform-scoped
+    // (nil tenant → Global grant at the resolver).
     #[test]
-    fn user_groups_cascade_is_platform_scoped() {
-        let ctx = for_user_groups_cascade(Uuid::from_u128(0xDEAD_BEEF_FACE_CAFE));
+    fn erasure_redelivery_is_platform_scoped() {
+        let ctx = for_erasure_redelivery(Uuid::from_u128(0xDEAD_BEEF_FACE_CAFE));
         assert_eq!(ctx.subject_id(), AM_SYSTEM_ACTOR_UUID);
         assert_eq!(ctx.subject_type(), Some(AM_SYSTEM_SUBJECT_TYPE));
-        assert_eq!(
-            ctx.subject_tenant_id(),
-            Uuid::nil(),
-            "cascade context must be platform-scoped, not scoped to the deleted tenant"
-        );
+        assert_eq!(ctx.subject_tenant_id(), Uuid::nil());
     }
 }

@@ -6,16 +6,10 @@ use file_parser::domain::parser::FileParserBackend;
 use file_parser::infra::parsers::image_parser::ImageParser;
 use std::path::PathBuf;
 
-/// Helper to get the path to test data files
+mod common;
+
 fn get_test_file_path(filename: &str) -> PathBuf {
-    // Path relative to workspace root
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("testing/e2e/testdata/images")
-        .join(filename)
+    common::fixture_path("images", filename)
 }
 
 #[tokio::test]
@@ -30,14 +24,32 @@ async fn test_image_parser_basic_info() {
 }
 
 #[tokio::test]
+async fn images_over_the_configured_size_are_refused() {
+    let parser = ImageParser::new().with_max_bytes(8);
+    let err = parser
+        .parse_bytes(Some("a.png"), Some("image/png"), vec![0_u8; 9].into())
+        .await
+        .expect_err("over the cap");
+    assert!(
+        matches!(
+            err,
+            file_parser::domain::error::DomainError::InvalidRequest { .. }
+        ),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("max 8 bytes"), "{err}");
+    let fits = parser
+        .parse_bytes(Some("a.png"), Some("image/png"), vec![0_u8; 8].into())
+        .await;
+    assert!(fits.is_ok(), "{fits:?}");
+}
+
+#[tokio::test]
 async fn test_image_parser_png() {
     let parser = ImageParser::new();
     let test_file = get_test_file_path("tiny.png");
 
-    if !test_file.exists() {
-        eprintln!("Skipping test: test file not found at {test_file:?}");
-        return;
-    }
+    assert!(test_file.exists(), "test fixture missing: {test_file:?}");
 
     let result = parser.parse_local_path(&test_file, None).await;
 
@@ -85,10 +97,7 @@ async fn test_image_parser_jpg() {
     let parser = ImageParser::new();
     let test_file = get_test_file_path("tiny.jpg");
 
-    if !test_file.exists() {
-        eprintln!("Skipping test: test file not found at {test_file:?}");
-        return;
-    }
+    assert!(test_file.exists(), "test fixture missing: {test_file:?}");
 
     let result = parser.parse_local_path(&test_file, None).await;
 
@@ -118,10 +127,7 @@ async fn test_image_parser_webp() {
     let parser = ImageParser::new();
     let test_file = get_test_file_path("tiny.webp");
 
-    if !test_file.exists() {
-        eprintln!("Skipping test: test file not found at {test_file:?}");
-        return;
-    }
+    assert!(test_file.exists(), "test fixture missing: {test_file:?}");
 
     let result = parser.parse_local_path(&test_file, None).await;
 
@@ -154,10 +160,7 @@ async fn test_image_parser_gif() {
     let parser = ImageParser::new();
     let test_file = get_test_file_path("tiny.gif");
 
-    if !test_file.exists() {
-        eprintln!("Skipping test: test file not found at {test_file:?}");
-        return;
-    }
+    assert!(test_file.exists(), "test fixture missing: {test_file:?}");
 
     let result = parser.parse_local_path(&test_file, None).await;
 
@@ -187,10 +190,7 @@ async fn test_image_parser_parse_bytes_with_filename_hint() {
     let parser = ImageParser::new();
     let test_file = get_test_file_path("tiny.png");
 
-    if !test_file.exists() {
-        eprintln!("Skipping test: test file not found at {test_file:?}");
-        return;
-    }
+    assert!(test_file.exists(), "test fixture missing: {test_file:?}");
 
     let file_bytes = std::fs::read(&test_file).unwrap();
     let bytes = bytes::Bytes::from(file_bytes);
@@ -209,10 +209,7 @@ async fn test_image_parser_parse_bytes_with_content_type() {
     let parser = ImageParser::new();
     let test_file = get_test_file_path("tiny.jpg");
 
-    if !test_file.exists() {
-        eprintln!("Skipping test: test file not found at {test_file:?}");
-        return;
-    }
+    assert!(test_file.exists(), "test fixture missing: {test_file:?}");
 
     let file_bytes = std::fs::read(&test_file).unwrap();
     let bytes = bytes::Bytes::from(file_bytes);
@@ -231,10 +228,7 @@ async fn test_image_parser_parse_bytes_no_hints() {
     let parser = ImageParser::new();
     let test_file = get_test_file_path("tiny.png");
 
-    if !test_file.exists() {
-        eprintln!("Skipping test: test file not found at {test_file:?}");
-        return;
-    }
+    assert!(test_file.exists(), "test fixture missing: {test_file:?}");
 
     let file_bytes = std::fs::read(&test_file).unwrap();
     let bytes = bytes::Bytes::from(file_bytes);

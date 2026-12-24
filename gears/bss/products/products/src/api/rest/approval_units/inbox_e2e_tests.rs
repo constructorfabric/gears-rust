@@ -71,6 +71,14 @@ impl AuthZResolverApi for Grants {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 struct Config(Value);
@@ -312,6 +320,7 @@ async fn inbox_on(
         fresh_pricing_db().await
     };
     let hub = Arc::new(toolkit::ClientHub::default());
+    bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     hub.register::<dyn bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1>(Arc::new(
         pricing_policy_support::MeterProvider::default(),
     ));
@@ -599,7 +608,7 @@ async fn the_inbox_walks_both_gears_in_both_orders_each_unit_once() {
     assert_eq!(counts["total"], 11);
     assert_eq!(
         counts["by_kind"],
-        json!({"prices":3,"plan_revision":2,"sku_publish":2,"sku_change":2,"sku_retire":2})
+        json!({"order":0,"prices":3,"plan_revision":2,"sku_publish":2,"sku_change":2,"sku_retire":2})
     );
 }
 
@@ -942,6 +951,7 @@ async fn the_facade_adds_no_statement_beyond_its_sources() {
     clear();
     let q = SourcePageQuery {
         narrowing: SourceNarrowing::default(),
+        sort: bss_approvals_sdk::SortField::SubmittedAt,
         order: Order::Desc,
         limit: 10,
         after: None,

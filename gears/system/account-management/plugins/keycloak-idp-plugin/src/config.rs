@@ -151,20 +151,51 @@ impl Default for HttpRetryPolicy {
 
 /// Lightweight probe struct used to read the `enabled` flag without requiring
 /// all mandatory Keycloak fields to be present. Deserialization of
-/// [`KeycloakIdpPluginConfig`] is only attempted when the flag is `true` (default).
+/// [`KeycloakIdpPluginConfig`] is only attempted when the flag is `true`.
 ///
 /// This mirrors the pattern used by `temporal-workflow-executor-plugin`: read
 /// `enabled` via `ctx.config_or_default::<KeycloakIdpPluginEnabledProbe>()`, then
-/// proceed with the full config parse only when enabled.
+/// proceed with the full config parse only when enabled. Without a `config`
+/// section the derived `Default` applies and the plugin stays disabled; a
+/// present section enables it unless it sets `enabled: false`.
 #[derive(Debug, Default, Deserialize)]
 pub struct KeycloakIdpPluginEnabledProbe {
-    /// When `false` the module skips full init. Defaults to `true`.
+    /// When `false` the module skips full init. Defaults to `true` within a
+    /// present `config` section.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
 }
 
 fn default_enabled() -> bool {
     true
+}
+
+/// The GTS publication's view of the configuration: whether the plugin is
+/// enabled, and the vendor and priority of its instance. Config-only: it
+/// reads no secret and needs no Keycloak or `CredStore`, so the runtime builds
+/// the manifest before any `init`. Defaults match [`KeycloakIdpPluginConfig`],
+/// and `enabled` follows [`KeycloakIdpPluginEnabledProbe`]: without a `config`
+/// section nothing is published, as `init` binds nothing.
+#[derive(Debug, Deserialize)]
+pub struct KeycloakIdpPluginInstanceProbe {
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_vendor")]
+    pub vendor: String,
+    #[serde(default = "default_priority")]
+    pub priority: i16,
+}
+
+/// The probe without a `config` section: disabled, as
+/// [`KeycloakIdpPluginEnabledProbe`]'s derived `Default`.
+impl Default for KeycloakIdpPluginInstanceProbe {
+    fn default() -> Self {
+        Self {
+            enabled: KeycloakIdpPluginEnabledProbe::default().enabled,
+            vendor: default_vendor(),
+            priority: default_priority(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, ExpandVars)]
@@ -199,6 +230,89 @@ pub struct KeycloakIdpPluginConfig {
     /// `i16::MIN`.
     #[serde(default = "default_priority")]
     pub priority: i16,
+}
+
+impl KeycloakIdpPluginConfig {
+    /// Init-time resolution of `keycloak.realm_create_timeout_ms`, a timeout
+    /// that spans two sections: the realm-create request must fit inside the
+    /// provision saga that sends it. A create allowed to run for the whole
+    /// saga budget would leave no time to re-probe for the realm or to finish
+    /// the saga after it, so every slow create would end as a saga timeout.
+    ///
+    /// An operator-set value is kept if it is non-zero and below
+    /// `tenant_facade.provision_timeout_ms`; init warns when it is above half
+    /// of that budget (see [`realm_create_timeout_crowds_budget`]). An unset
+    /// key never fails, so a
+    /// deployment that predates the key still starts after an upgrade: it
+    /// takes the value of [`derived_realm_create_timeout_ms`]. Afterwards the
+    /// field holds the value in use, so everything built from this config
+    /// reads one concrete timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::Config`] if an operator-set
+    /// `keycloak.realm_create_timeout_ms` is zero or not below
+    /// `tenant_facade.provision_timeout_ms`.
+    pub(crate) fn resolve_realm_create_timeout(&mut self) -> Result<u64, PluginError> {
+        let provision = self.tenant_facade.provision_timeout_ms;
+        let resolved = match self.keycloak.realm_create_timeout_ms {
+            Some(set) if set == 0 || set >= provision => {
+                return Err(PluginError::Config {
+                    detail: format!(
+                        "keycloak.realm_create_timeout_ms ({set}) must be non-zero and below \
+                         tenant_facade.provision_timeout_ms ({provision})"
+                    ),
+                });
+            }
+            Some(set) => set,
+            None => {
+                derived_realm_create_timeout_ms(self.keycloak.http_request_timeout_ms, provision)
+            }
+        };
+        self.keycloak.realm_create_timeout_ms = Some(resolved);
+        Ok(resolved)
+    }
+}
+
+/// Whether an operator-set realm-create timeout takes more than half of the
+/// provision budget. Allowed, since a create that needs that long can still
+/// succeed, but a create that gets no answer then leaves little time to
+/// re-probe for the realm, and one that succeeds late leaves little for the
+/// steps after it, which can then end as the saga's timeout.
+pub(crate) fn realm_create_timeout_crowds_budget(
+    realm_create_timeout_ms: u64,
+    provision_timeout_ms: u64,
+) -> bool {
+    // A doubled timeout that overflows `u64` is more than any budget.
+    realm_create_timeout_ms
+        .checked_mul(2)
+        .is_none_or(|doubled| doubled > provision_timeout_ms)
+}
+
+/// Lower bound of the realm-create timeout derived for an unset
+/// `keycloak.realm_create_timeout_ms`; with the default 30 s provision budget
+/// it is also the derived value.
+pub(crate) const REALM_CREATE_TIMEOUT_FLOOR_MS: u64 = 15_000;
+
+/// The realm-create timeout for an unset `keycloak.realm_create_timeout_ms`:
+/// at least [`REALM_CREATE_TIMEOUT_FLOOR_MS`], and at least
+/// `http_request_timeout_ms`, so an operator who raised the client-wide
+/// timeout to get slow creates through keeps that much; but never more than
+/// half of `provision_timeout_ms`, which leaves the saga room to re-probe
+/// and finish, and never zero.
+pub(crate) fn derived_realm_create_timeout_ms(
+    http_request_timeout_ms: u64,
+    provision_timeout_ms: u64,
+) -> u64 {
+    #[expect(
+        clippy::integer_division,
+        reason = "halving a millisecond budget; rounding down is intended"
+    )]
+    let half_budget = provision_timeout_ms / 2;
+    REALM_CREATE_TIMEOUT_FLOOR_MS
+        .max(http_request_timeout_ms)
+        .min(half_budget)
+        .max(1)
 }
 
 fn default_vendor() -> String {
@@ -247,6 +361,20 @@ pub struct KeycloakConfig {
     pub admin_token_lifetime_safety_ms: u64,
     #[serde(default = "default_http_timeout_ms")]
     pub http_request_timeout_ms: u64,
+    /// Request timeout for `POST /admin/realms` alone; every other call keeps
+    /// `http_request_timeout_ms`. A realm create gets slower as Keycloak holds
+    /// more realms, and the POST is never retried, so the short client-wide
+    /// timeout would drop a create that Keycloak still completes moments
+    /// later. If set, it must be non-zero and below
+    /// `tenant_facade.provision_timeout_ms`, and should not exceed half of it
+    /// (init warns); if unset, init derives it (see
+    /// [`KeycloakIdpPluginConfig::resolve_realm_create_timeout`]) and stores
+    /// the result here. The derived value never exceeds half of the budget,
+    /// even when `http_request_timeout_ms` does: a deployment that raised the
+    /// client-wide timeout above that to get slow creates through must set
+    /// this key to keep its longer create timeout.
+    #[serde(default)]
+    pub realm_create_timeout_ms: Option<u64>,
     /// Humantime string (e.g. `"30m"`) or `null` to disable. Reactive-401 is always on.
     #[serde(default, with = "humantime_serde")]
     pub credential_refresh_interval: Option<Duration>,

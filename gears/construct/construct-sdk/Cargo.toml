@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-construct-sdk"
-version = "0.1.0"
+version = "0.2.7"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -21,6 +21,8 @@ workspace = true
 
 [dependencies]
 async-trait = { workspace = true }
+# The screen text's version is the hex of a SHA-256 digest
+hex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # `RecordV1::observed_at` (de)serialises as RFC 3339

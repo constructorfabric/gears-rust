@@ -62,9 +62,12 @@ pub(super) fn register_membership_routes(
         "Membership created",
     )
     .error_400(openapi)
+    .error_401(openapi)
+    .error_403(openapi)
     .error_404(openapi)
     .error_409(openapi)
     .error_500(openapi)
+    .error_503(openapi)
     .register(router, openapi);
 
     // DELETE /resource-group/v1/memberships/{group_id}/{resource_type}/{resource_id} - Remove membership
@@ -81,12 +84,38 @@ pub(super) fn register_membership_routes(
     .path_param("resource_type", "GTS type path of the resource type")
     .path_param("resource_id", "Resource identifier")
     .handler(handlers::remove_membership)
-    .json_response(
+    .no_content_response(
         http::StatusCode::NO_CONTENT,
         "Membership removed successfully",
     )
     .error_404(openapi)
     .error_500(openapi)
+    .register(router, openapi);
+
+    // DELETE /resource-group/v1/memberships/{group_id}/type-family/{type_family}/{resource_id}
+    // - Remove the resource's links whose type is the family or derives from it
+    //   (`ResourceGroupApi::remove_resource_memberships`)
+    router = OperationBuilder::delete(
+        "/resource-group/v1/memberships/{group_id}/type-family/{type_family}/{resource_id}",
+    )
+    .operation_id("resource_group.remove_resource_memberships")
+    .summary("Remove memberships by type family")
+    .description(
+        "Remove the links of one resource in one group whose resource type is the given GTS \
+         type or derives from it",
+    )
+    .tag(API_TAG)
+    .authenticated()
+    .no_license_required()
+    .path_param("group_id", "Group UUID")
+    .path_param("type_family", "Base GTS type path of the resource types")
+    .path_param("resource_id", "Resource identifier")
+    .handler(handlers::remove_resource_memberships)
+    .no_content_response(
+        http::StatusCode::NO_CONTENT,
+        "Memberships removed successfully",
+    )
+    .standard_errors(openapi)
     .register(router, openapi);
 
     router

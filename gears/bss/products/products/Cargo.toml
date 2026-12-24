@@ -54,17 +54,9 @@ uuid = { workspace = true, features = ["v4"] }
 # version row's `content_digest` (`domain::canonical`). The platform's own
 # FIPS-validated provider and the primitive the sibling pricing gear already
 # uses; `sha2`/`sha1`/`md5` are refused outright by architecture lint DE0708.
-aws-lc-rs = { workspace = true }
 # A derived usage type's declaration (P-D-231): the REST layer parses its decimal constants into the
 # SDK's `rust_decimal` values, the type `bss_products_sdk::derived` declares them in.
 rust_decimal = { workspace = true }
-
-# `normalized(name)` is pinned to NFKC then full casefold then whitespace
-# collapse, and is computed application-side precisely so both engines store
-# identical bytes. `char::to_lowercase` is not full casefold and NFKC has no
-# std equivalent, so the normalization cannot be hand-rolled without becoming a
-# second, wrong answer to the uniqueness operand.
-unicode-normalization = { workspace = true }
 
 # `toolkit` itself carries no `rest` Cargo feature — the REST API layer is not
 # feature-gated, so declaring `rest` in `#[toolkit::gear(capabilities = [...])]`
@@ -99,11 +91,6 @@ toolkit-macros = { workspace = true }
 # same reason, and the ledger's own instant module says so in its first line.
 time = { workspace = true }
 toolkit-odata = { workspace = true, features = ["with-utoipa"] }
-# `#[derive(ODataFilterable)]` on the per-door filter declarations: one
-# struct per list surface whose fields ARE the filterable vocabulary, so the
-# wire contract, the `OpenAPI` `$filter` doc and the storage mapping cannot
-# drift apart. The account-management gear declares its own the same way.
-toolkit-odata-macros = { workspace = true }
 
 # REST surface: the axum router `api::rest::router` mounts under the gear's
 # reserved `/bss-products/v1` prefix.
@@ -111,7 +98,7 @@ axum = { workspace = true }
 # `#[toolkit_macros::api_dto(...)]`'s expansion needs the crate as a direct
 # dependency wherever REST DTOs land; taken now, alongside `axum`, because the
 # `rest` capability is declared in this slice even though no DTO exists yet.
-utoipa = { workspace = true }
+utoipa = { workspace = true, features = ["time"] }
 # Required as a direct dep by the `#[resource_error(...)]` macro expansion
 # Phase 4's error mapping will use, matching the sibling pricing gear's
 # manifest comment.
@@ -124,11 +111,12 @@ arc-swap = { workspace = true }
 # implementation is referenced through the macro expansion only; the SDK crate
 # is the contract `init()` resolves from `ClientHub`.
 authz-resolver = { workspace = true }
-# The two gears the registry orders this one after: their clients are read at init.
-types-registry = { workspace = true }
+# The gear the registry orders this one after: its client is read at init.
 usage-collector = { workspace = true }
 authz-resolver-sdk = { workspace = true }
-types-registry-sdk = { workspace = true }
+# `gts_publication(...)` publishes through the registry SDK's publisher, over
+# the platform client (local when co-located, REST otherwise).
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 usage-collector-sdk = { workspace = true }
 # `SecurityContext`, `AccessScope` and `pep_properties` — `crate::authz::access_scope`'s
 # own signature, matching the sibling ledger and pricing gears' manifests.
@@ -139,8 +127,8 @@ toolkit-gts = { workspace = true }
 # `gts_instance!`'s expansion references the `gts` crate directly.
 gts = { workspace = true }
 # P-D-199: the toolkit outbox's processor is the broker SDK's own producer, not a
-# handler of this gear's. `outbox` gates `ProducerOutboxQueue`/`ProducerOutbox`
-# and pulls `db` with it; `EventBrokerApi` and `TypedEvent` are unconditional.
+# handler of this gear's. `outbox` gates `OutboxSetup`/`OutboxProducer`
+# and pulls `db` with it; `EventBrokerApi` is unconditional.
 # The gear does not *require* a broker — `Gear::init` falls back to the holding
 # processor when `ClientHub` has none — so this is a plain dependency rather
 # than a `deps = [...]` entry on the gear macro.
@@ -163,7 +151,12 @@ toolkit-http = { workspace = true }
 secrecy = { workspace = true }
 
 [dev-dependencies]
-bss-pricing = { workspace = true }
+# `GearCtx::with_gts_publication_manifest_for_test`: init runs over the manifest
+# the runtime would have admitted.
+toolkit = { workspace = true, features = ["db", "test-support"] }
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+# `test-support` brings pricing's fake settings reader: book creation reads the tenant settings.
+bss-pricing = { workspace = true, features = ["test-support"] }
 # The approvals inbox over this gear and pricing in one process (P-D-250): the facade's own router.
 bss-approvals = { workspace = true }
 # The SKU list and counts prove a fixed statement count with toolkit-db's `QueryRecorder`
@@ -177,8 +170,8 @@ tower = { workspace = true }
 # `DBRunner` calls against the executed `SQLite` mirror. `sync` on top of the
 # in-crate suite's needs: the Postgres race probe parks one transaction on a
 # `tokio::sync::Notify` while the other contends, which is what makes the race
-# an observed sequence rather than a coin toss.
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+# `test-util` for the paused-clock test in `gear_tests.rs`
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
 # The Postgres testcontainers harness (`tests/pg_support/`), adopted from the
 # sibling pricing gear rather than invented. Tests reach `testcontainers` items
 # through the `testcontainers_modules::testcontainers` re-export, so the bare
@@ -187,7 +180,8 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 # writers genuinely in flight at once — `sqlite::memory:` is private to its
 # connection, so a second writer queues on the pool instead of contending.
 testcontainers-modules = { workspace = true }
-# The pinned-image requests every Postgres suite takes (docs/TESTING.md 4.4).
+# The pinned-image requests every Postgres suite takes
+# (docs/toolkit_unified_system/15_testing_and_ci.md 4.4).
 test-containers = { workspace = true }
 # A test's `SQLite` file lives in its own temporary directory, removed with the test (the database,
 # its `-wal` and its `-shm`); before, every run left its files in the user's temp dir.

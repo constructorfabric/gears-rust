@@ -54,7 +54,7 @@ pub fn register_routes(
     router: Router,
     openapi: &dyn OpenApiRegistry,
     writes: Arc<WriteCoordinator>,
-    enforcer: Arc<authz_resolver_sdk::PolicyEnforcer>,
+    enforcer: Arc<crate::api::authz::PermissionEnforcer>,
 ) -> Router {
     let router = OperationBuilder::put("/settings-service/v1/settings/{key}/value")
         .operation_id("settings_service.set_value")
@@ -270,6 +270,9 @@ pub fn register_routes(
         .tag(TAG)
         .authenticated()
         .no_license_required()
+        // The deadline the batch caps its lock waits by is declared to the
+        // gateway, so the two are one figure whatever the gateway's default is.
+        .request_timeout(crate::infra::value_writes::REQUEST_DEADLINE)
         .param(step_up_param())
         .json_request::<BatchRequest>(openapi, "The changes, in order")
         .handler(handlers::batch_set)

@@ -11,7 +11,10 @@ use super::{
 use crate::{
     domain::{
         derived,
-        sku::{SkuPatch, apply_patch, changed_fields, lifecycle_edge},
+        sku::{
+            SKU_UNIT_DETAIL, SKU_UNIT_IMMUTABLE, SkuPatch, apply_patch, changed_fields,
+            lifecycle_edge, unit_moves,
+        },
     },
     infra::{broker, events, storage::repo},
 };
@@ -168,6 +171,7 @@ impl<'a> ApprovalSubject<DbTx<'a>> for SkuChange {
                     published_version: s.published_version,
                     actor_ref: b.actor,
                 },
+                broker::SKU_SUBJECT_TYPE,
             )
             .await
             .map_err(ApprovalError::from)?;
@@ -276,6 +280,10 @@ impl SkuChange {
                     field,
                     derived::METERING_DETAIL,
                 ));
+            }
+            // P-D-286, its twin: a published recurring or one-time SKU keeps the unit it has.
+            if unit_moves(&s, &proposed.content) {
+                return Err(invalid(SKU_UNIT_IMMUTABLE, "unit", SKU_UNIT_DETAIL));
             }
             if proposed.content.r#type != s.r#type || self.fence_op_id.is_some() {
                 let fence = repo::find_sku_fence(tx, &b.scope, b.tenant_id, s.id)

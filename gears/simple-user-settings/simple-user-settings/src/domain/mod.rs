@@ -10,4 +10,5 @@ pub mod repo;
 pub mod service;
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod service_test;

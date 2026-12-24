@@ -1,3 +1,6 @@
+INDEX idx_bss_pricing_outbox_dl_open
+  ON bss_pricing_outbox_dead_letters
+  DDL CREATE INDEX idx_bss_pricing_outbox_dl_open ON bss_pricing_outbox_dead_letters (partition_id, status, failed_at)
 INDEX idx_bss_pricing_outbox_dl_status_deadline
   ON bss_pricing_outbox_dead_letters
   DDL CREATE INDEX idx_bss_pricing_outbox_dl_status_deadline ON bss_pricing_outbox_dead_letters (status, deadline)
@@ -154,9 +157,11 @@ TABLE event_broker_producer_registrations
   COLUMN client_agent TEXT NOT NULL DEFAULT - PK 0
   COLUMN created_at TEXT NOT NULL DEFAULT datetime('now') PK 0
   COLUMN generation INTEGER NOT NULL DEFAULT - PK 0
-  COLUMN mode TEXT NOT NULL DEFAULT - PK 0
+  COLUMN mode VARCHAR(9) NOT NULL DEFAULT - PK 0
+  COLUMN outbox_partition INTEGER NOT NULL DEFAULT - PK 3
   COLUMN producer_id TEXT NOT NULL DEFAULT - PK 0
-  COLUMN registration_key TEXT NULL DEFAULT - PK 1
+  COLUMN queue TEXT NOT NULL DEFAULT - PK 2
+  COLUMN registration_key TEXT NOT NULL DEFAULT - PK 1
   COLUMN updated_at TEXT NOT NULL DEFAULT datetime('now') PK 0
 TABLE pricing_acceptance
   COLUMN accepted_at TEXT NOT NULL DEFAULT - PK 0
@@ -450,17 +455,6 @@ TABLE pricing_reference_op
   COLUMN state TEXT NOT NULL DEFAULT - PK 0
   COLUMN tenant_id TEXT NOT NULL DEFAULT - PK 0
   COLUMN updated_at TEXT NOT NULL DEFAULT - PK 0
-TABLE pricing_settings
-  COLUMN created_at TEXT NOT NULL DEFAULT - PK 0
-  COLUMN currencies TEXT NOT NULL DEFAULT '[]' PK 0
-  COLUMN default_gl TEXT NULL DEFAULT - PK 0
-  COLUMN default_tax_category TEXT NULL DEFAULT - PK 0
-  COLUMN default_timing TEXT NOT NULL DEFAULT - PK 0
-  COLUMN invoice_line_templates TEXT NOT NULL DEFAULT - PK 0
-  COLUMN tenant_id TEXT NULL DEFAULT - PK 1
-  COLUMN updated_at TEXT NOT NULL DEFAULT - PK 0
-  COLUMN updated_by TEXT NULL DEFAULT - PK 0
-  COLUMN version INTEGER NOT NULL DEFAULT 1 PK 0
 TABLE pricing_usage_rating_policy
   COLUMN content TEXT NOT NULL DEFAULT - PK 0
   COLUMN created_at TEXT NOT NULL DEFAULT - PK 0

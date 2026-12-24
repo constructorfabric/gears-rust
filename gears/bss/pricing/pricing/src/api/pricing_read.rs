@@ -7,6 +7,7 @@ use crate::{
     authz::{self, OwnerTenant, ResourceRef, actions, resource_types},
     domain::{
         money::{self, PriceData},
+        plan::sells_on,
         price_book_entry::Model,
         resolve::Source,
     },
@@ -23,8 +24,9 @@ use bss_pricing_sdk::{
     digest::{money_digest, template_digest},
     read::{
         AcceptedBinding, BindingSelection, ChargeKind, ImmutablePrice, IncompleteCommercialInputs,
-        PlanQuery, PriceModel, PriceQuery, PriceState, PricingReadV1, ResolveQuery,
-        ResolvedBindings, ResolvedCell, RevisionRef, Tier,
+        PLAN_LABELS_MAX, PlanLabel, PlanLabels, PlanLabelsQuery, PlanQuery, PriceModel, PriceQuery,
+        PriceState, PricingReadV1, PublishedPlan, PublishedPlanPage, PublishedPlansQuery,
+        ResolveQuery, ResolvedBindings, ResolvedCell, RevisionRef, Tier,
     },
     terms::{BillingCycle, BillingTiming, InputSource, InvoiceInputs, Rounding},
 };
@@ -45,6 +47,12 @@ impl PricingReadProvider {
     pub fn new(state: Arc<AuthoringState>, enforcer: Arc<PolicyEnforcer>) -> Self {
         Self { state, enforcer }
     }
+    /// The `read` gate of a single-resource read at the caller's own tenant (D-523), for every
+    /// caller: the new-sale check's plan and price reads, and the fulfilment check's price reads
+    /// off its service path (on it, the receipt's scope reads them, D-555). The read contract's
+    /// own reads ask [`Self::contract_read_scope`] and [`Self::list_scope`], which add the
+    /// service read path (D-567). The checks' gates (`commercial_terms::check` and
+    /// `commercial_terms::fulfilment`) must stay on this one: D-567 does not change them.
     pub(crate) async fn scope(
         &self,
         ctx: &SecurityContext,
@@ -52,20 +60,72 @@ impl PricingReadProvider {
         resource: &ResourceType,
         id: Uuid,
     ) -> Result<AccessScope, CanonicalError> {
-        if !crate::api::rest::authoring::support::authenticated(ctx) {
-            return Err(CanonicalError::unauthenticated()
-                .with_reason("AUTHENTICATION_REQUIRED")
-                .create());
-        }
-        // The explicit catalog tenant is a resource hint, never authority. The shared gate
-        // verifies it is contained in the compiled PDP constraints before any storage access.
+        authenticate(ctx)?;
+        self.read_gate(ctx, tenant, resource, Some(id)).await
+    }
+    /// `resource × read` in the caller's own tenant, with the resource's id when the read names
+    /// one. The explicit catalog tenant is a resource hint, never authority: the shared gate
+    /// verifies it is contained in the compiled PDP constraints before any storage access. The
+    /// caller is already authenticated.
+    async fn read_gate(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        resource: &ResourceType,
+        id: Option<Uuid>,
+    ) -> Result<AccessScope, CanonicalError> {
         authz::access_scope(
             &self.enforcer,
             ctx,
             resource,
             actions::READ,
             Some(OwnerTenant(tenant)),
-            Some(ResourceRef(id)),
+            id.map(ResourceRef),
+        )
+        .await
+        .map_err(|e| read_denied(resource, e))
+    }
+    /// The gate of the read contract's single-resource reads (D-567): `price` (`price`), and
+    /// `resolve` and `current_revision` (`plan`).
+    ///
+    /// A caller of the catalog's tenant, and any caller that is not a platform service subject,
+    /// asks `read` (D-523), unchanged. A platform service subject of another tenant
+    /// ([`authz::takes_service_read`]) takes the service read path instead, with the resource's
+    /// id ([`Self::service_scope`]).
+    async fn contract_read_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        resource: &ResourceType,
+        id: Uuid,
+    ) -> Result<AccessScope, CanonicalError> {
+        authenticate(ctx)?;
+        if authz::takes_service_read(ctx, tenant) {
+            self.service_scope(ctx, tenant, resource, Some(id)).await
+        } else {
+            self.read_gate(ctx, tenant, resource, Some(id)).await
+        }
+    }
+    /// [`Self::scope`] for many resources of one type at once (D-568): one scope per id of `ids`,
+    /// in order, decided in the enforcer's batch call ([`authz::access_scopes`]). The first
+    /// refusal fails the whole call, as it does when each id is asked alone.
+    pub(crate) async fn scopes(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        resource: &ResourceType,
+        ids: &[Uuid],
+        batch_size: std::num::NonZeroUsize,
+    ) -> Result<Vec<AccessScope>, CanonicalError> {
+        authenticate(ctx)?;
+        authz::access_scopes(
+            &self.enforcer,
+            ctx,
+            resource,
+            actions::READ,
+            OwnerTenant(tenant),
+            ids,
+            batch_size,
         )
         .await
         .map_err(|e| {
@@ -76,6 +136,69 @@ impl PricingReadProvider {
             }
         })
     }
+    /// The plan lists' gate (D-540, D-541): `plan:read` in the catalog's tenant with no resource
+    /// id, the explicit tenant a hint the PDP constraints must contain. The scope it compiles
+    /// narrows the storage read, so a plan the caller may not read is left out of the answer
+    /// rather than refused. A platform service subject of another tenant takes the service read
+    /// path instead, with no resource id: its scope narrows the read the same way (D-567). The
+    /// caller is authenticated first, by [`authenticate`].
+    async fn list_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+    ) -> Result<AccessScope, CanonicalError> {
+        if authz::takes_service_read(ctx, tenant) {
+            self.service_scope(ctx, tenant, &resource_types::PLAN, None)
+                .await
+        } else {
+            self.read_gate(ctx, tenant, &resource_types::PLAN, None)
+                .await
+        }
+    }
+    /// The service read path (D-567): one decision on `resource × service_read`, with `tenant` as
+    /// the decision's context tenant under `RootOnly` and as the single target, with the
+    /// resource's id when the read names one ([`authz::service_access_scope`]). The scope must
+    /// hold `tenant`, else the read is refused. The read then filters by that scope and `tenant`,
+    /// as every read does. Nothing is trusted in-process: the subject type only chose this
+    /// question, and a role that names only `read` does not reach it. The caller is already
+    /// authenticated.
+    async fn service_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        resource: &ResourceType,
+        id: Option<Uuid>,
+    ) -> Result<AccessScope, CanonicalError> {
+        authz::service_access_scope(
+            &self.enforcer,
+            ctx,
+            resource,
+            actions::SERVICE_READ,
+            OwnerTenant(tenant),
+            id.map(ResourceRef),
+        )
+        .await
+        .map_err(|e| read_denied(resource, e))
+    }
+}
+/// A refused gate of a single-resource read, as the resource it asked about: `price` for a price,
+/// `plan` for a revision or a plan. An unreachable PDP stays 503.
+fn read_denied(resource: &ResourceType, error: authz::AuthzError) -> CanonicalError {
+    if resource.name() == resource_types::PRICE.name() {
+        pricing_reads::price_denied(error)
+    } else {
+        pricing_reads::plan_denied(error)
+    }
+}
+/// Every read refuses a caller with no authenticated subject before it asks the PDP.
+fn authenticate(ctx: &SecurityContext) -> Result<(), CanonicalError> {
+    if support::authenticated(ctx) {
+        Ok(())
+    } else {
+        Err(CanonicalError::unauthenticated()
+            .with_reason("AUTHENTICATION_REQUIRED")
+            .create())
+    }
 }
 #[async_trait::async_trait]
 impl PricingReadV1 for PricingReadProvider {
@@ -85,14 +208,14 @@ impl PricingReadV1 for PricingReadProvider {
         query: PriceQuery,
     ) -> Result<ImmutablePrice, CanonicalError> {
         let scope = self
-            .scope(
+            .contract_read_scope(
                 ctx,
                 query.catalog.tenant_id,
                 &resource_types::PRICE,
                 query.price_id,
             )
             .await?;
-        let snapshot = support::transaction_door(&self.state.db.db(), move |tx| {
+        let snapshot = support::transaction_door_read(&self.state.db.db(), move |tx| {
             let scope = scope.clone();
             Box::pin(async move {
                 pricing_reads::load_price(tx, &scope, query.catalog.tenant_id, query.price_id).await
@@ -107,8 +230,11 @@ impl PricingReadV1 for PricingReadProvider {
         ctx: &SecurityContext,
         query: ResolveQuery,
     ) -> Result<ResolvedBindings, CanonicalError> {
+        // On the service read path the SKU versions and the tenant settings are still read as
+        // pricing's system actor for the catalog's tenant (D-424, D-557): no grant of the caller's
+        // is needed in Products or in the Settings Service.
         let scope = self
-            .scope(
+            .contract_read_scope(
                 ctx,
                 query.catalog.tenant_id,
                 &resource_types::PLAN,
@@ -124,7 +250,7 @@ impl PricingReadV1 for PricingReadProvider {
     ) -> Result<RevisionRef, CanonicalError> {
         let tenant = query.catalog.tenant_id;
         let scope = self
-            .scope(ctx, tenant, &resource_types::PLAN, query.plan_id)
+            .contract_read_scope(ctx, tenant, &resource_types::PLAN, query.plan_id)
             .await?;
         let now = crate::infra::storage::stored_now();
         let correlation = Uuid::now_v7();
@@ -158,6 +284,126 @@ impl PricingReadV1 for PricingReadProvider {
             },
         )
         .await
+    }
+    async fn published_plans(
+        &self,
+        ctx: &SecurityContext,
+        query: PublishedPlansQuery,
+    ) -> Result<PublishedPlanPage, CanonicalError> {
+        authenticate(ctx)?;
+        let tenant = query.catalog.tenant_id;
+        let scope = self.list_scope(ctx, tenant).await?;
+        let today = self.state.today();
+        let filter = plan_repo::PlanListFilter {
+            text: None,
+            sku: None,
+            selling: Some(true),
+            change: Vec::new(),
+            today,
+        };
+        let mut odata = toolkit_odata::ODataQuery::new();
+        if let Some(limit) = query.limit {
+            odata = odata.with_limit(limit);
+        }
+        if let Some(token) = query.cursor.as_deref() {
+            // A token the list did not issue is refused as the REST list refuses it.
+            odata = odata
+                .with_cursor(toolkit_odata::CursorV1::decode(token).map_err(CanonicalError::from)?);
+        }
+        let backend = self.state.db.db().backend();
+        // The REST list's own read (D-485), narrowed to the plans that sell today (D-484), so the
+        // two answers cannot drift apart.
+        // Exhausted contention is a plan conflict, as every other refusal of this read is a plan's.
+        let list = support::transaction_door_read(&self.state.db.db(), move |tx| {
+            let (scope, filter, odata) = (scope.clone(), filter.clone(), odata.clone());
+            Box::pin(async move {
+                crate::api::rest::authoring::plans::list(
+                    tx, &scope, tenant, backend, &filter, &odata,
+                )
+                .await
+            })
+        })
+        .await
+        .map_err(|e| read_failure(e, plan_conflict))?;
+        Ok(PublishedPlanPage {
+            items: list
+                .items
+                .into_iter()
+                .filter_map(|plan| {
+                    // A selling plan always has a revision in effect (D-447); one without is
+                    // skipped rather than offered with nothing to name.
+                    let in_effect = plan.in_effect?;
+                    // The book of the revision in effect, from its header (D-542): the plan's
+                    // `current` revision may be a draft on another book. Every revision has a
+                    // header, so the one in effect is always found.
+                    let currency = plan
+                        .revisions
+                        .iter()
+                        .find(|header| header.id == in_effect.revision_id)
+                        .map(|header| header.book.currency.clone())?;
+                    Some(PublishedPlan {
+                        plan_id: plan.id,
+                        code: plan.code,
+                        name: plan.name,
+                        revision: RevisionRef {
+                            plan_id: plan.id,
+                            revision_id: in_effect.revision_id,
+                            revision_no: in_effect.rev_no,
+                        },
+                        currency,
+                    })
+                })
+                .collect(),
+            next_cursor: list.page_info.next_cursor,
+        })
+    }
+    async fn plan_labels(
+        &self,
+        ctx: &SecurityContext,
+        query: PlanLabelsQuery,
+    ) -> Result<PlanLabels, CanonicalError> {
+        authenticate(ctx)?;
+        // The bound counts distinct plans: a repeated id names one plan and reads one row.
+        let mut ids = query.plan_ids;
+        ids.sort_unstable();
+        ids.dedup();
+        // The bound keeps the read to one statement of a known size; it is checked before the
+        // PDP is asked, so an oversized call costs no authorization round trip.
+        if ids.len() > PLAN_LABELS_MAX {
+            return Err(pricing_reads::plan_invalid("plan_ids", "PLAN_IDS_TOO_MANY"));
+        }
+        let tenant = query.catalog.tenant_id;
+        let scope = self.list_scope(ctx, tenant).await?;
+        // No ids name no plans: nothing to read once the caller's plan read is decided.
+        if ids.is_empty() {
+            return Ok(PlanLabels { items: Vec::new() });
+        }
+        let today = self.state.today();
+        // One `find_many` statement whatever the number of ids; an id the tenant does not hold,
+        // or one outside the scope, has no row. Reading only, a due scheduled revision is
+        // reported as selling before its switch is persisted, as the REST list and
+        // `published_plans` report it. Exhausted contention is a plan conflict.
+        let plans = support::transaction_door_read(&self.state.db.db(), move |tx| {
+            let (scope, ids) = (scope.clone(), ids.clone());
+            Box::pin(async move { Ok(plan_repo::find_many(tx, &scope, tenant, &ids).await?) })
+        })
+        .await
+        .map_err(|e| read_failure(e, plan_conflict))?;
+        Ok(PlanLabels {
+            items: plans
+                .into_iter()
+                .map(|plan| PlanLabel {
+                    selling: sells_on(
+                        plan.published_revision_id.is_some(),
+                        plan.scheduled_from,
+                        today,
+                    ),
+                    plan_id: plan.id,
+                    code: plan.code,
+                    name: plan.name,
+                })
+                .collect(),
+        })
     }
 }
 fn corrupt(detail: impl Into<String>) -> CanonicalError {

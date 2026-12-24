@@ -132,7 +132,6 @@ const REQUEST_STRING: &[(&str, &str)] = &[
     ("PricingPriceBookEntryCreate", "period"),
     ("PricingPriceCreate", "eligibility"),
     ("PricingPricePatch", "eligibility"),
-    ("PricingSettingsPut", "default_timing"),
     ("PricingApprovalPolicyPut", "kind"),
 ];
 

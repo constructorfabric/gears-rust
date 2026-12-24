@@ -11,7 +11,7 @@ use toolkit::api::odata::OData;
 use toolkit_odata::ODataQuery;
 use toolkit_security::{AccessScope, SecurityContext};
 
-use crate::api::authz::{self, resource};
+use crate::api::authz::{Permission, PermissionEnforcer};
 use crate::api::rest::page_dto::{PageDto, PageInfoDto};
 use crate::api::rest::search_dto::{SearchHitDto, render_hit};
 use crate::api::rest::setting_filter::interpret;
@@ -19,6 +19,7 @@ use crate::api::rest::setting_handlers::{
     conn_error, gate_target, may_read_pii, parse_tenant, unsupported,
 };
 use crate::domain::category::visibility;
+use crate::domain::ports::SecurityMetrics;
 use crate::domain::resolution::{SUBTREE_BUDGET, subtree_too_large};
 use crate::domain::search::service::SearchService;
 use crate::domain::search::{Corpus, Needle, SEARCH_OVERRIDE_LIMIT, SearchRequest, cursor_binding};
@@ -27,8 +28,6 @@ use crate::infra::storage::search_repo::SearchRepo;
 
 /// The service over the concrete repository binding.
 pub type ConcreteSearchService = SearchService<SearchRepo>;
-
-const READ: &str = "read";
 
 /// The plain query parameters; `$filter`, `limit` and `cursor` arrive through
 /// the `OData` extractor, which is also what carries the options this
@@ -54,12 +53,17 @@ pub struct SearchParams {
 /// values or the target is outside its subtree or standalone; 503 when a
 /// dependency cannot answer.
 // @cpt-dod:cpt-cf-settings-service-dod-search-discoverability-surface:p2
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one extractor per extension the handler reads"
+)]
 pub async fn search_settings(
     Extension(ctx): Extension<SecurityContext>,
     Extension(search): Extension<Arc<ConcreteSearchService>>,
     Extension(resolver): Extension<Arc<ConcreteResolver>>,
     Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Query(params): Query<SearchParams>,
     OData(query): OData,
 ) -> ApiResult<impl IntoResponse> {
@@ -83,8 +87,9 @@ pub async fn search_settings(
     // One decision on the value resource for the whole request; its
     // constraints are the secure scope of the declarations query, so a setting
     // the caller may not read is absent from the results and from the count.
-    let scope: AccessScope =
-        authz::access_scope(&enforcer, &ctx, &resource::VALUE, READ, None).await?;
+    let scope: AccessScope = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::ValueRead, None)
+        .await?;
     // @cpt-end:cpt-cf-settings-service-flow-search-discoverability-search:p2:inst-sd-search-2
 
     // @cpt-begin:cpt-cf-settings-service-flow-search-discoverability-search:p2:inst-sd-search-3
@@ -112,7 +117,7 @@ pub async fn search_settings(
     // Decided before any query, not after the page comes back: whether `pii`
     // content is in the corpus at all. Browse asks only when a page carries
     // pii; search has to ask every time, since the answer shapes the query.
-    let pii = may_read_pii(&enforcer, &ctx).await;
+    let pii = may_read_pii(&enforcer, &ctx).await?;
     let corpus = Corpus::for_caller(pii);
     // @cpt-end:cpt-cf-settings-service-flow-search-discoverability-search:p2:inst-sd-search-5
 

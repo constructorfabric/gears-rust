@@ -93,7 +93,12 @@ fn precondition_variants_map_to_400() {
         400
     );
     assert_eq!(status_of(DomainError::TenantHasChildren), 400);
-    assert_eq!(status_of(DomainError::TenantHasResources), 400);
+    assert_eq!(
+        status_of(DomainError::TenantHasResources {
+            blocker: "x".into()
+        }),
+        400
+    );
     assert_eq!(
         status_of(DomainError::PendingExists {
             request_id: "r1".into()
@@ -340,12 +345,18 @@ impl DomainError {
             Self::TypeNotAllowed { .. } => "type_not_allowed",
             Self::TenantDepthExceeded { .. } => "tenant_depth_exceeded",
             Self::TenantHasChildren => "tenant_has_children",
-            Self::TenantHasResources => "tenant_has_resources",
+            Self::TenantHasResources { .. } => "tenant_has_resources",
             Self::PendingExists { .. } => "pending_exists",
             Self::InvalidActorForTransition { .. } => "invalid_actor_for_transition",
             Self::AlreadyResolved => "already_resolved",
             Self::Conflict { .. } => "conflict",
             Self::FeatureDisabled { .. } => "feature_disabled",
+            Self::RegistryRefusedCaller(refusal) => match refusal {
+                toolkit_canonical_errors::CanonicalError::Unauthenticated { .. } => {
+                    "unauthenticated"
+                }
+                _ => "permission_denied",
+            },
             Self::CrossTenantDenied { .. } => "cross_tenant_denied",
             Self::ServiceUnavailable { .. } => "service_unavailable",
             Self::IdpUnavailable { .. } => "idp_unavailable",
@@ -383,7 +394,7 @@ impl DomainError {
             | Self::TypeNotAllowed { .. }
             | Self::TenantDepthExceeded { .. }
             | Self::TenantHasChildren
-            | Self::TenantHasResources
+            | Self::TenantHasResources { .. }
             | Self::PendingExists { .. }
             | Self::AlreadyResolved
             | Self::Conflict { .. }
@@ -401,6 +412,10 @@ impl DomainError {
             | Self::Aborted { .. }
             | Self::ServiceAccountAmbiguous { .. }
             | Self::MetadataVersionMismatch { .. } => 409,
+            Self::RegistryRefusedCaller(refusal) => match refusal {
+                toolkit_canonical_errors::CanonicalError::Unauthenticated { .. } => 401,
+                _ => 403,
+            },
             Self::CrossTenantDenied { .. } => 403,
             Self::ServiceUnavailable { .. } | Self::IdpUnavailable { .. } => 503,
             Self::UnsupportedOperation { .. } => 501,

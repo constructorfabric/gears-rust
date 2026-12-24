@@ -13,10 +13,9 @@ service DirectoryService {
   // Resolve a REST endpoint (HTTP base URL) for a gear by its name
   rpc ResolveRestService(ResolveRestServiceRequest) returns (ResolveRestServiceResponse);
 
-  // Retrieve the OpenAPI spec (JSON) published by a gear
-  rpc GetOpenApiSpec(GetOpenApiSpecRequest) returns (GetOpenApiSpecResponse);
 
-  // List all instances of a specific gear
+  // List the instances of one gear, or the instances matching a label selector
+  // across every gear when `all_gears` is set (see ListInstancesRequest).
   rpc ListInstances(ListInstancesRequest) returns (ListInstancesResponse);
 
   // List all instances across every registered gear (edge/gateway discovery).
@@ -24,12 +23,13 @@ service DirectoryService {
   // This response is a lightweight discovery snapshot: instances carry their
   // identity and REST endpoint but never the full OpenAPI document (only its
   // `openapi_spec_hash`), so the aggregated payload stays small and bounded
-  // even with many gears. The edge fetches a gear's document once, on first
-  // discovery, via `GetOpenApiSpec`.
+  // even with many gears. The edge fetches a gear's document from the
+  // instance's REST endpoint (`/.well-known/openapi.json`) when it sees a hash
+  // it has not cached, and verifies the fetched document against the hash.
   rpc ListAllInstances(ListAllInstancesRequest) returns (ListAllInstancesResponse);
 
   // Register a new gear instance with the directory
-  rpc RegisterInstance(RegisterInstanceRequest) returns (google.protobuf.Empty);
+  rpc RegisterInstance(RegisterInstanceRequest) returns (RegisterInstanceResponse);
 
   // Deregister a gear instance (for graceful shutdown)
   rpc DeregisterInstance(DeregisterInstanceRequest) returns (google.protobuf.Empty);
@@ -40,31 +40,45 @@ service DirectoryService {
 
 message ResolveGrpcServiceRequest {
   string service_name = 1;
+  // URIs of endpoints that failed on this route, at most 16. When nonempty,
+  // only a serving (Ready/Healthy) endpoint at another address is returned,
+  // with no fallback to a non-serving instance. NOT_FOUND means there is none.
+  // UNAVAILABLE means the lookup could not be evaluated, so one may exist.
+  repeated string exclude_uris = 2;
 }
 
 message ResolveGrpcServiceResponse {
   string endpoint_uri = 1;
+  optional uint64 route_valid_for_ms = 2;
+  // True only when a nonempty `exclude_uris` was applied. A server that
+  // predates that field ignores it and leaves this unset, so an unset value
+  // means an ordinary lookup result.
+  bool exclusions_applied = 3;
 }
 
 message ResolveRestServiceRequest {
   string gear_name = 1;
+  // Same as ResolveGrpcServiceRequest.exclude_uris.
+  repeated string exclude_uris = 2;
 }
 
 message ResolveRestServiceResponse {
   string endpoint_uri = 1;
-}
-
-message GetOpenApiSpecRequest {
-  string gear_name = 1;
-}
-
-message GetOpenApiSpecResponse {
-  string openapi_spec = 1;
+  optional uint64 route_valid_for_ms = 2;
+  // Same as ResolveGrpcServiceResponse.exclusions_applied.
+  bool exclusions_applied = 3;
 }
 
 message ListInstancesRequest {
+  // Required unless `all_gears` is set, in which case it must be empty.
   string gear_name = 1;
+  // Label equalities, all of which must match. Optional for a named request,
+  // required when `all_gears` is set.
   map<string, string> match_labels = 2;
+  // Match across every gear. A directory that predates this field ignores it
+  // and rejects the empty `gear_name`, so the request fails instead of
+  // returning unfiltered results.
+  bool all_gears = 3;
 }
 
 enum InstanceState {
@@ -74,6 +88,19 @@ enum InstanceState {
   INSTANCE_STATE_HEALTHY = 3;
   INSTANCE_STATE_QUARANTINED = 4;
   INSTANCE_STATE_DRAINING = 5;
+}
+
+// What an instance declares about itself in RegisterInstance / Heartbeat. The
+// directory derives the observable InstanceState from this plus the instance
+// lease; it never writes it from a background task.
+enum ReportedState {
+  // Unset: an older worker that does not report its state. On RegisterInstance
+  // this is read as STARTING; on Heartbeat it is read as SERVING, so a worker
+  // that only ever heartbeats keeps today's Registered -> Healthy behaviour.
+  REPORTED_STATE_UNSPECIFIED = 0;
+  REPORTED_STATE_STARTING = 1;
+  REPORTED_STATE_SERVING = 2;
+  REPORTED_STATE_DRAINING = 3;
 }
 
 message InstanceInfo {
@@ -87,6 +114,15 @@ message InstanceInfo {
   optional string openapi_spec_hash = 7;
   map<string, string> labels = 8;
   InstanceState state = 9;
+  // Remaining confirmed route lifetime. Consumers measure it from the start
+  // of their request so network delay never extends the server cutoff.
+  optional uint64 route_valid_for_ms = 10;
+  // Endpoint of each gRPC service the instance publishes. Returned by
+  // ListInstances and omitted from the ListAllInstances edge snapshot. The
+  // lifetime in `route_valid_for_ms` applies to these endpoints too. When the
+  // requested service is absent, never fall back to `endpoint_uri`: it can
+  // belong to another service or to REST.
+  repeated GrpcServiceEndpoint grpc_services = 11;
 }
 
 message ListInstancesResponse {
@@ -106,21 +142,57 @@ message GrpcServiceEndpoint {
 }
 
 message RegisterInstanceRequest {
+  // Field 6 (`optional string openapi_spec`) was removed: the directory no
+  // longer stores OpenAPI documents, only `openapi_spec_hash` (ADR-0011).
+  reserved 6;
+  reserved "openapi_spec";
   string gear_name = 1;
   string instance_id = 2;
   repeated GrpcServiceEndpoint grpc_services = 3;
   string version = 4;
   optional string rest_endpoint_uri = 5;
-  optional string openapi_spec = 6;
   map<string, string> labels = 7;
+  // State the registrant reports about itself. Unset/UNSPECIFIED is
+  // read as STARTING on a new record; on a re-registration it leaves the stored
+  // state unchanged, so a self-heal re-register never resets a serving instance.
+  optional ReportedState reported_state = 8;
+  // Lowercase-hex SHA-256 of the OpenAPI document the instance serves at
+  // `/.well-known/openapi.json`. The directory stores only this hash and
+  // returns it in `InstanceInfo.openapi_spec_hash`; the edge fetches and
+  // verifies the document against it. Unset when the gear publishes no document.
+  optional string openapi_spec_hash = 9;
+  // Required UUID. Repeat the same ID when the outcome of a create is unknown.
+  string session_id = 10;
+  // Required for metadata updates. Omitted on create and its retries.
+  RegistrationLease lease = 11;
+}
+
+message RegistrationLease {
+  string session_id = 1;
+  uint64 generation = 2;
+  string lease_id = 3;
+}
+
+message RegisterInstanceResponse {
+  // The lease TTL the directory granted, in milliseconds. New workers heartbeat
+  // every lease_ttl_ms / 3; 0 means the directory returned no TTL and the
+  // worker falls back to its configured heartbeat interval.
+  uint64 lease_ttl_ms = 1;
+  RegistrationLease lease = 2;
 }
 
 message DeregisterInstanceRequest {
   string gear_name = 1;
   string instance_id = 2;
+  RegistrationLease lease = 3;
 }
 
 message HeartbeatRequest {
   string gear_name = 1;
   string instance_id = 2;
+  // State the instance reports about itself. Unset/UNSPECIFIED is
+  // read as SERVING, preserving today's behaviour for workers that only
+  // heartbeat. A draining worker sends DRAINING here.
+  optional ReportedState reported_state = 3;
+  RegistrationLease lease = 4;
 }

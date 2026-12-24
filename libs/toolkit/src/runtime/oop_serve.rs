@@ -21,6 +21,10 @@
 //!   matching the in-process (`api-gateway`) path. The drain guard also catches
 //!   panics so a panic can neither drop the client connection nor leak the
 //!   in-flight counter (which would otherwise stall graceful drain).
+//! - **Request/trace context** — the outermost `trace_context_middleware`
+//!   continues the inbound W3C `traceparent` and scopes the inbound
+//!   `x-request-id` (`toolkit_trace_context::with_request_id`), so the gear's
+//!   span carries the edge id and outbound `toolkit-http` calls forward it.
 //!
 //! The server is driven by [`OopHttpServer`], invoked from the `HostRuntime`
 //! `OoP` path: it binds and serves the probes **before** the gear's `start()`
@@ -28,7 +32,7 @@
 //! gear routes. Self-registration and dependency resolution live in
 //! [`super::oop_registration`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,25 +40,29 @@ use std::time::Duration;
 
 use axum::{
     Json, Router,
-    extract::{Request, State},
-    http::{StatusCode, header::RETRY_AFTER},
+    extract::{DefaultBodyLimit, MatchedPath, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header::RETRY_AFTER},
     middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::get,
 };
 use futures_util::FutureExt as _;
+use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
+use tower_http::limit::RequestBodyLimitLayer;
 use url::Url;
 
 use cf_system_sdks::directory::{DirectoryClient, RegisterInstanceInfo, ServiceEndpoint};
-use toolkit_canonical_errors::CanonicalError;
-use toolkit_http_middleware::{RouteAuthPolicy, layer_route_auth};
+use toolkit_canonical_errors::{CanonicalError, resource_error};
+use toolkit_http_middleware::{RouteAuthPolicy, TenantPlane, layer_route_auth_with};
 use toolkit_security::{DynBearerAuthenticator, DynInternalAuthenticator};
+use toolkit_trace_context::{TRACEPARENT, parse_trace_id};
 
+use super::presence_manager::{PresenceManager, ReportedStateSource};
 use super::readiness::ReadinessState;
 use crate::api::canonical_error_middleware;
-use crate::api::operation_builder::OperationSpec;
+use crate::api::operation_builder::{OperationSpec, RouteTimeout};
 
 /// `Retry-After` (seconds) advertised while the gear is draining.
 const DRAIN_RETRY_AFTER_SECONDS: u64 = 5;
@@ -66,6 +74,243 @@ const STARTING_RETRY_AFTER_SECONDS: u64 = 1;
 // ---------------------------------------------------------------------------
 // Serve options
 // ---------------------------------------------------------------------------
+
+/// Default request body cap for published `OoP` gear routes (16 MiB, as the `api-gateway`).
+pub const DEFAULT_OOP_BODY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default time to produce a response on published `OoP` gear routes (30 s, as the `api-gateway`).
+pub const DEFAULT_OOP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Request body and response deadline policy for published `OoP` gear routes.
+///
+/// The policy is on by default with [`DEFAULT_OOP_BODY_LIMIT_BYTES`] and
+/// [`DEFAULT_OOP_REQUEST_TIMEOUT`]. Deserialization accepts a partial policy: a missing
+/// field takes its default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OopRequestLimits {
+    body_limit_bytes: usize,
+    #[serde(with = "toolkit_utils::humantime_serde")]
+    request_timeout: Duration,
+}
+
+impl Default for OopRequestLimits {
+    fn default() -> Self {
+        Self {
+            body_limit_bytes: DEFAULT_OOP_BODY_LIMIT_BYTES,
+            request_timeout: DEFAULT_OOP_REQUEST_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOopRequestLimits {
+    #[serde(default, deserialize_with = "present_usize")]
+    body_limit_bytes: Option<usize>,
+    #[serde(default, deserialize_with = "present_duration")]
+    request_timeout: Option<Duration>,
+}
+
+/// A key that is present must carry a value: `null` (an empty YAML value) is an error, only an
+/// absent key takes the default.
+fn present_usize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
+    usize::deserialize(d).map(Some)
+}
+
+fn present_duration<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    #[derive(Deserialize)]
+    struct Wrapper(#[serde(with = "toolkit_utils::humantime_serde")] Duration);
+    Wrapper::deserialize(d).map(|w| Some(w.0))
+}
+
+/// Deserializes `T` from a map only. A derived struct also accepts a sequence of its fields
+/// in order, so `[]` would silently mean the defaults and `[false]` would disable the limits.
+fn deserialize_map_only<'de, T, D>(d: D, expecting: &'static str) -> Result<T, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct MapOnly<T> {
+        expecting: &'static str,
+        target: std::marker::PhantomData<T>,
+    }
+
+    impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for MapOnly<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.expecting)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+
+    d.deserialize_map(MapOnly {
+        expecting,
+        target: std::marker::PhantomData,
+    })
+}
+
+impl<'de> Deserialize<'de> for OopRequestLimits {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw: RawOopRequestLimits = deserialize_map_only(
+            d,
+            "a map with optional `body_limit_bytes` and `request_timeout`",
+        )?;
+        Self::from_parts(raw.body_limit_bytes, raw.request_timeout)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Serde support for `oop_http.request_limits`, a `Option<OopRequestLimits>` where `None`
+/// means "disabled".
+///
+/// Accepted shapes: absent (the default policy), `{}` or a partial map (missing keys take
+/// their defaults), and `{enabled: false}` (no global body cap, no global deadline). A key
+/// that is present with a `null` value, and `null` or a sequence for the whole map, are
+/// rejected so such a value does not silently change the limits. `enabled: false` cannot be combined
+/// with limit fields.
+pub mod request_limits_config {
+    use super::{OopRequestLimits, deserialize_map_only, present_duration, present_usize};
+    use serde::de::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::time::Duration;
+
+    const EXPECTING: &str = "a map with optional `enabled`, `body_limit_bytes` and `request_timeout`; omit the key for the defaults or write `enabled: false` to disable the limits";
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Raw {
+        #[serde(default = "enabled")]
+        enabled: bool,
+        #[serde(default, deserialize_with = "present_usize")]
+        body_limit_bytes: Option<usize>,
+        #[serde(default, deserialize_with = "present_duration")]
+        request_timeout: Option<Duration>,
+    }
+
+    const fn enabled() -> bool {
+        true
+    }
+
+    #[derive(Serialize)]
+    struct Disabled {
+        enabled: bool,
+    }
+
+    /// The policy used when `request_limits` is not configured.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "serde `default = \"path\"` needs the field type"
+    )]
+    pub fn default_value() -> Option<OopRequestLimits> {
+        Some(OopRequestLimits::default())
+    }
+
+    /// Reads `request_limits`: `enabled: false` alone gives `None` (no limits);
+    /// otherwise the configured or default body and timeout limits.
+    ///
+    /// # Errors
+    /// Fails when `enabled: false` is combined with a limit, or a limit is invalid.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<OopRequestLimits>, D::Error> {
+        let raw: Raw = deserialize_map_only(deserializer, EXPECTING)?;
+        if !raw.enabled {
+            if raw.body_limit_bytes.is_some() || raw.request_timeout.is_some() {
+                return Err(D::Error::custom(
+                    "request_limits.enabled=false cannot be combined with body_limit_bytes or request_timeout",
+                ));
+            }
+            return Ok(None);
+        }
+        OopRequestLimits::from_parts(raw.body_limit_bytes, raw.request_timeout)
+            .map(Some)
+            .map_err(D::Error::custom)
+    }
+
+    /// Writes `request_limits` back in the form [`deserialize`] reads:
+    /// the limits, or `enabled: false` for `None`.
+    ///
+    /// # Errors
+    /// Returns the serializer's error.
+    #[expect(clippy::ref_option, reason = "serde `with` passes `&Option<T>`")]
+    pub fn serialize<S: Serializer>(
+        value: &Option<OopRequestLimits>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(limits) => limits.serialize(serializer),
+            None => Disabled { enabled: false }.serialize(serializer),
+        }
+    }
+}
+
+/// An invalid request limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum OopRequestLimitsError {
+    /// The body byte limit is zero.
+    #[error("body_limit_bytes must be positive")]
+    BodyLimitZero,
+    /// The response deadline is zero.
+    #[error("request_timeout must be positive")]
+    RequestTimeoutZero,
+}
+
+impl OopRequestLimits {
+    /// Create a policy with positive body bytes and a positive response deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OopRequestLimitsError::BodyLimitZero`] for a zero byte limit or
+    /// [`OopRequestLimitsError::RequestTimeoutZero`] for a zero timeout.
+    pub fn new(
+        body_limit_bytes: usize,
+        request_timeout: Duration,
+    ) -> Result<Self, OopRequestLimitsError> {
+        if body_limit_bytes == 0 {
+            return Err(OopRequestLimitsError::BodyLimitZero);
+        }
+        if request_timeout.is_zero() {
+            return Err(OopRequestLimitsError::RequestTimeoutZero);
+        }
+        Ok(Self {
+            body_limit_bytes,
+            request_timeout,
+        })
+    }
+
+    /// Create a policy from optional parts; a missing part takes its default
+    /// ([`DEFAULT_OOP_BODY_LIMIT_BYTES`], [`DEFAULT_OOP_REQUEST_TIMEOUT`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::new`], for a zero part.
+    pub fn from_parts(
+        body_limit_bytes: Option<usize>,
+        request_timeout: Option<Duration>,
+    ) -> Result<Self, OopRequestLimitsError> {
+        Self::new(
+            body_limit_bytes.unwrap_or(DEFAULT_OOP_BODY_LIMIT_BYTES),
+            request_timeout.unwrap_or(DEFAULT_OOP_REQUEST_TIMEOUT),
+        )
+    }
+
+    /// Maximum number of request body bytes.
+    #[must_use]
+    pub const fn body_limit_bytes(&self) -> usize {
+        self.body_limit_bytes
+    }
+
+    /// Default time to produce a response. A registered operation may replace or
+    /// disable this deadline. Response streams continue independently.
+    #[must_use]
+    pub const fn request_timeout(&self) -> Duration {
+        self.request_timeout
+    }
+}
 
 /// Configuration and collaborators for the `OoP` HTTP runtime, assembled by the
 /// bootstrap layer and consumed by `HostRuntime`'s `OoP` serving path.
@@ -95,20 +340,25 @@ pub struct OopServeOptions {
     pub advertise_uri: String,
     /// Address the main HTTP server binds to (gear routes + probes).
     pub listen_addr: std::net::SocketAddr,
+    /// A pre-bound listener avoids a port race. Keep the requested `listen_addr`
+    /// for the `advertise_uri` rewrite, then use the listener's actual address.
+    pub listener: Option<std::net::TcpListener>,
     /// Optional separate address for probe endpoints (sidecar port). When set,
     /// probes are served here *and* on the main listener.
     pub probe_bind_addr: Option<std::net::SocketAddr>,
     /// Maximum time to wait for in-flight requests to drain on shutdown.
     pub drain_timeout: Duration,
-    /// Interval between `DirectoryService` heartbeats. The single presence task
-    /// ([`presence_loop`](super::oop_registration)) sends a heartbeat every
-    /// interval to keep the instance `Healthy`/routable and avoid
-    /// heartbeat-timeout eviction. The presence loop clamps this to a 1s minimum.
+    /// Fallback heartbeat interval, used only when the directory grants no lease
+    /// TTL (an older directory). Otherwise the [`PresenceManager`] renews at
+    /// `lease_ttl / 3`. Clamped to a 1s minimum so it can't hot-loop.
     pub heartbeat_interval: Duration,
     /// Per-check timeout for readiness healthchecks (`/readyz`). A gear's
     /// [`Healthcheck`](crate::healthcheck::Healthcheck) that exceeds this is
     /// reported `Unhealthy`. Mirrors the `api-gateway` `healthcheck_timeout_ms`.
     pub healthcheck_timeout: Duration,
+    /// Body and response deadline policy for published gear routes. `Some` by default
+    /// ([`OopRequestLimits::default`]); `None` removes the body cap and the global deadline; per-route deadlines still apply.
+    pub request_limits: Option<OopRequestLimits>,
     /// Directory client used for self-registration and dependency resolution.
     pub directory: Arc<dyn DirectoryClient>,
     /// Tenant-plane authenticator; when `Some`, `security_context_middleware`
@@ -117,6 +367,10 @@ pub struct OopServeOptions {
     /// Platform-plane authenticator; when `Some`, `internal_auth_middleware` is
     /// installed on gear routes (runs before the tenant plane).
     pub internal_authenticator: Option<DynInternalAuthenticator>,
+    /// Development only (`oop_http.auth_disabled`): without a tenant authenticator,
+    /// non-platform routes run with the default tenant `SecurityContext` instead of
+    /// being refused. Platform routes still require a validated platform caller.
+    pub auth_disabled: bool,
     /// Stable addressing labels (k8s `matchLabels` style) advertised with this
     /// instance's directory registration for label-based selection.
     pub labels: BTreeMap<String, String>,
@@ -126,8 +380,8 @@ impl OopServeOptions {
     /// Create `OopServeOptions` with the fields that have no meaningful default;
     /// every optional field defaults to the bootstrap config layer's own default
     /// (`drain_timeout` 30s, `heartbeat_interval` 5s, `healthcheck_timeout`
-    /// 500ms, no probe sidecar port, no authenticators, no labels). Layer the
-    /// rest on with the `with_*` builders.
+    /// 500ms, request limits 16 MiB / 30 s). Change request limits, add a probe sidecar, authenticators, and labels
+    /// with the `with_*` builders.
     #[must_use]
     pub fn new(
         gear_name: String,
@@ -142,14 +396,44 @@ impl OopServeOptions {
             version: None,
             advertise_uri,
             listen_addr,
+            listener: None,
             probe_bind_addr: None,
             drain_timeout: Duration::from_secs(30),
             heartbeat_interval: Duration::from_secs(5),
             healthcheck_timeout: Duration::from_millis(500),
+            request_limits: Some(OopRequestLimits::default()),
             directory,
             bearer_authenticator: None,
             internal_authenticator: None,
+            auth_disabled: false,
             labels: BTreeMap::new(),
+        }
+    }
+
+    /// Serve on a pre-bound socket. As with a host-bound socket, rewrite
+    /// `advertise_uri` to the actual port only if its port matches the requested
+    /// one (including `0`).
+    #[must_use]
+    pub fn with_listener(mut self, listener: std::net::TcpListener) -> Self {
+        self.listener = Some(listener);
+        self
+    }
+
+    /// Development only: see [`Self::auth_disabled`].
+    #[must_use]
+    pub fn with_auth_disabled(mut self, auth_disabled: bool) -> Self {
+        self.auth_disabled = auth_disabled;
+        self
+    }
+
+    /// The listener's tenant plane: the bearer authenticator when one is installed, else
+    /// [`TenantPlane::Disabled`] under `auth_disabled`, else [`TenantPlane::Absent`].
+    #[must_use]
+    pub fn tenant_plane(&self) -> TenantPlane {
+        match (&self.bearer_authenticator, self.auth_disabled) {
+            (Some(bearer), _) => TenantPlane::Authenticator(bearer.clone()),
+            (None, true) => TenantPlane::Disabled,
+            (None, false) => TenantPlane::Absent,
         }
     }
 
@@ -188,6 +472,25 @@ impl OopServeOptions {
         self
     }
 
+    /// Replace the default request limits (16 MiB body, 30 s deadline) on published gear routes.
+    #[must_use]
+    pub fn with_request_limits(mut self, limits: OopRequestLimits) -> Self {
+        self.request_limits = Some(limits);
+        self
+    }
+
+    /// Remove the request body cap (including Axum's 2 MiB extractor default) and the global
+    /// response deadline on published gear routes. A deadline an operation declares with
+    /// `request_timeout(..)` still applies to that route.
+    ///
+    /// To lift the deadline for one slow route, declare `.request_timeout(..)` or
+    /// `.no_request_timeout()` on its operation instead: the body cap then stays in force.
+    #[must_use]
+    pub fn without_request_limits(mut self) -> Self {
+        self.request_limits = None;
+        self
+    }
+
     /// Install the tenant-plane authenticator (`security_context_middleware`).
     #[must_use]
     pub fn with_bearer_authenticator(mut self, auth: Option<DynBearerAuthenticator>) -> Self {
@@ -218,10 +521,12 @@ impl std::fmt::Debug for OopServeOptions {
             .field("version", &self.version)
             .field("advertise_uri", &self.advertise_uri)
             .field("listen_addr", &self.listen_addr)
+            .field("listener", &self.listener.is_some())
             .field("probe_bind_addr", &self.probe_bind_addr)
             .field("drain_timeout", &self.drain_timeout)
             .field("heartbeat_interval", &self.heartbeat_interval)
             .field("healthcheck_timeout", &self.healthcheck_timeout)
+            .field("request_limits", &self.request_limits)
             .field("bearer_authenticator", &self.bearer_authenticator.is_some())
             .field(
                 "internal_authenticator",
@@ -469,93 +774,208 @@ fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
 // Router assembly
 // ---------------------------------------------------------------------------
 
-/// Derive the listener policy from [`OperationSpec::auth`].
-pub(super) fn route_auth_policy<S>(specs: impl IntoIterator<Item = S>) -> RouteAuthPolicy
-where
-    S: std::ops::Deref<Target = OperationSpec>,
-{
-    specs
-        .into_iter()
-        .map(|spec| (spec.method.clone(), spec.path.clone(), spec.auth))
-        .collect()
+/// Before the application group started, serve only platform-plane and
+/// anonymous routes: a tenant-plane route (and an unknown path) replies `503`
+/// rather than run without a tenant authenticator.
+async fn bootstrap_plane_gate(
+    State(policy): State<Arc<RouteAuthPolicy>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let auth = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .and_then(|path| policy.resolve(request.method(), path.as_str()));
+    match auth {
+        Some(toolkit_security::RouteAuth::Platform | toolkit_security::RouteAuth::Anonymous) => {
+            next.run(request).await
+        }
+        _ => CanonicalError::service_unavailable()
+            .with_retry_after_seconds(STARTING_RETRY_AFTER_SECONDS)
+            .with_detail("tenant-plane routes are served once the application group has started")
+            .create()
+            .into_response(),
+    }
 }
 
-/// Layer policy, auth, drain guard and canonical errors. Probes stay on
-/// [`build_outer_router`] so they remain available during startup and drain.
+type RouteTimeouts = HashMap<Method, HashMap<String, RouteTimeout>>;
+
+/// Operation policies for one publication of the gear router.
+#[derive(Debug, Default)]
+pub(super) struct OopRoutePolicy {
+    auth: RouteAuthPolicy,
+    timeouts: RouteTimeouts,
+}
+
+impl OopRoutePolicy {
+    pub(super) fn from_specs<S>(specs: impl IntoIterator<Item = S>) -> Self
+    where
+        S: std::ops::Deref<Target = OperationSpec>,
+    {
+        let mut policy = Self::default();
+        for spec in specs {
+            policy
+                .auth
+                .insert(spec.method.clone(), spec.path.clone(), spec.auth);
+            if spec.request_timeout != RouteTimeout::Inherit {
+                policy
+                    .timeouts
+                    .entry(spec.method.clone())
+                    .or_default()
+                    .insert(spec.path.clone(), spec.request_timeout);
+            }
+            if let Some(bytes) = spec.max_request_body {
+                tracing::warn!(
+                    method = %spec.method,
+                    path = %spec.path,
+                    declared_bytes = bytes,
+                    "route body limit is not applied out of process; only oop_http.request_limits, if configured, limits the body"
+                );
+            }
+        }
+        policy
+    }
+}
+
+/// Probes stay on [`build_outer_router`] so they remain available during startup and drain.
 fn layer_gear_router(
     gear_router: Router,
-    route_auth: RouteAuthPolicy,
+    policy: OopRoutePolicy,
+    tenant_plane: TenantPlane,
     drain_guard: DrainGuard,
     options: &OopServeOptions,
 ) -> Router {
-    // Policy, both auth planes (each only when injected) and the platform gate, in the
-    // order `cpt-cf-adr-two-plane-auth` requires. A missing internal authenticator fails
-    // closed for platform routes only; without a tenant authenticator, tenant routes are
-    // served without bearer validation (the bearer authenticator is optional, see
-    // `resolve_bearer_authenticator`).
-    let mut gear = layer_route_auth(
+    // Policy, both auth planes and the platform gate, in the order
+    // `cpt-cf-adr-two-plane-auth` requires. Both planes fail closed: platform routes
+    // without an internal authenticator, tenant and unlisted routes without a bearer
+    // authenticator (unless `auth_disabled`). `check_route_auth` refuses to start
+    // before that can happen for a declared tenant operation.
+    let gear = layer_route_auth_with(
         gear_router,
-        route_auth,
-        options.bearer_authenticator.clone(),
+        policy.auth,
+        tenant_plane,
         options.internal_authenticator.clone(),
     );
-
-    // Drain guard sits just inside the canonical-error layer: it rejects new
-    // requests while draining and tracks the in-flight count (catching handler
-    // panics so the counter can never leak and stall the drain).
-    gear = gear.layer(from_fn_with_state(drain_guard, drain_guard_middleware));
-
-    // Canonical-error middleware post-processes every gear/auth response into
-    // `problem+json` with `trace_id` / `instance` filled — matching the
-    // in-process (`api-gateway`) path.
-    gear = gear.layer(from_fn(canonical_error_middleware));
-
-    // Trace-context layer is the *outermost* gear layer so its `http_request`
-    // span is active for every inner layer, including the canonical-error layer
-    // that resolves the wire `trace_id` and emits the log line.
-    gear.layer(from_fn(trace_context_middleware))
+    layer_serving(gear, drain_guard, options, policy.timeouts)
 }
 
-/// Run every gear request inside an `http_request` span that continues the
-/// caller's W3C trace when the inbound `traceparent` carries one.
-///
-/// Without this an `OoP` gear's request span is a fresh root, so the canonical-
-/// error layer would put the caller's inbound trace id on the wire while the
-/// gear's own log lines carried a different, freshly-minted one. Seeding the
-/// parent makes the span's trace id equal the inbound one, so the wire
-/// `trace_id` and the log-correlation splice agree. (`api-gateway` does the same
-/// in-process via its own `TraceLayer`.)
+/// Assemble the gear ingress layers shared by early and final route publication.
+fn layer_serving(
+    gear: Router,
+    drain_guard: DrainGuard,
+    options: &OopServeOptions,
+    timeouts: RouteTimeouts,
+) -> Router {
+    let drain = from_fn_with_state(drain_guard, drain_guard_middleware);
+    let default_timeout = options.request_limits.map(|l| l.request_timeout());
+    let gear = match options.request_limits {
+        Some(limits) => {
+            let body_limit = limits.body_limit_bytes();
+            // Both layers use the same cap so the policy can raise Axum's extractor default.
+            gear.layer(DefaultBodyLimit::max(body_limit))
+                .layer(RequestBodyLimitLayer::new(body_limit))
+        }
+        None => gear.layer(DefaultBodyLimit::disable()),
+    };
+    let gear = gear.layer(drain);
+    // Disabled limits still honour deadlines that operations declare themselves.
+    let gear = if default_timeout.is_some() || !timeouts.is_empty() {
+        let deadlines = Arc::new(RequestDeadlines {
+            default: default_timeout,
+            timeouts,
+        });
+        gear.layer(from_fn_with_state(deadlines, RequestDeadlines::apply))
+    } else {
+        gear
+    };
+
+    // Canonical errors use the outer request span to fill the wire trace ID.
+    gear.layer(from_fn(canonical_error_middleware))
+        .layer(from_fn(trace_context_middleware))
+}
+
+#[resource_error(gts_id!("cf.core.http.request.v1~"))]
+struct RequestDeadlineError;
+
+struct RequestDeadlines {
+    default: Option<Duration>,
+    timeouts: RouteTimeouts,
+}
+
+impl RequestDeadlines {
+    fn resolve(&self, request: &Request) -> Option<Duration> {
+        let declared = request
+            .extensions()
+            .get::<MatchedPath>()
+            .and_then(|path| self.timeouts.get(request.method())?.get(path.as_str()));
+        match declared {
+            Some(RouteTimeout::Custom(timeout)) => Some(*timeout),
+            Some(RouteTimeout::Disabled) => None,
+            Some(RouteTimeout::Inherit) | None => self.default,
+        }
+    }
+
+    async fn apply(State(deadlines): State<Arc<Self>>, request: Request, next: Next) -> Response {
+        let Some(timeout) = deadlines.resolve(&request) else {
+            return next.run(request).await;
+        };
+        // Expiry drops the request future and releases its drain guard.
+        match tokio::time::timeout(timeout, next.run(request)).await {
+            Ok(response) => response,
+            Err(_) => RequestDeadlineError::deadline_exceeded(format!(
+                "Request exceeded {timeout:?} timeout"
+            ))
+            .create()
+            .into_response(),
+        }
+    }
+}
+
+tokio::task_local! {
+    static INBOUND_TRACEPARENT: Option<HeaderValue>;
+}
+
+/// Forward the current `OoP` request's single valid inbound `traceparent`
+/// when the outbound headers lack a parent from the active span or caller.
+pub fn inject_inbound_traceparent(headers: &mut HeaderMap) {
+    if !headers.contains_key(TRACEPARENT)
+        && let Ok(Some(parent)) = INBOUND_TRACEPARENT.try_with(Clone::clone)
+    {
+        headers.insert(TRACEPARENT, parent);
+    }
+}
+
+/// Scope the caller's correlation headers to the gear request. Its span
+/// records the wire trace ID even when no tracing provider is installed.
 async fn trace_context_middleware(req: Request, next: Next) -> Response {
     use tracing::Instrument as _;
     use tracing::field::Empty;
 
-    // Record the gateway-supplied `x-request-id` (forwarded to this gear, absent
-    // when the gear is reached without the gateway) and the wire `trace_id` /
-    // `parent.trace_id` on the span, so an OoP gear's log lines join to the
-    // gateway access log and the wire trace even with the text console format,
-    // without OTel, or with the log-correlation splice off. The id is the
-    // gateway's; this gear does not mint one.
-    let request_id = req
-        .headers()
-        .get("x-request-id")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("n/a");
+    let mut parents = req.headers().get_all(TRACEPARENT).iter();
+    let inbound = parents
+        .next()
+        .filter(|value| {
+            parents.next().is_none()
+                && value.len() == 55
+                && value.to_str().ok().and_then(parse_trace_id).is_some()
+        })
+        .cloned();
+    let request_id = toolkit_trace_context::extract_request_id(req.headers());
 
     let span = tracing::info_span!(
         "http_request",
         method = %req.method(),
         uri = %req.uri().path(),
-        request_id = %request_id,
+        request_id = %request_id.as_deref().unwrap_or("n/a"),
         trace_id = Empty,
         parent.trace_id = Empty,
     );
 
-    // Seed the span's parent from the inbound W3C trace context and record
-    // `trace_id` / `parent.trace_id`. Shared with the api-gateway via
-    // `toolkit_trace_context`; without `otel` it records the ids from the header.
     toolkit_trace_context::set_parent_from_headers(&span, req.headers());
 
-    next.run(req).instrument(span).await
+    let request =
+        toolkit_trace_context::with_request_id(request_id, next.run(req).instrument(span));
+    INBOUND_TRACEPARENT.scope(inbound, request).await
 }
 
 // ---------------------------------------------------------------------------
@@ -659,7 +1079,50 @@ pub(super) struct OopHttpServer {
     options: OopServeOptions,
     cancel: CancellationToken,
     registration_task: Option<tokio::task::JoinHandle<()>>,
-    serve: tokio::task::JoinHandle<anyhow::Result<()>>,
+    /// The `OpenAPI` document `registration_task` registers, and the channel
+    /// replacing its registration info.
+    presence_openapi: Option<Arc<str>>,
+    presence_updates: Option<tokio::sync::watch::Sender<RegisterInstanceInfo>>,
+    /// Writer tasks for co-hosted provider gears other than
+    /// `options.gear_name`; each registers its record through the presence
+    /// manager, which renews and (on [`join`](Self::join)) deregisters it.
+    provider_writers: Vec<(String, tokio::task::JoinHandle<()>)>,
+    /// Per-process presence manager: owns lease renewal, the
+    /// `Draining` drain signal and deregistration for every record the writer
+    /// tasks register. Created eagerly in [`start`](Self::start) and published in
+    /// the `ClientHub` by the caller, so co-hosted registrars renew through it.
+    presence: Arc<PresenceManager>,
+    /// Drives the manager's renewal loop. **Independent of the root `cancel`**
+    /// so the manager keeps renewing — and reporting `Draining` — for the whole
+    /// drain window. [`join`](Self::join) stops it *just before* the final
+    /// deregistration (drain step 4) so an in-flight renewal cannot re-register
+    /// a record after it is removed; `Drop` aborts it.
+    presence_cancel: CancellationToken,
+    presence_run: Option<tokio::task::JoinHandle<()>>,
+    /// Taken by [`join`](Self::join); aborted by `Drop` otherwise.
+    serve: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+}
+
+/// Dropped without [`join`](OopHttpServer::join) — the lifecycle future was
+/// dropped — the server closes its listeners and presence instead of
+/// outliving the runtime.
+impl Drop for OopHttpServer {
+    fn drop(&mut self) {
+        if let Some(task) = self.registration_task.take() {
+            task.abort();
+        }
+        for (_, task) in self.provider_writers.drain(..) {
+            task.abort();
+        }
+        // Stop the manager's renewal loop (its own token, not the root's).
+        self.presence_cancel.cancel();
+        if let Some(task) = self.presence_run.take() {
+            task.abort();
+        }
+        if let Some(serve) = self.serve.take() {
+            serve.abort();
+        }
+    }
 }
 
 impl OopHttpServer {
@@ -677,7 +1140,13 @@ impl OopHttpServer {
         let drain_guard = DrainGuard::new(Arc::clone(&readiness));
         let mut options = options;
 
-        let listener = tokio::net::TcpListener::bind(options.listen_addr).await?;
+        let listener = match options.listener.take() {
+            Some(listener) => {
+                listener.set_nonblocking(true)?;
+                tokio::net::TcpListener::from_std(listener)?
+            }
+            None => tokio::net::TcpListener::bind(options.listen_addr).await?,
+        };
         let bound = listener.local_addr()?;
         let configured_port = options.listen_addr.port();
         if bound.port() != configured_port {
@@ -729,6 +1198,49 @@ impl OopHttpServer {
             cancel.clone(),
         ));
 
+        // The per-process presence manager is created eagerly, not on the first
+        // `start_presence`: co-hosted registrars (grpc-hub, event-broker) register
+        // during the startup phases — before any root gear's routes attach — and
+        // must resolve the same manager so their records are renewed too. The
+        // caller publishes it in the `ClientHub` (see
+        // `HostRuntime::run_oop_serving`). Its reported state comes from the gear's
+        // *full* readiness (startup, deps, healthchecks, drain — ADR-0005), so a
+        // gear failing its readiness check advertises `Starting`, not `Serving`.
+        let presence_cancel = CancellationToken::new();
+        let presence = PresenceManager::new(
+            Arc::clone(&options.directory),
+            ReportedStateSource::Readiness(Arc::clone(&readiness)),
+            options.heartbeat_interval,
+        );
+        // The renewal loop runs on `presence_cancel` (independent of the root
+        // `cancel`) so it keeps renewing and reporting `Draining` through the
+        // whole drain window; `join` stops it just before the final deregister,
+        // `Drop` aborts it.
+        let presence_run = tokio::spawn(Arc::clone(&presence).run(presence_cancel.clone()));
+        // Push an immediate `Draining` heartbeat the moment shutdown begins,
+        // rather than waiting for the next renewal tick. Also exits on
+        // `presence_cancel` so it never outlives the manager.
+        {
+            let drain_pm = Arc::clone(&presence);
+            let drain_readiness = Arc::clone(&readiness);
+            let root = cancel.clone();
+            let stop = presence_cancel.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = root.cancelled() => {
+                        // Flip readiness to `Draining` *before* waking the
+                        // manager so the immediate renewal reports `Draining`,
+                        // not a stale `Serving`. The serve loop also flips it on
+                        // cancel; doing it here too (idempotent) removes the race
+                        // where this wake wins first.
+                        drain_readiness.set_draining(true);
+                        drain_pm.begin_drain();
+                    }
+                    () = stop.cancelled() => {}
+                }
+            });
+        }
+
         Ok(Self {
             readiness,
             late,
@@ -736,7 +1248,13 @@ impl OopHttpServer {
             options,
             cancel,
             registration_task: None,
-            serve,
+            presence_openapi: None,
+            presence_updates: None,
+            provider_writers: Vec::new(),
+            presence,
+            presence_cancel,
+            presence_run: Some(presence_run),
+            serve: Some(serve),
         })
     }
 
@@ -765,55 +1283,187 @@ impl OopHttpServer {
                 "tenant-plane authenticator installed (security_context_middleware enabled)"
             );
         } else {
-            tracing::warn!(
+            tracing::info!(
                 gear = %self.options.gear_name,
-                "no tenant-plane authenticator registered in ClientHub; tenant plane not installed"
+                "no tenant-plane authenticator registered in ClientHub"
             );
         }
     }
 
-    /// Atomically publish the composed gear routes (with auth policy) and their
-    /// `OpenAPI` document, then start background directory presence.
+    /// Refuse to serve tenant operations without a bearer authenticator (unless
+    /// `auth_disabled`): a startup error names the cause instead of a listener that
+    /// refuses every tenant request. Without one, a route the policy does not list is
+    /// refused too, which only a warning can flag: the router cannot list its routes.
+    /// Platform operations without an internal authenticator only warn (when layered):
+    /// the platform gate already refuses each request, and a linked gear's platform route
+    /// nobody calls must not stop the process.
     ///
-    /// Presence (registration + heartbeat + self-heal) starts only once the gear
-    /// can serve requests, so discovery never advertises a not-yet-serving instance.
-    /// Dependency resolution runs in the proxy-wiring phase before serving.
+    /// # Errors
+    /// When tenant operations are declared and no tenant authenticator is available.
+    pub(super) fn check_route_auth(&self, route_auth: &RouteAuthPolicy) -> anyhow::Result<()> {
+        if !matches!(self.options.tenant_plane(), TenantPlane::Absent) {
+            return Ok(());
+        }
+        let gear = &self.options.gear_name;
+        let tenant = route_auth.tenant_routes();
+        if !tenant.is_empty() {
+            anyhow::bail!(
+                "gear '{gear}' serves tenant operations but no tenant authenticator is \
+                 available (link authn-resolver, or set oop_http.auth_disabled for \
+                 development): {tenant:?}"
+            );
+        }
+        tracing::warn!(
+            gear = %gear,
+            reason = "TENANT_AUTH_NOT_CONFIGURED",
+            "no tenant authenticator on this listener: a route not declared through \
+             OperationBuilder is refused with 401 (link authn-resolver, or set \
+             oop_http.auth_disabled for development)"
+        );
+        Ok(())
+    }
+
+    /// Serve system platform-plane and anonymous routes before application startup;
+    /// tenant routes and unknown paths return `503` until tenant auth is installed.
+    /// Does not mark startup complete or advertise; see [`start_presence`](Self::start_presence).
+    pub(super) fn publish_bootstrap_routes(
+        &mut self,
+        gear_router: Router,
+        openapi_json: String,
+        policy: OopRoutePolicy,
+    ) {
+        // The outer gate blocks tenant calls. Keep anonymous contexts anonymous,
+        // even with `auth_disabled`; install tenant auth with the final routes.
+        let authenticated = layer_route_auth_with(
+            gear_router,
+            policy.auth.clone(),
+            TenantPlane::Absent,
+            self.options.internal_authenticator.clone(),
+        );
+        let gated = authenticated.layer(from_fn_with_state(
+            Arc::new(policy.auth),
+            bootstrap_plane_gate,
+        ));
+        let layered = layer_serving(
+            gated,
+            self.drain_guard.clone(),
+            &self.options,
+            policy.timeouts,
+        );
+        self.late.publish(layered, Arc::from(openapi_json));
+        tracing::info!(
+            gear = %self.options.gear_name,
+            "OoP system routes attached (platform plane only)"
+        );
+    }
+
+    /// Atomically publish the composed gear routes with their listener policy and
+    /// `OpenAPI` document on the bound listener, replacing the bootstrap
+    /// routes, and mark startup complete.
+    ///
+    /// Dependency resolution runs in the proxy-wiring phase before serving;
+    /// directory presence is started separately by
+    /// [`start_presence`](Self::start_presence).
+    ///
+    /// # Errors
+    /// When the route policy fails [`Self::check_route_auth`]; nothing is published.
     pub(super) fn attach(
         &mut self,
         gear_router: Router,
         openapi_json: String,
-        route_auth: RouteAuthPolicy,
-    ) {
-        let openapi_arc: Arc<str> = Arc::from(openapi_json);
+        policy: OopRoutePolicy,
+    ) -> anyhow::Result<()> {
+        // A declared operation whose plane has no validator would refuse every request;
+        // stop here, before serving, and say why.
+        self.check_route_auth(&policy.auth)?;
         let layered = layer_gear_router(
             gear_router,
-            route_auth,
+            policy,
+            self.options.tenant_plane(),
             self.drain_guard.clone(),
             &self.options,
         );
-        self.late.publish(layered, Arc::clone(&openapi_arc));
+        self.late.publish(layered, Arc::from(openapi_json));
         self.readiness.mark_startup_complete();
         tracing::info!(gear = %self.options.gear_name, "OoP gear routes attached (now serving)");
+        Ok(())
+    }
 
-        // Single directory-presence task: registration + heartbeat + self-heal.
-        // Dependency resolution is handled by the proxy-wiring phase (typed
-        // `#[toolkit::consumes]` clients), which runs before serving.
+    /// The per-process presence manager (created in [`start`](Self::start)).
+    ///
+    /// Published in the `ClientHub` by the caller so co-hosted registrars renew
+    /// through the same manager.
+    pub(super) fn presence_manager(&self) -> Arc<PresenceManager> {
+        Arc::clone(&self.presence)
+    }
+
+    /// Register directory presence with the current `OpenAPI` document; the
+    /// presence manager then owns the record's lease renewal, the `Draining`
+    /// drain signal and deregistration. Later calls register a changed document
+    /// without interrupting renewal, so gateway discovery sees the newly served
+    /// routes. An unchanged document is a no-op.
+    pub(super) fn start_presence(&mut self) {
+        let openapi = self.late.openapi();
+        if let Some(updates) = &self.presence_updates {
+            if self.presence_openapi != openapi {
+                updates.send_replace(self.registration_info(openapi.as_ref()));
+                self.presence_openapi = openapi;
+            }
+            return;
+        }
+        let registration_info = self.registration_info(openapi.as_ref());
+        self.presence_openapi = openapi;
+        let (updates, presence_rx) = tokio::sync::watch::channel(registration_info);
+        self.presence_updates = Some(updates);
+        let manager = self.presence_manager();
+        let cancel = self.cancel.clone();
+        self.registration_task = Some(tokio::spawn(async move {
+            super::oop_registration::presence_loop_with_updates(manager, presence_rx, cancel).await;
+        }));
+    }
+
+    /// The advertised gear's registration, with `openapi`.
+    fn registration_info(&self, openapi: Option<&Arc<str>>) -> RegisterInstanceInfo {
         let mut registration_info = RegisterInstanceInfo::new(
             self.options.gear_name.clone(),
             self.options.instance_id.clone(),
         )
         .with_rest_endpoint(ServiceEndpoint::new(self.options.advertise_uri.clone()))
-        .with_openapi_spec(openapi_arc.to_string())
         .with_labels(self.options.labels.clone());
+        if let Some(openapi) = openapi {
+            // The directory stores only the hash; the edge fetches the document
+            // from this worker's `/.well-known/openapi.json` and verifies it
+            // against the hash (ADR-0011). Send the hash, not the ~1 MiB body.
+            registration_info = registration_info
+                .with_openapi_spec_hash(crate::directory::openapi_spec_hash(openapi.as_bytes()));
+        }
         if let Some(version) = self.options.version.clone() {
             registration_info = registration_info.with_version(version);
         }
-        self.registration_task = Some(tokio::spawn(super::oop_registration::presence_loop(
-            Arc::clone(&self.options.directory),
-            registration_info,
-            self.options.heartbeat_interval,
-            self.cancel.clone(),
-        )));
+        registration_info
+    }
+
+    /// Advertise a co-hosted provider at this listener's URL and instance id,
+    /// even while the root starts. The record registers (with backoff) and is
+    /// then renewed and deregistered by the shared presence manager.
+    pub(super) fn start_provider_presence(&mut self, gear: String) {
+        if gear == self.options.gear_name
+            || self.provider_writers.iter().any(|(name, _)| *name == gear)
+        {
+            return;
+        }
+        let mut info = RegisterInstanceInfo::new(gear.clone(), self.options.instance_id.clone())
+            .with_rest_endpoint(ServiceEndpoint::new(self.options.advertise_uri.clone()))
+            .with_labels(self.options.labels.clone());
+        if let Some(version) = self.options.version.clone() {
+            info = info.with_version(version);
+        }
+        let manager = self.presence_manager();
+        let cancel = self.cancel.clone();
+        let task = tokio::spawn(async move {
+            super::oop_registration::presence_loop(manager, info, cancel).await;
+        });
+        self.provider_writers.push((gear, task));
     }
 
     /// Wait for the server to drain on shutdown, then deregister from
@@ -823,28 +1473,36 @@ impl OopHttpServer {
     /// # Errors
     /// Propagates a serve error; deregistration failures are logged only.
     pub(super) async fn join(mut self) -> anyhow::Result<()> {
-        let serve_result = match self.serve.await {
+        // Awaited in place: if this future is dropped, `Drop` still aborts it.
+        let Some(serve) = self.serve.as_mut() else {
+            anyhow::bail!("OoP serve task already joined");
+        };
+        let serve_result = match serve.await {
             Ok(r) => r,
             Err(e) => Err(anyhow::anyhow!("OoP serve task join error: {e}")),
         };
+        self.serve = None;
 
+        // The writer tasks stop; through the drain window above the presence
+        // manager kept renewing and reporting `Draining`. Stop and join the
+        // renewal loop *before* deregistering (drain step 4) so a renewal pass
+        // in flight cannot re-register a record after `deregister_all` removes
+        // it. The drain window has already elapsed (the serve task above drained
+        // in-flight requests), so stopping renewal here does not cut it short.
         if let Some(task) = self.registration_task.take() {
             task.abort();
         }
-        if let Err(e) = self
-            .options
-            .directory
-            .deregister_instance(&self.options.gear_name, &self.options.instance_id)
-            .await
-        {
-            tracing::warn!(
-                gear = %self.options.gear_name,
-                error = %e,
-                "deregistration from DirectoryService failed on shutdown"
-            );
-        } else {
-            tracing::info!(gear = %self.options.gear_name, "deregistered from DirectoryService");
+        for (_, task) in std::mem::take(&mut self.provider_writers) {
+            task.abort();
         }
+        self.presence_cancel.cancel();
+        if let Some(task) = self.presence_run.take()
+            && let Err(e) = task.await
+        {
+            tracing::warn!(error = %e, "presence manager renewal task join error");
+        }
+        self.presence.deregister_all().await;
+        tracing::info!(gear = %self.options.gear_name, "deregistered from DirectoryService");
 
         serve_result
     }

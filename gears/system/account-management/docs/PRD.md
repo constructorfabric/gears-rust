@@ -158,7 +158,7 @@ The platform needs a tenant model with unlimited hierarchy depth (configurable a
 | Client Credentials | OAuth 2.0 grant in which a confidential client authenticates with its client identifier and secret. The only grant a service account supports. |
 | One-Time Disclosure | Exposure of a plaintext client secret through the service-account provision and rotate-secret responses only. No read-back path exists; recovery from a lost secret is a rotation. |
 | Ambiguous Outcome | An IdP contract failure category in which the provider may have retained state, so the operation cannot be reported as either a success or a safely retryable failure. The caller reconciles by matching the name it submitted in the tenant's listing. |
-| User Group | A [Resource Group](../../resource-group/docs/PRD.md) entity with a Resource Group type configured for user membership (`allowed_memberships` includes the user resource type). AM delegates group hierarchy, membership management, and cycle detection to the Resource Group gear. |
+| User Group | A [Resource Group](../../resource-group/docs/PRD.md) entity with a Resource Group type configured for user membership (its bound membership schema admits AM's user resource type). AM delegates group hierarchy, membership management, and cycle detection to the Resource Group gear. |
 | Tenant Metadata Schema | A GTS-registered schema that defines a category of extensible tenant data (e.g., branding, contacts), its validation rules, and its `inheritance_policy` trait; identified by its chained `schema_id`. |
 | Inheritance Policy | The `inheritance_policy` trait on a tenant metadata schema, controlling parent-to-child propagation: `override_only` (default; each tenant sets its own value, no inheritance) or `inherit` (child inherits parent value unless overridden). |
 
@@ -294,6 +294,7 @@ AM coordinates user lifecycle operations but **does not own user identity data**
 - Managed tenant model: parent eligible for delegated child administration with no barrier, subject to platform authorization policy (p1).
 - Self-managed tenant model: strict isolation via barrier; metadata inheritance stops at self-managed boundaries (p1).
 - Tenant CRUD operations: create, read, update, soft-delete with configurable retention (p1).
+- Tenant erasure: erase a soft-deleted tenant's name under its account's deletion and tell the gears that keep a copy of it (p1).
 - IdP user operations contract: pluggable contract for user provisioning, update, deprovisioning, and query (p1).
 - Service accounts: tenant-scoped machine identities over the same pluggable IdP contract — provision, list, rotate-secret, revoke — with one-time secret disclosure and four independently grantable permissions on a resource type distinct from `User` (p1).
 - User groups management (via Resource Group): create groups, manage membership, nested groups with cycle detection delegated to Resource Group (p1).
@@ -429,9 +430,19 @@ The system **MUST** allow an administrator to change a tenant's status between `
 
 **Actors**: `cpt-cf-account-management-actor-tenant-admin`, `cpt-cf-account-management-actor-platform-admin`
 
-The system **MUST** allow deletion of a **non-root** tenant only when it has no non-deleted child tenants and no remaining tenant-owned resource associations in the Resource Group ownership graph, transitioning the tenant to `deleted` status (soft delete). Attempts to delete the root tenant **MUST** be rejected as `InvalidArgument` (HTTP 400) with `reason=ROOT_TENANT_CANNOT_DELETE`. If non-deleted children exist, deletion **MUST** be rejected as `FailedPrecondition` (HTTP 400) with `reason=TENANT_HAS_CHILDREN`. If resource associations remain under the tenant's ownership scope, deletion **MUST** be rejected as `FailedPrecondition` (HTTP 400) with `reason=TENANT_HAS_RESOURCES`. Hard deletion **MUST** occur after a configurable retention period (default: 90 days). The hard-deletion process **MUST NOT** leave orphaned child tenant records. When a parent and child tenant share the same retention window, the hard-deletion background job **MUST** process leaf tenants before their parents (leaf-first ordering).
+The system **MUST** allow deletion of a **non-root** tenant only when it has no non-deleted child tenants and owns nothing that blocks deletion, transitioning the tenant to `deleted` status (soft delete). What a tenant owns is answered by whether it owns a resource group in Resource Group whose type blocks tenant deletion (every type unless its publisher declares that it removes those groups itself at hard deletion) and by every tenant-lifecycle hook other components register (for example a component that knows which of its resources are still live). The answer **MUST NOT** depend on which caller requests the deletion. Attempts to delete the root tenant **MUST** be rejected as `InvalidArgument` (HTTP 400) with `reason=ROOT_TENANT_CANNOT_DELETE`. If non-deleted children exist, deletion **MUST** be rejected as `FailedPrecondition` (HTTP 400) with `reason=TENANT_HAS_CHILDREN`. If the tenant still owns something, deletion **MUST** be rejected as `FailedPrecondition` (HTTP 400) with `reason=TENANT_HAS_RESOURCES`; if ownership cannot be determined, deletion **MUST** be refused with a retryable `service_unavailable` rather than assumed empty. Hard deletion **MUST** occur after a configurable retention period (default: 90 days). The hard-deletion process **MUST NOT** leave orphaned child tenant records, and **MUST** let every registered tenant-lifecycle hook clean up its leftovers for the tenant before the tenant row is removed. When a parent and child tenant share the same retention window, the hard-deletion background job **MUST** process leaf tenants before their parents (leaf-first ordering).
 
-- **Rationale**: Preventing deletion of tenants with active children or remaining resource ownership links protects organizational integrity and prevents orphaned ownership mappings. The root tenant is undeletable so the deployment always retains exactly one hierarchy root. Soft delete with retention enables recovery and compliance. Ensuring no orphaned child records prevents referential integrity violations during retention cleanup.
+- **Rationale**: Preventing deletion of tenants with active children or remaining owned resources protects organizational integrity and prevents orphaned resources. Asking the component that owns the resources, and not counting bookkeeping groups that their owner removes at hard deletion and that may outlive every resource in them, keeps tenants that own nothing deletable; answering independently of the caller keeps a caller who cannot see a tenant's resources from deleting it. The root tenant is undeletable so the deployment always retains exactly one hierarchy root. Soft delete with retention enables recovery and compliance. Ensuring no orphaned child records prevents referential integrity violations during retention cleanup.
+
+#### Tenant Erasure
+
+- [ ] `p1` - **ID**: `cpt-cf-account-management-fr-tenant-erasure`
+
+**Actors**: `cpt-cf-account-management-actor-platform-admin`, `cpt-cf-account-management-actor-tenant-admin`
+
+The system **MUST** allow an authorized administrator to erase a soft-deleted tenant under its account's deletion: the tenant's `name` is replaced by the tenant's identifier, and every gear that registered a principal-lifecycle hook is told through a `TenantErased` event. Erasure **MUST** be its own operation and its own authorization action (`erase`), distinct from deletion: a soft delete or a hard delete **MUST NOT** erase the name, nor deliver `TenantErased` for a tenant that was never erased, and an erasure **MUST NOT** change the tenant's status, deletion instant or retention timer. Erasing a tenant that is not `deleted` **MUST** be rejected as `FailedPrecondition` (HTTP 400). The operation **MUST** be idempotent, and **MUST** report success only once every hook has handled the event; a hook failure **MUST** fail the request as retryable (HTTP 503) or terminal (HTTP 500) while keeping the erased name, so that a retry delivers the event again. Because the client may never retry, the hard delete of an erased tenant **MUST** deliver `TenantErased` once more before the tenant is removed, and **MUST NOT** remove it until every hook has handled that event. AM tells an erased tenant by its name being its own identifier, so a tenant that took that name before create and rename refused it counts as erased, and its hard delete delivers `TenantErased` too. Erasure covers one tenant and is available only while the tenant is soft-deleted: once its hard delete has removed it, AM no longer knows the tenant, and the erasure fails as `NotFound`. An account's deletion therefore **MUST** erase each of its deleted tenants, every descendant included, within their retention window.
+
+- **Rationale**: Gears that report on past periods (usage and billing reports, for example) keep a deleted tenant's name after the deletion, because a deleted tenant still has to appear under its name on the periods it existed in; tenant names can be the names of natural persons. When personal data is erased under the account's deletion, those copies have to go as well, and only AM knows that the erasure happened. A deletion cannot stand in for it: a soft delete is the start of retention, and a hard delete is the end of AM's own record, not a statement that the name must disappear everywhere. Replacing the name in AM first means a gear that reads the tenant back after the event never re-copies the erased name. The IdP is one of those copies: AM hands the tenant's name to the IdP plugin at provisioning, and a plugin that keeps it (the Keycloak plugin shows it as the display name of a realm it created for the tenant) registers a principal-lifecycle hook and replaces it on `TenantErased`, so the erasure reaches the IdP in the same call instead of at the hard delete.
 
 #### Children Query with Pagination
 
@@ -708,9 +719,9 @@ The system **MUST** provision, through the IdP integration contract, a confident
 
 **Actors**: `cpt-cf-account-management-actor-tenant-admin`, `cpt-cf-account-management-actor-idp`
 
-The system **MUST** list a target tenant's service accounts through the IdP integration contract, identifying each by its client identifier and by the name its creator supplied, reported unchanged. The listing **MUST NOT** carry a client secret in any field.
+The system **MUST** list a target tenant's service accounts through the IdP integration contract, identifying each by its client identifier, by the name its creator supplied (reported unchanged), and by the subject identifier its tokens carry. An account for which the identity provider has no subject **MUST** be listed without a subject identifier, and a subject identifier that cannot be read **MUST** fail the listing instead of being left out. The listing **MUST NOT** carry a client secret in any field.
 
-- **Rationale**: Administrators need inventory for audit, rotation, and revocation, and the verbatim name is the only provider-independent way to recognise an account when the identity provider assigns client identifiers the caller cannot predict. Inventory access must not become credential access.
+- **Rationale**: Administrators need inventory for audit, rotation, and revocation, and the verbatim name is the only provider-independent way to recognise an account when the identity provider assigns client identifiers the caller cannot predict. Roles are assigned to the subject identifier, so it must be available without a new account or a new secret. Inventory access must not become credential access.
 
 #### Service Account Secret Rotation
 
@@ -746,13 +757,13 @@ The system **MUST NOT** expose any path that reads back an existing plaintext cl
 
 User groups are implemented as [Resource Group](../../resource-group/docs/PRD.md) entities. AM ensures the required Resource Group type exists and coordinates cleanup at tenant retirement, but consumers use Resource Group directly for group hierarchy and membership operations.
 
-#### User Group Resource Group Type Registration
+#### User Group Resource Group Type Publication
 
 - [ ] `p1` - **ID**: `cpt-cf-account-management-fr-user-group-rg-type`
 
 **Actors**: `cpt-cf-account-management-actor-platform-admin`
 
-AM **MUST** register (or require via seeding) the chained Resource Group type schema `gts.cf.core.rg.type.v1~cf.core.am.user_group.v1~` for user groups. Its `allowed_memberships` **MUST** include the platform user resource type `gts.cf.core.am.user.v1~`, and its `allowed_parents` **MUST** include itself to support nested groups. Tenant-scoped placement is enforced by Resource Group's ownership-graph rules rather than encoded as a schema trait. Registration happens during AM gear initialization.
+AM **MUST** publish the chained user-group schema `gts.cf.core.rg.group.v2~cf.core.am.user_group.v1~`, the user resource type `gts.cf.core.am.user.v1~`, and the user membership schema with its Types Registry manifest before application initialization. The group schema **MUST** admit root placement and parents of the exact AM user-group type. The bound membership schema **MUST** admit `resource_type` values in the AM user type family. Resource Group reads these schemas from Types Registry and enforces tenant-scoped placement through its ownership-graph rules.
 
 - **Rationale**: A dedicated Resource Group type ensures user group operations are governed by the same typed hierarchy, forest invariants, and tenant isolation rules as all other Resource Group entities, without reimplementing group infrastructure in AM.
 
@@ -1392,11 +1403,11 @@ IdP implementations may align with standards such as SCIM 2.0 and OIDC where app
 
 **Preconditions**:
 - Tenant `T5` has no children
-- Tenant `T5` has no remaining resource ownership associations in Resource Group
+- Tenant `T5` owns nothing that blocks deletion (per the built-in resource-group check and the registered tenant-lifecycle hooks)
 
 **Main Flow**:
 1. Administrator submits a delete request for `T5`.
-2. System validates that `T5` has no children and no remaining resource ownership associations.
+2. System validates that `T5` has no children and owns nothing that blocks deletion.
 3. System transitions `T5` to `deleted` status as a soft delete.
 4. System schedules hard deletion after the configured retention period, by default 90 days.
 
@@ -1642,7 +1653,7 @@ IdP implementations may align with standards such as SCIM 2.0 and OIDC where app
 
 ### 8.4 User Groups
 
-> User group operations are performed by consumers directly via the [Resource Group gear](../../resource-group/docs/PRD.md). AM's role is limited to registering the user-group RG type at gear initialization and triggering tenant-scoped group cleanup during hard-deletion. Structural invariants (cycle detection, forest enforcement, tenant scoping) are enforced by Resource Group; see [Resource Group use cases](../../resource-group/docs/PRD.md#8-use-cases).
+> User group operations are performed by consumers directly via the [Resource Group gear](../../resource-group/docs/PRD.md). AM's role is limited to publishing the user-group RG type declarations with its types-registry manifest and triggering tenant-scoped group cleanup during hard-deletion. Structural invariants (cycle detection, forest enforcement, tenant scoping) are enforced by Resource Group; see [Resource Group use cases](../../resource-group/docs/PRD.md#8-use-cases).
 
 #### Scenario: Create User Group via Resource Group
 
@@ -1652,7 +1663,7 @@ IdP implementations may align with standards such as SCIM 2.0 and OIDC where app
 
 **Preconditions**:
 - Tenant `T1` exists with status `active`
-- User-group Resource Group type `gts.cf.core.rg.type.v1~cf.core.am.user_group.v1~` is registered with `allowed_memberships` including `gts.cf.core.am.user.v1~`
+- User-group Resource Group type `gts.cf.core.rg.group.v2~cf.core.am.user_group.v1~` is published in Types Registry and binds a membership schema admitting `gts.cf.core.am.user.v1~`
 
 **Main Flow**:
 1. Tenant admin calls the Resource Group API directly to create a Resource Group entity of the user-group type within tenant scope `T1`.
@@ -1975,7 +1986,7 @@ IdP implementations may align with standards such as SCIM 2.0 and OIDC where app
 - [ ] Direct children queries return paginated results with status filtering.
 - [ ] IdP user operations (provision, deprovision, query) work through pluggable IdP integration contract.
 - [ ] User deprovisioning is idempotent: deleting an already-absent IdP user returns success while a missing tenant still returns `not_found`.
-- [ ] AM gear initialization registers or verifies the chained Resource Group user-group type schema `gts.cf.core.rg.type.v1~cf.core.am.user_group.v1~`, including `allowed_memberships = [gts.cf.core.am.user.v1~]` and self-referential `allowed_parents`, before user-group operations are relied upon.
+- [ ] AM's Types Registry manifest publishes the user-group schema, its bound membership schema, and the user resource schema before user-group operations begin. The group schema accepts roots and nesting under the exact AM user-group type.
 - [ ] User groups (delegated to Resource Group) support creation, membership management, and nested groups with cycle detection via Resource Group forest invariants.
 - [ ] Extensible tenant metadata (e.g., branding, contacts, billing-address) is configurable per tenant via GTS-registered schemas, with per-schema inheritance policy, exposed via tenant metadata resolution API.
 - [ ] Tenant metadata entries written directly on a tenant are discoverable via a dedicated listing endpoint with pagination; listing honors self-managed barriers the same way other tenant-scoped reads do.
@@ -2004,6 +2015,7 @@ IdP implementations may align with standards such as SCIM 2.0 and OIDC where app
 - [ ] Resolved conversion requests (`approved`/`cancelled`/`rejected`/`expired`) are retained for the configured window (default 30 days) and then soft-deleted; default queries exclude soft-deleted rows.
 - [ ] Metadata resolution returns the correct value when multiple self-managed boundaries exist in the ancestor chain.
 - [ ] Hard-deletion background job correctly processes leaf-first ordering when parent and child share the same retention window.
+- [ ] Erasing a soft-deleted tenant replaces its name with its identifier in every later read and delivers one `TenantErased` event to each registered principal-lifecycle hook; erasing a tenant that is not `deleted` fails with `CanonicalError::FailedPrecondition` (HTTP 400) and changes nothing; a soft or hard delete without an erasure never delivers `TenantErased`, except the hard delete of a tenant that already carried its own identifier as its name; the hard delete of an erased tenant delivers it once more before the tenant is removed.
 - [ ] IdP timeout during user provisioning results in deterministic rollback with `CanonicalError::ServiceUnavailable` (HTTP 503).
 - [ ] Parent Tenant Administrator can list conversion requests for direct children through the dedicated parent-scope discovery capability without barrier bypass; only conversion-request metadata needed for review and resolution is exposed.
 - [ ] Initiator can withdraw a pending conversion request from their own scope, counterparty can decline it from their own scope, and neither side can drive the other's transition.
@@ -2016,7 +2028,7 @@ IdP implementations may align with standards such as SCIM 2.0 and OIDC where app
 |------------|-------------|-------------|
 | IdP Provider (via IdP integration contract) | User authentication, token issuance, user-tenant binding. IdP must be available before AM bootstrap completes. | p1 |
 | GTS Types Registry | Provides runtime-extensible tenant type definitions and parent-child constraint validation at tenant creation time. | p1 |
-| [Resource Group](../../resource-group/docs/PRD.md) | User group hierarchy, membership storage, cycle detection, tenant-scoped isolation, and the ownership-graph data AM reads to verify that no tenant-owned resource associations remain before soft deletion. | p1 |
+| [Resource Group](../../resource-group/docs/PRD.md) | User group hierarchy, membership storage, cycle detection, tenant-scoped isolation, the ownership data AM reads (through its un-gated tenant-ownership surface) for the built-in soft-delete ownership check, and the un-gated tenant cleanup AM uses for user groups at hard deletion. | p1 |
 
 **Depend on AM (consumers):**
 
@@ -2035,7 +2047,7 @@ IdP implementations may align with standards such as SCIM 2.0 and OIDC where app
 - Parent-child tenant creation is governed by GTS type constraints (allowed-parents rules); extensible by registering new GTS type schemas without code changes.
 - The v1 tenant-mode contract is binary: `managed` and `self-managed`. Richer barrier taxonomies are explicitly out of scope for this review baseline.
 - RBAC Engine handles role definitions, role assignments, and group-to-role binding; Resource Group provides group structure and membership data, while AM provides tenant hierarchy, barrier context, and IdP-backed user lookup when needed.
-- Resource ownership is represented in the Resource Group ownership graph; tenant deletion validation relies on the absence of resource associations under the tenant's ownership scope.
+- Resource ownership is represented in the Resource Group ownership graph, and tenant deletion validation relies on the absence of resource groups owned by the tenant whose type blocks tenant deletion; a component whose resources live elsewhere registers a tenant-lifecycle hook.
 - Authorization enforcement (AuthZ Resolver) and barrier-aware traversal (Tenant Resolver Plugin) are downstream consumers of AM data. The Tenant Resolver Plugin is a stateless query facade over the same database that AM owns, consuming `tenants` and `tenant_closure` directly through a read-only database role; the Plugin holds no derived state of its own, so consistency with AM follows from transactional co-maintenance of those tables inside AM.
 
 ## 12. Risks

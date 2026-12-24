@@ -4,16 +4,16 @@ gdl_version = "1.0"
 #
 # Gearbox product metadata for the static AuthN plugin.
 #
-# Projected from #[toolkit::gear]: id, colocated_deps (types-registry).
+# Projected from #[toolkit::gear]: id, runtime_caps (none).
 # Declared below: which extension point this gear implements, by the spec its host
-# declares. The `impl AuthNResolverPluginClient` in this crate is checked
+# declares. The `impl AuthNResolverPluginBackend` in this crate is checked
 # against the declaration, not read as it.
 # Projected from this crate's own config: the vendor and priority it registers
 # itself under (`constructorfabric` / 100), which is the join key the host's
 # `vendor` selector matches against.
 
 gear(
-    deps = ["types-registry"],
+    deps = [],
     source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/authn-resolver/plugins/static-authn-plugin"),
     maturity = "preview",
     name = "Static AuthN Plugin",

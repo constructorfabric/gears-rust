@@ -2,7 +2,7 @@
 #![allow(clippy::expect_used, clippy::doc_markdown)]
 //! `RgReadService` integration tests for the membership reads.
 //!
-//! `get_group` and `list_memberships` on `ResourceGroupReadHierarchy` are the
+//! `get_group` and `list_memberships` on `PlatformResourceGroupReadApi` are the
 //! AuthZ-bypassing reads an in-process PDP uses to resolve a subject's groups
 //! while *being* the PDP (it cannot re-enter the `PolicyEnforcer`).
 //!
@@ -18,20 +18,20 @@ use std::sync::Arc;
 use toolkit_odata::ODataQuery;
 use uuid::Uuid;
 
+use common::{CreateTypeRequest, ResourceGroupType};
 use resource_group::domain::read_service::RgReadService;
-use resource_group::domain::type_service::TypeService;
-use resource_group::infra::storage::type_repo::TypeRepository;
-use resource_group_sdk::{CreateTypeRequest, ResourceGroupReadHierarchy, ResourceGroupType};
+use resource_group_sdk::PlatformResourceGroupReadApi;
 use toolkit_gts::GTS_ID_PREFIX;
+use toolkit_security::PlatformSecurityContext;
 
 /// Root type (`can_be_root = true`) that accepts the given membership types.
 async fn root_type_with_memberships(
-    type_svc: &TypeService<TypeRepository>,
+    type_svc: &common::TestTypes,
     suffix: &str,
     memberships: &[&str],
 ) -> ResourceGroupType {
     let code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.type.v1~x.test.{}{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.{}.i{}.v1~",
         suffix,
         Uuid::now_v7().as_simple()
     );
@@ -47,7 +47,7 @@ async fn root_type_with_memberships(
         .expect("create root type with memberships")
 }
 
-/// `ResourceGroupReadHierarchy::get_group` resolves even when the underlying
+/// `PlatformResourceGroupReadApi::get_group` resolves even when the underlying
 /// service is wired with a deny-all enforcer — proving it bypasses AuthZ.
 #[tokio::test]
 async fn read_service_get_group_bypasses_authz() {
@@ -69,14 +69,14 @@ async fn read_service_get_group_bypasses_authz() {
     );
 
     let loaded = read
-        .get_group(&common::make_anon_ctx(), group.id)
+        .get_group(&PlatformSecurityContext::outbound_marker(), group.id)
         .await
         .expect("get_group resolves despite the deny-all enforcer");
     assert_eq!(loaded.id, group.id);
     assert_eq!(loaded.hierarchy.tenant_id, tenant);
 }
 
-/// `ResourceGroupReadHierarchy::list_memberships` resolves even when the
+/// `PlatformResourceGroupReadApi::list_memberships` resolves even when the
 /// underlying service is wired with a deny-all enforcer — proving the bypass.
 #[tokio::test]
 async fn read_service_list_memberships_bypasses_authz() {
@@ -103,7 +103,10 @@ async fn read_service_list_memberships_bypasses_authz() {
     );
 
     let page = read
-        .list_memberships(&common::make_anon_ctx(), &ODataQuery::default())
+        .list_memberships(
+            &PlatformSecurityContext::outbound_marker(),
+            &ODataQuery::default(),
+        )
         .await
         .expect("list_memberships resolves despite the deny-all enforcer");
     let count = page.items.iter().filter(|m| m.group_id == group.id).count();

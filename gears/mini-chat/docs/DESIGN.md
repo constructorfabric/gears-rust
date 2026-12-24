@@ -390,7 +390,7 @@ graph TB
 
 - [ ] `p1` - **ID**: `cpt-cf-mini-chat-component-chat-service`
 
-- **mini-chat gear** — A ToolKit gear named `mini-chat`. It depends on types-registry, authn_resolver, authz_resolver and OAGW, and uses the database, REST and stateful (background task) capabilities. The domain service layer is the core orchestrator and Policy Enforcement Point (PEP): receives user messages, evaluates authorization via AuthZ Resolver (PolicyEnforcer → AccessScope), builds context plan, invokes LLM via `llm_provider`, relays streaming tokens, persists messages and usage through the persistence layer, and evaluates the thread summary trigger during request processing using the assembled context/token estimate. When the trigger fires, thread-summary outbox work is transactionally enqueued in the transaction that durably persists or finalizes the causing turn; chat-deletion cleanup outbox work is transactionally enqueued in the transaction that durably applies chat soft-delete.
+- **mini-chat gear** — A ToolKit gear named `mini-chat`. It runs alongside authz_resolver and OAGW, consumes the local or remote `AuthNResolverApi` and the types registry (`PlatformTypesRegistryApi`) for plugin discovery, publishes its GTS declarations (the two plugin specs from `mini-chat-sdk` and its permission catalogue) through `gts_publication` before any application `init`, and uses the database, REST and stateful (background task) capabilities. The domain service layer is the core orchestrator and Policy Enforcement Point (PEP): receives user messages, evaluates authorization via AuthZ Resolver (PolicyEnforcer → AccessScope), builds context plan, invokes LLM via `llm_provider`, relays streaming tokens, persists messages and usage through the persistence layer, and evaluates the thread summary trigger during request processing using the assembled context/token estimate. When the trigger fires, thread-summary outbox work is transactionally enqueued in the transaction that durably persists or finalizes the causing turn; chat-deletion cleanup outbox work is transactionally enqueued in the transaction that durably applies chat soft-delete.
 
 - [ ] `p1` - **ID**: `cpt-cf-mini-chat-component-chat-store`
 
@@ -408,13 +408,14 @@ graph TB
 
   Each adapter builds the request, parses the provider SSE stream into internal events and maps errors. Requests go through the in-process OAGW proxy client (`ServiceGatewayClientV1`) to `{alias}{api_path}`. Tenant/user identity and metadata are attached to every chat and thread-summary request; each adapter sends what its protocol supports (see section 4: Provider Request Metadata). The library handles streaming chat and the non-streaming thread-summary call. File and vector-store operations are dispatched to the OpenAI or Azure implementation by the provider's `storage_kind` (or the `rag_provider` entry). When at least one entry uses `anthropic_messages`, an Anthropic Files client is created. For a chat whose model is served by an `anthropic_messages` provider, it uploads a secondary copy of each uploaded image to the Anthropic Files API and deletes it on cleanup. Documents and images larger than `thumbnail.max_decode_bytes` get no copy.
 
-- **OAGW provisioning** — At gear start the gear obtains an S2S security context from `authn_resolver` using `client_credentials` and registers an OAGW upstream and route for every provider entry and tenant override. During gear initialization `upstream_alias` is filled with the host when it is not configured (for a tenant override, with the override's host), so an alias is always passed to OAGW; the upstream is created, or reused when OAGW reports it already exists, under that alias. The provider resolver is built during initialization from these entries and routes by that alias. Registration at start runs on a copy of the entries, so the alias OAGW returns does not reach the resolver. A deterministically misconfigured entry fails startup; an entry whose credstore secret is not yet readable is retried by a background reconcile task: the first retry runs 2 s after start, the interval then doubles up to 60 s and stays at 60 s; after 2 minutes without success one warning names the providers still pending. Retries continue until the gear stops.
+- **OAGW provisioning** — At startup Mini Chat uses `client_credentials` to obtain an S2S security context through the local or remote `AuthNResolverApi` and registers an OAGW upstream and route for every provider entry and tenant override. During gear initialization `upstream_alias` is filled with the host when it is not configured (for a tenant override, with the override's host), so an alias is always passed to OAGW; the upstream is created, or reused when OAGW reports it already exists, under that alias. The provider resolver is built during initialization from these entries and routes by that alias. Registration at start runs on a copy of the entries, so the alias OAGW returns does not reach the resolver. A rejected credential or a deterministic provider error during the initial attempt fails startup. An unavailable resolver or an exchange timeout defers all providers. The background task retries deferred registrations, including providers whose credstore secrets are still unavailable. The first retry runs 2 s after start, the interval then doubles up to 60 s and stays at 60 s; after 2 minutes without success one warning names the providers still pending. A credential rejection during background reconciliation retains all deferred providers and immediately raises the retry interval to 60 s. The gear logs the rejection at most once every five minutes and can recover when the IdP admits the client. A deterministic OAGW rejection during reconciliation removes only the affected provider from retries. That provider remains unavailable until configuration is corrected and the gear restarts.
 
 - **Knowledge retriever** — Port for knowledge search with an Azure OpenAI implementation. Wired only when `knowledge_search.enabled = true`. See section 4 "Knowledge Search".
 
-- **Audit plugin and audit outbox** — Audit events are enqueued in the finalization or mutation transaction to the outbox queue `outbox.audit_queue_name` (default `mini-chat.audit`). The audit outbox handler deserializes the payload first: a corrupt payload is rejected (dead-lettered) whether or not a plugin is available. It then delivers the event through the audit gateway to the audit plugin resolved via types-registry (`MiniChatAuditPluginClientV1`); the bundled `static_audit` plugin logs them. When no plugin is registered, events are acknowledged and dropped, and counted in `mini_chat_audit_emit_total{result="dropped"}`. The "no plugin registered" result is not cached: every delivery looks the plugin up again, so a plugin registered later is used, and the warning is logged once per period without a plugin. A found instance id is cached. If the instance resolves in types-registry but its client is not in ClientHub, the delivery returns `Retry` (not acknowledged) and the cached instance id is reset. A `Retry` (this case, a resolution error, or a transient plugin error) is bounded: on the 120th attempt (about an hour with the outbox backoff capped at 30 s) the event is dead-lettered and counted as `result="reject"`, so a misconfigured plugin does not block the partition. See [ADR-0009](./ADR/0009-cpt-cf-mini-chat-adr-data-lifecycle-audit-scope.md).
+- **Audit plugin and audit outbox** — Audit events are enqueued in the finalization or mutation transaction to the outbox queue `outbox.audit_queue_name` (default `mini-chat.audit`). The audit outbox handler deserializes the payload first: a corrupt payload is rejected (dead-lettered) whether or not a plugin is available. It then delivers the event through the audit gateway to the audit plugin resolved via types-registry (`MiniChatAuditPluginClientV1`; see "Plugin discovery"); the bundled `static_audit` plugin logs them. Resolution and emission share one 30 s deadline. When no plugin is registered, events are acknowledged and dropped, and counted in `mini_chat_audit_emit_total{result="dropped"}`. The "no plugin registered" result is not cached: every delivery looks the plugin up again, so a plugin registered later is used, and the warning is logged once per period without a plugin. A found instance id is cached. If the instance is listed in types-registry but its client is not bound in this process, the delivery returns `Retry` (not acknowledged) and the cached instance id is reset. A `Retry` (this case, a resolution error, or a transient plugin error) is bounded: on the 120th attempt (about an hour with the outbox backoff capped at 30 s) the event is dead-lettered and counted as `result="reject"`, so a misconfigured plugin does not block the partition. See [ADR-0009](./ADR/0009-cpt-cf-mini-chat-adr-data-lifecycle-audit-scope.md).
 
-- **Model policy gateway** — Resolves the `mini-chat-model-policy-plugin` instance via types-registry; provides the policy snapshot (model catalog, kill switches) and user limits, and receives usage events from the usage outbox handler. The bundled plugin is `static_model_policy`.
+- **Model policy gateway** — Resolves the `mini-chat-model-policy-plugin` instance via types-registry (see "Plugin discovery"); provides the policy snapshot (model catalog, kill switches) and user limits, and receives usage events from the usage outbox handler. The bundled plugin is `static_model_policy`. Mini-chat returns 503 with `Retry-After: 5` when the registry is unavailable, the call exceeds its deadline, the registry aborts the call, discovery exhausts its budget, or the selected instance has no local client yet. This includes REST client timeouts and plain gateway 504 responses. A 429 counts as an outage only when it carries a retry hint. A 429 without a hint, a refused platform credential, a malformed reply or no instance for the configured vendor results in an internal error.
+- **Plugin discovery** — Both gateways list their plugin spec's instances through `PlatformTypesRegistryApi` on the platform plane (discovery serves no caller), within a 30 s budget, and choose by vendor and priority only among instances whose scoped client is bound in this process: a shared registry also lists other hosts' instances. A found instance id is cached; failures are not. The bundled `static_audit` and `static_model_policy` plugins publish their configured instance through `gts_publication` before any application `init` (the model-policy catalog is validated first, so an invalid catalog publishes nothing) and bind their client to the admitted instance in `init`. Their instance ids are fixed (`cf.core._.static_mini_chat_audit.v1`, `cf.core._.static_mini_chat_model_policy.v1` under each spec): replicas that share a types registry must configure the same vendor and priority and change them together.
 
 - [ ] `p1` - **ID**: `cpt-cf-mini-chat-component-quota-service`
 
@@ -600,9 +601,9 @@ For automatic thread summary work, the serialized thread-summary outbox payload 
 
 The gear has three lifecycle phases (`init`, `start`, `stop`) and a separate REST registration step:
 
-1. **`init`** — Loads the gear configuration (unknown fields are rejected) and validates every section (streaming, estimation budgets, quota, outbox, context, client credentials, providers and `rag_provider` references, orphan watchdog, upload reaper, thread-summary worker, cleanup worker, thumbnail, rag, knowledge search). Creates the model-policy and audit gateways (plugins are resolved lazily through types-registry), resolves the `authz_resolver`, `oagw` and `authn_resolver` clients from the ClientHub, and builds the per-provider file and vector-store implementations, metrics, the outbox enqueuer (the pipeline is not started yet), the knowledge retriever (only when enabled), the Anthropic Files client (only when an `anthropic_messages` entry exists) and the domain services. The REST routes are registered in the separate REST registration step, from the services built in `init`. Gear migrations include the outbox migrations.
-2. **`start`** — Prepares the leader elector when a leader-only worker (orphan watchdog, upload reaper) is enabled. Exchanges `client_credentials` for an S2S security context and registers OAGW upstreams and routes (see "OAGW provisioning"); misconfigured providers fail startup, deferred ones are retried in the background. Then starts the outbox pipeline with five queues: usage, attachment cleanup, chat cleanup, thread summary (lease = `thread_summary_worker.claim_timeout_secs`) and audit (lease 60 s); the other queues use the outbox default lease (30 s). Finally spawns the orphan watchdog and the upload reaper (the reaper enqueues attachment cleanup events, so it starts after the outbox pipeline).
-3. **`stop`** — Cancels the background workers and joins them with a bounded timeout, then stops the outbox pipeline (or gives up when the framework deadline fires).
+1. **`init`** — Loads the gear configuration (unknown fields are rejected) and validates every section (streaming, estimation budgets, quota, outbox, context, client credentials, providers and `rag_provider` references, orphan watchdog, upload reaper, thread-summary worker, cleanup worker, thumbnail, rag, knowledge search). Creates the model-policy and audit gateways (plugins are resolved lazily through types-registry; the gear's GTS declarations and the bundled plugins' instances were published by the runtime before `init`), resolves the `authz_resolver`, `oagw` and `authn_resolver` clients from the ClientHub, and builds the per-provider file and vector-store implementations, metrics, the outbox enqueuer (the pipeline is not started yet), the knowledge retriever (only when enabled), the Anthropic Files client (only when an `anthropic_messages` entry exists) and the domain services. The REST routes are registered in the separate REST registration step, from the services built in `init`. Gear migrations include the outbox migrations.
+2. **`start`** — Prepares the leader elector when a leader-only worker (orphan watchdog, upload reaper) is enabled. Exchanges `client_credentials` for an S2S security context and registers OAGW upstreams and routes (see "OAGW provisioning"); misconfigured providers fail startup, deferred ones are retried in the background. Then starts the outbox pipeline with five queues: usage, attachment cleanup, chat cleanup, thread summary (lease = `thread_summary_worker.claim_timeout_secs`) and audit (lease 60 s); the other queues use the outbox default lease (30 s). Then spawns the orphan watchdog and the upload reaper (the reaper enqueues attachment cleanup events, so it starts after the outbox pipeline). Finally, once nothing in `start` can fail any more, spawns the advisory summary model check (see the thread summary execution stages) in the background with a 60 s budget: on a cold start it discovers the policy plugin, and startup does not wait on it.
+3. **`stop`** — Aborts the summary model check, cancels the background workers and joins them with a bounded timeout, then stops the outbox pipeline (or gives up when the framework deadline fires).
 
 ### 3.3 API Contracts
 
@@ -794,12 +795,13 @@ Upload is synchronous: within the request the file is uploaded to the RAG provid
 | The chat's model is no longer in the catalog (checked before the body is read) | 400 | `invalid_argument`, `field_violations[model].reason = INVALID_MODEL` |
 | No boundary in `Content-Type`, unreadable multipart body, no `file` field, `file` part without a content type | 400 | `invalid_argument`, `field_violations[].reason`: `BOUNDARY_REQUIRED` (`content_type`), `MULTIPART_ERROR` (`multipart`), `MISSING_FILE` (`file`), `MISSING_CONTENT_TYPE` (`content_type`) |
 | File larger than `min(rag.uploaded_file_max_size_kb, model max_file_size_mb)` / `min(rag.uploaded_image_max_size_kb, model max_file_size_mb)` | 400 | `out_of_range`, `field_violations[content_length].reason = FILE_TOO_LARGE` |
-| Unsupported MIME type | 400 | `invalid_argument`, `UNSUPPORTED_CONTENT_TYPE` |
+| Unsupported MIME type | 400 | `invalid_argument`, `field_violations[content_type].reason = UNSUPPORTED_CONTENT_TYPE` |
 | Code-interpreter-only file (XLSX) while code interpreter is unavailable | 400 | `invalid_argument` |
 | Image upload while `disable_images` is on | 400 | `failed_precondition`, `violations[{subject: images, type: FEATURE_DISABLED}]` |
 | The chat's vector store was created for another provider backend | 409 | `already_exists`, `resource_name = provider_mismatch` |
 | Per-chat document count or total size limit | 429 | `resource_exhausted`, `document_limit` / `storage_limit` |
 | Provider or storage failure (including a failed add to the vector store or vector store indexing that fails within 25 s after the upload started; the row gets `error_code = indexing_failed`), upload concurrency limit | 503 + `Retry-After` (10 s; 5 s for the concurrency limit) | `service_unavailable` |
+| The chat's vector store cannot be created (first document of the chat) | 503 + `Retry-After` (10 s) | `service_unavailable`; the row gets `error_code = vector_store_failed`, no vector store is recorded for the chat, and the uploaded provider file is deleted |
 | Model-policy plugin failure while resolving the chat's model | 500 | `internal` |
 | Body larger than api-gateway `defaults.body_limit_bytes` | 413 | returned by api-gateway, not by mini-chat |
 
@@ -981,7 +983,7 @@ The Turn Status API `state: "error"` maps to internal `chat_turns.state = 'faile
 - When actual usage exceeds overshoot tolerance (actual/reserve > `quota.overshoot_tolerance_factor`), the turn remains in `state: "done"` (internal `chat_turns.state = completed`)
 - Billing is capped at reserved credits, but the completed response is delivered to the user
 - The "completed remains completed" rule (see Reserve Overshoot Reconciliation Rule, section 5.8.1) is absolute: a COMPLETED turn MUST remain COMPLETED regardless of overshoot magnitude
-- It does NOT result in `state: "error"` or any error_code visible to the client. P1 has no dedicated metric or log for the capped case: `mini_chat_quota_overshoot_total{period}` counts every actual settlement (completed, or failed with provider usage) whose actual tokens exceed the reserve, whether or not the tolerance was exceeded (`mini_chat_quota_overshoot_exceeded_total` is not defined)
+- It does NOT result in `state: "error"` or any error_code visible to the client. `mini_chat_quota_overshoot_total{period}` counts every actual settlement (completed, or failed with provider usage) whose actual tokens exceed the reserve, whether or not the tolerance was exceeded; the capped case alone is recorded in the `mini_chat_quota_overshoot_uncharged_tokens` histogram (`actual_tokens - reserve_tokens`, the tokens left unbilled)
 
 The Turn Status API deliberately hides billing outcomes to keep the client contract simple. Billing settlement details (outcome, settlement method, charged credits) are internal to the system and NOT exposed via this endpoint.
 
@@ -1220,11 +1222,11 @@ The REST error mapping:
 | Malformed JSON body | `invalid_argument` | 400 | `field_violations[body].reason = json_syntax_error` (platform JSON extractor) |
 | JSON body without a JSON `Content-Type` (`POST /chats`, `PATCH /chats/{id}`, `messages:stream`, turn edit, reaction `PUT`) | `invalid_argument` | 415 | `field_violations[body].reason = missing_json_content_type` (platform JSON extractor). Not declared in the OpenAPI document |
 | Path parameter that is not a UUID (chat, message, turn `request_id`, attachment id) | `invalid_argument` | 400 | `field_violations[].reason = invalid_path_params` (platform path extractor) |
-| Unsupported upload MIME type | `invalid_argument` | 400 | `UNSUPPORTED_CONTENT_TYPE` (was 415) |
+| Unsupported upload MIME type | `invalid_argument` | 400 | `field_violations[content_type].reason = UNSUPPORTED_CONTENT_TYPE` (was 415) |
 | Code-interpreter-only upload (XLSX) while code interpreter is unavailable (kill switch, or the chat's model lacks `tool_support.code_interpreter`) | `invalid_argument` | 400 | `field_violations[file].reason = CODE_INTERPRETER_UNAVAILABLE`; `context.resource_type` is the attachment type |
 | Upload request is not valid multipart: no boundary in `Content-Type`, unreadable multipart body, no `file` field, `file` part without a content type | `invalid_argument` | 400 | `field_violations[].reason`: `BOUNDARY_REQUIRED` (`content_type`), `MULTIPART_ERROR` (`multipart`), `MISSING_FILE` (`file`), `MISSING_CONTENT_TYPE` (`content_type`) |
 | `DELETE /chats/{id}`: the chat-cleanup outbox payload exceeds the outbox size limit | `invalid_argument` | 400 | `detail`; the same message is also in `context.format`. The same failure on attachment `DELETE` and on turn retry, edit and delete is returned as 500 `internal` |
-| Image on a model without vision | `invalid_argument` | 400 | `VISION_NOT_SUPPORTED` (was 415) |
+| Image on a model without vision (send, retry, edit) | `invalid_argument` | 400 | `field_violations[content_type].reason = VISION_NOT_SUPPORTED` (was 415); `context.resource_type` is the attachment type |
 | Invalid, duplicate, foreign or not-ready `attachment_ids`, or more than `rag.max_documents_per_chat + rag.max_images_per_message` of them | `invalid_argument` | 400 | `field_violations[attachment].reason = invalid_attachment` |
 | Upload larger than the limit | `out_of_range` | 400 | `field_violations[content_length].reason = FILE_TOO_LARGE` (was 413). A body above api-gateway `defaults.body_limit_bytes` (default 16 MiB) gets 413 from the gateway before it reaches mini-chat |
 | Too many images in one message | `out_of_range` | 400 | `field_violations[image_count].reason = TOO_MANY_IMAGES` |
@@ -1232,10 +1234,11 @@ The REST error mapping:
 | Mandatory context does not fit the budget | `out_of_range` | 400 | `CONTEXT_BUDGET_EXCEEDED` |
 | Kill switch (web search, images) | `failed_precondition` | 400 | `violations[{subject: web_search\|images, type: FEATURE_DISABLED}]` |
 | Retry/edit/delete of a non-terminal turn | `failed_precondition` | 400 | `violations[{subject: turn_state, type: STATE}]` |
-| Reaction (`PUT` or `DELETE`) on a non-assistant message | `failed_precondition` | 400 | `violations[{subject: reaction_target, type: STATE}]` |
+| Reaction (`PUT` or `DELETE`) on a non-assistant message | `failed_precondition` | 400 | `violations[{subject: reaction_target, type: STATE}]`; `context.resource_type` is the message type and `context.resource_name` the message id |
 | Missing, invalid or expired bearer token | `unauthenticated` | 401 | `context.reason`: `MISSING_BEARER` / `AUTHN_FAILED` (api-gateway) |
 | AuthZ denied (fail-closed) | `permission_denied` | 403 | `AUTHZ_DENIED` |
 | The PDP could not evaluate the request (unreachable, timeout, evaluation error); access is still refused (fail-closed) | `service_unavailable` | 503 + `Retry-After` | `Retry-After: 5` (`context.retry_after_seconds = 5`); generic detail, the cause is only logged |
+| The model policy plugin could not be discovered for now (registry outage, throttling with a retry hint, timeout, discovery budget spent or plugin not bound yet) | `service_unavailable` | 503 + `Retry-After` | `Retry-After: 5` (`context.retry_after_seconds = 5`); generic detail, the cause is only logged |
 | Retry, edit or delete of a turn whose `requester_user_id` is not the caller | `permission_denied` | 403 | `AUTHZ_DENIED` |
 | Tenant lacks the required license feature (platform base license feature `gts.cf.core.lic.feat.v1~cf.core.global.base.v1`; `ai_chat` is the target, ADR-0008) | `permission_denied` | 403 | `LICENSE_FEATURE_REQUIRED` (api-gateway license middleware) |
 | Another turn is running in the chat (stream, including the insert race) | `aborted` | 409 | `context.reason = turn_already_running` |
@@ -1401,8 +1404,8 @@ Idempotent for assistant messages: returns `204` whether or not a reaction exist
 | authn (platform) | Middleware (JWT/opaque token) | Extract `user_id` + `tenant_id` from request |
 | license_manager (platform) | Middleware | Check the tenant license feature (interim: platform base license feature, [ADR-0008](./ADR/0008-cpt-cf-mini-chat-adr-quota-policy-scope.md)); reject with 403 if absent |
 | authz_resolver (platform) | `AuthZResolverApi` via ClientHub (PolicyEnforcer) | Obtain authorization decisions + SQL-compilable constraints for chat operations |
-| authn_resolver (platform) | `AuthNResolverClient` via ClientHub | Exchange `client_credentials` for an S2S security context used for OAGW upstream/route provisioning at gear start |
-| types_registry (platform) | GTS plugin discovery | Resolve the model-policy plugin (`MiniChatModelPolicyPluginSpecV1`) and the audit plugin (`MiniChatAuditPluginSpecV1`) instances |
+| authn_resolver (platform) | Local or remote `AuthNResolverApi` via ClientHub, taken at first use in `start` and bound with `client_credentials` as `ServiceCredentials` | Exchange `client_credentials` for an S2S security context used for OAGW upstream/route provisioning at gear start and on each reconcile attempt (no refresh-and-retry on an OAGW `401`: the reconcile loop retries) |
+| types_registry (platform) | GTS publication and plugin discovery | Publish the plugin specs and the permission catalogue; list the model-policy plugin (`MiniChatModelPolicyPluginSpecV1`) and the audit plugin (`MiniChatAuditPluginSpecV1`) instances on the platform plane |
 | mini-chat-model-policy-plugin | `MiniChatModelPolicyPluginClientV1` | Policy snapshot (model catalog, kill switches), user limits, usage events (via the usage outbox handler) |
 | audit plugin | `MiniChatAuditPluginClientV1` | Receive audit events delivered by the `mini-chat.audit` outbox handler; bundled `static_audit` logs them ([ADR-0009](./ADR/0009-cpt-cf-mini-chat-adr-data-lifecycle-audit-scope.md)) |
 | outbound_gateway (OAGW, platform) | `ServiceGatewayClientV1` via ClientHub (in-process proxy requests, upstream/route CRUD) | Egress to LLM and RAG providers with credential injection; upstreams and routes are created by the gear |
@@ -1566,9 +1569,11 @@ sequenceDiagram
     Note over CS: Handler: resolve MIME from field headers (before body read)
     Note over CS: Handler: authz + model resolve -> upload limits, code-interpreter status<br/>(model gone from catalog -> 400 INVALID_MODEL, before body read)
     Note over CS: Service: reject images when disable_images; resolve purposes from MIME, apply kill switch / capability filtering
-    Note over CS: Handler: stream chunks with byte counter; abort with 400 FILE_TOO_LARGE if limit exceeded
+    Note over CS: Handler: Content-Length minus 64 KiB of multipart overhead above the limit -> 400 FILE_TOO_LARGE (field content_length), no row, before body read
+    Note over CS: Handler: take an upload concurrency permit; none free -> 503 + Retry-After 5 s, no row
 
-    CS->>DB: Insert attachment metadata (status: pending, for_file_search, for_code_interpreter); enforce per-chat document/storage limits (429)
+    CS->>DB: Insert attachment metadata (status: pending, for_file_search, for_code_interpreter) before the body is read; enforce per-chat document/storage limits (429)
+    Note over CS: Service: stream the body with a byte counter; over the limit -> row status: failed, error_code = file_too_large, 400 FILE_TOO_LARGE
     CS->>OG: POST {alias}/v1/files or /openai/files (streaming multipart via OAGW SDK)
     OG->>OAI: Files API upload
     OAI-->>OG: provider_file_id
@@ -1797,7 +1802,7 @@ Such heuristics MUST NOT be used as the sole correctness criterion for summary g
 - The thread-summary queue lease is `thread_summary_worker.claim_timeout_secs` (default 300 s, range 30–3600 s), so the non-streaming LLM call is not cancelled and redelivered mid-flight. A handler attempt that would return `Retry` on its `thread_summary_worker.max_attempts`-th delivery (default 3) returns `Reject` instead and the message is dead-lettered, so a persistent failure does not block other chats in the partition.
 - The trigger is evaluated only when `thread_summary_worker.enabled = true` (default). The summary model is `thread_summary_worker.summary_model_id` (empty = `gpt-4.1-mini`); message content in the prompt is truncated to `thread_summary_worker.message_content_limit` characters. The summary request sets `max_output_tokens` to the summary model's catalog `max_output_tokens`; it is not capped by `streaming.max_output_tokens`.
 - Request format: the system prompt is the summary model's catalog `thread_summary_prompt` when it is not empty, otherwise `thread_summary_worker.summary_system_prompt`, otherwise the built-in default (B.5.5). The user prompt starts with an instruction to summarize the conversation; when a summary already exists, it is included in an `<existing_summary>` block with an instruction to merge it with the new messages into one updated, concise summary. Then each non-system message of the summarized range follows in chronological order, one entry per message: `User: <content>` or `Assistant: <content>`, entries separated by a blank line; content longer than `message_content_limit` characters is cut to that length and ends with `...`. The prompt ends with the analysis instruction, which asks for an `<analysis>` block and then a `<summary>` block with fixed sections. The prompt texts are in B.5.5.
-- The summary model is resolved with the enabled filter. If it is disabled or missing from the catalog (`invalid_model`), the handler logs an error, records `result = model_unavailable` and returns `Reject` (dead letter, no retry); other resolution errors record `retry` and return `Retry`. At gear start, once the policy catalog is available, the gear resolves the summary model when summaries are enabled and logs an error if it is missing or disabled; startup continues, because a dynamic policy plugin can add the model later. The trigger does not check the summary model, so turns keep enqueuing work.
+- The summary model is resolved with the enabled filter. If it is disabled or missing from the catalog (`invalid_model`), the handler logs an error, records `result = model_unavailable` and returns `Reject` (dead letter, no retry); other resolution errors record `retry` and return `Retry`. At the end of gear start, in the background, the gear resolves the summary model when summaries are enabled and logs an error if it is missing or disabled; startup does not wait on it, because a dynamic policy plugin can add the model later. The trigger does not check the summary model, so turns keep enqueuing work.
 - Response parsing: the `<analysis>...</analysis>` block is removed and the text inside `<summary>...</summary>` is stored, with runs of blank lines collapsed. Without a `<summary>` block the whole remaining text is stored, unless it still contains `<analysis` or `<summary` markup, in which case the result is empty. An empty result records `result = empty_summary` and returns `Retry`.
 - The stored `token_estimate` is the provider's `output_tokens` minus `reasoning_tokens` for the summary call (the result still includes the removed `<analysis>` block), or `ceil(summary bytes / 4)` when that difference is not positive (for example the provider reports 0, or only reasoning tokens).
 - The thread-summary handler MAY run under either the transactional or decoupled outbox execution mode allowed by the shared infrastructure contract. Mini Chat MUST rely only on the shared outbox guarantees and MUST NOT define a second dedicated summary worker state machine.
@@ -2606,15 +2611,15 @@ PEP -> PDP Request:
 {
   "subject": {
     "type": "gts.cf.core.security.subject_user.v1~",
-    "id": "user-abc-123",
-    "properties": { "tenant_id": "tenant-xyz-789" }
+    "id": "8a1f3c2e-5b7d-4e19-9c0a-2f6d4b8e1a37",
+    "properties": { "tenant_id": "3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63" }
   },
   "action": { "name": "list" },
   "resource": { "type": "gts.cf.core.ai_chat.chat.v1~cf.core.mini_chat.chat.v1~" },
   "context": {
     "tenant_context": {
       "mode": "root_only",
-      "root_id": "tenant-xyz-789"
+      "root_id": "3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63"
     },
     "token_scopes": ["*"],
     "require_constraints": true,
@@ -2633,14 +2638,14 @@ PDP -> PEP Response (P1 - user-owned chats only):
       {
         "predicates": [
           {
-            "type": "eq",
-            "resource_property": "owner_tenant_id",
-            "value": "tenant-xyz-789"
+            "op": "eq",
+            "property": "owner_tenant_id",
+            "value": "3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63"
           },
           {
-            "type": "eq",
-            "resource_property": "owner_id",
-            "value": "user-abc-123"
+            "op": "eq",
+            "property": "owner_id",
+            "value": "8a1f3c2e-5b7d-4e19-9c0a-2f6d4b8e1a37"
           }
         ]
       }
@@ -2652,8 +2657,8 @@ PDP -> PEP Response (P1 - user-owned chats only):
 Compiled SQL:
 ```sql
 SELECT * FROM chats
-WHERE tenant_id = 'tenant-xyz-789'
-  AND user_id = 'user-abc-123'
+WHERE tenant_id = '3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63'
+  AND user_id = '8a1f3c2e-5b7d-4e19-9c0a-2f6d4b8e1a37'
   AND deleted_at IS NULL
 ORDER BY updated_at DESC
 ```
@@ -2665,18 +2670,18 @@ PEP -> PDP Request:
 {
   "subject": {
     "type": "gts.cf.core.security.subject_user.v1~",
-    "id": "user-abc-123",
-    "properties": { "tenant_id": "tenant-xyz-789" }
+    "id": "8a1f3c2e-5b7d-4e19-9c0a-2f6d4b8e1a37",
+    "properties": { "tenant_id": "3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63" }
   },
   "action": { "name": "read" },
   "resource": {
     "type": "gts.cf.core.ai_chat.chat.v1~cf.core.mini_chat.chat.v1~",
-    "id": "chat-456"
+    "id": "c4b2a9e7-1d3f-4f60-8e25-7a9b0c1d2e48"
   },
   "context": {
     "tenant_context": {
       "mode": "root_only",
-      "root_id": "tenant-xyz-789"
+      "root_id": "3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63"
     },
     "token_scopes": ["*"],
     "require_constraints": true,
@@ -2695,14 +2700,14 @@ PDP -> PEP Response:
       {
         "predicates": [
           {
-            "type": "eq",
-            "resource_property": "owner_tenant_id",
-            "value": "tenant-xyz-789"
+            "op": "eq",
+            "property": "owner_tenant_id",
+            "value": "3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63"
           },
           {
-            "type": "eq",
-            "resource_property": "owner_id",
-            "value": "user-abc-123"
+            "op": "eq",
+            "property": "owner_id",
+            "value": "8a1f3c2e-5b7d-4e19-9c0a-2f6d4b8e1a37"
           }
         ]
       }
@@ -2714,9 +2719,9 @@ PDP -> PEP Response:
 Compiled SQL:
 ```sql
 SELECT * FROM chats
-WHERE id = 'chat-456'
-  AND tenant_id = 'tenant-xyz-789'
-  AND user_id = 'user-abc-123'
+WHERE id = 'c4b2a9e7-1d3f-4f60-8e25-7a9b0c1d2e48'
+  AND tenant_id = '3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63'
+  AND user_id = '8a1f3c2e-5b7d-4e19-9c0a-2f6d4b8e1a37'
   AND deleted_at IS NULL
 ```
 
@@ -2729,21 +2734,21 @@ PEP -> PDP Request:
 {
   "subject": {
     "type": "gts.cf.core.security.subject_user.v1~",
-    "id": "user-abc-123",
-    "properties": { "tenant_id": "tenant-xyz-789" }
+    "id": "8a1f3c2e-5b7d-4e19-9c0a-2f6d4b8e1a37",
+    "properties": { "tenant_id": "3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63" }
   },
   "action": { "name": "create" },
   "resource": {
     "type": "gts.cf.core.ai_chat.chat.v1~cf.core.mini_chat.chat.v1~",
     "properties": {
-      "owner_tenant_id": "tenant-xyz-789",
-      "owner_id": "user-abc-123"
+      "owner_tenant_id": "3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63",
+      "owner_id": "8a1f3c2e-5b7d-4e19-9c0a-2f6d4b8e1a37"
     }
   },
   "context": {
     "tenant_context": {
       "mode": "root_only",
-      "root_id": "tenant-xyz-789"
+      "root_id": "3d9e7b10-6c2f-4a85-b1e4-9f0c7a2d5e63"
     },
     "token_scopes": ["*"],
     "require_constraints": true,
@@ -2772,8 +2777,8 @@ Mini Chat follows the platform's fail-closed rules (see [Authorization Design - 
 | PDP unreachable / timeout / evaluation failure | 503 `service_unavailable` with `Retry-After: 5` (still fail-closed: no access). Kept apart from 403 so clients and monitoring can tell a PDP outage from a denial; the cause is logged at `error` |
 | Scoped query returns 0 rows (missing, soft-deleted or foreign resource) | 404 Not Found |
 | `decision: true` + no constraints + `require_constraints: true` | 403 Forbidden |
-| Unknown predicate type in constraints | Treat constraint as false; if all constraints false -> 403 |
-| Unknown `resource_property` in predicate | Treat constraint as false; log error (PDP contract violation) |
+| Unknown predicate `op` in constraints | The PDP response fails to decode (`EnforcerError::EvaluationFailed`), handled as an evaluation failure: 503 |
+| Unknown `property` in predicate | Treat constraint as false; log error (PDP contract violation) |
 | Empty `constraints: []` | 403 Forbidden |
 
 #### Token Scopes
@@ -2827,7 +2832,7 @@ A turn is a user-message + assistant-response pair identified by `request_id` in
 6. **New request_id invariant (normative)**: Both retry and edit create a new turn with a **new `request_id`** generated by the **server** (UUID v4). The client does not provide the new `request_id` — the retry endpoint has no request body, and the edit endpoint body contains only `content`. The server-generated `request_id` is returned to the client via the SSE `event: stream_started` event (same contract as `sendMessage`). The old turn's `replaced_by_request_id` is set to the new `request_id` for audit traceability. The old `request_id` is no longer valid for idempotent replay — the soft-deleted turn is excluded from the replay path (replay requires `deleted_at IS NULL`). Audit events include both `original_request_id` and `new_request_id` (see audit event payloads for `turn_retry` and `turn_edit`).
 7. **Atomicity invariant (normative)**: The "latest turn" identity check (rule 1), the terminal state check (rule 3), the soft-delete of the old turn, and the INSERT of the new `running` turn MUST all execute within a single DB transaction using `SELECT FOR UPDATE` or equivalent serializable isolation. Without this, two concurrent retry/edit requests for the same turn can both pass the validation checks simultaneously, both soft-delete the old turn (the second soft-delete is a no-op since `deleted_at` is already set), and both attempt to INSERT a new running turn — which violates the `UNIQUE(chat_id) WHERE state = 'running' AND deleted_at IS NULL` index. If the new running turn INSERT fails due to this unique constraint (concurrent race condition), the mutation returns HTTP 409 `aborted` with `context.reason = GENERATION_IN_PROGRESS` (not HTTP 500).
 
-8. **Preflight-before-mutation order (normative)**: retry and edit validate the mutation read-only and run the quota preflight **before** the mutation commits. A preflight rejection (quota 429, kill switch 400, image guard 400, ...) returns a JSON error and leaves the previous turn and the chat unchanged. After the mutation commits, context assembly, provider resolution and the quota reserve run; any failure there marks the new turn `failed` (`error_code = context_length_exceeded` or `turn_setup_failed`) and returns a JSON error, so the chat does not stay blocked by a `running` turn.
+8. **Preflight-before-mutation order (normative)**: retry and edit validate the mutation read-only and run the quota preflight **before** the mutation commits. A preflight rejection (quota 429, kill switch 400, image guard 400, `INPUT_TOO_LONG` 400 for the new or replayed user message, ...) returns a JSON error and leaves the previous turn and the chat unchanged. After the mutation commits, context assembly, provider resolution and the quota reserve run; any failure there marks the new turn `failed` (`error_code = context_length_exceeded` or `turn_setup_failed`) and returns a JSON error, so the chat does not stay blocked by a `running` turn.
 9. **Deleted turns**: `GET /v1/chats/{id}/turns/{request_id}` returns 404 for a soft-deleted turn; retry, edit or delete of a soft-deleted turn returns 409 `NOT_LATEST_TURN`. Resending a soft-deleted turn's `request_id` to `messages:stream` returns 409 `request_id_conflict`.
 
 #### Turn Mutation API Contracts
@@ -3415,7 +3420,7 @@ Knowledge search lets the model query an organization-level knowledge base (one 
 - **Tool**: `search_knowledge` is added as a function tool, and `knowledge_search.guard` is appended to the system prompt. The model supplies `query` and optionally `top_k`, which is capped at `knowledge_search.top_k` (default 5). Each chunk is trimmed to `knowledge_search.max_chunk_chars` (default 2000) and returned to the model as a `function_call_output`.
 - **Agentic loop**: each `search_knowledge` call ends the current provider request with a tool-use outcome; the gear runs the retrieval, appends the call and its output to the input and issues the next provider request. At most `knowledge_search.max_calls_per_message` (default 3) retrievals run per message; further calls get a "search limit reached" output so the model answers from what it has. The loop is hard-capped at `max_calls_per_message + 2` iterations; exceeding it finalizes the turn as `failed` with SSE `error{code: "agentic_iterations_exceeded"}`. A tool use for any other function name ends the turn with `unexpected_tool_use`.
 - **Mutual exclusion with `file_search`**: when the chat has ready documents and `file_search` is included, the knowledge-search parameters are not built and `search_knowledge` is not offered for that turn (file_search wins, to avoid double retrieval and double billing). The two tools are never sent in the same request.
-- **Accounting**: successful retrievals are counted in `chat_turns.file_search_completed_count`. The `file_search_calls` field of the usage and audit events comes from an in-memory per-turn count of `search_knowledge` calls, which is incremented before the retrieval runs, so failed `search_knowledge` retrievals are counted there but not in `file_search_completed_count`; the orphan watchdog reports `file_search_completed_count`. Provider-native `file_search` calls (tool `done` events) update both counters; the two tools are never enabled in the same request, so the counts do not mix. Only the final provider iteration's usage is settled; billing of the earlier agentic iterations is **not implemented** ([ADR-0008](./ADR/0008-cpt-cf-mini-chat-adr-quota-policy-scope.md)).
+- **Accounting**: successful retrievals are counted in `chat_turns.file_search_completed_count`. The `file_search_calls` field of the usage and audit events comes from an in-memory per-turn count of `search_knowledge` calls, which is incremented before the retrieval runs, so failed `search_knowledge` retrievals are counted there but not in `file_search_completed_count`; the orphan watchdog reports `file_search_completed_count`. Provider-native `file_search` calls (tool `done` events) update both counters; the two tools are never enabled in the same request, so the counts do not mix. Each tool-use outcome carries the usage of its provider call, and the turn's usage is the sum over all of its provider calls: it is settled, stored on the assistant message and emitted in the usage and audit events. If the last call fails without usage, the turn's usage is unknown and it settles estimated. The reserve covers one provider call, so the sum is subject to the overshoot cap (section 5.8.1); and because the assistant message stores the sum, the next turn's `prior_context_tokens` overstates the history after a multi-call turn.
 - **Metrics**: `mini_chat_knowledge_search{result}`, `mini_chat_knowledge_search_latency_ms`, `mini_chat_knowledge_search_chunks`.
 
 ### MCP Servers Support
@@ -3441,7 +3446,7 @@ Each entry specifies the model identifier, provider, tier, capability flags, lim
 | `display_name`, `description`, `icon`, `multiplier_display` | string | UI metadata. |
 | `provider_id` | string | Key of the `providers.<id>` entry that serves the model ([ADR-0005](./ADR/0005-cpt-cf-mini-chat-adr-multi-provider-adapters.md)). |
 | `provider_display_name` | string | Provider name for UI. Not returned by the Models API and not read by the gear. |
-| `tier` | `premium` \| `standard` | Rate-limit tier and downgrade cascade order. |
+| `tier` | `Premium` \| `Standard` (the lowercase `premium` / `standard` also load) | Rate-limit tier and downgrade cascade order. |
 | `enabled` | boolean | Disabled models are not visible in the Models API and are rejected by `POST /v1/chats`; an existing chat on a disabled model is downgraded (`model_disabled`). |
 | `multimodal_capabilities` | array of strings | e.g. `VISION_INPUT`. Image input requires `VISION_INPUT`. |
 | `context_window` | integer | Maximum context tokens. The input budget is `min(max_input_tokens, context_window - max_output_tokens_applied)` (context assembly and the thread-summary threshold). |
@@ -3451,10 +3456,10 @@ Each entry specifies the model identifier, provider, tier, capability flags, lim
 | `estimation_budgets` | object | Per-model token estimation budgets (same fields as the `estimation_budgets` config section). Used for all token estimation of turns on this model (section 5.2.1); `minimal_generation_floor` is ignored here and taken from the gear configuration. |
 | `max_num_results` | integer | Top-k chunks per `file_search` call. |
 | `web_search_context_size` | `low` \| `medium` \| `high` | Search context size hint for web search. |
-| `max_tool_calls` | integer | Maximum built-in tool calls the provider may make per request (default 2). Sent only by the OpenAI Responses adapter. |
+| `max_tool_calls` | integer | Maximum built-in tool calls the provider may make per request (default 2). Sent only by the OpenAI Responses adapter, on every request, also when no tool is enabled. |
 | `general_config` | object | `api_params` (optional `temperature`, `top_p`, `frequency_penalty`, `presence_penalty` — each sent only when set; leave them unset for reasoning models such as gpt-5-mini, which reject them with 400 "Unsupported parameter" — plus `stop`, `extra_body`, `reasoning_effort`; `extra_body` keys are merged into the top level of the request body by the OpenAI Responses, OpenAI Chat and vLLM adapters (the Anthropic adapter does not send it), except keys the request controls, which are ignored with a warning: `model`, `input`, `messages`, `instructions`, `system`, `stream`, `stream_options`, `max_output_tokens`, `max_completion_tokens`, `max_tokens`, `max_tool_calls`, `tools`, `tool_choice`, `include`, `store`, `previous_response_id`, `user`, `metadata`), `features`, `tool_support` (`web_search`, `file_search`, `image_generation`, `code_interpreter`, `mcp` — the `mcp` flag is unused, [ADR-0006](./ADR/0006-cpt-cf-mini-chat-adr-mcp-deferred.md)), `supported_endpoints`, `max_file_size_mb` (per-model upload cap). |
 | `preference` | object (optional) | `is_default`, `sort_order`. |
-| `system_prompt` | string | Sent as system instructions on every request for this model. |
+| `system_prompt` | string | Sent as system instructions on every request for this model. An empty prompt with no tool guard sends no `instructions`. |
 | `thread_summary_prompt` | string | System prompt of the thread-summary call; read from the entry of the summary model (`thread_summary_worker.summary_model_id`). Empty falls back to `thread_summary_worker.summary_system_prompt`. |
 
 **Rules**:
@@ -3779,6 +3784,8 @@ The gear records metrics with an OpenTelemetry meter. ToolKit exports metrics ov
 | Attachments | `mini_chat_attachment_background_indexing` | counter | `result`: `ready` \| `failed` \| `timeout` \| `set_ready_failed`. Outcome of the background indexing task for a document returned as `uploaded`; the upload itself was already counted in `mini_chat_attachment_upload{result="ok"}` |
 | Quota | `mini_chat_quota_preflight` | counter | `decision`, `model`, `tier` |
 | Quota | `mini_chat_quota_reserve`, `mini_chat_quota_commit`, `mini_chat_quota_overshoot` | counter | `period`. `quota_commit` is recorded only for actual settlements; `quota_overshoot` for actual settlements whose actual tokens exceed the reserve |
+| Quota | `mini_chat_quota_overshoot_uncharged_tokens` | histogram | — (`actual_tokens - reserve_tokens` of an actual settlement whose overshoot exceeded `quota.overshoot_tolerance_factor` and was capped at the reserve; recorded after commit) |
+| Quota | `mini_chat_quota_usage_missing` | counter | `model`. A completed turn whose provider reported zero or no usage; it settles estimated instead of free |
 | Quota | `mini_chat_quota_estimated_tokens`, `mini_chat_quota_actual_tokens` | histogram | — (`quota_estimated_tokens` records the turn's `reserve_tokens` = estimated input + `max_output_tokens_applied` after an allow/downgrade preflight, before the reserve is written, so a request rejected later still records it; `quota_actual_tokens` only for actual settlements) |
 | Tools | `mini_chat_code_interpreter_calls` | counter | `model` (incremented by the number of calls; recorded only for actual settlements, so estimated and orphan settlements are not counted) |
 | Knowledge search | `mini_chat_knowledge_search` | counter | `result`: `ok` \| `error` |
@@ -3798,10 +3805,11 @@ The gear records metrics with an OpenTelemetry meter. ToolKit exports metrics ov
 | Cleanup | `mini_chat_secondary_cleanup_skipped` | counter | `provider_kind` |
 | Audit | `mini_chat_audit_emit` | counter | `result`: `ok` \| `retry` \| `reject` \| `dropped`. Delivery outcomes of the outbox audit handler only; nothing is recorded at enqueue. `ok`: the plugin accepted the event. `retry`: transient plugin error or timeout, plugin resolution failure, resolved instance without a ClientHub client. `reject`: corrupt payload, permanent plugin error, or a retry on the last of 120 attempts. `dropped`: no plugin registered; the handler acknowledges the message without delivery |
 | Finalization | `mini_chat_finalization_latency_ms` | histogram | — |
+| Outbox | `mini_chat_outbox_dead` | counter | `queue`: `usage`; `reason`: `invalid_payload` \| `permanent` \| `max_attempts`. Recorded by the usage handler for every message it dead-letters; other queues are not counted here |
 
 ##### Declared but not recorded (deferred)
 
-These instruments are registered but never recorded: `stream_replay`, `quota_preflight_v2`, `quota_tier_downgrade`, `quota_negative`, `quota_overshoot_tokens`, `quota_image_commit`, `tokens_after_cancel`, `time_from_ui_disconnect_to_cancel_ms`, `cancel_orphan`, `tool_calls`, `tool_call_limited`, `file_search_latency_ms`, `web_search_latency_ms`, `web_search_disabled`, `citations_count`, `citations_by_source`, `retrieval_latency_ms`, `retrieval_chunks_returned`, `retrieval_zero_hit`, `indexed_chunks_per_chat`, `upload_rejected`, `vector_stores_per_user`, `context_truncation`, `provider_requests`, `provider_errors`, `provider_latency_ms`, `oagw_retries`, `oagw_upstream_latency_ms`, `oagw_circuit_open`, `attachment_index`, `attachment_summary`, `attachments_failed`, `attachment_index_latency_ms`, `image_turns`, `media_rejected`, `cleanup_backlog`, `audit_redaction_hits`, `summary_regen`, `outbox_enqueue`, `outbox_dispatch`, `outbox_dead`, `outbox_dead_rows`, `outbox_pending_age_seconds`, `outbox_oldest_pending_age_seconds`, `db_query_latency_ms`, `db_errors`, `unknown_error_code`, `credits_overflow` (all with the `mini_chat_` prefix).
+These instruments are registered but never recorded: `stream_replay`, `quota_preflight_v2`, `quota_tier_downgrade`, `quota_negative`, `quota_overshoot_tokens`, `quota_image_commit`, `tokens_after_cancel`, `time_from_ui_disconnect_to_cancel_ms`, `cancel_orphan`, `tool_calls`, `tool_call_limited`, `file_search_latency_ms`, `web_search_latency_ms`, `web_search_disabled`, `citations_count`, `citations_by_source`, `retrieval_latency_ms`, `retrieval_chunks_returned`, `retrieval_zero_hit`, `indexed_chunks_per_chat`, `upload_rejected`, `vector_stores_per_user`, `context_truncation`, `provider_requests`, `provider_errors`, `provider_latency_ms`, `oagw_retries`, `oagw_upstream_latency_ms`, `oagw_circuit_open`, `attachment_index`, `attachment_summary`, `attachments_failed`, `attachment_index_latency_ms`, `image_turns`, `media_rejected`, `cleanup_backlog`, `audit_redaction_hits`, `summary_regen`, `outbox_enqueue`, `outbox_dispatch`, `outbox_dead_rows`, `outbox_pending_age_seconds`, `outbox_oldest_pending_age_seconds`, `db_query_latency_ms`, `db_errors`, `unknown_error_code`, `credits_overflow` (all with the `mini_chat_` prefix).
 
 ##### Not defined
 
@@ -3824,7 +3832,7 @@ Alerts on series listed under "Declared but not recorded" or "Not defined" above
 - Orphan watchdog activity: sustained increase in `mini_chat_orphan_detected_total{reason="stale_progress"}` without a corresponding increase in `mini_chat_orphan_finalized_total{reason="stale_progress"}`
 - Cleanup backlog growth: rising `mini_chat_cleanup_backlog{state="pending",resource_type="file"}` or sustained `mini_chat_cleanup_backlog{state="failed",resource_type="file"}`
 - Summary or cleanup dead letters: `mini_chat_outbox_dead_letter_backlog{kind=~"thread_summary|chat_cleanup"}` > 0 (series not defined)
-- Mini-Chat usage dead letters: `mini_chat_outbox_dead_letter_backlog{kind="usage"}` > 0 (series not defined)
+- Mini-Chat usage dead letters: `increase(mini_chat_outbox_dead_total{queue="usage"}[1h])` > 0; each one needs a dead-letter replay or it is never billed. The backlog series `mini_chat_outbox_dead_letter_backlog{kind="usage"}` is not defined
 - Audit emission failures: `mini_chat_audit_emit_total{result="reject"}` > 0 (permanent failure, dead-lettered) or sustained `mini_chat_audit_emit_total{result="retry"}`
 - Quota anomalies: sustained increase in `mini_chat_quota_negative_total`
 
@@ -4293,7 +4301,7 @@ Contents (logically):
 Every token estimate uses the `estimation_budgets` of a model catalog entry (`ModelCatalogEntry.estimation_budgets`; defaults apply when the entry omits the object):
 
 - The quota availability check in preflight uses the entry of each cascade candidate model, the model that tier would use.
-- The booked reserve and everything after preflight — the `INPUT_TOO_LONG` check and the context-assembly token budget — use the entry of the **effective** model (after the downgrade cascade).
+- The booked reserve, the `INPUT_TOO_LONG` check (part of preflight, also for retry and edit) and, after preflight, the context-assembly token budget use the entry of the **effective** model (after the downgrade cascade).
 
 `minimal_generation_floor` is the exception: it comes from the gear configuration `estimation_budgets.minimal_generation_floor` (default 50), is validated at startup to be `> 0` and `<= streaming.max_output_tokens`, and the floor applied to a turn is `min(minimal_generation_floor, max_output_tokens_applied)`, persisted as `chat_turns.minimal_generation_floor_applied`.
 
@@ -4702,7 +4710,7 @@ The following terms are used throughout sections 5.4–5.9:
 >
 > **P2 Enhancement Option**: Add `chat_turns.provider_request_started_at TIMESTAMPTZ` column for exact crash recovery if operational metrics show meaningful impact.
 
-- **Usage known**: the provider returned actual token counts (`usage.input_tokens`, `usage.output_tokens`) — either via a terminal `response.completed` / `response.incomplete` event or via error metadata. Settlement uses `settlement_method = "actual"`. A `completed` turn (including a provider `incomplete` response) always settles on the actual path with the usage it received: when the provider reported zero or no usage, the turn is charged 0 credits. The "at least one non-zero field" rule below applies only to failed turns; cancelled turns carry no usage and always settle estimated.
+- **Usage known**: the provider returned actual token counts (`usage.input_tokens`, `usage.output_tokens`) — either via a terminal `response.completed` / `response.incomplete` event or via error metadata. Settlement uses `settlement_method = "actual"`. Usage is known only when at least one of `input_tokens`, `output_tokens` is non-zero, for completed and failed turns alike. A `completed` turn (including a provider `incomplete` response) whose provider reported zero or no usage settles on the estimated path, logs a warning and increments `mini_chat_quota_usage_missing_total{model}`; it is never charged 0 credits. Cancelled turns carry no usage and always settle estimated.
 
 > **Canonical provider usage fields (normative)**: the authoritative usage metadata is read from the provider's terminal response event. The canonical field names are `usage.input_tokens` (integer, non-negative) and `usage.output_tokens` (integer, non-negative). OAGW passes provider responses through unchanged. If a provider uses different field names (e.g., `prompt_tokens`, `completion_tokens`), the Mini-Chat provider adapter normalizes them to the internal usage type (`input_tokens`, `output_tokens`, cache and reasoning counts) ([ADR-0005](./ADR/0005-cpt-cf-mini-chat-adr-multi-provider-adapters.md)). If `usage` object is present but either field is missing, treat the missing field as `0`. If the `usage` object is absent entirely, usage is "unknown" (estimated settlement path).
 
@@ -5000,9 +5008,10 @@ In the normal scheme you should not exceed limits, because:
            committed_tokens = reserve_tokens
            committed_credits_micro = reserved_credits_micro
 
-           // Target (not implemented in P1): a dedicated metric and error log for
-           // the capped case. P1 records only mini_chat_quota_overshoot_total{period}
-           // and sets an internal overshoot_capped flag on the settlement result (not exported).
+           // The settlement result carries overshoot_capped = true (not exported in
+           // events). After commit, finalization records
+           // mini_chat_quota_overshoot_uncharged_tokens = actual_tokens - reserve_tokens.
+           // No log line is emitted for the capped case.
    ```
 
    **Type specifications (normative):**
@@ -5023,9 +5032,9 @@ In the normal scheme you should not exceed limits, because:
 
    **Monitoring**:
    - If `mini_chat_quota_overshoot_total` (incremented once per period, `daily` and `monthly`, for each actual settlement with actual tokens > reserve) exceeds 5% of completed turns, operators SHOULD review estimation budgets (image_token_budget, tool_surcharge_tokens, web_search_surcharge_tokens, safety_margin_pct) and consider increasing conservative margins.
-   - Overshoot beyond tolerance (billing capped at reserve) indicates a severe estimation failure. P1 has no series that isolates it; `mini_chat_quota_overshoot_exceeded_total` is not defined.
+   - Overshoot beyond tolerance (billing capped at reserve) indicates a severe estimation failure. `mini_chat_quota_overshoot_uncharged_tokens` isolates it: its count is the number of capped settlements and its sum the tokens left unbilled. `mini_chat_quota_overshoot_exceeded_total` is not defined.
 
-   **Invariant (P1 normative)**: A COMPLETED turn MUST remain COMPLETED regardless of overshoot magnitude. The "never retroactively cancel a completed response" principle is absolute. Overshoot beyond tolerance caps billing at reserve_tokens but does NOT change turn state to FAILED or prevent response delivery. In P1 the cap is silent: no log line or dedicated metric is emitted (the `overshoot_capped` flag on the settlement result is not used).
+   **Invariant (P1 normative)**: A COMPLETED turn MUST remain COMPLETED regardless of overshoot magnitude. The "never retroactively cancel a completed response" principle is absolute. Overshoot beyond tolerance caps billing at reserve_tokens but does NOT change turn state to FAILED or prevent response delivery. The cap emits no log line; it is visible only in `mini_chat_quota_overshoot_uncharged_tokens`.
 
    #### Actual vs Committed Usage (Normative)
 
@@ -5506,10 +5515,10 @@ Mini-Chat MUST use the shared outbox pipeline rather than implementing its own S
 1. Mini-Chat registers a leased usage handler for usage-publication messages. The external side effect (`publish_usage` on the model policy plugin) happens outside the database.
 2. The handler receives a message (payload, attempt count) from the shared outbox queue.
 3. On success, the handler returns `Ok`.
-4. On transient failure (plugin resolution failure, a transient `PublishError`), the handler returns `Retry`. Retry backoff, lease handling, reclaim, partition concurrency, sequencer wake-up, and vacuum are then handled by the shared outbox using the queue registration settings.
-5. On a payload that cannot be deserialized or a permanent `PublishError`, the handler returns `Reject(reason)`. The shared outbox moves the message to its dead-letter store. Operators recover via `dead_letter_*` APIs; Mini-Chat does not define a separate `dead` row state.
+4. On transient failure (plugin resolution failure, a transient `PublishError`), the handler returns `Retry`. Retry backoff, lease handling, reclaim, partition concurrency, sequencer wake-up, and vacuum are then handled by the shared outbox using the queue registration settings. A `Retry` is bounded: on the 120th attempt (about two hours with the default processor backoff of 1 s doubling to 60 s) the handler returns `Reject` instead, so one event that keeps failing does not block the usage events of every tenant in its partition.
+5. On a payload that cannot be deserialized or a permanent `PublishError`, the handler returns `Reject(reason)`. The shared outbox moves the message to its dead-letter store. Operators recover via `dead_letter_*` APIs; Mini-Chat does not define a separate `dead` row state. Every `Reject` is logged at `error` and counted in `mini_chat_outbox_dead_total{queue="usage",reason}` (`invalid_payload`, `permanent`, `max_attempts`).
 
-The other handlers follow the same contract: the cleanup handlers return `Reject` after `cleanup_worker.max_attempts` (per attachment in the attachment cleanup handler; per chat cleanup message for a failing vector-store delete in the chat cleanup handler), the thread-summary handler after `thread_summary_worker.max_attempts`, and the audit handler calls the plugin with a 30 s timeout (a timeout is the audit plugin error `PluginTimeout`, which is transient), deserializes the payload before it resolves the plugin, and returns `Reject` on a malformed payload (whether or not a plugin is registered or can be resolved, since the payload is checked first), `Ok` on success or when no audit plugin is registered and the payload is valid (the event is dropped; the lookup is repeated on the next delivery), `Retry` on a transient plugin error (`Transient`, `PluginTimeout`), a plugin resolution failure or a resolved instance whose client is missing from ClientHub, and `Reject` on a permanent plugin error (`Permanent`). Every outcome is counted in `mini_chat_audit_emit_total{result}`; "no plugin registered" is counted as `result="dropped"`.
+The other handlers follow the same contract: the cleanup handlers return `Reject` after `cleanup_worker.max_attempts` (per attachment in the attachment cleanup handler; per chat cleanup message for a failing vector-store delete in the chat cleanup handler), the thread-summary handler after `thread_summary_worker.max_attempts`, and the audit handler resolves and calls the plugin under one 30 s deadline per event (an emit that runs out of it is the audit plugin error `PluginTimeout`, which is transient; a resolution that runs out of it returns `Retry`), deserializes the payload before it resolves the plugin, and returns `Reject` on a malformed payload (whether or not a plugin is registered or can be resolved, since the payload is checked first), `Ok` on success or when no audit plugin is registered and the payload is valid (the event is dropped; the lookup is repeated on the next delivery), `Retry` on a transient plugin error (`Transient`, `PluginTimeout`), a plugin resolution failure or a listed instance whose client is not bound in this process, and `Reject` on a permanent plugin error (`Permanent`). Every outcome is counted in `mini_chat_audit_emit_total{result}`; "no plugin registered" is counted as `result="dropped"`.
 
 **Queue configuration ownership**:
 
@@ -5792,7 +5801,7 @@ A turn MUST NOT transition to `completed` unless the full assistant message cont
 
 **1) completed** (normal `done`):
 
-- Settle using actual provider usage (`response.usage.input_tokens` + `response.usage.output_tokens`).
+- Settle using actual provider usage (`response.usage.input_tokens` + `response.usage.output_tokens`). If the provider reported zero or no usage, settle with the estimated formula instead (section 5.8) and emit `settlement_method = "estimated"`.
 - Release unused reserve, commit actual usage to `quota_usage` bucket rows (bucket `total` always; bucket `tier:premium` if premium turn).
 - If actual exceeds estimate (overshoot), commit the overshoot; never retroactively cancel a completed response.
 - If the provider returns terminal `response.incomplete` (e.g. due to `max_tokens`), the turn is still treated as `completed` (assistant message persisted, settle on actual usage). The incomplete reason is a **non-fatal completion signal**: it is logged and used as the `reason` label of `mini_chat_stream_incomplete_total`, and it MUST NOT be written to `chat_turns.error_code`. It is not included in the audit or outbox payload.
@@ -5833,7 +5842,7 @@ Three subcases:
 
 **3) aborted** (client disconnect / pod crash / orphan watchdog):
 
-- An aborted turn always settles `estimated`: the cancel path finalizes without usage, and the orphan watchdog has no usage either. For failed turns, **"usage known" requires a `usage` object with at least one non-zero field** (`input_tokens > 0` OR `output_tokens > 0`); a `usage` object present with both fields equal to zero (or missing) is treated as "usage unknown" and MUST follow the estimated path — not the actual path. A completed turn is not subject to this rule (it always settles actual). This prevents zero-charge exploitation: the no-free-cancel rule (§5.4 Settlement Definitions) mandates a non-zero debit whenever the provider request started; the estimated path enforces this via `minimal_generation_floor_applied`.
+- An aborted turn always settles `estimated`: the cancel path finalizes without usage, and the orphan watchdog has no usage either. For completed and failed turns, **"usage known" requires a `usage` object with at least one non-zero field** (`input_tokens > 0` OR `output_tokens > 0`); a `usage` object present with both fields equal to zero (or missing) is treated as "usage unknown" and MUST follow the estimated path — not the actual path. This prevents zero-charge exploitation: the no-free-cancel rule (§5.4 Settlement Definitions) mandates a non-zero debit whenever the provider request started; the estimated path enforces this via `minimal_generation_floor_applied`.
 - Settle using the deterministic charged token formula: `charged_tokens = min(reserve_tokens, estimated_input_tokens + minimal_generation_floor_applied)` where `minimal_generation_floor_applied` is read from `chat_turns.minimal_generation_floor_applied` (persisted at preflight from MiniChat ConfigMap, immutable after insert), consistent with the cancel/disconnect rule (see section 3.2) and the aborted-stream reconciliation (section 5.8).
 - Emit the outbox message with `billing_outcome = "aborted"`, `settlement_method = "estimated"`.
 
@@ -5895,6 +5904,8 @@ stateDiagram-v2
     note right of COMPLETED
         Outbox billing_outcome: "completed"
         Settlement method: "actual"
+        ("estimated" if the provider reported
+        zero or no usage)
         Charge: credits_micro(
           actual_input_tokens,
           actual_output_tokens,
@@ -5983,7 +5994,7 @@ The orphan watchdog demonstrates this separation:
 
 | Internal Terminal Condition | Billing Outcome | Outbox `billing_outcome` | Outbox `settlement_method` | Notes |
 |------------------------------|-----------------|------------------|---------------------------|-------|
-| `state = 'completed'` | `COMPLETED` | `"completed"` | `"actual"` | Normal success. Always actual, even when the provider reported zero or no usage (then 0 credits are charged) |
+| `state = 'completed'` | `COMPLETED` | `"completed"` | `"actual"` OR `"estimated"` (if the provider reported zero or no usage) | Normal success. A completed turn without usage is never free: it settles with the estimated formula and increments `mini_chat_quota_usage_missing_total{model}` |
 | `state = 'failed'` AND `error_code IN ('provider_error', 'provider_timeout', 'rate_limited')` | `FAILED` | `"failed"` | `"actual"` (if provider reported partial usage) OR `"estimated"` (if no usage available) | Provider terminal error after streaming started |
 | `state = 'failed'` AND `error_code IN ('web_search_calls_exceeded', 'code_interpreter_calls_exceeded', 'agentic_iterations_exceeded', 'unexpected_tool_use', 'message_persistence_failed')` | `FAILED` | `"failed"` | `"actual"` (if provider reported partial usage) OR `"estimated"` (if no usage available) | Per-turn tool call limit breached mid-turn; turn was post-provider-start; mirrors `provider_error` settlement. MUST NOT use `"released"` even if partial usage is unavailable — the provider was already called. |
 | `state = 'failed'` AND `error_code IN ('context_length_exceeded', 'validation_error', 'input_too_long', 'turn_setup_failed')` | `FAILED` | `"failed"` | `"released"` | Pre-provider failure; zero charge. For retry/edit setup failures no reserve exists yet and no settlement runs (unstarted retry/edit turn, section 5.7). |
@@ -6449,7 +6460,7 @@ The system **MUST** finalize turns using CAS on `chat_turn.state` and MUST emit 
 
 Not implemented in P1 and recorded in ADRs:
 
-- PolicySnapshot cache, persistence and `POST /internal/policy:notify`; per-user daily image quota and image byte cap; billing of knowledge-search agentic iterations; tenant operational bucket, audit and kill-switch checks for system tasks; `ai_chat` license feature — [ADR-0008](./ADR/0008-cpt-cf-mini-chat-adr-quota-policy-scope.md)
+- PolicySnapshot cache, persistence and `POST /internal/policy:notify`; per-user daily image quota and image byte cap; tenant operational bucket, audit and kill-switch checks for system tasks; `ai_chat` license feature — [ADR-0008](./ADR/0008-cpt-cf-mini-chat-adr-quota-policy-scope.md)
 - Per-user daily `file_search` limit — [ADR-0007](./ADR/0007-cpt-cf-mini-chat-adr-document-retrieval-scope.md)
 - Immutable replay `done` payload — [ADR-0010](./ADR/0010-cpt-cf-mini-chat-adr-runtime-consistency-limitations.md)
 - Group chat usage attribution — [ADR-0003](./ADR/0003-cpt-cf-mini-chat-adr-group-chat-usage-attribution.md)
@@ -6471,14 +6482,12 @@ Not implemented in P1 and recorded in ADRs:
 - **Platform dependencies**:
   - [Authorization Design](../../../docs/arch/authorization/DESIGN.md) - PDP/PEP model, predicate types, fail-closed rules, constraint compilation
 - **Features**: [features/](./features/) — [Anthropic provider support](./features/anthropic-provider-support.md), [MCP servers support (not implemented)](./features/mcp-servers-support.md)
-- **Internal**: [Outbox Pattern](features/outbox-pattern.md) — transactional outbox pattern specification (P1)
 
 ---
 
 ## References
 
 ### Internal
-- [Outbox Pattern](features/outbox-pattern.md) — transactional outbox pattern specification (P1)
 
 ### External
 - [Model Context Protocol specification](https://modelcontextprotocol.io/specification) — MCP protocol (JSON-RPC 2.0, HTTP Streamable transport); relevant to the deferred [MCP feature](./features/mcp-servers-support.md) only
@@ -6832,7 +6841,7 @@ The gear configuration rejects unknown keys at the top level and in these sectio
 | `kind` | enum | — (required) | `openai_responses` \| `openai_chat_completions` \| `vllm_responses` \| `anthropic_messages` |
 | `host` | `string` | — (required) | Must be non-empty; supports `${VAR}` expansion. After expansion only letters, digits, `.`, `-`, `_`, `:`, `[`, `]` are allowed (the host is the OAGW alias in `/{alias}/...`, so `/`, `?`, `#`, `@` would change the proxied path) |
 | `port` | `u16` | `443` (`80` when `use_http = true`) | Must not be 0 |
-| `use_http` | `bool` | `false` | Effective only when OAGW `allow_http_upstream` is on |
+| `use_http` | `bool` | `false` | Needs OAGW `allow_http_upstream`; without it OAGW rejects the upstream and startup fails (misconfigured provider) |
 | `upstream_alias` | `string` | `host` | Filled with `host` at gear init when not set; always passed to OAGW, which creates or reuses the upstream under it. |
 | `api_path` | `string` | `/v1/responses` | Chat endpoint path; `{model}` is replaced by `provider_model_id` |
 | `auth_plugin_type`, `auth_config` | `string`, map | — | OAGW auth plugin and its config (`header`, `prefix`, `secret_ref`, ...) |
@@ -7280,7 +7289,7 @@ Attachment cleanup is driven by the durable chat-cleanup outbox message plus per
 | `outbox.audit_queue_name` | `string` | `mini-chat.audit` | non-empty | Audit events |
 | `outbox.num_partitions` | `u32` | `4` | power of 2 in `1..=64` | Shared by all five queues |
 
-Lease durations: thread summary = `thread_summary_worker.claim_timeout_secs` (default 300 s), audit = 60 s (hardcoded), all other queues = the shared outbox default (30 s). Other queue and builder parameters (backoff, batch sizes, sequencer and vacuum cadence) are shared outbox defaults and have no Mini Chat config key. Handlers return `Ok`, `Retry` or `Reject`. Audit plugin calls time out after 30 s (hardcoded); the timeout is transient and returns `Retry`. Audit outcomes: `Reject` (malformed payload, checked before the plugin is resolved; permanent plugin error), `Ok` (delivered, or no plugin registered; the latter is counted as `result="dropped"`), `Retry` (transient plugin error, timeout, plugin resolution failure, resolved instance without a ClientHub client).
+Lease durations: thread summary = `thread_summary_worker.claim_timeout_secs` (default 300 s), audit = 60 s (hardcoded), all other queues = the shared outbox default (30 s). Other queue and builder parameters (backoff, batch sizes, sequencer and vacuum cadence) are shared outbox defaults and have no Mini Chat config key. Handlers return `Ok`, `Retry` or `Reject`. Audit plugin resolution and emission share one 30 s deadline per event (hardcoded); running out of it is transient and returns `Retry`. Audit outcomes: `Reject` (malformed payload, checked before the plugin is resolved; permanent plugin error), `Ok` (delivered, or no plugin registered; the latter is counted as `result="dropped"`), `Retry` (transient plugin error, timeout, plugin resolution failure, listed instance without a bound client).
 
 ### B.9.4 Thread summary (outbox-driven)
 

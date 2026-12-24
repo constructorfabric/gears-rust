@@ -1,5 +1,5 @@
 <!-- Created: 2026-08-10 by Virtuozzo International GmbH -->
-<!-- Updated: 2026-09-24 by Virtuozzo International GmbH -->
+<!-- Updated: 2026-12-02 by Virtuozzo International GmbH -->
 
 # Feature: Typed Value Validation
 
@@ -50,6 +50,8 @@ The service consumes GTS types and never authors them; the types registry owns t
 Two guards exist for reasons that are easy to miss and expensive to discover later. The 64 KiB cap on a serialized value keeps the hot read cache, audit pre-images and post-images, and validate-before-set report payloads bounded — a settings value is a configuration datum, not a blob. The IEEE-754 round-trip check rejects integers beyond the double-precision integer range and decimals finer than a double resolves, because activation compares values through a canonical encoding that cannot carry them; a setting needing more range or precision declares a string type instead.
 
 The `setting_values` schema carries two invariants worth reading carefully before writing migrations. Exactly one of `value` and `secret_ref` is set, so a row can be neither doubly-valued nor valueless. And SQL `NULL` in the `value` column means *no inline value here*, which is not the JSON value `null` — a setting whose type admits `null` stores a non-`NULL` column holding JSON `null`, so the exactly-one check reads it as a value like any other.
+
+One kind of declaration names no separate value type. A setting declared by its own published type ([module-contributions.md](module-contributions.md), *Declare Settings by Published Types*) carries its own key as `value_type_id`: the shape of its value is the `value` of the setting's own type, which its gear publishes. That type describes the record of one value, so for such a key the validator reads the type from the document a gear of this process carries, resolved here against this build's base, and checks the value inside a record — `type` the key, `tenant_id` the nil UUID, since a Schema Default belongs to no tenant and the field is this service's own column wherever a value is stored — against the type's resolved schema. A value that is no object is refused at `value`; a fault inside it is reported at `value/<path>`; a fault of the record itself, which no value could pass, is reported on `value_type_id` as a malformed type. The trait rules of a catalogue value type do not apply: such a type states `secret` in its `data_classification`, and a field states its own rules in its schema. Everything else on this page applies to it unchanged, the fail-closed answer for a key no gear of this process publishes a type under included.
 
 **Requirements**: `cpt-cf-settings-service-fr-typed-value-validation`, `cpt-cf-settings-service-fr-subject-scoped-values`
 
@@ -267,7 +269,7 @@ The system **MUST** carry a non-null `needs_review` boolean with an optional hum
 
 - [x] `p2` - **ID**: `cpt-cf-settings-service-dod-typed-value-validation-needs-review-gauge`
 
-The system **MUST** publish `settings_needs_review_total`, the count of subject-less overrides flagged `needs_review`, by declaration source (`admin_authored`, `module_contributed`), refreshed from the store by the gear's lifecycle once a minute. Every source **MUST** be published on every refresh, zero included, so a backlog that has been fixed reads zero rather than its last count, and a failed refresh **MUST** leave the gauge as it was until the next one. A flagged override falls through on read without an error; this gauge is the signal an operator alerts on, and the review listing shows which settings and scopes are affected.
+The system **MUST** publish `settings_needs_review`, the count of subject-less overrides flagged `needs_review`, by declaration source (`admin_authored`, `module_contributed`), refreshed from the store by the gear's lifecycle once a minute. Every source **MUST** be published on every refresh, zero included, so a backlog that has been fixed reads zero rather than its last count, and a failed refresh **MUST** leave the gauge as it was until the next one. A flagged override falls through on read without an error; this gauge is the signal an operator alerts on, and the review listing shows which settings and scopes are affected.
 
 **Implements**:
 - `cpt-cf-settings-service-state-typed-value-validation-review`

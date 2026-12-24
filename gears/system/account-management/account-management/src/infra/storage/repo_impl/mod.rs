@@ -11,6 +11,7 @@ mod hierarchy_read;
 pub(crate) mod integrity;
 mod lifecycle;
 pub mod metadata;
+pub mod pending_deprovision;
 mod reads;
 mod retention;
 mod updates;
@@ -18,6 +19,7 @@ mod updates;
 pub use conversion::ConversionRepoImpl;
 pub use hierarchy_read::TenantHierarchyReadAdapter;
 pub use metadata::MetadataRepoImpl;
+pub use pending_deprovision::PendingDeprovisionRepoImpl;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -184,6 +186,15 @@ impl TenantRepo for TenantRepoImpl {
         updates::set_status(self, scope, tenant_id, new_status, now).await
     }
 
+    async fn erase_tenant_name(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<TenantModel, DomainError> {
+        updates::erase_tenant_name(self, scope, tenant_id, now).await
+    }
+
     async fn load_ancestor_chain_through_parent(
         &self,
         scope: &AccessScope,
@@ -274,8 +285,9 @@ impl TenantRepo for TenantRepoImpl {
         scope: &AccessScope,
         id: Uuid,
         claimed_by: Uuid,
+        erasure_seen: bool,
     ) -> Result<HardDeleteOutcome, DomainError> {
-        lifecycle::hard_delete_one(self, scope, id, claimed_by).await
+        lifecycle::hard_delete_one(self, scope, id, claimed_by, erasure_seen).await
     }
 
     async fn mark_provisioning_terminal_failure(

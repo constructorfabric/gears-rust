@@ -73,6 +73,11 @@ logging:
     console_level: debug
     file: "logs/sql.log"
     file_level: debug
+  # Keys are log target prefixes: `<key>` and every `<key>::…` below it. A
+  # hyphen also matches an underscore, so `api-gateway` selects the
+  # `api_gateway` crate. The shared server-side HTTP layers log as
+  # `toolkit_http_middleware`; that section has no file of its own, so its
+  # file output follows `default`.
   api-gateway:
     console_level: info
     file: "logs/api.log"
@@ -80,6 +85,8 @@ logging:
     max_age_days: 28
     max_backups: 3
     max_size_mb: 100
+  toolkit_http_middleware:
+    console_level: info
   calculator:
     console_level: debug
     file: "logs/calculator-oop.log"
@@ -91,6 +98,11 @@ logging:
 
 # Per-gear configurations using new structure
 gears:
+  # The gateway bypasses AuthN here. If linked, the static plugin accepts no tokens.
+  static-authn-plugin:
+    config:
+      mode: static_tokens
+
   api-gateway:
     config:
       bind_addr: "0.0.0.0:8087"
@@ -121,13 +133,8 @@ gears:
       type: oop
       execution:
         executable_path: "calculator-oop.exe"
-        # CLI arguments passed to OoP gear. Use --config to pass gear's own config file:
-        # args: ["--config", "config/oop-example.yaml"]
-        # The local config file is used to:
-        #   - Configure system gears for OoP process (e.g., grpc_hub.listen_addr)
-        #   - Override settings from master (TOOLKIT_MODULE_CONFIG)
-        #   - Run in standalone mode (without master host)
-        args: [ "--config", "./config/oop-example.yaml" ]
+        # Use the calculator defaults unless a local --config file is supplied.
+        args: []
         working_directory: "."
         environment: { }
     config:
@@ -165,6 +172,12 @@ gears:
     config:
       default_page_size: 5
       max_page_size: 100
+
+  types-registry:
+    # The tenant-resolver plugins publish through the database-backed registry API.
+    database:
+      server: "sqlite_users"
+      file: "types_registry.db"
 
   tenant-resolver:
     config:
@@ -267,17 +280,6 @@ opentelemetry:
     sampler:
       parent_based_ratio: # parent_based_always_on | parent_based_ratio | always_on | always_off
         ratio: 1.0  # Sample 100% of traces
-
-    # Propagation configuration
-    propagation:
-      w3c_trace_context: true  # Enable W3C Trace Context propagation
-
-    # HTTP-specific options
-    http:
-      inject_request_id_header: "x-request-id"
-      # Credential-bearing headers ("authorization", "cookie", …) must never
-      # be listed here: whatever is recorded reaches the trace collector.
-      record_headers: [ "user-agent", "x-forwarded-for" ]
 
     # Add top-level trace_id / span_id to JSON log records so a backend can
     # link a log line to its span. On by default (it costs a context lookup

@@ -32,6 +32,7 @@
   - [REST and OData Infrastructure](#rest-and-odata-infrastructure)
   - [Policy Enforcement Point and Step-Up Gate](#policy-enforcement-point-and-step-up-gate)
   - [Audit Emitter](#audit-emitter)
+  - [Telemetry Is Secret-Free and Bounded](#telemetry-is-secret-free-and-bounded)
 - [6. Acceptance Criteria](#6-acceptance-criteria)
 
 <!-- /toc -->
@@ -92,13 +93,15 @@ Not applicable. This feature delivers SDK contracts and gear infrastructure with
 3. [x] - `p1` - Establish the PostgreSQL connection pool and construct the `SecureConn` and `DBRunner` handles - `inst-gf-init-3`
 4. [x] - `p1` - Run outstanding schema migrations to completion - `inst-gf-init-4`
 5. [x] - `p1` - **IF** a migration fails → **RETURN** startup failure without serving traffic, so no request observes a partially migrated schema - `inst-gf-init-5`
-6. [x] - `p1` - Resolve the `TypesRegistryClient` through `ClientHub` — the one client this gear calls during its own init, and therefore the only entry in `deps`; every consumed client — authorization resolver, tenant resolver, and later the credential store and event broker — is fetched at first use on the request path, never eagerly, so a gear that reads settings during its own init can never close a dependency cycle through this one, and is declared with `#[toolkit::consumes]` so the out-of-process profiles can wire it — for the tenant resolver, whose SDK carries no REST projection yet, the hub lookup at first use stands in until it does - `inst-gf-init-6`
+6. [x] - `p1` - Resolve the `TypesRegistryClient` through `ClientHub` — resolved during this gear's own init, as the Credential Store client is, and therefore one of the two entries in `deps` (`deps = [types_registry, credstore]`); every consumed client — authorization resolver and tenant resolver — is fetched at first use on the request path, never eagerly, so a gear that reads settings during its own init can never close a dependency cycle through this one, and is declared with `#[toolkit::consumes]` so the out-of-process profiles can wire it — for the tenant resolver, whose SDK carries no REST projection yet, the hub lookup at first use stands in until it does - `inst-gf-init-6`
 7. [x] - `p1` - Register the gear's own `SettingsReaderClient` and `SettingsContributionClient` implementations into `ClientHub` - `inst-gf-init-7`
 8. [ ] - `p1` - Bind each registered trait according to the active deployment profile — the in-process implementation when co-located, the same trait over REST when out of process — and, while the release is Embedded-only, **RETURN** startup failure when configuration asks for a remote binding, so in-process-only is a check rather than a promise - `inst-gf-init-8`
-9. [x] - `p1` - Declare the abstract `setting_type` base every setting key derives from in the SDK through the platform's link-time schema inventory, which the types registry drains when *it* initializes — before this gear, which names it in `deps` — so the base exists before any declaration path composes a derived type from it, with nothing to call and nothing to retry here - `inst-gf-init-9`
-10. [ ] - `p1` - Register the gear's remaining GTS control-plane schemas — category, declaration, value, effective value, change set, and the event schemas — the same way, so they are resolvable before the first row is written - `inst-gf-init-10`
+9. [x] - `p1` - Declare the abstract `setting_type` base every setting key derives from in the SDK and let the gear publish it with its manifest (`gts_publication(...)`), which the types registry admits before any application `init`, so the base exists before any declaration path composes a derived type from it, with nothing to call and nothing to retry here - `inst-gf-init-9`
+10. [ ] - `p1` - Register the gear's remaining GTS control-plane schemas the same way, so they are resolvable before the first row is written: category, declaration and value are published with the manifest as authorization-label stubs — the id is what a role definition names, the body constrains nothing; their body schemas, effective value, change set, and the event schemas remain - `inst-gf-init-10`
 11. [ ] - `p1` - Seed the minimal category set by idempotent upsert, so a fresh installation carries the categories the platform's own declarations file under and a restart changes nothing - `inst-gf-init-11`
 12. [x] - `p1` - Mark the gear ready and begin serving - `inst-gf-init-12`
+13. [x] - `p1` - Set `settings_service_ready` to `1` as the managed lifecycle starts and to `0` on its shutdown signal - `inst-gf-init-13`
+14. [x] - `p1` - On the lifecycle's once-a-minute tick refresh `settings_declarations` by `source` and `status` and `settings_values` by `scope_class` and `scope_kind` (`platform` for a row at the root tenant, `tenant` otherwise), by grouped counts — one for the declarations gauge, one per scope kind for the values gauge, joining `setting_values` to `setting_declarations` on the declaration id — every label combination published on every refresh, zero included, a failed refresh logged and the gauges left as they were - `inst-gf-init-14`
 
 ### Setting Key Parsing and Validation
 
@@ -168,6 +171,7 @@ GTS grammar is **not** re-implemented here. The platform GTS identifier library 
 7. [x] - `p1` - **IF** the token is absent, outside the window, or not bound to this principal → **RETURN** denial carrying the RFC 9470 challenge, `401` with `insufficient_user_authentication`, so the client learns what to ask the provider for; a service principal writing to such a declaration is refused outright, since no ceremony a machine performs proves a person is present - `inst-gf-authz-7`
 8. [x] - `p1` - Build the `AccessScope` from the decision's constraints - `inst-gf-authz-8`
 9. [x] - `p1` - **RETURN** the `AccessScope` for the handler to apply as a query and visibility predicate - `inst-gf-authz-9`
+10. [x] - `p1` - On a refusal of step 4, 5 or 8 — the decision point unreachable (4), the decision deny (5), or its constraints not compilable (8) — count `settings_authz_denial_total` by `operation` (the action asked) and `reason` (`unavailable`, `denied`, `constraints`) before the refusal is collapsed into the one undifferentiated answer; the response discloses no reason, the metric is the operator's. Only a refusal that fails the request counts: a probe answered otherwise — the unmasked-read entitlement, answered by masking, and the category tallies, answered by omitting the counts — goes through a separate probe call that counts nothing, and the write gate's own refusals are business rules, not enforcement - `inst-gf-authz-10`
 
 ## 4. States (CDSL)
 
@@ -211,7 +215,7 @@ The system **MUST** define `SettingsReaderClient` with `get_effective`, `get_eff
 
 Every fallible trait method **MUST** return `Result<_, CanonicalError>`, the platform-wide error type. No settings-specific error type may appear in a trait signature: the platform ADR on SDK error surfaces fixes the boundary at canonical precisely so that adding a failure mode later is not a breaking change for every consuming gear. The typed view lives beside the trait, never inside it.
 
-Change notification is **not** a reader-trait method. A consumer that must actively re-apply a setting subscribes through the consumer activation contract — `subscribe(keys, handler)` plus `report_outcome(...)`, specified by [DESIGN-activation](../DESIGN-activation.md) §4.2 *Consumer Activation SDK* and delivered in this SDK alongside the reader traits. An earlier draft listed a `watch` method on `SettingsReaderClient`: it named the same capability twice, and its stated shape — a plain change stream — could not carry the per-setting acknowledgement the contract requires, since delivery repeats until the consumer accounts for every notified key and an apply does not settle until it does. `watch` has since been removed from DESIGN.
+Change notification is **not** a reader-trait method. A consumer that must actively re-apply a setting subscribes through the consumer activation contract — `subscribe(keys, tenant, handler)` plus `report_outcome(...)`, specified by [DESIGN-activation](../DESIGN-activation.md) §4.2 *Consumer Activation SDK* and delivered in this SDK alongside the reader traits. An earlier draft listed a `watch` method on `SettingsReaderClient`: it named the same capability twice, and its stated shape — a plain change stream — could not carry the per-setting acknowledgement the contract requires, since delivery repeats until the consumer accounts for every notified key and an apply does not settle until it does. `watch` has since been removed from DESIGN.
 
 **Implements**:
 - `cpt-cf-settings-service-algo-gear-foundation-gear-init`
@@ -227,13 +231,13 @@ Change notification is **not** a reader-trait method. A consumer that must activ
 
 Reader-facing failures **MUST** be mutually distinguishable, because each demands a different response from the consuming gear: `Unavailable` when the value could not be resolved and a retry may succeed; `Retired` when the declaration was withdrawn, so a retry will never help and the consumer should drop the dependency; and `NotFound` when no declaration row exists, which the consumer resolves against its own boot ordering. The service **MUST NOT** substitute a Schema Default on failure, since the default lives in the same database and is equally unreachable.
 
-This distinction **MUST** be delivered as a typed projection over `CanonicalError`, not as a parallel error taxonomy. Two of the three outcomes have no canonical category of their own — `Retired` is not a canonical concept, and the credential-absent case of `resolve_secret` collides with the resolver's own `NotFound` — so without a projection a consumer would have to compare context strings to satisfy a contract this document makes mandatory.
+This distinction **MUST** be delivered as a typed projection over `CanonicalError`, not as a parallel error taxonomy. Two of the three outcomes have no canonical category of their own — `Retired` is not a canonical concept, and the missing-credential case of `resolve_secret` collides with the resolver's own `NotFound` — so without a projection a consumer would have to compare context strings to satisfy a contract this document makes mandatory.
 
 The projection **MUST**:
 
 - be infallible, built from `CanonicalError` rather than fallibly parsed from it
 - carry a catch-all `Other { canonical }` variant, so a canonical category the SDK does not model still reaches the consumer with full fidelity and adding one later breaks nobody
-- distinguish the credential-absent outcome of `resolve_secret` from the resolver's `NotFound`, since a consumer that mistakes one for the other will hand a non-secret placeholder to a backend as if it were a credential
+- distinguish the missing-credential outcome of `resolve_secret` — a winning reference whose store entry is gone — from the resolver's `NotFound`, since a consumer that mistakes one for the other takes a lost credential for an undeclared setting
 - carry no transport fields; `instance` and `trace_id` belong to the Problem envelope
 - keep each wire-string constant beside the typed value it projects into, with conversions in both directions, so the two cannot drift apart
 - be pinned by round-trip Problem tests that assert every wire-string constant appears at its expected JSON path
@@ -289,7 +293,7 @@ An earlier wording required *"SeaORM entity scaffolding"* here. That could not b
 
 - [ ] `p1` - **ID**: `cpt-cf-settings-service-dod-gear-foundation-gear-scaffold`
 
-The system **MUST** provide a `#[toolkit::gear]` annotated gear that declares only the client it calls during its own init — `deps = [types_registry]` — and reaches every consumed client through `#[toolkit::consumes]` at first use; **MUST** register its client traits into `ClientHub` and bind them per the active deployment profile, failing startup on a remote binding while the release is Embedded-only; **MUST** register its GTS control-plane schemas and the abstract `setting_type` base, and seed the minimal category set idempotently, at init; and **MUST** take bootstrap configuration — database and broker endpoints, service identity, TLS, ports, and the step-up freshness window and pins — from ToolKit config at gear init, never from a managed setting.
+The system **MUST** provide a `#[toolkit::gear]` annotated gear that declares only the clients it resolves during its own init — `deps = [types_registry, credstore]` — and reaches every consumed client through `#[toolkit::consumes]` at first use; **MUST** register its client traits into `ClientHub` and bind them per the active deployment profile, failing startup on a remote binding while the release is Embedded-only; **MUST** publish its GTS control-plane schemas and the abstract `setting_type` base with its manifest, admitted before any `init`, and seed the minimal category set idempotently at init; and **MUST** take bootstrap configuration — database and broker endpoints, service identity, TLS, ports, and the step-up freshness window and pins — from ToolKit config at gear init, never from a managed setting. The lifecycle **MUST** set `settings_service_ready` to 1 on start and 0 on its shutdown signal and sample `settings_declarations` and `settings_values` on its once-a-minute tick under the rules of the needs-review gauge (`cpt-cf-settings-service-dod-typed-value-validation-needs-review-gauge`) — every label combination published each refresh, zero included, a failed refresh logged and the gauges left as they were.
 
 **Implements**:
 - `cpt-cf-settings-service-algo-gear-foundation-gear-init`
@@ -303,10 +307,12 @@ The system **MUST** provide a `#[toolkit::gear]` annotated gear that declares on
 
 - [ ] `p1` - **ID**: `cpt-cf-settings-service-dod-gear-foundation-rest-odata`
 
-The system **MUST** provide shared `OperationBuilder` wiring, OData `$filter`, `$select`, and `$orderby` parsing against a per-resource field mapping, cursor-based pagination helpers, and `If-Match` and ETag handling returning `428` when the header is missing on a mutating request and `412` when it is stale. An expression referencing an unmapped field or unsupported operator **MUST** be rejected rather than silently ignored.
+The system **MUST** provide shared `OperationBuilder` wiring, OData `$filter`, `$select`, and `$orderby` parsing against a per-resource field mapping, cursor-based pagination helpers, and `If-Match` and ETag handling returning `428` when the header is missing on a mutating request and `412` when it is stale. An expression referencing an unmapped field or unsupported operator **MUST** be rejected rather than silently ignored. The gear's router **MUST NOT** install an HTTP latency histogram of its own: the host's `api-gateway` owns the router and records `http.server.request.duration` by `http.route` for every route the gear registers, and a second layer would double-count.
 
 **Implements**:
 - `cpt-cf-settings-service-algo-gear-foundation-precondition`
+
+**Constraints**: `cpt-cf-settings-service-constraint-supplied-as-gear`
 
 **Touches**:
 - Entities: OData field mapping, pagination cursor, ETag
@@ -315,7 +321,7 @@ The system **MUST** provide shared `OperationBuilder` wiring, OData `$filter`, `
 
 - [x] `p1` - **ID**: `cpt-cf-settings-service-dod-gear-foundation-authz-stepup`
 
-The system **MUST** enforce authorization through the `PolicyEnforcer` PEP against the target GTS resource type, **MUST** derive an `AccessScope` from the decision's constraints for handlers to apply as a query and visibility predicate, and **MUST** verify a fresh step-up token established at the identity provider before any behavior-affecting declaration action and before an interactive value write to a declaration that requires elevated confirmation. Verification **MUST** go through the gear's own `StepUpVerifier` port, whose default binding has the platform's AuthN resolver authenticate the token and checks its claims, as DESIGN.md §4.2 *Value Writer* specifies; a binding that cannot fail is not a binding. Authorization **MUST** be decided before step-up is consulted, and an authorization or entitlement decision that cannot be obtained **MUST** deny.
+The system **MUST** enforce authorization through the `PolicyEnforcer` PEP against the target GTS resource type, **MUST** derive an `AccessScope` from the decision's constraints for handlers to apply as a query and visibility predicate, and **MUST** verify a fresh step-up token established at the identity provider before any behavior-affecting declaration action and before an interactive value write to a declaration that requires elevated confirmation. Verification **MUST** go through the gear's own `StepUpVerifier` port, whose default binding has the platform's AuthN resolver authenticate the token and checks its claims, as DESIGN.md §4.2 *Value Writer* specifies; a binding that cannot fail is not a binding. Authorization **MUST** be decided before step-up is consulted, and an authorization or entitlement decision that cannot be obtained **MUST** deny. A denial **MUST** be counted on `settings_authz_denial_total` by operation and reason (`denied`, `unavailable`, `constraints`) before the denials collapse into the one undifferentiated answer — PDP decisions at an enforcement point only; a probe's refusal and the write gate's own refusals are business rules and are not counted.
 
 **Implements**:
 - `cpt-cf-settings-service-algo-gear-foundation-authz-stepup`
@@ -334,6 +340,21 @@ The system **MUST** provide the shared Audit Emitter through which every mutatin
 **Touches**:
 - Entities: Audit Emitter
 
+### Telemetry Is Secret-Free and Bounded
+
+- [x] `p1` - **ID**: `cpt-cf-settings-service-dod-gear-foundation-telemetry`
+
+Every metric the gear emits **MUST** be registered on the gear's meter through a domain port whose methods take only static labels and numbers; no label **MAY** carry a setting key, tenant id, actor, value, secret or request path; label sets **MUST** be the finite sets the DESIGN names; and the test binding **MUST** count nothing.
+
+**Implements**:
+- `cpt-cf-settings-service-algo-gear-foundation-gear-init`
+- `cpt-cf-settings-service-algo-gear-foundation-authz-stepup`
+
+**Constraints**: `cpt-cf-settings-service-constraint-secrets-by-reference`
+
+**Touches**:
+- Entities: meter
+
 ## 6. Acceptance Criteria
 
 - [ ] The gear starts against an empty database, runs all migrations to completion, and reports ready
@@ -346,7 +367,7 @@ The system **MUST** provide the shared Audit Emitter through which every mutatin
 - [x] A bulk read of a category whose enumeration fails — a malformed category id, the store unreachable, a stored key that does not parse — is refused as a whole with that failure, never shortened by the rows it could not name; a category that files nothing answers an empty batch
 - [x] Every fallible trait method returns `CanonicalError`; no settings-specific error type appears in any trait signature
 - [x] `Unavailable`, `Retired`, and `NotFound` are distinguishable by a consumer without string matching
-- [x] The credential-absent outcome of `resolve_secret` is a different variant from the resolver's `NotFound`, so a placeholder can never be mistaken for a configured credential
+- [x] The missing-credential outcome of `resolve_secret` is a different variant from the resolver's `NotFound`, so a lost stored credential is never mistaken for an undeclared setting
 - [x] A canonical category the projection does not model arrives as the catch-all variant with its canonical value intact, rather than being dropped or collapsed
 - [x] Adding a variant to the projection leaves every trait signature unchanged
 - [x] Each wire-string constant converts to its typed value and back, and an unrecognised string is preserved rather than discarded
@@ -371,3 +392,10 @@ The system **MUST** provide the shared Audit Emitter through which every mutatin
 - [ ] A behavior-affecting action without a valid step-up assertion is denied, and one with a step-up assertion bound to a different principal is also denied
 - [ ] An `AccessScope` returned by the PEP is applied as a query predicate and not merely as a post-filter
 - [x] The Audit Emitter records a mutation with both pre-image and post-image available to the caller
+- [x] A PDP deny, an unreachable PDP and an uncompilable constraint count one denial each by reason, under the operation asked, and the response is the same `403` for all three; a category listing whose tally probe is refused and a masked read by a caller without the unmasked entitlement count no denial
+- [x] The gear's router installs no HTTP latency histogram of its own; REST latency comes from the host's `http.server.request.duration` by `http.route`
+- [x] `settings_service_ready` reads 1 after start and 0 after shutdown
+- [x] Every source×status and scope_class×scope_kind combination is published on each refresh, zero included, and a failed refresh leaves the gauges as they were
+- [x] No metric label carries a key, tenant, actor, value or path
+- [x] The test binding of every metrics port counts nothing
+- [x] `settings_values` labels a row at the root tenant `scope_kind` `platform` and any other row `tenant`

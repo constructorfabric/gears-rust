@@ -12,10 +12,7 @@ fn not_found_round_trips_through_problem() {
     let problem = Problem::from(original.clone());
     let recovered = CanonicalError::try_from(problem).expect("known problem_type");
 
-    assert!(matches!(recovered, CanonicalError::NotFound { .. }));
-    assert_eq!(recovered.detail(), original.detail());
-    assert_eq!(recovered.resource_type(), Some("invoice"));
-    assert_eq!(recovered.resource_name(), Some("42"));
+    assert_eq!(Problem::from(recovered), Problem::from(original));
 }
 
 #[test]
@@ -25,12 +22,10 @@ fn already_exists_round_trips_through_problem() {
         .with_resource_type("payment")
         .with_resource("xyz");
 
-    let problem = Problem::from(original);
+    let problem = Problem::from(original.clone());
     let recovered = CanonicalError::try_from(problem).expect("known problem_type");
 
-    assert!(matches!(recovered, CanonicalError::AlreadyExists { .. }));
-    assert_eq!(recovered.resource_type(), Some("payment"));
-    assert_eq!(recovered.resource_name(), Some("xyz"));
+    assert_eq!(Problem::from(recovered), Problem::from(original));
 }
 
 #[test]
@@ -41,12 +36,10 @@ fn permission_denied_round_trips_through_problem() {
             .with_resource_type("invoice")
             .with_resource("42");
 
-    let problem = Problem::from(original);
+    let problem = Problem::from(original.clone());
     let recovered = CanonicalError::try_from(problem).expect("known problem_type");
 
-    assert!(matches!(recovered, CanonicalError::PermissionDenied { .. }));
-    assert_eq!(recovered.resource_type(), Some("invoice"));
-    assert_eq!(recovered.resource_name(), Some("42"));
+    assert_eq!(Problem::from(recovered), Problem::from(original));
 }
 
 #[test]

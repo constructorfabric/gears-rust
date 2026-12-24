@@ -82,7 +82,7 @@ Step-up is verified through the platform. The token the caller presents is authe
 - **DECOMPOSITION**: [DECOMPOSITION.md](../DECOMPOSITION.md) entry 2.8
 - **Dependencies**: entry 2.5 for the current effective value the validate report and the impact preview compare against, and for the cache the commit evicts; entry 2.6, since every change commits its audit record in the same transaction and refuses without it; entry 2.7 for the caller's effective access; entry 2.4 for the Type Validator and the `setting_values` table; entry 2.3 for the declaration, its scope class and its `requires_step_up`.
 - **Sequences**: `cpt-cf-settings-service-seq-validate-and-set`
-- **Not applicable**: The service-principal SDK write `set_value` is R2; this feature enforces the gate table's machine column — refusal before validation on a declaration that requires step-up — for any caller the platform identifies as a service principal. Dependency Groups, and their all-or-nothing set, are R3. Consumer `change_notification` delivery and the cross-replica `cache_invalidate` broadcast are owned by the Settings Activation and are not bound in R1: the Change Publisher port is called, the local eviction is the write's only cache effect, and a second host would be stale for at most `cache_ttl_seconds`. Secret plaintext storage is the Secret Manager's (entry 2.9); this feature routes to its port and refuses a secret write as unavailable while nothing is bound to it. The platform-wide elevated session that replaces the token check is R2 and lands behind the same port.
+- **Not applicable**: The service-principal SDK write `set_value` is R2; this feature enforces the gate table's machine column — refusal before validation on a declaration that requires step-up — for any caller the platform identifies as a service principal. Dependency Groups, and their all-or-nothing set, are R3. Consumer `change_notification` delivery is owned by the Settings Activation, and the cross-replica `cache_invalidate` broadcast by entry 2.12 (`cpt-cf-settings-service-feature-replica-coherence`); neither is bound in R1: the Change Publisher port is called, the local eviction is the write's only cache effect, and a second host would be stale for at most `cache_ttl_seconds`. Secret plaintext storage is the Secret Manager's (entry 2.9); this feature routes to its port and refuses a secret write as unavailable while nothing is bound to it. The platform-wide elevated session that replaces the token check is R2 and lands behind the same port.
 
 ## 2. Actor Flows (CDSL)
 
@@ -110,8 +110,9 @@ Throughout, `tenant` omitted means the caller's own tenant, which for a platform
 4. [x] - `p1` - DB: SELECT the declaration by key; **IF** none, **OR** the caller's effective access is `hidden` → **RETURN** `404` - `inst-vw-val-4`
 5. [x] - `p1` - Validate the value through the Type Validator against the declaration's `value_type_id`, including the size cap and numeric canonicality, collecting field-level detail rather than stopping at the first fault - `inst-vw-val-5`
 6. [x] - `p1` - Resolve the current effective value and its source at the target through the Value Resolver - `inst-vw-val-6`
-7. [x] - `p1` - **IF** the scope class is `cascading` **AND** the request did not skip the impact → invoke the bounded impact walk for the target and the candidate value - `inst-vw-val-7`
-8. [x] - `p1` - **RETURN** `200` with `valid` and any violations, the current effective value and source, and the impact page when it was asked for; the call stores nothing, emits no audit record, and is never a prerequisite for a write - `inst-vw-val-8`
+7. [x] - `p1` - Render the effective value for the reader under the upward disclosure boundary, as the single read does (`inst-vr-aread-13`) — the reader tenant is the caller's own tenant, the root for a platform administrator: collapse the trail entries above the reader tenant into one leading `above: true` entry, leave `source_scope` and `fallback_scope` absent where they would name a scope above, and show each entry's `set_by` under the path rule, withheld as the mask token with `set_by_withheld: true` - `inst-vw-val-9`
+8. [x] - `p1` - **IF** the scope class is `cascading` **AND** the request did not skip the impact → invoke the bounded impact walk for the target and the candidate value - `inst-vw-val-7`
+9. [x] - `p1` - **RETURN** `200` with `valid` and any violations, the current effective value and source, and the impact page when it was asked for; the call stores nothing, emits no audit record, and is never a prerequisite for a write - `inst-vw-val-8`
 
 ### Set a Value
 
@@ -137,7 +138,7 @@ Throughout, `tenant` omitted means the caller's own tenant, which for a platform
 3. [x] - `p1` - Invoke commit one change with the value and the `If-Match` tag - `inst-vw-set-3`
 4. [x] - `p1` - **IF** the change was rejected → **RETURN** its outcome — `400` with field-level detail for an invalid value, `412` for a moved value, `503` for an unavailable dependency — with nothing stored - `inst-vw-set-4`
 5. [x] - `p1` - Mint a change set id for the request and carry it on the audit record, so the change is retrievable with any activation tracking that later refers to it - `inst-vw-set-5`
-6. [x] - `p1` - **RETURN** `200` with `old_value`, `new_value`, `scope` and the new `etag`; the value is effective on the next read - `inst-vw-set-6`
+6. [x] - `p1` - After the end-of-request publish of replica coherence (`cpt-cf-settings-service-flow-replica-coherence-publish`), **RETURN** `200` with `old_value`, `new_value`, `scope` and the new `etag`; the value is effective on the next read - `inst-vw-set-6`
 
 ### Set or Revert Several Values in One Call
 
@@ -160,10 +161,11 @@ Throughout, `tenant` omitted means the caller's own tenant, which for a platform
 4. [x] - `p1` - Mint one change set id for the request - `inst-vw-batch-4`
 5. [x] - `p1` - **FOR EACH** change, in order - `inst-vw-batch-5`
    1. [x] - `p1` - Read the operation the entry names: `set` carries a value and `revert` carries none — an explicit `null` is a value, only an absent `value` field is none; **IF** the key is not a setting key, **OR** the value contradicts the operation, **OR** the word is not one of the two → reject this change alone as `invalid`, published under the change set like any refusal, and continue; a revert takes the same gates, tag check and commit a set does and parts from it only in the change handed on, which the commit records as `revert` — and a revert of a scope holding no override is rejected `not_found` alone - `inst-vw-batch-10`
-   2. [x] - `p1` - Invoke the remaining write gates for its key and target, then commit one change; for a `secret`-trait target whose value is `{ "pending_id": … }`, the change adopts the entry staged earlier instead of carrying a value (the stage flow of entry 2.9) - `inst-vw-batch-6`
+   2. [x] - `p1` - Invoke the remaining write gates for its key and target, then commit one change; for a `secret`-trait target whose value is `{ "pending_id": … }`, the change adopts the entry staged earlier instead of carrying a value (the stage flow of entry 2.9). The key's mutation lock around each change, an exhausted wait answering that item alone `Unavailable` with nothing stored, lands with entry 2.13 (`cpt-cf-settings-service-flow-consumer-activation-record`). For an adopted staged secret with qualifying subscriptions, the one fetch of the staged plaintext that hashes the expected value lands with entry 2.13 (`inst-ca-record-12` of `cpt-cf-settings-service-flow-consumer-activation-record`) - `inst-vw-batch-6`
    3. [x] - `p1` - Record its outcome: the old and new value, scope and operation on success, or the error that rejected it; a failing change stores nothing and does not stop the others, and every rejected entry — at the gate, at validation or at commit — publishes `event_value_change_failed` under the batch's change set - `inst-vw-batch-7`
-6. [x] - `p1` - Evict the local cache for every committed change, then publish the committed keys under the change set id - `inst-vw-batch-8`
+6. [x] - `p1` - Evict the local cache for every committed change, then hand the request to the end-of-request publish of replica coherence (`cpt-cf-settings-service-flow-replica-coherence-publish`). The `change_notification`s published after the broadcast land with entry 2.13 (`cpt-cf-settings-service-flow-consumer-activation-publish`) - `inst-vw-batch-8`
 7. [x] - `p1` - **RETURN** `200` with one entry per change; the status reflects that every item was answered, and the caller reads the outcomes - `inst-vw-batch-9`
+8. [x] - `p1` - On every exit, **IF** the caller is non-interactive and a batch entry's declaration requires step-up → count `settings_step_up_total` by `operation` `batch` and `result` `service_principal` for the refusal made before the entries are judged - `inst-vw-batch-11`
 
 ### Revert a Value
 
@@ -183,7 +185,8 @@ Throughout, `tenant` omitted means the caller's own tenant, which for a platform
 2. [x] - `p1` - Invoke the write gate order; **IF** any gate refuses → **RETURN** its refusal - `inst-vw-rev-2`
 3. [x] - `p1` - Compute the fallback the scope will resolve to once its override is gone, through the Value Resolver — the same fallback `validate` reports beforehand - `inst-vw-rev-3`
 4. [x] - `p1` - Invoke commit one change as a removal of the scope's own row, guarded on `If-Match`; **IF** rejected → **RETURN** its outcome - `inst-vw-rev-4`
-5. [x] - `p1` - **RETURN** `200` with the resolved fallback and its source; the Schema Default is untouched by the revert - `inst-vw-rev-5`
+5. [x] - `p1` - Render the resulting effective value for the reader under the upward disclosure boundary, as the single read does (`inst-vr-aread-13`): collapse the trail entries above the reader tenant into one leading `above: true` entry, leave `source_scope` and `fallback_scope` absent where they would name a scope above, and show each entry's `set_by` under the path rule, withheld as the mask token with `set_by_withheld: true` - `inst-vw-rev-6`
+6. [x] - `p1` - After the end-of-request publish of replica coherence (`cpt-cf-settings-service-flow-replica-coherence-publish`), **RETURN** `200` with the resolved fallback and its source; the Schema Default is untouched by the revert - `inst-vw-rev-5`
 
 ### Clone a Value From Another Scope
 
@@ -206,7 +209,7 @@ Throughout, `tenant` omitted means the caller's own tenant, which for a platform
 4. [x] - `p1` - **IF** the declaration is `secret`-classified → **RETURN** `400` with reason `SecretNotCloneable`; copying a secret reference would couple the target to the source credential's lifecycle - `inst-vw-clone-4`
 5. [x] - `p1` - Resolve the effective value at the source through the Value Resolver - `inst-vw-clone-5`
 6. [x] - `p1` - Invoke commit one change at the target with that value, guarded on `If-Match`; **IF** rejected → **RETURN** its outcome - `inst-vw-clone-6`
-7. [x] - `p1` - **RETURN** `200` with `old_value`, `new_value`, `scope` and the new `etag` - `inst-vw-clone-7`
+7. [x] - `p1` - After the end-of-request publish of replica coherence (`cpt-cf-settings-service-flow-replica-coherence-publish`), **RETURN** `200` with `old_value`, `new_value`, `scope` and the new `etag` - `inst-vw-clone-7`
 
 ### Remove a Value
 
@@ -224,7 +227,8 @@ Throughout, `tenant` omitted means the caller's own tenant, which for a platform
 1. [x] - `p1` - Actor sends DELETE /settings-service/v1/settings/{key}/value?tenant={tenant_id} with `If-Match` and the step-up token where required - `inst-vw-rm-1`
 2. [x] - `p1` - Invoke the write gate order; **IF** any gate refuses → **RETURN** its refusal - `inst-vw-rm-2`
 3. [x] - `p1` - Invoke commit one change as a removal of the scope's own row, guarded on `If-Match`; **IF** rejected → **RETURN** its outcome - `inst-vw-rm-3`
-4. [x] - `p1` - **RETURN** `200` with the resulting effective value and source; declaration removal is a separate, immediate soft-delete and is not reachable here - `inst-vw-rm-4`
+4. [x] - `p1` - Render the resulting effective value for the reader under the upward disclosure boundary, as the single read does (`inst-vr-aread-13`): collapse the trail entries above the reader tenant into one leading `above: true` entry, leave `source_scope` and `fallback_scope` absent where they would name a scope above, and show each entry's `set_by` under the path rule, withheld as the mask token with `set_by_withheld: true` - `inst-vw-rm-5`
+5. [x] - `p1` - After the end-of-request publish of replica coherence (`cpt-cf-settings-service-flow-replica-coherence-publish`), **RETURN** `200` with the resulting effective value and source; declaration removal is a separate, immediate soft-delete and is not reachable here - `inst-vw-rm-4`
 
 ### Report Cascading Impact
 
@@ -286,21 +290,22 @@ Throughout, `tenant` omitted means the caller's own tenant, which for a platform
 
 - [x] `p1` - **ID**: `cpt-cf-settings-service-algo-value-writes-commit`
 
-**Input**: A declaration, a target tenant, the new value or a removal, the `If-Match` tag the caller presented, the actor and the change set id
+**Input**: A declaration, a target tenant, the new value or a removal, the `If-Match` tag the caller presented, the actor and the change set id, and the kind of change for the per-type counter
 
 **Output**: The committed change with its old and new value and new tag, or the reason it stored nothing
 
 **Steps**:
-1. [x] - `p1` - **IF** the change carries a value → validate it through the Type Validator against `value_type_id`, including the size cap and numeric canonicality; **IF** invalid → **RETURN** rejected with field-level detail, nothing stored - `inst-vw-commit-1`
+1. [x] - `p1` - **IF** the change carries a value **AND** the setting is declared by its own published type **AND** that type, as this process holds it, disagrees with the declaration's `has_secret_trait` → **RETURN** `409` `secretness_changed`, nothing stored anywhere: the row alone would decide where a credential is held, and a declaration its own type no longer agrees with is not a rule to store one by. **IF** the change carries a value → validate it through the Type Validator against `value_type_id`, including the size cap and numeric canonicality; **IF** invalid → **RETURN** rejected with field-level detail, nothing stored - `inst-vw-commit-1`
 2. [x] - `p1` - Judge the caller's `If-Match` against the current row before anything leaves the process — a stale or missing tag is refused here, so a refused write creates no store entry and no intent row; the commit judges it again under its lock, which is the check that decides — then, **IF** the declaration has the `secret` trait **AND** the change carries a value → hand the plaintext to the Secret Manager port before the transaction opens, since the Credential Store cannot join it, and take back a `secret_ref` unique to this write; **IF** nothing is bound to the port or the store cannot answer → **RETURN** rejected `503`; plaintext is never written to `value`, and a transaction that then fails releases the entry again - `inst-vw-commit-4`
-3. [x] - `p1` - Begin one transaction for this change alone; a request of several changes never shares one - `inst-vw-commit-2`
-4. [x] - `p1` - DB: SELECT the declaration row again under a share lock held to the commit — a retire or a major upgrade already under way holds that row for update, so the read waits for it and sees the outcome, and one that starts later waits for this commit and retains or copies this value; **IF** its `status` is `retired` → **RETURN** rejected as retired, nothing stored; the row written below and its audit record take this read's `data_classification` and secret trait, never the gate's snapshot; the caller's own effective access is derived again from the restriction rows on the chain the gate resolved — a restriction change takes the declaration row for update, so one under way is seen once it commits and one that starts later waits for this commit — **IF** `hidden` → **RETURN** `404`, **IF** otherwise not `overridable` → **RETURN** `403`; **IF** the declaration came to require step-up since the gate and no verified step-up stands behind this write → **RETURN** the `401` challenge — then DB: SELECT the scope's own row for the declaration, if any, and compute its value state tag; **IF** the presented tag does not match → **RETURN** rejected `412`, nothing stored, the stored value being the other writer's - `inst-vw-commit-3`
-5. [x] - `p1` - DB: INSERT or UPDATE setting_values for `(declaration_id, tenant_id)` with `value` or `secret_ref`, the denormalized `data_classification`, `set_by`, `last_change_at` now, and `needs_review` cleared — a valid re-set or a removal clears the flag — or DELETE the row for a removal — either filtered on the `last_change_at` the tag was compared against; **IF** no row matched → **RETURN** rejected `412`; the unique index guards the insert of a first row so two first writers cannot both land, the second refused `412` - `inst-vw-commit-5`
-6. [x] - `p1` - Invoke the audit sink's append in the same transaction with the pre-image and post-image masked by classification, the operation — `create`, `change`, `revert` or `remove` — the actor, the request id and the change set id; **IF** the append fails → roll back and **RETURN** rejected `503` - `inst-vw-commit-6`
+3. [x] - `p1` - Begin one transaction for this change alone; a request of several changes never shares one. The key's mutation lock, taken before this transaction opens and released after the eviction of `inst-vw-commit-8`, lands with entry 2.13 (`cpt-cf-settings-service-algo-consumer-activation-lock`) - `inst-vw-commit-2`
+4. [x] - `p1` - DB: SELECT the declaration row again under a share lock held to the commit — a retire or a major upgrade already under way holds that row for update, so the read waits for it and sees the outcome, and one that starts later waits for this commit and retains or copies this value; **IF** its `status` is `retired` → **RETURN** rejected as retired, nothing stored; the row written below and its audit record take this read's `data_classification` and secret trait, never the gate's snapshot; the caller's own effective access is derived again from the restriction rows on the chain the gate resolved — a restriction change takes the declaration row for update and, from entry 2.13, the key's mutation lock, so one under way is seen once it commits and one that starts later waits for this commit — **IF** `hidden` → **RETURN** `404`, **IF** otherwise not `overridable` → **RETURN** `403`; **IF** the declaration came to require step-up since the gate and no verified step-up stands behind this write → **RETURN** the `401` challenge — then DB: SELECT the scope's own row for the declaration, if any, and compute its value state tag; **IF** the presented tag does not match → **RETURN** rejected `412`, nothing stored, the stored value being the other writer's - `inst-vw-commit-3`
+5. [x] - `p1` - DB: INSERT or UPDATE setting_values for `(declaration_id, tenant_id)` with `value` or `secret_ref`, the denormalized `data_classification`, `set_by` and `set_by_tenant` — the setter's subject tenant from the request's security context, on insert and on overwrite alike —, `last_change_at` now, and `needs_review` cleared — a valid re-set or a removal clears the flag — or DELETE the row for a removal — either filtered on the `last_change_at` the tag was compared against; **IF** no row matched → **RETURN** rejected `412`; the unique index guards the insert of a first row so two first writers cannot both land, the second refused `412` - `inst-vw-commit-5`
+6. [x] - `p1` - Invoke the audit sink's append in the same transaction with the pre-image and post-image masked by classification, the operation — `create`, `change`, `revert` or `remove` — the actor, the request id and the change set id; **IF** the append fails → roll back and **RETURN** rejected `503`. The activation state of each affected subscription, written in this transaction after the append, lands with entry 2.13 (`cpt-cf-settings-service-flow-consumer-activation-record`) - `inst-vw-commit-6`
 7. [x] - `p1` - Commit; **IF** the commit fails → **RETURN** rejected `503` with nothing stored - `inst-vw-commit-7`
-8. [x] - `p1` - Evict the local cache for the key at the target, key-wide when the scope class is `cascading`, so descendants re-resolve lazily - `inst-vw-commit-8`
+8. [x] - `p1` - Evict the local cache for the key at the target, key-wide when the scope class is `cascading` or `global`, so descendants re-resolve lazily. The release of the key's mutation lock after this eviction lands with entry 2.13 (`cpt-cf-settings-service-algo-consumer-activation-lock`) - `inst-vw-commit-8`
 9. [x] - `p1` - Publish `event_value_changed` through the Change Publisher port, and on a rejection `event_value_change_failed` with the reason and the change set id — minted before the gate, so a refusal at the gate carries it too — so a failed change is a durable notification an operator can join to its request; a validation failure's reason is its field and code only, never the message, which may name part of the submitted value; count the outcome on `settings_value_writes_total` - `inst-vw-commit-9`
 10. [x] - `p1` - **RETURN** the old value, the new value, the scope and the new tag - `inst-vw-commit-10`
+11. [x] - `p1` - On every exit of this algorithm, count `settings_changes_total` by `change_type` — the kind of change from the Input: `clone` for a cloned value, else `set` for the `create` and `change` operations of step 6 (an adopted staged secret included), `revert`, `remove` — and `outcome` beside `settings_value_writes_total`: `committed` after the durable commit of step 7, `rejected` on a rejection at the gate, at validation or at commit, never inside the transaction; an entry whose kind cannot be determined — an unrecognised operation, a refusal on its text — counts on `settings_value_writes_total` only; a batch counts each entry it judges - `inst-vw-commit-11`
 
 ### Value State Tag
 
@@ -341,7 +346,7 @@ Not applicable. A value has no lifecycle of its own beyond being present or abse
 
 - [x] `p1` - **ID**: `cpt-cf-settings-service-dod-value-writes-operations`
 
-The system **MUST** expose validate, set, batch, revert, clone, remove and impact over `/settings-service/v1/settings/{key}` as the design's REST surface specifies, with `tenant` naming the target and defaulting to the caller's own tenant, every write targeting the caller's own tenant or a descendant within its subtree, and every value operation taking effect when the caller performs it — no pending state and no separate activation step.
+The system **MUST** expose validate, set, batch, revert, clone, remove and impact over `/settings-service/v1/settings/{key}` as the design's REST surface specifies, with `tenant` naming the target and defaulting to the caller's own tenant, every write targeting the caller's own tenant or a descendant within its subtree, and every value operation taking effect when the caller performs it — no pending state and no separate activation step. Every write **MUST** record `set_by_tenant` with `set_by`, and every response embedding an effective value — validate, revert, remove — **MUST** render it for the reader under the upward disclosure boundary.
 
 **Implements**:
 - `cpt-cf-settings-service-flow-value-writes-validate`
@@ -426,7 +431,7 @@ Every write **MUST** be guarded on the tag the caller presents: the target scope
 
 - [x] `p1` - **ID**: `cpt-cf-settings-service-dod-value-writes-ordering`
 
-A change **MUST** count as set only once it is durably committed, and the order after the commit **MUST** be: evict the local cache — key-wide for a `cascading` setting — then publish through the Change Publisher port. No consumer **MUST** be able to observe an invalidation or a change event for a value that is not yet stored. A valid re-set or a removal **MUST** clear the row's `needs_review` flag.
+A change **MUST** count as set only once it is durably committed, and the order after the commit **MUST** be: evict the local cache — key-wide for a `cascading` or `global` setting — then the end-of-request publish of replica coherence. No consumer **MUST** be able to observe an invalidation or a change event for a value that is not yet stored. A valid re-set or a removal **MUST** clear the row's `needs_review` flag.
 
 **Implements**:
 - `cpt-cf-settings-service-algo-value-writes-commit`
@@ -481,7 +486,7 @@ A write to a `secret`-trait declaration **MUST** hand the plaintext to the Secre
 
 - [x] `p1` - **ID**: `cpt-cf-settings-service-dod-value-writes-observability`
 
-Every committed change **MUST** publish `event_value_changed` and every rejected one — at the gate, at validation or at commit — `event_value_change_failed` with its reason and its change set id — for a validation failure the field and code only, since the event travels further than the answer and the value may be a credential or personal data — and the service **MUST** expose `settings_value_writes_total` by result, `settings_value_write_failure_ratio` for the platform dashboards, and `settings_step_up_total` by operation and result.
+Every committed change **MUST** publish `event_value_changed` and every rejected one — at the gate, at validation or at commit — `event_value_change_failed` with its reason and its change set id — for a validation failure the field and code only, since the event travels further than the answer and the value may be a credential or personal data — and the service **MUST** expose `settings_value_writes_total` by result, from which the platform dashboards derive `settings_value_write_failure_ratio` (not emitted by the gear), and `settings_step_up_total` by operation and result, with `settings_changes_total` by `change_type` and `outcome` as the per-type breakdown of the first.
 
 **Implements**:
 - `cpt-cf-settings-service-algo-value-writes-commit`
@@ -525,3 +530,10 @@ Every committed change **MUST** publish `event_value_changed` and every rejected
 - [x] The impact walk over a subtree of a thousand tenants asks the tenant resolver and the database the same fixed number of times as over five hundred, and `validate` of a cascading setting carries that report; a walk whose subtree the tenant resolver never answers returns a truncated report with nothing scanned instead of waiting
 - [x] A committed change publishes `event_value_changed` and a rejected one `event_value_change_failed`; `settings_value_writes_total` and `settings_step_up_total` count both outcomes
 - [x] With no `StepUpVerifier` bound, reads keep serving and every write to a declaration that requires step-up refuses
+- [x] A write records `set_by_tenant` with `set_by`, on the first insert and on an overwrite
+- [x] An overwrite by a platform administrator over a row a tenant set withholds the new setter from the tenant reader, and an overwrite by the tenant over a platform-set row shows it
+- [x] The effective value embedded in a validate, revert or remove response is rendered for the reader: the scopes above its tenant collapsed into one `above` entry, `source_scope` and `fallback_scope` absent when above, and a setter off the path from the reader tenant to the entry's scope withheld
+- [x] Set, batch and clone responses carry no provenance and are unchanged
+- [x] A set, a revert, a remove and a clone each count one change of their type on `settings_changes_total`, `committed` or `rejected`, and a batch of three counts three; an entry refused on its text counts on `settings_value_writes_total` only
+- [x] A batch by a non-interactive caller touching a declaration that requires step-up counts one `settings_step_up_total` outcome under `batch`/`service_principal`
+- [x] A change whose commit fails counts `rejected`, not `committed`

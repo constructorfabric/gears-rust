@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-graph-storage"
-version = "0.1.4"
+version = "0.4.4"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -49,10 +49,10 @@ tracing = { workspace = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
+serde_html_form = { workspace = true }
 utoipa = { workspace = true, features = ["time"] }
 jsonschema = { workspace = true }
 gts = { workspace = true }
-aws-lc-rs = { workspace = true }
 hex = { workspace = true }
 
 axum = { workspace = true, features = ["macros"] }
@@ -61,13 +61,20 @@ http = { workspace = true }
 toolkit = { workspace = true }
 authz-resolver = { workspace = true }
 authz-resolver-sdk = { workspace = true }
+# Offboarding asks the platform whether a tenant is marked deleted before it
+# fences it; the resolver is looked up when that is asked, not at boot.
+tenant-resolver-sdk = { workspace = true }
+# Lets a test check the offboarding order names every kind of state.
+strum = { workspace = true }
+# Spreads the offboarding worker's passes so replicas started together drift
+# apart.
+rand = { workspace = true }
 toolkit-canonical-errors = { workspace = true, features = ["axum", "utoipa"] }
 toolkit-http = { workspace = true }
 toolkit-security = { workspace = true }
 toolkit-macros = { workspace = true }
 toolkit-gts = { workspace = true }
 toolkit-odata = { workspace = true, features = ["with-utoipa"] }
-toolkit-odata-macros = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
@@ -77,6 +84,7 @@ toolkit-db = { workspace = true, features = ["pg"] }
 toolkit-db-macros = { workspace = true }
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 # Re-imports this crate with `test-support` on, so the in-memory double is
 # available to `tests/`. Cargo unifies the lib-under-test edge with this one
 # into a single compilation, exactly as bss-pricing does for its own harness.
@@ -87,14 +95,28 @@ test-containers = { workspace = true }
 graph-storage-sdk = { workspace = true, features = ["test-support"] }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# `test-util`: a paused clock for the worker and resolver-timeout cases.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 # Deliberately *not* `integration`. That feature gates toolkit-db's own
 # Docker-backed tests, and cargo unifies features across a workspace build —
 # so asking for it here turns those tests on for every `cargo test
 # --workspace` in the repository, including the macOS lane, which has no
 # Docker and fails on them. Nothing in this gear's tests needs it:
 # `run_migrations_for_testing` is not behind it.
-toolkit-db = { workspace = true, features = ["pg"] }
+toolkit-db = { workspace = true, features = ["pg", "sqlite"] }
+# The real registry, seeded from this crate's inventory: one bad entry would stop
+# its startup, and the platform with it (`tests/types_registry.rs`).
+# Path-only on purpose: the registry is not a (transitive) normal dependency of
+# this crate, so release-plz need not publish it first, and a versioned dev-dep
+# would fail `cargo publish` (`make check-release-config`, docs/RELEASING.md).
+types-registry = { package = "cf-gears-types-registry", path = "../../system/types-registry/types-registry" }
+types-registry-sdk = { workspace = true }
 # Drives the gear's own axum router in-process: the REST cases send real
 # requests through it rather than calling the handlers as functions.
 tower = { workspace = true }
+# The target-tenant cases run against the platform's tenant-hierarchy PDP, over
+# a tenant tree from the static resolver's configuration (gears-rust #5623).
+# Captures the events a refused target tenant must log (`tests/target_tenant.rs`).
+tracing-subscriber = { workspace = true }
+tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", path = "../../system/authz-resolver/plugins/tr-authz-plugin" }
+static-tr-plugin = { package = "cf-gears-static-tr-plugin", path = "../../system/tenant-resolver/plugins/static-tr-plugin" }

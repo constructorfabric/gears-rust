@@ -2,11 +2,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use toolkit::Gear;
-use toolkit::client_hub::ClientScope;
 use toolkit::context::GearCtx;
 use toolkit::gts::PluginV1;
+use toolkit::gts_publication::GtsPublicationInputs;
+use toolkit::plugins::bind_plugin_instances;
 use tracing::info;
-use types_registry_sdk::{RegisterResult, TypesRegistryClient};
+use types_registry_sdk::GtsId;
 use usage_collector_sdk::{UsageCollectorPluginSpecV1, UsageCollectorPluginV1};
 
 use crate::config::ClickHousePluginConfig;
@@ -14,23 +15,51 @@ use crate::domain::adapter::StorageAdapter;
 use crate::domain::ports::{CatalogStore, RecordStore};
 use crate::infra::metrics::Metrics;
 use crate::infra::storage::catalog_store::ChCatalogStore;
-use crate::infra::storage::pool::{
-    apply_migrations, build_client, ensure_insert_dedup_window, ensure_retention_ttl,
-};
+use crate::infra::storage::migrator::{MigrationOptions, migration_client, run_migrations};
+use crate::infra::storage::pool::{build_client, ensure_retention_ttl, validate_cluster_schema};
 use crate::infra::storage::record_store::ChRecordStore;
+use crate::infra::storage::topology::Topology;
+
+/// GTS instance segment of this plugin's registration.
+pub const INSTANCE_SUFFIX: &str = "cf.core._.clickhouse_usage_collector.v1";
 
 /// `ClickHouse` Usage Collector storage backend plugin module.
 ///
-/// Conforms to the storage Plugin SPI: connects and migrates a `ClickHouse`
-/// database, performs the full GTS registration handshake, then registers
-/// the scoped `StorageAdapter` client so the plugin host resolves it on
-/// first dispatch.
+/// Conforms to the storage Plugin SPI. The runtime publishes the plugin
+/// instance built from the configuration (vendor + priority) before `init`;
+/// `init` connects and migrates a `ClickHouse` database, then binds the
+/// scoped `StorageAdapter` client to the admitted instance so the plugin host
+/// resolves it on first dispatch. Until then the host reports the plugin
+/// unavailable.
 ///
-/// Its only gear dependency is `types_registry` (for the registration
-/// handshake); no cluster or coordination backend is required.
-#[toolkit::gear(name = "clickhouse-usage-collector-plugin", deps = [types_registry])]
+/// It has no gear dependency: the gear never calls the registry itself, so
+/// the registry may run in another process, and no cluster or coordination
+/// backend is required.
+#[toolkit::gear(
+    name = "clickhouse-usage-collector-plugin",
+    gts_publication(entities = Self::plugin_instance),
+)]
 #[derive(Default)]
 pub struct ClickHouseUsageCollectorPlugin;
+
+impl ClickHouseUsageCollectorPlugin {
+    /// The publication's config-only document: the plugin instance. An invalid
+    /// configuration fails here, before anything reaches the registry.
+    fn plugin_instance(
+        inputs: &GtsPublicationInputs<'_>,
+    ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
+        let cfg: ClickHousePluginConfig = inputs.config_expanded_or_default()?;
+        cfg.validate().map_err(|e| {
+            anyhow::anyhow!("invalid clickhouse-usage-collector-plugin config: {e}")
+        })?;
+        let (id, document) = PluginV1::<UsageCollectorPluginSpecV1>::build_registration(
+            INSTANCE_SUFFIX,
+            cfg.vendor,
+            cfg.priority,
+        )?;
+        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
+    }
+}
 
 #[async_trait]
 impl Gear for ClickHouseUsageCollectorPlugin {
@@ -40,6 +69,9 @@ impl Gear for ClickHouseUsageCollectorPlugin {
         cfg.validate().map_err(|e| {
             anyhow::anyhow!("invalid clickhouse-usage-collector-plugin config: {e}")
         })?;
+        // The runtime admitted this gear's instance before `init`: with none to
+        // bind, fail before any startup I/O.
+        let manifest = ctx.gts_publication_manifest()?;
 
         // Build the metric inventory once; shared via Arc across all stores.
         // The gear token is bound so the request path stops re-arming the
@@ -61,6 +93,7 @@ impl Gear for ClickHouseUsageCollectorPlugin {
         // cancellation drops the future and is not counted as a failure. The
         // block yields the `client` it built.
         let client_deadline = cfg.client_deadline();
+        let topology = Topology::from_config(&cfg);
         let client = tokio::select! {
             biased;
             () = cancel.cancelled() => {
@@ -75,20 +108,72 @@ impl Gear for ClickHouseUsageCollectorPlugin {
                 // the `clickhouse` crate's hardcoded provider.
                 let client = build_client(&cfg)?;
 
-                // Step B: Run the embedded idempotent schema migration, then
-                // reconcile usage_records TTL with the configured retention
-                // window. Both are bounded by the same client-side deadline the
-                // request path uses: a hung init is worse than a failed one,
-                // since it never surfaces.
-                apply_migrations(&client, client_deadline)
-                    .await
-                    .inspect_err(|_| metrics.inc_migration_failure())?;
-                ensure_retention_ttl(&client, cfg.retention_period_secs, client_deadline)
-                    .await
-                    .inspect_err(|_| metrics.inc_migration_failure())?;
-                ensure_insert_dedup_window(&client, client_deadline)
-                    .await
-                    .inspect_err(|_| metrics.inc_migration_failure())?;
+                // Step B: Provision the schema. Every step is bounded by a
+                // client-side deadline — the request path's, or the cluster
+                // migration budget for `ON CLUSTER` DDL: a hung init is worse than a failed one, since it
+                // never surfaces.
+                match (&topology, &cfg.cluster) {
+                    // Single node: run the pending versioned migrations, then
+                    // reconcile usage_records TTL with the configured
+                    // retention window.
+                    (Topology::SingleNode, _) => {
+                        let opts = MigrationOptions {
+                            retention_period_secs: cfg.retention_period_secs,
+                        };
+                        run_migrations(&client, &topology, opts, client_deadline)
+                            .await
+                            .inspect_err(|_| metrics.inc_migration_failure())?;
+                        ensure_retention_ttl(
+                            &client,
+                            &topology,
+                            cfg.retention_period_secs,
+                            client_deadline,
+                        )
+                        .await
+                        .inspect_err(|_| metrics.inc_migration_failure())?;
+                    }
+                    // Cluster, plugin-managed schema: the same, `ON CLUSTER`,
+                    // under the longer migration budget; validation stays the
+                    // final gate.
+                    (Topology::Cluster { .. }, Some(cluster)) if cluster.manage_schema => {
+                        let opts = MigrationOptions {
+                            retention_period_secs: cfg.retention_period_secs,
+                        };
+                        let deadline = cluster.migration_deadline();
+                        let migration_client =
+                            migration_client(&client, cluster.migration_statement_timeout_secs);
+                        run_migrations(&migration_client, &topology, opts, deadline)
+                            .await
+                            .inspect_err(|_| metrics.inc_migration_failure())?;
+                        ensure_retention_ttl(
+                            &migration_client,
+                            &topology,
+                            cfg.retention_period_secs,
+                            deadline,
+                        )
+                            .await
+                            .inspect_err(|_| metrics.inc_migration_failure())?;
+                        validate_cluster_schema(
+                            &client,
+                            &topology,
+                            cfg.retention_period_secs,
+                            client_deadline,
+                        )
+                        .await
+                        .inspect_err(|_| metrics.inc_migration_failure())?;
+                    }
+                    // Cluster, operator-provisioned schema: only check it.
+                    (Topology::Cluster { .. }, _) => {
+                        validate_cluster_schema(
+                            &client,
+                            &topology,
+                            cfg.retention_period_secs,
+                            client_deadline,
+                        )
+                        .await
+                        .inspect_err(|_| metrics.inc_migration_failure())?;
+                    }
+                }
                 Ok::<_, anyhow::Error>(client)
             } => res?,
         };
@@ -110,36 +195,20 @@ impl Gear for ClickHouseUsageCollectorPlugin {
             cancel.clone(),
             Arc::clone(&metrics),
             client_deadline,
+            topology,
         ));
 
         // Construct the SPI adapter over the real stores.
         let service: Arc<dyn UsageCollectorPluginV1> =
             Arc::new(StorageAdapter::new(record_store, catalog_store));
 
-        // --- Four-step GTS / types-registry / ClientHub handshake ---
-
-        // Step 1: build registration payload for this plugin instance.
-        let (instance_id, instance_json) =
-            PluginV1::<UsageCollectorPluginSpecV1>::build_registration(
-                "cf.core._.clickhouse_usage_collector.v1",
-                cfg.vendor.clone(),
-                cfg.priority,
-            )?;
-
-        // Step 2: publish to types-registry.
-        let registry = ctx.client_hub().get::<dyn TypesRegistryClient>()?;
-        let results = registry.register(vec![instance_json]).await?;
-
-        // Step 3: ensure all registrations succeeded.
-        RegisterResult::ensure_all_ok(&results)?;
-
-        // Step 4: register the scoped backend client in ClientHub so the plugin
-        // host resolves it on first dispatch.
-        ctx.client_hub()
-            .register_scoped::<dyn UsageCollectorPluginV1>(
-                ClientScope::gts_id(&instance_id),
-                service,
-            );
+        // Bind the scoped backend client in ClientHub under the admitted
+        // instance so the plugin host resolves it on first dispatch.
+        bind_plugin_instances::<UsageCollectorPluginSpecV1, _>(
+            &ctx.client_hub(),
+            manifest.documents(),
+            &service,
+        )?;
 
         // Signal plugin-local readiness after a successful init. From here on
         // the request path owns the gauge's live value: `tracked_ch_err`
@@ -168,10 +237,9 @@ impl Gear for ClickHouseUsageCollectorPlugin {
         });
 
         info!(
-            instance_id = %instance_id,
             vendor = %cfg.vendor,
             priority = cfg.priority,
-            "Registered ClickHouse usage-collector plugin instance"
+            "ClickHouse usage-collector plugin ready"
         );
         Ok(())
     }

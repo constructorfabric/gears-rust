@@ -26,6 +26,10 @@ pub struct GearCtx {
     client_hub: Arc<crate::client_hub::ClientHub>,
     cancellation_token: CancellationToken,
     internal_token_provider: Option<InternalTokenProvider>,
+    /// This gear's admitted GTS manifest; see [`GearCtx::gts_publication_manifest`].
+    gts_publication_manifest: Option<Arc<crate::gts_publication::GtsManifest>>,
+    /// Every gear's admitted manifest; see [`GearCtx::admitted_plugin_instance_ids`].
+    gts_admitted: GtsAdmittedManifests,
     #[cfg(feature = "db")]
     db: Option<DbProvider>,
 }
@@ -41,6 +45,9 @@ pub struct GearContextBuilder {
     client_hub: Arc<crate::client_hub::ClientHub>,
     root_token: CancellationToken,
     internal_token_provider: Option<InternalTokenProvider>,
+    /// Admitted manifests by gear, filled once the application group's
+    /// publication is admitted and before any application `init`.
+    gts_publication_manifests: GtsAdmittedManifests,
     #[cfg(feature = "db")]
     db_manager: Option<Arc<DbManager>>, // internal only, never exposed to gears
 }
@@ -58,6 +65,7 @@ impl GearContextBuilder {
             client_hub,
             root_token,
             internal_token_provider: None,
+            gts_publication_manifests: GtsAdmittedManifests::default(),
             #[cfg(feature = "db")]
             db_manager: None,
         }
@@ -68,6 +76,13 @@ impl GearContextBuilder {
     pub fn with_internal_token_provider(mut self, provider: Option<InternalTokenProvider>) -> Self {
         self.internal_token_provider = provider;
         self
+    }
+
+    /// The store the runtime fills with each gear's admitted manifest; every
+    /// context built afterwards reads its gear's manifest from it.
+    #[must_use]
+    pub(crate) fn gts_admitted_manifests(&self) -> GtsAdmittedManifests {
+        self.gts_publication_manifests.clone()
     }
 
     /// Attach a `DbManager` used by [`for_gear`](Self::for_gear) to resolve
@@ -92,6 +107,20 @@ impl GearContextBuilder {
         self.internal_token_provider.as_ref()
     }
 
+    /// Build the context of a gear's `pre_init`: like [`for_gear`](Self::for_gear),
+    /// but with no database handle and no admitted GTS manifest, since the
+    /// gear's group is neither migrated nor published yet.
+    pub(crate) fn for_gear_before_migrations(&self, gear_name: &str) -> GearCtx {
+        GearCtx::new(
+            Arc::<str>::from(gear_name),
+            self.instance_id,
+            self.config_provider.clone(),
+            self.client_hub.clone(),
+            self.root_token.child_token(),
+        )
+        .with_internal_token_provider(self.internal_token_provider.clone())
+    }
+
     /// Build a gear-scoped context, resolving the `DbHandle` for the given
     /// gear when the `db` feature is enabled.
     ///
@@ -110,7 +139,12 @@ impl GearContextBuilder {
             self.client_hub.clone(),
             self.root_token.child_token(),
         )
-        .with_internal_token_provider(self.internal_token_provider.clone());
+        .with_internal_token_provider(self.internal_token_provider.clone())
+        .with_gts_admitted(self.gts_publication_manifests.clone());
+        let ctx = match self.gts_publication_manifests.get(gear_name) {
+            Some(manifest) => ctx.with_gts_publication_manifest(manifest),
+            None => ctx,
+        };
         #[cfg(feature = "db")]
         let ctx = if let Some(mgr) = &self.db_manager
             && let Some(handle) = mgr.get(gear_name).await?
@@ -120,6 +154,68 @@ impl GearContextBuilder {
             ctx
         };
         Ok(ctx)
+    }
+}
+
+/// Each gear's admitted GTS manifest, by gear name. Written once by the
+/// runtime when the application group's publication is admitted; the
+/// manifests are never rebuilt from the configuration afterwards.
+#[derive(Clone, Default)]
+pub(crate) struct GtsAdmittedManifests(
+    Arc<
+        parking_lot::RwLock<
+            std::collections::HashMap<String, Arc<crate::gts_publication::GtsManifest>>,
+        >,
+    >,
+);
+
+impl GtsAdmittedManifests {
+    /// Record `manifest` as admitted for its publisher gear.
+    pub(crate) fn insert(&self, manifest: Arc<crate::gts_publication::GtsManifest>) {
+        self.0
+            .write()
+            .insert(manifest.publisher_name().to_owned(), manifest);
+    }
+
+    /// The admitted manifest of `gear`, if any.
+    #[must_use]
+    fn get(&self, gear: &str) -> Option<Arc<crate::gts_publication::GtsManifest>> {
+        self.0.read().get(gear).cloned()
+    }
+
+    /// Ids of every instance of plugin spec `P` across all admitted manifests,
+    /// sorted and deduplicated.
+    ///
+    /// Matching follows GTS rules ([`gts::GtsId::matches_pattern`] against
+    /// `P`'s type id), like the registry's own listing: instances of types
+    /// derived from `P`, and of compatible minor versions of it (`…v1.0~…`
+    /// under `…v1~`), count as instances of `P`.
+    #[must_use]
+    fn instance_ids_of<P: gts::GtsSchema>(&self) -> Vec<gts::GtsInstanceId> {
+        // `P::TYPE_ID` is a spec's static type id, generated by its schema
+        // macro, so it always parses; matching nothing is the only answer for
+        // a spec that does not.
+        let Some(spec) = crate::plugins::spec_instances_pattern::<P>() else {
+            tracing::error!(
+                type_id = P::TYPE_ID,
+                "plugin spec type id is not a valid pattern"
+            );
+            return Vec::new();
+        };
+        let mut ids: Vec<gts::GtsInstanceId> = self
+            .0
+            .read()
+            .values()
+            .flat_map(|manifest| manifest.documents().iter())
+            .map(|(id, _)| id)
+            .filter(|id| crate::plugins::is_instance_of(id, &spec))
+            // `gts` offers no conversion from a parsed `GtsId`; an instance id
+            // that matched above always converts.
+            .filter_map(|id| gts::GtsInstanceId::try_new(id.as_ref()).ok())
+            .collect();
+        ids.sort_by(|a, b| a.as_ref().cmp(b.as_ref()));
+        ids.dedup();
+        ids
     }
 }
 
@@ -134,13 +230,21 @@ impl GearCtx {
         client_hub: Arc<crate::client_hub::ClientHub>,
         cancellation_token: CancellationToken,
     ) -> Self {
+        let gear_name: Arc<str> = gear_name.into();
+        let client_hub = if client_hub.owner() == Some(&*gear_name) {
+            client_hub
+        } else {
+            client_hub.for_gear(Arc::clone(&gear_name))
+        };
         Self {
-            gear_name: gear_name.into(),
+            client_hub,
+            gear_name,
             instance_id,
             config_provider,
-            client_hub,
             cancellation_token,
             internal_token_provider: None,
+            gts_publication_manifest: None,
+            gts_admitted: GtsAdmittedManifests::default(),
             #[cfg(feature = "db")]
             db: None,
         }
@@ -179,6 +283,73 @@ impl GearCtx {
         self.internal_token_provider.clone()
     }
 
+    /// Attach the runtime's store of every gear's admitted manifest.
+    pub(crate) fn with_gts_admitted(mut self, admitted: GtsAdmittedManifests) -> Self {
+        self.gts_admitted = admitted;
+        self
+    }
+
+    /// Attach this gear's admitted GTS manifest: the runtime's, after the barrier.
+    pub(crate) fn with_gts_publication_manifest(
+        mut self,
+        manifest: Arc<crate::gts_publication::GtsManifest>,
+    ) -> Self {
+        self.gts_publication_manifest = Some(manifest);
+        self
+    }
+
+    /// Attach an admitted-manifest fixture in downstream gear tests.
+    ///
+    /// Requires the `test-support` feature, enabled through a dev-dependency.
+    /// This bypasses publication; tests of admission must exercise the runtime
+    /// or publish through `PreparedGtsPublication` before using this helper.
+    #[cfg(feature = "test-support")]
+    pub fn with_gts_publication_manifest_for_test(
+        self,
+        manifest: Arc<crate::gts_publication::GtsManifest>,
+    ) -> Self {
+        self.with_gts_publication_manifest(manifest)
+    }
+
+    /// The documents of this gear's `gts_publication(...)`, admitted before `init`.
+    /// Plugins bind scoped clients to its instances. This is the published manifest,
+    /// never rebuilt from configuration.
+    ///
+    /// # Errors
+    /// No `gts_publication(...)` declaration, or no admitted manifest in this context
+    /// (e.g. during `pre_init` or outside the runtime).
+    pub fn gts_publication_manifest(
+        &self,
+    ) -> anyhow::Result<Arc<crate::gts_publication::GtsManifest>> {
+        self.gts_publication_manifest.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "gear '{}' has no admitted GTS manifest: it declares no `gts_publication(...)`, or the \
+                 runtime did not publish it",
+                self.gear_name
+            )
+        })
+    }
+
+    /// Ids of every instance of plugin spec `P` that any gear of this process
+    /// published through its `gts_publication(...)`, as admitted to the types
+    /// registry, sorted.
+    ///
+    /// The runtime admits every application gear's manifest before any
+    /// application `init`, and the set never changes afterwards: it is what
+    /// this binary and its configuration declare, not what the registry lists
+    /// now. A consumer that must not lose track of a plugin (a security
+    /// control whose absence would be a grant) can therefore treat these
+    /// instances as expected, and refuse to proceed when one of them is no
+    /// longer listed or has no client, instead of trusting a mutable registry
+    /// listing.
+    ///
+    /// Empty in a context the runtime did not build (no publication was
+    /// admitted there) and in `pre_init`.
+    #[must_use]
+    pub fn admitted_plugin_instance_ids<P: gts::GtsSchema>(&self) -> Vec<gts::GtsInstanceId> {
+        self.gts_admitted.instance_ids_of::<P>()
+    }
+
     /// Attach the per-gear database entrypoint.
     #[cfg(feature = "db")]
     pub fn with_db(mut self, db: DbProvider) -> Self {
@@ -210,7 +381,11 @@ impl GearCtx {
         &*self.config_provider
     }
 
-    /// Get the `ClientHub` for dependency resolution.
+    /// Get this gear's view of the `ClientHub` for dependency resolution.
+    ///
+    /// Local registrations are shared by all gears; remote proxies wired by
+    /// this gear's `#[toolkit::consumes]` are its own (see
+    /// [`ClientHub::for_gear`](crate::client_hub::ClientHub::for_gear)).
     #[inline]
     #[must_use]
     pub fn client_hub(&self) -> Arc<crate::client_hub::ClientHub> {
@@ -390,6 +565,8 @@ impl GearCtx {
             client_hub: self.client_hub.clone(),
             cancellation_token: self.cancellation_token.clone(),
             internal_token_provider: self.internal_token_provider.clone(),
+            gts_publication_manifest: self.gts_publication_manifest.clone(),
+            gts_admitted: self.gts_admitted.clone(),
             #[cfg(feature = "db")]
             db: None,
         }
@@ -503,6 +680,150 @@ mod tests {
         assert_eq!(config, TestConfig::default());
     }
 
+    /// The `pre_init` context carries neither the database handle nor the
+    /// admitted GTS manifest that the later contexts of the same gear carry.
+    #[tokio::test]
+    async fn the_context_before_migrations_has_no_database_and_no_admitted_manifest() {
+        let builder = GearContextBuilder::new(
+            Uuid::new_v4(),
+            Arc::new(MockConfigProvider::new()),
+            Arc::new(crate::client_hub::ClientHub::default()),
+            CancellationToken::new(),
+        );
+        #[cfg(feature = "db")]
+        let (builder, _dir) = {
+            let dir = tempfile::TempDir::new().unwrap();
+            let dsn = format!("sqlite://{}", dir.path().join("gear.db").display());
+            let figment = figment::Figment::new().merge(figment::providers::Serialized::defaults(
+                json!({ "gears": { "test_gear": { "database": { "dsn": dsn } } } }),
+            ));
+            let manager = DbManager::from_figment(figment, dir.path().to_path_buf()).unwrap();
+            (builder.with_db_manager(Arc::new(manager)), dir)
+        };
+        builder.gts_admitted_manifests().insert(Arc::new(
+            crate::gts_publication::GtsManifest::build("test_gear", "1.0.0", Vec::new()).unwrap(),
+        ));
+
+        let later = builder.for_gear("test_gear").await.unwrap();
+        assert!(later.gts_publication_manifest().is_ok());
+        #[cfg(feature = "db")]
+        assert!(later.db().is_some());
+
+        let early = builder.for_gear_before_migrations("test_gear");
+        assert!(early.gts_publication_manifest().is_err());
+        #[cfg(feature = "db")]
+        assert!(early.db().is_none());
+        assert_eq!(early.gear_name(), "test_gear");
+    }
+
+    /// Every gear's context sees the instances of a plugin spec that any gear
+    /// published, and only that spec's; `pre_init` sees none.
+    #[tokio::test]
+    async fn admitted_plugin_instance_ids_span_every_gear_and_only_the_spec() {
+        use crate::gts::PluginV1;
+        use crate::gts_publication::{DeclarationSource, GtsManifest};
+        use toolkit_gts::gts_type_schema;
+
+        #[derive(Default)]
+        #[gts_type_schema(
+            dir_path = "schemas",
+            base = PluginV1,
+            type_id = gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.ctx_test.plugin.v1~"),
+            description = "Context test plugin specification",
+            properties = "",
+        )]
+        struct CtxTestSpecV1;
+
+        #[derive(Default)]
+        #[gts_type_schema(
+            dir_path = "schemas",
+            base = PluginV1,
+            type_id = gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.ctx_other.plugin.v1~"),
+            description = "Another context test plugin specification",
+            properties = "",
+        )]
+        struct CtxOtherSpecV1;
+
+        /// An instance's `(id, document text)`.
+        fn pair((id, content): (impl ToString, serde_json::Value)) -> (String, String) {
+            (id.to_string(), content.to_string())
+        }
+
+        let builder = GearContextBuilder::new(
+            Uuid::new_v4(),
+            Arc::new(MockConfigProvider::new()),
+            Arc::new(crate::client_hub::ClientHub::default()),
+            CancellationToken::new(),
+        );
+        let in_a = pair(
+            PluginV1::<CtxTestSpecV1>::build_registration("vendor.x.b.plugin.v1", "vendor", 0)
+                .unwrap(),
+        );
+        let other = pair(
+            PluginV1::<CtxOtherSpecV1>::build_registration("vendor.x.o.plugin.v1", "vendor", 0)
+                .unwrap(),
+        );
+        let in_b = pair(
+            PluginV1::<CtxTestSpecV1>::build_registration("vendor.x.a.plugin.v1", "vendor", 0)
+                .unwrap(),
+        );
+        builder.gts_admitted_manifests().insert(Arc::new(
+            GtsManifest::build(
+                "gear_a",
+                "1.0.0",
+                [DeclarationSource::new("a", vec![in_a.clone(), other])],
+            )
+            .unwrap(),
+        ));
+        // An instance under a compatible minor version of the spec is still an
+        // instance of it, as the registry's GTS matching treats it.
+        let minor_id = toolkit_gts::gts_id!(
+            "cf.toolkit.plugins.plugin.v1~cf.core.ctx_test.plugin.v1.0~vendor.x.m.plugin.v1"
+        );
+        let mut minor_doc: serde_json::Value = serde_json::from_str(&in_b.1).unwrap();
+        minor_doc["id"] = serde_json::Value::String(minor_id.to_owned());
+        let in_minor = (minor_id.to_owned(), minor_doc.to_string());
+        builder.gts_admitted_manifests().insert(Arc::new(
+            GtsManifest::build(
+                "gear_b",
+                "1.0.0",
+                [DeclarationSource::new(
+                    "b",
+                    vec![in_b.clone(), in_minor.clone()],
+                )],
+            )
+            .unwrap(),
+        ));
+
+        // A gear that published nothing itself still sees every gear's instances.
+        let ctx = builder.for_gear("gear_c").await.unwrap();
+        let mut expected = vec![in_a.0, in_b.0, in_minor.0];
+        expected.sort();
+        let as_strings = |ids: Vec<gts::GtsInstanceId>| -> Vec<String> {
+            ids.into_iter()
+                .map(gts::GtsInstanceId::into_string)
+                .collect()
+        };
+        assert_eq!(
+            as_strings(ctx.admitted_plugin_instance_ids::<CtxTestSpecV1>()),
+            expected
+        );
+        assert_eq!(
+            as_strings(
+                ctx.without_db()
+                    .admitted_plugin_instance_ids::<CtxTestSpecV1>()
+            ),
+            expected
+        );
+
+        let early = builder.for_gear_before_migrations("gear_c");
+        assert!(
+            early
+                .admitted_plugin_instance_ids::<CtxTestSpecV1>()
+                .is_empty()
+        );
+    }
+
     #[tokio::test]
     async fn internal_token_provider_flows_from_builder_to_ctx() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -566,6 +887,36 @@ mod tests {
         );
 
         assert_eq!(ctx.instance_id(), instance_id);
+    }
+
+    /// Issue #5686: a gear's context reads its own consumer proxy, not another
+    /// gear's. Built the way the runtime builds it, through the builder.
+    #[tokio::test]
+    async fn a_gear_ctx_reads_its_own_proxy() {
+        trait PingApi: Send + Sync {}
+        struct Ping;
+        impl PingApi for Ping {}
+
+        let hub = Arc::new(crate::client_hub::ClientHub::default());
+        let builder = GearContextBuilder::new(
+            Uuid::new_v4(),
+            Arc::new(MockConfigProvider::new()),
+            Arc::clone(&hub),
+            CancellationToken::new(),
+        );
+        let proxy: Arc<dyn PingApi> = Arc::new(Ping);
+        hub.for_gear("a")
+            .register_remote_proxy::<dyn PingApi>(Arc::clone(&proxy));
+
+        let a = builder.for_gear("a").await.unwrap();
+        let b = builder.for_gear("b").await.unwrap();
+
+        assert_eq!(a.client_hub().owner(), Some("a"));
+        assert!(Arc::ptr_eq(
+            &a.client_hub().get::<dyn PingApi>().unwrap(),
+            &proxy
+        ));
+        assert!(b.client_hub().try_get::<dyn PingApi>().is_none());
     }
 
     // --- config_expanded tests ---

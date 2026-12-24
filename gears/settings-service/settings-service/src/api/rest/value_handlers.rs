@@ -16,10 +16,10 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use crate::api::authz::{self, resource};
+use crate::api::authz::{Permission, PermissionEnforcer};
 use crate::api::rest::if_match;
-use crate::api::rest::setting_dto::render;
-use crate::api::rest::setting_handlers::TenantParam;
+use crate::api::rest::setting_dto::{Reader, render};
+use crate::api::rest::setting_handlers::{TenantParam, may_read_pii, target_chain};
 use crate::api::rest::value_dto::{
     BatchChangeRequest, BatchRequest, BatchResultDto, CloneRequest, FallbackResultDto,
     ImpactRequest, SetValueRequest, StageSecretRequest, ValidateRequest, render_batch_item,
@@ -27,16 +27,13 @@ use crate::api::rest::value_dto::{
 };
 use crate::domain::category::{DomainVisibility, domain_visibility};
 use crate::domain::error::DomainError;
+use crate::domain::ports::{SecurityMetrics, StepUpOperation};
 use crate::domain::validation::guards;
 use crate::domain::writes::{Change, ImpactPage, WriteActor};
 use crate::field;
 use crate::infra::value_writes::{
     BATCH_LIMIT, BatchChange, RefusedEntry, WriteCoordinator, batch_too_large,
 };
-
-const READ: &str = "read";
-const WRITE: &str = "write";
-const READ_UNMASKED: &str = "read_unmasked";
 
 /// The header a fresh step-up token travels in. Absent, the bearer token
 /// itself is the assertion: a session re-authenticated just now carries a
@@ -139,15 +136,6 @@ fn respond<T: IntoResponse>(outcome: Result<T, DomainError>) -> ApiResult<Respon
     }
 }
 
-async fn may_read_pii(
-    enforcer: &authz_resolver_sdk::PolicyEnforcer,
-    ctx: &SecurityContext,
-) -> bool {
-    authz::access_scope(enforcer, ctx, &resource::VALUE, READ_UNMASKED, None)
-        .await
-        .is_ok()
-}
-
 /// `PUT /settings-service/v1/settings/{key}/value?tenant={tenant_id}`
 ///
 /// # Errors
@@ -158,10 +146,15 @@ async fn may_read_pii(
 /// declaration is absent or hidden; 409 for a tenant-scoped write to a global
 /// setting; 410 when retired; 412 or 428 on the tag; 503 when a dependency
 /// cannot answer.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one extractor per extension the handler reads"
+)]
 pub async fn set_value(
     Extension(ctx): Extension<SecurityContext>,
     Extension(writes): Extension<Arc<WriteCoordinator>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
     Query(params): Query<TenantParam>,
     headers: HeaderMap,
@@ -172,21 +165,26 @@ pub async fn set_value(
     // @cpt-begin:cpt-cf-settings-service-algo-value-writes-gates:p1:inst-vw-gate-1
     // Authorization first, and alone: an unauthorized caller never has its
     // step-up token looked at.
-    let scope = authz::access_scope(&enforcer, &ctx, &resource::VALUE, WRITE, None).await?;
+    let scope = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::ValueWrite, None)
+        .await?;
     // @cpt-end:cpt-cf-settings-service-algo-value-writes-gates:p1:inst-vw-gate-1
     let actor = actor(&ctx, &headers, domain_visibility(&scope));
+    let value = checked_value(&body.value)?;
+    // Asked before the write: a failure to decide must not follow a committed
+    // change. A known refusal masks; any other failure stops here.
+    let pii = may_read_pii(&enforcer, &ctx).await?;
     let outcome = writes
         .change(
             &actor,
             &key,
             tenant,
-            Change::Set(checked_value(&body.value)?),
+            Change::Set(value),
             if_match(&headers),
-            "set",
+            StepUpOperation::Set,
         )
         .await;
     // @cpt-begin:cpt-cf-settings-service-flow-value-writes-set:p1:inst-vw-set-6
-    let pii = may_read_pii(&enforcer, &ctx).await;
     respond(outcome.map(|committed| {
         let dto = render_committed(&committed, pii);
         ([(header::ETAG, super::etag_header(&dto.etag))], Json(dto))
@@ -198,17 +196,23 @@ pub async fn set_value(
 async fn fall_back(
     ctx: &SecurityContext,
     writes: &WriteCoordinator,
-    enforcer: &authz_resolver_sdk::PolicyEnforcer,
+    enforcer: &PermissionEnforcer,
+    security: &dyn SecurityMetrics,
     key: String,
     params: TenantParam,
     headers: HeaderMap,
     change: Change,
-    operation: &'static str,
+    operation: StepUpOperation,
 ) -> ApiResult<Response> {
     let key = parse_key(&key)?;
     let tenant = parse_tenant(params.tenant.as_deref())?;
-    let scope = authz::access_scope(enforcer, ctx, &resource::VALUE, WRITE, None).await?;
+    let scope = enforcer
+        .access_scope(security, ctx, Permission::ValueWrite, None)
+        .await?;
     let actor = actor(ctx, &headers, domain_visibility(&scope));
+    // Asked before the write: a failure to decide must not follow a committed
+    // change. A known refusal masks; any other failure stops here.
+    let pii = may_read_pii(enforcer, ctx).await?;
     let outcome = writes
         .change(&actor, &key, tenant, change, if_match(&headers), operation)
         .await;
@@ -225,10 +229,21 @@ async fn fall_back(
     // which the change never touched.
     let target = crate::domain::resolution::ScopeTarget::parse(&committed.scope)?;
     let effective = writes.effective_after(&key, target).await?;
-    let pii = may_read_pii(enforcer, ctx).await;
+    // @cpt-begin:cpt-cf-settings-service-flow-value-writes-revert:p1:inst-vw-rev-6
+    // @cpt-begin:cpt-cf-settings-service-flow-value-writes-remove:p1:inst-vw-rm-5
+    // Rendered for the reader, as the single read renders it: what lies above
+    // the caller's tenant collapses and each setter is shown only where it
+    // belongs.
+    let reader = Reader::new(
+        ctx.subject_tenant_id(),
+        writes.writer().resolver().root_tenant().await?,
+    );
+    let chain = target_chain(writes.writer().resolver(), reader, effective.tenant_id).await?;
+    // @cpt-end:cpt-cf-settings-service-flow-value-writes-remove:p1:inst-vw-rm-5
+    // @cpt-end:cpt-cf-settings-service-flow-value-writes-revert:p1:inst-vw-rev-6
     Ok(Json(FallbackResultDto {
         change: render_committed(&committed, pii),
-        effective: render(&effective, pii),
+        effective: render(&effective, pii, reader, &chain),
     })
     .into_response())
     // @cpt-end:cpt-cf-settings-service-flow-value-writes-remove:p1:inst-vw-rm-4
@@ -243,7 +258,8 @@ async fn fall_back(
 pub async fn revert_value(
     Extension(ctx): Extension<SecurityContext>,
     Extension(writes): Extension<Arc<WriteCoordinator>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
     Query(params): Query<TenantParam>,
     headers: HeaderMap,
@@ -255,11 +271,12 @@ pub async fn revert_value(
         &ctx,
         &writes,
         &enforcer,
+        security.as_ref(),
         key,
         params,
         headers,
         Change::Revert,
-        "revert",
+        StepUpOperation::Revert,
     )
     .await
     // @cpt-end:cpt-cf-settings-service-flow-value-writes-revert:p1:inst-vw-rev-4
@@ -274,7 +291,8 @@ pub async fn revert_value(
 pub async fn remove_value(
     Extension(ctx): Extension<SecurityContext>,
     Extension(writes): Extension<Arc<WriteCoordinator>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
     Query(params): Query<TenantParam>,
     headers: HeaderMap,
@@ -286,11 +304,12 @@ pub async fn remove_value(
         &ctx,
         &writes,
         &enforcer,
+        security.as_ref(),
         key,
         params,
         headers,
         Change::Remove,
-        "remove",
+        StepUpOperation::Remove,
     )
     .await
     // @cpt-end:cpt-cf-settings-service-flow-value-writes-remove:p1:inst-vw-rm-3
@@ -303,10 +322,15 @@ pub async fn remove_value(
 /// # Errors
 /// As [`set_value`], plus 403 when the caller may not read the source and 400
 /// with `secret_not_cloneable` for a secret setting.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one extractor per extension the handler reads"
+)]
 pub async fn clone_value(
     Extension(ctx): Extension<SecurityContext>,
     Extension(writes): Extension<Arc<WriteCoordinator>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
     Query(params): Query<TenantParam>,
     headers: HeaderMap,
@@ -318,15 +342,21 @@ pub async fn clone_value(
     // @cpt-end:cpt-cf-settings-service-flow-value-writes-clone:p1:inst-vw-clone-1
     // Both ends authorized: `read` for the source, `write` for the target,
     // and the declaration visible under both answers.
-    let readable = authz::access_scope(&enforcer, &ctx, &resource::VALUE, READ, None).await?;
-    let writable = authz::access_scope(&enforcer, &ctx, &resource::VALUE, WRITE, None).await?;
+    let readable = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::ValueRead, None)
+        .await?;
+    let writable = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::ValueWrite, None)
+        .await?;
     let visibility = domain_visibility(&readable).narrowed(domain_visibility(&writable));
     let actor = actor(&ctx, &headers, visibility);
+    // Asked before the write: a failure to decide must not follow a committed
+    // change. A known refusal masks; any other failure stops here.
+    let pii = may_read_pii(&enforcer, &ctx).await?;
     let outcome = writes
         .clone_value(&actor, &key, body.from, to, if_match(&headers))
         .await;
     // @cpt-begin:cpt-cf-settings-service-flow-value-writes-clone:p1:inst-vw-clone-7
-    let pii = may_read_pii(&enforcer, &ctx).await;
     respond(outcome.map(|committed| {
         let dto = render_committed(&committed, pii);
         ([(header::ETAG, super::etag_header(&dto.etag))], Json(dto))
@@ -345,12 +375,15 @@ pub async fn clone_value(
 pub async fn batch_set(
     Extension(ctx): Extension<SecurityContext>,
     Extension(writes): Extension<Arc<WriteCoordinator>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     headers: HeaderMap,
     Json(body): Json<BatchRequest>,
 ) -> ApiResult<Response> {
     // @cpt-begin:cpt-cf-settings-service-flow-value-writes-batch:p1:inst-vw-batch-1
-    let scope = authz::access_scope(&enforcer, &ctx, &resource::VALUE, WRITE, None).await?;
+    let scope = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::ValueWrite, None)
+        .await?;
     // The size first, on the deserialized list, before a key is cloned or
     // parsed; the coordinator's own check stays as the backstop for callers
     // that do not come through REST.
@@ -386,9 +419,11 @@ pub async fn batch_set(
         entries.push(judged.map_err(|error| RefusedEntry { key, tenant, error }));
     }
     // @cpt-end:cpt-cf-settings-service-flow-value-writes-batch:p1:inst-vw-batch-1
+    // Asked before the write: a failure to decide must not follow a committed
+    // change. A known refusal masks; any other failure stops here.
+    let pii = may_read_pii(&enforcer, &ctx).await?;
     let outcome = writes.batch_entries(&actor, entries).await;
     // @cpt-begin:cpt-cf-settings-service-flow-value-writes-batch:p1:inst-vw-batch-9
-    let pii = may_read_pii(&enforcer, &ctx).await;
     respond(outcome.map(|batch| {
         Json(BatchResultDto {
             change_set_id: batch.change_set_id,
@@ -414,10 +449,15 @@ pub async fn batch_set(
 /// service principal targets a step-up declaration; 404 when the declaration
 /// is absent or hidden; 410 when retired; 503 when the store or the database
 /// cannot answer.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one extractor per extension the handler reads"
+)]
 pub async fn stage_secret(
     Extension(ctx): Extension<SecurityContext>,
     Extension(writes): Extension<Arc<WriteCoordinator>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
     Query(params): Query<TenantParam>,
     headers: HeaderMap,
@@ -427,7 +467,9 @@ pub async fn stage_secret(
     let tenant = parse_tenant(params.tenant.as_deref())?;
     // @cpt-begin:cpt-cf-settings-service-flow-secret-values-stage:p1:inst-sv-stage-1
     // The same `write` a set needs, decided first and alone.
-    let scope = authz::access_scope(&enforcer, &ctx, &resource::VALUE, WRITE, None).await?;
+    let scope = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::ValueWrite, None)
+        .await?;
     let actor = actor(&ctx, &headers, domain_visibility(&scope));
     let pending = writes
         .stage_secret(&actor, &key, tenant, checked_value(&body.value)?)
@@ -444,10 +486,15 @@ pub async fn stage_secret(
 /// 400 for a malformed key or `tenant`; 403 when the caller may not read or
 /// the target is outside the subtree; 404 when the declaration is absent or
 /// hidden; 410 when retired; 503 when a dependency cannot answer.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one extractor per extension the handler reads"
+)]
 pub async fn validate_value(
     Extension(ctx): Extension<SecurityContext>,
     Extension(writes): Extension<Arc<WriteCoordinator>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
     Query(params): Query<TenantParam>,
     headers: HeaderMap,
@@ -459,7 +506,9 @@ pub async fn validate_value(
     // @cpt-end:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-1
     // @cpt-begin:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-2
     // `read`, and no step-up: nothing is written.
-    let scope = authz::access_scope(&enforcer, &ctx, &resource::VALUE, READ, None).await?;
+    let scope = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::ValueRead, None)
+        .await?;
     // @cpt-end:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-2
     let actor = actor(&ctx, &headers, domain_visibility(&scope));
     let page = if body.impact == Some(false) {
@@ -471,8 +520,22 @@ pub async fn validate_value(
         .validate(&actor, &key, tenant, &checked_value(&body.value)?, page)
         .await?;
     // @cpt-begin:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-8
-    let pii = may_read_pii(&enforcer, &ctx).await;
-    Ok(Json(render_validation(&report, pii)).into_response())
+    let pii = may_read_pii(&enforcer, &ctx).await?;
+    // @cpt-begin:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-9
+    // The embedded effective value is rendered for the reader, as the single
+    // read renders it.
+    let reader = Reader::new(
+        ctx.subject_tenant_id(),
+        writes.writer().resolver().root_tenant().await?,
+    );
+    let chain = target_chain(
+        writes.writer().resolver(),
+        reader,
+        report.effective.tenant_id,
+    )
+    .await?;
+    // @cpt-end:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-9
+    Ok(Json(render_validation(&report, pii, reader, &chain)).into_response())
     // @cpt-end:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-8
 }
 
@@ -486,10 +549,15 @@ pub async fn validate_value(
 /// 400 for a malformed key or `tenant`; 403 when the caller may not read or
 /// the target is outside the subtree; 404 when the declaration is absent or
 /// hidden; 410 when retired.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one extractor per extension the handler reads"
+)]
 pub async fn impact(
     Extension(ctx): Extension<SecurityContext>,
     Extension(writes): Extension<Arc<WriteCoordinator>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
     Query(params): Query<TenantParam>,
     headers: HeaderMap,
@@ -499,7 +567,9 @@ pub async fn impact(
     let key = parse_key(&key)?;
     let tenant = parse_tenant(params.tenant.as_deref())?;
     // @cpt-end:cpt-cf-settings-service-flow-value-writes-impact:p1:inst-vw-imp-1
-    let scope = authz::access_scope(&enforcer, &ctx, &resource::VALUE, READ, None).await?;
+    let scope = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::ValueRead, None)
+        .await?;
     let actor = actor(&ctx, &headers, domain_visibility(&scope));
     let outcome = writes
         .impact(
@@ -513,7 +583,7 @@ pub async fn impact(
     // @cpt-begin:cpt-cf-settings-service-flow-value-writes-impact:p1:inst-vw-imp-5
     // Each descendant's current value is masked by the declaration's own
     // classification, exactly as a read of that descendant would mask it.
-    let pii = may_read_pii(&enforcer, &ctx).await;
+    let pii = may_read_pii(&enforcer, &ctx).await?;
     Ok(Json(render_impact(
         &outcome.report,
         &outcome.data_classification,

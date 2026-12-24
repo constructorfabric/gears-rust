@@ -858,7 +858,7 @@ The constraints each contract namespace adds are defined here and specified norm
 | Usage entry | usage-collector | TARGET V1 (upstream `main` docs): `id` = UUIDv5 over `(tenant, gts_type_id, idempotency_key, window_start, window_end, entry_type)` (usage-collector ADR-0007); code today: UUIDv5 over `(tenant, gts_id, created_at, key)` | immutable; withdrawn only by an invalidation entry | `read_usage_feed` page → `bss_rating__usage_record` | feed DOCUMENTED on upstream `main`, not implemented (R-01) |
 | Invalidation entry | usage-collector | an entry with `entry_type = invalidation`, server-stamped `invalidates` (ADR-0010) | append-only | same feed | DOCUMENTED on upstream `main`; code has a `status` flip (DOC/CODE DRIFT the collector acknowledges) |
 | Raw usage type | usage-collector / types-registry (collector ADR-0008) | GTS `gts_type_id` | metadata immutable | declaration read from types-registry ([12 §4.7](#contract-12-4-7)); an **input** of a derived usage type, never sold directly (products P-D-259) | DOCUMENTED; code still has an in-collector counter/gauge plugin catalog with no unit |
-| Derived usage type (the meter) | products | `products.derived/<code>@<n>` (`MeterId`), declaration `{output_unit, granularity: Hour, inputs [{name, usage_type_ref, granule_fold: Sum \| Peak \| TimeWeighted, max_hold_seconds?, unit}], formula, output_scale, output_round}` + digest | append-only versions; a new formula is a new SKU (P-D-258) | the binding's `meter: MeterRef{usage_type_id, version}`; the declaration by a typed read Products does not offer yet (R-31; REST only) | CURRENT (types and evaluator in `bss-products-sdk`); read **MISSING** |
+| Derived usage type (the meter) | products | `products.derived/<code>@<n>` (`MeterId`), declaration `{output_unit, granularity: Hour, inputs [{name, usage_type_ref, granule_fold: Sum \| Peak \| TimeWeighted, max_hold_seconds?, unit}], formula, output_scale, output_round}` + digest | append-only versions; a new formula is a new SKU (P-D-258) | the binding's `meter: MeterRef{usage_type_id, version}`; the declaration by Products' typed read `DerivedUsageTypeReadV1` (R-31, products P-D-287) | CURRENT (types, evaluator and the typed read in `bss-products-sdk`); Rating's use of the read: TARGET |
 | SKU version | products | `(sku_id, published_version)` | dated `SkuVersion{published_version, effective_from}` | `AcceptedBinding.sku_version` (pricing reads it as of the resolve date, D-421) | CURRENT |
 | Coverage declaration | usage emitter (owner unassigned, overlay T6) | `(coverage_id, version)` | superseding versions | `MeterCoverageDeclared` / `MeterCoverageReadV1` | PROPOSED (Atlas C05); IRM has no code |
 | Inventory snapshot | IRM | `snapshot_id` | immutable | `ResourceHistoryV1` (via Subscriptions scope proof) | PROPOSED; absent |
@@ -1354,7 +1354,7 @@ status": **R** required domain abstraction, **M** concrete module/type to implem
 | `ChildWakeScanner` | R, M | per shard: `next_check_at ≤ now` on children, `rollup_due_at ≤ now` and `binding_next_check_at ≤ now` on fact heads → work items (`rating.child_work`, `rating.rollup`, `rating.fact_bind`) | `next_check_at`, `rollup_due_at`, `binding_next_check_at` | one transaction per batch | `FOR UPDATE SKIP LOCKED`; work dedup on `child_id` / `fact_id` | crash → times not advanced, rescanned | independent of the creation cursor (T-D-68) | `rating_child_wake_lag_seconds` |
 | `EvidenceGate` | R, M | child + evidence rows + open source losses → `final_eligible \| pending(reason)` | `pending_reason`, `next_check_at` on child | rater transaction (read) | — | missing evidence or open loss → pending, `next_check_at` set | evidence arrival or the wake scanner | `rating_child_pending{reason}` |
 | `PricingBindingStore` | M | `(revision_id, date, item_id?, pins)` → newest stored answer of that query, else `PricingReadV1::resolve` → stored `AcceptedBinding`s; replay verification through `PricingReadV1::price(price_id).money_digest` | `bss_rating__pricing_resolve`, `bss_rating__pricing_binding` | own transaction, before rating | `(tenant, query_digest, fetched_on)` → `(tenant, binding_digest)` | `ServiceUnavailable` / 503 `REGISTRY_UNAVAILABLE` → backoff, child `pending(pricing_unavailable)` (at intake: the fact head's `binding_state`); refusal (any 4xx: `PIN_FOREIGN`, `REVISION_NOT_PUBLISHED`, `PERMISSION_DENIED`, …) → `failed(pricing_refused(<code>))`; `INCOMPLETE_COMMERCIAL_INPUTS` → `failed(incomplete_commercial_inputs)`; same answer digest, different content → alarm | a child resolves for its first final unless an answer of the UTC day of its window's last second (or later) is stored; after that only on a new fact version or a re-bind (§4.1, T-D-73) | `rating_pricing_binding_age_seconds`, `rating_dependency_errors_total{dependency="pricing"}` |
-| `DerivedDeclarationStore` | M | `MeterRef` → stored derived usage declaration + digest | `bss_rating__derived_declaration` | own transaction, before rating | `(tenant, code, version)` + digest | no typed read exists (R-31) → `pending(derived_declaration_unavailable)`; digest mismatch → alarm | refetch once the read exists | fetch errors |
+| `DerivedDeclarationStore` | M | `MeterRef` → stored derived usage declaration + digest | `bss_rating__derived_declaration` | own transaction, before rating | `(tenant, code, version)` + digest | the typed read (R-31, products P-D-287) unavailable or refused → `pending(derived_declaration_unavailable)`; digest mismatch → alarm | refetch on availability | fetch errors |
 | `ContextAssembler` | R, M | child + binding of record + derived declaration + stored copies (+ window-group context) → `EvaluationInput` + manifest | `bss_rating__group_context` | inside rater transaction | `input_digest`; `context_digest` | missing copy → requeue after ensure; prefetched binding ≠ locked expectation → restart assembly | — | `rating_context_failclosed_total{reason}` |
 | `Rater` | M | work item → window result | `bss_rating__child_window` pointer, `bss_rating__rerate_target` | **one transaction per child** | input-generation CAS; expected-state check (binding, engine, requested target); `(child_id, window_revision)` | `Unavailable` → backoff; `EvaluationError` → exception, no retry until input change | redelivery is a no-op on unchanged inputs | `rating_rating_duration_seconds`, failures |
 | `EngineRegistry` | R (`rating-core`) | `engine_generation` → evaluator | none | none | digest verified at start-up against `bss_rating__engine_generation` | missing generation → `engine_unavailable`, never a substitute | deploy a build that contains it | `rating_engine_unavailable_total` |
@@ -1431,24 +1431,22 @@ The components each contract namespace adds are defined here and specified norma
     | Pricing money (`PriceModel` amounts, `Tier.rate`, `minimum_fee`) | `rust_decimal::Decimal` in **major** units, as Pricing sends it | decimal string (REST), `Decimal` (SDK) | inside the stored binding, canonical decimal text | Pricing's own validation; no narrower rate or amount limit is published (R-33), except that `minimum_fee` is capped at the currency scale (`MIN_FEE_INVALID`, the money ADR's Adoption) | enters exact arithmetic as the reduced fraction of its digits over `10^scale`, in major units, tagged with the bound price's `currency` and its stored scale `price.currency.scale()` (D-531); never rounded, rescaled or multiplied by `10^currency_scale` (T-D-74, T-D-80) |
     | Usage entry quantity | `ExactQuantity` (big integer × 10^-28 scale) | canonical decimal string | `NUMERIC(88,28)` | as accepted by the collector (≤ 28 fractional digits, magnitude < 10^28, ADR-0013) | `usage_malformed` (raw row kept) |
     | Aggregate `Q` (per slice, per window, group total) | `ExactQuantity` | canonical decimal string | `NUMERIC(88,28)` | ≤ 60 integer digits, ≤ 28 fractional digits; never rounded or saturated | `quantity_out_of_range`: checked in `count` before the counter UPSERT, so the SQL bound is never hit and the feed never stalls; the record becomes `rejected(quantity_out_of_range)`, its child `failed`, nothing is delivered |
-    | `ExactMoney` (reduced fraction in **major** units, with `currency` and `currency_scale`; Rating's wire DTO) | `bss_money::exact::ExactAmount` (the shared BSS money crate, `gears/bss/libs/money`: reduced fraction, exact arithmetic; canonical fraction text once `…-upreq-bss-money-exact-api` lands) + `bss_money::CurrencySpec{code, scale}` | `{numerator, denominator, currency, currency_scale}`: numerator and denominator canonical integer strings, `currency_scale` a JSON integer (as in the money ADR) | `*_num NUMERIC(84,0)`, `*_den NUMERIC(64,0)` on a row that carries `currency` and `currency_scale` (§3.7) | `abs(numerator) < 10^84`, `1 ≤ denominator < 10^64` after reduction | `precision_overflow`: deterministic `EvaluationError` before persistence or delivery |
+    | `ExactMoney` (reduced fraction in **major** units, with `currency` and `currency_scale`; Rating's wire DTO) | `bss_money::exact::ExactAmount` (the shared BSS money crate, `gears/bss/libs/money`: reduced fraction, exact arithmetic, canonical fraction text) + `bss_money::CurrencySpec{code, scale}` | `{numerator, denominator, currency, currency_scale}`: numerator and denominator canonical integer strings, `currency_scale` a JSON integer (as in the money ADR) | `*_num NUMERIC(84,0)`, `*_den NUMERIC(64,0)` on a row that carries `currency` and `currency_scale` (§3.7) | `abs(numerator) < 10^84`, `1 ≤ denominator < 10^64` after reduction | `precision_overflow`: deterministic `EvaluationError` before persistence or delivery |
     | Intermediate arithmetic | `bss_money::exact::ExactAmount` | — | — | the crate's limits — a reduced integer ≤ 256 decimal digits, scratch products ≤ 512 — recorded as the generation's `ArithmeticBudget` and checked **before** each multiply/divide | `ExactError::ArithmeticLimit` → `precision_overflow` |
 
     **Shared money crate API** (money ADR rule 2: one crate, no Rating copy). From
     `bss_money::exact::ExactAmount` on `main` the core uses `from_decimal`, `from_coefficient`,
     `checked_add`, `checked_sub`, `checked_mul`, `checked_div`, `ceil` (the package block
     `ceil(q / size)`; `exact.rs:126`, added in `958b5e2f1`) and `Ord`, plus `round_half_even`
-    and `canonical_at_scale` only for `evaluate_order`'s display decimals. It
-    also needs additions the crate does not have (`gears/bss/libs/money/src/exact.rs`, whose
-    fields are private): `numer()` / `denom()` accessors; `from_parts(BigInt, BigInt)`, which
-    reduces and refuses a zero denominator; `floor` to an integer;
-    a constructor from an `ExactQuantity` of up to 60 + 28 digits; and canonical fraction text
-    with a parser (the `numerator` / `denominator` strings of the wire, storage and digests).
-    They are asked of the crate owner
-    ([`…-upreq-bss-money-exact-api`](./UPSTREAM_REQS.md#28-bss-ledger-and-the-shared-money-crate));
-    a generation vendors the crate release that has them (§4.1). Without them the core cannot write
-    `47/400` (V35), reload a numerator above `i128` or take a 40-digit `Q`, so feature 02 waits
-    for the ask.
+    and `canonical_at_scale` only for `evaluate_order`'s display decimals. It also uses the
+    additions Rating asked of the crate owner
+    ([`…-upreq-bss-money-exact-api`](./UPSTREAM_REQS.md#28-bss-ledger-and-the-shared-money-crate),
+    closed by PR #5527): the `numer()` / `denom()` accessors; `from_parts(BigInt, BigInt)`, which
+    reduces and refuses a zero denominator; `floor` to an integer; `parse_decimal`, which reads an
+    `ExactQuantity` of up to 60 + 28 digits; and `canonical_fraction` with its strict parser
+    `parse_fraction` (the `numerator` / `denominator` strings of the wire, storage and digests).
+    With them the core writes `47/400` (V35), reloads a numerator above `i128` and takes a
+    40-digit `Q`; a generation vendors the crate release that has them (§4.1).
 
     **Why the bounds suffice** (money ADR rule 3; Rating's proposal until Billing accepts the delivery
     bounds, R-32). The producers publish today: pricing money is a `rust_decimal::Decimal` (scale
@@ -1763,8 +1761,8 @@ each owner are owned by [`UPSTREAM_REQS.md`](./UPSTREAM_REQS.md) (last column).
 | usage-collector | usage entries (records, invalidations) | `UsageCollectorClientV1::list_usage_records` (keyset over `created_at, id`) — not used for charging | `read_usage_feed(FeedSubscription, FeedStart, until, limit)` — the collector's own design (upstream `main` DESIGN §3.3, ADR-0011); the Atlas `UsageFeedV1` is withdrawn by the Atlas Plus overlay | pull, SDK | **DOCUMENTED, not implemented** (R-01) | [§2.1](./UPSTREAM_REQS.md#21-usage-collector) |
 | types-registry | usage type declarations (fold, canonical unit) | `TypesRegistryClient` schema reads | a typed declaration read (Atlas Plus X7) | pull, SDK | **PARTIAL** | [§2.3](./UPSTREAM_REQS.md#23-types-registry) |
 | Usage emitter (owner unassigned, overlay T6) / IRM | coverage declarations, inventory barrier | none (IRM docs only, no code; IRM excludes metering, PRD:392) | `MeterCoverageDeclared` / `MeterCoverageReadV1`, `ResourceHistoryV1` (Atlas C05) | event + pull | **ABSENT** (R-21) | [§2.2](./UPSTREAM_REQS.md#22-usage-emitter-and-irm) |
-| pricing | bindings for the pinned chains (price, `minimum_fee`, usage rating policy, meter, SKU version, invoice inputs); prices by id for replay | `PricingReadV1::{resolve(ResolveQuery{catalog, revision_id, date, item_id?, pins}) -> ResolvedBindings, price(PriceQuery) -> ImmutablePrice, current_revision(PlanQuery) -> RevisionRef}`, registered in ClientHub; REST `GET /bss-pricing/v1/resolve`, `GET /bss-pricing/v1/prices/{id}`; golden contracts `pricing/tests/contract/*.json` (D-419…D-425). Rating calls as `bss-rating.system` with `plan:read` and `price:read` (D-424), with a `SecurityContext` built per work item for its seller tenant (`subject_tenant_id` = `CatalogRef.tenant_id`; pricing D-523). Pricing publishes `prices_published`, `plan_revision_published`, … which Rating does not need | the same (Rating's adapter T-D-73) | pull, SDK | **CONFIRMED** | [§2.4](./UPSTREAM_REQS.md#24-pricing) |
-| products | SKU versions (inside the binding), derived usage declarations | `SkuVersion{published_version, effective_from}`; `bss_products_sdk::derived::{evaluate, evaluate_window, validate}`, `DerivedUsageDeclaration`, `MeterId`; a usage SKU sells a derived type `products.derived/<code>@<n>` (P-D-259); declarations readable only by REST `GET /bss-products/v1/derived-usage-types/{code}/versions/{n}` (`sku:read`); every products read is limited to the caller's own tenant (P-D-265) | a ClientHub `DerivedUsageTypeReadV1` (R-31, requested) | pull, SDK | **CONFIRMED** (evaluator, SKU versions); declaration read **MISSING** (R-31) | [§2.5](./UPSTREAM_REQS.md#25-products-registry) |
+| pricing | bindings for the pinned chains (price, `minimum_fee`, usage rating policy, meter, SKU version, invoice inputs); prices by id for replay | `PricingReadV1::{resolve(ResolveQuery{catalog, revision_id, date, item_id?, pins}) -> ResolvedBindings, price(PriceQuery) -> ImmutablePrice, current_revision(PlanQuery) -> RevisionRef}`, registered in ClientHub; REST `GET /bss-pricing/v1/resolve`, `GET /bss-pricing/v1/prices/{id}`; golden contracts `pricing/tests/contract/*.json` (D-419…D-425). Rating calls as its service principal homed at the platform root, naming the work item's seller tenant as `CatalogRef.tenant_id`, on `plan:service_read` and `price:service_read` decided in that tenant (pricing D-567, D-424). Pricing publishes `prices_published`, `plan_revision_published`, … which Rating does not need | the same (Rating's adapter T-D-73) | pull, SDK | **CONFIRMED** | [§2.4](./UPSTREAM_REQS.md#24-pricing) |
+| products | SKU versions (inside the binding), derived usage declarations | `SkuVersion{published_version, effective_from}`; `bss_products_sdk::derived::{evaluate, evaluate_window, validate}`, `DerivedUsageDeclaration`, `MeterId`; a usage SKU sells a derived type `products.derived/<code>@<n>` (P-D-259); declarations read through the ClientHub's `DerivedUsageTypeReadV1::declaration(ctx, tenant, &MeterId)` (products P-D-287), which Rating's root-homed principal reads on `sku:service_read` in the seller's tenant; REST `GET /bss-products/v1/derived-usage-types/{code}/versions/{n}` (`sku:read`) answers the caller's own tenant only (P-D-265) | the typed read (R-31) | pull, SDK | **CONFIRMED** (evaluator, SKU versions, declaration read: products P-D-287) | [§2.5](./UPSTREAM_REQS.md#25-products-registry) |
 | subscriptions | facts with the period's pins, plan revision, quantity and billing terms; subscription versions, attribution, scope proofs | none — docs only, no code (docs: `BillableItemCreated`; SUB-D-29 says bindings pin price ids per period and renewal resolves with them, but names no store or wire) | Atlas C04: `BillableFactPublished`, `BillableSetSealed`, `AttributionSegmentChanged`, `UsageScopeSealed`; `SubscriptionBillingReadV1::{facts, period_facts, segments_since, scope_for_window, bindings}` | event + pull | **ASSUMED / MISSING** (R-03, R-20, R-25) | [§2.6](./UPSTREAM_REQS.md#26-subscriptions) |
 | Billing (no gear) | consumes deliveries; publishes period hints | none | `BillableItemDeliveryV1`, `RatingRunReadV1`; `BillingPeriodStateChanged` hint (Atlas C07/C08/C09) | event + pull | **ABSENT** (R-04, R-05) | [§2.7](./UPSTREAM_REQS.md#27-billing) |
 | bss-ledger | none directly | Billing posts with `pricing_snapshot_ref = snapshot_id` | unchanged | — | fields **CONFIRMED** | [§2.8](./UPSTREAM_REQS.md#28-bss-ledger-and-the-shared-money-crate) |
@@ -3321,7 +3319,7 @@ closed `unsupported_input_fold` (R-06); only `Sum` inputs are rated at launch. T
 | Bindings of one child carry different currencies (`binding_currency_mismatch`; different scales form separate lines and, for a floor, separate floor parts, §3.3; a bound price in another currency than the fact's billing currency is `fx_not_supported`) | no | on a new fact version | — | that child `failed` | exception | alert | Pricing or Subscriptions fix | yes |
 | Derived evaluation fails (`derived_evaluation_failed`: missing, extra or negative input, negative result, overflow from `bss_products_sdk::derived`) | no | on input change | — | that child `failed` | exception | alert | emitter or Products fix | yes |
 | Fact period does not match the binding's `recurring_period` (`period_geometry_mismatch`) | no | on a new fact version | — | that child `failed` | exception | alert | Subscriptions fix | yes |
-| Derived usage declaration unreadable (no typed read, R-31) | yes | backoff, on availability | `(tenant, code, version, digest)` | usage children `pending(derived_declaration_unavailable)` | — | `rating_child_pending{reason}` | Products contract | yes |
+| Derived usage declaration unreadable (Products' typed read unavailable or refused, R-31) | yes | backoff, on availability | `(tenant, code, version, digest)` | usage children `pending(derived_declaration_unavailable)` | — | `rating_child_pending{reason}` | Products contract | yes |
 | `Peak` / `TimeWeighted` derived input | no | after R-06 | — | the child of that meter `failed(unsupported_input_fold)`; the record stays counted | exception | alert | R-06 decision | after the gate opens |
 | Stored binding missing for a recorded `binding_digest` | no | none | — | replay/correction of that child | exception `binding_missing`, page | page | admin re-rate with `rebind` | after repair |
 | Evaluation error ([01 §4.4](#contract-01-4-4) set) | no | on input change | — | child `failed` | exception `reason_code` | alert | catalog/subscription fix | yes |
@@ -3460,8 +3458,8 @@ Resource types (GTS, registered by Rating):
 | `get_snapshot` | REST `snapshots.get`; inside `get_run` | Billing, operator | `result × read` | caller's scope | PDP scope; `(tenant_id, snapshot_id)` lookup | — |
 | `request_rerate`, `get_rerate_run`, cancel | SDK; REST `reratings.*` | operator | `rerate × execute` / `read` | caller's scope; the selector must lie inside it | PDP scope | run row: `tenant_id`, `requested_by`; target rows per tenant |
 | `OrderEvaluationV1::evaluate` | SDK | Orders service identity | `evaluation × evaluate` | the request's seller tenant, in scope | none (the request carries its exact bindings; no pricing read) | — |
-| Pricing reads (`resolve`, `price`) | background (rater, fact intake, re-rate) | Rating service identity `bss-rating.system`, with a `SecurityContext` built **per work item** for the work item's seller tenant (`subject_tenant_id` = seller; Orders D-160 pattern) | pricing `plan:read` (resolve) and `price:read` (price) — granted per seller tenant by deployment; a system-looking subject has no bypass (pricing D-424, D-510 E3) | pricing asks the PDP for the caller's tenant only (`TenantMode::RootOnly`, pricing D-523), so `CatalogRef.tenant_id` **must equal** `subject_tenant_id`; a different tenant is denied with 403 | Rating writes the copy under that tenant | the binding of record |
-| Products derived-declaration read (R-31) | background | Rating service identity | Products `sku:read` (today REST only); every products read is limited to the caller's own tenant (P-D-265) | the work item's seller tenant | Rating writes the copy under that tenant | the declaration copy |
+| Pricing reads (`resolve`, `price`) | background (rater, fact intake, re-rate) | Rating's service principal, a platform service subject homed at the platform root (Orders D-194 pattern), one for every seller | pricing `plan:service_read` (resolve) and `price:service_read` (price), decided in the seller's tenant (pricing D-567): the deployment grants them at each seller, or once at the root where its decision point extends a grant to the tenants below, short of a self-managed barrier; a role that names only `read` does not reach them, and a system-looking subject has no bypass (pricing D-424, D-510 E3) | `CatalogRef.tenant_id` = the work item's seller tenant, the decision's context tenant, which the decided scope must hold; a seller the grant does not reach is denied with 403 | Rating writes the copy under that tenant | the binding of record |
+| Products derived-declaration read (R-31) | background | Rating's service principal (as above) | Products `sku:service_read` in the seller's tenant, through the typed read `DerivedUsageTypeReadV1` (products P-D-287); the REST read answers the caller's own tenant only (P-D-265) | the work item's seller tenant, the read's `tenant` | Rating writes the copy under that tenant | the declaration copy |
 | exceptions list / retry, inbox release | REST | operator | `usage × read` / `retry` / `release` (audited) | caller's scope | PDP scope | exception and inbox rows keep their `tenant_id` |
 | finalization policy read / write; `delay_only` acceptance | REST | seller operator; the acceptance by a Finance/Product approver other than the policy writer | `finalization_policy × read` / `write` / `accept_delay_only` (audited) | caller's scope; `owner_scope = seller` only | PDP scope | the policy row's `tenant_id` |
 | platform default read | REST (`finalization_policies.list`); `FactIntake` fallback | seller operator; Rating service identity | `platform_finalization_policy × read` | `rating.platform_tenant_id` | dedicated read-only platform repository (`owner_scope = 'platform'` rows only) bound to the `AccessScope` the PDP compiles for `rating.platform_tenant_id` | the schedule stores the pinned `(policy_id, version, owner_scope)` |
@@ -3502,8 +3500,8 @@ an upstream requirement of Subscriptions and stays explicit (R-03).
 batch work items by tenant and ask the PDP once per `(tenant, permission)` per batch, caching the
 compiled `AccessScope` for at most the batch and 60 s, so the hourly burst (≈ 110 evaluations/s)
 needs at most one PDP round trip per tenant per second, not one per child; a PDP outage pauses the
-affected tenants' work (`ServiceUnavailable`, retried), never widens a scope. The pricing system
-context per seller tenant (§4.8) is cached the same way.
+affected tenants' work (`ServiceUnavailable`, retried), never widens a scope. The service
+principal's context (§4.8) is one for every seller, not one per tenant.
 
 **Delivery-feed partitions.** A `toolkit_db::outbox` queue keeps its partition count, so each
 **feed epoch** is its own outbox queue, `rating.delivery.e{feed_epoch}`, with its own partition
@@ -3772,7 +3770,7 @@ revision. Cold-tier objects are immutable and survive a database restore.
 | Operator abuse of `accepted_loss` or `delay_only` | `accepted_loss` needs a second operator (`source_loss × approve`); `delay_only` needs an acceptance reference enforced by a CHECK; both are audited (`operator_audit`) |
 | Replayed or reordered deliveries | `delivery_id` dedup, the revision rule (lower ignored, equal with another digest quarantined) and `manifest_digest` (§3.6) |
 | Tampering with archived results | SHA-256 manifests verified before use (§4.12) |
-| Privilege escalation through system identity | every background call binds a per-tenant scope; pricing reads use a per-tenant system context (pricing D-523); no system-looking subject bypasses the PDP |
+| Privilege escalation through system identity | every background call binds a per-tenant scope; pricing and products reads name the seller's catalog and are decided there on a `service_read` permission of their own, whose scope must hold that tenant (pricing D-567, products P-D-287); no system-looking subject bypasses the PDP |
 
 **Not applicable.** UX: Rating has no user interface; its operator surface is the REST plane of
 §3.3. IaC: Rating owns no infrastructure; it ships database migrations and runs in the platform's
@@ -6662,7 +6660,7 @@ trait resolved from ClientHub at gear `init`.
 
 | Component | Responsibility |
 |---|---|
-| `PricingBindingStore` | `ensure(tenant, revision_id, date, pins, item_id?, fresh_from?)`: compute `query_digest` and read the newest `bss_rating__pricing_resolve` row of that query — the key is the question, so it is known before any call; use it unless `fresh_from` (a first final: the UTC day of the window's last second, DESIGN §4.1) is later than its `fetched_on`; otherwise call `PricingReadV1::resolve` as `bss-rating.system` with the seller tenant's per-work-item context (D-523), store the answer in `bss_rating__pricing_binding` under its `binding_digest` (`ON CONFLICT DO NOTHING`; the same digest with different content raises an alarm) and the question in `bss_rating__pricing_resolve` for today; immutable in-memory cache of answers by digest. |
+| `PricingBindingStore` | `ensure(tenant, revision_id, date, pins, item_id?, fresh_from?)`: compute `query_digest` and read the newest `bss_rating__pricing_resolve` row of that query — the key is the question, so it is known before any call; use it unless `fresh_from` (a first final: the UTC day of the window's last second, DESIGN §4.1) is later than its `fetched_on`; otherwise call `PricingReadV1::resolve` as Rating's service principal with `CatalogRef.tenant_id` = the seller tenant (pricing D-567), store the answer in `bss_rating__pricing_binding` under its `binding_digest` (`ON CONFLICT DO NOTHING`; the same digest with different content raises an alarm) and the question in `bss_rating__pricing_resolve` for today; immutable in-memory cache of answers by digest. |
 | `DerivedDeclarationStore` | `ensure(tenant, MeterId{code, version})`: read `bss_rating__derived_declaration`; on miss read Products (R-31), verify the digest, insert; immutable cache. |
 | `SubscriptionVersionStore` | Same pattern for subscription versions. |
 | `Inbox` + source adapters | Event consumers (TARGET, disabled by default) and pull sweeps feeding one inbox for **non-usage** inputs (§4.11). |
@@ -6762,17 +6760,21 @@ only pricing input. All three methods are safe reads with no idempotency key:
 
 | Method | Rating use | Authorization |
 |---|---|---|
-| `resolve(ctx, ResolveQuery) -> Result<ResolvedBindings, CanonicalError>` | bind a child's slices at the period start, and again at each `ends_on` | pricing `plan:read` |
-| `price(ctx, PriceQuery{catalog, price_id}) -> Result<ImmutablePrice, CanonicalError>` | verify a stored binding during replay (`money_digest`) | pricing `price:read` |
-| `current_revision(ctx, PlanQuery{catalog, plan_id}) -> Result<RevisionRef, CanonicalError>` | operator diagnostics only; Rating never chooses a revision — the fact names it | pricing `plan:read` |
+| `resolve(ctx, ResolveQuery) -> Result<ResolvedBindings, CanonicalError>` | bind a child's slices at the period start, and again at each `ends_on` | pricing `plan:service_read` in the seller's tenant |
+| `price(ctx, PriceQuery{catalog, price_id}) -> Result<ImmutablePrice, CanonicalError>` | verify a stored binding during replay (`money_digest`) | pricing `price:service_read` in the seller's tenant |
+| `current_revision(ctx, PlanQuery{catalog, plan_id}) -> Result<RevisionRef, CanonicalError>` | operator diagnostics only; Rating never chooses a revision — the fact names it | pricing `plan:service_read` in the seller's tenant |
 
-Rating calls as the system subject `bss-rating.system`, building its `SecurityContext` per work item
-with `subject_tenant_id` = the work item's seller tenant, as Orders does (Orders D-160); resolve reads
-SKU versions as pricing's own system actor, so Rating needs no Products grant for it (pricing D-424).
-Pricing asks the PDP for the caller's tenant only (`TenantMode::RootOnly`, pricing D-523,
-`pricing/src/authz.rs`), so `CatalogRef.tenant_id` must equal `subject_tenant_id`; a catalog of
-another tenant is denied. Products applies the same rule to the derived-declaration read
-(P-D-265, R-31).
+Rating calls as its service principal, a platform service subject homed at the platform root,
+authenticated by the platform as Orders' is (Orders D-194): one principal acts for every seller, and
+the work item's seller tenant is the catalog each read names (`CatalogRef.tenant_id`). Pricing takes
+its service read path for a service subject of another tenant (pricing D-567,
+`pricing/src/api/pricing_read.rs`): one decision on `plan × service_read` or `price × service_read`
+with the seller's tenant as the decision's context tenant, whose scope must hold it. The deployment
+grants both at each seller, or once at the root where its decision point extends a grant to the
+tenants below, short of a self-managed barrier; a seller the grant does not reach is denied. Resolve
+reads SKU versions as pricing's own system actor, so Rating needs no Products grant for it (pricing
+D-424). Products applies the same path to the derived-declaration read, on `sku × service_read`
+(products P-D-287, R-31).
 
 DTOs, exactly as the SDK spells them:
 
@@ -6831,10 +6833,13 @@ type `products.derived/<code>@<n>` (products P-D-259). Rating needs its `Derived
 {output_unit, granularity: Hour, inputs[{name, usage_type_ref, granule_fold: Sum | Peak |
 TimeWeighted, max_hold_seconds?, unit}], formula: Expr, output_scale, output_round}` and digest.
 products-sdk has the types and the evaluator (`bss_products_sdk::derived::{validate, evaluate,
-evaluate_window}`) but no read trait; the only read is REST `GET
-/bss-products/v1/derived-usage-types/{code}/versions/{n}` (`sku:read`). The typed read is UNKNOWN /
-EXTERNAL CONTRACT REQUIRED (requested, UPSTREAM_REQS §2.5); without it a usage child stays
-`pending(derived_declaration_unavailable)` — the pipeline never calls the core without the declaration.
+evaluate_window}`) and the typed read `DerivedUsageTypeReadV1::declaration(ctx, tenant, &MeterId) ->
+Option<DerivedDeclarationVersion{meter, declaration, digest}>` (products P-D-287): the stored version
+the meter names, with its stored digest, in the named tenant. Rating's service principal reads it with
+the seller's tenant named, on one `sku × service_read` decision there; the REST read
+`GET /bss-products/v1/derived-usage-types/{code}/versions/{n}` (`sku:read`) answers the caller's own
+tenant only. Until a declaration reads, a usage child stays `pending(derived_declaration_unavailable)`
+— the pipeline never calls the core without the declaration.
 
 **Pricing events** are delivered on main (event broker implemented, `c7de7b80a`): `prices_published`,
 `plan_revision_published`, `approval_unit_decided`, `price_book_entry_reference_lost`,
@@ -8102,8 +8107,8 @@ This slice details it; the component model is where it is defined.
 **Contract**: `cpt-cf-bss-rating-interface-synthesis-syn` (`p1`), defined in [§3.3 Namespace interfaces](#register-interfaces).
   Internal: `Scheduler::enqueue(tx, child_id, reason)` must run inside the caller's transaction so
   the work item commits with its cause. External reads: `PricingReadV1::{resolve, price}` through
-  `PricingBindingStore` (T-D-73; as `bss-rating.system` with pricing `plan:read` and `price:read`,
-  pricing D-424, and a per-work-item context for the seller tenant, D-523), the Products derived-declaration read (R-31), and the stored subscription version
+  `PricingBindingStore` (T-D-73; as Rating's service principal naming the seller's catalog, with
+  pricing `plan:service_read` and `price:service_read` in the seller's tenant, pricing D-424, D-567), the Products derived-declaration read (R-31, products P-D-287), and the stored subscription version
   ([contract 11](#contract-11)). Intake of facts is the inbox ([11 §4.11](#contract-11-4-11); fact shapes §4.3).
 
 <!-- /contract -->

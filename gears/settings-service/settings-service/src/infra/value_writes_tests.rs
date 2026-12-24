@@ -18,13 +18,14 @@ use time::{Duration, OffsetDateTime};
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
-use super::{BATCH_LIMIT, BatchChange, WriteCoordinator};
+use super::{BATCH_LIMIT, BatchChange, RefusedEntry, WriteCoordinator};
 use crate::api::rest::value_dto::rejection_code;
 use crate::audit::{AuditOperation, AuditValue, StoredAuditRecord};
 use crate::domain::category::DomainVisibility;
-use crate::domain::declaration::DeclarationRepository;
+use crate::domain::coherence::testing::{RecordingGateway, publisher as coherence_hook};
+use crate::domain::declaration::{DeclarationRepository, DeclarationStatus};
 use crate::domain::error::DomainError;
-use crate::domain::ports::NoMetrics;
+use crate::domain::ports::StepUpOperation;
 use crate::domain::resolution::{ScopeTarget, scope_class};
 use crate::domain::secrets::pending::{
     PENDING_SECRET_TTL, PendingSecret, PendingSecretDraft, PendingSecretRepository,
@@ -39,8 +40,8 @@ use crate::infra::storage::value_repo::ValueRepo;
 use crate::infra::type_validator::GtsTypeValidator;
 use crate::infra::value_writes::SWEEP_LIMIT;
 use crate::test_support::{
-    BOOL, FixedStepUp, RecordingPublisher, RecordingSecrets, ResolutionHarness, SECRET,
-    resolution_catalogue,
+    BOOL, FixedStepUp, RecordingPublisher, RecordingSecrets, RecordingWriteMetrics,
+    ResolutionHarness, SECRET, resolution_catalogue,
 };
 
 struct Harness {
@@ -48,6 +49,8 @@ struct Harness {
     coordinator: WriteCoordinator,
     published: Arc<RecordingPublisher>,
     secrets: Arc<RecordingSecrets>,
+    metrics: Arc<RecordingWriteMetrics>,
+    security: Arc<crate::test_support::RecordingSecurityMetrics>,
 }
 
 impl Harness {
@@ -59,26 +62,80 @@ impl Harness {
     }
 
     async fn with_step_up(step_up: Arc<dyn StepUpVerifier>) -> Self {
+        Self::build(step_up, |_, secrets| secrets, None).await
+    }
+
+    /// A harness whose Secret Manager is the one `wrap` builds around the
+    /// recording store; the recording store stays the one the assertions read.
+    async fn with_store(
+        step_up: Arc<dyn StepUpVerifier>,
+        wrap: impl FnOnce(
+            &ResolutionHarness,
+            Arc<RecordingSecrets>,
+        ) -> Arc<dyn crate::domain::ports::SecretManager>,
+    ) -> Self {
+        Self::build(step_up, wrap, None).await
+    }
+
+    /// A harness whose requests end through the cache broadcast hook.
+    async fn with_gateway(
+        gateway: &Arc<RecordingGateway>,
+    ) -> (
+        Self,
+        Arc<crate::domain::coherence::testing::CountingMetrics>,
+    ) {
+        let (hook, metrics) = coherence_hook(gateway);
+        let h = Self::build(
+            Arc::new(FixedStepUp::refusing(StepUpRefusal::NotConfigured)),
+            |_, secrets| secrets,
+            Some(hook),
+        )
+        .await;
+        (h, metrics)
+    }
+
+    async fn build(
+        step_up: Arc<dyn StepUpVerifier>,
+        wrap: impl FnOnce(
+            &ResolutionHarness,
+            Arc<RecordingSecrets>,
+        ) -> Arc<dyn crate::domain::ports::SecretManager>,
+        hook: Option<Arc<crate::domain::coherence::CoherencePublisher>>,
+    ) -> Self {
         let base = ResolutionHarness::new().await;
         let published = Arc::new(RecordingPublisher::default());
         let secrets = Arc::new(RecordingSecrets::default());
+        let manager = wrap(&base, Arc::clone(&secrets));
+        let metrics = Arc::new(RecordingWriteMetrics::default());
+        let security = Arc::new(crate::test_support::RecordingSecurityMetrics::default());
         let writer = Arc::new(ValueWriter::new(
             ValueRepo,
             Arc::clone(&base.resolver),
             Arc::new(GtsTypeValidator::new(resolution_catalogue())),
-            crate::infra::storage::audit_store::AuditStore,
+            crate::infra::storage::audit_store::AuditStore::default(),
             step_up,
-            Arc::clone(&secrets) as Arc<dyn crate::domain::ports::SecretManager>,
+            manager,
             PendingSecretRepo,
             Arc::clone(&published) as Arc<dyn crate::domain::ports::ChangePublisher>,
-            Arc::new(NoMetrics),
+            Arc::clone(&metrics) as Arc<dyn crate::domain::ports::WriteMetrics>,
         ));
-        let coordinator = WriteCoordinator::new(Arc::clone(&base.db), writer);
+        let mut coordinator = WriteCoordinator::new(
+            Arc::clone(&base.db),
+            writer,
+            crate::infra::storage::audit_store::AuditStore::new(
+                Arc::clone(&security) as Arc<dyn crate::domain::ports::SecurityMetrics>
+            ),
+        );
+        if let Some(hook) = hook {
+            coordinator = coordinator.with_coherence(hook);
+        }
         Self {
             base,
             coordinator,
             published,
             secrets,
+            metrics,
+            security,
         }
     }
 
@@ -241,7 +298,7 @@ impl Harness {
                 tenant,
                 Change::Set(value),
                 if_match,
-                "set",
+                StepUpOperation::Set,
             )
             .await
     }
@@ -258,17 +315,16 @@ impl Harness {
     async fn history_records(&self, name: &str) -> Vec<StoredAuditRecord> {
         let conn = self.base.db.conn().expect("connection");
         let key = self.base.key(name);
-        crate::infra::storage::audit_store::AuditStore
-            .history(
-                &conn,
-                &AccessScope::allow_all(),
-                key.as_str(),
-                self.base.tree.root,
-                &toolkit_odata::ODataQuery::default(),
-            )
-            .await
-            .expect("history")
-            .items
+        crate::infra::storage::audit_store::AuditStore::history(
+            &conn,
+            &AccessScope::allow_all(),
+            key.as_str(),
+            self.base.tree.root,
+            &toolkit_odata::ODataQuery::default(),
+        )
+        .await
+        .expect("history")
+        .items
     }
 
     /// The operations recorded for one key, newest first.
@@ -1057,6 +1113,54 @@ async fn a_clone_from_a_scope_outside_the_caller_s_subtree_is_refused() {
         matches!(refused, Err(DomainError::Unauthorized { .. })),
         "{refused:?}"
     );
+    // Refused before the target is gated, the clone is still a rejected
+    // write of its type, published at the target asked for.
+    assert_eq!(h.metrics.writes(), vec!["rejected"]);
+    assert_eq!(h.metrics.changes(), vec![("clone", "rejected")]);
+    assert_eq!(failed_at(&h), vec![t.c], "{:?}", h.published.events.lock());
+}
+
+#[tokio::test]
+async fn a_clone_whose_source_cannot_be_read_is_a_rejected_clone() {
+    // The source scope is the caller's to read, but its chain cannot be
+    // walked: the clone fails after both gates and before the copy, and
+    // counts and publishes like a clone refused at either gate.
+    let h = Harness::new().await;
+    h.declare("flag", scope_class::CASCADING).await;
+    let t = &h.base.tree;
+    // The gates need no chain walk for a root caller; the source read does.
+    h.base.hierarchy.set_unavailable(true);
+    let refused = h
+        .coordinator
+        .clone_value(
+            &actor(t.root),
+            &h.base.key("flag"),
+            Some(t.a),
+            Some(t.c),
+            Some("absent"),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(DomainError::Unavailable { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(h.metrics.writes(), vec!["rejected"]);
+    assert_eq!(h.metrics.changes(), vec![("clone", "rejected")]);
+    assert_eq!(failed_at(&h), vec![t.c], "{:?}", h.published.events.lock());
+}
+
+/// The scopes the harness published a change failure at, in order.
+fn failed_at(h: &Harness) -> Vec<Uuid> {
+    h.published
+        .events
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter_map(|e| match e {
+            crate::domain::ports::ValueEvent::ChangeFailed { tenant_id, .. } => Some(*tenant_id),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -1890,4 +1994,774 @@ async fn a_secret_write_with_a_stale_or_missing_tag_never_reaches_the_store() {
     .await
     .expect("current tag");
     assert_eq!(h.stores(), stores_after_first + 1);
+}
+
+/// A Secret Manager whose store call, once the entry is in the store and
+/// before it answers, retires and purges a declaration: the purge that wins
+/// the race against a secret write in flight.
+struct PurgesWhileStoring {
+    inner: Arc<RecordingSecrets>,
+    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    declaration: Arc<std::sync::OnceLock<Uuid>>,
+}
+
+#[async_trait::async_trait]
+impl crate::domain::ports::SecretManager for PurgesWhileStoring {
+    fn mint_reference(&self, key: &str, tenant: Uuid) -> String {
+        self.inner.mint_reference(key, tenant)
+    }
+
+    async fn store_secret(
+        &self,
+        key: &str,
+        tenant: Uuid,
+        secret_ref: &str,
+        plaintext: &serde_json::Value,
+    ) -> Result<(), DomainError> {
+        self.inner
+            .store_secret(key, tenant, secret_ref, plaintext)
+            .await?;
+        let declaration = *self.declaration.get().expect("the declaration is declared");
+        let conn = self.db.conn().expect("connection");
+        let scope = AccessScope::allow_all();
+        DeclarationRepo
+            .set_status(&conn, &scope, declaration, DeclarationStatus::Retired, None)
+            .await
+            .expect("retired");
+        let current = DeclarationRepo
+            .find(
+                &conn,
+                &scope,
+                &crate::domain::category::visibility::domain_visibility(&scope),
+                declaration,
+            )
+            .await
+            .expect("lookup")
+            .expect("row");
+        DeclarationRepo
+            .delete(&conn, &scope, declaration, current.updated_at)
+            .await
+            .expect("purged");
+        Ok(())
+    }
+
+    async fn resolve_plaintext(
+        &self,
+        key: &str,
+        tenant: Uuid,
+        secret_ref: &str,
+    ) -> Result<SecretString, DomainError> {
+        self.inner.resolve_plaintext(key, tenant, secret_ref).await
+    }
+
+    async fn delete_secret(
+        &self,
+        key: &str,
+        tenant: Uuid,
+        secret_ref: &str,
+    ) -> Result<(), DomainError> {
+        self.inner.delete_secret(key, tenant, secret_ref).await
+    }
+}
+
+/// A harness whose store purges `name`'s declaration while it stores, and the
+/// declaration's id.
+async fn racing_harness(name: &str) -> (Harness, Uuid) {
+    // The declaration is declared after the harness exists, so the store learns
+    // its id through a cell it reads when it is first called.
+    let cell = Arc::new(std::sync::OnceLock::<Uuid>::new());
+    let for_store = Arc::clone(&cell);
+    let h = Harness::with_store(Arc::new(FixedStepUp::verified()), move |base, inner| {
+        Arc::new(PurgesWhileStoring {
+            inner,
+            db: Arc::clone(&base.db),
+            declaration: for_store,
+        })
+    })
+    .await;
+    let id = h.declare_secret(name).await;
+    cell.set(id).expect("set once");
+    (h, id)
+}
+
+#[tokio::test]
+async fn a_stage_that_a_purge_raced_releases_its_entry_and_answers_not_found() {
+    let (h, id) = racing_harness("api_token").await;
+    let admin = actor(h.base.tree.root);
+
+    let err = h
+        .stage(&admin, "api_token", None, json!("hunter2"))
+        .await
+        .expect_err("the declaration was purged while the entry was being stored");
+
+    assert_eq!(
+        err,
+        DomainError::NotFound {
+            resource: "declaration"
+        }
+    );
+    assert!(
+        h.secrets.held().is_empty(),
+        "the entry stored before the purge is released: {:?}",
+        h.secrets.held()
+    );
+    assert_eq!(h.deleted().len(), 1, "released exactly once");
+    assert!(h.all_pending().await.is_empty());
+    let conn = h.base.db.conn().expect("connection");
+    assert!(
+        DeclarationRepo
+            .find(
+                &conn,
+                &AccessScope::allow_all(),
+                &crate::domain::category::visibility::domain_visibility(&AccessScope::allow_all()),
+                id,
+            )
+            .await
+            .expect("lookup")
+            .is_none(),
+        "the purge stands"
+    );
+}
+
+#[tokio::test]
+async fn a_purge_racing_a_value_write_that_stores_a_secret_leaves_no_entry_unreleased() {
+    let (h, id) = racing_harness("api_token").await;
+    let admin = actor(h.base.tree.root);
+
+    // The write is in flight — its entry is in the store — when the purge
+    // lands; the commit then finds no declaration.
+    let err = h
+        .set(&admin, "api_token", None, json!("hunter2"), Some("absent"))
+        .await
+        .expect_err("the write is refused");
+
+    assert!(
+        matches!(err, DomainError::NotFound { .. }),
+        "refused as the setting being gone: {err:?}"
+    );
+    assert_eq!(h.stores(), 1, "the entry did reach the store");
+    assert!(
+        h.secrets.held().is_empty(),
+        "and every entry the write stored was released: {:?}",
+        h.secrets.held()
+    );
+    assert_eq!(h.deleted().len(), 1);
+    assert!(h.all_pending().await.is_empty(), "no intent row is left");
+    assert!(h.rows(id).await.is_empty(), "no value row was committed");
+}
+
+// ---- Write metrics: `settings_changes_total` beside
+// `settings_value_writes_total`, and the step-up outcome of a batch.
+
+const SERVICE: &str = "gts.cf.core.security.subject_service.v1~";
+
+#[tokio::test]
+async fn a_set_a_revert_a_remove_and_a_clone_each_count_one_committed_change_of_their_type() {
+    let h = Harness::new().await;
+    h.declare("flag", scope_class::CASCADING).await;
+    let t = &h.base.tree;
+    let admin = actor(t.root);
+    let key = h.base.key("flag");
+
+    let first = h
+        .set(&admin, "flag", Some(t.b), json!(true), Some("absent"))
+        .await
+        .expect("set");
+    h.coordinator
+        .change(
+            &admin,
+            &key,
+            Some(t.b),
+            Change::Revert,
+            Some(&first.etag),
+            StepUpOperation::Revert,
+        )
+        .await
+        .expect("revert");
+    let again = h
+        .set(&admin, "flag", Some(t.b), json!(true), Some("absent"))
+        .await
+        .expect("set again");
+    h.coordinator
+        .change(
+            &admin,
+            &key,
+            Some(t.b),
+            Change::Remove,
+            Some(&again.etag),
+            StepUpOperation::Remove,
+        )
+        .await
+        .expect("remove");
+    h.set(&admin, "flag", Some(t.a), json!(true), Some("absent"))
+        .await
+        .expect("a source to clone");
+    h.coordinator
+        .clone_value(&admin, &key, Some(t.a), Some(t.c), Some("absent"))
+        .await
+        .expect("clone");
+
+    assert_eq!(
+        h.metrics.changes(),
+        vec![
+            ("set", "committed"),
+            ("revert", "committed"),
+            ("set", "committed"),
+            ("remove", "committed"),
+            ("set", "committed"),
+            ("clone", "committed"),
+        ]
+    );
+    assert_eq!(h.metrics.writes(), vec!["committed"; 6]);
+}
+
+#[tokio::test]
+async fn a_gate_rejection_counts_one_rejected_change() {
+    // The declaration requires step-up and no verifier is bound: the gate
+    // refuses before anything is judged.
+    let h = Harness::new().await;
+    h.base
+        .declare("strict", scope_class::CASCADING, json!(false))
+        .await;
+
+    let err = h
+        .set(
+            &actor(h.base.tree.root),
+            "strict",
+            None,
+            json!(true),
+            Some("absent"),
+        )
+        .await
+        .expect_err("refused at the gate");
+
+    assert!(matches!(err, DomainError::StepUpRequired { .. }), "{err:?}");
+    assert_eq!(h.metrics.changes(), vec![("set", "rejected")]);
+    assert_eq!(h.metrics.writes(), vec!["rejected"]);
+}
+
+#[tokio::test]
+async fn a_validation_rejection_counts_one_rejected_change() {
+    let h = Harness::new().await;
+    h.declare("flag", scope_class::CASCADING).await;
+
+    let err = h
+        .set(
+            &actor(h.base.tree.root),
+            "flag",
+            None,
+            json!("not a boolean"),
+            Some("absent"),
+        )
+        .await
+        .expect_err("refused on its value");
+
+    assert!(matches!(err, DomainError::Validation { .. }), "{err:?}");
+    assert_eq!(h.metrics.changes(), vec![("set", "rejected")]);
+    assert_eq!(h.metrics.writes(), vec!["rejected"]);
+}
+
+#[tokio::test]
+async fn a_commit_that_fails_counts_rejected_and_not_committed() {
+    let h = Harness::new().await;
+    let id = h.declare("flag", scope_class::CASCADING).await;
+    let admin = actor(h.base.tree.root);
+    let conn = h.base.db.conn().expect("connection");
+    let gated = h
+        .coordinator
+        .writer()
+        .gate(
+            &conn,
+            &admin,
+            &h.base.key("flag"),
+            None,
+            crate::domain::writes::service::StepUpPolicy::Verify,
+            StepUpOperation::Set,
+        )
+        .await
+        .expect("active at the gate");
+    // The declaration retires between the gate and the commit.
+    h.base.retire(id).await;
+
+    let err = h
+        .coordinator
+        .commit(
+            &admin,
+            gated,
+            Change::Set(json!(true)),
+            Some("absent"),
+            Uuid::new_v4(),
+        )
+        .await
+        .expect_err("refused at commit");
+
+    assert!(matches!(err, DomainError::Retired { .. }), "{err:?}");
+    assert_eq!(h.metrics.changes(), vec![("set", "rejected")]);
+    assert_eq!(h.metrics.writes(), vec!["rejected"]);
+}
+
+#[tokio::test]
+async fn a_batch_of_three_counts_three_changes() {
+    let h = Harness::new().await;
+    for name in ["one", "two", "three"] {
+        h.declare(name, scope_class::CASCADING).await;
+    }
+
+    let outcome = h
+        .coordinator
+        .batch(
+            &actor(h.base.tree.root),
+            vec![
+                entry(h.base.key("one"), None, Some(json!(true)), "absent"),
+                entry(h.base.key("two"), Some("set"), Some(json!(true)), "absent"),
+                entry(h.base.key("three"), None, Some(json!(true)), "absent"),
+            ],
+        )
+        .await
+        .expect("the batch runs");
+
+    assert!(outcome.results.iter().all(Result::is_ok));
+    assert_eq!(h.metrics.changes(), vec![("set", "committed"); 3]);
+    assert_eq!(h.metrics.writes(), vec!["committed"; 3]);
+}
+
+#[tokio::test]
+async fn a_batch_entry_refused_on_its_text_counts_a_write_rejection_and_no_change() {
+    let h = Harness::new().await;
+    h.declare("good", scope_class::CASCADING).await;
+    h.declare("bad", scope_class::CASCADING).await;
+
+    let outcome = h
+        .coordinator
+        .batch_entries(
+            &actor(h.base.tree.root),
+            vec![
+                // A word that is not an operation, and a revert that brought a
+                // value: the kind of change cannot be told.
+                Ok(entry(
+                    h.base.key("bad"),
+                    Some("frobnicate"),
+                    Some(json!(true)),
+                    "absent",
+                )),
+                Ok(entry(
+                    h.base.key("bad"),
+                    Some("revert"),
+                    Some(json!(true)),
+                    "absent",
+                )),
+                // An entry the surface refused before it was a change.
+                Err(RefusedEntry {
+                    key: "not a key".to_owned(),
+                    tenant: None,
+                    error: DomainError::Validation {
+                        field: "key".to_owned(),
+                        code: field::VALIDATION,
+                        message: "not a setting key".to_owned(),
+                    },
+                }),
+                Ok(entry(h.base.key("good"), None, Some(json!(true)), "absent")),
+            ],
+        )
+        .await
+        .expect("the batch runs");
+
+    assert!(outcome.results[..3].iter().all(Result::is_err));
+    assert!(outcome.results[3].is_ok());
+    assert_eq!(
+        h.metrics.writes(),
+        vec!["rejected", "rejected", "rejected", "committed"]
+    );
+    assert_eq!(
+        h.metrics.changes(),
+        vec![("set", "committed")],
+        "an entry whose kind cannot be determined counts on the write signal only"
+    );
+}
+
+#[tokio::test]
+async fn a_batch_refused_as_a_whole_counts_nothing_per_entry() {
+    let h = Harness::new().await;
+    h.declare("flag", scope_class::CASCADING).await;
+    let too_many: Vec<BatchChange> = (0..=BATCH_LIMIT)
+        .map(|_| entry(h.base.key("flag"), None, Some(json!(true)), "absent"))
+        .collect();
+
+    h.coordinator
+        .batch(&actor(h.base.tree.root), too_many)
+        .await
+        .expect_err("past the limit");
+
+    assert!(h.metrics.writes().is_empty());
+    assert!(h.metrics.changes().is_empty());
+}
+
+#[tokio::test]
+async fn a_batch_by_a_service_principal_touching_a_step_up_declaration_counts_batch_service_principal()
+ {
+    let h = Harness::with_step_up(Arc::new(FixedStepUp::verified())).await;
+    h.base
+        .declare("gated", scope_class::CASCADING, json!(false))
+        .await;
+    let machine = actor_labelled(h.base.tree.root, Some(SERVICE));
+
+    let err = h
+        .coordinator
+        .batch(
+            &machine,
+            vec![entry(
+                h.base.key("gated"),
+                None,
+                Some(json!(true)),
+                "absent",
+            )],
+        )
+        .await
+        .expect_err("refused up front");
+
+    assert!(matches!(err, DomainError::Unauthorized { .. }), "{err:?}");
+    assert_eq!(h.metrics.step_ups(), vec![("batch", "service_principal")]);
+    assert!(h.metrics.changes().is_empty(), "no entry was judged");
+    assert!(h.metrics.writes().is_empty());
+}
+
+#[tokio::test]
+async fn a_staging_by_an_administrator_counts_no_step_up_and_one_by_a_service_principal_counts_stage()
+ {
+    let h = Harness::with_step_up(Arc::new(FixedStepUp::verified())).await;
+    h.declare_secret("api_token").await;
+    let root = h.base.tree.root;
+
+    h.stage(&actor(root), "api_token", None, json!("hunter2"))
+        .await
+        .expect("staged");
+    assert!(
+        h.metrics.step_ups().is_empty(),
+        "a staging asks no step-up: {:?}",
+        h.metrics.step_ups()
+    );
+
+    h.stage(
+        &actor_labelled(root, Some(SERVICE)),
+        "api_token",
+        None,
+        json!("hunter2"),
+    )
+    .await
+    .expect_err("a machine cannot stage");
+    assert_eq!(h.metrics.step_ups(), vec![("stage", "service_principal")]);
+}
+
+#[tokio::test]
+async fn a_staging_appends_one_record_and_counts_one_mutation_audit_event() {
+    let h = Harness::with_step_up(Arc::new(FixedStepUp::verified())).await;
+    h.declare_secret("api_token").await;
+
+    h.stage(
+        &actor(h.base.tree.root),
+        "api_token",
+        None,
+        json!("hunter2"),
+    )
+    .await
+    .expect("staged");
+
+    assert_eq!(h.history_records("api_token").await.len(), 1);
+    assert_eq!(h.security.audit_events(), vec!["mutation"]);
+}
+
+#[tokio::test]
+async fn a_clone_refused_at_the_gate_counts_one_rejected_write_and_one_rejected_clone() {
+    let h = Harness::new().await;
+    h.base
+        .declare("strict", scope_class::CASCADING, json!(false))
+        .await;
+    let t = &h.base.tree;
+
+    let err = h
+        .coordinator
+        .clone_value(
+            &actor(t.root),
+            &h.base.key("strict"),
+            Some(t.a),
+            Some(t.c),
+            Some("absent"),
+        )
+        .await
+        .expect_err("refused at the gate: step-up is required and no verifier is bound");
+
+    assert!(matches!(err, DomainError::StepUpRequired { .. }), "{err:?}");
+    assert_eq!(h.metrics.writes(), vec!["rejected"]);
+    assert_eq!(h.metrics.changes(), vec![("clone", "rejected")]);
+}
+
+// --- the end-of-request cache broadcast ---------------------------------------
+
+fn data_of(event: &event_broker_sdk::EventV1) -> serde_json::Value {
+    event.data().cloned().expect("a body")
+}
+
+fn keys_in(event: &event_broker_sdk::EventV1) -> Vec<String> {
+    data_of(event)["changed_keys"]
+        .as_array()
+        .expect("keys")
+        .iter()
+        .map(|k| k.as_str().expect("a key").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_batch_of_three_changes_at_two_tenants_publishes_two_broadcasts_after_the_evictions() {
+    let probe_cache: Arc<std::sync::OnceLock<Arc<crate::domain::resolution::EffectiveCache>>> =
+        Arc::default();
+    let seeded_for = Arc::new(std::sync::OnceLock::<(String, Uuid)>::new());
+    let mut gateway = RecordingGateway::ready(Uuid::new_v4());
+    {
+        let (cache, seeded) = (Arc::clone(&probe_cache), Arc::clone(&seeded_for));
+        gateway.probe = Some(Arc::new(move || {
+            let (key, tenant) = seeded.get().expect("seeded");
+            cache.get().expect("cache").get(key, *tenant).is_none()
+        }));
+    }
+    let gateway = Arc::new(gateway);
+    let (h, metrics) = Harness::with_gateway(&gateway).await;
+    let root = gateway.root.expect("root");
+    h.declare("one", scope_class::CASCADING).await;
+    h.declare("two", scope_class::CASCADING).await;
+    h.declare("three", scope_class::CASCADING).await;
+    let t = &h.base.tree;
+    probe_cache.set(Arc::clone(&h.base.cache)).ok();
+    // A cached value of the first key at the first tenant: gone when the
+    // broadcast is handed to the broker.
+    let first = h.base.key("one");
+    h.base
+        .cache
+        .seed(Arc::new(crate::domain::resolution::cache::tests_entry(
+            first.as_str(),
+            t.a,
+        )));
+    seeded_for.set((first.as_str().to_owned(), t.a)).ok();
+
+    let mut changes = vec![
+        entry(h.base.key("one"), None, Some(json!(true)), "absent"),
+        entry(h.base.key("two"), None, Some(json!(true)), "absent"),
+        entry(h.base.key("three"), None, Some(json!(true)), "absent"),
+    ];
+    changes[0].tenant = Some(t.a);
+    changes[1].tenant = Some(t.b);
+    changes[2].tenant = Some(t.a);
+    let outcome = h
+        .coordinator
+        .batch(&actor(t.root), changes)
+        .await
+        .expect("the batch runs");
+    assert!(outcome.results.iter().all(Result::is_ok));
+
+    let events = gateway.events();
+    assert_eq!(events.len(), 2, "one broadcast per tenant touched");
+    for event in &events {
+        assert_eq!(event.subject_tenant(), root, "under the root tenant");
+        assert_eq!(
+            data_of(event)["change_set_id"],
+            json!(outcome.change_set_id.to_string()),
+            "under the request's change set"
+        );
+    }
+    assert_eq!(events[0].subject(), t.a.to_string());
+    assert_eq!(
+        keys_in(&events[0]),
+        [
+            h.base.key("one").to_string(),
+            h.base.key("three").to_string()
+        ]
+    );
+    assert_eq!(events[1].subject(), t.b.to_string());
+    assert_eq!(keys_in(&events[1]), [h.base.key("two").to_string()]);
+    assert_eq!(metrics.all(), ["sent", "sent"]);
+    assert_eq!(
+        *gateway.probed.lock().unwrap(),
+        [true, true],
+        "the local cache was evicted before each publish"
+    );
+}
+
+#[tokio::test]
+async fn a_single_set_revert_remove_and_clone_each_publish_one_broadcast() {
+    let gateway = Arc::new(RecordingGateway::ready(Uuid::new_v4()));
+    let (h, metrics) = Harness::with_gateway(&gateway).await;
+    h.declare("flag", scope_class::CASCADING).await;
+    let t = &h.base.tree;
+    let key = h.base.key("flag");
+    let actor = actor(t.root);
+
+    let set = h
+        .set(&actor, "flag", Some(t.a), json!(true), Some("absent"))
+        .await
+        .expect("set");
+    let reverted = h
+        .coordinator
+        .change(
+            &actor,
+            &key,
+            Some(t.a),
+            Change::Revert,
+            Some(&set.etag),
+            StepUpOperation::Revert,
+        )
+        .await
+        .expect("revert");
+    let set_again = h
+        .set(&actor, "flag", Some(t.a), json!(true), Some("absent"))
+        .await
+        .expect("set again");
+    let removed = h
+        .coordinator
+        .change(
+            &actor,
+            &key,
+            Some(t.a),
+            Change::Remove,
+            Some(&set_again.etag),
+            StepUpOperation::Remove,
+        )
+        .await
+        .expect("remove");
+    h.set(&actor, "flag", Some(t.a), json!(true), Some("absent"))
+        .await
+        .expect("a source row");
+    let cloned = h
+        .coordinator
+        .clone_value(&actor, &key, Some(t.a), Some(t.c), Some("absent"))
+        .await
+        .expect("clone");
+
+    let events = gateway.events();
+    assert_eq!(events.len(), 6, "one per single-change request");
+    let subjects: Vec<_> = events.iter().map(|e| e.subject().to_owned()).collect();
+    assert_eq!(subjects[1], reverted.tenant_id.to_string());
+    assert_eq!(subjects[3], removed.tenant_id.to_string());
+    assert_eq!(
+        subjects[5],
+        cloned.tenant_id.to_string(),
+        "a clone publishes for its target"
+    );
+    assert_eq!(cloned.tenant_id, t.c);
+    assert_eq!(metrics.all(), ["sent"; 6]);
+}
+
+#[tokio::test]
+async fn a_request_that_committed_nothing_publishes_nothing() {
+    let gateway = Arc::new(RecordingGateway::ready(Uuid::new_v4()));
+    let (h, metrics) = Harness::with_gateway(&gateway).await;
+    h.declare("flag", scope_class::CASCADING).await;
+    let t = &h.base.tree;
+    // A stale tag: the change is refused.
+    let refused = h
+        .set(
+            &actor(t.root),
+            "flag",
+            Some(t.a),
+            json!(true),
+            Some("stale"),
+        )
+        .await;
+    assert!(refused.is_err());
+    let batch = h
+        .coordinator
+        .batch(
+            &actor(t.root),
+            vec![entry(h.base.key("flag"), None, Some(json!(true)), "stale")],
+        )
+        .await
+        .expect("the batch runs");
+    assert!(batch.results[0].is_err());
+    assert!(gateway.events().is_empty());
+    assert!(metrics.all().is_empty(), "nothing counted either");
+}
+
+#[tokio::test]
+async fn a_global_write_publishes_under_the_root_tenant_as_data_tenant() {
+    let gateway = Arc::new(RecordingGateway::ready(Uuid::new_v4()));
+    let (h, _) = Harness::with_gateway(&gateway).await;
+    let root = gateway.root.expect("root");
+    h.declare("wide", scope_class::GLOBAL).await;
+    let t = &h.base.tree;
+    h.set(&actor(t.root), "wide", None, json!(true), Some("absent"))
+        .await
+        .expect("global set");
+    let events = gateway.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(data_of(&events[0])["tenant"], json!(root.to_string()));
+    assert_eq!(events[0].subject(), root.to_string());
+}
+
+#[tokio::test]
+async fn without_a_broker_the_write_commits_and_one_skipped_is_counted_per_tenant_touched() {
+    let gateway = Arc::new(RecordingGateway::without_broker());
+    let (h, metrics) = Harness::with_gateway(&gateway).await;
+    let declared = h.declare("one", scope_class::CASCADING).await;
+    h.declare("two", scope_class::CASCADING).await;
+    let t = &h.base.tree;
+    let mut first = entry(h.base.key("one"), None, Some(json!(true)), "absent");
+    first.tenant = Some(t.a);
+    let mut second = entry(h.base.key("two"), None, Some(json!(true)), "absent");
+    second.tenant = Some(t.b);
+    let mut third = entry(h.base.key("two"), None, Some(json!(false)), "absent");
+    third.tenant = Some(t.a);
+    let outcome = h
+        .coordinator
+        .batch(&actor(t.root), vec![first, second, third])
+        .await
+        .expect("the batch runs");
+    assert!(
+        outcome.results.iter().all(Result::is_ok),
+        "no error to the caller"
+    );
+    assert_eq!(h.rows(declared).await.len(), 1, "the value committed");
+    assert_eq!(metrics.all(), ["skipped", "skipped"]);
+    assert!(gateway.events().is_empty());
+}
+
+#[tokio::test]
+async fn an_unknown_root_tenant_skips_the_broadcast_and_builds_nothing() {
+    let mut gateway = RecordingGateway::ready(Uuid::new_v4());
+    gateway.root = None;
+    gateway.state.root_tenant_known = false;
+    let gateway = Arc::new(gateway);
+    let (h, metrics) = Harness::with_gateway(&gateway).await;
+    h.declare("flag", scope_class::CASCADING).await;
+    let t = &h.base.tree;
+    h.set(
+        &actor(t.root),
+        "flag",
+        Some(t.a),
+        json!(true),
+        Some("absent"),
+    )
+    .await
+    .expect("the write stands");
+    assert_eq!(metrics.all(), ["skipped"]);
+    assert!(gateway.events().is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_publish_never_fails_the_request_and_the_rest_are_skipped() {
+    let mut gateway = RecordingGateway::ready(Uuid::new_v4());
+    gateway.refuse = true;
+    let gateway = Arc::new(gateway);
+    let (h, metrics) = Harness::with_gateway(&gateway).await;
+    h.declare("one", scope_class::CASCADING).await;
+    let t = &h.base.tree;
+    let mut a = entry(h.base.key("one"), None, Some(json!(true)), "absent");
+    a.tenant = Some(t.a);
+    let mut b = entry(h.base.key("one"), None, Some(json!(true)), "absent");
+    b.tenant = Some(t.b);
+    let outcome = h
+        .coordinator
+        .batch(&actor(t.root), vec![a, b])
+        .await
+        .expect("the batch runs");
+    assert!(outcome.results.iter().all(Result::is_ok));
+    assert_eq!(metrics.all(), ["failed", "skipped"]);
+    assert_eq!(gateway.events().len(), 1, "the second was never attempted");
 }

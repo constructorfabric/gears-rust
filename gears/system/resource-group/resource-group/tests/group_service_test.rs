@@ -20,28 +20,22 @@ use async_trait::async_trait;
 use serde_json::json;
 use uuid::Uuid;
 
+use common::{CreateTypeRequest, UpdateTypeRequest};
 use resource_group::domain::error::DomainError;
-use resource_group::domain::group_service::{GroupService, QueryProfile};
+use resource_group::domain::group_service::{GroupService, QueryProfile, TenantTypes};
 use resource_group::domain::metrics::{Operation, Outcome, RgMetricsPort};
-use resource_group::domain::repo::GroupRepositoryTrait;
-use resource_group::domain::type_service::TypeService;
-use resource_group::infra::storage::entity::gts_type::{
-    Column as GtsTypeColumn, Entity as GtsTypeEntity,
-};
+use resource_group::domain::repo::{GroupRecord, GroupRepositoryTrait, GtsTypeKey};
 use resource_group::infra::storage::entity::resource_group::{
-    Column as RgColumn, Entity as RgEntity, Model as RgModel,
+    Column as RgColumn, Entity as RgEntity,
 };
 use resource_group::infra::storage::entity::resource_group_membership::{
     self as membership_entity, Entity as MembershipEntity,
 };
 use resource_group::infra::storage::group_repo::GroupRepository;
-use resource_group::infra::storage::type_repo::TypeRepository;
 use resource_group_sdk::models::{ResourceGroup as ResourceGroupSdkModel, ResourceGroupWithDepth};
-use resource_group_sdk::{
-    CreateGroupRequest, CreateTypeRequest, UpdateGroupRequest, UpdateTypeRequest,
-};
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
-use toolkit_db::secure::{DBRunner, SecureEntityExt, secure_insert};
+use resource_group_sdk::{CreateGroupRequest, UpdateGroupRequest};
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use toolkit_db::secure::{DBRunner, SecureEntityExt};
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::AccessScope;
 
@@ -49,14 +43,13 @@ use toolkit_security::AccessScope;
 fn make_group_service_with_profile(
     db: std::sync::Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
     profile: QueryProfile,
-) -> GroupService<GroupRepository, TypeRepository> {
+) -> GroupService<GroupRepository> {
     GroupService::new(
         db,
         profile,
         common::make_enforcer(),
         Arc::new(GroupRepository),
-        Arc::new(TypeRepository),
-        common::make_types_registry(),
+        common::make_types_catalog(),
     )
 }
 
@@ -191,13 +184,15 @@ async fn group_create_incompatible_parent_type() {
 
     assert!(
         matches!(err, DomainError::InvalidParentType { .. }),
-        "Expected InvalidParentType, got: {err:?}"
+        "Expected parent schema validation error, got: {err:?}"
     );
 }
 
 /// TC-GRP-04: Create root when can_be_root=false.
 #[tokio::test]
 async fn group_create_root_when_cannot_be_root() {
+    use resource_group_sdk::{ResourceGroupError, field};
+
     let db = common::test_db().await;
     let type_svc = common::make_type_service(db.clone());
     let group_svc = common::make_group_service(db.clone());
@@ -216,9 +211,11 @@ async fn group_create_root_when_cannot_be_root() {
         .await
         .unwrap_err();
 
+    let projected = ResourceGroupError::from(toolkit_canonical_errors::CanonicalError::from(err));
     assert!(
-        matches!(err, DomainError::InvalidParentType { ref message } if message.contains("cannot be a root group")),
-        "Expected InvalidParentType with 'cannot be a root group', got: {err:?}"
+        matches!(projected, ResourceGroupError::InvalidArgument { field: ref name, ref reason, .. }
+        if name == field::PARENT_TYPE_FIELD && reason == field::INVALID_PARENT_TYPE),
+        "{projected:?}"
     );
 }
 
@@ -234,7 +231,7 @@ async fn group_create_nonexistent_type() {
         .create_group(
             &ctx,
             CreateGroupRequest::new(
-                gts_id!("cf.core.rg.type.v1~x.test.nonexistent.type.v1~").to_owned(),
+                gts_id!("cf.core.rg.group.v2~x.test.nonexistent.type.v1~").to_owned(),
                 "Ghost".to_owned(),
             ),
             tenant_id,
@@ -391,7 +388,7 @@ async fn group_move_closure_rebuild() {
 
     // Move child (and its subtree) from root1 to root2
     let moved = group_svc
-        .move_group(child.id, Some(root2.id))
+        .move_group(&ctx, child.id, Some(root2.id))
         .await
         .expect("move group");
 
@@ -435,12 +432,12 @@ async fn group_move_closure_rebuild() {
 /// be built. `resolve_ids` rejects a parent path that does not exist yet, so
 /// the self-reference is added by a follow-up update.
 async fn create_self_parenting_type(
-    type_svc: &TypeService<TypeRepository>,
+    type_svc: &common::TestTypes,
     suffix: &str,
-) -> resource_group_sdk::ResourceGroupType {
+) -> common::ResourceGroupType {
     let code = format!(
         "{}x.test.{}.i{}.v1~",
-        gts_id!("cf.core.rg.type.v1~"),
+        gts_id!("cf.core.rg.group.v2~"),
         suffix.to_ascii_lowercase(),
         Uuid::now_v7().as_simple()
     );
@@ -501,7 +498,7 @@ async fn group_move_under_deep_parent_rebuilds_every_depth() {
         common::create_child_group(&group_svc, &ctx, &t.code, moved.id, "leaf", tenant_id).await;
 
     group_svc
-        .move_group(moved.id, Some(target.id))
+        .move_group(&ctx, moved.id, Some(target.id))
         .await
         .expect("move under the deep parent");
 
@@ -562,7 +559,7 @@ async fn group_move_to_parent_in_another_tenant_rejected() {
     let root_b = common::create_root_group(&group_svc, &ctx_b, &t.code, "b-root", tenant_b).await;
 
     let err = group_svc
-        .move_group(child_a.id, Some(root_b.id))
+        .move_group(&ctx_a, child_a.id, Some(root_b.id))
         .await
         .expect_err("a move across the tenant boundary must be refused");
 
@@ -661,9 +658,15 @@ async fn group_move_under_descendant_cycle() {
     )
     .await;
 
-    // Try to move root under its child
+    common::publish_type(common::CreateTypeRequest {
+        code: root_type.code,
+        can_be_root: true,
+        allowed_parent_types: vec![child_type.code],
+        ..Default::default()
+    });
+    // The parent schema allows the child's type; the hierarchy rejects the cycle.
     let err = group_svc
-        .move_group(root.id, Some(child.id))
+        .move_group(&ctx, root.id, Some(child.id))
         .await
         .unwrap_err();
 
@@ -686,8 +689,14 @@ async fn group_move_self_parent_cycle() {
     let root =
         common::create_root_group(&group_svc, &ctx, &root_type.code, "Root", tenant_id).await;
 
+    common::publish_type(common::CreateTypeRequest {
+        code: root_type.code.clone(),
+        can_be_root: true,
+        allowed_parent_types: vec![root_type.code],
+        ..Default::default()
+    });
     let err = group_svc
-        .move_group(root.id, Some(root.id))
+        .move_group(&ctx, root.id, Some(root.id))
         .await
         .unwrap_err();
 
@@ -727,13 +736,13 @@ async fn group_move_incompatible_parent_type() {
 
     // Move child to root_b (incompatible)
     let err = group_svc
-        .move_group(child.id, Some(root_b.id))
+        .move_group(&ctx, child.id, Some(root_b.id))
         .await
         .unwrap_err();
 
     assert!(
         matches!(err, DomainError::InvalidParentType { .. }),
-        "Expected InvalidParentType, got: {err:?}"
+        "Expected parent schema validation error, got: {err:?}"
     );
 }
 
@@ -750,7 +759,7 @@ async fn group_move_child_to_root() {
     // Create a type that can be both root and child
     let root_type = common::create_root_type(&type_svc, "org").await;
     let child_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.type.v1~x.test.flexible{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.flexible.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     let _flexible_type = type_svc
@@ -772,7 +781,7 @@ async fn group_move_child_to_root() {
 
     // Move child to root (detach from parent)
     let moved = group_svc
-        .move_group(child.id, None)
+        .move_group(&ctx, child.id, None)
         .await
         .expect("move to root");
 
@@ -808,11 +817,14 @@ async fn group_move_to_root_cannot_be_root() {
     )
     .await;
 
-    let err = group_svc.move_group(child.id, None).await.unwrap_err();
+    let err = group_svc
+        .move_group(&ctx, child.id, None)
+        .await
+        .unwrap_err();
 
     assert!(
-        matches!(err, DomainError::InvalidParentType { ref message } if message.contains("cannot be a root group")),
-        "Expected InvalidParentType with 'cannot be a root group', got: {err:?}"
+        matches!(err, DomainError::InvalidParentType { ref message } if message.contains("null")),
+        "Expected the parent schema to reject null, got: {err:?}"
     );
 }
 
@@ -823,7 +835,7 @@ async fn group_move_nonexistent() {
     let group_svc = common::make_group_service(db.clone());
 
     let err = group_svc
-        .move_group(Uuid::now_v7(), None)
+        .move_group(&common::make_anon_ctx(), Uuid::now_v7(), None)
         .await
         .unwrap_err();
 
@@ -847,7 +859,7 @@ async fn group_move_to_nonexistent_parent() {
         common::create_root_group(&group_svc, &ctx, &root_type.code, "Root", tenant_id).await;
 
     let err = group_svc
-        .move_group(root.id, Some(Uuid::now_v7()))
+        .move_group(&ctx, root.id, Some(Uuid::now_v7()))
         .await
         .unwrap_err();
 
@@ -872,7 +884,7 @@ async fn group_move_max_width_exceeded() {
 
     let root_type = common::create_root_type(&type_svc, "org").await;
     let child_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.type.v1~x.test.flex{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.flex.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     type_svc
@@ -899,7 +911,7 @@ async fn group_move_max_width_exceeded() {
         common::create_root_group(&group_svc, &ctx, &child_code, "Standalone", tenant_id).await;
 
     let err = group_svc
-        .move_group(standalone.id, Some(root1.id))
+        .move_group(&ctx, standalone.id, Some(root1.id))
         .await
         .unwrap_err();
 
@@ -1087,28 +1099,8 @@ async fn group_delete_with_memberships_no_force() {
     let root =
         common::create_root_group(&group_svc, &ctx, &root_type.code, "Root", tenant_id).await;
 
-    // Insert membership directly. Resolve the surrogate `gts_type_id` from the
-    // type we just created instead of hard-coding `1` — that hard-code would
-    // silently break if `common::test_db()` ever seeds base types or if the
-    // SMALLINT IDENTITY sequence behaviour changes.
-    let conn = db.conn().expect("conn");
-    let scope = AccessScope::allow_all();
-    let root_type_id = GtsTypeEntity::find()
-        .filter(GtsTypeColumn::SchemaId.eq(&root_type.code))
-        .secure()
-        .scope_with(&scope)
-        .one(&conn)
-        .await
-        .expect("query gts_type")
-        .expect("type row exists")
-        .id;
-    let membership = membership_entity::ActiveModel {
-        group_id: Set(root.id),
-        gts_type_id: Set(root_type_id),
-        resource_id: Set("resource-1".to_owned()),
-        ..Default::default()
-    };
-    secure_insert::<MembershipEntity>(membership, &scope, &conn)
+    // Insert membership directly, keyed through RG's type dictionary.
+    common::insert_membership_directly(&db, root.id, &root_type.code, "resource-1")
         .await
         .expect("insert membership");
 
@@ -1159,28 +1151,12 @@ async fn group_force_delete_subtree() {
     )
     .await;
 
-    // Add a membership to child (direct insert). Resolve the surrogate
-    // `gts_type_id` from the actual type row instead of hard-coding `1`.
-    let conn = db.conn().expect("conn");
-    let scope = AccessScope::allow_all();
-    let root_type_id = GtsTypeEntity::find()
-        .filter(GtsTypeColumn::SchemaId.eq(&root_type.code))
-        .secure()
-        .scope_with(&scope)
-        .one(&conn)
-        .await
-        .expect("query gts_type")
-        .expect("type row exists")
-        .id;
-    let membership = membership_entity::ActiveModel {
-        group_id: Set(child.id),
-        gts_type_id: Set(root_type_id),
-        resource_id: Set("resource-m".to_owned()),
-        ..Default::default()
-    };
-    secure_insert::<MembershipEntity>(membership, &scope, &conn)
+    // Add a membership to child (direct insert), keyed through the dictionary.
+    common::insert_membership_directly(&db, child.id, &root_type.code, "resource-m")
         .await
         .expect("insert membership");
+    let conn = db.conn().expect("conn");
+    let scope = AccessScope::allow_all();
 
     // Force delete root subtree
     group_svc
@@ -1469,7 +1445,7 @@ async fn group_move_max_depth_exceeded() {
     let child_type = common::create_child_type(&type_svc, "dept", &[&root_type.code], &[]).await;
     // sub_type allows child_type as parent, can also be root
     let sub_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.type.v1~x.test.sub{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.sub.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     type_svc
@@ -1501,7 +1477,7 @@ async fn group_move_max_depth_exceeded() {
         common::create_root_group(&group_svc, &ctx, &sub_code, "Standalone", tenant_id).await;
     // sub needs a type that allows sub_code as parent -- create another type for that
     let subsub_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.type.v1~x.test.subsub{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.subsub.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     type_svc
@@ -1530,7 +1506,7 @@ async fn group_move_max_depth_exceeded() {
     // But standalone's type (sub_code) must allow child_type as parent.
     // Actually sub_code allows child_type as parent, so the move is type-compatible.
     let err = group_svc
-        .move_group(standalone.id, Some(child.id))
+        .move_group(&ctx, standalone.id, Some(child.id))
         .await
         .unwrap_err();
 
@@ -2037,19 +2013,19 @@ async fn group_metadata_in_hierarchy_response() {
 /// Helper: build the ADR-001 type ecosystem.
 /// Returns (tenant_type, dept_type, branch_type, user_type, course_type).
 async fn create_adr_types(
-    type_svc: &resource_group::domain::type_service::TypeService<TypeRepository>,
+    type_svc: &common::TestTypes,
 ) -> (
-    resource_group_sdk::ResourceGroupType,
-    resource_group_sdk::ResourceGroupType,
-    resource_group_sdk::ResourceGroupType,
-    resource_group_sdk::ResourceGroupType,
-    resource_group_sdk::ResourceGroupType,
+    common::ResourceGroupType,
+    common::ResourceGroupType,
+    common::ResourceGroupType,
+    common::ResourceGroupType,
+    common::ResourceGroupType,
 ) {
     let user_type = common::create_root_type(type_svc, "adruser").await;
     let course_type = common::create_root_type(type_svc, "adrcourse").await;
 
     let suffix_t = format!("adrtenant{}", uuid::Uuid::now_v7().as_simple());
-    let tenant_code = format!("{}x.test.{suffix_t}.v1~", gts_id!("cf.core.rg.type.v1~"));
+    let tenant_code = format!("{}x.test._.{suffix_t}.v1~", gts_id!("cf.core.rg.group.v2~"));
 
     // Tenant type: create first without self-reference, then update
     type_svc
@@ -2066,7 +2042,7 @@ async fn create_adr_types(
     let tenant_type = type_svc
         .update_type_unscoped(
             &tenant_code,
-            resource_group_sdk::UpdateTypeRequest {
+            common::UpdateTypeRequest {
                 can_be_root: true,
                 allowed_parent_types: vec![tenant_code.clone()],
                 allowed_membership_types: vec![user_type.code.clone()],
@@ -2211,7 +2187,7 @@ async fn adr_department_cannot_be_root() {
 
     assert!(
         matches!(err, DomainError::InvalidParentType { .. }),
-        "Expected InvalidParentType, got {err:?}"
+        "Expected parent schema validation error, got {err:?}"
     );
 }
 
@@ -2239,11 +2215,8 @@ async fn adr_branch_only_under_department() {
         .unwrap_err();
 
     assert!(
-        matches!(
-            err,
-            DomainError::InvalidParentType { .. } | DomainError::AllowedParentTypesViolation { .. }
-        ),
-        "Expected InvalidParentType or AllowedParentTypesViolation, got {err:?}"
+        matches!(err, DomainError::InvalidParentType { .. }),
+        "Expected parent schema validation error, got {err:?}"
     );
 }
 
@@ -2300,9 +2273,9 @@ async fn adr_tenant_rejects_course_membership() {
     assert!(
         matches!(
             &err,
-            DomainError::Validation { message } if message.contains("allowed_membership_types")
+            DomainError::Validation { message } if message.contains(&course_type.code)
         ),
-        "Expected DomainError::Validation mentioning allowed_membership_types, got: {err:?}"
+        "Expected the membership schema to reject the course type, got: {err:?}"
     );
 }
 
@@ -2469,25 +2442,23 @@ async fn security_group_metadata_large_payload() {
 // Tenant-root uniqueness (cpt-cf-resource-group-fr-enforce-tenant-root-uniqueness)
 // =========================================================================
 
-/// Build a unique tenant-type code: code starts with `TENANT_RG_TYPE_PATH` so
-/// `type_code.starts_with(TENANT_RG_TYPE_PATH)` classifies the group as a
+/// Build a unique tenant-type code: code starts with `TENANT_GROUP_TYPE_ID` so
+/// `type_code.starts_with(TENANT_GROUP_TYPE_ID)` classifies the group as a
 /// tenant-type group.
 fn unique_tenant_type_code() -> String {
     format!(
-        "{}test{}.v1~",
-        resource_group_sdk::TENANT_RG_TYPE_PATH,
+        "{}x.test._.t{}.v1~",
+        resource_group_sdk::TENANT_GROUP_TYPE_ID,
         Uuid::now_v7().as_simple()
     )
 }
 
 /// Create a tenant-type RG type (`can_be_root=true`, `allowed_parent_types=[self]`).
-async fn create_tenant_type(
-    svc: &TypeService<TypeRepository>,
-) -> resource_group_sdk::models::ResourceGroupType {
+async fn create_tenant_type(svc: &common::TestTypes) -> common::ResourceGroupType {
     // `allowed_parent_types = []` because self-references aren't allowed at
     // create time (the type is not yet in the registry). Suitable for testing
     // the uniqueness invariant at root level.
-    svc.create_type_unscoped(resource_group_sdk::CreateTypeRequest {
+    svc.create_type_unscoped(common::CreateTypeRequest {
         code: unique_tenant_type_code(),
         can_be_root: true,
         allowed_parent_types: vec![],
@@ -2501,10 +2472,10 @@ async fn create_tenant_type(
 /// Create a tenant-type RG type that allows being placed under the given
 /// parent tenant-type (used to build a root→sub-tenant fixture).
 async fn create_tenant_sub_type(
-    svc: &TypeService<TypeRepository>,
+    svc: &common::TestTypes,
     parent_type_code: &str,
-) -> resource_group_sdk::models::ResourceGroupType {
-    svc.create_type_unscoped(resource_group_sdk::CreateTypeRequest {
+) -> common::ResourceGroupType {
+    svc.create_type_unscoped(common::CreateTypeRequest {
         code: unique_tenant_type_code(),
         can_be_root: true,
         allowed_parent_types: vec![parent_type_code.to_owned()],
@@ -2513,6 +2484,104 @@ async fn create_tenant_sub_type(
     })
     .await
     .expect("create tenant sub-type")
+}
+
+/// Vendor-specific tenant-type prefix used by the configurable-tenant-type tests.
+const CUSTOM_TENANT_GROUP_TYPE_ID: &str = gts_id!("cf.core.rg.group.v2~acme.core._.tenant.v1~");
+
+/// Create a root-capable RG type whose code starts with `prefix`.
+async fn create_root_type_with_prefix(
+    svc: &common::TestTypes,
+    prefix: &str,
+) -> common::ResourceGroupType {
+    // The prefix is itself an RG type the derived one extends.
+    common::publish_type_ancestor(prefix);
+    svc.create_type_unscoped(common::CreateTypeRequest {
+        code: format!("{prefix}x.test._.t{}.v1~", Uuid::now_v7().as_simple()),
+        can_be_root: true,
+        allowed_parent_types: vec![],
+        allowed_membership_types: vec![],
+        metadata_schema: None,
+    })
+    .await
+    .expect("create root type")
+}
+
+/// TC-TRU-CFG-01: With a custom tenant-type prefix configured, groups of that
+/// type open a new tenant scope, and the built-in `TENANT_GROUP_TYPE_ID` no
+/// longer does.
+#[tokio::test]
+async fn configured_tenant_type_prefix_replaces_default() {
+    let db = common::test_db().await;
+    let type_svc = common::make_type_service(db.clone());
+    let group_svc =
+        common::make_group_service(db.clone()).with_tenant_types(TenantTypes::new(vec![
+            CUSTOM_TENANT_GROUP_TYPE_ID.to_owned(),
+        ]));
+    let tenant_id = Uuid::now_v7();
+    let ctx = common::make_ctx(tenant_id);
+
+    let custom_type = create_root_type_with_prefix(&type_svc, CUSTOM_TENANT_GROUP_TYPE_ID).await;
+    let custom_root = group_svc
+        .create_group(
+            &ctx,
+            CreateGroupRequest::new(custom_type.code.clone(), "CustomTenant".to_owned()),
+            tenant_id,
+        )
+        .await
+        .expect("custom tenant root");
+    assert_eq!(custom_root.hierarchy.tenant_id, custom_root.id);
+
+    // The default prefix is not configured, so this is a plain root that
+    // inherits the caller's tenant and does not collide with the tenant root.
+    let default_type = create_tenant_type(&type_svc).await;
+    let plain_root = group_svc
+        .create_group(
+            &ctx,
+            CreateGroupRequest::new(default_type.code.clone(), "PlainRoot".to_owned()),
+            tenant_id,
+        )
+        .await
+        .expect("default-prefix type is not a tenant type here");
+    assert_eq!(plain_root.hierarchy.tenant_id, tenant_id);
+}
+
+/// TC-TRU-CFG-02: Tenant-root uniqueness spans every configured prefix.
+#[tokio::test]
+async fn tenant_root_uniqueness_spans_all_configured_prefixes() {
+    let db = common::test_db().await;
+    let type_svc = common::make_type_service(db.clone());
+    let group_svc =
+        common::make_group_service(db.clone()).with_tenant_types(TenantTypes::new(vec![
+            resource_group_sdk::TENANT_GROUP_TYPE_ID.to_owned(),
+            CUSTOM_TENANT_GROUP_TYPE_ID.to_owned(),
+        ]));
+    let tenant_id = Uuid::now_v7();
+    let ctx = common::make_ctx(tenant_id);
+
+    let default_type = create_tenant_type(&type_svc).await;
+    group_svc
+        .create_group(
+            &ctx,
+            CreateGroupRequest::new(default_type.code.clone(), "First".to_owned()),
+            tenant_id,
+        )
+        .await
+        .expect("first tenant root");
+
+    let custom_type = create_root_type_with_prefix(&type_svc, CUSTOM_TENANT_GROUP_TYPE_ID).await;
+    let err = group_svc
+        .create_group(
+            &ctx,
+            CreateGroupRequest::new(custom_type.code.clone(), "Second".to_owned()),
+            Uuid::now_v7(),
+        )
+        .await
+        .expect_err("second tenant root under another prefix must be rejected");
+    assert!(
+        matches!(err, DomainError::TenantRootAlreadyExists { .. }),
+        "expected TenantRootAlreadyExists, got: {err:?}"
+    );
 }
 
 /// TC-TRU-01: First tenant-type root is accepted.
@@ -2596,7 +2665,7 @@ async fn non_tenant_root_alongside_tenant_root_allowed() {
         .expect("tenant root");
 
     // Non-tenant root (auxiliary forest, e.g. "workspace") — created with a
-    // regular can_be_root type whose code does NOT start with TENANT_RG_TYPE_PATH.
+    // regular can_be_root type whose code does NOT start with TENANT_GROUP_TYPE_ID.
     let workspace_type = common::create_root_type(&type_svc, "workspace").await;
     let workspace = group_svc
         .create_group(
@@ -2844,6 +2913,173 @@ fn filter_query(expr: &str) -> ODataQuery {
     ODataQuery::new().with_filter(parsed.into_expr())
 }
 
+/// Hierarchy reads honour `type in (...)`, alone and combined with a depth
+/// predicate, in both directions.
+#[tokio::test]
+async fn hierarchy_filters_by_type_in_list() {
+    let db = common::test_db().await;
+    let type_svc = common::make_type_service(db.clone());
+    let group_svc = common::make_group_service(db.clone());
+    let tenant_id = Uuid::now_v7();
+    let ctx = common::make_ctx(tenant_id);
+
+    let org = common::create_root_type(&type_svc, "org").await;
+    let dept = common::create_child_type(&type_svc, "dept", &[&org.code], &[]).await;
+    let team = common::create_child_type(&type_svc, "team", &[&dept.code], &[]).await;
+
+    let a = common::create_root_group(&group_svc, &ctx, &org.code, "A", tenant_id).await;
+    let b = common::create_child_group(&group_svc, &ctx, &dept.code, a.id, "B", tenant_id).await;
+    let c = common::create_child_group(&group_svc, &ctx, &team.code, b.id, "C", tenant_id).await;
+
+    let ids = |page: Page<ResourceGroupWithDepth>| {
+        let mut ids: Vec<Uuid> = page.items.into_iter().map(|g| g.id).collect();
+        ids.sort();
+        ids
+    };
+    let sorted = |mut v: Vec<Uuid>| {
+        v.sort();
+        v
+    };
+
+    let desc = group_svc
+        .get_group_descendants(
+            &ctx,
+            a.id,
+            &filter_query(&format!("type in ('{}', '{}')", dept.code, team.code)),
+        )
+        .await
+        .expect("descendants");
+    assert_eq!(ids(desc), sorted(vec![b.id, c.id]));
+
+    let desc_depth = group_svc
+        .get_group_descendants(
+            &ctx,
+            a.id,
+            &filter_query(&format!(
+                "type in ('{}', '{}') and hierarchy/depth eq 1",
+                dept.code, team.code
+            )),
+        )
+        .await
+        .expect("descendants at depth 1");
+    assert_eq!(ids(desc_depth), vec![b.id]);
+
+    // Every type predicate of a conjunction applies, not just the first.
+    let desc_and = group_svc
+        .get_group_descendants(
+            &ctx,
+            a.id,
+            &filter_query(&format!(
+                "type in ('{}', '{}') and type eq '{}'",
+                dept.code, team.code, team.code
+            )),
+        )
+        .await
+        .expect("descendants with two type predicates");
+    assert_eq!(ids(desc_and), vec![c.id]);
+
+    let anc = group_svc
+        .get_group_ancestors(
+            &ctx,
+            c.id,
+            &filter_query(&format!("type in ('{}')", org.code)),
+        )
+        .await
+        .expect("ancestors");
+    assert_eq!(ids(anc), vec![a.id]);
+}
+
+/// A hierarchy read either applies every predicate of its filter or refuses the
+/// filter; it never returns rows the filter excludes.
+#[tokio::test]
+async fn hierarchy_filters_are_applied_or_refused() {
+    let db = common::test_db().await;
+    let type_svc = common::make_type_service(db.clone());
+    let group_svc = common::make_group_service(db.clone());
+    let tenant_id = Uuid::now_v7();
+    let ctx = common::make_ctx(tenant_id);
+
+    let org = common::create_root_type(&type_svc, "forg").await;
+    let dept = common::create_child_type(&type_svc, "fdept", &[&org.code], &[]).await;
+    let team = common::create_child_type(&type_svc, "fteam", &[&dept.code], &[]).await;
+    let a = common::create_root_group(&group_svc, &ctx, &org.code, "A", tenant_id).await;
+    let b = common::create_child_group(&group_svc, &ctx, &dept.code, a.id, "B", tenant_id).await;
+    let c = common::create_child_group(&group_svc, &ctx, &team.code, b.id, "C", tenant_id).await;
+
+    // `ne` is served on both fields. Rows come ordered by depth.
+    for (filter, descendants_of_a, ancestors_of_c) in [
+        (
+            format!("type ne '{}'", dept.code),
+            vec![a.id, c.id],
+            vec![a.id, c.id],
+        ),
+        (
+            "hierarchy/depth ne 0".to_owned(),
+            vec![b.id, c.id],
+            vec![a.id, b.id],
+        ),
+        (
+            format!("hierarchy/depth ne 0 and type ne '{}'", dept.code),
+            vec![c.id],
+            vec![a.id],
+        ),
+    ] {
+        let query = filter_query(&filter);
+        let ids = |page: Page<ResourceGroupWithDepth>| -> Vec<Uuid> {
+            page.items.into_iter().map(|g| g.id).collect()
+        };
+        let desc = group_svc
+            .get_group_descendants(&ctx, a.id, &query)
+            .await
+            .unwrap_or_else(|e| panic!("descendants of `{filter}`: {e}"));
+        assert_eq!(ids(desc), descendants_of_a, "descendants of `{filter}`");
+        let anc = group_svc
+            .get_group_ancestors(&ctx, c.id, &query)
+            .await
+            .unwrap_or_else(|e| panic!("ancestors of `{filter}`: {e}"));
+        assert_eq!(ids(anc), ancestors_of_c, "ancestors of `{filter}`");
+    }
+
+    for filter in [
+        "hierarchy/depth eq 0 or hierarchy/depth eq 1".to_owned(),
+        "hierarchy/depth in (0, 1)".to_owned(),
+        "not (hierarchy/depth eq 0)".to_owned(),
+        "hierarchy/depth eq 1.5".to_owned(),
+        "hierarchy/depth le 3000000000".to_owned(),
+        format!("type eq '{}' or type eq '{}'", dept.code, team.code),
+        format!(
+            "hierarchy/depth ge 0 and (type eq '{}' or type eq '{}')",
+            dept.code, team.code
+        ),
+        format!("startswith(type, '{}')", dept.code),
+    ] {
+        let query = filter_query(&filter);
+        for (route, result) in [
+            (
+                "descendants",
+                group_svc.get_group_descendants(&ctx, a.id, &query).await,
+            ),
+            (
+                "ancestors",
+                group_svc.get_group_ancestors(&ctx, c.id, &query).await,
+            ),
+            (
+                "unscoped descendants",
+                group_svc.get_group_descendants_unscoped(a.id, &query).await,
+            ),
+            (
+                "unscoped ancestors",
+                group_svc.get_group_ancestors_unscoped(c.id, &query).await,
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(DomainError::Validation { .. })),
+                "{route} must refuse `{filter}`, got {result:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn list_groups_filters_by_a_single_type() {
     let db = common::test_db().await;
@@ -2931,32 +3167,24 @@ async fn list_groups_filters_by_negated_type() {
 }
 
 #[tokio::test]
-async fn list_groups_rejects_an_unknown_type_in_the_filter() {
-    // The resolution map is built from the paths that exist. A path that is
-    // absent has no id to substitute, and the request is a client error --
-    // not an empty page, which would read as "no such groups" rather than
-    // "no such type", and not a 500.
+async fn list_groups_filters_an_unknown_type_to_an_empty_page() {
+    // Reads compare the stored GTS type identifier and never consult the
+    // types registry: a type no group has -- unknown, deleted or never
+    // published -- simply matches nothing.
     let db = common::test_db().await;
     let group_svc = common::make_group_service(db.clone());
     let tenant_id = Uuid::now_v7();
     let ctx = common::make_ctx(tenant_id);
 
-    let err = group_svc
+    let page = group_svc
         .list_groups(
             &ctx,
-            &filter_query("type eq 'gts.cf.core.rg.type.v1~x.test._.absent.v1~'"),
+            &filter_query("type eq 'gts.cf.core.rg.group.v2~x.test._.absent.v1~'"),
         )
         .await
-        .expect_err("an unresolvable type path must be refused");
+        .expect("an unknown type is not a registry question");
 
-    assert!(
-        matches!(err, DomainError::Validation { .. }),
-        "expected a validation error, got: {err:?}"
-    );
-    assert!(
-        err.to_string().contains("Unknown type in filter"),
-        "the message should name the problem: {err}"
-    );
+    assert!(page.items.is_empty(), "{page:?}");
 }
 
 #[tokio::test]
@@ -2987,7 +3215,7 @@ async fn list_groups_leaves_a_filter_without_a_type_alone() {
 // =========================================================================
 
 /// A `GroupRepositoryTrait` decorator that delegates everything to the real
-/// [`GroupRepository`], except that the *first* call to `find_model_by_id`
+/// [`GroupRepository`], except that the *first* call to `find_model_by_id_scoped`
 /// for one watched group also reparents that group in the database, as a
 /// side effect, before returning.
 ///
@@ -3019,6 +3247,9 @@ struct ParentFlippingGroupRepo {
     /// parent regardless of what the row now holds -- the stale snapshot
     /// described above. `None` disables the simulation entirely.
     stale_unlocked_parent: Option<Uuid>,
+    /// Simulate an absent pre-read value followed by metadata appearing
+    /// before the locked read, without changing the persisted metadata.
+    stale_absent_metadata: bool,
     fired: AtomicBool,
 }
 
@@ -3029,6 +3260,7 @@ impl ParentFlippingGroupRepo {
             watched_group_id,
             new_parent_id,
             stale_unlocked_parent: None,
+            stale_absent_metadata: false,
             fired: AtomicBool::new(false),
         }
     }
@@ -3046,6 +3278,7 @@ impl ParentFlippingGroupRepo {
             watched_group_id,
             new_parent_id,
             stale_unlocked_parent: Some(stale_parent_id),
+            stale_absent_metadata: false,
             fired: AtomicBool::new(false),
         }
     }
@@ -3061,7 +3294,6 @@ impl ParentFlippingGroupRepo {
                     db,
                     id,
                     Some(self.new_parent_id),
-                    model.gts_type_id,
                     &model.name,
                     model.metadata.as_ref(),
                 )
@@ -3099,7 +3331,7 @@ impl GroupRepositoryTrait for ParentFlippingGroupRepo {
         &self,
         db: &C,
         id: Uuid,
-    ) -> Result<Option<RgModel>, DomainError> {
+    ) -> Result<Option<GroupRecord>, DomainError> {
         if let Some(stale_parent) = self.stale_unlocked_parent {
             let mut result = self.inner.find_model_by_id(db, id).await?;
             if id == self.watched_group_id
@@ -3109,7 +3341,27 @@ impl GroupRepositoryTrait for ParentFlippingGroupRepo {
             }
             return Ok(result);
         }
-        let result = self.inner.find_model_by_id(db, id).await?;
+        self.inner.find_model_by_id(db, id).await
+    }
+
+    async fn find_tenant_id<C: DBRunner>(
+        &self,
+        db: &C,
+        id: Uuid,
+    ) -> Result<Option<Uuid>, DomainError> {
+        self.inner.find_tenant_id(db, id).await
+    }
+
+    async fn find_model_by_id_scoped<C: DBRunner>(
+        &self,
+        db: &C,
+        scope: &AccessScope,
+        id: Uuid,
+    ) -> Result<Option<GroupRecord>, DomainError> {
+        let mut result = self.inner.find_model_by_id_scoped(db, scope, id).await?;
+        if self.stale_unlocked_parent.is_some() {
+            return Ok(result);
+        }
         if id == self.watched_group_id
             && !self.fired.swap(true, Ordering::SeqCst)
             && let Some(model) = &result
@@ -3122,11 +3374,16 @@ impl GroupRepositoryTrait for ParentFlippingGroupRepo {
                     db,
                     id,
                     Some(self.new_parent_id),
-                    model.gts_type_id,
                     &model.name,
                     model.metadata.as_ref(),
                 )
                 .await?;
+        }
+        if self.stale_absent_metadata
+            && id == self.watched_group_id
+            && let Some(model) = &mut result
+        {
+            model.metadata = None;
         }
         Ok(result)
     }
@@ -3135,18 +3392,37 @@ impl GroupRepositoryTrait for ParentFlippingGroupRepo {
         &self,
         db: &C,
         id: Uuid,
-    ) -> Result<Option<RgModel>, DomainError> {
+    ) -> Result<Option<GroupRecord>, DomainError> {
         self.inner.find_model_by_id_for_update(db, id).await
     }
 
-    async fn find_root_id_with_type_prefix<C: DBRunner>(
+    async fn find_root_id_with_type_prefixes<C: DBRunner>(
         &self,
         db: &C,
-        type_prefix: &str,
+        type_prefixes: &[String],
     ) -> Result<Option<Uuid>, DomainError> {
         self.inner
-            .find_root_id_with_type_prefix(db, type_prefix)
+            .find_root_id_with_type_prefixes(db, type_prefixes)
             .await
+    }
+
+    async fn list_tenant_groups_of_type<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+        type_code: &str,
+    ) -> Result<Vec<(Uuid, Option<Uuid>)>, DomainError> {
+        self.inner
+            .list_tenant_groups_of_type(db, tenant_id, type_code)
+            .await
+    }
+
+    async fn list_tenant_group_types<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+    ) -> Result<Vec<String>, DomainError> {
+        self.inner.list_tenant_group_types(db, tenant_id).await
     }
 
     async fn list_groups<C: DBRunner>(
@@ -3178,18 +3454,26 @@ impl GroupRepositoryTrait for ParentFlippingGroupRepo {
         self.inner.get_ancestors(db, scope, group_id, query).await
     }
 
+    async fn ensure_type_key<C: DBRunner>(
+        &self,
+        db: &C,
+        code: &str,
+    ) -> Result<GtsTypeKey, DomainError> {
+        self.inner.ensure_type_key(db, code).await
+    }
+
     async fn insert<C: DBRunner>(
         &self,
         db: &C,
         id: Uuid,
         parent_id: Option<Uuid>,
-        gts_type_id: i16,
+        type_key: GtsTypeKey,
         name: &str,
         metadata: Option<&serde_json::Value>,
         tenant_id: Uuid,
-    ) -> Result<RgModel, DomainError> {
+    ) -> Result<(), DomainError> {
         self.inner
-            .insert(db, id, parent_id, gts_type_id, name, metadata, tenant_id)
+            .insert(db, id, parent_id, type_key, name, metadata, tenant_id)
             .await
     }
 
@@ -3198,13 +3482,10 @@ impl GroupRepositoryTrait for ParentFlippingGroupRepo {
         db: &C,
         id: Uuid,
         parent_id: Option<Uuid>,
-        gts_type_id: i16,
         name: &str,
         metadata: Option<&serde_json::Value>,
     ) -> Result<u64, DomainError> {
-        self.inner
-            .update(db, id, parent_id, gts_type_id, name, metadata)
-            .await
+        self.inner.update(db, id, parent_id, name, metadata).await
     }
 
     async fn delete_by_id<C: DBRunner>(&self, db: &C, id: Uuid) -> Result<(), DomainError> {
@@ -3330,14 +3611,6 @@ impl GroupRepositoryTrait for ParentFlippingGroupRepo {
     ) -> Result<bool, DomainError> {
         self.inner.has_memberships(db, group_id).await
     }
-
-    async fn resolve_type_paths_batch<C: DBRunner>(
-        &self,
-        db: &C,
-        type_ids: &[i16],
-    ) -> Result<std::collections::HashMap<i16, String>, DomainError> {
-        self.inner.resolve_type_paths_batch(db, type_ids).await
-    }
 }
 
 /// Records only `isolation_escalation` calls; every other `RgMetricsPort`
@@ -3357,6 +3630,63 @@ impl RgMetricsPort for EscalationRecorder {
         self.isolation_escalations.fetch_add(1, Ordering::SeqCst);
     }
     fn metadata_validation_duration(&self, _operation: Operation, _seconds: f64) {}
+    fn membership_guard_outcome(
+        &self,
+        _guard: &str,
+        _outcome: resource_group::domain::metrics::GuardOutcome,
+    ) {
+    }
+}
+
+#[tokio::test]
+async fn group_update_does_not_clear_metadata_that_appeared_after_the_pre_read() {
+    let db = common::test_db().await;
+    let type_svc = common::make_type_service(db.clone());
+    let groups = common::make_group_service(db.clone());
+    let tenant = Uuid::now_v7();
+    let ctx = common::make_ctx(tenant);
+    let root_type = common::create_root_type(&type_svc, "metadata_race").await;
+    let parent = common::create_root_group(&groups, &ctx, &root_type.code, "parent", tenant).await;
+    let child_type =
+        common::create_child_type(&type_svc, "metadata_child", &[&root_type.code], &[]).await;
+    let metadata = json!({ "tier": "gold" });
+    let group = groups
+        .create_group(
+            &ctx,
+            CreateGroupRequest::new(child_type.code, "original".to_owned())
+                .with_parent_id(Some(parent.id))
+                .with_metadata(Some(metadata.clone())),
+            tenant,
+        )
+        .await
+        .unwrap();
+    // The decorator writes the same parent and preserves metadata, but its
+    // pre-read reports metadata absent. The locked read sees the real value.
+    let mut repo = ParentFlippingGroupRepo::new(group.id, parent.id);
+    repo.stale_absent_metadata = true;
+    let racing = GroupService::new(
+        db,
+        QueryProfile::default(),
+        common::make_enforcer(),
+        Arc::new(repo),
+        common::make_unavailable_types_catalog(),
+    );
+    let error = racing
+        .update_group(
+            &ctx,
+            group.id,
+            UpdateGroupRequest {
+                name: "changed".to_owned(),
+                parent_id: Some(parent.id),
+                metadata: None,
+            },
+        )
+        .await
+        .expect_err("unvalidated concurrent metadata must not be cleared");
+    assert!(matches!(error, DomainError::Conflict { .. }), "{error:?}");
+    let stored = groups.get_group(&ctx, group.id).await.unwrap();
+    assert_eq!(stored.metadata, Some(metadata));
+    assert_eq!(stored.name, "original");
 }
 
 /// The lost-update half of the same race, and the one the pre-transaction
@@ -3424,8 +3754,7 @@ async fn group_rename_does_not_revert_a_concurrent_reparent() {
         QueryProfile::default(),
         common::make_enforcer(),
         racing_repo,
-        Arc::new(TypeRepository),
-        common::make_types_registry(),
+        common::make_types_catalog(),
     );
 
     // A pure rename: the request carries the parent the group already had.
@@ -3520,8 +3849,7 @@ async fn group_update_escalates_to_serializable_on_concurrent_reparent() {
         QueryProfile::default(),
         common::make_enforcer(),
         flipping_repo,
-        Arc::new(TypeRepository),
-        common::make_types_registry(),
+        common::make_types_catalog(),
     )
     .with_metrics(recorder.clone());
 
@@ -3568,4 +3896,304 @@ async fn group_update_escalates_to_serializable_on_concurrent_reparent() {
     assert_eq!(model.name, "Renamed");
 
     common::assert_closure_matches_parent_links(&conn).await;
+}
+
+// -- Point operations carry the prefetched owner tenant --
+
+/// How [`OwnerCheckingAuthZ`] refuses a single-resource request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// `decision: false`.
+    Deny,
+    /// A permit whose scope matches nothing.
+    EmptyScope,
+    /// A permit whose scope names another tenant, so it excludes the group.
+    ExcludingScope,
+    /// A permit with a predicate RG never advertised.
+    Unadvertised,
+    /// Every single-resource request fails to evaluate.
+    Fail,
+}
+
+/// PDP that, like `tr-authz-plugin` (R3), decides a single-resource request
+/// from `resource.properties.owner_tenant_id` and denies when it is absent:
+/// the owner's tenant may `get` and `list` the group, and `update` and
+/// `delete` it unless `read_only`; everything else is refused with
+/// `refusal`. Records the owner of every single-resource request it sees.
+struct OwnerCheckingAuthZ {
+    refusal: Refusal,
+    read_only: bool,
+    seen_owners: std::sync::Mutex<Vec<Option<String>>>,
+}
+
+impl OwnerCheckingAuthZ {
+    fn new(refusal: Refusal, read_only: bool) -> Arc<Self> {
+        Arc::new(Self {
+            refusal,
+            read_only,
+            seen_owners: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+#[async_trait]
+impl authz_resolver_sdk::AuthZResolverApi for OwnerCheckingAuthZ {
+    async fn evaluate(
+        &self,
+        _ctx: toolkit_security::PlatformSecurityContext,
+        request: authz_resolver_sdk::EvaluationRequest,
+    ) -> Result<
+        authz_resolver_sdk::EvaluationResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        use authz_resolver_sdk::constraints::{
+            Constraint, InPredicate, InTenantSubtreePredicate, Predicate,
+        };
+        use authz_resolver_sdk::{EvaluationResponse, EvaluationResponseContext};
+        use toolkit::api::canonical_prelude::CanonicalError;
+        use toolkit_security::pep_properties::OWNER_TENANT_ID;
+
+        let subject = request
+            .subject
+            .properties
+            .get("tenant_id")
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok());
+        let owner = request
+            .resource
+            .properties
+            .get(OWNER_TENANT_ID)
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let allowed = if request.resource.id.is_some() {
+            self.seen_owners.lock().unwrap().push(owner.clone());
+            if self.refusal == Refusal::Fail {
+                return Err(CanonicalError::internal("PDP unavailable").create());
+            }
+            let own = owner.is_some() && owner == subject.map(|s| s.to_string());
+            let writes = matches!(request.action.name.as_str(), "update" | "delete");
+            own && !(writes && self.read_only)
+        } else {
+            subject.is_some()
+        };
+        let (decision, predicates) = match (allowed, subject, self.refusal) {
+            (true, Some(tid), _) => (
+                true,
+                vec![Predicate::In(InPredicate::new(OWNER_TENANT_ID, [tid]))],
+            ),
+            (false, _, Refusal::EmptyScope) => (
+                true,
+                vec![Predicate::In(InPredicate::new(
+                    OWNER_TENANT_ID,
+                    Vec::<Uuid>::new(),
+                ))],
+            ),
+            (false, _, Refusal::ExcludingScope) => (
+                true,
+                vec![Predicate::In(InPredicate::new(
+                    OWNER_TENANT_ID,
+                    [Uuid::now_v7()],
+                ))],
+            ),
+            (false, Some(tid), Refusal::Unadvertised) => (
+                true,
+                vec![Predicate::InTenantSubtree(InTenantSubtreePredicate::new(
+                    OWNER_TENANT_ID,
+                    tid,
+                ))],
+            ),
+            _ => (false, vec![]),
+        };
+        let constraints = if predicates.is_empty() {
+            vec![]
+        } else {
+            vec![Constraint { predicates }]
+        };
+        Ok(EvaluationResponse {
+            decision,
+            context: EvaluationResponseContext {
+                constraints,
+                deny_reason: None,
+            },
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<
+        authz_resolver_sdk::EvaluationBatchResponse,
+        toolkit::api::canonical_prelude::CanonicalError,
+    > {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+fn owner_checking_service(
+    db: &Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    pdp: Arc<OwnerCheckingAuthZ>,
+) -> GroupService<GroupRepository> {
+    GroupService::new(
+        db.clone(),
+        QueryProfile::default(),
+        authz_resolver_sdk::PolicyEnforcer::new(pdp),
+        Arc::new(GroupRepository),
+        common::make_types_catalog(),
+    )
+}
+
+fn rename() -> UpdateGroupRequest {
+    UpdateGroupRequest {
+        name: "renamed".to_owned(),
+        parent_id: None,
+        metadata: None,
+    }
+}
+
+#[tokio::test]
+async fn point_operations_send_owner_tenant_and_hide_foreign_groups() {
+    let db = common::test_db().await;
+    let type_svc = common::make_type_service(db.clone());
+    let pdp = OwnerCheckingAuthZ::new(Refusal::Deny, false);
+    let group_svc = owner_checking_service(&db, pdp.clone());
+    let tenant_a = Uuid::now_v7();
+    let ctx_a = common::make_ctx(tenant_a);
+    let ctx_b = common::make_ctx(Uuid::now_v7());
+    let t = common::create_root_type(&type_svc, "pointowner").await;
+    let group = common::create_root_group(&group_svc, &ctx_a, &t.code, "owned", tenant_a).await;
+    let query = ODataQuery::default();
+
+    group_svc.get_group(&ctx_a, group.id).await.unwrap();
+    group_svc
+        .get_group_descendants(&ctx_a, group.id, &query)
+        .await
+        .unwrap();
+    group_svc
+        .get_group_ancestors(&ctx_a, group.id, &query)
+        .await
+        .unwrap();
+    group_svc
+        .update_group(&ctx_a, group.id, rename())
+        .await
+        .unwrap();
+
+    // A denied foreign group answers like an unknown one.
+    for result in [
+        group_svc.get_group(&ctx_b, group.id).await.map(|_| ()),
+        group_svc.delete_group(&ctx_b, group.id, false).await,
+        group_svc
+            .get_group(&ctx_a, Uuid::now_v7())
+            .await
+            .map(|_| ()),
+    ] {
+        assert!(
+            matches!(result, Err(DomainError::GroupNotFound { .. })),
+            "expected GroupNotFound, got {result:?}"
+        );
+    }
+
+    group_svc
+        .delete_group(&ctx_a, group.id, false)
+        .await
+        .unwrap();
+
+    let seen = pdp.seen_owners.lock().unwrap().clone();
+    // get, descendants, ancestors, update, foreign get, foreign delete and
+    // its `get` visibility check, delete; the unknown id is refused before
+    // the PDP is asked.
+    assert_eq!(seen, vec![Some(tenant_a.to_string()); 8]);
+}
+
+/// Whatever the kind of denial, a group the caller may read answers 403 for
+/// an action it may not perform, and a group it may not read answers 404 for
+/// every action, like an unknown id.
+#[tokio::test]
+async fn point_denials_answer_403_on_readable_groups_and_404_on_hidden_ones() {
+    let db = common::test_db().await;
+    let type_svc = common::make_type_service(db.clone());
+    let t = common::create_root_type(&type_svc, "pointdenial").await;
+    let query = ODataQuery::default();
+
+    for refusal in [
+        Refusal::Deny,
+        Refusal::EmptyScope,
+        Refusal::ExcludingScope,
+        Refusal::Unadvertised,
+    ] {
+        let group_svc = owner_checking_service(&db, OwnerCheckingAuthZ::new(refusal, true));
+        let tenant_a = Uuid::now_v7();
+        let ctx_a = common::make_ctx(tenant_a);
+        let ctx_b = common::make_ctx(Uuid::now_v7());
+        let group =
+            common::create_root_group(&group_svc, &ctx_a, &t.code, "readonly", tenant_a).await;
+
+        group_svc.get_group(&ctx_a, group.id).await.unwrap();
+        for result in [
+            group_svc
+                .update_group(&ctx_a, group.id, rename())
+                .await
+                .map(|_| ()),
+            group_svc.delete_group(&ctx_a, group.id, false).await,
+        ] {
+            assert!(
+                matches!(result, Err(DomainError::AccessDenied { .. })),
+                "{refusal:?}: expected AccessDenied, got {result:?}"
+            );
+        }
+
+        for result in [
+            group_svc.get_group(&ctx_b, group.id).await.map(|_| ()),
+            group_svc
+                .get_group_descendants(&ctx_b, group.id, &query)
+                .await
+                .map(|_| ()),
+            group_svc
+                .update_group(&ctx_b, group.id, rename())
+                .await
+                .map(|_| ()),
+            group_svc.delete_group(&ctx_b, group.id, false).await,
+        ] {
+            assert!(
+                matches!(result, Err(DomainError::GroupNotFound { .. })),
+                "{refusal:?}: expected GroupNotFound, got {result:?}"
+            );
+        }
+        let kept = group_svc.get_group(&ctx_a, group.id).await.unwrap();
+        assert_eq!(kept.name, group.name, "{refusal:?}");
+    }
+}
+
+/// A PDP that cannot evaluate a point operation is an internal error, never
+/// a not-found or a denial.
+#[tokio::test]
+async fn point_operations_surface_pdp_failures_as_internal_error() {
+    let db = common::test_db().await;
+    let type_svc = common::make_type_service(db.clone());
+    let t = common::create_root_type(&type_svc, "pointfail").await;
+    let tenant = Uuid::now_v7();
+    let ctx = common::make_ctx(tenant);
+    let group = common::create_root_group(
+        &owner_checking_service(&db, OwnerCheckingAuthZ::new(Refusal::Deny, false)),
+        &ctx,
+        &t.code,
+        "failing",
+        tenant,
+    )
+    .await;
+    let group_svc = owner_checking_service(&db, OwnerCheckingAuthZ::new(Refusal::Fail, false));
+
+    for result in [
+        group_svc.get_group(&ctx, group.id).await.map(|_| ()),
+        group_svc
+            .update_group(&ctx, group.id, rename())
+            .await
+            .map(|_| ()),
+        group_svc.delete_group(&ctx, group.id, false).await,
+    ] {
+        assert!(
+            matches!(result, Err(DomainError::InternalError)),
+            "expected InternalError, got {result:?}"
+        );
+    }
 }

@@ -1,314 +1,151 @@
-<!-- Updated: 2026-04-20 by Constructor Tech -->
+# Resource Group Rust Interfaces
 
-# Rust SDK Contracts — Resource Group
+The public contracts live in
+[`resource-group-sdk/src/api.rs`](../resource-group-sdk/src/api.rs), their REST
+projections in [`resource-group-sdk/src/rest.rs`](../resource-group-sdk/src/rest.rs).
+Both are ToolKit contracts (`#[toolkit::contract(gear = "resource-group",
+version = "v1")]`): async, `Send + Sync` interfaces that RG provides over the
+`local` and `rest` transports and wires into ClientHub. Every fallible method
+returns `CanonicalError`, in process and over REST alike; consumers can project
+it into the SDK's `ResourceGroupError` when they need typed dispatch.
 
-> Reference document for planned Rust trait contracts and SDK types.
-> Canonical source after implementation: `resource-group-sdk/src/`.
+## Authorized client: `ResourceGroupApi`
 
-## SDK Models
+This contract is for application consumers and the REST adapter. Operations use
+the caller's `SecurityContext` and enforce PolicyEnforcer constraints. It was
+named `ResourceGroupClient`, and `ResourceGroupClient` remains an alias of it,
+so `dyn ResourceGroupClient` and `dyn ResourceGroupApi` are the same ClientHub key.
 
-Defined in `resource-group-sdk/src/models.rs`. Aligned with REST API schemas ([openapi.yaml](./openapi.yaml)).
+| Method | Purpose | REST route (tenant plane, `/resource-group/v1`) |
+| --- | --- | --- |
+| `create_group` | Create a group from `CreateGroupRequest` | `POST /groups` |
+| `get_group` | Read a scoped group by UUID | `GET /groups/{group_id}` |
+| `list_groups` | List groups using `&ODataQuery` | `GET /groups` |
+| `update_group` | Replace name, parent and metadata; type and tenant are immutable | `PUT /groups/{group_id}` |
+| `delete_group` | Delete an empty group | `DELETE /groups/{group_id}` |
+| `delete_group_cascade` | Delete a subtree and its memberships | `DELETE /groups/{group_id}/cascade` |
+| `get_group_descendants` | Read descendants with relative depth | `GET /groups/{group_id}/descendants` |
+| `get_group_ancestors` | Read ancestors with relative depth | `GET /groups/{group_id}/ancestors` |
+| `add_membership` | Add `(group_id, resource_type, resource_id)` | `POST /memberships/{group_id}/{resource_type}/{resource_id}` |
+| `remove_membership` | Remove a scoped membership by that key | `DELETE /memberships/{group_id}/{resource_type}/{resource_id}` |
+| `remove_resource_memberships` | Remove one resource's links whose type is a family or derives from it | `DELETE /memberships/{group_id}/type-family/{type_family}/{resource_id}` |
+| `list_memberships` | List memberships through the owning groups' scope | `GET /memberships` |
 
-```rust
-use uuid::Uuid;
+List and hierarchy methods return `toolkit_odata::Page<T>`. Every method is
+required: `#[toolkit::contract]` keeps no default bodies, so an implementation
+provides `delete_group_cascade` and `remove_resource_memberships` itself (a test
+double without cascade semantics delegates to `delete_group` or returns
+`Unimplemented`).
 
-// ── Type ────────────────────────────────────────────────────────────────
-
-/// Matches REST `Type` schema.
-#[derive(Debug, Clone)]
-pub struct ResourceGroupType {
-    pub code: String,
-    pub can_be_root: bool,
-    pub allowed_parents: Vec<String>,
-    pub allowed_memberships: Vec<String>,
-    pub metadata_schema: Option<serde_json::Value>,
-}
-
-/// Matches REST `CreateTypeRequest` schema.
-#[derive(Debug, Clone)]
-pub struct CreateTypeRequest {
-    pub code: String,
-    pub can_be_root: bool,
-    pub allowed_parents: Vec<String>,
-    pub allowed_memberships: Vec<String>,
-    pub metadata_schema: Option<serde_json::Value>,
-}
-
-/// Matches REST `UpdateTypeRequest` schema.
-#[derive(Debug, Clone)]
-pub struct UpdateTypeRequest {
-    pub can_be_root: bool,
-    pub allowed_parents: Vec<String>,
-    pub allowed_memberships: Vec<String>,
-    pub metadata_schema: Option<serde_json::Value>,
-}
-
-// ── Hierarchy context ────────────────────────────────────────────────────
-
-/// RG hierarchy context — position in the resource group tree.
-#[derive(Debug, Clone)]
-pub struct Hierarchy {
-    pub parent_id: Option<Uuid>,
-    pub tenant_id: Uuid,
-}
-
-/// Hierarchy context with computed depth (for hierarchy traversal responses).
-#[derive(Debug, Clone)]
-pub struct HierarchyWithDepth {
-    pub parent_id: Option<Uuid>,
-    pub tenant_id: Uuid,
-    pub depth: i32,
-}
-
-// ── Group ───────────────────────────────────────────────────────────────
-
-/// Matches REST `Group` schema. GTS-aligned: `id`/`type`/`name` + derived type
-/// fields at top level. Hierarchy context in `hierarchy` envelope.
-/// Derived type fields (e.g. `menu_bold`, `barrier`) are flattened to top level
-/// in API; stored in `metadata` JSONB column in DB. `id`/`name` are not duplicated
-/// in DB `metadata`.
-#[derive(Debug, Clone)]
-pub struct ResourceGroup {
-    pub id: Uuid,
-    pub r#type: String,
-    pub name: String,
-    pub hierarchy: Hierarchy,
-    /// Derived type fields, flattened. Stored in DB as `metadata` JSONB.
-    #[serde(flatten)]
-    pub metadata: serde_json::Map<String, serde_json::Value>,
-}
-
-/// Matches REST `GroupWithDepth` schema.
-#[derive(Debug, Clone)]
-pub struct ResourceGroupWithDepth {
-    pub id: Uuid,
-    pub r#type: String,
-    pub name: String,
-    pub hierarchy: HierarchyWithDepth,
-    #[serde(flatten)]
-    pub metadata: serde_json::Map<String, serde_json::Value>,
-}
-
-/// Matches REST `CreateGroupRequest` schema.
-/// Derived type fields sent as top-level properties.
-#[derive(Debug, Clone)]
-pub struct CreateGroupRequest {
-    pub id: Option<Uuid>,
-    pub r#type: String,
-    pub name: String,
-    pub parent_id: Option<Uuid>,
-    #[serde(flatten)]
-    pub metadata: serde_json::Map<String, serde_json::Value>,
-}
-
-/// Matches REST `UpdateGroupRequest` schema.
-#[derive(Debug, Clone)]
-pub struct UpdateGroupRequest {
-    pub r#type: String,
-    pub name: String,
-    pub parent_id: Option<Uuid>,
-    #[serde(flatten)]
-    pub metadata: serde_json::Map<String, serde_json::Value>,
-}
-
-// ── Membership ──────────────────────────────────────────────────────────
-
-/// Matches REST `Membership` schema.
-#[derive(Debug, Clone)]
-pub struct ResourceGroupMembership {
-    pub group_id: Uuid,
-    pub resource_type: String,
-    pub resource_id: String,
-}
-
-/// Matches REST `addMembership` / `deleteMembership` path params.
-#[derive(Debug, Clone)]
-pub struct AddMembershipRequest {
-    pub group_id: Uuid,
-    pub resource_type: String,
-    pub resource_id: String,
-}
-
-/// Matches REST `addMembership` / `deleteMembership` path params.
-#[derive(Debug, Clone)]
-pub struct RemoveMembershipRequest {
-    pub group_id: Uuid,
-    pub resource_type: String,
-    pub resource_id: String,
-}
-
-// ── Pagination ──────────────────────────────────────────────────────────
-
-/// Cursor-based pagination metadata. Matches REST `PageInfo` schema.
-#[derive(Debug, Clone)]
-pub struct PageInfo {
-    pub next_cursor: Option<String>,
-    pub prev_cursor: Option<String>,
-    pub limit: u64,
-}
-
-/// Generic paginated response. Matches REST `*Page` schemas.
-#[derive(Debug, Clone)]
-pub struct Page<T> {
-    pub items: Vec<T>,
-    pub page_info: PageInfo,
-}
-```
-
-## Core API Trait — `ResourceGroupClient`
-
-Defined in `resource-group-sdk/src/api.rs`. Full read+write contract for general consumers.
+Publish the group's GTS type through Types Registry before creating a group:
 
 ```rust
-use async_trait::async_trait;
+use resource_group_sdk::{CreateGroupRequest, ResourceGroup, ResourceGroupApi};
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
-use uuid::Uuid;
 
-#[async_trait]
-pub trait ResourceGroupClient: Send + Sync {
-    // ── Type lifecycle ──────────────────────────────────────────────
-    async fn create_type(&self, ctx: &SecurityContext, request: CreateTypeRequest) -> Result<ResourceGroupType, ResourceGroupError>;
-    async fn get_type(&self, ctx: &SecurityContext, code: &str) -> Result<ResourceGroupType, ResourceGroupError>;
-    async fn list_types(&self, ctx: &SecurityContext, query: ListQuery) -> Result<Page<ResourceGroupType>, ResourceGroupError>;
-    async fn update_type(&self, ctx: &SecurityContext, code: &str, request: UpdateTypeRequest) -> Result<ResourceGroupType, ResourceGroupError>;
-    async fn delete_type(&self, ctx: &SecurityContext, code: &str) -> Result<(), ResourceGroupError>;
-
-    // ── Group lifecycle ─────────────────────────────────────────────
-    async fn create_group(&self, ctx: &SecurityContext, request: CreateGroupRequest) -> Result<ResourceGroup, ResourceGroupError>;
-    async fn get_group(&self, ctx: &SecurityContext, group_id: Uuid) -> Result<ResourceGroup, ResourceGroupError>;
-    async fn list_groups(&self, ctx: &SecurityContext, query: ListQuery) -> Result<Page<ResourceGroup>, ResourceGroupError>;
-    async fn update_group(&self, ctx: &SecurityContext, group_id: Uuid, request: UpdateGroupRequest) -> Result<ResourceGroup, ResourceGroupError>;
-    async fn delete_group(&self, ctx: &SecurityContext, group_id: Uuid) -> Result<(), ResourceGroupError>;
-
-    // ── Hierarchy ───────────────────────────────────────────────────
-    async fn list_group_depth(&self, ctx: &SecurityContext, group_id: Uuid, query: ListQuery) -> Result<Page<ResourceGroupWithDepth>, ResourceGroupError>;
-
-    // ── Membership lifecycle ────────────────────────────────────────
-    async fn add_membership(&self, ctx: &SecurityContext, request: AddMembershipRequest) -> Result<ResourceGroupMembership, ResourceGroupError>;
-    async fn remove_membership(&self, ctx: &SecurityContext, request: RemoveMembershipRequest) -> Result<(), ResourceGroupError>;
-    async fn list_memberships(&self, ctx: &SecurityContext, query: ListQuery) -> Result<Page<ResourceGroupMembership>, ResourceGroupError>;
+async fn create_team(
+    client: &dyn ResourceGroupApi,
+    ctx: &SecurityContext,
+    type_code: &str,
+) -> Result<ResourceGroup, CanonicalError> {
+    client
+        .create_group(ctx, CreateGroupRequest::new(type_code, "Engineering"))
+        .await
 }
 ```
 
-## Integration Read Trait — `ResourceGroupReadHierarchy`
+A caller outside a group's scope observes the same not-found result as for a
+missing group. Membership reads and removal enforce scope through the owning
+group. An idempotent cleanup caller may treat not found as already removed only
+when its enumeration scope is no wider than its deletion scope.
 
-Narrow read-only contract for in-process plugin consumers — the AuthZ resolver
-plugin, the tenant-resolver RG plugin, and an in-process AuthZ PDP. Carries
-hierarchy walks, flat group listing, single-group existence lookup, and
-membership listing. All methods are resolved **unscoped** (they bypass
-`PolicyEnforcer`): a consumer that *is* the PDP cannot route reads back through
-the PEP without recursing. Writes remain on `ResourceGroupClient`.
+Over REST the generated client forwards the bearer token of the
+`SecurityContext` it is given, and RG authorizes the caller it rebuilds from
+that token. A context without a bearer (an internal actor context, for example)
+sends none, and the call fails with `Unauthenticated`.
 
-```rust
-/// Narrow reads for in-process plugin consumers (AuthZ resolver, tenant-resolver
-/// RG plugin, in-process AuthZ PDP). Resolved unscoped — bypasses PolicyEnforcer.
-#[async_trait]
-pub trait ResourceGroupReadHierarchy: Send + Sync {
-    /// Descendants of a reference group (depth >= 0).
-    async fn get_group_descendants(
-        &self,
-        ctx: &SecurityContext,
-        group_id: Uuid,
-        query: &ODataQuery,
-    ) -> Result<Page<ResourceGroupWithDepth>, ResourceGroupError>;
+## Trusted reads: `PlatformResourceGroupReadApi`
 
-    /// Ancestors of a reference group (depth <= 0).
-    async fn get_group_ancestors(
-        &self,
-        ctx: &SecurityContext,
-        group_id: Uuid,
-        query: &ODataQuery,
-    ) -> Result<Page<ResourceGroupWithDepth>, ResourceGroupError>;
+This contract serves AuthZ and tenant resolver consumers. Its methods bypass
+PolicyEnforcer: a PDP reading RG as a policy information source must not
+re-enter itself. The caller owns tenant scoping and must supply the appropriate
+filters or check the returned `tenant_id`. It was the in-process-only
+`ResourceGroupReadHierarchy`; its methods now take a `PlatformSecurityContext`,
+which states that the call is made by the platform workload, not on behalf of a
+tenant. A co-located caller with no validated platform context passes
+`PlatformSecurityContext::outbound_marker()`.
 
-    /// Flat OData-filtered group listing; enables batch reads (`id in (…)`).
-    async fn list_groups(
-        &self,
-        ctx: &SecurityContext,
-        query: &ODataQuery,
-    ) -> Result<Page<ResourceGroup>, ResourceGroupError>;
+| Method | Return type | REST route (platform plane, `/resource-group/v1/platform`) |
+| --- | --- | --- |
+| `get_group_descendants(ctx, group_id, &query)` | `Page<ResourceGroupWithDepth>` | `GET /groups/{group_id}/descendants` |
+| `get_group_ancestors(ctx, group_id, &query)` | `Page<ResourceGroupWithDepth>` | `GET /groups/{group_id}/ancestors` |
+| `list_groups(ctx, &query)` | `Page<ResourceGroup>` | `GET /groups` |
+| `get_group(ctx, group_id)` | `ResourceGroup` | `GET /groups/{group_id}` |
+| `list_memberships(ctx, &query)` | `Page<ResourceGroupMembership>` | `GET /memberships` |
 
-    /// Single-group existence + tenant-ownership lookup. Backs PDP scope
-    /// validation (`/tenants/{t}/resourceGroups/{rg}`). Resolved unscoped.
-    async fn get_group(
-        &self,
-        ctx: &SecurityContext,
-        id: Uuid,
-    ) -> Result<ResourceGroup, ResourceGroupError>;
+## Tenant ownership: `ResourceGroupTenantOwnership`
 
-    /// Membership listing. Backs PDP group-membership resolution; the caller
-    /// MUST supply a subject-scoped filter (`resource_id eq '<subject_id>'`).
-    /// Resolved unscoped.
-    async fn list_memberships(
-        &self,
-        ctx: &SecurityContext,
-        query: &ODataQuery,
-    ) -> Result<Page<ResourceGroupMembership>, ResourceGroupError>;
-}
-```
+This in-process interface answers account-management's tenant soft-delete
+check. It bypasses PolicyEnforcer, because the answer must not depend on the
+deleting caller. It is never reachable from the tenant plane; out of process
+its remote form would be a platform-plane route with an SDK client. A group blocks unless its
+type sets the `blocks_tenant_deletion` trait to `false` and the Types Registry
+resolves it as an active global type.
 
-## Plugin Trait — collapsed into `ResourceGroupReadHierarchy`
+| Method | Return type |
+| --- | --- |
+| `has_blocking_groups(&PlatformSecurityContext, tenant_id)` | `bool` |
 
-The earlier two-tier design had a separate `ResourceGroupReadPluginClient`
-extending `ResourceGroupReadHierarchy` with `list_memberships`. The shipped SDK
-collapses this: `list_memberships` (and `get_group`) live directly on
-`ResourceGroupReadHierarchy`, and the vendor-specific plugin gateway resolves
-`dyn ResourceGroupReadHierarchy`. A vendor backend replaces the registered
-`ResourceGroupReadHierarchy` implementation at gear init rather than
-implementing a distinct plugin trait.
+Each result is wrapped in `Result<_, CanonicalError>`. A subject-membership
+lookup must filter by `resource_id` and, where appropriate, `resource_type`;
+an unfiltered call returns all membership rows. The REST routes are internal
+and authenticated on the platform plane: the generated client attaches the
+process's internal credential (`X-ToolKit-Internal-Token`) and discards the
+context value, and the routes refuse a tenant bearer.
 
-## ClientHub Registration
+## REST clients
 
-Single implementation, two registrations:
+With the SDK's `rest-client` feature, `ResourceGroupApiRestClient` and
+`PlatformResourceGroupReadApiRestClient` (and their directory-resolving
+`...RestResolvingClient` wrappers) implement the contracts over HTTP. The
+`rest-server` feature generates `register_resource_group_api_rest_routes`, which
+the gear uses for the one generated route (`DELETE /groups/{group_id}/cascade`);
+the other routes are hand-written `OperationBuilder` routes marked
+`#[server_manual]` in the projection.
 
-```rust
-let svc: Arc<RgService> = Arc::new(RgService::new(/* ... */));
+A list method's `&ODataQuery` is sent as `$filter`, `$orderby`, `$select`,
+`limit` and `cursor` (the `Serialize` impl in `toolkit-odata`). A filter AST is
+rendered to `$filter` text and checked to parse back to the same tree; one with
+no `$filter` spelling (an identifier that is not an OData identifier, a year
+outside 0..=9999) fails the call before it is sent.
 
-// Full read+write client: hub.get::<dyn ResourceGroupClient>()
-hub.register::<dyn ResourceGroupClient>(svc.clone());
+## Models and query fields
 
-// AuthZ plugin: hub.get::<dyn ResourceGroupReadHierarchy>()
-hub.register::<dyn ResourceGroupReadHierarchy>(svc.clone());
-```
+`ResourceGroup` contains `id`, GTS `code`, `name`, `hierarchy` and optional
+`metadata`. The hierarchy contains `parent_id` and `tenant_id`;
+`ResourceGroupWithDepth` adds relative `depth`. The serde form of the models is
+the REST wire form: `snake_case` keys, with `code` serialized as `type`.
 
-## Usage Example
+`CreateGroupRequest::new(code, name)` supplies the required values; its `with_*`
+setters add the optional ID, parent, target tenant and metadata.
+`UpdateGroupRequest` contains `name`, `parent_id` and `metadata`.
+`ResourceGroupMembership` contains `group_id`, `resource_type` and `resource_id`.
 
-```rust
-use toolkit_security::SecurityContext;
-use resource_group_sdk::{ResourceGroupClient, ResourceGroupReadHierarchy};
-use uuid::Uuid;
+`ODataQuery` carries typed filters and pagination. The SDK's
+[`odata` modules](../resource-group-sdk/src/odata/) define the supported fields.
 
-// AuthZ plugin — hierarchy only
-let rg_hierarchy = hub.get::<dyn ResourceGroupReadHierarchy>()?;
+## Wiring and type ownership
 
-// General consumer — full CRUD including reads
-let rg = hub.get::<dyn ResourceGroupClient>()?;
+[`ResourceGroup::init`](../resource-group/src/gear.rs) publishes its group and
+membership services under a crate-private ClientHub key, then calls the
+`#[toolkit::provides]`-generated `wire_resource_group_api` and
+`wire_platform_resource_group_read_api`. With no wiring configuration (or
+`local`) they register `RgService` and `RgReadService` under the contract keys;
+configured `rest`, they register the generated REST clients. The REST routes are
+always served from the local services, never from a ClientHub lookup.
 
-let ctx = SecurityContext::builder()
-    .subject_id(Uuid::new_v4())
-    .subject_tenant_id(Uuid::parse_str("11111111-1111-1111-1111-111111111111")?)
-    .build()?;
-
-// Hierarchy traversal — descendants (unscoped read)
-let query = ODataQuery::default(); // e.g. $filter "hierarchy/depth ge 0"
-let descendants = rg_hierarchy
-    .get_group_descendants(&ctx, group_id, &query)
-    .await?;
-
-// Full CRUD — create group
-let group = rg
-    .create_group(&ctx, CreateGroupRequest {
-        id: None,
-        r#type: "gts.cf.core.rg.type.v1~y.system.tn.tenant.v1~".into(),
-        name: "Acme Corp".into(),
-        parent_id: None,
-        metadata: Default::default(),
-    })
-    .await?;
-```
-
-## Trait Hierarchy Summary
-
-| Trait | Methods | Consumers | ClientHub key |
-|-------|---------|-----------|---------------|
-| `ResourceGroupClient` | 14 (full CRUD: types, groups, memberships, hierarchy) | Domain services, Apps, Admins | `dyn ResourceGroupClient` |
-| `ResourceGroupReadHierarchy` | 5 (`get_group_descendants`, `get_group_ancestors`, `list_groups`, `get_group`, `list_memberships`; all unscoped / PEP-bypassing) | AuthZ resolver plugin, tenant-resolver RG plugin, in-process AuthZ PDP | `dyn ResourceGroupReadHierarchy` |
+RG publishes the SDK's base schemas and consumers publish their derived
+types. Type-dependent writes read materialized schemas through
+`TypesRegistryApi` under the caller's context and validate with the SDK.
+See [DESIGN.md](DESIGN.md) for persistence, transactions and type lifecycle.

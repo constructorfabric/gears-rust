@@ -85,10 +85,15 @@ pub struct ConnectSpec<'a> {
     pub pool_size: u32,
     /// The per-command client-side bound.
     pub command_timeout: Duration,
+    /// The subscriber's event-stream capacity (`fred`'s
+    /// `broadcast_channel_capacity`).
+    pub subscriber_buffer_capacity: usize,
 }
 
 /// What [`connect`] established.
 pub struct Connected {
+    /// Effective logical database after applying the URL and configuration override.
+    pub database: u8,
     /// The connected command pool.
     pub pool: Pool,
     /// The subscriber client and the `ConnectHandle` that resolves when its
@@ -128,6 +133,11 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
     }
     let clustered = client_config.server.is_clustered();
     let url_topology = topology_from_server_config(&client_config.server);
+    let database = if clustered {
+        0
+    } else {
+        client_config.database.unwrap_or_default()
+    };
     let subscriber_config = client_config.clone();
 
     let mut builder = Builder::from_config(client_config);
@@ -180,6 +190,8 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
             // which is exactly the state DESIGN.md §11 and §12 rest on not
             // being reachable.
             perf.default_command_timeout = spec.command_timeout;
+            // Subscriber only: the pool's streams carry nothing the plugin reads.
+            perf.broadcast_channel_capacity = spec.subscriber_buffer_capacity;
         })
         .build_subscriber_client()
     {
@@ -217,6 +229,7 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
     };
 
     Ok(Connected {
+        database,
         pool,
         subscriber,
         clustered,

@@ -14,7 +14,8 @@ use uuid::Uuid;
 
 use crate::api::rest::routes::register_routes;
 use crate::test_support::{
-    AllowResolver, DenyResolver, IntakeFixture, chat_record, inmem_db, settings_service,
+    AllowResolver, DenyResolver, IntakeFixture, chat_record, idle_profile, inmem_db,
+    settings_service,
 };
 
 const PATH: &str = "/construct/v1/records";
@@ -28,8 +29,15 @@ async fn router_with(fixture: &IntakeFixture) -> Router {
         .build()
         .unwrap();
     let settings = Arc::new(settings_service(&db, Arc::new(AllowResolver), true));
-    register_routes(Router::new(), &OpenApiRegistryImpl::new(), intake, settings)
-        .layer(Extension(ctx))
+    let profile = idle_profile(&db, Arc::new(AllowResolver));
+    register_routes(
+        Router::new(),
+        &OpenApiRegistryImpl::new(),
+        intake,
+        settings,
+        profile,
+    )
+    .layer(Extension(ctx))
 }
 
 struct Answer {
@@ -162,6 +170,96 @@ async fn a_record_with_an_id_gets_422() {
     );
 }
 
+/// Exercise the tenant REST client before mapping the failure at record intake.
+/// A silent gateway must hit the SDK timeout before Construct's 5 s lookup limit.
+async fn intake_through_gateway(reply: Option<(StatusCode, &'static str)>) -> Answer {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use toolkit::ClientHub;
+    use toolkit::contract_support::runtime::config::{ClientConfig, RetryConfig};
+    use types_registry_sdk::{TENANT_BASE_PATH, TypesRegistryApi, TypesRegistryApiRestClient};
+
+    use crate::infra::record_types::RegistryRecordTypes;
+
+    let called = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&called);
+    let registry = Router::new().route(
+        &format!("{TENANT_BASE_PATH}/entities:batchGet"),
+        axum::routing::post(move || async move {
+            seen.store(true, Ordering::Relaxed);
+            match reply {
+                Some(response) => response,
+                None => std::future::pending().await,
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = ClientConfig::new(format!("http://{}", listener.local_addr().unwrap()))
+        .with_require_tls(false)
+        .with_retry(RetryConfig::off())
+        .with_timeout(if reply.is_none() {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        });
+    let server = tokio::spawn(async move { axum::serve(listener, registry).await.unwrap() });
+
+    let hub = Arc::new(ClientHub::new());
+    let client = TypesRegistryApiRestClient::new(config).unwrap();
+    hub.register::<dyn TypesRegistryApi>(Arc::new(client));
+    let fixture = IntakeFixture {
+        types: Arc::new(RegistryRecordTypes::new(hub).unwrap()),
+        ..IntakeFixture::default()
+    };
+    let router = router_with(&fixture).await;
+    let record = chat_record(Uuid::new_v4(), "p", "v");
+    let answer = tokio::time::timeout(
+        Duration::from_secs(3),
+        post(router, Uuid::new_v4(), &record),
+    )
+    .await
+    .expect("the REST client must finish before the outer lookup timeout");
+    server.abort();
+    assert!(
+        called.load(Ordering::Relaxed),
+        "expected a tenant batch read"
+    );
+    assert!(fixture.received().is_empty());
+    assert!(answer.is_problem(), "{}", answer.body);
+    assert!(!answer.body.contains("private gateway detail"));
+    answer
+}
+
+#[tokio::test]
+async fn remote_registry_gateway_failures_reach_record_intake() {
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    let internal = StatusCode::INTERNAL_SERVER_ERROR;
+    let detail = "private gateway detail";
+    for (status, body, expected) in [
+        (StatusCode::TOO_MANY_REQUESTS, "", unavailable),
+        (StatusCode::TOO_MANY_REQUESTS, detail, unavailable),
+        (StatusCode::SERVICE_UNAVAILABLE, detail, unavailable),
+        (StatusCode::GATEWAY_TIMEOUT, "", unavailable),
+        (StatusCode::GATEWAY_TIMEOUT, detail, unavailable),
+        (StatusCode::BAD_GATEWAY, detail, internal),
+    ] {
+        let answer = intake_through_gateway(Some((status, body))).await;
+        assert_eq!(answer.status, expected, "gateway {status}: {}", answer.body);
+    }
+}
+
+#[tokio::test]
+async fn remote_registry_client_timeout_returns_503_at_record_intake() {
+    let answer = intake_through_gateway(None).await;
+    assert_eq!(
+        answer.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        answer.body
+    );
+}
+
 #[tokio::test]
 async fn a_connector_without_permission_gets_403() {
     let fixture = IntakeFixture {
@@ -256,4 +354,34 @@ async fn until_the_planner_exists_a_record_gets_202_and_a_resend_200() {
     assert_eq!(first.status, StatusCode::ACCEPTED, "body: {}", first.body);
     assert_eq!(again.status, StatusCode::OK, "body: {}", again.body);
     assert_eq!(fixture.events.dropped.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn every_record_answer_carries_the_security_headers() {
+    let router = router_with(&IntakeFixture::default()).await;
+    let received = chat_record(Uuid::new_v4(), "p", "v");
+    let mut refused = chat_record(Uuid::new_v4(), "p", "w");
+    refused["payload"]["role"] = json!("system");
+
+    for (record, status) in [
+        (received, StatusCode::ACCEPTED),
+        (refused, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{PATH}?tenant={}", Uuid::new_v4()))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(record.to_string()))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), status);
+        for (name, value) in crate::test_support::SECURITY_HEADERS {
+            assert_eq!(
+                response.headers().get(name).and_then(|v| v.to_str().ok()),
+                Some(value),
+                "{name} on {status}"
+            );
+        }
+    }
 }

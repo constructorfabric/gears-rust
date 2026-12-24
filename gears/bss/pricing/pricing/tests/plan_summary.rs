@@ -41,7 +41,7 @@ fn the_chain_names_the_plan_summary_migration() {
     );
     assert_eq!(
         names.last().map(String::as_str),
-        Some("m20261003_000023_book_archive")
+        Some("m20261127_000024_drop_pricing_settings")
     );
 }
 
@@ -558,7 +558,7 @@ async fn opened(
     Arc<bss_pricing::api::rest::authoring::AuthoringState>,
 ) {
     let db = toolkit_db::connect_db(
-        &f.dsn,
+        &plan_support::entry_support::toolkit_dsn(&f.dsn),
         toolkit_db::ConnectOpts {
             max_conns: Some(1),
             min_conns: Some(1),

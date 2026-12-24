@@ -1,6 +1,6 @@
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
-//! Single source of truth for the database container images this workspace's
-//! integration tests start.
+//! Single source of truth for the database (and k3s) container images this
+//! workspace's integration tests start.
 //!
 //! Every fixture that brings up a database goes through this crate, so a
 //! version change is one edit here instead of a grep across ~240 call sites
@@ -31,8 +31,14 @@
 //! | `GEARS_TEST_MARIADB_TAG` | [`MARIADB_TAG`] |
 //! | `GEARS_TEST_CLICKHOUSE_TAG` | [`CLICKHOUSE_TAG`] |
 //! | `GEARS_TEST_REDIS_TAG` | [`REDIS_TAG`] |
+//! | `GEARS_TEST_KAFKA_TAG` | [`KAFKA_TAG`] |
+//! | `GEARS_TEST_K3S_TAG` | [`K3S_TAG`] |
+//! | `GEARS_TEST_VAULT_IMAGE` | [`VAULT_IMAGE`] |
+//! | `GEARS_TEST_VAULT_TAG` | [`VAULT_TAG`] |
 //!
-//! An unset *or empty* variable means "use the constant".
+//! An unset *or empty* variable means "use the constant". For k3s, the
+//! deprecated `K8S_PLUGIN_K3S_TAG` is still honored when `GEARS_TEST_K3S_TAG`
+//! is unset.
 //!
 //! Only concrete tags belong in the constants below. A floating alias such as
 //! `lts` or `latest` re-points under CI with nothing in the diff to show it,
@@ -62,8 +68,21 @@
 //! # }
 //! ```
 
-use testcontainers::{ContainerRequest, GenericImage, ImageExt};
-use testcontainers_modules::{mysql::Mysql, postgres::Postgres, redis::Redis};
+use std::path::Path;
+use std::time::Duration;
+
+use testcontainers::{ContainerRequest, GenericImage, ImageExt, core::Mount};
+use testcontainers_modules::{
+    k3s::K3s, kafka::apache::Kafka, mysql::Mysql, postgres::Postgres, redis::Redis,
+};
+
+/// A `PostgreSQL` request with its data directory on a tmpfs: a test database
+/// needs no durability (the module already sets `fsync=off`), and initdb and
+/// every write then skip the runner's disk. `/var/lib/postgresql` covers both
+/// the pre-18 `data` directory and 18's versioned `PGDATA`.
+fn postgres_in_memory(request: ContainerRequest<Postgres>) -> ContainerRequest<Postgres> {
+    request.with_mount(Mount::tmpfs_mount("/var/lib/postgresql"))
+}
 
 /// Tag of the official `postgres` image. The workspace floor.
 pub const POSTGRES_TAG: &str = "18-alpine";
@@ -113,7 +132,49 @@ pub const CLICKHOUSE_IMAGE: &str = "clickhouse/clickhouse-server";
 pub const CLICKHOUSE_TAG: &str = "25.6";
 
 /// Tag of the official `redis` image.
-pub const REDIS_TAG: &str = "8-alpine";
+///
+/// Pinned to a minor: `8-alpine` moved to 8.12, which made
+/// `cluster-bus-port-protected-mode` default to `yes` and broke the
+/// redis-cluster-plugin Cluster fixture. That fixture now passes the option,
+/// which Redis before 8.12 rejects at startup.
+pub const REDIS_TAG: &str = "8.12-alpine";
+
+/// Tag of the official `apache/kafka` (JVM) image, run as a single `KRaft`
+/// node. Its `Kafka Server started` log line is what the image module waits
+/// on.
+pub const KAFKA_TAG: &str = "4.3.1";
+
+/// Tag of the `rancher/k3s` image.
+///
+/// Newer than the module's own default (v1.28) on purpose: from 1.34 a guarded
+/// `PUT` on a custom resource deleted since the read answers `404` rather than
+/// `409`, and the k8s cluster plugin's suite covers that path. Run against a
+/// 1.33 or older tag through [`ENV_K3S_TAG`] for the `409` path.
+pub const K3S_TAG: &str = "v1.37.4-k3s1";
+
+/// Repository of the `netshoot` image: `tc` for the benchmarks that add
+/// round-trip time to a database container (`netem`, run with `NET_ADMIN`
+/// in that container's network namespace).
+pub const NETSHOOT_IMAGE: &str = "nicolaka/netshoot";
+
+/// Tag of the `netshoot` image, with its digest.
+///
+/// A third-party image run with `NET_ADMIN`, so it is pinned to the content
+/// and not only the name: `latest` would change both the code given network
+/// rights and the `tc` build two compared runs were shaped with. `v0.16` is
+/// the image the graph-storage runs on gears-rust #5517 used.
+pub const NETSHOOT_TAG: &str =
+    "v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70";
+
+/// Repository of the `HashiCorp` `Vault` server image.
+pub const VAULT_IMAGE: &str = "hashicorp/vault";
+
+/// Tag of the `Vault` server image.
+///
+/// Used by the `Docker` suites of the `CredStore` `Vault` plugin, which the CI
+/// lane `credstore-vault` runs on this tag; no `E2E` sidecar pins it, so there
+/// is no second copy to keep in sync.
+pub const VAULT_TAG: &str = "2.1.1";
 
 /// Environment variable overriding [`POSTGRES_TAG`].
 pub const ENV_POSTGRES_TAG: &str = "GEARS_TEST_PG_TAG";
@@ -129,6 +190,20 @@ pub const ENV_MARIADB_TAG: &str = "GEARS_TEST_MARIADB_TAG";
 pub const ENV_CLICKHOUSE_TAG: &str = "GEARS_TEST_CLICKHOUSE_TAG";
 /// Environment variable overriding [`REDIS_TAG`].
 pub const ENV_REDIS_TAG: &str = "GEARS_TEST_REDIS_TAG";
+/// Environment variable overriding [`KAFKA_TAG`].
+pub const ENV_KAFKA_TAG: &str = "GEARS_TEST_KAFKA_TAG";
+/// Environment variable overriding [`K3S_TAG`].
+pub const ENV_K3S_TAG: &str = "GEARS_TEST_K3S_TAG";
+/// Deprecated override for [`K3S_TAG`], formerly read by the k8s cluster
+/// plugin's integration suite. Still honored when [`ENV_K3S_TAG`] is unset so
+/// existing CI and local setups keep testing the version they ask for.
+pub const ENV_K3S_TAG_LEGACY: &str = "K8S_PLUGIN_K3S_TAG";
+/// Environment variable overriding [`NETSHOOT_TAG`].
+pub const ENV_NETSHOOT_TAG: &str = "GEARS_TEST_NETSHOOT_TAG";
+/// Environment variable overriding [`VAULT_IMAGE`].
+pub const ENV_VAULT_IMAGE: &str = "GEARS_TEST_VAULT_IMAGE";
+/// Environment variable overriding [`VAULT_TAG`].
+pub const ENV_VAULT_TAG: &str = "GEARS_TEST_VAULT_TAG";
 
 /// Environment variable turning an unavailable `PostgreSQL` 19 image into a
 /// failure instead of a skip. See [`graph_lane_required()`].
@@ -205,12 +280,55 @@ pub fn redis_tag() -> String {
     tag_from(env_override(ENV_REDIS_TAG), REDIS_TAG)
 }
 
+/// Kafka tag in effect, honoring `GEARS_TEST_KAFKA_TAG`.
+#[must_use]
+pub fn kafka_tag() -> String {
+    tag_from(env_override(ENV_KAFKA_TAG), KAFKA_TAG)
+}
+
+/// k3s tag in effect, honoring `GEARS_TEST_K3S_TAG`, then the deprecated
+/// `K8S_PLUGIN_K3S_TAG`. Using the deprecated variable emits a tracing warning.
+#[must_use]
+pub fn k3s_tag() -> String {
+    let legacy = || {
+        let value = env_override(ENV_K3S_TAG_LEGACY)?;
+        tracing::warn!("{ENV_K3S_TAG_LEGACY} is deprecated; set {ENV_K3S_TAG} instead");
+        Some(value)
+    };
+    tag_from(env_override(ENV_K3S_TAG).or_else(legacy), K3S_TAG)
+}
+
+/// `netshoot` image reference in effect (`repository:tag`), honoring
+/// `GEARS_TEST_NETSHOOT_TAG`. A reference rather than a request: the image is
+/// run by `docker run` beside a container, not started by `testcontainers`.
+#[must_use]
+pub fn netshoot_image() -> String {
+    format!(
+        "{NETSHOOT_IMAGE}:{}",
+        tag_from(env_override(ENV_NETSHOOT_TAG), NETSHOOT_TAG)
+    )
+}
+
+/// `Vault` image repository in effect, honoring `GEARS_TEST_VAULT_IMAGE`
+/// (for example `openbao/openbao`).
+#[must_use]
+pub fn vault_image() -> String {
+    tag_from(env_override(ENV_VAULT_IMAGE), VAULT_IMAGE)
+}
+
+/// `Vault` tag in effect, honoring `GEARS_TEST_VAULT_TAG`.
+#[must_use]
+pub fn vault_tag() -> String {
+    tag_from(env_override(ENV_VAULT_TAG), VAULT_TAG)
+}
+
 /// A `PostgreSQL` container request on the pinned tag.
 ///
 /// Chain `ImageExt` methods (`with_env_var`, `with_mount`, …) onto the result
-/// exactly as you would onto `Postgres::default()`.
+/// exactly as you would onto `Postgres::default()`; the data directory is
+/// already a tmpfs.
 pub fn postgres() -> ContainerRequest<Postgres> {
-    ContainerRequest::from(Postgres::default()).with_tag(postgres_tag())
+    postgres_in_memory(ContainerRequest::from(Postgres::default()).with_tag(postgres_tag()))
 }
 
 /// A `PostgreSQL` container request on the pinned tag, with a non-default
@@ -221,7 +339,9 @@ pub fn postgres() -> ContainerRequest<Postgres> {
 /// `ContainerRequest` — which is why this exists rather than callers chaining
 /// `with_db_name` onto [`postgres()`].
 pub fn postgres_named(db_name: &str) -> ContainerRequest<Postgres> {
-    ContainerRequest::from(Postgres::default().with_db_name(db_name)).with_tag(postgres_tag())
+    postgres_in_memory(
+        ContainerRequest::from(Postgres::default().with_db_name(db_name)).with_tag(postgres_tag()),
+    )
 }
 
 /// A `PostgreSQL` container request for a suite whose migrations need a higher
@@ -239,22 +359,67 @@ pub fn postgres_named(db_name: &str) -> ContainerRequest<Postgres> {
 /// that silently opts out of the override.
 pub fn postgres_tagged(fallback: &str) -> ContainerRequest<Postgres> {
     let tag = tag_from(env_override(ENV_POSTGRES_TAG), fallback);
-    ContainerRequest::from(Postgres::default()).with_tag(tag)
+    postgres_in_memory(ContainerRequest::from(Postgres::default()).with_tag(tag))
 }
 
 /// A `PostgreSQL` 19 beta container request; see [`POSTGRES_GRAPH_TAG`].
 pub fn postgres_graph() -> ContainerRequest<Postgres> {
-    ContainerRequest::from(Postgres::default()).with_tag(postgres_graph_tag())
+    postgres_in_memory(ContainerRequest::from(Postgres::default()).with_tag(postgres_graph_tag()))
 }
 
 /// A `MySQL` container request on the pinned tag.
+///
+/// The data directory is a tmpfs and `InnoDB` does not flush on commit: a test
+/// database needs no durability, and `MySQL`'s first-boot initialisation is
+/// otherwise bound by the runner's disk. `fsync` is the flush method because
+/// tmpfs has no `O_DIRECT`, the default since 8.4.
 pub fn mysql() -> ContainerRequest<Mysql> {
-    ContainerRequest::from(Mysql::default()).with_tag(mysql_tag())
+    ContainerRequest::from(Mysql::default())
+        .with_tag(mysql_tag())
+        .with_mount(Mount::tmpfs_mount("/var/lib/mysql"))
+        .with_cmd([
+            "--innodb-flush-method=fsync",
+            "--innodb-flush-log-at-trx-commit=0",
+            "--skip-log-bin",
+        ])
+        .with_startup_timeout(Duration::from_secs(180))
+}
+
+/// A single-node `KRaft` Kafka container request on the pinned tag, its
+/// plaintext listener on `testcontainers_modules::kafka::apache::KAFKA_PORT`.
+///
+/// Set up for tests that own their topics: topics are never auto-created, the
+/// broker checks retention every second, and the transaction state log and
+/// offsets topic need one replica, so transactional producers and consumer
+/// groups work on one broker.
+pub fn kafka() -> ContainerRequest<Kafka> {
+    ContainerRequest::from(Kafka::default().with_jvm_image())
+        .with_tag(kafka_tag())
+        .with_env_var("KAFKA_NODE_ID", "1")
+        .with_env_var("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false")
+        .with_env_var("KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS", "1000")
+        .with_env_var("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1")
+        .with_env_var("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1")
+        .with_env_var("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1")
 }
 
 /// A `Redis` container request on the pinned tag.
 pub fn redis() -> ContainerRequest<Redis> {
     ContainerRequest::from(Redis::default()).with_tag(redis_tag())
+}
+
+/// A privileged single-node k3s container request on the pinned tag.
+///
+/// k3s writes its kubeconfig into `conf_dir`, from which
+/// `K3s::read_kube_config` reads it back. The mount is an image-level setting,
+/// so it is applied here, before the tag override turns the image into a
+/// `ContainerRequest`. k3s runs a full control plane, which needs a privileged
+/// container in the host user namespace.
+pub fn k3s(conf_dir: impl AsRef<Path>) -> ContainerRequest<K3s> {
+    ContainerRequest::from(K3s::default().with_conf_mount(conf_dir))
+        .with_tag(k3s_tag())
+        .with_privileged(true)
+        .with_userns_mode("host")
 }
 
 /// A `TimescaleDB` image on the pinned tag.
@@ -280,6 +445,18 @@ pub fn mariadb() -> GenericImage {
 /// `SELECT 1` over the mapped `HTTP` port instead.
 pub fn clickhouse() -> GenericImage {
     GenericImage::new(CLICKHOUSE_IMAGE.to_owned(), clickhouse_tag())
+}
+
+/// A `Vault` server image on the pinned tag. Same caveat as [`timescaledb()`]:
+/// the caller supplies the exposed port, wait strategy, environment and command
+/// (`server -dev` for a throwaway dev server).
+///
+/// The `Docker` suites of the `Vault` plugin start it, and the CI lane
+/// `credstore-vault` runs them on the pinned image. `GEARS_TEST_VAULT_IMAGE`
+/// and `GEARS_TEST_VAULT_TAG` let a person qualify another `Vault` release or
+/// `OpenBao` (`GEARS_TEST_VAULT_IMAGE=openbao/openbao`) by hand.
+pub fn vault() -> GenericImage {
+    GenericImage::new(vault_image(), vault_tag())
 }
 
 /// Whether an unavailable `PostgreSQL` 19 beta image must fail the run rather
@@ -364,7 +541,16 @@ mod tests {
         assert_eq!(MARIADB_TAG, "11.8");
         assert_eq!(CLICKHOUSE_IMAGE, "clickhouse/clickhouse-server");
         assert_eq!(CLICKHOUSE_TAG, "25.6");
-        assert_eq!(REDIS_TAG, "8-alpine");
+        assert_eq!(REDIS_TAG, "8.12-alpine");
+        assert_eq!(KAFKA_TAG, "4.3.1");
+        assert_eq!(K3S_TAG, "v1.37.4-k3s1");
+        assert_eq!(NETSHOOT_IMAGE, "nicolaka/netshoot");
+        assert_eq!(
+            NETSHOOT_TAG,
+            "v0.16@sha256:b09d9b21381f47a79b3cbcb30da25266dc17186ea00ae65e99fdc51396f48e70"
+        );
+        assert_eq!(VAULT_IMAGE, "hashicorp/vault");
+        assert_eq!(VAULT_TAG, "2.1.1");
     }
 
     /// Known floating-alias words. Checked per component (split on `-`/`_`),
@@ -389,6 +575,10 @@ mod tests {
             MARIADB_TAG,
             CLICKHOUSE_TAG,
             REDIS_TAG,
+            KAFKA_TAG,
+            K3S_TAG,
+            NETSHOOT_TAG,
+            VAULT_TAG,
         ] {
             assert!(
                 !is_floating_alias(tag),
@@ -416,15 +606,16 @@ mod tests {
             "11.8",
             "25.6",
             "8-alpine",
+            "2.1.1",
             "stablefoo",
         ] {
             assert!(!is_floating_alias(tag), "{tag} should not be flagged");
         }
     }
 
-    /// The env-var names are a published contract — module docs, `docs/TESTING.md`
-    /// and CI invocations all spell them out. A rename that compiles would leave
-    /// every one of those silently ignored.
+    /// The env-var names are a published contract — module docs,
+    /// `docs/toolkit_unified_system/15_testing_and_ci.md` and CI invocations all spell them
+    /// out. A rename that compiles would leave every one of those silently ignored.
     #[test]
     fn env_var_names_match_the_documented_contract() {
         assert_eq!(ENV_POSTGRES_TAG, "GEARS_TEST_PG_TAG");
@@ -434,6 +625,11 @@ mod tests {
         assert_eq!(ENV_MARIADB_TAG, "GEARS_TEST_MARIADB_TAG");
         assert_eq!(ENV_CLICKHOUSE_TAG, "GEARS_TEST_CLICKHOUSE_TAG");
         assert_eq!(ENV_REDIS_TAG, "GEARS_TEST_REDIS_TAG");
+        assert_eq!(ENV_KAFKA_TAG, "GEARS_TEST_KAFKA_TAG");
+        assert_eq!(ENV_K3S_TAG, "GEARS_TEST_K3S_TAG");
+        assert_eq!(ENV_K3S_TAG_LEGACY, "K8S_PLUGIN_K3S_TAG");
+        assert_eq!(ENV_VAULT_IMAGE, "GEARS_TEST_VAULT_IMAGE");
+        assert_eq!(ENV_VAULT_TAG, "GEARS_TEST_VAULT_TAG");
         assert_eq!(ENV_GRAPH_LANE_REQUIRED, "GEARS_TEST_PG_GRAPH_REQUIRED");
     }
 
@@ -445,7 +641,7 @@ mod tests {
         /// (environment variable, accessor it must reach, constant it falls back to)
         type AccessorCase = (&'static str, fn() -> String, &'static str);
 
-        let cases: [AccessorCase; 7] = [
+        let cases: [AccessorCase; 11] = [
             (ENV_POSTGRES_TAG, postgres_tag, POSTGRES_TAG),
             (
                 ENV_POSTGRES_GRAPH_TAG,
@@ -457,19 +653,59 @@ mod tests {
             (ENV_MARIADB_TAG, mariadb_tag, MARIADB_TAG),
             (ENV_CLICKHOUSE_TAG, clickhouse_tag, CLICKHOUSE_TAG),
             (ENV_REDIS_TAG, redis_tag, REDIS_TAG),
+            (ENV_KAFKA_TAG, kafka_tag, KAFKA_TAG),
+            (ENV_K3S_TAG, k3s_tag, K3S_TAG),
+            (ENV_VAULT_IMAGE, vault_image, VAULT_IMAGE),
+            (ENV_VAULT_TAG, vault_tag, VAULT_TAG),
         ];
-        for (var, accessor, default) in cases {
-            temp_env::with_var(var, Some("sentinel-value"), || {
-                assert_eq!(
-                    accessor(),
-                    "sentinel-value",
-                    "{var} did not reach its accessor"
-                );
-            });
-            temp_env::with_var(var, None::<&str>, || {
-                assert_eq!(accessor(), default, "{var} unset should yield the constant");
-            });
-        }
+        // The legacy k3s variable would otherwise leak into the "unset" case.
+        temp_env::with_var(ENV_K3S_TAG_LEGACY, None::<&str>, || {
+            for (var, accessor, default) in cases {
+                temp_env::with_var(var, Some("sentinel-value"), || {
+                    assert_eq!(
+                        accessor(),
+                        "sentinel-value",
+                        "{var} did not reach its accessor"
+                    );
+                });
+                temp_env::with_var(var, None::<&str>, || {
+                    assert_eq!(accessor(), default, "{var} unset should yield the constant");
+                });
+            }
+        });
+    }
+
+    /// `K8S_PLUGIN_K3S_TAG` keeps working for existing setups, but the new
+    /// name wins when both are set, and an empty value is ignored as for the
+    /// other overrides.
+    #[test]
+    #[serial]
+    fn k3s_tag_falls_back_to_the_legacy_variable() {
+        temp_env::with_vars(
+            [
+                (ENV_K3S_TAG, None),
+                (ENV_K3S_TAG_LEGACY, Some("legacy-tag")),
+            ],
+            || assert_eq!(k3s_tag(), "legacy-tag"),
+        );
+        temp_env::with_vars(
+            [
+                (ENV_K3S_TAG, Some("new-tag")),
+                (ENV_K3S_TAG_LEGACY, Some("legacy-tag")),
+            ],
+            || assert_eq!(k3s_tag(), "new-tag"),
+        );
+        temp_env::with_vars(
+            [
+                (ENV_K3S_TAG, Some("")),
+                (ENV_K3S_TAG_LEGACY, Some("legacy-tag")),
+            ],
+            || assert_eq!(k3s_tag(), "legacy-tag"),
+        );
+        temp_env::with_vars(
+            [(ENV_K3S_TAG, None), (ENV_K3S_TAG_LEGACY, Some(""))],
+            || assert_eq!(k3s_tag(), K3S_TAG),
+        );
     }
 
     /// Resolved accessors, not constants: asserting against `POSTGRES_TAG`
@@ -488,6 +724,14 @@ mod tests {
         );
         assert_eq!(mysql().descriptor(), format!("mysql:{}", mysql_tag()));
         assert_eq!(redis().descriptor(), format!("redis:{}", redis_tag()));
+        assert_eq!(
+            kafka().descriptor(),
+            format!("apache/kafka:{}", kafka_tag())
+        );
+        assert_eq!(
+            k3s(std::env::temp_dir()).descriptor(),
+            format!("rancher/k3s:{}", k3s_tag())
+        );
         assert_eq!(
             postgres_named("cluster_test").descriptor(),
             format!("postgres:{}", postgres_tag())
@@ -510,6 +754,29 @@ mod tests {
         temp_env::with_var(ENV_REDIS_TAG, Some("tag-under-test"), || {
             assert_eq!(redis().descriptor(), "redis:tag-under-test");
         });
+        temp_env::with_var(ENV_KAFKA_TAG, Some("tag-under-test"), || {
+            assert_eq!(kafka().descriptor(), "apache/kafka:tag-under-test");
+        });
+        temp_env::with_var(ENV_K3S_TAG, Some("tag-under-test"), || {
+            assert_eq!(
+                k3s(std::env::temp_dir()).descriptor(),
+                "rancher/k3s:tag-under-test"
+            );
+        });
+    }
+
+    /// The pin is by digest, not only by tag, and an override replaces both.
+    #[test]
+    #[serial]
+    fn netshoot_is_pinned_by_digest_and_overridable() {
+        temp_env::with_var(ENV_NETSHOOT_TAG, None::<&str>, || {
+            let image = netshoot_image();
+            assert!(image.starts_with("nicolaka/netshoot:v"), "{image}");
+            assert!(image.contains("@sha256:"), "{image}");
+        });
+        temp_env::with_var(ENV_NETSHOOT_TAG, Some("tag-under-test"), || {
+            assert_eq!(netshoot_image(), "nicolaka/netshoot:tag-under-test");
+        });
     }
 
     #[test]
@@ -521,6 +788,45 @@ mod tests {
         assert_eq!(mariadb().tag(), mariadb_tag());
         assert_eq!(clickhouse().name(), CLICKHOUSE_IMAGE);
         assert_eq!(clickhouse().tag(), clickhouse_tag());
+        assert_eq!(vault().name(), vault_image());
+        assert_eq!(vault().tag(), vault_tag());
+    }
+
+    /// The broker settings the event-broker Kafka tests rely on: a topic a
+    /// test did not create must not appear, retention must act within
+    /// seconds, and one broker must host the transaction state log.
+    #[test]
+    fn kafka_is_configured_for_tests_that_own_their_topics() {
+        let request = kafka();
+        let env: std::collections::BTreeMap<String, String> = request
+            .env_vars()
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .filter(|(name, _)| {
+                [
+                    "KAFKA_NODE_ID",
+                    "KAFKA_AUTO_CREATE_TOPICS_ENABLE",
+                    "KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS",
+                    "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR",
+                    "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR",
+                    "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR",
+                ]
+                .contains(&name.as_str())
+            })
+            .collect();
+        assert_eq!(
+            env,
+            [
+                ("KAFKA_AUTO_CREATE_TOPICS_ENABLE", "false"),
+                ("KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS", "1000"),
+                ("KAFKA_NODE_ID", "1"),
+                ("KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR", "1"),
+                ("KAFKA_TRANSACTION_STATE_LOG_MIN_ISR", "1"),
+                ("KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR", "1"),
+            ]
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect()
+        );
     }
 
     /// `postgres_tagged` exists so a higher local floor does not cost the

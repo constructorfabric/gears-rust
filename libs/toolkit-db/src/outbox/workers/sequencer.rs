@@ -1,20 +1,20 @@
 use std::sync::Arc;
 
-use sea_orm::{ConnectionTrait, FromQueryResult, Statement, TransactionTrait};
+use sea_orm::{ConnectionTrait, FromQueryResult, Statement};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::super::Outbox;
 use super::super::dialect::AllocSql;
+use super::super::metrics::Worker;
 use super::super::prioritizer::SharedPrioritizer;
 use super::super::store::OutboxStore;
 use super::super::types::{OutboxError, SequencerConfig};
 use crate::Db;
-use crate::contention::is_retryable_contention;
 use toolkit_taskward::{Directive, WorkerAction};
 
 /// Report emitted by a sequencer execution cycle.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct SequencerReport {
     /// The partition that was processed (`-1` when idle / no work).
@@ -61,6 +61,31 @@ impl Sequencer {
         }
     }
 
+    /// The directive for a pass that would otherwise idle: sleep until the
+    /// earliest pending partition is eligible, or `Idle` with `idle` when
+    /// nothing is pending.
+    ///
+    /// No deadline is carried from one pass to the next: every such pass
+    /// re-reads the earliest pending entry, so a later pass cannot drop an
+    /// earlier partition's cooldown. A notification (an enqueue, a re-dirty,
+    /// or another ready partition taken) still ends the sleep early. A pending
+    /// entry that is already eligible gives a zero wait, and the next pass
+    /// runs at once.
+    fn idle_or_sleep_until_deferred(&self, idle: SequencerReport) -> Directive<SequencerReport> {
+        self.shared_prioritizer.next_deferred().map_or_else(
+            || Directive::Idle(idle),
+            |(partition_id, wait)| {
+                Directive::Sleep(
+                    wait,
+                    SequencerReport {
+                        partition_id,
+                        rows_claimed: 0,
+                    },
+                )
+            },
+        )
+    }
+
     /// Process a single partition with a bounded inner drain loop.
     /// Each iteration runs in its own transaction, and shutdown is checked
     /// before starting the next one.
@@ -86,7 +111,7 @@ impl Sequencer {
                 break;
             }
 
-            let txn = conn.begin().await?;
+            let txn = self.db.begin_tx().await?;
 
             // Try to acquire row lock
             if let Some(lock_sql) = store.lock_partition() {
@@ -139,6 +164,11 @@ impl Sequencer {
             .await?;
 
             txn.commit().await?;
+
+            self.outbox
+                .metrics()
+                .partition_or_unregistered(partition_id)
+                .sequenced(partition_id, start_seq, claimed.iter().map(|c| c.id));
 
             #[allow(clippy::cast_possible_truncation)]
             {
@@ -196,7 +226,10 @@ impl WorkerAction for Sequencer {
         cancel: &CancellationToken,
     ) -> Result<Directive<SequencerReport>, OutboxError> {
         let Some(guard) = self.shared_prioritizer.take() else {
-            return Ok(Directive::Idle(SequencerReport {
+            // Nothing ready: a wake that found only a cooling partition sleeps
+            // until that partition's cooldown ends, so the deadline is not
+            // lost.
+            return Ok(self.idle_or_sleep_until_deferred(SequencerReport {
                 partition_id: -1,
                 rows_claimed: 0,
             }));
@@ -217,40 +250,35 @@ impl WorkerAction for Sequencer {
                     self.shared_prioritizer.push_dirty(pid);
                 }
 
-                // Idle only when zero work was done (partition already stolen
-                // or empty). Any work → Proceed, because other dirty partitions
-                // may be queued in the SharedPrioritizer.
+                // Stop only when zero work was done (partition already stolen
+                // or empty), and even then wake when a cooling partition is
+                // due, so it does not wait for the next enqueue. Any work →
+                // Proceed, because other dirty partitions may be queued in the
+                // SharedPrioritizer.
                 if result.rows_claimed == 0 {
-                    Ok(Directive::Idle(report))
+                    Ok(self.idle_or_sleep_until_deferred(report))
                 } else {
                     Ok(Directive::Proceed(report))
                 }
             }
             Err(PartitionError::Skipped) => {
                 guard.skipped();
-                Ok(Directive::Idle(SequencerReport {
+                Ok(self.idle_or_sleep_until_deferred(SequencerReport {
                     partition_id: pid,
                     rows_claimed: 0,
                 }))
             }
             Err(PartitionError::Db(e)) => {
-                let backend = self.db.sea_internal().get_database_backend();
-                if matches!(&e, OutboxError::Database(db_err) if is_retryable_contention(backend, db_err))
-                {
-                    // Transient lock contention — safe to retry immediately.
-                    tracing::debug!(
-                        partition_id = pid,
-                        "sequencer: lock contention, retrying partition"
-                    );
-                    guard.skipped();
-                    self.shared_prioritizer.push_dirty(pid);
-                    return Ok(Directive::Proceed(SequencerReport {
-                        partition_id: pid,
-                        rows_claimed: 0,
-                    }));
-                }
-                warn!(partition_id = pid, error = %e, "sequencer partition error");
+                warn!(
+                    partition_id = pid,
+                    error = %e,
+                    "sequencer could not move a partition's new messages into their delivery \
+                     order; that partition is tried again after a short cooldown"
+                );
+                self.outbox.metrics().worker_error(Worker::Sequencer);
                 guard.error();
+                // Other partitions may be ready; this one cools down in the
+                // prioritizer and the next would-idle pass sleeps until it is due.
                 Ok(Directive::Proceed(SequencerReport {
                     partition_id: pid,
                     rows_claimed: 0,
@@ -376,5 +404,379 @@ impl Sequencer {
                 Ok(start_seq)
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use std::time::Duration;
+
+    use toolkit_taskward::Directive;
+
+    use super::*;
+
+    /// Wait bound of the cooldown test: above the 200 ms first-error cooldown
+    /// plus worker startup, so a worker that idles through the deadline fails
+    /// instead of hanging.
+    const BOUND: Duration = Duration::from_secs(5);
+
+    /// A partition that errored once is retried when its 200 ms cooldown ends,
+    /// with no wake after the one that found only the cooling partition.
+    ///
+    /// The setup runs one pass directly to put the partition in cooldown. The
+    /// spawned worker then gets the prioritizer's signal as its only wake
+    /// source (the manager gives a sequencer no poker) and one wake, sent
+    /// while the partition is still cooling. When the setup finished inside
+    /// the cooldown, only the worker's own cooldown wait can retry the
+    /// partition inside `BOUND`. When the setup outlasted the cooldown, the
+    /// worker's first pass already finds the partition eligible, the retry
+    /// does not use the wait, and the test prints a warning.
+    #[tokio::test]
+    async fn a_cooling_partition_is_retried_at_its_cooldown_without_another_wake() {
+        use crate::outbox::types::OutboxConfig;
+        use crate::outbox::{Outbox, Record};
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        use tokio_util::sync::CancellationToken;
+        use toolkit_taskward::WorkerBuilder;
+
+        let db = crate::connect_db(
+            "sqlite:file:sequencer_deferred_retry?mode=memory&cache=shared",
+            crate::ConnectOpts {
+                max_conns: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("connect");
+        crate::migration_runner::run_migrations_for_testing(
+            &db,
+            crate::outbox::outbox_migrations(),
+        )
+        .await
+        .expect("migrations");
+        let prioritizer = Arc::new(SharedPrioritizer::new());
+        let outbox = Arc::new(Outbox::new(OutboxConfig::default()));
+        assert!(outbox.prioritizer.set(Arc::clone(&prioritizer)).is_ok());
+        outbox
+            .register_queue(&db, "q", 1)
+            .await
+            .expect("register the queue");
+        let partition_id = outbox.all_partition_ids()[0];
+
+        let conn = db.conn().expect("a connection");
+        let wake = outbox
+            .enqueue(
+                &conn,
+                Record::to("q", 0)
+                    .payload(b"cooling".to_vec(), "text/plain")
+                    .build()
+                    .expect("a complete record"),
+            )
+            .await
+            .expect("enqueue");
+        wake.fire();
+
+        // The blocked table makes the pass fail the way a write error does and
+        // puts the partition in its 200 ms cooldown.
+        let raw = db.sea_internal();
+        raw.execute_unprepared(
+            "ALTER TABLE toolkit_outbox_outgoing RENAME TO toolkit_outbox_outgoing_blocked",
+        )
+        .await
+        .expect("block the outgoing write");
+        let mut sequencer = Sequencer::new(
+            SequencerConfig::default(),
+            Arc::clone(&outbox),
+            db.clone(),
+            Arc::clone(&prioritizer),
+        );
+        let directive = sequencer
+            .execute(&CancellationToken::new())
+            .await
+            .expect("a partition error is acknowledged, not returned");
+        assert_eq!(
+            directive,
+            Directive::Proceed(SequencerReport {
+                partition_id,
+                rows_claimed: 0,
+            }),
+        );
+        raw.execute_unprepared(
+            "ALTER TABLE toolkit_outbox_outgoing_blocked RENAME TO toolkit_outbox_outgoing",
+        )
+        .await
+        .expect("restore the outgoing table");
+
+        // The manager's sequencer wiring for pending work: the prioritizer's
+        // signal, no poker tick.
+        let cancel = CancellationToken::new();
+        let worker =
+            WorkerBuilder::<SequencerReport>::new("sequencer-deferred-retry", cancel.clone())
+                .notifier(prioritizer.notifier())
+                .build(Sequencer::new(
+                    SequencerConfig::default(),
+                    Arc::clone(&outbox),
+                    db.clone(),
+                    Arc::clone(&prioritizer),
+                ));
+        // Drop the permit the setup's enqueue wake left, so the worker sees
+        // only the wake sent below.
+        let notify = prioritizer.notifier();
+        drop(tokio::time::timeout(Duration::ZERO, notify.notified()).await);
+        // A warning, not an assert: under load the setup can outlast the 200 ms
+        // cooldown, and the retry asserted below holds on both paths. This is a
+        // best-effort signal read before the spawn; a non-zero wait here does
+        // not prove the worker's first pass still saw the partition cooling.
+        match prioritizer.next_deferred() {
+            Some((_, wait)) if !wait.is_zero() => {}
+            None => eprintln!(
+                "warning: the setup outlasted the cooldown, so this run did not cover \
+                 the worker's cooldown wait; nothing is pending"
+            ),
+            Some((partition_id, wait)) => eprintln!(
+                "warning: the setup outlasted the cooldown, so this run did not cover \
+                 the worker's cooldown wait; partition {partition_id} is due in {} ms",
+                wait.as_millis()
+            ),
+        }
+        let handle = tokio::spawn(worker.run());
+        notify.notify_one();
+
+        let deadline = tokio::time::Instant::now() + BOUND;
+        loop {
+            let counts = raw
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Sqlite,
+                    "SELECT (SELECT COUNT(*) FROM toolkit_outbox_incoming), \
+                     (SELECT COUNT(*) FROM toolkit_outbox_outgoing)",
+                ))
+                .await
+                .expect("read the row counts")
+                .expect("one count row");
+            let incoming: i64 = counts.try_get_by_index(0).expect("the incoming count");
+            let outgoing: i64 = counts.try_get_by_index(1).expect("the outgoing count");
+            if outgoing == 1 {
+                assert_eq!(incoming, 0, "the claimed row is moved, not copied");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the sequencer did not retry within {BOUND:?} after one wake: \
+                 incoming={incoming}, outgoing={outgoing}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        cancel.cancel();
+        tokio::time::timeout(BOUND, handle)
+            .await
+            .expect("the worker stops within BOUND")
+            .expect("the worker task joins");
+    }
+
+    /// An error on a second partition does not hand the worker that
+    /// partition's deadline: each error pass returns `Proceed`, and the first
+    /// partition's earlier cooldown stays the first to wake.
+    ///
+    /// B is made dirty before the first pass, so its `dirty_since` is earlier
+    /// than A's post-error deadline and the second pass takes B whatever the
+    /// machine's speed. There is no third pass: it could take A once its
+    /// 200 ms cooldown passes on a stalled machine.
+    #[tokio::test]
+    async fn a_second_partition_error_leaves_the_first_partition_cooldown_first() {
+        use crate::outbox::types::OutboxConfig;
+        use crate::outbox::{Outbox, Record};
+        use tokio_util::sync::CancellationToken;
+
+        let db = crate::connect_db(
+            "sqlite:file:sequencer_two_errors?mode=memory&cache=shared",
+            crate::ConnectOpts {
+                max_conns: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("connect");
+        crate::migration_runner::run_migrations_for_testing(
+            &db,
+            crate::outbox::outbox_migrations(),
+        )
+        .await
+        .expect("migrations");
+        let prioritizer = Arc::new(SharedPrioritizer::new());
+        let outbox = Arc::new(Outbox::new(OutboxConfig::default()));
+        assert!(outbox.prioritizer.set(Arc::clone(&prioritizer)).is_ok());
+        outbox
+            .register_queue(&db, "q", 2)
+            .await
+            .expect("register the queue");
+        let ids = outbox.partition_ids_for_queue("q");
+        let [a, b] = ids.as_slice() else {
+            panic!("two partitions, got {ids:?}");
+        };
+        let (a, b) = (*a, *b);
+
+        let conn = db.conn().expect("a connection");
+        for partition in [0, 1] {
+            let wake = outbox
+                .enqueue(
+                    &conn,
+                    Record::to("q", partition)
+                        .payload(b"failing".to_vec(), "text/plain")
+                        .build()
+                        .expect("a complete record"),
+                )
+                .await
+                .expect("enqueue");
+            wake.fire();
+        }
+
+        // The blocked table makes both passes fail the way a write error does.
+        let raw = db.sea_internal();
+        raw.execute_unprepared(
+            "ALTER TABLE toolkit_outbox_outgoing RENAME TO toolkit_outbox_outgoing_blocked",
+        )
+        .await
+        .expect("block the outgoing write");
+        let mut sequencer = Sequencer::new(
+            SequencerConfig::default(),
+            Arc::clone(&outbox),
+            db.clone(),
+            Arc::clone(&prioritizer),
+        );
+        let first = sequencer
+            .execute(&CancellationToken::new())
+            .await
+            .expect("a partition error is acknowledged, not returned");
+        let second = sequencer
+            .execute(&CancellationToken::new())
+            .await
+            .expect("a partition error is acknowledged, not returned");
+
+        assert_eq!(
+            [first, second],
+            [
+                Directive::Proceed(SequencerReport {
+                    partition_id: a,
+                    rows_claimed: 0,
+                }),
+                Directive::Proceed(SequencerReport {
+                    partition_id: b,
+                    rows_claimed: 0,
+                }),
+            ],
+        );
+        assert_eq!(
+            prioritizer.next_deferred().map(|(pid, _)| pid),
+            Some(a),
+            "A's earlier cooldown is still the first to wake"
+        );
+    }
+
+    /// A pass that claims no rows while another partition is cooling sleeps
+    /// until that partition is due, instead of idling until the next wake.
+    ///
+    /// B is made dirty before the first pass (with no rows), so its
+    /// `dirty_since` is earlier than A's post-error deadline and the second
+    /// pass takes B whatever the machine's speed.
+    #[tokio::test]
+    async fn an_empty_pass_sleeps_until_a_cooling_partition_is_due() {
+        use crate::outbox::types::OutboxConfig;
+        use crate::outbox::{Outbox, Record};
+        use tokio_util::sync::CancellationToken;
+
+        let db = crate::connect_db(
+            "sqlite:file:sequencer_empty_pass?mode=memory&cache=shared",
+            crate::ConnectOpts {
+                max_conns: Some(1),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("connect");
+        crate::migration_runner::run_migrations_for_testing(
+            &db,
+            crate::outbox::outbox_migrations(),
+        )
+        .await
+        .expect("migrations");
+        let prioritizer = Arc::new(SharedPrioritizer::new());
+        let outbox = Arc::new(Outbox::new(OutboxConfig::default()));
+        assert!(outbox.prioritizer.set(Arc::clone(&prioritizer)).is_ok());
+        outbox
+            .register_queue(&db, "q", 2)
+            .await
+            .expect("register the queue");
+        let ids = outbox.partition_ids_for_queue("q");
+        let [a, b] = ids.as_slice() else {
+            panic!("two partitions, got {ids:?}");
+        };
+        let (a, b) = (*a, *b);
+
+        let conn = db.conn().expect("a connection");
+        let wake = outbox
+            .enqueue(
+                &conn,
+                Record::to("q", 0)
+                    .payload(b"cooling".to_vec(), "text/plain")
+                    .build()
+                    .expect("a complete record"),
+            )
+            .await
+            .expect("enqueue");
+        wake.fire();
+        // Partition 1 holds no rows: its pass claims nothing.
+        prioritizer.push_dirty(b);
+
+        // The blocked table makes A's pass fail the way a write error does and
+        // puts A in its 200 ms cooldown.
+        let raw = db.sea_internal();
+        raw.execute_unprepared(
+            "ALTER TABLE toolkit_outbox_outgoing RENAME TO toolkit_outbox_outgoing_blocked",
+        )
+        .await
+        .expect("block the outgoing write");
+        let mut sequencer = Sequencer::new(
+            SequencerConfig::default(),
+            Arc::clone(&outbox),
+            db.clone(),
+            Arc::clone(&prioritizer),
+        );
+        let first = sequencer
+            .execute(&CancellationToken::new())
+            .await
+            .expect("a partition error is acknowledged, not returned");
+        raw.execute_unprepared(
+            "ALTER TABLE toolkit_outbox_outgoing_blocked RENAME TO toolkit_outbox_outgoing",
+        )
+        .await
+        .expect("restore the outgoing table");
+        let second = sequencer
+            .execute(&CancellationToken::new())
+            .await
+            .expect("an empty pass succeeds");
+
+        assert_eq!(
+            first,
+            Directive::Proceed(SequencerReport {
+                partition_id: a,
+                rows_claimed: 0,
+            }),
+        );
+        let Directive::Sleep(wait, report) = second else {
+            panic!("an empty pass with A cooling must sleep, got {second:?}");
+        };
+        assert_eq!(
+            report,
+            SequencerReport {
+                partition_id: a,
+                rows_claimed: 0,
+            },
+        );
+        assert!(
+            wait <= Duration::from_millis(200),
+            "A's remaining cooldown, got {wait:?}"
+        );
     }
 }

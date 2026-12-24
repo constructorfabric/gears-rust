@@ -69,8 +69,36 @@ impl From<Fallback> for credstore_sdk::Fallback {
     }
 }
 
+/// The metadata columns a write sets. `None` leaves a column as stored:
+/// `PATCH` names only the fields of its body; `PUT` names all three.
 #[domain_model]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataWrite {
+    pub sharing: Option<SharingMode>,
+    pub fallback: Option<Fallback>,
+    /// `Some(None)` clears the expiry.
+    #[allow(clippy::option_option)]
+    pub expires_at: Option<Option<OffsetDateTime>>,
+}
+
+impl MetadataWrite {
+    /// Every column named, as `PUT` writes them.
+    #[must_use]
+    pub fn all(
+        sharing: SharingMode,
+        fallback: Fallback,
+        expires_at: Option<OffsetDateTime>,
+    ) -> Self {
+        Self {
+            sharing: Some(sharing),
+            fallback: Some(fallback),
+            expires_at: Some(expires_at),
+        }
+    }
+}
+
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecretRow {
     /// Record identity, minted at create and never reused; also the record
     /// part of the store key.
@@ -300,7 +328,7 @@ pub struct CleanupDebt {
 /// transaction as the row change, and every debt listed was recorded in that
 /// same transaction.
 #[domain_model]
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum IntentCommit<T> {
     /// The row change committed (`value`: the post-write row, if the method
     /// returns one); the intent is gone, and `healed` expired intents of the
@@ -347,7 +375,7 @@ pub enum WriteVerification<T> {
 /// What the verification transaction after an ambiguous commit of a record
 /// delete found.
 #[domain_model]
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DeleteVerification {
     /// The row is gone: the delete committed. Its `purge` debt is pending
     /// and executed by the caller.
@@ -356,9 +384,13 @@ pub enum DeleteVerification {
     /// again in the verification transaction; `debts` is the recorded
     /// `purge`.
     Retried { debts: Vec<CleanupDebt> },
-    /// The row was still there but its version no longer satisfies the
-    /// delete's precondition: nothing was deleted.
+    /// The row was still there and the scope admits it, but its version no
+    /// longer satisfies the delete's precondition: nothing was deleted.
     PreconditionFailed,
+    /// The row is still there but the scope does not admit it, whatever its
+    /// version: nothing was deleted. The caller answers it like the
+    /// `NotFound` of `SecretRepo::delete_by_id`.
+    NotFound,
 }
 
 /// Result of [`crate::domain::secret::repo::SecretRepo::heal_failed_creates`].

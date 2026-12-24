@@ -314,14 +314,14 @@ async fn k8s_cache_006_ttl_expiry_is_deadline_armed() {
 }
 
 /// `K8S-CACHE-007`: read-path expiry is enforced independent of the sweeper — with
-/// the watcher off and a long sweep interval, an entry past its `expiresAt` reads as
-/// absent while the object still exists in the API server.
+/// the watcher off and a long sweep interval, the read path reclaims an object
+/// past its `expiresAt` and returns it as absent.
 #[tokio::test]
 async fn k8s_cache_007_read_path_expiry_is_independent_of_the_sweeper() {
     let ns = common::fresh_namespace("cache-007").await;
     let client = ns.client.clone();
-    // No watcher, and a sweep interval far longer than the test: nothing reclaims
-    // the object, so a `None` read can only come from read-path enforcement.
+    // Disable the watcher and schedule the next background sweep beyond the test
+    // window so we can attribute reclamation to the read path.
     let handle = K8sCachePlugin::builder(
         ns.cache_config_with(json!({ "cache_watch": false, "cache_sweep_interval_ms": 3_600_000 })),
     )
@@ -341,28 +341,32 @@ async fn k8s_cache_007_read_path_expiry_is_independent_of_the_sweeper() {
         .expect("put");
     tokio::time::sleep(Duration::from_millis(150)).await;
 
+    assert_eq!(
+        ns.list_cache_entries().await.len(),
+        1,
+        "K8S-CACHE-007: the expired object is still present before the read"
+    );
     assert!(
         cache.get("k").await.expect("get").is_none(),
         "K8S-CACHE-007: get is None past expiry"
+    );
+    assert_eq!(
+        ns.list_cache_entries().await.len(),
+        0,
+        "K8S-CACHE-007: get reclaims the object"
     );
     assert!(
         !cache.contains("k").await.expect("contains"),
         "K8S-CACHE-007: contains is false"
     );
-    assert_eq!(
-        ns.list_cache_entries().await.len(),
-        1,
-        "K8S-CACHE-007: the object still exists - only the read enforced expiry"
-    );
-
     handle.stop().await;
 }
 
 /// `K8S-CACHE-006` (fixed-interval half): with `cache_watch: false`, the documented
 /// fallback sweeper reclaims an expired entry on `cache_sweep_interval_ms` instead of
 /// the deadline-armed path — proportionally slower, but it does happen (DESIGN §6.2).
-/// The complement of `K8S-CACHE-007`, which uses a long interval to prove nothing
-/// reclaims within the window; here a short interval proves the sweep lands.
+/// The complement of `K8S-CACHE-007`, which proves a read can reclaim before the
+/// next sweep. Here a short interval allows the sweeper itself to reclaim.
 #[tokio::test]
 async fn k8s_cache_006_fixed_interval_fallback_reclaims() {
     let ns = common::fresh_namespace("cache-006b").await;
@@ -924,4 +928,440 @@ async fn k8s_cache_015_scan_prefix_filters_and_excludes_expired() {
     );
 
     handle.stop().await;
+}
+
+/// `result` as an error string, unless it is `Ok`, a `CasConflict`, or a retryable
+/// provider error (e.g. `put` running out of retries, DESIGN §6.1).
+fn unexpected<T>(result: Result<T, ClusterError>) -> Option<String> {
+    match result {
+        Ok(_) | Err(ClusterError::CasConflict { .. }) => None,
+        Err(err @ ClusterError::Provider { .. }) if err.is_retryable() => None,
+        Err(other) => Some(format!("{other:?}")),
+    }
+}
+
+type DynCache = std::sync::Arc<dyn cluster_sdk::cache::ClusterCacheBackend>;
+
+/// Writes per writer task in the race scenarios.
+const RACE_OPS: usize = 100;
+
+/// Runs `writers` tasks of `ops` writes each against the key `race` while two
+/// tasks keep deleting it, and returns the unexpected errors.
+async fn race_against_delete<F, Fut>(
+    cache: &DynCache,
+    writers: usize,
+    ops: usize,
+    write: F,
+) -> Vec<String>
+where
+    F: Fn(DynCache, usize) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = Result<(), ClusterError>> + Send,
+{
+    let stop = tokio_util::sync::CancellationToken::new();
+    let mut deleters = Vec::new();
+    for _ in 0..2 {
+        let cache = cache.clone();
+        let stop = stop.clone();
+        deleters.push(tokio::spawn(async move {
+            while !stop.is_cancelled() {
+                let _deleted = cache.delete("race").await;
+            }
+        }));
+    }
+    let mut tasks = Vec::new();
+    for w in 0..writers {
+        let cache = cache.clone();
+        let write = write.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut errors = Vec::new();
+            for i in 0..ops {
+                errors.extend(unexpected(write(cache.clone(), w * ops + i).await));
+            }
+            errors
+        }));
+    }
+    let mut errors = Vec::new();
+    for t in tasks {
+        errors.extend(t.await.expect("writer task"));
+    }
+    stop.cancel();
+    for d in deleters {
+        d.await.expect("deleter task");
+    }
+    errors
+}
+
+/// `K8S-CACHE-018`: a `put` racing a `delete` on the same key never fails with a
+/// non-retryable error (DESIGN §6.1).
+#[tokio::test]
+async fn k8s_cache_018_put_racing_delete_upserts() {
+    let ns = common::fresh_namespace("cache-018").await;
+    let client = ns.client.clone();
+    let handle = K8sCachePlugin::builder(ns.cache_config_with(json!({})))
+        .with_client(client)
+        .build_and_start()
+        .await
+        .expect("cache starts");
+    let cache = handle.cache();
+
+    let errors = race_against_delete(&cache, 8, RACE_OPS, |cache, i| async move {
+        let value = i.to_be_bytes();
+        cache
+            .put(PutRequest {
+                key: "race",
+                value: &value,
+                ttl: Ttl::Indefinite,
+            })
+            .await
+    })
+    .await;
+    assert!(
+        errors.is_empty(),
+        "K8S-CACHE-018: put racing delete must upsert; {} unexpected errors, first: {:?}",
+        errors.len(),
+        errors.first()
+    );
+
+    handle.stop().await;
+}
+
+/// `K8S-CACHE-019`: a `compare_and_swap` racing a `delete` on the same key fails
+/// only with `CasConflict` or a retryable error (DESIGN §6.1).
+#[tokio::test]
+async fn k8s_cache_019_cas_racing_delete_conflicts() {
+    let ns = common::fresh_namespace("cache-019").await;
+    let client = ns.client.clone();
+    let handle = K8sCachePlugin::builder(ns.cache_config_with(json!({})))
+        .with_client(client)
+        .build_and_start()
+        .await
+        .expect("cache starts");
+    let cache = handle.cache();
+
+    let errors = race_against_delete(&cache, 8, RACE_OPS, |cache, i| async move {
+        let value = i.to_be_bytes();
+        match cache.get("race").await? {
+            Some(entry) => cache
+                .compare_and_swap("race", entry.version, &value, Ttl::Indefinite)
+                .await
+                .map(drop),
+            None => cache
+                .put_if_absent(PutRequest {
+                    key: "race",
+                    value: &value,
+                    ttl: Ttl::Indefinite,
+                })
+                .await
+                .map(drop),
+        }
+    })
+    .await;
+    assert!(
+        errors.is_empty(),
+        "K8S-CACHE-019: CAS racing delete must conflict; {} unexpected errors, first: {:?}",
+        errors.len(),
+        errors.first()
+    );
+
+    handle.stop().await;
+}
+
+#[tokio::test]
+async fn deadline_guarded_renewal_uses_two_writes_and_no_reads() {
+    let ns = common::fresh_namespace("cache-cas-deadline").await;
+    let (client, counts) = common::counted_client().await;
+    let handle = K8sCachePlugin::builder(ns.cache_config_with(json!({
+        "cache_watch": false,
+        "cache_sweep_interval_ms": 3_600_000
+    })))
+    .with_client(client)
+    .build_and_start()
+    .await
+    .unwrap();
+    let cache = handle.cache();
+    let ttl = Ttl::Of(Duration::from_secs(60));
+    cache
+        .put(PutRequest {
+            key: "lease",
+            value: b"old",
+            ttl,
+        })
+        .await
+        .unwrap();
+    let reads = counts.reads();
+    let writes = counts.mutating();
+    let now = u64::try_from(k8s_openapi::jiff::Timestamp::now().as_millisecond()).unwrap();
+    let published = cache
+        .compare_and_swap_value_before("lease", b"old", b"renewed", ttl, now + 30_000)
+        .await
+        .unwrap();
+    assert_eq!(published.value, b"renewed");
+    assert_eq!(published.version, 2);
+    assert_eq!(counts.reads() - reads, 0);
+    assert_eq!(counts.mutating() - writes, 2);
+
+    let overdue = cache
+        .compare_and_swap_value_before("lease", b"renewed", b"late", ttl, now)
+        .await
+        .unwrap_err();
+    assert!(matches!(overdue, ClusterError::CasConflict { .. }));
+    assert_eq!(counts.mutating() - writes, 2);
+    let current = cache.get("lease").await.unwrap().unwrap();
+    assert_eq!(current.value, published.value);
+    assert_eq!(current.version, published.version);
+    handle.stop().await;
+}
+
+/// Holds the first confirm before it reaches k3s, with all other operations
+/// flowing to the real API server. Awaiting "arrived" proves prepare committed.
+fn pause_first_confirm(
+    client: kube::Client,
+    namespace: &str,
+) -> (
+    kube::Client,
+    std::sync::Arc<tokio::sync::Notify>,
+    std::sync::Arc<tokio::sync::Notify>,
+) {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let arrived = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let puts = Arc::new(AtomicUsize::new(0));
+    let bridge = tower::service_fn({
+        let arrived = arrived.clone();
+        let release = release.clone();
+        move |request: http::Request<kube::client::Body>| {
+            let client = client.clone();
+            let arrived = arrived.clone();
+            let release = release.clone();
+            let pause = request.method() == http::Method::PUT
+                && request.uri().path().contains("/clustercacheentries/")
+                && puts.fetch_add(1, Ordering::Relaxed) == 1;
+            async move {
+                if pause {
+                    arrived.notify_one();
+                    release.notified().await;
+                }
+                client.send(request).await
+            }
+        }
+    });
+    (kube::Client::new(bridge, namespace), arrived, release)
+}
+
+#[derive(Clone, Copy)]
+enum K3sRace {
+    DelayedConfirm,
+    ConcurrentPrepare,
+    DeleteRecreate,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "the interleavings share one server setup and common observations"
+)]
+async fn k3s_confirm_interleaving(race: K3sRace) {
+    use k8s_openapi::jiff::{SignedDuration, Timestamp};
+
+    let ns = common::fresh_namespace("cache-confirm-race").await;
+    let config = ns.cache_config_with(json!({ "request_timeout_ms": 8_000 }));
+    let (client, arrived, release) = pause_first_confirm(ns.client.clone(), &ns.namespace);
+    let handle = K8sCachePlugin::builder(config)
+        .with_client(client)
+        .build_and_start()
+        .await
+        .unwrap();
+    let cache = handle.cache();
+    let key = "lease/key";
+    let mut watch = cache
+        .watch_prefix_with_values("lease/", "lease/")
+        .await
+        .unwrap();
+    let old_ttl = Ttl::Of(Duration::from_secs(30));
+    cache
+        .put(PutRequest {
+            key,
+            value: b"old",
+            ttl: old_ttl,
+        })
+        .await
+        .unwrap();
+    let first = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let event = watch.recv().await;
+            if !matches!(event, Some(CacheWatchEvent::Reset)) {
+                break event;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(first, Some(CacheWatchEvent::ChangedWithValue { entry, .. })
+        if entry.value == b"old" && entry.version == 1)
+    );
+
+    let old_object = ns.list_cache_entries().await.remove(0);
+    let started = Timestamp::now();
+    let cutoff = u64::try_from(started.as_millisecond()).unwrap() + 2_500;
+    let renewal = tokio::spawn({
+        let cache = cache.clone();
+        async move {
+            cache
+                .compare_and_swap_value_before(
+                    key,
+                    b"old",
+                    b"first",
+                    Ttl::Of(Duration::from_secs(5)),
+                    cutoff,
+                )
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), arrived.notified())
+        .await
+        .unwrap();
+    let prepared = ns.list_cache_entries().await.remove(0);
+    assert_eq!(prepared.spec, old_object.spec);
+    assert_eq!(prepared.metadata.uid, old_object.metadata.uid);
+    assert_ne!(
+        prepared.metadata.resource_version,
+        old_object.metadata.resource_version
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), watch.recv())
+            .await
+            .is_err()
+    );
+    assert_eq!(cache.scan_prefix("lease/").await.unwrap(), [key]);
+
+    match race {
+        K3sRace::DelayedConfirm => {
+            let cutoff = Timestamp::from_millisecond(i64::try_from(cutoff).unwrap()).unwrap();
+            tokio::time::sleep(cutoff.duration_since(Timestamp::now()).unsigned_abs()).await;
+            let released = Timestamp::now();
+            release.notify_one();
+            let result = renewal.await.unwrap().unwrap();
+            assert_eq!(result.value, b"first");
+            assert_eq!(result.version, 2);
+            let final_object = ns.list_cache_entries().await.remove(0);
+            let expires_at: Timestamp = final_object.spec.expires_at.unwrap().parse().unwrap();
+            let ttl = SignedDuration::from_secs(5);
+            assert!(expires_at >= started + ttl);
+            assert!(expires_at < released + ttl - SignedDuration::from_millis(500));
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(3), watch.recv()).await.unwrap(),
+                Some(CacheWatchEvent::ChangedWithValue { entry, .. }) if entry == result
+            ));
+            tokio::time::sleep(expires_at.duration_since(Timestamp::now()).unsigned_abs()).await;
+            assert!(cache.get(key).await.unwrap().is_none());
+        }
+        K3sRace::ConcurrentPrepare => {
+            let second_cutoff = u64::try_from(Timestamp::now().as_millisecond()).unwrap() + 10_000;
+            let winner = cache
+                .compare_and_swap_value_before(key, b"old", b"second", old_ttl, second_cutoff)
+                .await
+                .unwrap();
+            release.notify_one();
+            assert!(matches!(
+                renewal.await.unwrap(),
+                Err(ClusterError::CasConflict { .. })
+            ));
+            assert_eq!(cache.get(key).await.unwrap(), Some(winner));
+        }
+        K3sRace::DeleteRecreate => {
+            assert!(cache.compare_and_delete(key, b"old").await.unwrap());
+            cache
+                .put(PutRequest {
+                    key,
+                    value: b"successor",
+                    ttl: old_ttl,
+                })
+                .await
+                .unwrap();
+            release.notify_one();
+            assert!(matches!(
+                renewal.await.unwrap(),
+                Err(ClusterError::CasConflict { .. })
+            ));
+            assert_ne!(
+                ns.list_cache_entries().await.remove(0).metadata.uid,
+                prepared.metadata.uid
+            );
+            let successor = cache.get(key).await.unwrap().unwrap();
+            assert_eq!(successor.value, b"successor");
+            assert_eq!(successor.version, 1);
+        }
+    }
+    handle.stop().await;
+}
+
+#[tokio::test]
+async fn k3s_late_confirm_uses_the_prepare_start_time() {
+    k3s_confirm_interleaving(K3sRace::DelayedConfirm).await;
+}
+
+#[tokio::test]
+async fn k3s_competing_prepare_fences_the_first_confirm() {
+    k3s_confirm_interleaving(K3sRace::ConcurrentPrepare).await;
+}
+
+#[tokio::test]
+async fn k3s_recreated_object_fences_the_first_confirm() {
+    k3s_confirm_interleaving(K3sRace::DeleteRecreate).await;
+}
+
+#[tokio::test]
+async fn k3s_restart_reads_committed_value_from_abandoned_prepare() {
+    use k8s_cluster_plugin::ClusterCacheEntry;
+    use kube::api::PostParams;
+
+    let ns = common::fresh_namespace("cache-prepare-restart").await;
+    let config = ns.cache_config_with(json!({}));
+    let handle = K8sCachePlugin::builder(config.clone())
+        .with_client(ns.client.clone())
+        .build_and_start()
+        .await
+        .unwrap();
+    let key = "lease/restarted";
+    let ttl = Ttl::Of(Duration::from_secs(60));
+    handle
+        .cache()
+        .put(PutRequest {
+            key,
+            value: b"committed",
+            ttl,
+        })
+        .await
+        .unwrap();
+    handle.stop().await;
+
+    // Model a writer that recorded prepare before it disappeared.
+    let mut prepared = ns.list_cache_entries().await.remove(0);
+    prepared.annotations_mut().insert(
+        "cluster.cf-gears.io/prepared-cas".to_owned(),
+        "abandoned-writer".to_owned(),
+    );
+    let api = kube::Api::<ClusterCacheEntry>::namespaced(ns.client.clone(), &ns.namespace);
+    let prepared = api
+        .replace(&prepared.name_any(), &PostParams::default(), &prepared)
+        .await
+        .unwrap();
+
+    let restarted = K8sCachePlugin::builder(config)
+        .with_client(ns.client.clone())
+        .build_and_start()
+        .await
+        .unwrap();
+    let cache = restarted.cache();
+    assert_eq!(cache.scan_prefix("lease/").await.unwrap(), [key]);
+    assert_eq!(
+        cache.get(key).await.unwrap(),
+        Some(prepared.spec.to_cache_entry().unwrap())
+    );
+    assert_eq!(prepared.spec.version, 1);
+    restarted.stop().await;
 }

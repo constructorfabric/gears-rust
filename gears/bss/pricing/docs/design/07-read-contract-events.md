@@ -112,13 +112,25 @@ async fn price(&self, ctx: &SecurityContext, query: PriceQuery)
     -> Result<ImmutablePrice, CanonicalError>;
 async fn current_revision(&self, ctx: &SecurityContext, query: PlanQuery)
     -> Result<RevisionRef, CanonicalError>;
+async fn published_plans(&self, ctx: &SecurityContext, query: PublishedPlansQuery)
+    -> Result<PublishedPlanPage, CanonicalError>;
+async fn plan_labels(&self, ctx: &SecurityContext, query: PlanLabelsQuery)
+    -> Result<PlanLabels, CanonicalError>;
 ```
+
+`published_plans` (D-540) lists the plans a catalog sells today, and `plan_labels` (D-541) names
+plans by id in any state. Both authorize `plan:read` in the catalog's tenant with no resource id,
+and the compiled scope narrows the storage read.
 
 Every query carries `catalog: CatalogRef { tenant_id }`. This is the target catalog, not an
 assertion of permission or a replacement for the caller's tenant. The provider authenticates the
 context and obtains PDP constraints for `plan:read` (resolve/current revision) or `price:read`.
 The gate checks the explicit catalog tenant against those constraints; unknown/nonapproved/foreign
-price IDs disclose no price. A system-looking subject has no authorization bypass. Configured PDP
+price IDs disclose no price. A platform service subject homed in another tenant takes the service
+read path on every read of the contract instead (D-567): one decision on `plan:service_read`
+(`resolve`, `current_revision` and the two plan lists) or `price:service_read` (`price`) with the
+catalog tenant as the decision's context tenant, whose scope must hold that tenant; a list names no
+resource id, and its scope narrows the list as `plan:read`'s does. A system-looking subject has no authorization bypass. Configured PDP
 or Products unavailability remains 503; definite Products denials retain their canonical error.
 
 `ResolveQuery` names revision, date, optional item and `PricePin { item_id, dimension_value,
@@ -204,7 +216,7 @@ cross-gear read for transactional local ownership/version guards. Approved money
 
 Core payloads (camelCase on the wire): PricesPublished { book_id, unit_id, prices[] { price_id, price_book_entry_id, dim_value (null is the default chain), effective_from, effective_to, eligibility, state (`approved` or `cancelled`; additive, absent from an older event) }, actor_ref } (prices[] holds every price whose window or state the apply changed: the unit's prices, each predecessor whose end moved, a cancelled price and an ended price; never a cancel or end row, D-520, D-521), ApprovalUnitDecided { unit_id, kind, state (approved, rejected or withdrawn), generation, actors[] }, PriceBookEntryReferenceLost { price_book_entry_id, sku_id, reservation_id, actor_ref }, and in phase 3 PlanRevisionPublished { plan_id, revision_id, rev_no, book_id, superseded_revision_id (null for a first publication), unit_id, actor_ref } about the plan; each also names its tenant_id. Later payloads name the published revision, retired plan, promotion id/version or migration request/target/subscriptions. The tenant is an envelope fact. The envelope carries no correlation id (trace_parent is unset); an event joins its audit rows through the subject ids it names (unit_id, price_book_entry_id), which the same transaction audits with the request's correlation id. No SkuChanged subscription is required by phase 2.
 
-Every event is a broker TypedEvent of source bss-pricing on the topic `gts.cf.core.events.topic.v1~cf.bss.pricing.catalog.v1`, and the bound producer prepares every type at bind (a broker that lacks one fails the boot). Type ids are `gts.cf.core.events.event.v1~cf.bss.pricing.<name>.v1~`; subject types are `gts.cf.core.events.subject.v1~cf.bss.pricing.<subject>.v1~` (a subject type names a kind of entity, so it is a GTS type id: the broker refuses one without the trailing `~`).
+Every event is a broker TypedEvent of source bss-pricing on the topic `gts.cf.core.events.topic.v1~cf.bss.pricing.catalog.v1`, and the bound producer prepares every type at bind (a broker that lacks one fails the boot). Type ids are `gts.cf.core.events.event.v1~cf.bss.pricing.<name>.v1~`; subject types are `gts.cf.bss.pricing.<subject>.v1~` (a subject type names a kind of entity, so it is a GTS type id: the broker refuses one without the trailing `~`).
 
 | Event | `<name>` | Subject | Trigger | Phase |
 | --- | --- | --- | --- | --- |
@@ -278,10 +290,11 @@ TEXT without database JSON reformatting. No expiry column or cleanup path exists
 `infra/commercial_terms/wire.rs` owns versioned, typed persistence decoding, separate from Task 4's
 new-sale BillingTerms validation adapter. Acceptance schema 1 stores the full query, including the
 BillingTerms snapshot's own schema version, accepted/deadline timestamps, digests and all selected
-bindings. Hold schema 1 stores its frozen bindings and activation; the retained acceptance supplies
-the referenced BillingTerms. Each stored price carries its `currency` and `currency_scale`. The v1 shapes
-change in place and keep schema 1 (D-532); a reader never changes stored digest meaning or supplies
-missing historical fields.
+bindings. It also stores the plan's code, name and revision number (D-564): absent on a receipt
+written before that decision, omitted when absent, and outside every digest. Hold schema 1 stores its
+frozen bindings and activation; the retained acceptance supplies the referenced BillingTerms. Each
+stored price carries its `currency` and `currency_scale`. The v1 shapes change in place and keep
+schema 1 (D-532); a reader never changes stored digest meaning or supplies missing historical fields.
 Exact decimal/time adapters reject lossy input. Receipt reading does not recalculate digests, choose
 anchors, replace descriptors or require currently sellable catalog content.
 
@@ -294,10 +307,12 @@ commercial endpoint or partially implemented success response is introduced by p
 
 ### Commercial provider boundary — Task 5b (D-506)
 
-ClientHub now registers three independent SDK capabilities. PricingReadV1 keeps only
-resolve/price/current_revision. SellabilityProvider and PricingAcceptanceProvider share one
+ClientHub registers independent SDK capabilities. PricingReadV1 keeps the reads
+(resolve, price, current_revision, published_plans, plan_labels) and no write. PricingAssessmentProvider
+shares the same CommercialTermsService and adds the non-binding assessment (D-568); the service also
+answers the hold-policy read (D-569). SellabilityProvider and PricingAcceptanceProvider share one
 CommercialTermsService with AuthoringState, PolicyEnforcer, Clock and SellerHoldPolicy. Explicit
-Contract IR marks check/hold IdempotentWrite; every other C01 method is SafeRead.
+Contract IR marks check/hold IdempotentWrite; every other C01 method, `PricingAssessmentV1::assess` included, is SafeRead.
 
 | Method | PDP resource/action | Current delivery |
 | --- | --- | --- |
@@ -305,6 +320,8 @@ Contract IR marks check/hold IdempotentWrite; every other C01 method is SafeRead
 | SellabilityV1::check_fulfilment | acceptance:read, receipt id | Fresh original-binding eligibility (D-508) |
 | PricingAcceptanceV1::acceptance | acceptance:read, receipt id | Stored immutable receipt read |
 | PricingAcceptanceV1::hold | acceptance:hold, receipt id | Atomic frozen first hold and command replay (D-508) |
+| PricingAssessmentV1::assess | plan:read on each distinct revision and price:read on each distinct selected binding's price, checked in bounded batches; Products' SKU `read` in the catalog's tenant, judged by Products when the live SKUs are read as the caller | Read-only unit transaction over at most `ASSESSMENT_LINES_MAX` lines with distinct keys; reads follow the basket's distinct facts, not its lines; no acceptance, command or audit row, no revision catch-up; a dependency's fault on one line leaves that line's dependent predicates unevaluable (D-568) |
+| PricingAssessmentV1::hold_policy | plan:read on the collection in the caller's tenant. A different catalog requires a service read (D-523) | The configured `seller_hold_policy` and Pricing's clock at the read; no storage access (D-569) |
 
 The resource label is `gts.cf.bss.pricing.acceptance.v1~`. SecurityContext supplies caller identity;
 CommandMeta has only an idempotency key. The requested seller/catalog must belong to the PDP scope,
@@ -334,14 +351,16 @@ validation, then serializable generation recheck and receipt commit. New resolut
 plan/price read grants. Exact authorized replay never consults live dependencies or refreshes TTL.
 
 The snapshot records all revision/price generations and the local inputs used to project bindings.
-Recheck covers entries, policies, dimensions and settings too. A local change rolls back and uses
+Recheck covers entries, policies and dimensions too. The tenant settings are not local: they are
+read once from the Settings Service with the detached reads and are not rechecked (D-557). A local change rolls back and uses
 the G2 bounded capture loop; repeated change returns ResolutionChanged. Server time is sampled only
 after rechecking command/business uniqueness and generations in the final transaction. A revision
 becoming due during provider work forces recapture. Price windows are UTC and half-open; temporary
 promotional prices and wrong seller-policy versions refuse new acceptance.
 
 The same commit freezes entry IDs, exact policy references/content, prices, SKU descriptors, invoice
-inputs and supplied BillingTerms; accepted_at plus the configured duration yields hold_until. It
+inputs, supplied BillingTerms and the plan's code, name and revision number; accepted_at plus the
+configured duration yields hold_until. It
 inserts the immutable receipt, successful command mapping and local audit with observed meter
 provenance. Targeted insert-or-get rereads unique winners; no persistent in-flight claim is needed.
 A crash before commit rolls back all three records; restart after commit returns the original v1

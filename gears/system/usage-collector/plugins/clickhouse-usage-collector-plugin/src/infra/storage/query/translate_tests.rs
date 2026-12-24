@@ -2,8 +2,8 @@ use toolkit_odata::filter::{FilterField, FilterNode, FilterOp, ODataValue};
 use usage_collector_sdk::UsageRecordFilterField;
 
 use super::{
-    SqlBind, SqlCtx, record_column, translate_record_filter, translate_usage_type_filter,
-    usage_type_column,
+    SqlBind, SqlCtx, and_conjuncts, record_column, translate_record_filter,
+    translate_usage_type_filter, usage_type_column,
 };
 
 fn record_node_status_eq_active() -> FilterNode<UsageRecordFilterField> {
@@ -31,7 +31,7 @@ fn status_eq_active_yields_parameterised_fragment() {
     let frag = translate_record_filter(&record_node_status_eq_active(), &mut ctx).unwrap();
     assert_eq!(frag, "status = ?");
     assert_eq!(ctx.binds.len(), 1);
-    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == "active"));
+    assert_eq!(ctx.binds[0], SqlBind::Str("active".into()));
 }
 
 #[test]
@@ -71,7 +71,7 @@ fn single_element_in_list_is_emitted_as_an_equality() {
         "one value must not render as `IN (?)`"
     );
     assert_eq!(ctx.binds.len(), 1);
-    assert!(matches!(ctx.binds[0], SqlBind::Uuid(u) if u == tenant));
+    assert_eq!(ctx.binds[0], SqlBind::Uuid(tenant));
 }
 
 /// The equality rewrite keeps the bind's own placeholder shape, so a
@@ -152,27 +152,239 @@ fn every_comparison_operator_maps_to_its_sql_spelling() {
     }
 }
 
-/// String-matching and set operators are handled structurally (`InList`) or not
-/// at all — reaching `op_sql` with one is a translation error, never a
-/// silently-dropped predicate.
+/// The set and composite operators are handled structurally (`InList` /
+/// `Composite`) and never arrive in a `Binary` node — reaching `op_sql` with
+/// one is a translation error, never a silently-dropped predicate.
 #[test]
-fn non_comparison_operators_are_rejected_by_binary_translation() {
-    for op in [
-        FilterOp::In,
-        FilterOp::Contains,
-        FilterOp::StartsWith,
-        FilterOp::EndsWith,
-        FilterOp::And,
-        FilterOp::Or,
-    ] {
+fn structural_operators_are_rejected_by_binary_translation() {
+    for op in [FilterOp::In, FilterOp::And, FilterOp::Or] {
         let mut ctx = SqlCtx::new();
         let err = translate_record_filter(&record_node_status_op(op), &mut ctx)
-            .expect_err("non-comparison operator must not translate as a binary comparison");
+            .expect_err("structural operator must not translate as a binary comparison");
         assert!(
             err.contains("unsupported operator"),
             "op = {op:?} must report an unsupported operator, got: {err}"
         );
     }
+}
+
+// ── Text functions ───────────────────────────────────────────────────────────
+
+/// A `<op>(resource_id, 'vm-')` binary node.
+fn record_node_resource_id_text(op: FilterOp, needle: &str) -> FilterNode<UsageRecordFilterField> {
+    FilterNode::Binary {
+        field: field("resource_id"),
+        op,
+        value: ODataValue::String(needle.to_owned()),
+    }
+}
+
+/// On a `String` column each text function becomes its `ClickHouse` function
+/// with the needle as the one bind, so no caller text reaches the SQL.
+#[test]
+fn text_functions_on_a_string_column_bind_the_needle() {
+    for (op, sql) in [
+        (FilterOp::StartsWith, "startsWith(resource_id, ?)"),
+        (FilterOp::EndsWith, "endsWith(resource_id, ?)"),
+        (FilterOp::Contains, "position(resource_id, ?) > 0"),
+    ] {
+        let mut ctx = SqlCtx::new();
+        let frag =
+            translate_record_filter(&record_node_resource_id_text(op, "vm-"), &mut ctx).unwrap();
+        assert_eq!(frag, sql, "op = {op:?}");
+        assert_eq!(ctx.binds.len(), 1, "op = {op:?} binds its needle once");
+        assert!(
+            matches!(&ctx.binds[0], SqlBind::Str(s) if s == "vm-"),
+            "op = {op:?} binds the needle verbatim"
+        );
+    }
+}
+
+/// `%` and `_` are ordinary characters: the functions are substring tests, not
+/// `LIKE`, so the needle is bound as-is and nothing is escaped.
+#[test]
+fn text_function_needle_with_like_metacharacters_is_bound_verbatim() {
+    let mut ctx = SqlCtx::new();
+    let frag = translate_record_filter(
+        &record_node_resource_id_text(FilterOp::Contains, "100%_x"),
+        &mut ctx,
+    )
+    .unwrap();
+    assert_eq!(frag, "position(resource_id, ?) > 0");
+    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == "100%_x"));
+}
+
+/// A nullable `String` column gets the same function: an absent value yields
+/// `NULL`, which excludes the row, exactly as `<>` does. No special casing.
+#[test]
+fn text_function_on_a_nullable_string_column_translates_plainly() {
+    let node = FilterNode::Binary {
+        field: field("subject_id"),
+        op: FilterOp::StartsWith,
+        value: ODataValue::String("user-".to_owned()),
+    };
+    let mut ctx = SqlCtx::new();
+    let frag = translate_record_filter(&node, &mut ctx).unwrap();
+    assert_eq!(frag, "startsWith(subject_id, ?)");
+    assert_eq!(ctx.binds.len(), 1);
+}
+
+/// The catalog translator serves the text functions on `gts_id` the same way.
+#[test]
+fn text_function_on_the_catalog_gts_id_translates() {
+    use usage_collector_sdk::UsageTypeFilterField;
+
+    let node = FilterNode::Binary {
+        field: <UsageTypeFilterField as FilterField>::from_name("gts_id").unwrap(),
+        op: FilterOp::StartsWith,
+        value: ODataValue::String("gts.cf".to_owned()),
+    };
+    let mut ctx = SqlCtx::new();
+    let frag = translate_usage_type_filter(&node, &mut ctx).unwrap();
+    assert_eq!(frag, "startsWith(gts_id, ?)");
+    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == "gts.cf"));
+}
+
+/// The parser only ever pairs a text function with a string literal, but the
+/// translator does not rely on that: any other value is refused rather than
+/// bound into a function that cannot take it.
+#[test]
+fn text_function_with_a_non_string_value_is_rejected() {
+    let node = FilterNode::Binary {
+        field: field("resource_id"),
+        op: FilterOp::StartsWith,
+        value: ODataValue::Bool(true),
+    };
+    let mut ctx = SqlCtx::new();
+    let err = translate_record_filter(&node, &mut ctx).expect_err("a bool is not a needle");
+    assert!(
+        err.contains("requires a string value"),
+        "expected a value-type rejection, got: {err}"
+    );
+    assert!(ctx.binds.is_empty(), "nothing is bound on rejection");
+}
+
+/// `ClickHouse` refuses `startsWith` / `endsWith` / `position` on an `Enum8`
+/// column, so on `status` the function is evaluated over the value set at
+/// translation time and the matches become the equality / `IN` the column
+/// already serves — one bind per matched value, none of them caller text.
+#[test]
+fn text_function_on_an_enum_column_resolves_to_equality_or_in() {
+    /// (operator, needle, expected fragment, expected binds)
+    type Case = (
+        FilterOp,
+        &'static str,
+        &'static str,
+        &'static [&'static str],
+    );
+    let cases: [Case; 5] = [
+        // one match → equality
+        (FilterOp::StartsWith, "in", "status = ?", &["inactive"]),
+        (
+            FilterOp::EndsWith,
+            "active",
+            "status IN (?, ?)",
+            &["active", "inactive"],
+        ),
+        // `active` is a substring of `inactive` too
+        (
+            FilterOp::Contains,
+            "active",
+            "status IN (?, ?)",
+            &["active", "inactive"],
+        ),
+        // no match → constant false, nothing bound
+        (FilterOp::StartsWith, "zzz", "0", &[]),
+        // empty needle matches every value
+        (
+            FilterOp::StartsWith,
+            "",
+            "status IN (?, ?)",
+            &["active", "inactive"],
+        ),
+    ];
+    for (op, needle, sql, binds) in cases {
+        let node = FilterNode::Binary {
+            field: field("status"),
+            op,
+            value: ODataValue::String(needle.to_owned()),
+        };
+        let mut ctx = SqlCtx::new();
+        let frag = translate_record_filter(&node, &mut ctx).unwrap();
+        assert_eq!(frag, sql, "op = {op:?}, needle = {needle:?}");
+        let bound: Vec<&str> = ctx
+            .binds
+            .iter()
+            .map(|b| match b {
+                SqlBind::Str(s) => s.as_str(),
+                other => panic!("enum resolution binds strings only, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(bound, binds, "op = {op:?}, needle = {needle:?}");
+    }
+}
+
+/// The same resolution on the catalog's `kind` column.
+#[test]
+fn text_function_on_the_catalog_kind_column_resolves_against_its_values() {
+    use usage_collector_sdk::UsageTypeFilterField;
+
+    let node = FilterNode::Binary {
+        field: <UsageTypeFilterField as FilterField>::from_name("kind").unwrap(),
+        op: FilterOp::StartsWith,
+        value: ODataValue::String("c".to_owned()),
+    };
+    let mut ctx = SqlCtx::new();
+    let frag = translate_usage_type_filter(&node, &mut ctx).unwrap();
+    assert_eq!(frag, "kind = ?");
+    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == "counter"));
+}
+
+/// A text function on an enum column still composes under `NOT` and inside a
+/// conjunction: `NOT (0)` and `… AND 0` are valid `ClickHouse`.
+#[test]
+fn enum_resolution_composes_under_not_and_and() {
+    let unmatched = FilterNode::Binary {
+        field: field("status"),
+        op: FilterOp::StartsWith,
+        value: ODataValue::String("zzz".to_owned()),
+    };
+    let node = FilterNode::and(vec![
+        record_node_status_eq_active(),
+        FilterNode::Not(Box::new(unmatched)),
+    ]);
+    let mut ctx = SqlCtx::new();
+    let frag = translate_record_filter(&node, &mut ctx).unwrap();
+    assert_eq!(frag, "(status = ? AND NOT (0))");
+    assert_eq!(ctx.binds.len(), 1);
+}
+
+/// The names a `ClickHouse` `Enum8('a' = 1, 'b' = 2)` type declares, in order.
+fn enum8_names(ty: &str) -> Vec<&str> {
+    let inner = ty
+        .strip_prefix("Enum8(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .unwrap_or_else(|| panic!("not an Enum8 type: {ty}"));
+    inner
+        .split(',')
+        .map(|member| {
+            let name = member.trim().split('=').next().unwrap().trim();
+            name.strip_prefix('\'')
+                .and_then(|n| n.strip_suffix('\''))
+                .unwrap_or_else(|| panic!("unquoted Enum8 member {member:?} in {ty}"))
+        })
+        .collect()
+}
+
+/// The value sets the translator resolves text functions against are the
+/// `Enum8` declarations in the DDL: a value added to the column without being
+/// added here would silently never match a text function.
+#[test]
+fn enum_value_sets_match_the_ddl_column_types() {
+    use crate::infra::storage::migrator::m0001_init::{KIND_COLUMN_TYPE, STATUS_COLUMN_TYPE};
+
+    assert_eq!(enum8_names(STATUS_COLUMN_TYPE), super::STATUS_VALUES);
+    assert_eq!(enum8_names(KIND_COLUMN_TYPE), super::KIND_VALUES);
 }
 
 // ── usage_type translation ───────────────────────────────────────────────────
@@ -193,7 +405,7 @@ fn usage_type_filter_translates_catalog_fields() {
     let mut ctx = SqlCtx::new();
     let frag = translate_usage_type_filter(&node, &mut ctx).unwrap();
     assert_eq!(frag, "kind = ?");
-    assert!(matches!(&ctx.binds[0], SqlBind::Str(s) if s == "counter"));
+    assert_eq!(ctx.binds[0], SqlBind::Str("counter".into()));
 }
 
 /// A record-only field is not on the catalog allowlist, so it can never reach
@@ -285,4 +497,136 @@ fn not_wraps_inner_fragment() {
 fn default_ctx_starts_empty() {
     let ctx = SqlCtx::default();
     assert!(ctx.binds.is_empty());
+}
+
+// ── and_conjuncts ────────────────────────────────────────────────────────────
+
+/// A record filter field by name.
+fn field(name: &str) -> UsageRecordFilterField {
+    UsageRecordFilterField::from_name(name).expect("field must be on the record filter schema")
+}
+
+/// `<name> eq 'x'` — the value is irrelevant to the flattening.
+fn eq(name: &str) -> FilterNode<UsageRecordFilterField> {
+    FilterNode::binary(
+        field(name),
+        FilterOp::Eq,
+        ODataValue::String("x".to_owned()),
+    )
+}
+
+/// The field each conjunct names, or a marker for a subtree kept whole.
+fn names(nodes: &[&FilterNode<UsageRecordFilterField>]) -> Vec<&'static str> {
+    nodes
+        .iter()
+        .map(|node| match node {
+            FilterNode::Binary { field, .. } | FilterNode::InList { field, .. } => field.name(),
+            FilterNode::Composite { .. } => "<composite>",
+            FilterNode::Not(_) => "<not>",
+        })
+        .collect()
+}
+
+/// The shape the gateway actually sends: the authorization scope, the
+/// `[from, to)` window and a status filter, all as top-level conjuncts. Each
+/// becomes its own `WHERE` clause in the caller's order.
+#[test]
+fn gateway_filter_is_flattened_into_its_conjuncts_in_order() {
+    let node = FilterNode::and(vec![
+        eq("tenant_id"),
+        FilterNode::binary(
+            field("created_at"),
+            FilterOp::Ge,
+            ODataValue::String("2026-01-01T00:00:00Z".to_owned()),
+        ),
+        FilterNode::binary(
+            field("created_at"),
+            FilterOp::Lt,
+            ODataValue::String("2026-02-01T00:00:00Z".to_owned()),
+        ),
+        eq("status"),
+    ]);
+    assert_eq!(
+        names(&and_conjuncts(&node)),
+        vec!["tenant_id", "created_at", "created_at", "status"]
+    );
+}
+
+#[test]
+fn nested_and_spine_is_flattened() {
+    let node = FilterNode::and(vec![
+        eq("tenant_id"),
+        FilterNode::and(vec![eq("resource_id"), FilterNode::and(vec![eq("status")])]),
+    ]);
+    assert_eq!(
+        names(&and_conjuncts(&node)),
+        vec!["tenant_id", "resource_id", "status"]
+    );
+}
+
+/// `OR` and `NOT` are not conjunctions: they stay whole, so `AND`-joining the
+/// conjuncts is exactly the caller's filter.
+#[test]
+fn or_and_not_subtrees_stay_whole() {
+    let node = FilterNode::and(vec![
+        FilterNode::or(vec![eq("status"), eq("resource_id")]),
+        FilterNode::not(eq("tenant_id")),
+    ]);
+    assert_eq!(names(&and_conjuncts(&node)), vec!["<composite>", "<not>"]);
+
+    let bare_or = FilterNode::or(vec![eq("tenant_id"), eq("resource_id")]);
+    assert_eq!(names(&and_conjuncts(&bare_or)), vec!["<composite>"]);
+}
+
+/// An empty `AND` spine yields no conjuncts at all, so a caller emits no clause
+/// for it. Translating it whole would render a bare `()`, which `ClickHouse`
+/// rejects as a syntax error.
+#[test]
+fn empty_and_yields_no_conjuncts() {
+    let node: FilterNode<UsageRecordFilterField> = FilterNode::and(Vec::new());
+    assert!(and_conjuncts(&node).is_empty());
+}
+
+#[test]
+fn empty_authorization_set_preserves_live_or_branch_and_bind_order() {
+    use toolkit_odata::{ast, filter::convert_expr_to_filter_node};
+    let tenant = uuid::Uuid::from_u128(42);
+    let tenant_eq = |id| {
+        ast::Expr::Compare(
+            Box::new(ast::Expr::Identifier("tenant_id".into())),
+            ast::CompareOperator::Eq,
+            Box::new(ast::Expr::Value(ast::Value::Uuid(id))),
+        )
+    };
+    let eq = tenant_eq(uuid::Uuid::nil());
+    let contradiction = eq.clone().and(ast::Expr::Not(Box::new(eq)));
+    for with_alternative in [false, true] {
+        let expr = if with_alternative {
+            contradiction.clone().or(tenant_eq(tenant))
+        } else {
+            contradiction.clone()
+        };
+        let node = convert_expr_to_filter_node::<UsageRecordFilterField>(&expr).unwrap();
+        let mut ctx = SqlCtx::new();
+        let sql = translate_record_filter(&node, &mut ctx).unwrap();
+        let expected = if with_alternative {
+            "((tenant_id = ? AND NOT (tenant_id = ?)) OR tenant_id = ?)"
+        } else {
+            "(tenant_id = ? AND NOT (tenant_id = ?))"
+        };
+        assert_eq!(sql, expected);
+        let ids: Vec<_> = ctx
+            .binds
+            .iter()
+            .map(|bind| match bind {
+                SqlBind::Uuid(id) => *id,
+                other => panic!("expected UUID bind, got {other:?}"),
+            })
+            .collect();
+        let mut expected_ids = vec![uuid::Uuid::nil(), uuid::Uuid::nil()];
+        if with_alternative {
+            expected_ids.push(tenant);
+        }
+        assert_eq!(ids, expected_ids);
+    }
 }

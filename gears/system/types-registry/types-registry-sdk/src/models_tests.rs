@@ -1,7 +1,13 @@
+use std::num::NonZeroU8;
+
 use gts::GtsId;
 use uuid::Uuid;
 
-use super::{EntityField, EntityKey, EntityKind, FieldSelection, IdempotencyKey, Projection};
+use super::{
+    BatchGetEntitiesRequest, BatchGetItem, Cursor, EntityField, EntityFilter, EntityKey,
+    EntityKind, FieldSelection, IdempotencyKey, LifecycleFilter, ListEntitiesRequest, PageRequest,
+    Projection, ReadOptions, Validator,
+};
 
 fn id(s: &str) -> GtsId {
     GtsId::try_new(s).expect("valid GTS identifier")
@@ -156,6 +162,7 @@ mod narrowed {
             gts_uuid: Uuid::from_u128(7),
             kind,
             lifecycle_status: LifecycleStatus::Active,
+            ownership: crate::models::Ownership::Global,
             origin: None,
             content: Some(json!({ "n": 1 })),
             resolved_schema: None,
@@ -210,6 +217,27 @@ mod narrowed {
         );
         assert_eq!(instance.type_id, GtsTypeId::try_new(TYPE).expect("valid"));
         assert_eq!(instance.content, Some(json!({ "n": 1 })));
+    }
+
+    /// Both typed views keep the mandatory `ownership` rather than defaulting it.
+    #[test]
+    fn typed_views_keep_the_ownership() {
+        use crate::models::Ownership;
+        let ownership = Ownership::AncestorTenant;
+        let mut schema = snapshot(TYPE, EntityKind::TypeSchema);
+        schema.ownership = ownership;
+        let mut instance = snapshot(INSTANCE, EntityKind::Instance);
+        instance.ownership = ownership;
+        assert_eq!(
+            TypeSchema::try_from(schema)
+                .expect("a Type Schema")
+                .ownership,
+            ownership
+        );
+        assert_eq!(
+            Instance::try_from(instance).expect("an Instance").ownership,
+            ownership
+        );
     }
 
     #[test]
@@ -369,5 +397,252 @@ mod publisher_version {
                 }
                 text
             })
+    }
+}
+
+fn pattern(s: &str) -> gts::GtsIdPattern {
+    gts::GtsIdPattern::try_new(s).expect("valid GTS pattern")
+}
+
+/// Every filter, projection and page field set away from its default.
+fn populated_query() -> ListEntitiesRequest {
+    ListEntitiesRequest {
+        filter: EntityFilter {
+            pattern: Some(pattern("gts.cf.example.*")),
+            max_chain_depth: NonZeroU8::new(2),
+            kind: Some(EntityKind::TypeSchema),
+            lifecycle: LifecycleFilter::All,
+        },
+        projection: Projection::Select(FieldSelection::full()),
+        page: PageRequest {
+            limit: Some(7),
+            cursor: Some(Cursor::from_token("c1")),
+        },
+    }
+}
+
+#[test]
+fn each_setter_builds_its_own_field_of_the_literal() {
+    let built = ListEntitiesRequest::new()
+        .with_cursor(Cursor::from_token("c1"))
+        .with_lifecycle(LifecycleFilter::All)
+        .with_projection(FieldSelection::full())
+        .with_kind(EntityKind::TypeSchema)
+        .with_limit(7)
+        .with_max_chain_depth(NonZeroU8::new(2).expect("non-zero"))
+        .with_pattern(pattern("gts.cf.example.*"));
+    assert_eq!(built, populated_query());
+    assert_eq!(
+        ListEntitiesRequest::matching(pattern("gts.cf.example.*")),
+        ListEntitiesRequest {
+            filter: EntityFilter {
+                pattern: Some(pattern("gts.cf.example.*")),
+                ..EntityFilter::default()
+            },
+            ..ListEntitiesRequest::default()
+        },
+        "matching narrows the pattern only: any kind, active, default projection, first page"
+    );
+}
+
+#[test]
+fn narrowing_a_built_query_again_keeps_its_other_settings() {
+    let mut expected = populated_query();
+    expected.filter.pattern = Some(pattern("gts.cf.other.*"));
+    expected.page.cursor = Some(Cursor::from_token("c2"));
+    assert_eq!(
+        populated_query()
+            .with_pattern(pattern("gts.cf.other.*"))
+            .with_cursor(Cursor::from_token("c2")),
+        expected,
+        "kind, depth, lifecycle, projection and limit survive"
+    );
+
+    let mut expected = populated_query();
+    expected.page.limit = Some(0);
+    assert_eq!(
+        populated_query().with_limit(0),
+        expected,
+        "the limit is passed through unclamped and the cursor kept"
+    );
+}
+
+#[test]
+fn an_explicit_selection_stays_explicit_through_the_builders() {
+    let light = Projection::Select(FieldSelection::light());
+    assert_eq!(
+        ListEntitiesRequest::new()
+            .with_projection(FieldSelection::light())
+            .projection,
+        light
+    );
+    assert_eq!(
+        ReadOptions::new()
+            .with_projection(FieldSelection::with(&EntityField::DEFAULT))
+            .projection,
+        Projection::Select(FieldSelection::with(&EntityField::DEFAULT)),
+        "a selection equal to the default fields is not `Default`"
+    );
+    assert_eq!(ListEntitiesRequest::new().projection, Projection::Default);
+}
+
+#[test]
+fn read_options_build_the_cache_policy_and_projection_independently() {
+    assert_eq!(ReadOptions::new(), ReadOptions::default());
+    assert_eq!(
+        ReadOptions::new()
+            .with_fresh(true)
+            .with_projection(FieldSelection::full()),
+        ReadOptions {
+            projection: Projection::Select(FieldSelection::full()),
+            fresh: true,
+        }
+    );
+}
+
+#[test]
+fn a_batch_read_keeps_its_keys_in_order_and_conditions_only_the_asked_key() {
+    let first = EntityKey::from(id("gts.cf.example.batch.thing.v1~"));
+    let second = EntityKey::from(Uuid::nil());
+    let validator = Validator::from_bytes(b"etag".to_vec());
+    let item = BatchGetItem::for_cache_read(
+        second.clone(),
+        Some(validator.clone()),
+        &Projection::Default.normalized(),
+    );
+    let request = BatchGetEntitiesRequest::new([BatchGetItem::new(first.clone()), item]);
+    assert_eq!(request.items[0].key, first);
+    assert_eq!(request.items[1].key, second);
+    assert_eq!(
+        request.items[0].if_none_match_for(&request.projection),
+        None
+    );
+    assert_eq!(
+        request.items[1].if_none_match_for(&request.projection),
+        Some(&validator)
+    );
+    let keyed = BatchGetEntitiesRequest::new([first.clone()].map(BatchGetItem::new))
+        .with_fresh(true)
+        .with_projection(FieldSelection::light());
+    assert_eq!(keyed.items, vec![BatchGetItem::from(first)]);
+    assert!(keyed.fresh);
+    assert_eq!(
+        keyed.projection,
+        Projection::Select(FieldSelection::light())
+    );
+}
+
+mod conditions {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::id;
+    use crate::models::{
+        BatchGetItem, Entity, EntityField, EntityKey, EntityKind, EntityLookup, FieldSelection,
+        LifecycleStatus, Projection, Validator,
+    };
+
+    const TYPE: &str = "gts.cf.test.pkg.thing.v1~";
+    const INSTANCE: &str = "gts.cf.test.pkg.thing.v1~cf.test.pkg.one.v1";
+
+    fn etag() -> Validator {
+        Validator::from_bytes(b"etag".to_vec())
+    }
+
+    /// A snapshot of `gts_id` read with only its content selected.
+    fn content_read(gts_id: &str, kind: EntityKind) -> Entity {
+        let gts_id = id(gts_id);
+        let gts_uuid = Uuid::from_u128(137);
+        Entity {
+            gts_id,
+            gts_uuid,
+            kind,
+            lifecycle_status: LifecycleStatus::Active,
+            ownership: crate::models::Ownership::Global,
+            origin: None,
+            content: Some(json!({ "n": 1 })),
+            resolved_schema: None,
+            effective_traits: None,
+            effective_traits_schema: None,
+            provenance: None,
+        }
+    }
+
+    fn select(fields: &[EntityField]) -> Projection {
+        Projection::Select(FieldSelection::with(fields))
+    }
+
+    fn found(entity: Entity) -> EntityLookup {
+        EntityLookup::Found {
+            entity: Box::new(entity),
+            etag: etag(),
+        }
+    }
+
+    #[test]
+    fn revalidation_uses_both_returned_keys_and_only_the_held_fields() {
+        let snapshot = content_read(TYPE, EntityKind::TypeSchema);
+        let keys = [
+            EntityKey::from(snapshot.gts_id.clone()),
+            EntityKey::from(snapshot.gts_uuid),
+        ];
+        let previous = found(snapshot);
+        for key in keys {
+            let item = BatchGetItem::new(key).revalidate(&previous);
+            assert_eq!(
+                item.if_none_match_for(&select(&[EntityField::Content])),
+                Some(&etag())
+            );
+            assert_eq!(
+                item.if_none_match_for(&FieldSelection::light().into()),
+                Some(&etag())
+            );
+            for wider in [
+                Projection::Default,
+                select(&[EntityField::Content, EntityField::ResolvedSchema]),
+                FieldSelection::full().into(),
+            ] {
+                assert_eq!(item.if_none_match_for(&wider), None, "{wider:?}");
+            }
+        }
+        for key in [EntityKey::from(id(INSTANCE)), EntityKey::from(Uuid::nil())] {
+            let item = BatchGetItem::new(key).revalidate(&previous);
+            assert_eq!(
+                item.if_none_match_for(&select(&[EntityField::Content])),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn an_instance_covers_fields_that_do_not_apply_to_its_kind() {
+        let item = BatchGetItem::new(id(INSTANCE))
+            .revalidate(&found(content_read(INSTANCE, EntityKind::Instance)));
+        let documents = select(&[
+            EntityField::Content,
+            EntityField::ResolvedSchema,
+            EntityField::EffectiveTraits,
+            EntityField::EffectiveTraitsSchema,
+            EntityField::Provenance,
+        ]);
+        assert_eq!(item.if_none_match_for(&documents), Some(&etag()));
+        assert_eq!(item.if_none_match_for(&Projection::Default), None);
+    }
+
+    #[test]
+    fn results_without_a_snapshot_clear_revalidation() {
+        let lookup = found(content_read(TYPE, EntityKind::TypeSchema));
+        let item = BatchGetItem::new(id(TYPE)).revalidate(&lookup);
+        let light = FieldSelection::light().into();
+        assert_eq!(item.if_none_match_for(&light), Some(&etag()));
+        for previous in [
+            EntityLookup::Unchanged { etag: etag() },
+            EntityLookup::NotFound,
+        ] {
+            assert_eq!(
+                item.clone().revalidate(&previous).if_none_match_for(&light),
+                None
+            );
+        }
     }
 }

@@ -195,6 +195,53 @@ async fn recording_and_clearing_are_both_conditional() {
     );
 }
 
+#[tokio::test]
+async fn a_set_and_a_clear_over_the_routes_each_evict_the_descendants_cached_value() {
+    // The eviction is the handler's own step after its transaction: a route
+    // that stored the change and skipped it would answer the same.
+    let h = RestHarness::new().await;
+    h.inner.declare("proxy", "cascading", json!(true)).await;
+    let (a, b, root) = (h.inner.tree.a, h.inner.tree.b, h.inner.tree.root);
+    let key = h.inner.key("proxy");
+    let uri = format!("{}?tenant={a}", permissions(&h, "proxy"));
+    let warm = || async {
+        h.inner
+            .resolve("proxy", crate::domain::resolution::ScopeTarget::Tenant(b))
+            .await
+            .expect("resolves");
+        assert!(
+            h.inner.cache.get(key.as_str(), b).is_some(),
+            "the descendant's value is cached before the change"
+        );
+    };
+
+    warm().await;
+    let answer = h
+        .send(
+            "PUT",
+            &uri,
+            Some(json!({ "access": "read_only" })),
+            Some("absent"),
+            root,
+        )
+        .await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(
+        h.inner.cache.get(key.as_str(), b).is_none(),
+        "the set evicted it"
+    );
+    let stored_tag = answer.etag.expect("the stored row's tag");
+
+    // Cached again, so the clear has something of its own to evict.
+    warm().await;
+    let answer = h.send("DELETE", &uri, None, Some(&stored_tag), root).await;
+    assert_eq!(answer.status, 200, "{}", answer.body);
+    assert!(
+        h.inner.cache.get(key.as_str(), b).is_none(),
+        "the clear evicted it"
+    );
+}
+
 // ── The strictest value on the chain ─────────────────────────────────────────
 
 #[tokio::test]
@@ -577,4 +624,180 @@ async fn a_retired_setting_refuses_a_restriction_change_with_410_and_keeps_its_r
     );
     let (body, _) = read(&h, "proxy", a, root).await;
     assert_eq!(body["stored"]["access"], json!("read_only"), "{body}");
+}
+
+/// A failed cross-gear lookup must abort before any restriction is changed.
+/// Both caller and target chains are needed even for a non-root administrator.
+#[tokio::test]
+async fn hierarchy_failure_leaves_set_and_clear_unchanged() {
+    let h = RestHarness::new().await;
+    h.inner.declare("proxy", "cascading", json!(true)).await;
+    let caller = h.inner.tree.a;
+    let target = h.inner.tree.b;
+    let uri = format!("{}?tenant={target}", permissions(&h, "proxy"));
+
+    h.inner.hierarchy.fail_next_chains(1);
+    let failed = h
+        .send(
+            "PUT",
+            &uri,
+            Some(json!({"access": "read_only"})),
+            Some("absent"),
+            caller,
+        )
+        .await;
+    assert_eq!(failed.status, 503, "{}", failed.body);
+    let (body, tag) = read(&h, "proxy", target, caller).await;
+    assert!(body.get("stored").is_none(), "{body}");
+    assert_eq!(tag, "\"absent\"");
+
+    let set = h
+        .send(
+            "PUT",
+            &uri,
+            Some(json!({"access": "read_only"})),
+            Some(&tag),
+            caller,
+        )
+        .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    let stored_tag = set.etag.expect("stored tag");
+    h.inner.hierarchy.fail_next_chains(1);
+    let failed = h
+        .send("DELETE", &uri, None, Some(&stored_tag), caller)
+        .await;
+    assert_eq!(failed.status, 503, "{}", failed.body);
+    let (body, unchanged_tag) = read(&h, "proxy", target, caller).await;
+    assert_eq!(unchanged_tag, stored_tag);
+    assert_eq!(body["effective"]["access"], "read_only");
+
+    let cleared = h
+        .send("DELETE", &uri, None, Some(&stored_tag), caller)
+        .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(cleared.body["effective"]["access"], "overridable");
+    assert!(cleared.body.get("stored").is_none());
+}
+
+/// Clearing removes the only stored identity in this response, so it must not
+/// consult the independent entitlement for disclosing that identity.
+#[tokio::test]
+async fn clearing_a_restriction_does_not_probe_pii_entitlement() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RecordingPdp {
+        pii_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl authz_resolver_sdk::AuthZResolverApi for RecordingPdp {
+        async fn evaluate(
+            &self,
+            _ctx: toolkit_security::PlatformSecurityContext,
+            request: authz_resolver_sdk::models::EvaluationRequest,
+        ) -> Result<
+            authz_resolver_sdk::models::EvaluationResponse,
+            toolkit::api::canonical_prelude::CanonicalError,
+        > {
+            if request.action.name == "read_unmasked" {
+                self.pii_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(authz_resolver_sdk::models::EvaluationResponse {
+                decision: true,
+                context: authz_resolver_sdk::models::EvaluationResponseContext::default(),
+            })
+        }
+
+        async fn evaluate_batch(
+            &self,
+            ctx: toolkit_security::PlatformSecurityContext,
+            req: authz_resolver_sdk::EvaluationBatchRequest,
+        ) -> Result<
+            authz_resolver_sdk::EvaluationBatchResponse,
+            toolkit::api::canonical_prelude::CanonicalError,
+        > {
+            authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+        }
+    }
+
+    let pdp = Arc::new(RecordingPdp {
+        pii_calls: AtomicUsize::new(0),
+    });
+    let h = RestHarness::with_pdp(pdp.clone()).await;
+    h.inner.declare("proxy", "cascading", json!(true)).await;
+    let uri = format!("{}?tenant={}", permissions(&h, "proxy"), h.inner.tree.a);
+    let set = h
+        .send(
+            "PUT",
+            &uri,
+            Some(json!({ "access": "read_only" })),
+            Some("absent"),
+            h.inner.tree.root,
+        )
+        .await;
+    assert_eq!(set.status, 200, "{}", set.body);
+    assert!(set.body.get("stored").is_some());
+    assert_eq!(pdp.pii_calls.swap(0, Ordering::Relaxed), 1);
+
+    let cleared = h
+        .send("DELETE", &uri, None, set.etag.as_deref(), h.inner.tree.root)
+        .await;
+    assert_eq!(cleared.status, 200, "{}", cleared.body);
+    assert_eq!(cleared.body["effective"]["access"], "overridable");
+    assert_eq!(cleared.etag.as_deref(), Some("\"absent\""));
+    assert!(cleared.body.get("stored").is_none(), "{}", cleared.body);
+    assert_eq!(
+        pdp.pii_calls.load(Ordering::Relaxed),
+        0,
+        "a cleared response has no stored setter to unmask"
+    );
+
+    let (read_back, tag) = read(&h, "proxy", h.inner.tree.a, h.inner.tree.root).await;
+    assert!(read_back.get("stored").is_none(), "{read_back}");
+    assert_eq!(tag, "\"absent\"");
+}
+
+// ── The key's mutation lock ──────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_restriction_change_takes_the_keys_lock_and_a_held_one_answers_503_with_nothing_stored() {
+    let h = RestHarness::new().await;
+    h.inner.declare("strict", "cascading", json!(false)).await;
+    let (root, a) = (h.inner.tree.root, h.inner.tree.a);
+    let key = h.inner.key("strict");
+    let (_, tag) = read(&h, "strict", a, root).await;
+
+    let owner = h.activation.locks.hold(key.as_str());
+    assert_eq!(restrict(&h, "strict", a, "hidden", &tag, root).await, 503);
+    let uri = format!("{}?tenant={a}", permissions(&h, "strict"));
+    let cleared = h.send("DELETE", &uri, None, Some(&tag), root).await;
+    assert_eq!(cleared.status, 503, "{}", cleared.body);
+    let (body, still) = read(&h, "strict", a, root).await;
+    assert!(
+        body["stored"].is_null() || body.get("stored").is_none(),
+        "{body}"
+    );
+    assert_eq!(still, tag, "nothing was stored");
+
+    crate::domain::activation::HeldKey::release(Box::new(owner)).await;
+    assert_eq!(restrict(&h, "strict", a, "hidden", &tag, root).await, 200);
+    assert!(
+        !h.activation.locks.is_held(key.as_str()),
+        "released before the answer"
+    );
+    assert_eq!(h.activation.locks.asks_for(key.as_str()), 3);
+}
+
+#[tokio::test]
+async fn a_refused_restriction_change_never_contends_for_the_lock() {
+    let h = RestHarness::new().await;
+    h.inner.declare("strict", "cascading", json!(false)).await;
+    let (a, c) = (h.inner.tree.a, h.inner.tree.c);
+    let key = h.inner.key("strict");
+    let (_, tag) = read(&h, "strict", a, a).await;
+
+    // `a` may not restrict a sibling branch.
+    assert_eq!(restrict(&h, "strict", c, "hidden", &tag, a).await, 403);
+    assert_eq!(h.activation.locks.asks_for(key.as_str()), 0);
 }

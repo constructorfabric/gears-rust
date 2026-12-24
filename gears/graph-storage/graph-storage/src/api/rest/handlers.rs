@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, RawQuery};
 use axum::http::HeaderMap;
 use axum::{Extension, Json};
 use graph_storage_sdk::models as m;
@@ -135,24 +135,28 @@ fn registration_options(
     })
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn register_types(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Json(request): Json<dto::GraphRegisterTypesRequest>,
 ) -> ApiResult<Json<Vec<dto::GraphRegisteredTypeDto>>> {
     let mut options = registration_options(request.options)?;
     options.migrations = migrations(request.migrations)?;
     let batch: Vec<m::TypeRegistration> = request.types.into_iter().map(Into::into).collect();
-    let registered = services.register_types_with(&ctx, batch, options).await?;
+    let registered = services
+        .register_types_with(target.call(&ctx), batch, options)
+        .await?;
     Ok(Json(registered.into_iter().map(Into::into).collect()))
 }
 
 /// The dry run: every verdict, no write.
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn type_compatibility(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Json(request): Json<dto::GraphRegisterTypesRequest>,
 ) -> ApiResult<Json<dto::GraphTypeCompatibilityDto>> {
     // Re-validation defaults *on* here and off on the write path: the whole
@@ -169,7 +173,7 @@ pub async fn type_compatibility(
     let plans = migrations(request.migrations)?;
     let batch: Vec<m::TypeRegistration> = request.types.into_iter().map(Into::into).collect();
     let items = services
-        .type_compatibility(&ctx, batch, revalidate, plans)
+        .type_compatibility(target.call(&ctx), batch, revalidate, plans)
         .await?;
     Ok(Json(dto::GraphTypeCompatibilityDto {
         items: items.into_iter().map(Into::into).collect(),
@@ -190,28 +194,56 @@ pub async fn readiness(
     Ok(Json(services.readiness().await.into()))
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn list_source_namespaces(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
 ) -> ApiResult<Json<dto::GraphSourceNamespaceListDto>> {
-    let items = services.list_source_namespaces(&ctx).await?;
+    let items = services.list_source_namespaces(target.call(&ctx)).await?;
     Ok(Json(dto::GraphSourceNamespaceListDto {
         items: items.into_iter().map(Into::into).collect(),
     }))
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn transfer_source_namespace(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Path(namespace): Path<String>,
     Json(request): Json<dto::GraphTransferNamespaceRequest>,
 ) -> ApiResult<Json<dto::GraphSourceNamespaceDto>> {
     let row = services
-        .transfer_source_namespace(&ctx, &namespace, &request.owner_principal)
+        .transfer_source_namespace(target.call(&ctx), &namespace, &request.owner_principal)
         .await?;
     Ok(Json(row.into()))
+}
+
+/// The tenant is the path's, never `?tenant=`: the route is about one named
+/// tenant, and the policy is asked about that one.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), tenant = %tenant))]
+pub async fn offboard_tenant(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Path(tenant): Path<uuid::Uuid>,
+    Json(request): Json<dto::GraphOffboardRequest>,
+) -> ApiResult<(http::StatusCode, Json<dto::GraphTenantOffboardingDto>)> {
+    let request = request
+        .try_into()
+        .map_err(|message: &str| crate::domain::error::DomainError::invalid(message))?;
+    let record = services.offboard_tenant(&ctx, tenant, request).await?;
+    Ok((http::StatusCode::ACCEPTED, Json(record.into())))
+}
+
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), tenant = %tenant))]
+pub async fn tenant_offboarding(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Path(tenant): Path<uuid::Uuid>,
+) -> ApiResult<Json<dto::GraphTenantOffboardingDto>> {
+    let record = services.tenant_offboarding(&ctx, tenant).await?;
+    Ok(Json(record.into()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,6 +258,10 @@ pub struct ListTypesParams {
     pub limit: Option<u32>,
     /// The `next_cursor` of a previous page, to continue it.
     pub cursor: Option<String>,
+    /// The target tenant (`?tenant=`, gears-rust #5623). Named here rather
+    /// than read by a second extractor: the catch-all below sees the whole
+    /// query string, so a parameter this struct does not name is refused.
+    pub tenant: Option<uuid::Uuid>,
     /// Anything else the caller sent. Collected so it can be refused: a
     /// parameter silently ignored is a filter the caller believes is applied,
     /// which is the failure mode the projection's `OData` binding exists to
@@ -234,7 +270,7 @@ pub struct ListTypesParams {
     pub rest: std::collections::BTreeMap<String, String>,
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?params.tenant))]
 pub async fn list_types(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
@@ -243,10 +279,13 @@ pub async fn list_types(
     if let Some(unknown) = params.rest.keys().next() {
         return Err(DomainError::invalid(format!(
             "`{unknown}` is not an accepted query option; the type catalog takes \
-             `kind`, `pattern`, `limit` and `cursor`"
+             `kind`, `pattern`, `limit`, `cursor` and `tenant`"
         ))
         .into());
     }
+    let target = dto::TargetTenantParam {
+        tenant: params.tenant,
+    };
     // Through the SDK, like every other closed enum on this surface: a match
     // written out here is one a maintainer can give a default arm, and the
     // spelling would be free to drift from the encoder that produced it.
@@ -260,7 +299,7 @@ pub async fn list_types(
         })?;
     let page = services
         .list_types(
-            &ctx,
+            target.call(&ctx),
             m::TypeQuery {
                 kind,
                 pattern: params.pattern,
@@ -276,20 +315,22 @@ pub async fn list_types(
     }))
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn get_type(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Path(type_id): Path<String>,
 ) -> ApiResult<Json<dto::GraphTypeDto>> {
-    let record = services.get_type(&ctx, &type_id).await?;
+    let record = services.get_type(target.call(&ctx), &type_id).await?;
     Ok(Json(record.into()))
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn ingest(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     headers: HeaderMap,
     Json(request): Json<dto::GraphIngestRequest>,
 ) -> ApiResult<Json<dto::GraphIngestResultDto>> {
@@ -305,7 +346,7 @@ pub async fn ingest(
         replace_scope: request.replace_scope.map(Into::into),
         idempotency_key: key,
     };
-    let outcome = services.ingest(&ctx, ingest).await?;
+    let outcome = services.ingest(target.call(&ctx), ingest).await?;
     Ok(Json(outcome.into()))
 }
 
@@ -314,15 +355,16 @@ pub struct GetNodeParams {
     pub adjacency_limit: Option<u32>,
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn get_node(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Path(node_key): Path<String>,
     Query(params): Query<GetNodeParams>,
 ) -> ApiResult<Json<dto::GraphNodeDto>> {
     let view = services
-        .get_node(&ctx, &node_key, params.adjacency_limit)
+        .get_node(target.call(&ctx), &node_key, params.adjacency_limit)
         .await?;
     Ok(Json(view.into()))
 }
@@ -332,14 +374,76 @@ pub async fn get_node(
 /// The envelope on the answer is the point of the surface: `fr-audit-envelope`
 /// asks for it on every returned node *and* edge, and until this existed no
 /// read path returned an edge as anything but a topology reference.
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn get_edge(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Path(edge_key): Path<String>,
 ) -> ApiResult<Json<dto::GraphEdgeDto>> {
-    let view = services.get_edge(&ctx, &edge_key).await?;
+    let view = services.get_edge(target.call(&ctx), &edge_key).await?;
     Ok(Json(view.into()))
+}
+
+/// The query of `GET /nodes/{node_key}/edges`. Decoded with
+/// `serde_html_form` rather than the axum extractor, because
+/// `edge_type_pattern` and `discriminator` repeat and `serde_urlencoded`
+/// cannot collect a repeated key; unknown keys are refused rather than
+/// ignored, as on the type catalog.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListNodeEdgesParams {
+    pub direction: Option<String>,
+    #[serde(default)]
+    pub edge_type_pattern: Vec<String>,
+    #[serde(default)]
+    pub discriminator: Vec<String>,
+    pub limit: Option<u32>,
+    pub cursor: Option<String>,
+    pub tenant: Option<uuid::Uuid>,
+}
+
+/// One page of a node's edges, payloads and envelopes included: the full
+/// edge set of a hub whose node read stops at `node_read_max_adjacency`.
+#[tracing::instrument(
+    skip_all,
+    fields(user.id = %ctx.subject_id(), target_tenant = tracing::field::Empty)
+)]
+pub async fn list_node_edges(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Path(node_key): Path<String>,
+    RawQuery(query): RawQuery,
+) -> ApiResult<Json<dto::GraphEdgeListDto>> {
+    let params: ListNodeEdgesParams =
+        serde_html_form::from_str(query.as_deref().unwrap_or_default()).map_err(|error| {
+            DomainError::invalid(format!(
+                "{error}; the edge listing takes `direction`, `edge_type_pattern`, \
+                 `discriminator`, `limit`, `cursor` and `tenant`"
+            ))
+        })?;
+    tracing::Span::current().record("target_tenant", tracing::field::debug(&params.tenant));
+    let target = dto::TargetTenantParam {
+        tenant: params.tenant,
+    };
+    let page = services
+        .list_node_edges(
+            target.call(&ctx),
+            m::NodeEdgesRequest {
+                node_key,
+                direction: parse_direction(params.direction.as_deref())?,
+                edge_type_patterns: params.edge_type_pattern,
+                discriminators: params.discriminator,
+                limit: params.limit,
+                cursor: params.cursor,
+            },
+        )
+        .await?;
+    Ok(Json(dto::GraphEdgeListDto {
+        items: page.items.into_iter().map(Into::into).collect(),
+        next_cursor: page.next_cursor,
+        revision: page.revision.into(),
+    }))
 }
 
 /// Tabular projection.
@@ -348,19 +452,38 @@ pub async fn get_edge(
 /// five accepted system query options — `cursor` included, as the documented
 /// alias for `$skiptoken` — and refuses anything else, so an option a client
 /// believes is applied can never be quietly dropped.
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn project_nodes(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Query(params): Query<ProjectionTypeParams>,
     OData(query): OData,
 ) -> ApiResult<Json<toolkit_odata::Page<dto::GraphNodeRowDto>>> {
-    let patterns: Vec<String> = params
-        .type_pattern
-        .map(|raw| raw.split(',').map(|p| p.trim().to_owned()).collect())
-        .unwrap_or_default();
-    let page = services.project_nodes(&ctx, &patterns, query).await?;
+    let patterns = params.patterns();
+    let page = services
+        .project_nodes(target.call(&ctx), &patterns, query)
+        .await?;
     Ok(Json(page.map_items(dto::GraphNodeRowDto::from)))
+}
+
+/// How many nodes the projection lists for the same `type_pattern` and
+/// `$filter`. The same `OData` extractor binds the query, so a `$filter` means
+/// here what it means on the listing; the options a count has no use for are
+/// refused by the service.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn count_nodes(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Query(params): Query<ProjectionTypeParams>,
+    OData(query): OData,
+) -> ApiResult<Json<dto::GraphNodeCountDto>> {
+    let patterns = params.patterns();
+    let count = services
+        .count_nodes(target.call(&ctx), &patterns, query)
+        .await?;
+    Ok(Json(count.into()))
 }
 
 /// The type narrowing of a projection.
@@ -374,30 +497,130 @@ pub struct ProjectionTypeParams {
     pub type_pattern: Option<String>,
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+impl ProjectionTypeParams {
+    /// The patterns, split on commas and trimmed. The one reading of the
+    /// parameter for the listing and its count, which must narrow alike.
+    #[must_use]
+    pub fn patterns(&self) -> Vec<String> {
+        self.type_pattern
+            .as_deref()
+            .map(|raw| raw.split(',').map(|p| p.trim().to_owned()).collect())
+            .unwrap_or_default()
+    }
+}
+
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn delete_node(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Query(params): Query<DeleteNodeParams>,
     Path(node_key): Path<String>,
-) -> ApiResult<Json<dto::GraphDeleteResultDto>> {
-    let outcome = services.delete_node(&ctx, &node_key).await?;
-    Ok(Json(outcome.into()))
+) -> ApiResult<axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    match params.mode()? {
+        DeleteMode::Soft => {
+            // A purge precondition on a soft delete would be ignored, and a
+            // caller that sent `expected_created_at` to make sure it removes
+            // one node would be told it succeeded against whichever node
+            // holds the key. Refused rather than dropped.
+            if params.only_tombstoned || params.expected_created_at.is_some() {
+                return Err(DomainError::invalid(
+                    "`only_tombstoned` and `expected_created_at` need `mode=purge`; a soft \
+                     delete takes neither",
+                )
+                .into());
+            }
+            let outcome = services.delete_node(target.call(&ctx), &node_key).await?;
+            Ok(Json(dto::GraphDeleteResultDto::from(outcome)).into_response())
+        }
+        // `204` whether or not a node was stored under the key: a purge is
+        // idempotent, so a caller retrying after an unknown outcome gets the
+        // answer it got the first time (gears-rust #5194).
+        DeleteMode::Purge => {
+            let expected_created_at = params
+                .expected_created_at
+                .as_deref()
+                .map(|text| {
+                    time::OffsetDateTime::parse(
+                        text,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .map_err(|error| {
+                        DomainError::invalid(format!(
+                            "expected_created_at `{text}` is not an RFC 3339 timestamp: {error}"
+                        ))
+                    })
+                })
+                .transpose()?;
+            let options = graph_storage_sdk::models::PurgeOptions {
+                only_tombstoned: params.only_tombstoned,
+                expected_created_at,
+            };
+            services
+                .purge_node(target.call(&ctx), &node_key, options)
+                .await?;
+            Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+        }
+    }
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+/// What `DELETE /nodes/{node_key}` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteMode {
+    /// Tombstone the node and its incident edges (the default).
+    Soft,
+    /// Remove the node and every incident edge for good.
+    Purge,
+}
+
+impl DeleteNodeParams {
+    /// The mode named, parsed here rather than by serde so an unknown one is
+    /// refused with the problem document every other refusal of this surface
+    /// uses, not the extractor's plain-text rejection.
+    fn mode(&self) -> Result<DeleteMode, DomainError> {
+        match self.mode.as_deref() {
+            None | Some("soft") => Ok(DeleteMode::Soft),
+            Some("purge") => Ok(DeleteMode::Purge),
+            Some(other) => Err(DomainError::invalid(format!(
+                "mode `{other}`; expected soft or purge"
+            ))),
+        }
+    }
+}
+
+/// `?mode=` on `DELETE /nodes/{node_key}`: `soft` (the default) tombstones,
+/// `purge` removes for good.
+#[derive(Debug, Deserialize)]
+pub struct DeleteNodeParams {
+    pub mode: Option<String>,
+    /// With `mode=purge`: purge only a node already soft-deleted, and answer
+    /// `409` for a live one -- the retry-safe form where a key can be written
+    /// again (`PurgeOptions::only_tombstoned`).
+    #[serde(default)]
+    pub only_tombstoned: bool,
+    /// With `mode=purge`: purge only the node created at this RFC 3339
+    /// instant -- its envelope's `created_at` -- and answer `409` for any
+    /// other (`PurgeOptions::expected_created_at`).
+    pub expected_created_at: Option<String>,
+}
+
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn delete_edge(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Path(edge_key): Path<String>,
 ) -> ApiResult<Json<dto::GraphDeleteResultDto>> {
-    let outcome = services.delete_edge(&ctx, &edge_key).await?;
+    let outcome = services.delete_edge(target.call(&ctx), &edge_key).await?;
     Ok(Json(outcome.into()))
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn search(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Json(request): Json<dto::GraphSearchRequest>,
 ) -> ApiResult<Json<dto::GraphSearchResponseDto>> {
     // The SDK owns both directions of this spelling, so a hand-rolled match
@@ -408,7 +631,7 @@ pub async fn search(
     let arm_limit = request.arm_limit.unwrap_or(20);
     let response = services
         .search(
-            &ctx,
+            target.call(&ctx),
             m::SearchRequest {
                 mode,
                 query: request.query,
@@ -421,52 +644,90 @@ pub async fn search(
     Ok(Json(response.into()))
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+/// The SDK owns both directions of this spelling, as for the search mode.
+fn parse_direction(raw: Option<&str>) -> Result<Option<m::Direction>, DomainError> {
+    raw.map(|raw| {
+        raw.parse::<m::Direction>().map_err(|unknown| {
+            DomainError::invalid(format!("{unknown}; expected outgoing, incoming or either"))
+        })
+    })
+    .transpose()
+}
+
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn traverse(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Json(request): Json<dto::GraphTraverseRequest>,
 ) -> ApiResult<Json<dto::GraphTraversalResponseDto>> {
     let response = services
         .traverse(
-            &ctx,
+            target.call(&ctx),
             m::TraverseRequest {
                 seeds: request.seeds,
                 depth: request.depth,
                 edge_type_patterns: request.edge_type_patterns,
                 node_type_patterns: request.node_type_patterns,
                 max_nodes: request.max_nodes,
+                direction: parse_direction(request.direction.as_deref())?,
+                edge_discriminators: request.edge_discriminators,
+                include_edge_payload: request.include_edge_payload,
             },
         )
         .await?;
     Ok(Json(response.into()))
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn neighborhood(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
     Json(request): Json<dto::GraphNeighborhoodRequest>,
 ) -> ApiResult<Json<dto::GraphTraversalResponseDto>> {
     let response = services
         .neighborhood(
-            &ctx,
+            target.call(&ctx),
             m::NeighborhoodRequest {
                 root: request.root,
                 depth: request.depth,
                 node_budget: request.node_budget,
                 include_phantoms: request.include_phantoms,
+                direction: parse_direction(request.direction.as_deref())?,
+                include_edge_payload: request.include_edge_payload,
             },
         )
         .await?;
     Ok(Json(response.into()))
 }
 
-#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id()))]
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
 pub async fn revision(
     Extension(ctx): Extension<SecurityContext>,
     Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
 ) -> ApiResult<Json<dto::GraphRevisionDto>> {
-    let revision = services.revision(&ctx).await?;
+    let revision = services.revision(target.call(&ctx)).await?;
     Ok(Json(revision.into()))
+}
+
+#[cfg(test)]
+mod projection_type_params_tests {
+    use super::ProjectionTypeParams;
+
+    #[test]
+    fn patterns_are_split_on_commas_and_trimmed() {
+        // The split does not read the patterns, so plain words stand in for
+        // GTS identifiers, which the architecture lints keep out of literals.
+        let params = ProjectionTypeParams {
+            type_pattern: Some("first , second".to_owned()),
+        };
+        assert_eq!(params.patterns(), ["first", "second"]);
+        assert!(
+            ProjectionTypeParams { type_pattern: None }
+                .patterns()
+                .is_empty()
+        );
+    }
 }

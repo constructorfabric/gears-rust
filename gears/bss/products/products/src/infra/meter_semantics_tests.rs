@@ -3,11 +3,11 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 use super::{METER_POLICY_MISMATCH, METER_VERSION_UNKNOWN, ProductsMeterSemantics};
 use crate::api::rest::ApiState;
-use crate::domain::derived::{NewDerivedType, NewDerivedVersion};
 use crate::infra::storage::repo::derived_usage_type_repo as store;
 use crate::test_support::{
-    TestDsn, authed_ctx, counting_flat_in_enforcer, denying_enforcer, drop_table, flat_in_enforcer,
-    problem_code, resolved_usage_types, rest_app_on_db, test_db,
+    NoConfig, RAM_REF, TestDsn, UnreachablePdp, authed_ctx, cloudlet, counting_flat_in_enforcer,
+    denying_enforcer, drop_table, flat_in_enforcer, migrated_gear_db, problem_code,
+    resolved_usage_types, rest_app_on_db, seed_derived, stored_digest, test_db,
 };
 use async_trait::async_trait;
 use authz_resolver_sdk::constraints::{Constraint, InPredicate, Predicate};
@@ -27,8 +27,6 @@ use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties}
 use uuid::Uuid;
 
 const CLOUDLET_UNIT: &str = "cloudlet\u{b7}hour";
-const RAM_REF: &str = "gts.cf.core.uc.usage_record.v1~cf.test.usage.ram_mb.v1";
-const CPU_REF: &str = "gts.cf.core.uc.usage_record.v1~cf.test.usage.cpu_mhz.v1";
 
 /// A permitting PDP whose compiled scope is `In(tenants)` over the owner tenant: one tenant is the flat-`In` shape a
 /// tenant's grant compiles to, several the shape of a grant over a parent and its children.
@@ -55,40 +53,14 @@ impl AuthZResolverApi for Spanning {
             },
         })
     }
-}
 
-/// A PDP that cannot be reached.
-struct Unreachable;
-#[async_trait]
-impl AuthZResolverApi for Unreachable {
-    async fn evaluate(
+    async fn evaluate_batch(
         &self,
-        _ctx: PlatformSecurityContext,
-        _req: EvaluationRequest,
-    ) -> Result<EvaluationResponse, CanonicalError> {
-        Err(CanonicalError::service_unavailable().create())
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
-}
-
-/// A stored digest that no declaration hashes to: an answer that recomputed the digest would differ from it.
-fn stored_digest(fill: char) -> String {
-    std::iter::repeat_n(fill, 64).collect()
-}
-
-/// The cloudlet of decision 1 on the wire, selling `unit`.
-fn cloudlet(unit: &str) -> Value {
-    let share = |name: &str, divisor: &str| json!({"op":"ceil","arg":{"op":"div_const","arg":{"op":"input","name":name},"divisor":divisor}});
-    json!({
-        "output_unit": unit,
-        "granularity": "hour",
-        "inputs": [
-            {"name":"ram_mb","usage_type_ref":RAM_REF,"granule_fold":"peak","unit":"MB"},
-            {"name":"cpu_mhz","usage_type_ref":CPU_REF,"granule_fold":"peak","unit":"MHz"}
-        ],
-        "formula": {"op":"max","args":[share("ram_mb","128"), share("cpu_mhz","400")]},
-        "output_scale": 0,
-        "output_round": "half_even"
-    })
 }
 
 /// `products.derived/<code>@<n>` with version `<n>`, as pricing names it.
@@ -135,44 +107,6 @@ fn problem(error: CanonicalError) -> Value {
     serde_json::to_value(toolkit::api::canonical_prelude::Problem::from(error)).unwrap()
 }
 
-/// Seed `code` of `tenant` through the repository, one version per `(declaration, stored digest)`.
-async fn seed(dsn: &str, tenant: Uuid, code: &str, versions: &[(Value, String)]) {
-    let (db, _) = crate::test_support::repo_connection(dsn, tenant).await;
-    let conn = db.conn().unwrap();
-    let scope = AccessScope::for_tenant(tenant);
-    let now = time::OffsetDateTime::now_utc();
-    let t = store::create_type(
-        &conn,
-        &scope,
-        tenant,
-        NewDerivedType {
-            code: code.to_owned(),
-            name: format!("{code} name"),
-        },
-        Uuid::from_u128(7),
-        now,
-    )
-    .await
-    .unwrap();
-    for (n, (declaration, digest)) in (1..).zip(versions) {
-        store::insert_version(
-            &conn,
-            &scope,
-            tenant,
-            NewDerivedVersion {
-                type_id: t.id,
-                version: n,
-                declaration_json: declaration.clone(),
-                digest: digest.clone(),
-                created_by: Uuid::from_u128(7),
-                created_at: now,
-            },
-        )
-        .await
-        .unwrap();
-    }
-}
-
 fn no_routes(_: Arc<ApiState>, _: &dyn toolkit::api::OpenApiRegistry) -> axum::Router {
     axum::Router::new()
 }
@@ -193,7 +127,7 @@ impl F {
         let tenant = Uuid::new_v4();
         let (app, state) =
             rest_app_on_db(tenant, no_routes, resolved_usage_types(), "test", db).await;
-        seed(
+        seed_derived(
             &dsn,
             tenant,
             "cloudlets",
@@ -311,7 +245,7 @@ async fn a_version_off_the_id_is_a_policy_mismatch() {
 #[tokio::test]
 async fn an_unknown_code_version_or_tenant_is_one_answer() {
     let f = F::new().await;
-    seed(
+    seed_derived(
         &f.dsn,
         Uuid::new_v4(),
         "foreign",
@@ -352,7 +286,7 @@ async fn an_unknown_code_version_or_tenant_is_one_answer() {
 #[tokio::test]
 async fn a_store_failure_is_503_and_a_corrupt_row_500() {
     let f = F::new().await;
-    seed(
+    seed_derived(
         &f.dsn,
         f.tenant,
         "corrupt",
@@ -410,7 +344,7 @@ async fn a_denied_sku_read_is_403_and_an_unreachable_pdp_503() {
         .unwrap_err();
     assert_eq!(denied.status_code(), 403, "{denied:?}");
     let unreachable = f
-        .provider(PolicyEnforcer::new(Arc::new(Unreachable)))
+        .provider(PolicyEnforcer::new(Arc::new(UnreachablePdp)))
         .resolve(&f.ctx, meter("cloudlets", 1))
         .await
         .unwrap_err();
@@ -423,14 +357,14 @@ async fn a_denied_sku_read_is_403_and_an_unreachable_pdp_503() {
 async fn the_callers_tenant_is_pinned() {
     let f = F::new().await;
     let other = Uuid::new_v4();
-    seed(
+    seed_derived(
         &f.dsn,
         other,
         "foreign",
         &[(cloudlet(CLOUDLET_UNIT), stored_digest('c'))],
     )
     .await;
-    seed(
+    seed_derived(
         &f.dsn,
         other,
         "cloudlets",
@@ -491,6 +425,14 @@ impl AuthZResolverApi for ResourceOnly {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// A constraint with no `owner_tenant_id` reads nothing: `tenant_only` is deny-all, so naming the derived type's id
@@ -519,128 +461,19 @@ async fn a_constraint_with_no_owner_tenant_reads_nothing() {
     assert_eq!(refusal(error), (400, METER_VERSION_UNKNOWN.to_owned()));
 }
 
-/// The `TypesRegistryClient` the gear's init registers its authz labels with; nothing else is asked of it.
-struct Accepting;
-#[async_trait]
-impl types_registry_sdk::TypesRegistryClient for Accepting {
-    async fn register(
-        &self,
-        _entities: Vec<Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, CanonicalError> {
-        Ok(Vec::new())
-    }
-    async fn register_type_schemas(
-        &self,
-        _type_schemas: Vec<Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schema(
-        &self,
-        _type_id: &str,
-    ) -> Result<types_registry_sdk::GtsTypeSchema, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schema_by_uuid(
-        &self,
-        _type_uuid: Uuid,
-    ) -> Result<types_registry_sdk::GtsTypeSchema, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_type_schemas(
-        &self,
-        _type_ids: Vec<String>,
-    ) -> std::collections::HashMap<String, Result<types_registry_sdk::GtsTypeSchema, CanonicalError>>
-    {
-        std::collections::HashMap::new()
-    }
-    async fn get_type_schemas_by_uuid(
-        &self,
-        _type_uuids: Vec<Uuid>,
-    ) -> std::collections::HashMap<Uuid, Result<types_registry_sdk::GtsTypeSchema, CanonicalError>>
-    {
-        std::collections::HashMap::new()
-    }
-    async fn list_type_schemas(
-        &self,
-        _query: types_registry_sdk::TypeSchemaQuery,
-    ) -> Result<Vec<types_registry_sdk::GtsTypeSchema>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn register_instances(
-        &self,
-        _instances: Vec<Value>,
-    ) -> Result<Vec<types_registry_sdk::RegisterResult>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instance(
-        &self,
-        _id: &str,
-    ) -> Result<types_registry_sdk::GtsInstance, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instance_by_uuid(
-        &self,
-        _uuid: Uuid,
-    ) -> Result<types_registry_sdk::GtsInstance, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-    async fn get_instances(
-        &self,
-        _ids: Vec<String>,
-    ) -> std::collections::HashMap<String, Result<types_registry_sdk::GtsInstance, CanonicalError>>
-    {
-        std::collections::HashMap::new()
-    }
-    async fn get_instances_by_uuid(
-        &self,
-        _uuids: Vec<Uuid>,
-    ) -> std::collections::HashMap<Uuid, Result<types_registry_sdk::GtsInstance, CanonicalError>>
-    {
-        std::collections::HashMap::new()
-    }
-    async fn list_instances(
-        &self,
-        _query: types_registry_sdk::InstanceQuery,
-    ) -> Result<Vec<types_registry_sdk::GtsInstance>, CanonicalError> {
-        Err(CanonicalError::internal("unexpected registry call").create())
-    }
-}
-
 /// Decision 6: after the gear's own init, the hub's one `dyn UsageMeterSemanticsV1` is Products' dispatcher over the
 /// gear's database: it answers a derived meter of that database from its store, and a raw meter as an absent provider
 /// would. Before the init nothing answers.
 #[tokio::test]
 async fn the_hubs_meter_semantics_is_products_dispatcher_after_the_gears_init() {
     use toolkit::Gear;
-    use toolkit::contracts::DatabaseCapability;
-    struct NoConfig;
-    impl toolkit::config::ConfigProvider for NoConfig {
-        fn get_gear_config(&self, _gear: &str) -> Option<&Value> {
-            None
-        }
-    }
     let gear = crate::gear::BssProductsGear::default();
-    let dsn = TestDsn::new("products-meter-init-");
-    let db = toolkit_db::connect_db(
-        &dsn,
-        toolkit_db::ConnectOpts {
-            max_conns: Some(4),
-            min_conns: Some(1),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations())
-        .await
-        .unwrap();
+    let (dsn, db) = migrated_gear_db("products-meter-init-").await;
     let tenant = Uuid::new_v4();
     let hub = Arc::new(toolkit::ClientHub::new());
     hub.register::<dyn AuthZResolverApi>(Arc::new(Spanning {
         tenants: vec![tenant],
     }));
-    hub.register::<dyn types_registry_sdk::TypesRegistryClient>(Arc::new(Accepting));
     assert!(hub.get::<dyn UsageMeterSemanticsV1>().is_err());
     let ctx = toolkit::GearCtx::new(
         "bss-products",
@@ -650,8 +483,29 @@ async fn the_hubs_meter_semantics_is_products_dispatcher_after_the_gears_init() 
         tokio_util::sync::CancellationToken::new(),
     )
     .with_db(toolkit_db::DBProvider::new(db));
+    // Without the admitted manifest init refuses before it provides anything.
+    let refused = crate::gear::BssProductsGear::default()
+        .init(&ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("GTS declarations must be admitted before init"),
+        "{refused:#}"
+    );
+    assert!(
+        hub.get::<dyn bss_pricing_sdk::product_catalog::ProductCatalogClientV1>()
+            .is_err()
+    );
+    assert!(hub.get::<dyn UsageMeterSemanticsV1>().is_err());
+    let ctx = ctx
+        // The manifest the runtime would have published, and admitted, before `init`.
+        .with_gts_publication_manifest_for_test(Arc::new(
+            toolkit::gts_publication::GtsPublicationCapability::descriptor(&gear)
+                .build_gts_manifest(&NoConfig)
+                .unwrap(),
+        ));
     gear.init(&ctx).await.unwrap();
-    seed(
+    seed_derived(
         &dsn,
         tenant,
         "cloudlets",

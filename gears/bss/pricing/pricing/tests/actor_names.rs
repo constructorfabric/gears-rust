@@ -6,6 +6,7 @@
     reason = "a test's fixtures and reads fail the test where they fail"
 )]
 mod plan_support;
+use bss_pricing::infra::reference_work::Clock;
 use bss_pricing::infra::storage::{entity::plan_item, repo::plan_item_repo};
 use bss_products_sdk::{PRICING_SYSTEM_ACTOR, models::SkuType};
 use bss_rest::actor_names::{ActorDirectory, IdpUser, ListUsersQuery, queried_ids};
@@ -68,6 +69,13 @@ impl People {
     }
 }
 
+struct FixedClock(time::OffsetDateTime);
+impl Clock for FixedClock {
+    fn now(&self) -> time::OffsetDateTime {
+        self.0
+    }
+}
+
 /// Everything the reads show, written by the author `f.ctx` (Ann) and voted on by Rob.
 struct World {
     f: Fixture,
@@ -85,18 +93,23 @@ struct World {
 async fn world() -> World {
     let catalog = Arc::new(Catalog::default());
     let people = Arc::new(People::default());
-    let fixture = Fixture::with_directory(catalog.clone(), people.clone()).await;
+    // The doors judge a price's window against their clock's date. Pinned at the start, a run that
+    // crosses midnight UTC drafts and applies the price on one day, as it reads it.
+    let now = time::OffsetDateTime::now_utc();
+    let today = now.date();
+    let fixture =
+        Fixture::with_directory_at(catalog.clone(), people.clone(), Arc::new(FixedClock(now)))
+            .await;
     let rob = fixture.user();
     people.know(fixture.ctx.subject_id(), "Ann Author");
     people.know(rob.subject_id(), "Rob Reviewer");
-    settings_by_ann(&fixture).await;
     let eur = book(&fixture, "names").await;
     let (made, revision) = plan(&fixture, "names", eur).await;
     let sku = catalog.sku(SkuType::Usage);
     let priced = entry(&fixture, eur, sku, "usage", None).await;
     let ann_item = item(&fixture, revision, sku, Some(priced), "paid").await;
     system_item(&fixture, &catalog, eur, &ann_item).await;
-    let unit = approved_price(&fixture, &rob, priced).await;
+    let unit = approved_price(&fixture, &rob, priced, today).await;
     World {
         f: fixture,
         people,
@@ -109,24 +122,6 @@ async fn world() -> World {
         sku,
         unit,
     }
-}
-
-/// The settings, written by Ann.
-async fn settings_by_ann(fixture: &Fixture) {
-    let (status, read, tag) = fixture
-        .call("GET", "/settings", json!({}), None, None)
-        .await;
-    assert_eq!(status, 200, "{read}");
-    let (status, written, _) = fixture
-        .call(
-            "PUT",
-            "/settings",
-            json!({"default_timing":"arrears","invoice_line_templates":{},"currencies":[]}),
-            Some(&tag),
-            None,
-        )
-        .await;
-    assert_eq!(status, 200, "{written}");
 }
 
 /// A second item of `like`'s revision, on its own entry, made by pricing's system actor.
@@ -142,9 +137,14 @@ async fn system_item(fixture: &Fixture, catalog: &Catalog, book: Uuid, like: &pl
         .unwrap();
 }
 
-/// A price on `priced` drafted and submitted by Ann and approved by Rob, then a second draft by
-/// Ann: the unit's id.
-async fn approved_price(fixture: &Fixture, rob: &SecurityContext, priced: Uuid) -> String {
+/// A price on `priced` from `today` drafted and submitted by Ann and approved by Rob, then a
+/// second draft by Ann: the unit's id.
+async fn approved_price(
+    fixture: &Fixture,
+    rob: &SecurityContext,
+    priced: Uuid,
+    today: time::Date,
+) -> String {
     let (_, _, tag) = fixture
         .call("GET", "/approval-policy", json!({}), None, None)
         .await;
@@ -158,7 +158,6 @@ async fn approved_price(fixture: &Fixture, rob: &SecurityContext, priced: Uuid) 
         )
         .await;
     assert_eq!(status, 200, "{policy}");
-    let today = time::OffsetDateTime::now_utc().date();
     let drafted = draft(fixture, priced, today, "price").await;
     // A write answer carries no name: no write answer names anyone (D-519).
     named(&drafted["items"][0], "created_by", None);
@@ -247,8 +246,6 @@ fn of_entry(items: &Value, entry: Uuid) -> &Value {
 /// Every read the world's actors show, with the name each `*_name` is expected to carry: Ann's,
 /// Rob's and the system actor's labels, or null for all of them.
 async fn every_read(w: &World, ann: Option<&str>, rob: Option<&str>, system: Option<&str>) {
-    let settings = w.read("/settings", true).await;
-    named(&settings, "updated_by", ann);
     plan_reads(w, ann, system).await;
     let card = w.read(&format!("/approval-units/{}", w.unit), true).await;
     named(&card, "submitted_by", ann);
@@ -521,25 +518,4 @@ async fn an_unregistered_account_management_reads_null_names() {
         .await;
     assert_eq!(s, 200, "{b}");
     named(&b, "created_by", None);
-}
-
-#[tokio::test]
-async fn a_settings_read_stays_a_put_body_and_its_name_is_never_written() {
-    let w = world().await;
-    let (s, mut body, tag) = w.f.call("GET", "/settings", json!({}), None, None).await;
-    assert_eq!(s, 200, "{body}");
-    named(&body, "updated_by", Some("Ann Author"));
-    // D-438: a read is a PUT body without these three; the name is accepted and ignored.
-    for field in ["version", "updated_at", "updated_by"] {
-        body.as_object_mut().unwrap().remove(field);
-    }
-    body["updated_by_name"] = json!("Mallory");
-    let (s, b, _) =
-        w.f.call_as(&w.rob, "PUT", "/settings", body, Some(&tag), None)
-            .await;
-    assert_eq!(s, 200, "{b}");
-    named(&b, "updated_by", None);
-    let after = w.read("/settings", true).await;
-    assert_eq!(after["updated_by"], json!(w.rob.subject_id()));
-    named(&after, "updated_by", Some("Rob Reviewer"));
 }

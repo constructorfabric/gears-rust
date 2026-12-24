@@ -1,11 +1,96 @@
 ---
-status: proposed
+status: accepted
 date: 2026-06-02
 ---
 
 # Extend Projection Traits to Generate Server Routes and Enforce Base-Projection Parity
 
+> **Implementation:** `libs/toolkit-contract-macros/src/rest_contract.rs` (`generate_server_registration`, `generate_full_coverage_check`) and `projection.rs` (`build_delegation_body`); remaining gaps are listed in [Implementation status](#implementation-status-poc).
+
 **ID**: `cpt-cf-binding-adr-projection-server-gen`
+
+## Proposed extension for #6467
+
+The accepted rules below describe the separate projection API. For new REST
+contracts we propose the following rules.
+
+1. **Authoring.** Keep a standalone projection or write the signature once
+   with optional `rest(...)` on `#[toolkit::contract]`. The macro removes REST
+   attributes from the base and emits the same two layers. This revisits the
+   source syntax discussed in [ADR-0005](0005-cpt-cf-binding-adr-single-trait-unified.md).
+   Adding inline HTTP metadata edits the SDK source. Authors who need an
+   independently maintained projection can continue to use separate files.
+2. **Server ownership.** One registrar owns the entire REST projection.
+   Generated is the default. With `server = manual` the gear owns all handlers
+   and OpenAPI registration. Both modes retain the HTTP binding and generated
+   client. A gear can expose multiple contracts with different modes.
+3. **Mounting routes.** Add `expose = [rest]` to `#[toolkit::provides]` to
+   have the host call the projection's registrar. A registrar adds routes and
+   their OpenAPI operations to the host. ToolKit generates it for a generated
+   server. For a custom server the provider supplies it for the whole
+   projection. Automatic mounting changes neither handler ownership nor the
+   generated clients. It introduces no per-method hooks.
+   Without `expose`, existing manual registration stays in effect.
+   `transports = [local, rest]` alone never publishes an endpoint.
+
+See [Resource Group provider example](../DESIGN.md#resource-group-provider-example)
+for a gear that combines the two modes on one listener.
+
+Keep existing per-method `#[server_manual]` users on the legacy path during
+migration. Reject mixed ownership in the new form. Unsupported generated
+methods fail compilation. A per-operation callback API would add a second
+handler interface and still leave authors responsible for response semantics.
+Splitting a published trait just to gain generation can also break external
+implementations. Prefer a custom registrar in that case.
+
+See the [SDK example](0004-cpt-cf-binding-adr-consumer-wiring.md#one-invoice-contract-from-sdk-to-provider)
+and [registration and compatibility rules](../DESIGN.md#contract-authoring-and-publication).
+The extension changes REST authoring and registration. The accepted gRPC
+decision and existing standalone syntax remain in force.
+
+### OData compatibility in the proposal
+
+**Decide per operation which queries the service supports.** Preserve the
+published parameters, field restrictions, permissions and actual responses.
+The SDK describes filtering, ordering, selection and paging independently.
+The generated client encodes these options in either server mode. Generated
+handlers use the shared HTTP extractor and register the operation's OpenAPI
+metadata. The gear still owns authorization and expression evaluation.
+
+Accepting `$select` alone proves nothing about the response. Resource Group
+can return complete rows even when the caller supplies it. Model Registry
+can return partial rows. For operations that actually select fields, offer
+[consumer-defined result types](0004-cpt-cf-binding-adr-consumer-wiring.md#typed-field-selection)
+alongside the full SDK method. Reuse the public response mapping for both
+paths. Never infer selectable fields from database columns or filter metadata.
+
+The first generator PR must exercise the [OData compatibility matrix](../DESIGN.md#odata-compatibility-matrix).
+Keep the existing registrar for the whole REST projection until its HTTP
+behavior, client decoding and OpenAPI match. This adds no third server mode.
+
+### Compatibility boundary
+
+**Preserve the client even when the provider owns HTTP.** A custom server
+still needs the request encoding, response framing and retry policy in its
+SDK. For example, the v1 payments feed must request multipart data and
+report a failed open. Dropping its framing would silently select SSE.
+Keep the framing on the HTTP projection and the fallible open on the base.
+The combined syntax must express both without putting HTTP types on the
+base trait. Streaming handlers remain custom.
+
+**Preserve the wire contract when generating a route.** License Enforcement
+needs a typed list query with both OData and an additional subtree flag.
+Use the same filter and ordering metadata, pagination aliases, validation
+and authorization as the existing routes. Treat failure to reproduce any
+of these as a reason to keep the existing projection until it can migrate.
+
+**Migrate independently.** Add the new form alongside the old one.
+Move a working SDK in a separate change once both client and server pass
+the [compatibility checks](../DESIGN.md#rest-compatibility-checks).
+If a change cannot land compatibly, include the affected repository users
+in the same PR. Preserve public consumers outside the repository through
+compatible exports or the existing API. A repository-wide edit alone cannot
+protect external users.
 
 ## Table of Contents
 
@@ -254,7 +339,7 @@ pub trait BillingApiRest: BillingApi {
 | `tag` | `#[rest(tag = "…")]`, or default `"<Module>"` |
 | `.authenticated()` | Always emitted when a `#[secctx]` parameter is present |
 | `.path_param(…)` | One call per `#[path]`-annotated parameter |
-| `.query_param(…)` | One call per `#[query]`-annotated parameter (scalar / flat-struct) |
+| `.query_param(…)` | One call per `#[query]`-annotated parameter (scalar / flat-struct; as built, at most one flat struct per generated route, see [Implementation status](#implementation-status-poc)) |
 | Request body | `.json_request::<ReqType>()` when a Body binding exists |
 | Success response | `.json_response_with_schema::<OkType>()`, overrideable with `#[rest(status = N)]` |
 | Error responses | `.standard_errors()` always — mirrors `ContractError → Problem Details` |
@@ -336,8 +421,7 @@ group; the implemented form is the bare `#[server_manual]`, per this rule.)
 
 ### Implementation status (PoC)
 
-A first PoC of the server-side generation has landed on `feature/toolkit_contracts`. What it
-actually builds (the macro crate is `toolkit-contract-macros`, attribute `#[toolkit::rest_contract]`):
+Server-side generation is on `main`. What it actually builds (the macro crate is `toolkit-contract-macros`, attribute `#[toolkit::rest_contract]`):
 
 * **Generated symbol**: `register_<trait_snake>_routes(router, openapi, svc)` —
   e.g. `register_payment_api_rest_routes`. Signature
@@ -358,6 +442,12 @@ actually builds (the macro crate is `toolkit-contract-macros`, attribute `#[tool
   via `Json` (first non-ctx/non-path param on POST/PUT), remaining params via `Query`. The handler
   calls `svc.method(ctx, ..).await.map(Json)`; the error type (`CanonicalError`) renders the RFC 9457
   `Problem` via its existing `IntoResponse`.
+* **Query parameters are limited** (`check_query_params` in `rest_contract.rs`): a method may carry
+  at most one query parameter, and on a generated route it must be a struct deriving
+  `toolkit_contract::QueryParams`, decoded with `QueryParamsExtractor`. A bare scalar (`count: u64`)
+  or a second query parameter is a `compile_error!` that suggests the wrapper struct (trybuild
+  fixture `rest_scalar_query_param.rs`). A `#[server_manual]` method may keep a single scalar,
+  because its author writes the decoding side.
 * **Streaming server-handler generation is deferred, for every framing.** A `#[streaming]` method
   that is *not* `#[server_manual]` raises a `compile_error!` directing the author to opt out and
   register it by hand. This is unchanged by the framing selector: `#[streaming(multipart_mixed)]`
@@ -385,11 +475,14 @@ actually builds (the macro crate is `toolkit-contract-macros`, attribute `#[tool
 
 ### Confirmation
 
-* Unit tests: each projection annotation → `OperationBuilder` emission mapping covered by
-  `cargo expand`-based macro expansion tests in `libs/toolkit-contract-macros/tests/`.
+* Codegen tests: `libs/toolkit-contract/tests/rest_server_codegen.rs` exercises path and query
+  binding end to end through the generated client and server, and checks visibility and security
+  requirements only as OpenAPI metadata. It does not test enforcement: its harness inserts an
+  anonymous `SecurityContext` into every request in place of the gateway. Macro errors are covered
+  by the trybuild suite in `libs/toolkit-contract-macros-tests`.
 * Parity test: a projection method absent from the base fails to compile, naming the offending
   method — `E0576` from the delegating default body. Covered by the trybuild fixture
-  `tests/ui/fail/rest_extra_projection_method.rs`; signature drift is covered by
+  `libs/toolkit-contract-macros-tests/tests/ui/fail/rest_extra_projection_method.rs`; signature drift is covered by
   `rest_sig_drift_param_type.rs` (`E0308`).
 * Coverage test: `require_full_coverage` on a projection that omits a base method fails, listing
   the uncovered method. This is a **generated `#[test]` that panics**, not a compile error — see
@@ -458,5 +551,6 @@ Commit `openapi.json` per SDK crate; CI regenerates and diffs on every PR.
   satisfies that requirement.
 * Vision ADR-0004 (PR #1957) `cpt-cf-adr-rest-client-generation` — Phase 2 (proc-macro from
   annotated trait) is implemented here via the extended projection macro.
-* Current PoC: `libs/toolkit-contract-macros/src/rest_contract.rs` (client generation);
-  `examples/toolkit/api-contracts/api-contracts/src/api/rest/routes.rs` (hand-written routes to be replaced).
+* Implementation: `libs/toolkit-contract-macros/src/rest_contract.rs` (client and server generation);
+  `examples/toolkit/api-contracts/api-contracts/src/api/rest/routes.rs` (generated routes plus the
+  hand-written streaming routes, composed on one router).

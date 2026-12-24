@@ -2,7 +2,7 @@
 """Cross-platform Gears CI utility (fmt, clippy, test, security, fuzz, E2E).
 
 For E2E this is the *orchestration engine*: `e2e-local` / `e2e-docker` build (or
-reuse) the server binary, start it from a config file, wait for `/healthz`, run
+reuse) the server binary, start it from a config file, wait for `/readyz`, run
 pytest against the live HTTP API, then tear the server down. Focused local runs
 are driven by `tools/scripts/run_e2e.py`, which calls this script's
 `e2e-local` subcommand for suites whose `launcher` is `e2e-launcher`.
@@ -13,8 +13,10 @@ import argparse
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from urllib.request import urlopen
@@ -23,6 +25,7 @@ from urllib.error import URLError, HTTPError
 # Add scripts/ to sys.path so lib.platform is importable
 sys.path.insert(0, os.path.dirname(__file__))
 
+from lib.e2e_budgets import SERVER_STARTUP_TIMEOUT_SECS
 from lib.platform import (
     e2e_env_overrides,
     find_binary,
@@ -34,6 +37,8 @@ from lib.platform import (
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 PYTHON = sys.executable or "python"
+# Shared with the e2e harness; see testing/e2e/lib/budgets.py.
+E2E_STARTUP_TIMEOUT_SECS = SERVER_STARTUP_TIMEOUT_SECS
 
 
 def run_cmd(cmd, env=None, cwd=None):
@@ -352,6 +357,34 @@ def cmd_quickstart(_args):
     )
 
 
+def cmd_quickstart_smoke(args):
+    """Boot the default feature set without reusing a developer's databases or listeners."""
+    with tempfile.TemporaryDirectory(prefix="gears-quickstart-") as home:
+        env = {
+            **os.environ,
+            **e2e_env_overrides(),
+            "APP__SERVER__HOME_DIR": home,
+            "APP__GEARS__GRPC-HUB__CONFIG__LISTEN_ADDR": "127.0.0.1:0",
+        }
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        log = os.path.join(home, "server.log")
+        with open(log, "wb") as output:
+            server = popen_new_group(
+                [args.binary, "--config", "config/quickstart.yaml", "--port", str(port), "run"],
+                env=env, stdout=output, stderr=subprocess.STDOUT,
+            )
+            try:
+                # Liveness can succeed before a gear fails initialization.
+                wait_for_health(
+                    f"http://127.0.0.1:{port}/cf", server_process=server, output_log=log,
+                    retry_hint="Fix the error above and re-run make quickstart-smoke.",
+                )
+            finally:
+                stop_process_tree(server)
+
+
 def _print_log_file(path, label):
     if not path or not os.path.isfile(path):
         return
@@ -374,11 +407,14 @@ def _print_log_file(path, label):
 
 
 def wait_for_health(
-    base_url, timeout_secs=30, server_process=None, error_log=None, output_log=None
+    base_url, timeout_secs=E2E_STARTUP_TIMEOUT_SECS, server_process=None,
+    error_log=None, output_log=None,
+    retry_hint="Fix the error above, rebuild with make cargo-build, then re-run make e2e-local.",
 ):
-    url = f"{base_url.rstrip('/')}/healthz"
+    # Liveness is served before migrations and application preparation complete.
+    url = f"{base_url.rstrip('/')}/readyz"
     step(f"Waiting for API to be ready at {url}")
-    start = time.time()
+    start = time.monotonic()
     attempt = 0
     while True:
         # Check if the server process crashed before we even connect
@@ -388,9 +424,7 @@ def wait_for_health(
                 print(f"\nERROR: Server process exited with code {ret}")
                 _print_log_file(output_log, "server stdout")
                 _print_log_file(error_log, "server stderr")
-                print("Fix the error above, rebuild with:")
-                print("  make cargo-build")
-                print("Then re-run: make e2e-local")
+                print(retry_hint)
                 sys.exit(1)
 
         try:
@@ -400,11 +434,13 @@ def wait_for_health(
                     print(f"API is ready (after {attempt} attempts)")
                     return
         except (URLError, HTTPError, ConnectionResetError, OSError) as e:
+            if isinstance(e, HTTPError):
+                e.close()
             # Server may be starting up or restarting
             if attempt % 10 == 0:  # Log every 10 attempts
                 print(f"Still waiting... (attempt {attempt}, error: {type(e).__name__})")
 
-        if time.time() - start > timeout_secs:
+        if time.monotonic() - start > timeout_secs:
             print(f"ERROR: The API readiness check timed out after {attempt} attempts")
             _print_log_file(output_log, "server stdout")
             _print_log_file(error_log, "server stderr")
@@ -534,7 +570,7 @@ def cmd_e2e(args):
             )
             docker_env_started = True
 
-            # Wait for healthz
+            # Wait for application readiness, not just the early probe listener.
             wait_for_health(base_url)
         else:
             step("Running E2E tests in local mode")
@@ -604,6 +640,17 @@ def cmd_e2e(args):
                 # Set RUST_LOG to enable debug logging for types_registry module
                 server_env = os.environ.copy()
                 server_env["RUST_LOG"] = "types_registry=debug,info"
+                # A wildcard bind address has no discoverable endpoint. The
+                # local launcher already knows the URL serving its REST gears.
+                server_env.setdefault(
+                    "APP__GEARS__API_GATEWAY__CONFIG__ADVERTISE_URI", base_url
+                )
+                # Match platform_headers before AppConfig loads the gateway config.
+                # config_or_default does not expand placeholders in the YAML secret.
+                if "E2E_INTERNAL_TOKEN" in server_env:
+                    server_env["APP__GEARS__API_GATEWAY__CONFIG__INTERNAL_AUTH__SECRET"] = (
+                        server_env["E2E_INTERNAL_TOKEN"]
+                    )
                 # Apply per-OS server config overrides (e.g. grpc-hub TCP on
                 # Windows, where the config's UDS address is unsupported).
                 # setdefault keeps any explicit user-provided override.
@@ -636,7 +683,6 @@ def cmd_e2e(args):
             # Wait for server to be ready, checking for early crash
             wait_for_health(
                 base_url,
-                timeout_secs=60,
                 server_process=server_process,
                 error_log=server_error_file,
                 output_log=server_log_file,
@@ -647,6 +693,10 @@ def cmd_e2e(args):
         step("Running pytest")
         env = os.environ.copy()
         env["E2E_BASE_URL"] = base_url
+        # Tests that start a private server reuse the shared server's config,
+        # which only lists the suite's gears.
+        if not args.docker and getattr(args, "config", None):
+            env.setdefault("E2E_SERVER_CONFIG", os.path.abspath(args.config))
 
         if release_bin is not None:
             env.setdefault("FS_E2E_BINARY", release_bin)
@@ -937,6 +987,10 @@ def build_parser():
     # quickstart
     p_qs = subparsers.add_parser("quickstart", help="Start server in quickstart mode")
     p_qs.set_defaults(func=cmd_quickstart)
+
+    smoke = subparsers.add_parser("quickstart-smoke", help="Check quickstart readiness")
+    smoke.add_argument("binary")
+    smoke.set_defaults(func=cmd_quickstart_smoke)
 
     # e2e-local
     p_e2e_local = subparsers.add_parser("e2e-local", help="Run end-to-end tests in local mode")

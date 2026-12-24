@@ -11,10 +11,11 @@ use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
-use crate::domain::ingest::{ProducerCursors, ProducerMode, ProducerResetSelector, PublishRequest};
+use crate::domain::ingest::{ProducerCursors, ProducerMode, PublishMeta, PublishRequest};
+use crate::domain::producer_reset::ProducerResetSelector;
 use event_broker_sdk::models::EventType;
 
-use crate::domain::model::{Meta, Sequence, Topic, TopicSegmentManifest};
+use crate::domain::model::{Sequence, Topic, TopicSegmentManifest};
 
 // ---------------------------------------------------------------------------
 // events.rs: POST /v1/events, POST /v1/events:batch
@@ -28,9 +29,21 @@ use crate::domain::model::{Meta, Sequence, Topic, TopicSegmentManifest};
 #[serde(deny_unknown_fields)]
 pub struct MetaDto {
     pub version: i32,
-    pub producer_id: Option<Uuid>,
+    pub producer: Option<Uuid>,
     pub previous: Option<i64>,
     pub sequence: Option<i64>,
+}
+
+/// Field for field: an absent field stays absent, for the mode-shape check.
+impl From<MetaDto> for PublishMeta {
+    fn from(meta: MetaDto) -> Self {
+        Self {
+            version: meta.version,
+            producer: meta.producer,
+            previous: meta.previous,
+            sequence: meta.sequence,
+        }
+    }
 }
 
 /// `POST /v1/events` request body. Deliberately omits `partition`/
@@ -46,10 +59,13 @@ pub struct PublishEventRequest {
     pub id: Uuid,
     #[serde(rename = "type")]
     pub type_id: String,
-    pub tenant_id: Uuid,
+    pub subject_tenant: Uuid,
     pub source: String,
     pub subject: String,
     pub subject_type: String,
+    /// Absent and `null` both mean a tenant-wide event.
+    #[serde(default)]
+    pub subject_owner: Option<Uuid>,
     pub occurred_at: chrono::DateTime<chrono::Utc>,
     #[serde(default)]
     pub trace_parent: Option<String>,
@@ -63,13 +79,16 @@ impl TryFrom<PublishEventRequest> for PublishRequest {
     type Error = DomainError;
 
     fn try_from(req: PublishEventRequest) -> Result<Self, DomainError> {
-        // Envelope encoding first. The validation pipeline puts schema-level
-        // field checks ahead of event-type lookup, so an event whose `source`
-        // or `subject` is mis-encoded is rejected for that reason even when its
-        // type is also unregistered - a check placed after the lookup could
-        // never report on a publish naming an unknown type.
+        // Envelope fields first. The validation pipeline puts schema-level
+        // field checks ahead of event-type lookup, so an event whose `source`,
+        // `subject` or `trace_parent` is malformed is rejected for that reason
+        // even when its type is also unregistered - a check placed after the
+        // lookup could never report on a publish naming an unknown type.
         event_broker_sdk::validate::source(&req.source)?;
         event_broker_sdk::validate::subject(&req.subject)?;
+        if let Some(trace_parent) = &req.trace_parent {
+            PublishRequest::check_trace_parent(trace_parent)?;
+        }
 
         // A GTS **type** identifier: an event is an instance of its derived
         // event type, so the identifier a publisher sends ends in `~`.
@@ -82,19 +101,15 @@ impl TryFrom<PublishEventRequest> for PublishRequest {
         Ok(PublishRequest {
             id: req.id,
             r#type,
-            tenant_id: req.tenant_id,
+            subject_tenant: req.subject_tenant,
             source: req.source,
             subject: req.subject,
             subject_type,
+            subject_owner: req.subject_owner,
             occurred_at: req.occurred_at,
             trace_parent: req.trace_parent,
             data: req.data.unwrap_or(JsonValue::Null),
-            meta: req.meta.map(|m| Meta {
-                version: m.version,
-                producer_id: m.producer_id.unwrap_or_default(),
-                previous: m.previous,
-                sequence: m.sequence.unwrap_or(0),
-            }),
+            meta: req.meta.map(PublishMeta::from),
         })
     }
 }
@@ -192,24 +207,19 @@ pub struct RegisterProducerResponse {
     pub client_agent: String,
 }
 
+/// A producer's chain on one topic. No partition: the chain is kept per
+/// `(producer, topic)` (ADR-0004 "Chain Scope").
 #[derive(Debug)]
 #[toolkit_macros::api_dto(response)]
-pub struct ProducerPartitionCursorDto {
-    pub partition: i32,
+pub struct ProducerTopicCursorsDto {
+    pub topic: String,
     pub last_sequence: i64,
 }
 
 #[derive(Debug)]
 #[toolkit_macros::api_dto(response)]
-pub struct ProducerTopicCursorsDto {
-    pub topic: String,
-    pub partitions: Vec<ProducerPartitionCursorDto>,
-}
-
-#[derive(Debug)]
-#[toolkit_macros::api_dto(response)]
 pub struct ProducerCursorsResponse {
-    pub producer_id: Uuid,
+    pub id: Uuid,
     pub client_agent: String,
     pub topics: Vec<ProducerTopicCursorsDto>,
 }
@@ -217,21 +227,14 @@ pub struct ProducerCursorsResponse {
 impl From<ProducerCursors> for ProducerCursorsResponse {
     fn from(cursors: ProducerCursors) -> Self {
         Self {
-            producer_id: cursors.producer_id,
+            id: cursors.producer_id,
             client_agent: cursors.client_agent,
             topics: cursors
                 .topics
                 .into_iter()
                 .map(|t| ProducerTopicCursorsDto {
                     topic: t.topic.into_string(),
-                    partitions: t
-                        .partitions
-                        .into_iter()
-                        .map(|p| ProducerPartitionCursorDto {
-                            partition: p.partition,
-                            last_sequence: p.last_sequence,
-                        })
-                        .collect(),
+                    last_sequence: t.last_sequence,
                 })
                 .collect(),
         }
@@ -244,19 +247,11 @@ impl From<ProducerCursors> for ProducerCursorsResponse {
 pub struct ResetProducerRequest {
     #[serde(default)]
     pub topic: Option<String>,
-    #[serde(default)]
-    pub partition: Option<i32>,
 }
 
 impl From<ResetProducerRequest> for ProducerResetSelector {
-    /// Pure field mapping - no decision. Which `ProducerResetScope` these
-    /// selectors mean, and the rejection of an ambiguous shape, is the domain's
-    /// call (`ProducerResetScope::try_from`), not the request DTO's.
     fn from(req: ResetProducerRequest) -> Self {
-        ProducerResetSelector {
-            topic: req.topic,
-            partition: req.partition,
-        }
+        ProducerResetSelector { topic: req.topic }
     }
 }
 

@@ -1,6 +1,8 @@
 # Constructor Fabric Gears (Rust)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/constructorfabric/gears-rust/badge)](https://scorecard.dev/viewer/?uri=github.com/constructorfabric/gears-rust) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/12050/badge)](https://www.bestpractices.dev/projects/12050)
 
+Nightly: [![e2e nightly](https://github.com/constructorfabric/gears-rust/actions/workflows/e2e.yml/badge.svg?event=schedule)](https://github.com/constructorfabric/gears-rust/actions/workflows/e2e.yml?query=event%3Aschedule) [![clippy nightly](https://github.com/constructorfabric/gears-rust/actions/workflows/clippy-nightly.yml/badge.svg?event=schedule)](https://github.com/constructorfabric/gears-rust/actions/workflows/clippy-nightly.yml?query=event%3Aschedule) [![macOS/Windows tests nightly](https://github.com/constructorfabric/gears-rust/actions/workflows/macos-windows-tests.yml/badge.svg?event=schedule)](https://github.com/constructorfabric/gears-rust/actions/workflows/macos-windows-tests.yml?query=event%3Aschedule) [![unused deps nightly](https://github.com/constructorfabric/gears-rust/actions/workflows/shear-nightly.yml/badge.svg?event=schedule)](https://github.com/constructorfabric/gears-rust/actions/workflows/shear-nightly.yml?query=event%3Aschedule) · [open nightly issues](https://github.com/constructorfabric/gears-rust/issues?q=is%3Aissue%20is%3Aopen%20label%3Anightly)
+
 <p align="center">
   <img src="docs/img/gears.png" style='max-width: 800px' alt="Constructor Fabric Gears diagram">
 </p>
@@ -15,7 +17,8 @@ Gears span three broad categories:
 - **GenAI** gears for chat, retrieval, prompt orchestration, and related AI capabilities.
 
 See also:
-- [WHY_GEARS](docs/WHY_GEARS.md) explaining why to chose Rust/Gears for your XaaS project.
+- [WHY_GEARS](docs/WHY_GEARS.md) explaining why to choose Gears as the foundation for your XaaS product (for technical decision-makers).
+- [WHY_RUST](docs/WHY_RUST.md) comparing Rust + Gears with Go and C# (technical deep dive for developers).
 - [OVERVIEW](docs/slides/1_OVERVIEW.md) HTML slides explaining the key Constructor Fabric Gears concepts.
 - [GEARS](docs/GEARS.md) for gears overview.
 
@@ -23,7 +26,7 @@ See also:
 
 1. **Secure XaaS framework with defense-in-depth** — Every API handler enforces authentication, authorization, tenant isolation, and scoped DB access by default. Security is structural, not opt-in, validated at build time using integrated dynamic lints.
 
-2. **Three-tier gear hierarchy** — *Gears Toolkit* (`libs/` — ToolKit, DB access, error model, API middleware), *System gears* (`gears/system/` — API gateway, authn/authz, tenancy, event system, resource groups, type registry), and *Service gears* (`gears/` — serverless runtime, GenAI subsystems, and domain-specific libraries).
+2. **Three-tier gear hierarchy** — *Gears Toolkit* (`libs/` — ToolKit, DB access, error model, API middleware), *Core gears* (`gears/system/` — API gateway, authn/authz, tenancy, event system, resource groups, type registry), and *Service gears* (`gears/` — serverless runtime, GenAI subsystems, and domain-specific libraries).
 
 3. **Composable libraries, vendor-controlled deployment** — Each gear owns its API surface and database, communicates via a Rust-native SDK that facades local vs. remote calls, and is fully infrastructure-agnostic. Vendors choose which gears to bundle and whether to deploy single-process (edge/on-prem), multi-node (bare metal), or on Kubernetes.
 
@@ -100,11 +103,8 @@ Other quick start examples:
 # Option 1: Run with SQLite database (recommended for development)
 cargo run --bin cf-gears-example-server -- --config config/quickstart.yaml run
 
-# Option 2: Run without database (no-db mode)
+# Option 2: Run without a persistent database (in-memory SQLite for Types Registry)
 cargo run --bin cf-gears-example-server -- --config config/no-db.yaml run
-
-# Option 3: Run with mock in-memory database for testing
-cargo run --bin cf-gears-example-server -- --config config/quickstart.yaml --mock run
 ```
 
 ### Example Configuration (config/quickstart.yaml)
@@ -142,15 +142,15 @@ gears:
 
 ### Creating Your First Gear
 
-See [TOOLKIT UNIFIED SYSTEM](docs/toolkit_unified_system/README.md) and [TOOLKIT_PLUGINS.md](docs/TOOLKIT_PLUGINS.md) for details.
+See [TOOLKIT UNIFIED SYSTEM](docs/toolkit_unified_system/README.md) and [ToolKit plugins](docs/toolkit_unified_system/03_clienthub_and_plugins.md#plugins) for details.
 
-Individual gears live under `gears/<name>/`, usually with a gear crate and an SDK crate. The Makefile builds a single gear by selecting those packages, while `make run GEAR=<name>` composes the example server with `--no-default-features` and the gear feature plus the static local development system gears. Runtime settings stay in YAML under `gears:<gear_name>:` with separate `config` and optional gear-owned `database` sections.
+Individual gears live under `gears/<name>/`, usually with a gear crate and an SDK crate. The Makefile builds a single gear by selecting those packages, while `make run GEAR=<name>` composes the example server with `--no-default-features` and the gear feature plus the static local development core gears. Runtime settings stay in YAML under `gears:<gear_name>:` with separate `config` and optional gear-owned `database` sections.
 
 ## Documentation
 
 - **[Architecture manifest](docs/ARCHITECTURE_MANIFEST.md)** - High-level overview of the architecture
 - **[Gears](docs/GEARS.md)** - List of all gears and their roles
-- **[TOOLKIT UNIFIED SYSTEM](docs/toolkit_unified_system/README.md) and [TOOLKIT_PLUGINS.md](docs/TOOLKIT_PLUGINS.md)** - how to add new gears.
+- **[TOOLKIT UNIFIED SYSTEM](docs/toolkit_unified_system/README.md) and [ToolKit plugins](docs/toolkit_unified_system/03_clienthub_and_plugins.md#plugins)** - how to add new gears.
 - **[Contributing](CONTRIBUTING.md)** - Development workflow and coding standards
 
 ## Security
@@ -161,7 +161,9 @@ See **[Security Overview](docs/security/SECURITY.md)** for the full breakdown, i
 
 ## FIPS 140-3 support
 
-Built with `--features fips`, Gears route every TLS data-path cryptographic operation through a **CMVP-validated cryptographic module** — AWS-LC FIPS (Linux), Apple corecrypto (macOS), or Microsoft Windows CNG (Windows) — behind a single `rustls 0.23` state machine. Gears are *consumers* of those validated modules, not a CMVP-listed module themselves.
+> **Experimental. Release 1.0 makes no FIPS 140-3 claim.**
+
+Built with `--features fips`, Gears route TLS and the application crypto in `toolkit_security::crypto` through the operating system's FIPS cryptographic module — AWS-LC FIPS (Linux), Apple corecrypto (macOS), or Microsoft Windows CNG (Windows) — behind a single `rustls 0.23` state machine. On macOS and Windows `toolkit_security::crypto` has no AES-256-GCM route (`Aes256Gcm::new` returns `UnsupportedAlgorithm`). Certificate coverage depends on the OS version and the module version. Gears are *consumers* of those modules, not a CMVP-listed module themselves.
 
 See **[Security Overview §9 — Cryptographic Stack & FIPS-140-3](docs/security/SECURITY.md#9-cryptographic-stack--fips-140-3)** for algorithm scope, build prerequisites, runtime/verification gates, and the full "what this does and does not claim" breakdown.
 
@@ -268,7 +270,7 @@ cargo install cargo-llvm-cov                    # coverage backend (or run `make
 ```
 
 For the complete test strategy, coverage policy, CI pipeline details, and all
-available commands see **[docs/TESTING.md](docs/TESTING.md)**.
+available commands see **[Testing, Coverage and CI](docs/toolkit_unified_system/15_testing_and_ci.md)**.
 
 ## Contributing
 

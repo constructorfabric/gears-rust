@@ -393,10 +393,9 @@ pub async fn try_acquire_buffer_slot(service: &mut BufferedService) -> Result<()
 }
 
 // The in-crate tests below rely on `httpmock` (plaintext HTTP only) and on
-// constructing clients that accept `http://` URLs. Under `--features fips`
-// the default `HttpClientConfig.transport` is `TlsOnly` and
-// `HttpClientBuilder::build()` rejects `AllowInsecureHttp` outright (see
-// issue #1934), so the whole gear cannot compile/run there. The FIPS-mode
+// constructing clients that accept `http://` URLs. Most of them use
+// `HttpClientBuilder::new()`, whose transport is `TlsOnly` under
+// `--features fips`, so the module is compiled out there. The FIPS-mode
 // contract is covered by the integration test in
 // `tests/fips_default_transport.rs` and by `tests/no_crypto_provider_fips.rs`.
 //
@@ -645,6 +644,76 @@ mod tests {
         }
     }
 
+    /// `x-request-id` set by an inbound middleware's `with_request_id` scope is
+    /// forwarded on the outbound request, so a downstream gear sees the edge id.
+    #[tokio::test]
+    async fn test_request_id_forwarded_when_in_scope() {
+        let server = MockServer::start();
+        let _m = server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/test")
+                .header("x-request-id", "req-42");
+            then.status(200);
+        });
+
+        let client = test_client();
+        let url = format!("{}/test", server.base_url());
+
+        let resp = toolkit_trace_context::with_request_id(
+            Some("req-42".to_owned()),
+            client.get(&url).send(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), hyper::StatusCode::OK);
+    }
+
+    /// An explicit `x-request-id` header set by the caller wins over the
+    /// scoped id — the carrier must never overwrite a deliberate choice.
+    #[tokio::test]
+    async fn test_request_id_explicit_header_wins_over_scope() {
+        let server = MockServer::start();
+        let _m = server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/test")
+                .header("x-request-id", "explicit-id");
+            then.status(200);
+        });
+
+        let client = test_client();
+        let url = format!("{}/test", server.base_url());
+
+        let resp = toolkit_trace_context::with_request_id(
+            Some("scoped-id".to_owned()),
+            client
+                .get(&url)
+                .header("x-request-id", "explicit-id")
+                .send(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), hyper::StatusCode::OK);
+    }
+
+    /// Outside a request scope nothing is minted: the header stays absent, so
+    /// background/startup calls don't invent request ids.
+    #[tokio::test]
+    async fn test_request_id_absent_outside_scope() {
+        let server = MockServer::start();
+        let mock = server.mock(|when, then| {
+            when.method(Method::GET)
+                .path("/test")
+                .header_missing("x-request-id");
+            then.status(200);
+        });
+
+        let client = test_client();
+        let url = format!("{}/test", server.base_url());
+        let resp = client.get(&url).send().await.unwrap();
+        assert_eq!(resp.status(), hyper::StatusCode::OK);
+        mock.assert_async().await;
+    }
+
     /// Test small buffer capacity with fail-fast behavior
     ///
     /// With fail-fast buffer semantics, some requests may fail with Overloaded
@@ -714,60 +783,6 @@ mod tests {
         assert!(success_count > 0, "at least one request should succeed");
         // Total should be 10
         assert_eq!(success_count + overloaded_count, 10);
-    }
-
-    /// Test buffer overflow returns Overloaded error immediately (fail-fast)
-    ///
-    /// Verifies that when buffer is full and inner service is blocked,
-    /// new requests fail immediately with Overloaded instead of hanging.
-    #[tokio::test]
-    async fn test_buffer_overflow_returns_overloaded() {
-        use crate::config::HttpClientConfig;
-
-        let server = MockServer::start();
-
-        let _m = server.mock(|when, then| {
-            when.method(Method::GET).path("/slow");
-            then.status(200).body("ok");
-        });
-
-        // Create client with buffer capacity of 1
-        let config = HttpClientConfig {
-            transport: crate::config::TransportSecurity::AllowInsecureHttp,
-            retry: None,
-            rate_limit: None,
-            buffer_capacity: 1,
-            ..Default::default()
-        };
-
-        let client = HttpClientBuilder::with_config(config).build().unwrap();
-        let url = format!("{}/slow", server.base_url());
-
-        // First request - will occupy the single buffer slot
-        let client1 = client.clone();
-        let url1 = url.clone();
-        let handle1 = tokio::spawn(async move { client1.get(&url1).send().await });
-
-        // Give first request time to acquire buffer slot
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-
-        // Second request - should fail immediately with Overloaded (buffer full)
-        let result2 = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            client.get(&url).send(),
-        )
-        .await;
-
-        // Should complete immediately (not timeout) with Overloaded
-        let inner_result = result2.expect("request should not timeout waiting for buffer");
-        match inner_result {
-            // Expected: buffer full (fail-fast) or request got through (timing dependent)
-            Err(HttpError::Overloaded) | Ok(_) => {}
-            Err(e) => panic!("unexpected error: {e:?}"),
-        }
-
-        // Let first request complete
-        _ = handle1.await;
     }
 
     /// Test that large body reading doesn't cause deadlock

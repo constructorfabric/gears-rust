@@ -1,7 +1,4 @@
-//! `handlers/delivery/streaming.rs` coverage (`eb-rest-handlers` task 11.5):
-//! `:stream`/`:sse` frame shapes and streaming-in-progress lifecycle,
-//! split out from `subscriptions_tests.rs`, which this file was originally
-//! just a section of.
+//! `:stream`/`:sse` coverage: frame shapes and the stream-lease lifecycle.
 //!
 //! These tests bypass `RequestCase::send()` (which eagerly collects the
 //! *entire* response body via `axum::body::to_bytes` - fine for ordinary
@@ -12,13 +9,28 @@
 //! pattern (`idle_timeout_closes_connection_after_silence_but_not_between_heartbeats`).
 
 use axum::body::Body;
-use axum::http::{HeaderValue, Request, StatusCode};
+use axum::http::{HeaderValue, Method, Request, StatusCode};
 use serde_json::json;
 use tokio_stream::StreamExt;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-use crate::test_support::{EventBrokerHarness, Json, StaticTypesRegistry};
+use std::sync::Arc;
+use std::time::Duration;
+
+use event_broker_sdk::Sequence;
+use event_broker_sdk::api::Position;
+use event_broker_sdk::backend::{
+    AppendRequest, Appended, Backend, BackendError, Dedup, LogClaim, Provisioning, TopicPartition,
+    TopicSpec, Wait, Watch,
+};
+use event_broker_sdk::models::{Event as SdkEvent, PartitionRange, TopicSegment};
+use memory_event_broker_plugin::MemoryBackend;
+
+use toolkit_gts::GtsInstanceId;
+
+use crate::domain::streaming::source::PartitionKey;
+use crate::test_support::{EventBrokerHarness, Json, RequestCase, StaticTypesRegistry};
 
 #[tokio::test]
 async fn stream_events_returns_409_positions_not_set_when_unseeded() {
@@ -40,7 +52,7 @@ async fn stream_events_returns_409_positions_not_set_when_unseeded() {
             "client_agent": "a",
             "interests": [{
                 "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
-                "tenant_id": Uuid::new_v4(),
+                "subject_tenant": Uuid::new_v4(), "ownership_filter": "entire_tenant",
                 "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
             }],
         })))
@@ -123,7 +135,7 @@ async fn stream_events_happy_path_emits_topology_frame_first() {
             "client_agent": "a",
             "interests": [{
                 "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
-                "tenant_id": Uuid::new_v4(),
+                "subject_tenant": Uuid::new_v4(), "ownership_filter": "entire_tenant",
                 "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
             }],
         })))
@@ -145,9 +157,7 @@ async fn stream_events_happy_path_emits_topology_frame_first() {
 
     let request = Request::builder()
         .method("GET")
-        .uri(format!(
-            "/event-broker/v1/events:stream?subscription_id={id}"
-        ))
+        .uri(format!("/event-broker/v1/events:stream?subscription={id}"))
         .body(Body::empty())
         .expect("request must build");
     let response = harness
@@ -210,7 +220,7 @@ async fn stream_events_second_stream_on_same_subscription_returns_409_streaming_
             "client_agent": "a",
             "interests": [{
                 "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
-                "tenant_id": Uuid::new_v4(),
+                "subject_tenant": Uuid::new_v4(), "ownership_filter": "entire_tenant",
                 "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
             }],
         })))
@@ -232,13 +242,11 @@ async fn stream_events_second_stream_on_same_subscription_returns_409_streaming_
 
     let request1 = Request::builder()
         .method("GET")
-        .uri(format!(
-            "/event-broker/v1/events:stream?subscription_id={id}"
-        ))
+        .uri(format!("/event-broker/v1/events:stream?subscription={id}"))
         .body(Body::empty())
         .expect("request must build");
     // Held alive (not dropped) for the rest of the test - dropping the
-    // response body would clear the active-stream marker immediately.
+    // response body would release the subscription's stream lease immediately.
     let first_response = harness
         .router()
         .clone()
@@ -262,7 +270,7 @@ async fn stream_events_second_stream_on_same_subscription_returns_409_streaming_
                 "violations": [{
                     "type": "streaming_in_progress",
                     "subject": id,
-                    "description": "one stream per subscription; DELETE is the only permitted concurrent call",
+                    "description": "one stream per subscription; a second stream or a SEEK is refused while it is open",
                 }],
                 "resource_type": "gts.cf.core.events.subscription.v1~",
             },
@@ -292,7 +300,7 @@ async fn seek_while_streaming_returns_409_streaming_in_progress() {
             "client_agent": "a",
             "interests": [{
                 "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
-                "tenant_id": Uuid::new_v4(),
+                "subject_tenant": Uuid::new_v4(), "ownership_filter": "entire_tenant",
                 "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
             }],
         })))
@@ -314,9 +322,7 @@ async fn seek_while_streaming_returns_409_streaming_in_progress() {
 
     let request = Request::builder()
         .method("GET")
-        .uri(format!(
-            "/event-broker/v1/events:stream?subscription_id={id}"
-        ))
+        .uri(format!("/event-broker/v1/events:stream?subscription={id}"))
         .body(Body::empty())
         .expect("request must build");
     let stream_response = harness
@@ -349,7 +355,7 @@ async fn seek_while_streaming_returns_409_streaming_in_progress() {
                 "violations": [{
                     "type": "streaming_in_progress",
                     "subject": id,
-                    "description": "one stream per subscription; DELETE is the only permitted concurrent call",
+                    "description": "one stream per subscription; a second stream or a SEEK is refused while it is open",
                 }],
                 "resource_type": "gts.cf.core.events.subscription.v1~",
             },
@@ -359,14 +365,141 @@ async fn seek_while_streaming_returns_409_streaming_in_progress() {
     drop(stream_response);
 }
 
+/// A GET of the subscription is answered while a stream is open, with the same
+/// body as before the stream opened.
 #[tokio::test]
-async fn stream_events_delivers_published_event_via_notification_wakeup() {
-    // Verifies the D6 wake-up mechanism itself (`domain::notify::DeliveryNotifier`,
-    // `ClusterCacheV1::watch_prefix`) actually delivers a live event promptly -
-    // not just that a pre-seeded position can be replayed. Group 7 removed the
-    // old fixed-interval poll, so a regression here would only show up as a
-    // stream that never wakes until its next heartbeat.
+async fn a_get_during_an_open_stream_answers_the_subscription() {
     let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1", "partitions": 1 },
+        ])))
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "a",
+            "interests": [{
+                "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
+                "subject_tenant": Uuid::new_v4(), "ownership_filter": "entire_tenant",
+                "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+            }],
+        })))
+        .send()
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1, "positions": { ("gts.cf.core.events.topic.v1~x.eb.t1.topic.v1"): [{ "partition": 0, "value": "earliest" }] }
+        })))
+        .send()
+        .await
+        .assert_status(200);
+    let before = harness.api_v1().get_subscription(&id).send().await;
+    before.assert_status(200);
+
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/event-broker/v1/events:stream?subscription={id}"))
+        .body(Body::empty())
+        .expect("request must build");
+    let stream_response = harness
+        .router()
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the service itself must not error");
+    assert_eq!(stream_response.status(), StatusCode::OK);
+
+    let during = harness.api_v1().get_subscription(&id).send().await;
+
+    during.assert_status(200);
+    assert_eq!(during.json(), before.json());
+
+    drop(stream_response);
+}
+
+/// A memory backend that declares it cannot push heads, so the loader polls
+/// `resolve(Latest)` for them (feature 0007 §2.5); everything else is the
+/// memory backend's.
+struct PolledMemory(MemoryBackend);
+
+#[async_trait::async_trait]
+impl Backend for PolledMemory {
+    async fn provision(
+        &self,
+        topic: &TopicSpec,
+        claim: &LogClaim,
+    ) -> Result<Provisioning, BackendError> {
+        self.0.provision(topic, claim).await
+    }
+    async fn append(&self, request: &AppendRequest<'_>) -> Result<Appended, BackendError> {
+        self.0.append(request).await
+    }
+    fn dedup(&self) -> Dedup {
+        self.0.dedup()
+    }
+    fn max_events_per_append(&self) -> usize {
+        self.0.max_events_per_append()
+    }
+    async fn read(
+        &self,
+        at: &TopicPartition,
+        offset: Sequence,
+        max_events: usize,
+        wait: Wait,
+    ) -> Result<Vec<SdkEvent>, BackendError> {
+        self.0.read(at, offset, max_events, wait).await
+    }
+    async fn resolve(
+        &self,
+        at: &TopicPartition,
+        position: Position,
+    ) -> Result<Sequence, BackendError> {
+        self.0.resolve(at, position).await
+    }
+    fn watch(&self) -> Watch<'_> {
+        Watch::Poll(Duration::from_millis(20))
+    }
+    async fn query(
+        &self,
+        at: &TopicPartition,
+        range: PartitionRange,
+    ) -> Result<Vec<TopicSegment>, BackendError> {
+        self.0.query(at, range).await
+    }
+}
+
+#[tokio::test]
+async fn stream_events_delivers_a_published_event_on_a_pushed_head() {
+    delivers_a_published_event_on_its_head_change(Arc::new(MemoryBackend::new())).await;
+}
+
+#[tokio::test]
+async fn stream_events_delivers_a_published_event_on_a_polled_head() {
+    delivers_a_published_event_on_its_head_change(Arc::new(PolledMemory(MemoryBackend::new())))
+        .await;
+}
+
+/// Verifies the wake-up itself - the backend's head watch moving the
+/// partition's head in the loader (`infra::loader::heads`) - delivers a live
+/// event promptly, not just that a pre-seeded position can be replayed. A
+/// regression here would only show up as a stream that never wakes until its
+/// next heartbeat.
+async fn delivers_a_published_event_on_its_head_change(backend: Arc<dyn Backend>) {
+    let harness = EventBrokerHarness::builder()
+        .with_backend(backend)
         .with_type_registry(StaticTypesRegistry::of(json!([
             { "id": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1", "partitions": 1 },
             {
@@ -390,7 +523,7 @@ async fn stream_events_delivers_published_event_via_notification_wakeup() {
             "client_agent": "a",
             "interests": [{
                 "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
-                "tenant_id": tenant_id,
+                "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
                 "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
             }],
         })))
@@ -412,9 +545,7 @@ async fn stream_events_delivers_published_event_via_notification_wakeup() {
 
     let request = Request::builder()
         .method("GET")
-        .uri(format!(
-            "/event-broker/v1/events:stream?subscription_id={id}"
-        ))
+        .uri(format!("/event-broker/v1/events:stream?subscription={id}"))
         .body(Body::empty())
         .expect("request must build");
     let response = harness
@@ -438,8 +569,8 @@ async fn stream_events_delivers_published_event_via_notification_wakeup() {
         .with_body(Json(&json!({
             "id": event_id,
             "type": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
-            "tenant_id": tenant_id,
-            "source": "test-stream_events_delivers_published_event_via_notification_wakeup",
+            "subject_tenant": tenant_id,
+            "source": "test-delivers_a_published_event_on_its_head_change",
             "subject": "s1",
             "subject_type": "gts.x.eb.t1.subject.v1~",
             "occurred_at": chrono::Utc::now().to_rfc3339(),
@@ -450,9 +581,7 @@ async fn stream_events_delivers_published_event_via_notification_wakeup() {
 
     let event_chunk = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
         .await
-        .expect(
-            "the notification wake-up must deliver the event within 3s, not wait for a heartbeat",
-        )
+        .expect("the head change must deliver the event within 3s, not wait for a heartbeat")
         .expect("stream must not end before the event frame")
         .expect("event chunk must not be an error");
     let text = String::from_utf8_lossy(&event_chunk).into_owned();
@@ -470,11 +599,29 @@ async fn stream_events_delivers_published_event_via_notification_wakeup() {
         "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"
     );
     assert_eq!(
-        frame["payload"]["topic"],
-        "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1"
+        frame["payload"].get("topic"),
+        None,
+        "the payload names no topic: a consumer knows it from the event's type"
     );
-    assert_eq!(frame["payload"]["tenant_id"], tenant_id.to_string());
+    assert_eq!(frame["payload"]["subject_tenant"], tenant_id.to_string());
     assert_eq!(frame["payload"]["subject"], "s1");
+
+    // The head reached the loader through the backend's watch, not only a
+    // blind tail read.
+    let partition = harness
+        .topics()
+        .get(&PartitionKey::new(
+            GtsInstanceId::try_new("gts.cf.core.events.topic.v1~x.eb.t1.topic.v1").unwrap(),
+            0,
+        ))
+        .expect("the streamed partition is live");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while partition.known_head() != Some(Sequence::assigned(1)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the watch reports head 1 within 2s");
 }
 
 #[tokio::test]
@@ -505,6 +652,149 @@ async fn sse_events_returns_404_for_unknown_subscription() {
     );
 }
 
+/// Bounds a refused open: an open that is not refused never ends, and the
+/// request helper collects the whole body.
+const REFUSAL_BOUND: Duration = Duration::from_secs(10);
+
+/// A harness whose REST caller is a subject of `0x3522`, and a subscription
+/// another subject of that tenant joined and seeded in process, so only the
+/// caller decides whether its stream opens. Returns the harness and the
+/// subscription id.
+async fn harness_with_a_seeded_subscription_joined_by_another_principal()
+-> (EventBrokerHarness, Uuid) {
+    let tenant = Uuid::from_u128(0x3522);
+    let topic = GtsInstanceId::try_new("gts.cf.core.events.topic.v1~x.eb.t1.topic.v1").unwrap();
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1", "partitions": 1 },
+        ])))
+        .with_security_context(
+            toolkit_security::SecurityContext::builder()
+                .subject_id(Uuid::from_u128(0x3523))
+                .subject_tenant_id(tenant)
+                .build()
+                .unwrap(),
+        )
+        .build()
+        .await;
+    let joiner = toolkit_security::SecurityContext::builder()
+        .subject_id(Uuid::from_u128(0x3521))
+        .subject_tenant_id(tenant)
+        .build()
+        .unwrap();
+    let group = harness
+        .delivery()
+        .create_consumer_group(
+            &joiner,
+            crate::domain::model::ConsumerGroupCreateInput {
+                client_agent: Some("joiner".to_owned()),
+                description: None,
+            },
+        )
+        .await
+        .expect("the group is created")
+        .id;
+    let id = harness
+        .delivery()
+        .join(
+            &joiner,
+            crate::domain::delivery::JoinRequest {
+                consumer_group: group,
+                client_agent: "joiner".to_owned(),
+                interests: vec![crate::domain::model::Interest {
+                    topic: topic.clone(),
+                    subject_tenant: tenant,
+                    ownership: crate::domain::model::OwnershipFilter::EntireTenant,
+                    barrier_mode: crate::domain::model::BarrierMode::Respect,
+                    types: vec![
+                        gts::GtsIdPattern::try_new("gts.cf.core.events.event.v1~x.eb.t1.foo.v1~")
+                            .unwrap(),
+                    ],
+                    subject_types: Vec::new(),
+                    filter: None,
+                }],
+                session_timeout: Duration::from_secs(30),
+            },
+        )
+        .await
+        .expect("the JOIN is allowed")
+        .subscription
+        .id;
+    harness
+        .delivery()
+        .seek(
+            &joiner,
+            id,
+            1,
+            vec![crate::domain::delivery::SeekTarget {
+                topic,
+                partition: 0,
+                value: crate::domain::delivery::Position::Earliest,
+            }],
+        )
+        .await
+        .expect("the joiner's seek is allowed");
+    (harness, id)
+}
+
+#[tokio::test]
+async fn stream_events_by_another_principal_of_the_tenant_returns_403_subscription_not_owned() {
+    let (harness, id) = harness_with_a_seeded_subscription_joined_by_another_principal().await;
+
+    let resp = tokio::time::timeout(
+        REFUSAL_BOUND,
+        harness.api_v1().get_events_stream(&id.to_string()).send(),
+    )
+    .await
+    .expect("the open is refused within the bound");
+
+    resp.assert_status(403);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.permission_denied.v1~",
+            "title": "Permission Denied",
+            "status": 403,
+            "detail": "You do not have permission to perform this operation",
+            "instance": "/event-broker/v1/events:stream",
+            "context": {
+                "reason": format!("subscription '{id}' was joined by another principal"),
+                "resource_type": "gts.cf.core.events.subscription.v1~",
+            },
+        })
+    );
+    assert_eq!(harness.leases().held_count(), 0);
+}
+
+#[tokio::test]
+async fn sse_events_by_another_principal_of_the_tenant_returns_403_subscription_not_owned() {
+    let (harness, id) = harness_with_a_seeded_subscription_joined_by_another_principal().await;
+
+    let resp = tokio::time::timeout(
+        REFUSAL_BOUND,
+        harness.api_v1().get_events_sse(&id.to_string()).send(),
+    )
+    .await
+    .expect("the open is refused within the bound");
+
+    resp.assert_status(403);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.permission_denied.v1~",
+            "title": "Permission Denied",
+            "status": 403,
+            "detail": "You do not have permission to perform this operation",
+            "instance": "/event-broker/v1/events:sse",
+            "context": {
+                "reason": format!("subscription '{id}' was joined by another principal"),
+                "resource_type": "gts.cf.core.events.subscription.v1~",
+            },
+        })
+    );
+    assert_eq!(harness.leases().held_count(), 0);
+}
+
 #[tokio::test]
 async fn sse_events_happy_path_opens_a_text_event_stream() {
     let harness = EventBrokerHarness::builder()
@@ -525,7 +815,7 @@ async fn sse_events_happy_path_opens_a_text_event_stream() {
             "client_agent": "a",
             "interests": [{
                 "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
-                "tenant_id": Uuid::new_v4(),
+                "subject_tenant": Uuid::new_v4(), "ownership_filter": "entire_tenant",
                 "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
             }],
         })))
@@ -547,7 +837,7 @@ async fn sse_events_happy_path_opens_a_text_event_stream() {
 
     let request = Request::builder()
         .method("GET")
-        .uri(format!("/event-broker/v1/events:sse?subscription_id={id}"))
+        .uri(format!("/event-broker/v1/events:sse?subscription={id}"))
         .body(Body::empty())
         .expect("request must build");
     let response = harness
@@ -577,6 +867,156 @@ async fn sse_events_happy_path_opens_a_text_event_stream() {
         "event: topology\ndata: {\"kind\":\"topology\",\"topology_version\":1,\"assigned\":\
          [{\"topic\":\"gts.cf.core.events.topic.v1~x.eb.t1.topic.v1\",\"partition\":0,\"offset\":0,\
          \"last_examined\":0}]}\n\n"
+    );
+}
+
+/// Joins a fresh group to the one-partition topic and seeks it to earliest, so
+/// the returned subscription id opens a stream.
+async fn seeded_subscription(harness: &EventBrokerHarness) -> String {
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "a",
+            "interests": [{
+                "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
+                "subject_tenant": Uuid::new_v4(), "ownership_filter": "entire_tenant",
+                "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+            }],
+        })))
+        .send()
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1, "positions": { ("gts.cf.core.events.topic.v1~x.eb.t1.topic.v1"): [{ "partition": 0, "value": "earliest" }] }
+        })))
+        .send()
+        .await
+        .assert_status(200);
+    id
+}
+
+/// The stream query parameter is `subscription`: an openable subscription named
+/// under `subscription_id` is refused with `400` (not ignored, not opened) and
+/// takes no lease; the same id under `subscription` opens.
+#[tokio::test]
+async fn stream_events_refuses_the_subscription_id_query_and_opens_under_subscription() {
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1", "partitions": 1 },
+        ])))
+        .build()
+        .await;
+    let id = seeded_subscription(&harness).await;
+
+    let refused = RequestCase::new(&harness, Method::GET, "/event-broker/v1/events:stream")
+        .with_query("subscription_id", id.as_str())
+        .send()
+        .await;
+
+    refused.assert_status(400);
+    assert_eq!(
+        refused.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidQuery: unknown field `subscription_id`, expected `subscription`",
+            "instance": "/event-broker/v1/events:stream",
+            "context": {
+                "format": "InvalidQuery: unknown field `subscription_id`, expected `subscription`",
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    assert_eq!(harness.leases().held_count(), 0);
+
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/event-broker/v1/events:stream?subscription={id}"))
+        .body(Body::empty())
+        .expect("request must build");
+    let response = harness
+        .router()
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the service itself must not error");
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        content_type.starts_with("multipart/mixed; boundary="),
+        "expected a multipart stream, got content type '{content_type}'"
+    );
+}
+
+/// As `stream_events_refuses_the_subscription_id_query_and_opens_under_subscription`,
+/// for `:sse`.
+#[tokio::test]
+async fn sse_events_refuses_the_subscription_id_query_and_opens_under_subscription() {
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1", "partitions": 1 },
+        ])))
+        .build()
+        .await;
+    let id = seeded_subscription(&harness).await;
+
+    let refused = RequestCase::new(&harness, Method::GET, "/event-broker/v1/events:sse")
+        .with_query("subscription_id", id.as_str())
+        .send()
+        .await;
+
+    refused.assert_status(400);
+    assert_eq!(
+        refused.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidQuery: unknown field `subscription_id`, expected `subscription`",
+            "instance": "/event-broker/v1/events:sse",
+            "context": {
+                "format": "InvalidQuery: unknown field `subscription_id`, expected `subscription`",
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    assert_eq!(harness.leases().held_count(), 0);
+
+    let request = Request::builder()
+        .method("GET")
+        .uri(format!("/event-broker/v1/events:sse?subscription={id}"))
+        .body(Body::empty())
+        .expect("request must build");
+    let response = harness
+        .router()
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the service itself must not error");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap()),
+        Some("text/event-stream")
     );
 }
 
@@ -669,7 +1109,7 @@ async fn second_join_pushes_topology_frame_to_existing_stream() {
             "client_agent": "a",
             "interests": [{
                 "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
-                "tenant_id": tenant_id,
+                "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
                 "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
             }],
         })))
@@ -700,7 +1140,7 @@ async fn second_join_pushes_topology_frame_to_existing_stream() {
     let req_a = Request::builder()
         .method("GET")
         .uri(format!(
-            "/event-broker/v1/events:stream?subscription_id={id_a}"
+            "/event-broker/v1/events:stream?subscription={id_a}"
         ))
         .body(Body::empty())
         .unwrap();
@@ -722,7 +1162,7 @@ async fn second_join_pushes_topology_frame_to_existing_stream() {
             "client_agent": "b",
             "interests": [{
                 "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
-                "tenant_id": tenant_id,
+                "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
                 "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
             }],
         })))
@@ -774,7 +1214,7 @@ async fn leave_pushes_terminal_frame_to_surviving_stream() {
                     "client_agent": client_agent,
                     "interests": [{
                         "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
-                        "tenant_id": tenant_id,
+                        "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
                         "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
                     }],
                 })))
@@ -823,7 +1263,7 @@ async fn leave_pushes_terminal_frame_to_surviving_stream() {
     let req_b = Request::builder()
         .method("GET")
         .uri(format!(
-            "/event-broker/v1/events:stream?subscription_id={id_b}"
+            "/event-broker/v1/events:stream?subscription={id_b}"
         ))
         .body(Body::empty())
         .unwrap();
@@ -936,7 +1376,7 @@ async fn a_stream_delivers_only_events_matching_its_interests() {
             "client_agent": "a",
             "interests": [{
                 "topic": TOPIC,
-                "tenant_id": tenant_id,
+                "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
                 // Only one of the two registered types.
                 "types": [WANTED],
             }],
@@ -966,7 +1406,7 @@ async fn a_stream_delivers_only_events_matching_its_interests() {
             .with_body(Json(&json!({
                 "id": Uuid::new_v4(),
                 "type": kind,
-                "tenant_id": tenant_id,
+                "subject_tenant": tenant_id,
                 "source": "test-a_stream_delivers_only_events_matching_its_interests",
                 "subject": subject,
                 "subject_type": "gts.x.eb.t1.subject.v1~",
@@ -979,9 +1419,7 @@ async fn a_stream_delivers_only_events_matching_its_interests() {
 
     let request = Request::builder()
         .method("GET")
-        .uri(format!(
-            "/event-broker/v1/events:stream?subscription_id={id}"
-        ))
+        .uri(format!("/event-broker/v1/events:stream?subscription={id}"))
         .body(Body::empty())
         .expect("request must build");
     let response = harness

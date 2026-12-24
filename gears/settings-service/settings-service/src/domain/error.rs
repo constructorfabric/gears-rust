@@ -25,7 +25,7 @@ use toolkit_macros::domain_model;
 
 /// A failure raised inside the gear.
 #[domain_model]
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DomainError {
     /// A request field failed validation. Renders as `400` with a field-level

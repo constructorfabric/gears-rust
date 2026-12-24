@@ -2,8 +2,8 @@
 //!
 //! The licensing contracts the fakes are exercised against live in
 //! [`crate::test_contracts`]; they are re-exported here so a test file needs one
-//! import. For the plugin-discovery registry, use `MockTypesRegistryClient` and
-//! `make_test_instance` from `types_registry_sdk::testing` directly.
+//! import. The plugin-discovery registry is the platform registry fake,
+//! `types_registry_sdk::testing_platform::MockTypesRegistry`.
 
 #![allow(clippy::missing_panics_doc)]
 
@@ -20,17 +20,19 @@ use license_resolver_sdk::{
 use serde_json::{Map, Value, json};
 use toolkit::client_hub::{ClientHub, ClientScope};
 use toolkit_macros::domain_model;
-use types_registry_sdk::testing::{MockTypesRegistryClient, make_test_instance};
-use types_registry_sdk::{GtsTypeSchema, TypesRegistryClient};
+use types_registry_sdk::testing_platform::MockTypesRegistry;
+use types_registry_sdk::{GtsTypeSchema, LifecycleStatus, Ownership, TypeSchema};
 use uuid::Uuid;
 
 use super::ports::{
     CheckOutcome, ContractRegistry, ContractRegistryError, LicenseMetrics, ViolationKind,
 };
 pub use crate::test_contracts::{
-    BARE_RESOURCE, MODEL_USAGE_RESOURCE, RESOURCE_BASE, SUBJECT_BASE, TENANT_SUBJECT,
-    TestModelUsageResourceV1, USER_SUBJECT, bare_resource_schema, model_usage_schema,
-    resource_base_schema, subject_base_schema, tenant_subject_schema, user_subject_schema,
+    ADMIN_SUBJECT, BARE_RESOURCE, MODEL_USAGE_RESOURCE, OPERATOR_PRINCIPAL, PRINCIPAL_BASE,
+    RESOURCE_BASE, SEAT_SUBJECT, SUBJECT_BASE, TENANT_SUBJECT, TestModelUsageResourceV1,
+    USER_PRINCIPAL, USER_SUBJECT, admin_subject_schema, bare_resource_schema, model_usage_schema,
+    principal_schemas, resource_base_schema, seat_subject_schema, subject_base_schema,
+    tenant_subject_schema, user_subject_schema,
 };
 
 #[must_use]
@@ -65,11 +67,12 @@ pub fn resource(type_id: &str, id: Option<&str>, meta: Value) -> Resource {
 
 #[must_use]
 pub fn request(subject: Subject, resource: Resource) -> LicenseCheckRequest {
-    let context = LicenseCheckContext::builder()
-        .tenant_id(test_tenant())
-        .build()
-        .expect("tenant is set");
-    LicenseCheckRequest::new(subject, resource, context)
+    LicenseCheckRequest::new(
+        test_tenant(),
+        subject,
+        resource,
+        LicenseCheckContext::default(),
+    )
 }
 
 /// A request that conforms to both test contracts.
@@ -135,10 +138,16 @@ impl FakeContractRegistry {
         }
     }
 
-    /// Registry holding both conforming test contracts.
+    /// Registry holding the conforming test contracts and the principal types.
     #[must_use]
     pub fn with_test_contracts() -> Self {
-        Self::new().with_contracts([user_subject_schema(), model_usage_schema()])
+        Self::new()
+            .with_contracts([
+                user_subject_schema(),
+                seat_subject_schema(),
+                model_usage_schema(),
+            ])
+            .with_contracts(principal_schemas())
     }
 
     #[must_use]
@@ -149,7 +158,7 @@ impl FakeContractRegistry {
 
 #[async_trait]
 impl ContractRegistry for FakeContractRegistry {
-    async fn contract_schema(&self, type_id: &str) -> Result<GtsTypeSchema, ContractRegistryError> {
+    async fn contract_schema(&self, type_id: &str) -> Result<TypeSchema, ContractRegistryError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         match self.always_fails {
             Some(FailureKind::Malformed) => {
@@ -166,8 +175,25 @@ impl ContractRegistry for FakeContractRegistry {
         }
         self.contracts
             .get(type_id)
-            .cloned()
+            .map(contract_of)
             .ok_or(ContractRegistryError::Unregistered)
+    }
+}
+
+/// `schema` as the registry adapter reports it: the chain resolved.
+#[must_use]
+pub fn contract_of(schema: &GtsTypeSchema) -> TypeSchema {
+    TypeSchema {
+        type_id: schema.type_id.clone(),
+        type_uuid: schema.type_uuid,
+        lifecycle_status: LifecycleStatus::Active,
+        ownership: Ownership::Global,
+        origin: None,
+        content: Some(schema.raw_schema.clone()),
+        resolved_schema: Some(schema.effective_schema()),
+        effective_traits: Some(schema.effective_traits()),
+        effective_traits_schema: None,
+        provenance: None,
     }
 }
 
@@ -320,18 +346,42 @@ pub fn hub_with_registry_and_plugin(
 pub fn counting_hub_with_registry_only(
     instance_id: &str,
     vendor: &str,
-) -> (Arc<ClientHub>, Arc<MockTypesRegistryClient>) {
-    let hub = empty_hub();
-    let instance = make_test_instance(instance_id, plugin_content(instance_id, vendor));
-    let registry = Arc::new(MockTypesRegistryClient::new().with_instances([instance]));
-    hub.register::<dyn TypesRegistryClient>(registry.clone() as Arc<dyn TypesRegistryClient>);
+) -> (Arc<ClientHub>, Arc<MockTypesRegistry>) {
+    let (hub, registry) = hub_with_platform_registry();
+    registry.seed(instance_id, plugin_content(instance_id, vendor));
     (hub, registry)
 }
 
 #[must_use]
 pub fn hub_without_plugin_instances() -> Arc<ClientHub> {
+    hub_with_platform_registry().0
+}
+
+/// Hub with the platform registry fake, holding the process inventory.
+#[must_use]
+pub fn hub_with_platform_registry() -> (Arc<ClientHub>, Arc<MockTypesRegistry>) {
     let hub = empty_hub();
-    let registry: Arc<dyn TypesRegistryClient> = Arc::new(MockTypesRegistryClient::new());
-    hub.register::<dyn TypesRegistryClient>(registry);
-    hub
+    let registry = Arc::new(MockTypesRegistry::new());
+    registry.seed_inventory();
+    registry.install(&hub);
+    (hub, registry)
+}
+
+/// Principal type → Subject contract type, as configured.
+#[must_use]
+pub fn principal_mapping(entries: &[(&str, &str)]) -> HashMap<String, GtsTypeId> {
+    entries
+        .iter()
+        .map(|(principal, subject)| ((*principal).to_owned(), GtsTypeId::new(subject)))
+        .collect()
+}
+
+/// The conforming test resource.
+#[must_use]
+pub fn model_usage() -> Resource {
+    resource(
+        MODEL_USAGE_RESOURCE,
+        Some("gpt-4o"),
+        json!({ "model_vendor": "openai", "model_name": "gpt-4o" }),
+    )
 }

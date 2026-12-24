@@ -2,8 +2,9 @@ mod direct;
 mod event_factory;
 #[cfg(feature = "db")]
 mod migrations;
+#[cfg(feature = "outbox")]
 mod partitioning;
-#[cfg(feature = "db")]
+#[cfg(feature = "outbox")]
 mod registration;
 mod schema_cache;
 mod types;
@@ -12,27 +13,26 @@ mod types;
 mod direct_tests;
 #[cfg(all(test, feature = "outbox"))]
 mod outbox_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "outbox"))]
 mod partitioning_tests;
 
-#[cfg(feature = "db")]
+#[cfg(feature = "outbox")]
 mod db;
 #[cfg(feature = "outbox")]
 mod outbox;
+#[cfg(feature = "outbox")]
+mod outbox_setup;
 
-pub use crate::api::{IngestOutcome, PartitionCursor, ProducerCursors, ProducerMode, TopicCursors};
-pub use direct::{Producer, ProducerBuilder};
-pub use types::{DirectDeduplication, ProducerIdentity, ValidationTiming};
+pub use crate::api::{IngestOutcome, ProducerCursors, ProducerMode, TopicCursors};
+pub use direct::{DirectProducer, DirectProducerBuilder};
 
-#[cfg(feature = "db")]
-pub use db::{DbProducer, DbProducerBuilder, UnknownProducerAction};
 #[cfg(feature = "db")]
 pub use migrations::producer_registration_migrations;
+#[cfg(all(feature = "outbox", any(test, feature = "test-util")))]
+pub use outbox::TEST_QUEUE;
 #[cfg(feature = "outbox")]
-pub use outbox::{
-    ProducerOutbox, ProducerOutboxEnvelope, ProducerOutboxHandle, ProducerOutboxQueue,
+pub use outbox_setup::{
+    OutboxBinder, OutboxProducer, OutboxProducerHandle, OutboxSetup, OutboxSetupBuilder,
 };
-#[cfg(feature = "db")]
-pub use types::{
-    DbDeduplication, ManagedDeduplication, MissingProducerRegistration, UnknownProducerRegistration,
-};
+#[cfg(feature = "outbox")]
+pub use types::{ManagedRegistration, OutboxRegistration};

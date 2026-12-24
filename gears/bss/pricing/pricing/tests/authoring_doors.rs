@@ -50,6 +50,15 @@ impl authz_resolver_sdk::AuthZResolverApi for Resolver {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: toolkit_security::PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, toolkit_canonical_errors::CanonicalError>
+    {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 struct Fixture {
     app: Router,
@@ -64,13 +73,14 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Self {
         let (db, _, tenant, dsn) = storage_support::test_db().await;
+        let hub = Arc::new(toolkit::ClientHub::default());
+        bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new()
+            .refusing_reads_in_transactions(db.db())
+            .install(&hub);
         let state = Arc::new(
-            bss_pricing::api::rest::authoring::AuthoringState::new(
-                db.clone(),
-                Arc::new(toolkit::ClientHub::default()),
-            )
-            .await
-            .unwrap(),
+            bss_pricing::api::rest::authoring::AuthoringState::new(db.clone(), hub)
+                .await
+                .unwrap(),
         );
         // The gear mounts two routers (`module.rs`): authoring and the consumer reads.
         let production = |registry: &toolkit::api::OpenApiRegistryImpl| {
@@ -273,45 +283,6 @@ async fn books_positive_preconditions_validation_and_post_replay() {
     assert!(clear.1["valid_until"].is_null());
 }
 #[tokio::test]
-async fn settings_positive_preconditions_and_matrix_8_templates() {
-    let f = Fixture::new().await;
-    let (s, mut body, tag) = f.call("GET", "/settings", json!({}), None, None).await;
-    assert_eq!(s, 200);
-    assert_eq!(tag, "\"0\"");
-    // What the read adds to what the PUT takes (D-438): the version and who changed it when.
-    for field in ["version", "updated_at", "updated_by"] {
-        body.as_object_mut().unwrap().remove(field);
-    }
-    body["invoice_line_templates"] = json!({"usage":"{sku}"});
-    assert_eq!(
-        f.call("PUT", "/settings", body.clone(), None, None).await.0,
-        400
-    );
-    let saved = f
-        .call("PUT", "/settings", body.clone(), Some(&tag), None)
-        .await;
-    assert_eq!(saved.0, 200, "{saved:?}");
-    assert_eq!(
-        f.call("PUT", "/settings", body.clone(), Some(&tag), None)
-            .await
-            .0,
-        409
-    );
-    for template in ["", "{phase}", "{unknown}", "{sku_name"] {
-        body["invoice_line_templates"] = json!({"usage":template});
-        assert_eq!(
-            f.call("PUT", "/settings", body.clone(), Some(&saved.2), None)
-                .await
-                .0,
-            400
-        );
-    }
-    assert_eq!(
-        f.call("GET", "/settings", json!({}), None, None).await.1,
-        saved.1
-    );
-}
-#[tokio::test]
 async fn dimension_registry_positive_preconditions_and_matrix_11() {
     let f = Fixture::new().await;
     let (s, b, tag) = f
@@ -390,8 +361,6 @@ async fn every_route_denies_authorization_before_preconditions_or_disclosure() {
         ("GET", format!("/price-books/{id}/entries")),
         ("GET", format!("/price-books/{id}/export")),
         ("GET", "/settings".into()),
-        ("PUT", "/settings".into()),
-        ("GET", "/currencies".into()),
         ("GET", "/dimension-keys".into()),
         ("PUT", "/dimension-keys".into()),
         ("POST", format!("/price-book-entries/{id}/prices")),
@@ -445,6 +414,33 @@ async fn every_route_denies_authorization_before_preconditions_or_disclosure() {
             "{method} {path}"
         );
     }
+    // D-537: the currency table is the one door that asks no permission. A PDP that denies
+    // everything is never asked, and a caller with no security context is still 401.
+    let (status, body, _) = request(
+        &f.denied,
+        &f.ctx,
+        "GET",
+        "/currencies",
+        json!({}),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["items"].as_array().map(Vec::len), Some(165), "{body}");
+    let response = f
+        .denied
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/bss-pricing/v1/currencies")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 401, "no context, no table");
 }
 
 use bss_pricing::infra::storage::{
@@ -710,10 +706,11 @@ async fn authorization_labels_actions_and_cross_tenant_reads_are_pinned() {
             "price_book",
             "read",
         ),
+        // D-573: the temporary read of the tenant settings, under the grant it always had.
         ("GET", "/settings".into(), "config", "read"),
-        ("PUT", "/settings".into(), "config", "settings"),
-        // D-537: the deployment's table, read under config read like the settings.
-        ("GET", "/currencies".into(), "config", "read"),
+        // D-537: the deployment's table, read by any authenticated caller; an empty label
+        // marks the one door that asks no permission.
+        ("GET", "/currencies".into(), "", ""),
         ("GET", "/dimension-keys".into(), "config", "read"),
         ("PUT", "/dimension-keys".into(), "config", "settings"),
         (
@@ -864,10 +861,10 @@ async fn authorization_labels_actions_and_cross_tenant_reads_are_pinned() {
             )
         })
         .collect();
-    // 61: run 9.7's batch checks read (D-482), run 9.8b's plans counts (D-485), the cancel and
+    // 60: run 9.7's batch checks read (D-482), run 9.8b's plans counts (D-485), the cancel and
     // end doors (D-520, D-521), the book's archive and unarchive (D-522), and the currency table
-    // (D-537).
-    assert_eq!(table.len(), 61);
+    // (D-537), and the temporary settings read (D-573).
+    assert_eq!(table.len(), 60);
     assert_eq!(rows.len(), table.len(), "one row per route");
     assert_eq!(
         rows, f.registered,
@@ -890,21 +887,22 @@ async fn authorization_labels_actions_and_cross_tenant_reads_are_pinned() {
             403,
             "{method} {path}"
         );
-        assert_eq!(
-            request(
-                &f.app,
-                &context("wrong:wrong"),
-                method,
-                &path,
-                json!({}),
-                None,
-                None
-            )
-            .await
-            .0,
-            403,
-            "{method} {path}"
-        );
+        let wrong = request(
+            &f.app,
+            &context("wrong:wrong"),
+            method,
+            &path,
+            json!({}),
+            None,
+            None,
+        )
+        .await
+        .0;
+        if label.is_empty() {
+            assert_eq!(wrong, 200, "{method} {path}: no grant is asked");
+        } else {
+            assert_eq!(wrong, 403, "{method} {path}");
+        }
     }
     let stranger = SecurityContext::builder()
         .subject_id(Uuid::new_v4())
@@ -948,16 +946,4 @@ async fn a_nul_character_in_free_text_is_refused_before_any_write() {
         list["page_info"]["next_cursor"].is_null(),
         "one page is the whole list: {list}"
     );
-    let (_, _, tag) = f.call("GET", "/settings", json!({}), None, None).await;
-    let (status, b, _) = f
-        .call(
-            "PUT",
-            "/settings",
-            json!({"default_timing":"advance","default_gl":"gl\u{0}x","invoice_line_templates":{}}),
-            Some(&tag),
-            None,
-        )
-        .await;
-    assert_eq!(status, 400, "{b}");
-    assert!(b.to_string().contains("VALIDATION"), "{b}");
 }

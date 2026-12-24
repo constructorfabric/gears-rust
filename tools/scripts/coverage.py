@@ -21,6 +21,7 @@ import yaml
 
 # Import prereq gear for environment validation
 from lib.prereq import check_environment_ready
+from lib.e2e_budgets import SERVER_STARTUP_TIMEOUT_SECS
 from lib.platform import (
     e2e_env_overrides,
     find_binary,
@@ -146,7 +147,9 @@ def ensure_coverage_disk_space():
     sys.exit(1)
 
 
-def wait_for_health(base_url, timeout_secs=30, log_path: Optional[Path] = None):
+def wait_for_health(
+    base_url, timeout_secs=SERVER_STARTUP_TIMEOUT_SECS, log_path: Optional[Path] = None,
+):
     """Wait for the server to be healthy.
 
     Tries both /healthz and /health. On timeout, prints tail of server logs
@@ -296,9 +299,9 @@ def categorize_file(rel_path):
         # Use the submodule name so each one gets its own report row.
         parts = rel_path.split('/')
         if len(parts) >= 3 and parts[1] == 'system':
-            return 'module', parts[2]
+            return 'gear', parts[2]
         if len(parts) >= 2:
-            return 'module', parts[1]
+            return 'gear', parts[1]
         return 'file', None
     elif rel_path.startswith('apps/'):
         # Apps are individual files
@@ -342,7 +345,7 @@ def aggregate_coverage_data(files_data, project_root):
     Returns: (individual_files, aggregated_groups, total)
     """
     individual_files = []
-    groups = {}  # module/lib name -> aggregated stats
+    groups = {}  # gear/lib name -> aggregated stats
     total_stats = {
         'regions': {'covered': 0, 'total': 0},
         'functions': {'covered': 0, 'total': 0},
@@ -380,7 +383,7 @@ def aggregate_coverage_data(files_data, project_root):
         individual_files.append(file_stats)
 
         # Aggregate into groups (gears/libs)
-        if category in ['module', 'lib'] and group_name:
+        if category in ['gear', 'lib'] and group_name:
             if group_name not in groups:
                 groups[group_name] = {
                     'name': group_name,
@@ -512,7 +515,7 @@ def format_custom_coverage_report(json_data,
                 "lines": {"covered": 0, "total": loc_total},
             }
             individual_files.append(file_stats)
-            if category in ["module", "lib"] and group_name:
+            if category in ["gear", "lib"] and group_name:
                 found = None
                 for g in groups:
                     if g["name"] == group_name and g["type"] == category:
@@ -582,7 +585,8 @@ def collect_unit_coverage(
     output_dir,
     config_file=None,
     test_filter=None,
-    skip_build=False
+    skip_build=False,
+    features=None,
 ):
     """Collect coverage from unit tests.
 
@@ -591,6 +595,7 @@ def collect_unit_coverage(
         config_file: Optional config file path
         test_filter: Optional package filter (e.g., 'toolkit-db')
         skip_build: If True, skip clean and test execution
+        features: Optional comma-separated Cargo features for the package
 
     Returns:
         int: process exit code from the test run (0 means success)
@@ -627,6 +632,8 @@ def collect_unit_coverage(
     # Branch coverage will be 0 without it, but region coverage
     # provides good coverage metrics for Rust code
     append_local_coverage_features(cmd, include_server_features)
+    if features:
+        cmd.extend(["--features", features])
     cmd.append("--no-report")
 
     # Keep local coverage independent from Docker-backed integration tests.
@@ -937,7 +944,12 @@ def collect_e2e_local_coverage(
     try:
         # Wait for server to be ready (TCP first, then HTTP health)
         wait_for_tcp("127.0.0.1", desired_port, timeout_secs=30, log_path=log_file)
-        wait_for_health(base_url, timeout_secs=90, log_path=log_file)
+        # 90 s predates the shared budget; kept so this path does not get less time.
+        wait_for_health(
+            base_url,
+            timeout_secs=max(90, SERVER_STARTUP_TIMEOUT_SECS),
+            log_path=log_file,
+        )
 
         # Run e2e tests
         pytest_result = run_e2e_tests(base_url, test_filter)
@@ -1091,7 +1103,8 @@ def generate_reports(output_dir, mode, threshold=COVERAGE_THRESHOLD, use_color=F
     return custom_report
 
 
-def run_coverage_workflow(mode, output_dir, config_file, test_filter, skip_build, threshold):
+def run_coverage_workflow(mode, output_dir, config_file, test_filter, skip_build, threshold,
+                          features=None):
     """Common workflow for running coverage collection and report generation.
 
     Args:
@@ -1101,12 +1114,13 @@ def run_coverage_workflow(mode, output_dir, config_file, test_filter, skip_build
         test_filter: Optional test filter
         skip_build: Whether to skip build/test execution
         threshold: Coverage threshold percentage
+        features: Optional comma-separated Cargo features (unit mode only)
     """
     use_color = supports_color()  # Auto-detect color support
 
     if mode == "unit":
         tests_rc = collect_unit_coverage(
-            output_dir, config_file, test_filter, skip_build
+            output_dir, config_file, test_filter, skip_build, features
         )
         report_mode = "unit tests"
     elif mode == "e2e-local":
@@ -1132,7 +1146,9 @@ def cmd_coverage_unit(args):
     skip_build = args.skip_build if hasattr(args, 'skip_build') else False
     threshold = args.threshold if hasattr(args, 'threshold') else COVERAGE_THRESHOLD
 
-    run_coverage_workflow("unit", output_dir, config_file, test_filter, skip_build, threshold)
+    run_coverage_workflow(
+        "unit", output_dir, config_file, test_filter, skip_build, threshold, args.features
+    )
 
 
 def cmd_coverage_e2e(args):
@@ -1175,6 +1191,8 @@ def cmd_coverage_combined(args):
     else:
         unit_cmd.append("--workspace")
     append_local_coverage_features(unit_cmd, include_server_features=package is None)
+    if args.features:
+        unit_cmd.extend(["--features", args.features])
     unit_cmd.extend(["--no-report", "--"])
     for test_name in LOCAL_COVERAGE_SKIPPED_TESTS:
         unit_cmd.extend(["--skip", test_name])
@@ -1199,7 +1217,7 @@ def cmd_coverage_combined(args):
     try:
         # Wait for server to be ready
         wait_for_tcp("127.0.0.1", port, timeout_secs=30, log_path=log_file)
-        wait_for_health(base_url, timeout_secs=60, log_path=log_file)
+        wait_for_health(base_url, log_path=log_file)
 
         # Run E2E tests
         pytest_result = run_e2e_tests(base_url, e2e_target)
@@ -1249,8 +1267,8 @@ def validate_environment(command):
         print("\nERROR: Environment validation failed for "
               "{} coverage.".format(command))
         print("Please install missing prerequisites and try again.")
-        print("You can run 'python3 scripts/check_local_env.py --mode core' "
-              "or 'python3 scripts/check_local_env.py --mode e2e-local' "
+        print("You can run 'python3 tools/scripts/check_local_env.py --mode core' "
+              "or 'python3 tools/scripts/check_local_env.py --mode e2e-local' "
               "to see detailed requirements.")
         sys.exit(1)
 
@@ -1329,6 +1347,14 @@ Examples:
         action="store_true",
         help="Skip environment prerequisite validation (not recommended)"
     )
+    p_unit.add_argument(
+        "--features",
+        help=(
+            "Comma-separated Cargo features for the unit tests "
+            "(Makefile GEAR_FEATURES=, plus the gear's own, e.g. oagw's cluster)"
+        ),
+        default=None
+    )
     p_unit.set_defaults(func=cmd_coverage_unit)
 
     # E2E coverage
@@ -1404,6 +1430,14 @@ Examples:
         "--skip-env-check",
         action="store_true",
         help="Skip environment prerequisite validation (not recommended)"
+    )
+    p_combined.add_argument(
+        "--features",
+        help=(
+            "Comma-separated Cargo features for the unit tests "
+            "(Makefile GEAR_FEATURES=, plus the gear's own, e.g. oagw's cluster)"
+        ),
+        default=None
     )
     p_combined.set_defaults(func=cmd_coverage_combined)
 

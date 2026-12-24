@@ -11,7 +11,8 @@ use crate::infra::events::{self, enqueue_typed};
 use crate::test_support::{authed_ctx, flat_in_enforcer, resolved_usage_types, test_db_with};
 use axum::{Router, body::Body, http::Request};
 use event_broker::test_support::{EventBrokerHarness, StaticTypesRegistry};
-use event_broker_sdk::{Sequence, api::EventBrokerApi};
+use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
+use event_broker_sdk::{GtsInstanceId, Sequence, api::EventBrokerApi};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, time::Duration};
 use toolkit_db::secure::TxConfig;
@@ -37,7 +38,7 @@ async fn bound() -> (
     Arc<crate::api::rest::ApiState>,
     Uuid,
     crate::test_support::TestDsn,
-    event_broker_sdk::ProducerOutboxHandle,
+    event_broker_sdk::OutboxProducerHandle,
     EventBrokerHarness,
 ) {
     let mut spec = vec![json!({"id": TOPIC, "partitions": PARTITIONS})];
@@ -89,9 +90,9 @@ async fn bound() -> (
         hub: Arc::clone(&hub),
         actor_names: crate::api::rest::ApiState::names_from(&hub),
     });
-    // Let the outbox's first reconcile pass run on the empty queue, so that only a wake, or the
-    // reconciler's next pass a minute later, can move a row written after this.
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Wait for the outbox's first reconcile pass to run on the empty queue, so that only a wake,
+    // or the reconciler's next pass a minute later, can move a row written after this.
+    handle.first_reconcile_pass().await;
     (state, tenant, dsn, handle, broker)
 }
 
@@ -99,19 +100,17 @@ async fn bound() -> (
 async fn stored(broker: &EventBrokerHarness) -> Vec<(String, Value)> {
     let mut all = Vec::new();
     for partition in 0..PARTITIONS {
+        let at = TopicPartition::new(
+            GtsInstanceId::try_new(TOPIC).unwrap(),
+            Partition::new(partition),
+        );
         let events = broker
             .backend()
-            .read(
-                broker.security_context(),
-                TOPIC,
-                partition,
-                Sequence::NONE,
-                1024,
-            )
+            .read(&at, Sequence::NONE, 1024, Wait::No)
             .await
             .unwrap();
         for event in events {
-            all.push((event.type_id.to_string(), event.data.unwrap_or_default()));
+            all.push((event.event_type.to_string(), event.data.unwrap_or_default()));
         }
     }
     all
@@ -183,7 +182,7 @@ async fn enqueue(
         move |tx, outbox| {
             let event = event.clone();
             Box::pin(async move {
-                enqueue_typed(&outbox, tx, event).await?;
+                enqueue_typed(&outbox, tx, event, SKU_SUBJECT_TYPE).await?;
                 tokio::time::sleep(hold).await;
                 if commit {
                     Ok(())
@@ -213,6 +212,12 @@ async fn commit_unwoken(state: &crate::api::rest::ApiState, event: SkuPublished)
             move |tx| {
                 let (producer, event) = (producer.clone(), event.clone());
                 Box::pin(async move {
+                    let (subject, tenant_id) = (event.sku_id.to_string(), event.tenant_id);
+                    let event = event_broker_sdk::EventV1::builder(event)
+                        .subject_tenant(tenant_id)
+                        .subject(subject)
+                        .subject_type_of(event_broker_sdk::GtsTypeId::new(SKU_SUBJECT_TYPE))
+                        .build()?;
                     producer.enqueue(tx, event).await?.discard();
                     Ok(())
                 })
@@ -288,7 +293,7 @@ async fn a_retried_attempt_drops_the_wakes_of_the_attempt_before() {
             let (seen, contended) = (seen.clone(), contended.clone());
             Box::pin(async move {
                 if seen.fetch_add(1, Ordering::SeqCst) == 0 {
-                    enqueue_typed(&outbox, tx, contended).await?;
+                    enqueue_typed(&outbox, tx, contended, SKU_SUBJECT_TYPE).await?;
                     return Err(TxError::Contended(sea_orm::DbErr::Custom(
                         "error returned from database: (code: 5) database is locked".into(),
                     )));

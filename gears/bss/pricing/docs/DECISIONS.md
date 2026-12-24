@@ -39,7 +39,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-400 | H | Toolkit outbox and broker TypedEvent own event delivery | DECIDED 2026-09-25 · Phase 2 plan Task 2a.2 and 2c.8; Products phase 1 pattern |
 | D-401 | H | Reference work is a durable op written before reserve | DECIDED 2026-09-25 · Phase 2 plan 2c.1/2c.6; plan review findings 2, 3; amended 2026-10-02 |
 | D-402 | H | The pair guard compares SKU metering as of each price's start | DECIDED 2026-09-25 · Phase 2 reconciliation matrix row 24; spec §5 pair guard; supersession-continuity family |
-| D-403 | M | Validation refusals are 400 with a code; no wire 422 | DECIDED 2026-09-25 · toolkit canonical error mapping; Products phase 1 behaviour; deviation from spec §2 decision 16 and §6 |
+| D-403 | M | Validation refusals are 400 with a code; no wire 422 | DECIDED 2026-09-25 · toolkit canonical error mapping; Products phase 1 behaviour; deviation from spec §2 decision 16 and §6; extended by D-565 |
 | D-404 | H | A draft belongs to its author | DECIDED 2026-09-25 · Phase 2 review (chains MEDIUM-1, docs F2); spec §6 "author ≠ approver" (finding 8) |
 | D-405 | M | Publish changes completes a selected pair | DECIDED 2026-09-25 · Phase 2 plan and reconciliation row 23; Phase 2 review (docs F4) |
 | D-406 | H | A temporary window is not crossed | DECIDED 2026-09-25 · Phase 2 second review (behaviour MEDIUM-2) |
@@ -57,13 +57,13 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-418 | H | A plan revision is submitted under plan:submit | DECIDED 2026-09-26 · Phase 3 review, fix run 7 (surface S-4); corrects the run 3.4 brief |
 | D-419 | H | Resolve answers one revision on one date, with the caller's pins | DECIDED 2026-09-26 · Phase 4 plan rev 3 (Run 4.2); spec §7.1; plan review M4 b, L4, L7; amended by D-454, D-467 |
 | D-420 | H | The matrix and the walk: a binding is always in force | DECIDED 2026-09-26 · Phase 4 plan rev 3 (Run 4.2); owner, 2026-09-26 (no promotion rule; rule 4 as recommended); spec §2.4, §5, §7.1; plan review H2, M4, L1; amended by D-467, D-512 |
-| D-421 | H | The binding carries resolved invoice inputs with their source | DECIDED 2026-09-26 · Phase 4 plan rev 3 (Run 4.2); PRD AC #13; plan review H3, L7; amended by D-467, D-531, D-535 |
+| D-421 | H | The binding carries resolved invoice inputs with their source | DECIDED 2026-09-26 · Phase 4 plan rev 3 (Run 4.2); PRD AC #13; plan review H3, L7; amended by D-467, D-531, D-535, D-557, D-558 |
 | D-422 | H | The pinned price read serves approved money forever | DECIDED 2026-09-26 · Phase 4 plan rev 3 (Run 4.2); spec §7.1; plan review H4; amended by D-520, D-531 |
 | D-423 | H | Both gears refuse a legacy or stale schema at boot | DECIDED 2026-09-26 · Phase 4 plan rev 2 (Run 4.1); plan review H1, M1, M2, L6 |
-| D-424 | H | Resolve reads SKU versions as pricing's system actor | DECIDED 2026-09-26 · Phase 4 review, fix run 8 (docs M1); amends D-421; amended 2026-10-02 (phase 9 review F1) |
+| D-424 | H | Resolve reads SKU versions as pricing's system actor | DECIDED 2026-09-26 · Phase 4 review, fix run 8 (docs M1); amends D-421; amended 2026-10-02 (phase 9 review F1); its tenant on the service read path named by D-567 |
 | D-425 | H | The binding says where it ends for its holder | DECIDED 2026-09-26 · Phase 4 review, fix run 8 (contract C-1, docs M2); amends D-420 |
 | D-426 | H | An entry's invoice line is locked once the entry carries money | DECIDED 2026-09-26 · Owner, 2026-09-26 (option 1 of three); amends D-421 |
-| D-427 | H | The model belongs to the entry, fixed for its life, and is part of its key | DECIDED 2026-09-26 · Owner, 2026-09-26; phase 5 plan rev 2; closes D-412; amends D-386, D-390, D-391, D-401, D-402; amended by D-534 |
+| D-427 | H | The model belongs to the entry, fixed for its life, and is part of its key | DECIDED 2026-09-26 · Owner, 2026-09-26; phase 5 plan rev 2; closes D-412; amends D-386, D-390, D-391, D-401, D-402; amended by D-534; extended by D-565 |
 | D-428 | H | Entries and SKUs report their usage | DECIDED 2026-09-26 · Owner, 2026-09-26; phase 5 plan rev 2; amended by D-440, D-453 |
 | D-429 | M | The replay store's mechanics (twin of products P-D-198) | DECIDED 2026-09-27 · Carried from D-142 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27 |
 | D-430 | M | A tier ladder's top band is open | DECIDED 2026-09-27 · Carried from D-17 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27 |
@@ -74,8 +74,8 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-435 | M | An approval-policy override can be reset; the default cannot be deleted (twin of products P-D-216) | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2 |
 | D-436 | M | Dimension values edit one at a time and show their use | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2 |
 | D-437 | M | Tenant default rounding (superseded by D-535) | SUPERSEDED 2026-10-12 by D-535 · Owner, 2026-09-27; phase 6 plan rev 2 |
-| D-438 | M | The settings offer currencies and say who changed them | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2; extended by D-519; amended by D-529 |
-| D-439 | M | Closed sets are enums on the responses; requests keep strings and their codes (twin of products P-D-217) | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2; amended by D-467 and the phase 9 review (C, fix run 9.5d-1); amended by D-535 |
+| D-438 | M | The settings offer currencies and say who changed them | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2; extended by D-519; amended by D-529, D-557, D-558, D-559, D-573 |
+| D-439 | M | Closed sets are enums on the responses; requests keep strings and their codes (twin of products P-D-217) | DECIDED 2026-09-27 · Owner, 2026-09-27; phase 6 plan rev 2; amended by D-467 and the phase 9 review (C, fix run 9.5d-1); amended by D-535; amended by D-558, D-559, D-573 |
 | D-440 | M | An entry's prices, its price in force and its approved prices by date | DECIDED 2026-09-28 · Owner, 2026-09-28; phase 7 plan rev 2; amends D-428, D-434; extended by D-456; amended by D-472, D-473 |
 | D-441 | M | Every book read carries its stats | DECIDED 2026-09-28 · Owner, 2026-09-28; phase 7 plan rev 2; amended by D-453 |
 | D-442 | M | The book list pages on the toolkit's OData pager, searched by q and sku_id | DECIDED 2026-09-28 · Owner, 2026-09-28; phase 7 plan rev 2; extended by D-522 |
@@ -93,7 +93,7 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-454 | M | Resolve serves a scheduled revision from its sale date | DECIDED 2026-09-29 · Owner, 2026-09-28; phase 8 plan rev 2 (run 8.2); plan review M3 |
 | D-455 | M | The outbox wakes its sequencer after the commit | DECIDED 2026-09-29 · Main sync of 2026-09-29 (toolkit-db 2bfc76aec); phase 8 plan rev 2 (run 8.2b) |
 | D-456 | M | A plan names only a book its author may read | DECIDED 2026-09-29 · Whole-branch review PS-08 (fix run W1a); extends D-440; extended by D-463, D-468 |
-| D-457 | M | Every text a request writes has an explicit length cap | DECIDED 2026-09-29 · Whole-branch review PS-09, PS-10, X-01 (fix run W1a); twin of a products decision in W1b; extended by D-468; amended 2026-10-02 (phase 9 review F1) |
+| D-457 | M | Every text a request writes has an explicit length cap | DECIDED 2026-09-29 · Whole-branch review PS-09, PS-10, X-01 (fix run W1a); twin of a products decision in W1b; extended by D-468; amended 2026-10-02 (phase 9 review F1); amended by D-558 |
 | D-458 | M | The approval-unit list pages and reads its page set-based | DECIDED 2026-09-29 · Owner, 2026-09-29 (dispositions O2, "2"); whole-branch review PS-13 (fix run W1a); amended by D-470 |
 | D-459 | M | One approve-eligibility predicate for the engine and its readers | DECIDED 2026-09-30 · Phase 9 plan rev 2 (W2, binding; plan review W2, L5); extends D-393; amended by the phase 9 review (E, fix run 9.5d-1) |
 | D-460 | M | The plans list names each plan's current revision and the one in effect | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 1); phase 9 plan rev 2 (decision 1; plan review M6, M7, W3, L4); amends D-434, D-453; amended by D-461, D-480, D-482, D-485, D-516; extended by D-519 |
@@ -102,59 +102,78 @@ and the sold-as bundle and grants (D-411), and drops quote and the Studio wiring
 | D-463 | M | A plan's sale date on create and clone | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 7); phase 9 plan rev 2 (decision 3; plan review L10); amends D-451, extends D-456 |
 | D-464 | L | A plan submit and a publish-changes carry the submitter's note | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 6); phase 9 plan rev 2 (decision 5; plan review L3); amends D-445; amended by the phase 9 review (fix run 9.5d-2) |
 | D-465 | M | A revision may carry again a deprecated SKU its plan sells | DECIDED 2026-09-30 · Owner, 2026-09-30 (O-9b, "yes"); phase 9 plan rev 2 (decision 6; plan review L2); amends D-408 |
-| D-466 | M | Each check row names its items and its blocking prices | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 5); phase 9 plan rev 2 (decision 7); extends D-408; amended by the phase 9 review (fix run 9.5d-2) |
+| D-466 | M | Each check row names its items and its blocking prices | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 5); phase 9 plan rev 2 (decision 7); extends D-408; amended by the phase 9 review (fix run 9.5d-2); extended by D-565 |
 | D-467 | H | A plan item is a SKU and its entry: no treatment, no included quantity, no minimum quantity | DECIDED 2026-09-30 · Owner, 2026-09-30 (the included quantity, then the treatment, then qty_min removed); phase 9 plan rev 2 (run 9.2); amends D-388, D-394, D-407, D-413, D-419, D-420, D-421, D-439; amended by the phase 9 review (G, fix run 9.5d-1); amended by D-512 |
 | D-468 | M | A new plan's code follows a declared rule | DECIDED 2026-09-30 · Owner, 2026-09-30 (ask 39, "do it"); phase 9 run 9.2 scope addition; extends D-456, D-457 |
-| D-469 | M | The served contract declares every door's 503, every ETag it sets and the refusals of the plan doors | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 2); phase 9 plan rev 2 (M1 and W1, binding; decisions 8 and 9; L8); extended by D-470; amended by the phase 9 review (fix run 9.5d-2); amended by D-512; extended by D-518 |
+| D-469 | M | The served contract declares every door's 503, every ETag it sets and the refusals of the plan doors | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 2); phase 9 plan rev 2 (M1 and W1, binding; decisions 8 and 9; L8); extended by D-470; amended by the phase 9 review (fix run 9.5d-2); amended by D-512; extended by D-518; amended by D-558, D-573 |
 | D-470 | M | The approval units are counted by state and kind, list newest first on request, and skip the live impact on request | DECIDED 2026-09-30 · Owner, 2026-09-30 (the approvals option 1, "ok"); phase 9 plan rev 2 (decision 10; plan review M3, M4, L11); amends D-458, extends D-469; amended by the phase 9 review (C, R32; fix run 9.5d-1; I, fix run 9.5d-2); amended by D-490 |
 | D-471 | M | A unit says whether its reader may approve it | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 4, "ok"); phase 9 plan rev 2 (decision 11; W2; plan review M2); amended by the phase 9 review (E, fix run 9.5d-1) |
 | D-472 | M | An entry names its next price | DECIDED 2026-10-01 · Owner, 2026-09-30 (validation 3 item 7, "ok"); phase 9 plan rev 2 (decision 12; plan review M5, L7); amends D-434, D-440; amended by D-473 |
 | D-473 | M | The book's entries list reads its prices on a date | DECIDED 2026-10-01 · Owner, 2026-09-30 (validation 3 item 7, "ok"); phase 9 plan rev 2 (decision 13; plan review M5, L6); amends D-440, D-472; amended by the phase 9 review R1 (fix run 9.5d-1), D-483 |
 | D-480 | M | A revision read carries its entries, sale-date prices and reservation state | DECIDED 2026-10-01 · phase 9 plan rev 4 (run 9.6, asks 48, 49, 50); amends D-442, D-460, D-462 |
 | D-481 | M | The quorum a submit needs is on the checks and on an effective-policy read | DECIDED 2026-10-01 · phase 9 plan rev 4 (run 9.6, asks 54, 55); amends D-435, D-462; amended 2026-10-02 (phase 9 review F1) |
-| D-482 | M | The checks read their context as a set, and many revisions in one read | DECIDED 2026-10-01 · phase 9 plan rev 4 (run 9.7, ask 47); amends D-408, D-460 |
+| D-482 | M | The checks read their context as a set, and many revisions in one read | DECIDED 2026-10-01 · phase 9 plan rev 4 (run 9.7, ask 47); amends D-408, D-460; amended by D-557 |
 | D-483 | M | A book's entries page on the toolkit's pager, in the order (sku_id, charge_kind, model, id) | DECIDED 2026-10-01 · Owner, 2026-10-01 (asks v4, 51); phase 9 plan rev 4 (run 9.8; review H3, A4); amends D-434, D-473 |
 | D-484 | M | A plan stores time-stable list facts; selling and change are derived from the day | DECIDED 2026-10-02 · Owner, 2026-10-01 (#31, form B); phase 9 plan rev 4 (run 9.8b; review N1, N2); amends D-453 |
 | D-485 | M | The plans list pages on the stored summary and counts the derived axes | DECIDED 2026-10-02 · Owner, 2026-10-01 (#31, form B); phase 9 plan rev 4 (run 9.8b; review N1, N7); amends D-434, D-460, D-453; amended 2026-10-02 (phase 9 review F1b); amended by D-515 |
 | D-486 | M | A SKU's entries narrow, order and page in memory | DECIDED 2026-10-01 · Owner, 2026-10-01 (#25, form A); phase 9 plan rev 4 (run 9.8c; N5); amends D-434; amended by D-517 |
-| D-490 | M | Pricing's approval units answer the approvals inbox through pricing's own doors | DECIDED 2026-10-01 · Owner, 2026-10-01 (option A, "yes, A, agreed", then "write the plan"; Run 2 started before 9.5d-2); approvals inbox plan rev 2 (Run 2; design 1 and 3; plan review H1, H3, H4, M1, M5, L1); amends D-470; amended by D-496 |
+| D-490 | M | Pricing's approval units answer the approvals inbox through pricing's own doors | DECIDED 2026-10-01 · Owner, 2026-10-01 (option A, "yes, A, agreed", then "write the plan"; Run 2 started before 9.5d-2); approvals inbox plan rev 2 (Run 2; design 1 and 3; plan review H1, H3, H4, M1, M5, L1); amends D-470; amended by D-496; extended by approvals AP-D-12 |
 | D-491 | M | An entry op stores its policy reference as a named object | DECIDED 2026-10-02 · phase 9 review F1b |
 | D-496 | M | The inbox source judges `state` before a foreign empty page | DECIDED 2026-10-02 · phase 9 review; amends D-490 |
 | D-497 | M | A unit says whether its reader may reject or withdraw it, and approve includes the grant | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 63); amends D-471 |
 | D-501 | H | Authorized SDK reads share the frozen preview snapshot and canonical JSON digests | DECIDED 2026-09-30 · Pricing Seam Contracts Task 1; amended 2026-10-02 (phase 9 review F1); amended by D-532 |
 | D-502 | H | Immutable usage policies belong to entries and their semantic key | DECIDED 2026-10-01 · Pricing Seam Contracts Task 2; amends D-386, D-401, D-427; amended by D-513, D-514 |
 | D-503 | H | Exact meter evidence gates usage publication and stays out of historical reads | DECIDED 2026-10-01 · Pricing Seam Contracts Task 3; amended 2026-10-01 by the owner (E1a raw and E1b derived meters; products P-D-229 and rating T-D-39 on branch `bss/pricebook-meters`); amended 2026-10-01 by products P-D-233 (E1b provided by Products, E1a still external); amended by D-514 |
-| D-504 | H | Pure new-sale terms validate a bounded commercial profile and snapshot integrity | DECIDED 2026-10-01 · Pricing Seam Contracts Task 4; amended 2026-10-02 (phase 9 review F1b); amended by D-514, D-527, D-533 |
-| D-505 | H | Durable commercial receipt storage | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5a; amended by D-532 |
-| D-506 | H | Authorized commercial provider boundary | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5b |
-| D-507 | H | Atomic acceptance and durable authenticated command replay | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5c |
+| D-504 | H | Pure new-sale terms validate a bounded commercial profile and snapshot integrity | DECIDED 2026-10-01 · Pricing Seam Contracts Task 4; amended 2026-10-02 (phase 9 review F1b); amended by D-514, D-527, D-533; extended by D-565 |
+| D-505 | H | Durable commercial receipt storage | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5a; amended by D-532; extended by D-564 |
+| D-506 | H | Authorized commercial provider boundary | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5b; amended by D-555; extended by D-568, D-569 |
+| D-507 | H | Atomic acceptance and durable authenticated command replay | DECIDED 2026-10-01 · Pricing Seam Contracts Task 5c; amended by D-557; extended by D-564 |
 | D-508 | H | Frozen first holds and fresh original-binding eligibility | DECIDED 2026-10-01 · Pricing Seam Contracts Task 6 |
 | D-509 | H | Executable Pricing seam fixtures and transport boundary | DECIDED 2026-10-01 · Pricing Seam Contracts Task 7 |
 | D-510 | H | Database parity and provider handoff | DECIDED 2026-10-01 · Pricing Seam Contracts Task 8; E1 restated as E1a and E1b per the D-503 amendment; E1b delivered by products P-D-233 |
-| D-511 | H | Commercial commands enforce scoped prices and nonempty activation windows | DECIDED 2026-10-01 · Pricing Seam Contracts review fix run |
+| D-511 | H | Commercial commands enforce scoped prices and nonempty activation windows | DECIDED 2026-10-01 · Pricing Seam Contracts review fix run; amended by D-555 |
 | D-512 | H | A plan item may wait for its entry in a draft | DECIDED 2026-10-02 · Owner, 2026-10-02; amends D-407, D-413, D-420, D-467, D-469 |
 | D-513 | M | A usage policy's single-valued fields default on input | DECIDED 2026-10-02 · Owner, 2026-10-02; amends D-502; amended by D-514 |
 | D-514 | H | A usage rating policy is its rating rules and the entry stores the SKU revision | DECIDED 2026-10-02 · Owner, 2026-10-02; amends D-502, D-503, D-504, D-513 |
 | D-515 | M | A plan row's book carries its id and validity | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 67); amends D-485 |
 | D-516 | M | A named book carries its identity beside its id | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 54); amends D-460, D-408 |
 | D-517 | M | Entries can be read by id | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 68); amends D-486; amended 2026-10-03 (the filter's length and its declaration) |
-| D-518 | M | The plan list, the plan counts, the book list and the settings answer 304 | DECIDED 2026-10-03 · Owner, 2026-10-03 (asks 56, 57); extends D-469; amended 2026-10-04 (`no-cache`, not `no-store`) |
-| D-519 | M | Every actor id a read shows carries its current name | DECIDED 2026-10-03 · Owner, 2026-10-02 (ask 32: names on the server, through AM); extends D-438, D-460, D-461; amended 2026-10-04 (a resolved name is reused for five minutes per caller) |
+| D-518 | M | The plan list, the plan counts, the book list and the settings answer 304 | DECIDED 2026-10-03 · Owner, 2026-10-03 (asks 56, 57); extends D-469; amended 2026-10-04 (`no-cache`, not `no-store`); amended by D-558, D-573 |
+| D-519 | M | Every actor id a read shows carries its current name | DECIDED 2026-10-03 · Owner, 2026-10-02 (ask 32: names on the server, through AM); extends D-438, D-460, D-461; amended 2026-10-04 (a resolved name is reused for five minutes per caller); amended by D-558, D-573 |
 | D-520 | H | A scheduled price is cancelled through the prices unit | DECIDED 2026-10-03 · Owner, 2026-10-03; asks 19, 58a; amends D-390, D-393, D-422; amended 2026-10-03 (the event, the reads, the binding guard, the pairing CHECKs); amended 2026-10-04 (the pinned price's one-value status; the binding guard's scan noted as deferred) |
 | D-521 | H | A live price is ended through the prices unit | DECIDED 2026-10-03 · Owner, 2026-10-03; ask 58a; amends D-390, D-393; amended 2026-10-03 (the event) |
 | D-522 | H | A finished book can be archived, and archiving it releases its entries' SKU references (twin of products P-D-263) | DECIDED 2026-10-03 · Owner, 2026-10-03 ("archived"; ask 58b); amends D-408, D-444; extends D-407, D-442; amended 2026-10-03 (the submit's 409, the door's drive, the unarchive's answer, the op's reason, the mark's pairing); amended 2026-10-04 (the unarchive waits for open reference work; the plan revisions' references noted as deferred) |
-| D-523 | M | The PEP gate asks the PDP for the caller's tenant only (twin of products P-D-265) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant) |
+| D-523 | M | The PEP gate asks the PDP for the caller's tenant only (twin of products P-D-265) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant); amended by D-555, D-567 |
+| D-524 | H | A price book outside its window is a new-sale fact | DECIDED 2026-10-06 · Owner, 2026-10-06; extends D-504; extended by D-568 |
+| D-525 | H | A minimum fee is accepted on every rating window and scope; the floor is per window per scope | DECIDED 2026-10-06 · Owner, 2026-10-06; amends D-503, D-504; extends D-388 |
+| D-526 | M | The permission catalog is exactly the enforced pairs | DECIDED 2026-10-06 · Owner, 2026-10-06; twenty-two pairs with D-555's `acceptance` and D-567's `price` and `plan` `service_read` |
 | D-527 | H | Every authored decimal is exact text within a published profile; a rate has at most 12 places | DECIDED 2026-10-12 · Owner, 2026-10-11 (the rate bound); pricing exact-money plan rev 2.1, Tasks 1, 2 and 5; amends D-504 |
-| D-528 | H | Each numeric and currency refusal has its code and names its cause | DECIDED 2026-10-12 · Pricing exact-money plan rev 2.1, Tasks 2 and 3; its mid-plan review |
-| D-529 | H | One ISO 4217 table; the deployment's table adds non-ISO codes only | DECIDED 2026-10-12 · Owner, 2026-10-11; pricing exact-money plan rev 2.1, Tasks 0 and 3; amends D-438; extended by D-537 |
+| D-528 | H | Each numeric and currency refusal has its code and names its cause | DECIDED 2026-10-12 · Pricing exact-money plan rev 2.1, Tasks 2 and 3; its mid-plan review; amended by D-558 |
+| D-529 | H | One ISO 4217 table; the deployment's table adds non-ISO codes only | DECIDED 2026-10-12 · Owner, 2026-10-11; pricing exact-money plan rev 2.1, Tasks 0 and 3; amends D-438; extended by D-537; amended by D-557, D-558 |
 | D-530 | H | No gear overrides an ISO scale, and a non-ISO code has one scale in ledger and in pricing | DECIDED 2026-10-12 · Owner, 2026-10-12; agreed with ledger |
 | D-531 | H | Each price stores its currency spec, and every read and receipt uses it | DECIDED 2026-10-12 · Pricing exact-money plan rev 2.1, Task 3; amends D-421, D-422 |
 | D-532 | H | The money digest and the price projection carry the scale; digest domains and the receipt schema stay at version 1 | DECIDED 2026-10-12 · Owner, 2026-10-09 (no version bumps before production); pricing exact-money plan rev 2.1, Task 4; amends D-501, D-505 |
 | D-533 | H | An invoice line posts at its price's stored scale | DECIDED 2026-10-12 · Owner, 2026-10-12; pricing exact-money plan rev 2.1, Task 4; amends D-504 |
-| D-534 | M | The pricing migrations are edited in place for the price's currency spec and the settings | DECIDED 2026-10-12 · Owner, 2026-10-08 (fresh schema); amends D-412, D-427 |
+| D-534 | M | The pricing migrations are edited in place for the price's currency spec and the settings | DECIDED 2026-10-12 · Owner, 2026-10-08 (fresh schema); amends D-412, D-427; amended by D-558, D-559 |
 | D-535 | M | No tenant rounding setting; an invoice line rounds HALF_EVEN | DECIDED 2026-10-12 · Owner, 2026-10-11; BSS money ADR rule 7; supersedes D-437; amends D-421, D-439 |
 | D-536 | L | A minimum billable unit is deferred (owner, 2026-10-11) | DECIDED 2026-10-12 · Owner, 2026-10-11; BSS money ADR rule 5 |
-| D-537 | M | The currency table is a read: GET /currencies | DECIDED 2026-10-14 · Owner, 2026-10-14; extends D-529 |
+| D-537 | M | The currency table is a read: GET /currencies | DECIDED 2026-10-14 · Owner, 2026-10-14; extends D-529; amended 2026-10-21 (no permission); amended by D-558 |
+| D-538 | M | A field violation names the refused decimal's path | DECIDED 2026-10-21 · Owner, 2026-10-21 (a client parsed the prose); extends D-528; amended by D-558 |
+| D-539 | M | Snapshot prices carry their currency spec | DECIDED 2026-10-21 · Owner, 2026-10-21 (a review rendered money without its scale); extends D-531 |
+| D-540 | M | The read contract lists the plans a catalog sells | DECIDED 2026-12-01 · Orders, 2026-12-01 (a buyer authors a line from the seller's offer); extends D-501, D-484, D-523; amended by D-567 (a service principal of another tenant lists on `plan × service_read`) |
+| D-541 | M | The read contract names plans by id | DECIDED 2026-12-02 · Orders, 2026-12-02 (an order line stores a plan id and shows its code, name and whether it still sells); extends D-540, D-484, D-501; amended by D-567 (a service principal of another tenant reads the labels on `plan × service_read`) |
+| D-542 | L | A listed plan names the currency of its revision in effect | DECIDED 2026-12-04 · Orders, 2026-12-04 (the buyer's plan picker shows and checks the currency); extends D-540 |
+| D-555 | M | A service principal reads an acceptance receipt and checks its fulfilment in the catalog's tenant (`service_read`) | DECIDED 2026-11-19 · Owner, 2026-11-19 (Subscriptions' root-homed principal could not read a receipt); extended 2026-12-03 (the fulfilment check; its SKU read judged by products P-D-283); amends D-523, D-506 (the receipt gate), D-511 (the price read); extended by D-567, which shares its path's predicate (a nil catalog tenant keeps the `read` gate) |
+| D-556 | M | The tenant settings are declared in the Settings Service | DECIDED 2026-11-20 · Owner, 2026-11-20 (the tenant settings move to the Settings Service); relates to D-438, D-457, D-529; amended by D-557, D-558, D-559 |
+| D-557 | H | Pricing reads the tenant settings from the Settings Service, outside its transactions | DECIDED 2026-11-21 · Owner, 2026-11-21 (read on demand, once per decision, no second read); amends D-421, D-438, D-482, D-507, D-529, D-556; amended by D-558, D-559, D-573 |
+| D-558 | H | The /settings doors are removed; the tenant settings are edited through the Settings Service | DECIDED 2026-11-26 · Owner, 2026-11-26 (the doors go with the console's move to the Settings Service; no facade over it); amends D-421, D-438, D-439, D-457, D-469, D-518, D-519, D-528, D-529, D-534, D-537, D-538, D-556, D-557; amended by D-559, D-573 |
+| D-559 | M | The pricing_settings table is dropped | DECIDED 2026-11-27 · Owner, 2026-11-27 (the table goes in the same change as the doors); amends D-438, D-439, D-534, D-556, D-557, D-558 |
+| D-564 | M | An acceptance freezes the plan's code, name and revision number for display | DECIDED 2026-12-09 · Orders and Subscriptions, 2026-12 (an order line and a subscription show the plan they were sold under); extends D-505, D-507; follows D-514; relates to D-541 |
+| D-565 | H | A price per unit needs a SKU with a unit, and its author reads the refusal | DECIDED 2026-12-13 · Owner, 2026-12-13; twin of products P-D-286; extends D-403, D-427, D-466, D-504 |
+| D-567 | M | A service principal makes every read of the read contract in the catalog's tenant (`price`, `plan` `service_read`) | DECIDED 2026-12-17 · Rating, 2026-12-17 (one root-homed principal reads every seller's prices and plans); amended 2026-12-21 (review: all four plan reads, one shared predicate); extends D-555; amends D-523 for these five reads; twin of products P-D-287 |
+| D-568 | M | A basket is assessed without being admitted: `PricingAssessmentV1::assess`, behind plan, price and Products SKU reads | DECIDED 2026-12-07 · Orders, 2026-12-07 (the pre-acceptance gate needed Pricing's verdict without a receipt); twin of D-189 on the Orders side; extends D-506, D-524 |
+| D-569 | L | The seller hold policy is a read: `PricingAssessmentV1::hold_policy`, in a named catalog | DECIDED 2026-12-07 · Orders, 2026-12-07 (the acceptance-policy port needed the deployment's hold duration and its observation time); extends D-506 |
+| D-573 | M | GET /settings is served again for a time, read from the Settings Service | DECIDED 2026-12-22 · Console, 2026-12-22 (its settings page does not read the Settings Service yet); amends D-438, D-439, D-469, D-518, D-519, D-557, D-558; ends when the console reads the Settings Service itself |
 
 ## Entries
 
@@ -172,7 +191,7 @@ A tenant-level dimension_key registry, initially region, supplies values. Each e
 
 #### D-386 [H] SKU type defines the entry key and allowed models
 
-The book key is (sku_id, charge_kind, normalized period, model); model joined it with D-427. There is no plan, phase, variant, cohort, region or currency axis within that key. Recurring uses month/year and flat or per_unit; one_time has no period and flat or per_unit; usage has no period and per_unit, graduated, volume or package. The model is the entry's, chosen at its create and fixed for its life (D-427); a model the charge kind does not allow is MODEL_KIND_CHARGEKIND_MISMATCH. Bundle SKUs cannot be priced. A charge kind that does not match the SKU type is CHARGE_KIND_SKU_TYPE.
+The book key is (sku_id, charge_kind, normalized period, model); model joined it with D-427. There is no plan, phase, variant, cohort, region or currency axis within that key. Recurring uses month/year and flat or per_unit; one_time has no period and flat or per_unit; usage has no period and per_unit, graduated, volume or package. The model is the entry's, chosen at its create and fixed for its life (D-427); a model the charge kind does not allow is MODEL_KIND_CHARGEKIND_MISMATCH, and per_unit on a recurring or one-time SKU without a unit is MODEL_NEEDS_SKU_UNIT (D-565). Bundle SKUs cannot be priced. A charge kind that does not match the SKU type is CHARGE_KIND_SKU_TYPE.
 
 **Source:** §2 decision 5; §5.
 
@@ -469,11 +488,13 @@ D-512 amends the D-467 line below: an item with no entry, a draft waiting for on
 
 **Status:** DECIDED 2026-09-26.
 
-Each item's SKU version is read as of date through sku_version_as_of (the detached registry read, made as pricing's system actor after the caller passed plan:read, D-424: consumers need no products read). A registry that cannot answer is 503; Products' definite refusal keeps its own status and code; a 404 for an unknown SKU gives sku_version: null, like no version on that date, never a pass-through 404 that reads like "revision not found". The item returns, each as { value, source } with source entry, sku, tenant or null: invoice_line_template = the entry's invoice_line_override, then the SKU version's template, then the tenant template for the charge kind (settings.invoice_line_templates); gl_code = the SKU, then the tenant default_gl; tax_category = the SKU, then the tenant default_tax_category; billing_timing = the SKU, then the tenant default_timing (PRD AC #13: advance on the SKU beats arrears as the tenant default). It also returns sku_version { published_version, effective_from } and meter { usage_type_ref, unit } of that version (null without a version). The rules mirror the prototype (ui-prototype pricebook 50-rules.js, resolveInvoiceLine and the DESCRIPTORS check) and the plan checks' Defaults. Revision-level: book_id, currency and date. The scale is not on the revision: each binding carries its price's currency and currency_scale (D-531). Resolve carries no rounding: an invoice line rounds HALF_EVEN (D-535).
+Each item's SKU version is read as of date through sku_version_as_of (the detached registry read, made as pricing's system actor after the caller passed plan:read, D-424: consumers need no products read). A registry that cannot answer is 503; a 401 or 403 for Pricing's system actor becomes a generic 500 (D-424); other definite refusals keep their status and code; a 404 for an unknown SKU gives sku_version: null, like no version on that date, never a pass-through 404 that reads like "revision not found". The item returns, each as { value, source } with source entry, sku, tenant or null: invoice_line_template = the entry's invoice_line_override, then the SKU version's template, then the tenant template for the charge kind (settings.invoice_line_templates); gl_code = the SKU, then the tenant default_gl; tax_category = the SKU, then the tenant default_tax_category; billing_timing = the SKU, then the tenant default_timing (PRD AC #13: advance on the SKU beats arrears as the tenant default). It also returns sku_version { published_version, effective_from } and meter { usage_type_ref, unit } of that version (null without a version). The rules mirror the prototype (ui-prototype pricebook 50-rules.js, resolveInvoiceLine and the DESCRIPTORS check) and the plan checks' Defaults. Revision-level: book_id, currency and date. The scale is not on the revision: each binding carries its price's currency and currency_scale (D-531). Resolve carries no rounding: an invoice line rounds HALF_EVEN (D-535).
 
 Read precisely: settings.invoice_line_templates is keyed by SKU type (recurring, usage, one_time, bundle; PUT /settings refuses any other key). A charge kind's name is its SKU type's, so the entry's charge kind is the key; an item without an entry takes its SKU version's type, as the prototype does. A source that is absent or blank falls through to the next one; when none is left the field is { value: null, source: null } (the prototype's built-in "{sku}" line is not adopted). billing_timing always has a value: the tenant default_timing is advance until the settings are written.
 
-**Source:** Phase 4 plan rev 3 (Run 4.2); PRD AC #13 (fr-settings); spec §7.1 (what a pin carries), decision 14; plan review H3 and L7. Amended by D-424 (phase 4 review, fix run 8): the SKU version read is made as pricing's system actor. Amended by D-467: the item returns no stored treatment or quantity. Amended by D-531 and D-535 (2026-10-12): the scale is per binding, and resolve carries no rounding.
+**Source:** Phase 4 plan rev 3 (Run 4.2); PRD AC #13 (fr-settings); spec §7.1 (what a pin carries), decision 14; plan review H3 and L7. Amended by D-424 (phase 4 review, fix run 8): the SKU version read is made as pricing's system actor. Amended by D-467: the item returns no stored treatment or quantity. Amended by D-531 and D-535 (2026-10-12): the scale is per binding, and resolve carries no rounding. Amended by D-557 (2026-11-21): the tenant values are the tenant's settings in the Settings Service, read once per resolve; the tenant template of a SKU type is that type's field of the setting `invoice_line_templates`; a resolve that cannot read them is 503 `SETTINGS_UNAVAILABLE`. Amended by D-558 (2026-11-26): `PUT /settings` is removed.
+
+D-558 amends this entry: `PUT /settings` is removed, so no door refuses a template key. The tenant templates are the fields of the one declared setting `invoice_line_templates`, one per SKU type (D-556), and nothing else is a tenant template. "Until the settings are written" now means until the tenant stores a `default_timing` in the Settings Service.
 
 #### D-422 [H] The pinned price read serves approved money forever
 
@@ -503,7 +524,7 @@ The refusal reads: bss-pricing: this database holds a <legacy|stale> bss-pricing
 
 **Status:** DECIDED 2026-09-26.
 
-Rating and Subscriptions call GET /bss-pricing/v1/resolve as system subjects (bss-rating.system, bss-subscriptions.system; PRD §2.2 lists them as system actors). The Products registry refuses every system subject except bss-pricing.system (403 REFERENCE_OWNER_MISMATCH, DESIGN §3.5), so a SKU version read made as the caller refused every consumer, whatever its grants. Resolve therefore reads each item's SKU version as of date as pricing's system actor (reference_ticker::system_actor for the caller's tenant). It does so only after the caller has passed plan:read and the revision was found in the caller's tenant. This widens what a plan reader reads: a human caller with plan:read but no products read now receives, through resolve, the SKU-version fields (sku_version, meter, and the invoice inputs whose source is sku) of the SKUs its revision names. It receives no other SKU and nothing of another tenant: the SKU ids come only from the items of a revision found under the caller's plan:read scope, and the system actor reads in the caller's tenant. A consumer needs pricing plan:read for resolve and price:read for the pinned read, and never products read. The rest of D-421 stands: a Products that cannot answer is 503 REGISTRY_UNAVAILABLE, a definite refusal keeps Products' own status and code, and a 404 gives sku_version: null. The reads that feed a rule stay the caller's (D-416).
+Rating and Subscriptions call GET /bss-pricing/v1/resolve as system subjects (bss-rating.system, bss-subscriptions.system; PRD §2.2 lists them as system actors). The Products registry refuses every system subject except bss-pricing.system (403 REFERENCE_OWNER_MISMATCH, DESIGN §3.5), so a SKU version read made as the caller refused every consumer, whatever its grants. Resolve therefore reads each item's SKU version as of date as pricing's system actor (reference_ticker::system_actor for the caller's tenant). It does so only after the caller has passed plan:read and the revision was found in the caller's tenant. This widens what a plan reader reads: a human caller with plan:read but no products read now receives, through resolve, the SKU-version fields (sku_version, meter, and the invoice inputs whose source is sku) of the SKUs its revision names. It receives no other SKU and nothing of another tenant: the SKU ids come only from the items of a revision found under the caller's plan:read scope, and the system actor reads in the caller's tenant. A consumer needs pricing plan:read for resolve and price:read for the pinned read, and never products read. If Products denies Pricing's system actor (401 or 403), resolve returns a generic 500 because the caller cannot fix the internal identity. A registry outage remains 503 REGISTRY_UNAVAILABLE, a 404 gives sku_version: null, and other definite refusals keep Products' own status and code. The reads that feed a rule stay the caller's (D-416).
 
 The registry's trust of pricing's system actor is in-process only; its threat model is products P-D-222 (whole-branch review RS-02, fix run W1b). A pricing door hands the registry its caller's context (the entry and plan item doors, the plan checks' SKU reads), so no REST door of either gear serves that actor: a caller whose context carries it in either half, the subject type bss-pricing.system or the id PRICING_SYSTEM_ACTOR, is 403 SYSTEM_ACTOR_RESERVED at every door, before the PDP (support::require_authenticated, which every door calls first; the test is bss_products_sdk::is_pricing_system_actor). Before, a token carrying both halves, with a pricing grant, got the registry's tenant-wide trust through an entry create (the second review of W1b, M1; fix run W1c). Rating's and Subscriptions' system subjects are not refused: they pass the edge and the PDP judges their plan:read, as above. Resolve still builds its own system actor after the caller passed plan:read.
 
@@ -674,7 +695,13 @@ Breaking: the PUT's body (currencies required), and a GET answer is a PUT body o
 
 D-519 extends this entry: `GET /settings` also carries `updated_by_name`, the writer's current name through Account Management, null when it is not available now. The PUT answer's is null.
 
-**Source:** Owner, 2026-09-27; phase 6 plan rev 2 (asks 11f, 11g; plan review L6, L7). Extended by D-519. Amended by D-529 (2026-10-12): the currency table judges the codes.
+**Source:** Owner, 2026-09-27; phase 6 plan rev 2 (asks 11f, 11g; plan review L6, L7). Extended by D-519. Amended by D-529 (2026-10-12): the currency table judges the codes. Amended by D-557 (2026-11-21): a new book is judged by the `offered_currencies` setting in the Settings Service, read before the book's transaction; the `currencies` a `PUT /settings` stores no longer narrow a book, and a book is not created (503 `SETTINGS_UNAVAILABLE`) while the list cannot be read. Amended by D-558 (2026-11-26): the two doors are removed. Amended by D-559 (2026-11-27): the table is dropped. Amended by D-573 (2026-12-22): the read is served again for a time.
+
+D-558 amends this entry: `GET` and `PUT /bss-pricing/v1/settings` are removed. Nothing reads or writes the `pricing_settings` row, so `currencies`, `version`, `updated_at`, `updated_by` and `updated_by_name` are served nowhere, and no door answers `CURRENCY_INVALID`. m20260927_000014 and its two columns stay as they are; its upgrade tests still prove the two added columns and the surviving row, and no longer read or write the row through the application (tests/settings_migration.rs). The offered currencies are the `offered_currencies` setting (D-557), edited through the Settings Service; `CURRENCY_NOT_OFFERED` is unchanged.
+
+D-559 amends this entry: `pricing_settings` is dropped by m20261127_000024, so the two columns of m20260927_000014 exist only between the two migrations. m20260927_000014 stays in the chain as it is, and its upgrade test still proves it on a seeded row before the drop runs.
+
+D-573 amends this entry: `GET /settings` is served again for a time, so its fields are on a response again. `currencies` is the `offered_currencies` setting; `version` is always 0, and `updated_at`, `updated_by` and `updated_by_name` are always null, so it does not say who changed the settings.
 
 #### D-439 [M] Closed sets are enums on the responses; requests keep strings and their codes (twin of products P-D-217)
 
@@ -690,7 +717,13 @@ D-467 amends this entry: a plan item's treatment is no longer on any response or
 
 The phase 9 review's theme C amends this entry (fix run 9.5d-1): an approval unit's kind is an enum on every response, PricingApprovalKind (prices, plan_revision). No CHECK holds the column still; the repository reads it through the set, so a unit of another kind is a corrupt row (500), never served (D-470). A unit's ref_type stays a string.
 
-**Source:** Owner, 2026-09-27; phase 6 plan rev 2 (ask 12; plan review M5). Amended by D-467 and by the phase 9 review, theme C (fix run 9.5d-1). Amended by D-535 (2026-10-12): the settings and resolve carry no rounding.
+**Source:** Owner, 2026-09-27; phase 6 plan rev 2 (ask 12; plan review M5). Amended by D-467 and by the phase 9 review, theme C (fix run 9.5d-1). Amended by D-535 (2026-10-12): the settings and resolve carry no rounding. Amended by D-558 (2026-11-26): the settings' default_timing leaves the contract. Amended by D-559 (2026-11-27): its column is dropped with the table. Amended by D-573 (2026-12-22): the settings' default_timing is on a response again for a time.
+
+D-558 amends this entry: the settings' default_timing is on no response and no request, so its enum (PricingBillingTiming) and TIMING_INVALID are gone with `PUT /settings`. The column's CHECK stays on `pricing_settings`, which nothing writes.
+
+D-559 amends this entry: the column and its CHECK are gone with `pricing_settings`. The values `advance` and `arrears` are the enum of the declared type `setting_billing_timing` (D-556).
+
+D-573 amends this entry: while the temporary `GET /settings` is served, its default_timing carries the enum PricingBillingTiming (advance, arrears) again. No request carries it, so TIMING_INVALID stays gone.
 
 #### D-440 [M] An entry's prices, its price in force and its approved prices by date
 
@@ -978,7 +1011,9 @@ D-468 extends this entry: a new plan's code also follows a rule of at most 32 ch
 
 **Amended 2026-10-02 (phase 9 review F1).** An entry create's usage-rating policy caps its quantity strings, each 400 `FIELD_TOO_LONG` on that field, before the meter provider is asked: `usage_type_id` and `accrual_policy_version` at 512 characters (Products' cap on a SKU's `usage_type_ref`, which the meter must equal; a derived accrual version is `derived-v1:` plus 64 hex digits, 75 characters), `version` and `unit` at a code's 64. A list's `q` (the plans list, the book list, and `GET /price-book-entries`) is at most a name's 200 characters, the same code on `q`, before it becomes a pattern.
 
-**Source:** Whole-branch review of 2026-09-29, PS-09, PS-10 and X-01 (fix run W1a; the dispositions' "Length caps"); the second reviews of W1a (L1) and W1b (L2). Extended by D-468. Amended 2026-10-02 (phase 9 review F1): the policy's quantity strings and a list's `q`.
+**Source:** Whole-branch review of 2026-09-29, PS-09, PS-10 and X-01 (fix run W1a; the dispositions' "Length caps"); the second reviews of W1a (L1) and W1b (L2). Extended by D-468. Amended 2026-10-02 (phase 9 review F1): the policy's quantity strings and a list's `q`. Amended by D-558 (2026-11-26): the settings' texts are judged by the Settings Service.
+
+D-558 amends this entry: the settings PUT is removed. Pricing judges no GL code, tax category or tenant template, and FIELD_TOO_LONG no longer names default_gl, default_tax_category or invoice_line_templates. The setting types state the same limits themselves, 64 and 2000 characters and no NUL character (D-556), and the Settings Service judges every write of a setting by them and answers the refusal. The rule for a stored text over a cap no longer has a settings row to apply to; it holds for the dimension registry. Every other cap is unchanged. tests/settings_doors.rs is removed with the door.
 
 #### D-458 [M] The approval-unit list pages and reads its page set-based
 
@@ -1131,7 +1166,7 @@ The plan's items table marks the items that a failing check is about (ask 29). A
 - **The fields.** Each row of GET /plan-revisions/{id}/checks, and each row of the REVISION_CHECKS_RED body (whose detail is the red rows as the checks door renders them), gains two fields. code, ok, label, detail, info and blocked_by keep their names and their meaning.
   - subjects, [PricingPlanCheckSubject { item_id, sku_id, price_book_entry_id }]: the items that turn the row red, in the revision's item order. price_book_entry_id is null for an item that names no entry. A green row names no item. A plan-wide row names none either: PLAN_NAME, PLAN_BOOK, PLAN_BOOK_VALIDITY, PLAN_ITEMS and the information rows DESCRIPTORS and APPROVAL.
   - blocked_by_prices, [PricingPlanCheckBlockingPrice { unit_id, price_id, price_book_entry_id }]: the pending prices behind blocked_by, one per price, ordered by unit and then by price. blocked_by is built as before: the units that hold a pending price of an entry that an uncovered item names, on any chain, because the default chain can cover a value. The units of blocked_by_prices are exactly blocked_by.
-- **Which items.** An item-level row names the items that its detail lists. ITEM_ENTRY_MISSING, ITEM_ENTRY_SKU_MISMATCH, ITEM_ENTRY_LOST, ITEM_BUNDLE_SKU, CHARGE_KIND_SKU_TYPE, ITEM_BOOK_FOREIGN, ITEM_UNCOVERED, ITEM_SKU_DEPRECATED, ITEM_SKU_UNAVAILABLE, ITEM_REFERENCE_PENDING and ITEM_REFERENCE_LOST name each item they refuse. METER_DUPLICATE names both items of each pair that meters one usage type. FREQUENCY_MIXED names every recurring item priced in the plan's book, because each bills in one of the mixed periods. Only ITEM_UNCOVERED has a blocked_by, so only it has blocked_by_prices.
+- **Which items.** An item-level row names the items that its detail lists. ITEM_ENTRY_MISSING, ITEM_ENTRY_SKU_MISMATCH, ITEM_ENTRY_LOST, ITEM_BUNDLE_SKU, CHARGE_KIND_SKU_TYPE, ITEM_SKU_UNIT_MISSING (D-565), ITEM_BOOK_FOREIGN, ITEM_UNCOVERED, ITEM_SKU_DEPRECATED, ITEM_SKU_UNAVAILABLE, ITEM_REFERENCE_PENDING and ITEM_REFERENCE_LOST name each item they refuse. METER_DUPLICATE names both items of each pair that meters one usage type. FREQUENCY_MIXED names every recurring item priced in the plan's book, because each bills in one of the mixed periods. Only ITEM_UNCOVERED has a blocked_by, so only it has blocked_by_prices.
 - **The reads.** No read is added: the checks' context already holds each item, the entry it names and that entry's pending prices with their units.
 - **The tests.** src/domain/plan_tests.rs: a table over every code that the checks emit, enumerated from what the checks answer over the table's contexts, each context turning its code red (the information rows stay green) and naming its items; in every context a green row names no item and no price, and each row's blocked_by is exactly the units of its blocked_by_prices; an uncovered entry's pending prices, one row per price. tests/plan_item_doors.rs: ITEM_UNCOVERED names its item and the pending price of a submitted prices unit, and names neither once the unit is approved. tests/plan_revision_approvals.rs: the REVISION_CHECKS_RED body carries both fields and equals the checks door's red rows. Probes that dropped the blocking prices, the mixed periods' items and the DTO's subjects were caught.
 
@@ -1205,7 +1240,11 @@ The phase 9 review (fix run 9.5d-2; R27, R28): tests/read_contract.rs measures t
 
 D-518 extends this entry: the plan list, the plan counts and the book list declare a weak ETag of their JSON body on their 200 and their 304, and the settings read declares its version ETag on its 304 too. module_test counts 34 ETag declarations, not 27.
 
-**Source:** Owner, 2026-09-30 (validation 3 item 2, approved); phase 9 plan rev 2 (M1 and W1, binding: 503 on every op; decisions 8 and 9; L8: the contracts notes correct served texts to match the code). Extended by D-470. Amended by the phase 9 review (fix run 9.5d-2). Extended by D-518.
+**Source:** Owner, 2026-09-30 (validation 3 item 2, approved); phase 9 plan rev 2 (M1 and W1, binding: 503 on every op; decisions 8 and 9; L8: the contracts notes correct served texts to match the code). Extended by D-470. Amended by the phase 9 review (fix run 9.5d-2). Extended by D-518. Amended by D-558 (2026-11-26). Amended by D-573 (2026-12-22): the read is served again for a time.
+
+D-558 amends this entry: the census is two ops fewer, `GET` and `PUT /settings`. `PUT /settings` leaves the write answers that set an ETag, and `GET /settings` leaves the reads that declare one, on its 200 and on its 304 (D-518): three ETag declarations fewer.
+
+D-573 amends this entry: the census is one op more, the temporary `GET /settings`. It declares its 503 and no ETag, so the ETag declarations stay as D-558 leaves them.
 
 #### D-470 [M] The approval units are counted by state and kind, list newest first on request, and skip the live impact on request
 
@@ -1349,6 +1388,8 @@ The plan page read each revision's checks on its own, and each check read its en
 - **The batch.** GET /bss-pricing/v1/plan-revisions/checks?revision_ids= takes 1 to 50 distinct ids and answers { items: [{ revision_id, checks }], missing }. Each checks is byte-identical to GET /plan-revisions/{id}/checks. A revision the tenant does not hold, or one outside the caller's plan-read scope, is missing, which is that door's 404. GET /plan-revisions/{id} is unchanged. The plans list gains no ready flag (D-460).
 - **Refusals.** 400 QUERY_INVALID for an empty list, more than 50, a repeated id, a repeated revision_ids key, a malformed id, or any other key. 503 REGISTRY_UNAVAILABLE. Products' definite refusal as it gave it (D-416). Under plan read.
 - **The statements.** tests/plan_checks_batch.rs pins 11 for one revision, for 5 revisions of 1 entry and for 50 of 20, the same SQL, none of them inside a transaction.
+
+D-557 amends this entry: `stored_contexts` no longer reads the settings. It is ten statements, and tests/plan_checks_batch.rs pins 10, none of them on `pricing_settings`. The two checks doors add the tenant's GL code and tax category from the Settings Service after the stored read; submit and apply add none.
 
 **Source:** Phase 9 plan rev 4 (run 9.7, ask 47; review H2, A2, L5). Amends D-408 and D-460.
 
@@ -1591,7 +1632,8 @@ switch does not revalidate dependencies. New usage approvals require a policy-be
 legacy approved prices and published revisions remain readable.
 
 D-503 refuses CalendarHour with any `min_fee` at price create, submit and apply
-(`UNSUPPORTED_TERMS`), and when publishing a revision selecting such approved money. A successor,
+(`UNSUPPORTED_TERMS`), and when publishing a revision selecting such approved money.
+**Superseded by D-525 on 2026-10-06:** a minimum fee is accepted on every window and scope. A successor,
 temporary pair and return keep their entry and therefore the same policy, window, scope and reset.
 Policy changes require a different entry and an explicitly selected revision. The existing dated
 SKU chain guard uses immutable Products history captured before the transaction.
@@ -1672,14 +1714,14 @@ D-504 defines the pure new-sale profile, narrower than the readable catalog:
 | Recurring | Flat or PerUnit; month/year equal to BillingTerms | UnsupportedModel / BillingCycleMismatch |
 | One-time | Flat or PerUnit; no recurring period or usage policy | UnsupportedModel / UnsupportedTerms |
 | Usage BillingCycle | PerUnit, Volume or Graduated; period null; immutable explicit policy | MissingRatingPolicy / MeterPolicyMismatch |
-| Usage CalendarHour | Same usage models; UTC, SUM, subscription_line or resource scope; no minimum fee, including zero | UnsupportedTerms |
-| BillingCycle minimum fee | SubscriptionLine only; any Resource-scoped floor is refused | UnsupportedTerms |
-
-**Amended 2026-10-02 (phase 9 review F1b).** `refuses_minimum_fee` is that predicate at price validation, at the plan-revision check, and at sale validation. A minimum fee with CalendarHour or a resource-scoped policy is unsupported at all three.
-
-**Amended by D-514.** The usage policy in this table is the five rating rules. The binding's unit is the dated SKU's unit. It is not copied into the policy.
+| Usage CalendarHour | Same usage models; UTC, SUM, subscription_line or resource scope; a non-negative minimum fee is supported (D-525) | UnsupportedTerms for a window or zone outside this set |
+| Price book window | The revision's book sells on the acceptance day and on the start day (D-524) | NotSellable |
 | FX / cross-currency sale | Currency must equal the selected price currency | CURRENCY_MISMATCH |
 | Package, promotions, phases, allowances, quarter | Not part of new-sale terms; historical catalog reads remain intact | UnsupportedModel / UnsupportedTerms |
+
+**Amended 2026-10-02 (phase 9 review F1b); superseded by D-525 on 2026-10-06.** `refuses_minimum_fee` was the predicate at price validation, at the plan-revision check and at sale validation; D-525 removed it, and a minimum fee is supported on every window and scope.
+
+**Amended by D-514.** The usage policy in this table is the five rating rules. The binding's unit is the dated SKU's unit. It is not copied into the policy.
 
 Invoice terms must be schema version 1, month/year and UTC, with explicit order or positive,
 non-nil seller-policy provenance. Orders resolves this Subscriptions-owned snapshot before Pricing
@@ -1737,7 +1779,7 @@ reader, provider implementation or downstream Rating/Billing scheduler is delive
 
 **Status:** DECIDED 2026-10-01
 
-**Source:** Pricing Seam Contracts plan, Task 5a. Amended by D-532 (2026-10-12): the v1 shapes change in place.
+**Source:** Pricing Seam Contracts plan, Task 5a. Amended by D-532 (2026-10-12): the v1 shapes change in place. Extended by D-564.
 
 Task 5a adds migration `m20260930_000019_commercial_receipts` after the committed policy migration.
 Acceptance, first hold and successful command mappings are separate append-only, tenant-scoped
@@ -1837,7 +1879,7 @@ E1 = E1a (raw meters, the usage collector / types registry; external) + E1b (der
 
 **Status:** DECIDED 2026-10-01
 
-**Source:** Pricing Seam Contracts plan, Task 5c.
+**Source:** Pricing Seam Contracts plan, Task 5c. Extended by D-564.
 
 Task 5c implements SellabilityV1::check on the D-506 shared service and D-505 receipt schema 1.
 Acceptance create and plan read authorization precede digest computation and every replay. New
@@ -1875,6 +1917,8 @@ Evidence: acceptance_receipts (real AcceptanceFixture, atomic audit failure/rest
 provider failures), deterministic detached-provider generation/clock/scheduled-switch races, and
 mutation probes removing generation checks, moving replay ahead of authorization and refreshing
 hold_until on replay. No migration or reinterpretation of previously issued receipts is needed.
+
+D-557 amends this entry: the local snapshot no longer holds the invoice defaults. The tenant settings are read from the Settings Service once, outside the transactions, with the other detached observations; the commit recheck does not compare them, so a setting changed between capture and commit does not force a fresh capture.
 
 #### D-508 [H] Frozen first holds and fresh original-binding eligibility
 
@@ -1980,7 +2024,8 @@ semantic entry identity includes canonical policy content digest. Book remapping
 registered dimension and cannot silently replace a policy. Price/plan submit and final apply verify
 exact immutable meter evidence, with no dependency call inside the Pricing transaction. D-504's
 supported-model matrix remains binding: recurring/one-time Flat or PerUnit, usage PerUnit/Volume/
-Graduated, explicit month/year BillingTerms, no hourly minimum fee or included quantity.
+Graduated, explicit month/year BillingTerms, no included quantity; a minimum fee is accepted on every
+window and scope (D-525).
 
 The pre-seam migration proof preserves phase-9 entries, published bindings and unversioned operation
 payloads; tenant-qualified receipt/policy keys and the extended entry index are inspected. Identical
@@ -2154,7 +2199,11 @@ A screen that shows a revision, or a price unit, had only the book's id. It coul
 - **What still holds.** `private` keeps every answer out of shared caches: a proxy or a CDN stores none of them. `no-cache` makes the browser ask the server before each use of its copy, so the caller is authenticated and authorized again on every read. A list's tag is the caller's own body, so a `304` confirms only a copy that this caller would be served now, never another caller's view. The settings' tag is the row version (above): a `304` confirms the stored settings, and the copy's `updated_by_name` is the one read when the copy was stored (D-519).
 - **What stays.** Every other read keeps the headers it had.
 
-**Source:** Owner, 2026-10-03 (asks 56 and 57). Extends D-469. The 2026-10-04 amendment: the owner's answer to the branch review's question ("ok" to the recommendation).
+**Source:** Owner, 2026-10-03 (asks 56 and 57). Extends D-469. The 2026-10-04 amendment: the owner's answer to the branch review's question ("ok" to the recommendation). Amended by D-558 (2026-11-26): the settings read is removed. Amended by D-573 (2026-12-22): the read is served again for a time, with no `ETag` and no `304`.
+
+D-558 amends this entry: `GET /settings` is removed, so "The settings" no longer holds: pricing answers no settings read, and no single document revalidates on its version tag. The three list reads are unchanged, and the accepted trade-off covers those three only; no stored copy carries `updated_by_name`.
+
+D-573 amends this entry: `GET /settings` is served again for a time, with no `ETag` and no `304`. "The settings" still does not hold, and this entry still covers the three list reads only.
 
 #### D-519 [M] Every actor id a read shows carries its current name
 
@@ -2203,6 +2252,12 @@ an Account Management read per id of its own.
 
 **Source:** Owner, 2026-10-02 (ask 32: "there was already code that resolves the names through AM; do it that way on
 the server"). Ported from the approval participant names of commit `7da21fb75`. Extends D-438, D-460 and D-461.
+Amended by D-558 (2026-11-26): the settings read is removed. Amended by D-573 (2026-12-22): the read is served again for a time.
+
+D-558 amends this entry: `PricingSettingsDto` and `GET /settings` are removed. `updated_by` is no longer one of the fields, the settings are no longer one of the reads, and "The settings PUT" and the settings sentence of "Caching" no longer hold. Every other field and read is unchanged. Who set a tenant setting is the Settings Service's record (D-558).
+
+D-573 amends this entry: `PricingSettingsDto` and `GET /settings` are served again for a time. Its `updated_by` and `updated_by_name` are always null, so that read resolves no name and does not ask AM.
+
 #### D-520 [H] A scheduled price is cancelled through the prices unit
 
 **Status:** DECIDED 2026-10-03.
@@ -2307,6 +2362,39 @@ A finished price book stayed on the Price Books screen for ever, and its entries
 
 **Source:** Owner, 2026-10-04, after the approval lists measured 1.5–4 s under a root tenant. Twin of products P-D-265.
 
+#### D-524 [H] A price book outside its window is a new-sale fact
+
+**Status:** DECIDED 2026-10-06.
+
+- **The gap.** `SellabilityV1::check` judged the revision (current, available) and the SKU (published, not retiring, sellable) and never the revision's book, although the book carries `valid_from` / `valid_until` and the plan check `PLAN_BOOK_VALIDITY` judges them at approval. A book closed on 1 October still sold on 15 October.
+- **The rule.** `SaleObservation` carries a sixth verified fact, `book_valid`: the revision's book, as the resolve snapshot read it, sells (`book::valid_on`, half-open) on the acceptance day and on the sale's start day — the two days a selected price must also be in force (`PriceClosed`). A false fact is `NotSellable`, the class of a non-current revision. The door judges the window when it observes the sale and again in the commit transaction on the commit's clock, as it does a selected price's window.
+- **What it does not do (owner).** Only the new sale is refused. An accepted receipt keeps its bindings and still holds after `valid_until`; `check_fulfilment`, `hold`, `acceptance`, `GET /resolve` and `GET /prices/{id}` are unchanged; prices stay open and plans stay published.
+- **The tests.** `sellability::live_revision_coverage_and_each_sku_lifecycle_gate_fail_closed` (`book_closed`); `fulfilment_holds::book_outside_its_window_refuses_a_fresh_sale_and_keeps_the_receipt` (SQLite; the acceptance fixture's Postgres tier runs only the `postgres_*` binaries); `fulfilment_holds::book_window_judges_the_acceptance_day_and_the_start_day_each_alone` (each day refuses alone, and a window covering both days sells) and `fulfilment_holds::book_window_is_judged_again_on_the_commit_clock` (an observation before midnight, a commit after it).
+
+**Source:** Owner, 2026-10-06. Extends D-504.
+
+#### D-525 [H] A minimum fee is accepted on every rating window and scope; the floor is per window per scope
+
+**Status:** DECIDED 2026-10-06.
+
+- **The requirement (owner).** A disk priced hourly with a floor of 0.10 per hour is charged at least 0.10 for every hour it is served: `amount for the hour = max(rated amount of that hour, min_fee)`. Two hours rated 0.02 and 0.17 bill 0.27; the hours are never summed before the floor, and a monthly invoice does not turn the floor into a monthly one.
+- **Pricing.** `usage_policy::refuses_minimum_fee` and its three gates (price create/submit/apply in `prices::first_refusal`, the plan-revision check in `plan_revisions::judge`, sale validation in `commercial_terms::validate_model_and_policy`) are removed. A non-negative `min_fee` is stored, served and digested on every window and scope as before; nothing on the wire changes.
+- **The rule Rating applies.** The floor belongs to the price and applies once per rating window of the entry's policy, in the entry's aggregation scope: per subscription line per window for `subscription_line`, per resource per window for `resource`. For `calendar_hour` every hour stands alone. The floor applies to a window only when the window holds at least one usage record of that scope; it is never prorated by the fraction of the hour served; several records in one window do not multiply it; a late record re-rates the same window and the result is replaced, never added to. For `billing_cycle`, D-388 and Rating T-D-38 stand (per price, per subscription, per period, prorated by coverage).
+- **Open on the Rating side, recorded here by the owner's choice (no Rating document is edited).** The identity of a resource across hours (the usage record's resource id); the correction event of a re-rated hour; where the per-hour floor result persists. The rule is Rating's to adopt; until a Rating decision cites this entry, no consumer applies an hourly floor.
+- **Rollout (owner, 2026-10-06, after review).** No Rating runtime exists yet, so nothing applies any floor today; a minimum fee on an accepted binding is part of the frozen terms and their money digest, and a Rating that adopts this entry applies it. A rollback to a version that still refuses these fees would refuse the frozen bindings at `check_fulfilment` and at a new hold (a hold replay still answers); drain or let expire the unexpired acceptances that carry such a fee before rolling back.
+- **The tests.** `sellability::floors_follow_the_entry_window_and_scope`, `usage_rating_policy::hourly_and_resource_minimum_fees_are_accepted_at_create_submit_and_apply`; the seam corpus no longer lists `minimum_fee` among the unsupported terms.
+
+**Source:** Owner, 2026-10-06. Amends D-503 (the hourly refusal) and D-504 (the two profile rows); extends D-388.
+
+#### D-526 [M] The permission catalog is exactly the enforced pairs
+
+**Status:** DECIDED 2026-10-06.
+
+- **The gap.** `gts/permissions.rs` was a stub, so the permission catalog the types registry serves (the list a role editor offers) held Products' and Ledger's permissions and nothing of Pricing; a Pricing grant had to be typed by hand. A role that names `cf.bss.pricing.*` targets directly is unaffected.
+- **The rule.** One `AuthzPermissionV1` instance per (label, action) pair a door enforces, and no other: `price_book` read/author/submit, `price_book_entry` read/author, `price` read/author/submit, `plan` read/author/submit, `approval_unit` read/approve/submit, `config` read/settings, `acceptance` create/hold/read — nineteen. A door that gains an action adds its instance in the same change; `authz_tests::nineteen_permissions_cover_exactly_the_enforced_pairs_and_inventory` pins the set and the inventory. *Since amended*: `acceptance` service_read (D-555) and `price` and `plan` service_read (D-567) make twenty-two, pinned by `authz_tests::twenty_two_permissions_cover_exactly_the_enforced_pairs_and_inventory`.
+
+**Source:** Owner, 2026-10-06. Products' catalog (P-D-231) is the form.
+
 #### D-527 [H] Every authored decimal is exact text within a published profile; a rate has at most 12 places
 
 **Status:** DECIDED 2026-10-12.
@@ -2337,13 +2425,13 @@ A finished price book stayed on the Price Books screen for ever, and its entries
 | --- | --- |
 | A decimal of a price sent as a JSON number | 400 `AMOUNT_INVALID`: decimals are JSON strings |
 | A decimal of a price that is not plain decimal text | 400 `AMOUNT_INVALID`: the plain decimal text rule |
-| A negative value; a zero or negative `package_size` | 400 `AMOUNT_INVALID`, naming the field (`rate must not be negative`, `package_size must be above zero`) |
-| More fractional places or more digits than the field takes | 400 `AMOUNT_OUT_OF_RANGE`, naming the field and its limit |
+| A negative value; a zero or negative `package_size` | 400 `AMOUNT_INVALID`, naming the field (`rate must not be negative`, `package_size must be above zero`); the violation's `field` is the decimal's path (D-538) |
+| More fractional places or more digits than the field takes | 400 `AMOUNT_OUT_OF_RANGE`, naming the field and its limit; the violation's `field` is the decimal's path (D-538) |
 | A `min_fee` sent as a JSON number | 400 `MIN_FEE_INVALID`: decimals are JSON strings |
 | A `min_fee` that is not plain decimal text, has more than 28 digits, is negative or is off the currency increment | 400 `MIN_FEE_INVALID`, naming the cause: the plain decimal text rule, the 28-digit limit, or the sign and increment rule |
 | At book create, a currency the currency table does not know, or one that is not three uppercase letters | 400 `BOOK_CURRENCY_INVALID` |
 | A new price, a PATCH, a submit or an approval in a book whose currency the table no longer lists | 409 `BOOK_CURRENCY_INVALID`; the detail says that no edit makes the draft a price |
-| At PUT /settings, an offered currency the table does not know, or a code listed twice | 400 `CURRENCY_INVALID`, naming the code and the reason |
+| At PUT /settings, an offered currency the table does not know, or a code listed twice | 400 `CURRENCY_INVALID`, naming the code and the reason, on the code's place in the list (`currencies[1]`, D-538) |
 | At PUT /settings, an offered value that is not three uppercase letters | 400 `CURRENCY_INVALID`, with a fixed message that does not repeat the value |
 | At submit or approval, a draft stored at another scale than the table gives today | 409 `CURRENCY_SCALE_CHANGED`, naming both scales and the remedy |
 | At startup, a `currency_scales` key that is not three uppercase letters, is an ISO 4217 code with a scale, or has a scale over 28 | The gear does not start; the error names the key and the cause (`CURRENCY_SCALES_INVALID`) |
@@ -2354,7 +2442,9 @@ A book PATCH cannot change the currency, so it judges the currency's shape only.
 
 A refused input writes nothing: no price, approval unit, audit row, outbox event or idempotency result. Its idempotency key stays free. No input is rounded to fit a limit.
 
-**Source:** Pricing exact-money plan rev 2.1, Tasks 2 and 3; its mid-plan review (each refusal names its cause).
+**Source:** Pricing exact-money plan rev 2.1, Tasks 2 and 3; its mid-plan review (each refusal names its cause). Amended by D-558 (2026-11-26): `CURRENCY_INVALID` is gone with `PUT /settings`.
+
+D-558 amends this entry: the two `PUT /settings` rows no longer hold. That door is removed and nothing answers `CURRENCY_INVALID`. An offered code is judged by its form only, by the Settings Service (D-556).
 
 #### D-529 [H] One ISO 4217 table; the deployment's table adds non-ISO codes only
 
@@ -2364,7 +2454,9 @@ A refused input writes nothing: no price, approval unit, audit row, outbox event
 - **Pricing's resolution.** `domain::currency::CurrencyScales` resolves a code: the ISO scale first, else the deployment's `currency_scales` config (`BssPricingConfig`, empty by default). A key is three uppercase letters, is a code with no ISO 4217 minor-unit scale (`iso_scale` gives none), such as `XTS` or a code ISO does not list, and has a scale of 0 to 28. A table that breaks this stops the gear at startup (D-528).
 - **Who reads it.** A new book takes only a currency the table resolves, and so do the offered currencies of the settings (D-438). A new price, a draft edit, a submit and an approval read the table. Reads, receipts and replay never read it: they use the price's stored spec (D-531). `GET /currencies` lists it (D-537).
 
-**Source:** Owner, 2026-10-11 (the ISO table lands with the exact-money work). Pricing exact-money plan rev 2.1, Tasks 0 and 3. Amends D-438. Extended by D-537.
+**Source:** Owner, 2026-10-11 (the ISO table lands with the exact-money work). Pricing exact-money plan rev 2.1, Tasks 0 and 3. Amends D-438. Extended by D-537. Amended by D-557 (2026-11-21): the table judges the list `PUT /settings` stores, which no new book is judged by; the `offered_currencies` setting a new book is judged by is checked for its codes' form only. Amended by D-558 (2026-11-26): the table judges no offered list.
+
+D-558 amends this entry: `PUT /settings` is removed, so "Who reads it" no longer includes the offered currencies of the settings. The table judges no list of offered currencies; it still judges the currency of a new book.
 
 #### D-530 [H] No gear overrides an ISO scale, and a non-ISO code has one scale in ledger and in pricing
 
@@ -2414,7 +2506,11 @@ The price's `currency` and `currency_scale` and the canonical `min_fee` CHECK ar
 
 This is the one exception to the closing rule of D-412 and D-427. Every other schema change is a new migration.
 
-**Source:** Owner, 2026-10-08 (fresh schema). Amends D-412 and D-427.
+**Source:** Owner, 2026-10-08 (fresh schema). Amends D-412 and D-427. Amended by D-558 (2026-11-26): the settings migrations stay as they are. Amended by D-559 (2026-11-27): a new migration drops the table.
+
+D-558 amends this entry: the settings doors are removed, and nothing reads or writes `pricing_settings`. `m20260926_000001` and `m20260927_000014` are not edited for that: the table and its columns stay as these migrations create them, and the schema goldens are unchanged. Dropping the table is a later, new migration.
+
+D-559 amends this entry: that migration is m20261127_000024. It follows the closing rule above: a new migration, with `m20260926_000001` and `m20260927_000014` left as they are. The schema goldens lose the table on both dialects.
 
 #### D-535 [M] No tenant rounding setting; an invoice line rounds HALF_EVEN
 
@@ -2434,11 +2530,293 @@ Pricing rates the actual quantity. No tariff field says "per started hour" or "w
 
 #### D-537 [M] The currency table is a read: GET /currencies
 
-**Status:** DECIDED 2026-10-14.
+**Status:** DECIDED 2026-10-14. Amended 2026-10-21.
 
 - **The endpoint.** `GET /bss-pricing/v1/currencies` returns `{ items: [ { code, scale, iso } ] }`: every currency code the currency table accepts (D-529), once each, sorted by code. `scale` is the number of decimal places a new price in that currency uses, as a JSON integer. `iso` is true for an ISO 4217 code and false for a code that the deployment's `currency_scales` config adds. The list has no paging and no filter: it holds the 165 active ISO 4217 codes and the deployment's own codes.
-- **Access.** The table belongs to the deployment and is the same for every tenant. The endpoint requires `config:read`, like `GET /settings`, and applies no tenant filter. It sets no ETag, because the table changes only when the service starts with a different config.
+- **Access.** The table belongs to the deployment and is the same for every tenant. The endpoint requires an authenticated caller and nothing else: it asks no permission and makes no PDP call, and applies no tenant filter. The table holds no tenant data (the ISO 4217 codes and the deployment's config), and a price author who reads a book or a plan needs a currency's scale whether or not they hold `config:read`; a permission here protected nothing and cost a PDP round trip. It sets no ETag, because the table changes only when the service starts with a different config.
 - **What it is for.** A client takes the scale of a new price, the minimum-fee step and the list of currencies a book or the settings can use from this endpoint, not from its own copy of the table. The settings' `currencies` limit only which currency a new book can use (D-438). A saved price keeps its own `currency_scale` (D-531): when the table gives a different scale, submitting that draft is refused with `CURRENCY_SCALE_CHANGED`.
 - **One table.** `bss_money::iso_codes` returns the same ISO table that `iso_scale` reads, so this endpoint and the price checks use the same data.
 
-**Source:** Owner, 2026-10-14 (a client needs a currency's scale before its book has a price). Extends D-529.
+**Source:** Owner, 2026-10-14 (a client needs a currency's scale before its book has a price). Extends D-529. Amended 2026-10-21 (owner: `config:read` gated nothing on a table every tenant reads alike; before, the endpoint required it like `GET /settings`). Amended by D-558 (2026-11-26).
+
+D-558 amends this entry: the settings' `currencies` is now the `offered_currencies` setting in the Settings Service (D-557), which does not ask the table. A client that edits that list takes its codes from this endpoint, as before.
+
+#### D-538 [M] A field violation names the refused decimal's path
+
+**Status:** DECIDED 2026-10-21.
+
+- **The field is a path.** A 400 of a price write (`POST /price-book-entries/{id}/prices`, `PATCH /prices/{id}`) that refuses one decimal names it in the violation's `field` as its path under the request: `price.amount`, `price.rate`, `price.package_size`, `price.package_price`, `price.tiers[1].up_to`, `price.tiers[1].rate`. The index is the tier's place in the `tiers` sent, from 0. A JSON number is named the same way; a number under a key that is no decimal of a price, and a body that is not the model's shape (`PRICE_MISSING`), name `price`. `min_fee` stays `min_fee`.
+- **The settings.** A 400 `CURRENCY_INVALID` of `PUT /settings` names the offending code's place in the list: `currencies[1]`. The first refused code is named; the list is judged in order.
+- **The prose stays.** `reason` and `description` are as D-528 gives them: the description still says `rate must not be negative` or `"BTC" is not a currency the currency table knows`. A client maps the violation by `field` and `reason`, and no longer reads the description to learn which decimal or which code was refused. The refused value is in the client's own request at that path; the violation does not repeat it.
+- **Elsewhere.** No other door changes: a violation on a field of the body (`effective_from`, `dim_value`, `currency`, `code`) names it as before.
+
+**Source:** Owner, 2026-10-21 (a client parsed the description's English to find the sub-field and the refused code). Extends D-528. Amended by D-558 (2026-11-26).
+
+D-558 amends this entry: "The settings" no longer holds. `PUT /settings` is removed, and with it `CURRENCY_INVALID` and its `currencies[1]` path.
+
+#### D-539 [M] Snapshot prices carry their currency spec
+
+**Status:** DECIDED 2026-10-21.
+
+- **Stored at submit.** Each price of a prices unit's snapshot carries `currency` and `currency_scale` beside its money: in `after` (the proposed price, and a cancel or end row), and in `before` (the predecessor it changes). They are the price row's own spec (D-531), the one its money was authored at, so a review renders the money from the unit alone, as `GET /prices/{id}` lets a client do. They are part of the fingerprinted content: a unit pending at the change finds its content changed at its next vote or reject and is refreshed once, at the next generation, as D-467's units were.
+- **A unit stored before.** A snapshot stored before this decision carries none; every read of it (the card, the list, a receipt, and the approvals inbox) puts both beside each price that lacks them, read from the price's row in one grouped statement, none when every price carries its spec. The stored snapshot and the fingerprint are unchanged. A row that is gone (a rejected draft deleted since) leaves that price as it was stored.
+- **A plan revision.** Its snapshot names entries and SKUs, no money, so nothing is added there.
+
+**Source:** Owner, 2026-10-21 (a review needed the currency table or other prices to show the right decimals). Extends D-531, D-516.
+
+#### D-540 [M] The read contract lists the plans a catalog sells
+
+**Status:** DECIDED 2026-12-01.
+
+- **The method.** `PricingReadV1::published_plans(ctx, PublishedPlansQuery{catalog, limit, cursor}) -> PublishedPlanPage{items, next_cursor}`: one page of the catalog's plans that sell today (D-484), in the list's default order (by code), each `PublishedPlan{plan_id, code, name, revision}` with the published revision in effect today (D-447, D-460) as a `RevisionRef`, the one `current_revision` names. It is a `SafeRead`.
+- **The same read as REST.** It runs `GET /plans?selling=true`'s storage read (D-485) with the same page cap and cursor, on the day of the authoring clock, so the two answers cannot drift. It persists nothing: a due scheduled revision is reported as in effect before its switch is written, as the REST list reports it; `current_revision` still writes the switch.
+- **Authorization.** `plan:read` in the catalog's tenant, through the shared gate with no resource id; the explicit tenant is a hint the PDP constraints must contain (D-501, D-523). A system caller reads a seller's offer only with a context built for that seller, as Orders' submit gate does.
+- **Why.** A buyer has no grant in the seller's tenant (D-523), so a buyer-facing order screen cannot list the seller's plans over REST. Orders lists them for the buyer from the order's stored seller, under the seller's commercial identity, through this method.
+- **Other implementations.** The trait's default answers `UNIMPLEMENTED`, so an implementation written before this method (test doubles) keeps compiling and its caller learns it has no list.
+
+**Source:** Orders, 2026-12-01 (the buyer's line dialog read the seller's plans and got an empty list). Extends D-501, D-484, D-523.
+
+#### D-541 [M] The read contract names plans by id
+
+**Status:** DECIDED 2026-12-02.
+
+- **The method.** `PricingReadV1::plan_labels(ctx, PlanLabelsQuery{catalog, plan_ids}) -> PlanLabels{items}`: one `PlanLabel{plan_id, code, name, selling}` per named plan the catalog's tenant holds, in any state (draft-only, scheduled, published); a plan it does not hold, or one outside the caller's `plan:read` scope, is absent, not an error. The items come in no promised order. It is a `SafeRead`.
+- **`selling`.** D-484's rule on the stored row (`domain::plan::sells_on`, the in-Rust form of the list's `selling_flag`, beside `is_due`): a published revision, or a scheduled one whose day has come by the authoring clock. It persists nothing, as `published_plans` does not (D-540).
+- **One statement, bounded.** The plans are read by `plan_repo::find_many`, one statement whatever the number of ids. The cap counts distinct ids: a repeated id names one plan. A call naming more than `PLAN_LABELS_MAX` distinct ids is `invalid_argument` (`plan_ids`, `PLAN_IDS_TOO_MANY`, the gear's field-first code form), judged after authentication and before the PDP is asked; no ids name no plans and read nothing once the gate has passed.
+- **Authorization.** `plan:read` in the catalog's tenant, through the shared gate with no resource id, the same helper `published_plans` uses (D-540, D-501). The compiled scope narrows the storage read, so a plan outside it is absent like an unknown one.
+- **Failures.** A read that keeps meeting contention is `aborted` `CONTENDED` on the plan resource, as every other refusal of the method is a plan's; `published_plans` reports it the same way. A storage failure is `internal`.
+- **Why.** Consumers that store a plan id (Orders lines) need the plan's code and name, and whether it still sells, for plans in any state; `published_plans` lists only the plans that sell, and a per-id `current_revision` would be one round trip per line and refuses an unpublished plan.
+- **Other implementations.** The trait's default answers `UNIMPLEMENTED`, as `published_plans`' does.
+
+**Source:** Orders, 2026-12-02 (order lines show the plan they name). Extends D-540, D-484, D-501.
+
+#### D-542 [L] A listed plan names the currency of its revision in effect
+
+**Status:** DECIDED 2026-12-04.
+
+- **The field.** `PublishedPlan` (D-540) carries `currency`: the ISO 4217 code of the book the revision in effect prices on, as that revision's header names it (D-515). Every price the plan sells today is in it (D-531).
+- **Not the current book.** The plan row's stored `current_currency` and the list's `current.book` follow the current revision (`work ?? scheduled ?? published`, D-460), which may be a draft on another book. An offer names what sells today, so the field reads the in-effect revision's header instead; it costs no extra read, since the list already loads every revision's header with its book.
+- **Why.** The buyer's plan picker shows `rev 3 · USD` and greys out a plan in a currency the order cannot take before the buyer picks it. Without the field, Orders would have to resolve each listed plan's prices to learn their currency.
+
+**Source:** Orders, 2026-12-04 (the buyer's offers list carries the plan's currency). Extends D-540.
+
+#### D-555 [M] A service principal reads an acceptance receipt and checks its fulfilment in the catalog's tenant (`service_read`)
+
+**Status:** DECIDED 2026-11-19; extended 2026-12-03 (the fulfilment check).
+
+- **The gap.** `PricingAcceptanceV1::acceptance` and `SellabilityV1::check_fulfilment` decided every call at the caller's own tenant (D-523, D-506). A platform service principal is homed at the platform root, so its decision never held the seller's catalog tenant and the call was refused as a cross-tenant read. Subscriptions binds a create to the receipt Pricing issued for the order line, and reads it and checks its fulfilment as the gear's one service principal, so no create could pass.
+- **The path.** A caller whose subject type is a platform service subject (`gts.cf.core.security.subject_service.v1~`, or its pre-rename spelling `…subject_service_principal.v1~`, which an account provisioned before the rename may still carry) and whose tenant is not the catalog's tenant reads one receipt, or checks its fulfilment, on the service read path: one decision on `acceptance × service_read` that names the catalog tenant as the decision's context tenant, under `RootOnly`, with the receipt's id and its owner tenant. The returned scope must hold the catalog tenant, as a write's must hold its target; a scope without it is refused. The receipt is then read under that scope and the catalog tenant, as every read is.
+- **The fulfilment check's own reads.** On this path the authorized receipt is the grant for its own prices (D-508). They are read in the catalog tenant, the tenant projection of the receipt's scope, as its hold and command rows are, not under a price read of their own (D-511); a price row that is gone is still `PermissionDenied`. Its live SKUs are read as the caller, in the catalog tenant, as on every path. Products judges a platform service subject of another tenant by its own service read, `sku × service_read` in the catalog tenant (products P-D-283). Without that grant Products refuses the read with a 403, and the check returns it unchanged, as it returns every definite Products refusal (D-511). No identity other than the caller's is used: the principal's own grants decide every read. So the principal needs `acceptance × service_read` here and `sku × service_read` in Products, both at the seller's tenant, and no price read.
+- **A permission of its own.** `service_read` is registered as `cf.bss.pricing.acceptance_service_read.v1`, so a deployment grants it to a service principal deliberately. A role that names only `read` does not reach it, and a role that names only `service_read` does not reach the `read` gate.
+- **Granted at each seller's tenant.** The decision point decides the call in the catalog tenant, but it materializes a `RootOnly` scope at the tenant of the matching role assignment. An assignment at the seller's tenant answers `EQ(seller)` and admits the call; an assignment at the platform root answers `EQ(root)`, which does not hold the catalog tenant, and is refused. So a deployment assigns the role at each seller's tenant (verified on a live deployment, 2026-11-19), and the same holds for Products' grant. One root assignment for every seller needs the decision point to materialize a `RootOnly` scope at the context tenant: a platform ask, not a Pricing change.
+- **Unchanged.** A caller of the catalog's tenant, the Orders commercial identity included, keeps the `read` gate at its own tenant (D-523, D-506), and its fulfilment check keeps a price read for each price (D-511); a service subject of the catalog's tenant is such a caller. A user of another tenant keeps the `read` gate too, which refuses it. The hold keeps its `hold` gate at the caller's own tenant, and the other reads, the plan list of D-540 included, keep their gates. Pricing's system actor keeps its in-process uses, resolve and the recovery ticker (D-424); the commercial provider does not act as it.
+
+**Source:** Owner, 2026-11-19 (an end-to-end run of the Subscriptions gear: its root-homed principal was refused every receipt). Extended by the owner, 2026-12-03: the fulfilment check takes the same path, and its SKU read is the caller's, judged by Products (products P-D-283), because a gear acts only as a service principal whose rights the decision point judges. Answers Subscriptions UPSTREAM_REQS §2.2 "Pricing service read path" for the acceptance read and the fulfilment check, not for the hold. Amends D-523 and D-506 for the receipt gate, and D-511 for the price read.
+#### D-556 [M] The tenant settings are declared in the Settings Service
+
+**Status:** DECIDED 2026-11-20; restated 2026-12-02 (the settings are declared by published types, not by a call) and 2026-12-07 (a value is an object, and the templates are one setting).
+
+- **What is declared.** The gear declares five settings in the Settings Service, which together hold every field of the tenant settings (D-438): `default_timing`, `default_gl`, `default_tax_category`, `invoice_line_templates` and `offered_currencies`. A setting's key is `gts.cf.core.settings.setting_type.v2~cf.bss.pricing.<name>.v1~`: vendor `cf`, package `bss`, category `pricing`, major version 1.
+- **One JSON document per setting.** Each setting is a file under `pricing/schemas/settings/`, named `<name>.v1.schema.json`: the setting's own GTS type, whose `$id` is the key, in the form the Settings Service defines for a setting declared by its published type (its ADR-002, amendment 2026-12-02). No Rust code describes a setting.
+- **A value is an object.** Each value is an object of named fields: `{"timing": "advance"}`, `{"code": "4000"}`. Every `value` is closed (`additionalProperties: false`), so a misspelt field is refused.
+- **The templates are one setting.** `invoice_line_templates` is one object with a field for each SKU type: `recurring`, `usage`, `one_time`, `bundle`. The tenant settings held them as one map and one row, written by one request, and resolve reads them as that map. A template for a further SKU type is a further optional field of the same setting; four settings would make it a new declaration.
+- **Frozen.** The keys do not change: a renamed key is a new setting that reads its default. A type changes in place only by a compatible revision that keeps its default, as a new optional field without a default; any other change is a setting of a new major version, a new file with `.v2~` in its `$id`. Which changes are compatible, and what happens to stored values, are the Settings Service's rules.
+- **Scope and protection.** Every file states the same three traits. `scope_class` is `local`: a value belongs to one tenant and no tenant inherits it, as a settings row belongs to one tenant. `data_classification` is `public`. `requires_step_up` is `true`: a write needs a fresh re-authentication.
+- **What a value is.** Each `value` states its own rules and refers to no other type:
+
+| Setting | A value is |
+| --- | --- |
+| `default_timing` | `{"timing": …}`, `advance` or `arrears`; the field is required |
+| `default_gl` | `{"code": …}`, a string of at most 64 characters (D-457) with no NUL character; the field may be absent |
+| `default_tax_category` | `{"category": …}`, a string of at most 64 characters (D-457) with no NUL character; the field may be absent |
+| `invoice_line_templates` | One optional field per SKU type, each a string of at most 2000 characters (D-457) with no NUL character: text and the placeholders `{sku}`, `{sku_code}`, `{unit}`, `{plan}`, `{period}` and `{dimension}`. A brace outside a placeholder and any other name in braces are refused, as `domain::price_book_entry::validate_template` refuses them in an entry's own template |
+| `offered_currencies` | `{"currencies": […]}`, a list of codes of three uppercase letters, each once; the field is required |
+
+- **Currency codes.** `offered_currencies` judges a code's form only. It does not ask the currency table (D-529): a deployment's non-ISO code is a value, and so is a code the table does not resolve. `PUT /settings` refuses such a code with `CURRENCY_INVALID` (D-528); the Settings Service does not.
+- **Defaults.** A setting's default is the defaults of its fields. `default_timing` is `{"timing": "advance"}`, `offered_currencies` is `{"currencies": []}` (any currency), and the GL code, the tax category and the templates are `{}`: no field of theirs states a default. An absent field means "not set", where the settings row holds null or no template for the SKU type. An empty string means the same, so a form that clears a field need not remove it; `PUT /settings` refuses an empty or blank template (`LINE_TEMPLATE_EMPTY`), and here it is a value. The defaults are what a tenant without a settings row has (D-438).
+- **Publication.** The gear publishes the files with its GTS manifest (`gts_publication(entities = …)`), beside its permissions and authz labels, and calls nothing: it has no `post_init` and registers no value type. How and when a published file becomes a declared setting is the Settings Service's (its DESIGN, "Declared by a published type").
+- **A hard dependency.** The gear names `settings_service` in its `deps`, and a server that links pricing links it (the example server's `bss-pricing` feature enables `settings-service`). A deployment that does not configure the gear publishes no file.
+- **Not yet.** Nothing in pricing reads these settings. Resolve, the plan checks and the offered-currency check of a new book read the `pricing_settings` row, and `GET` and `PUT /bss-pricing/v1/settings` read and write it (D-438, D-518, D-519). A value written through the Settings Service changes nothing in pricing, and a value written through `PUT /settings` does not reach the Settings Service. Later changes move the reads to the Settings Service and remove the two doors, and amend D-438 then.
+- **The tests.** `src/infra/settings_declarations_tests.rs` writes each key and each default out, holds every file to the base's trait vocabulary and to a closed object as its value, and judges values by each `value`; one test holds the template pattern to `validate_template`, and one fails when a file in the folder is not published. `tests/settings_declarations.rs` publishes the manifest to the real types registry, starts the real Settings Service, reads each default as a tenant that stored nothing, and judges values with the started Settings Service's own validator.
+
+**Source:** Owner, 2026-11-20 (the tenant settings move to the Settings Service). Relates to D-438, D-457 and D-529; amends none of them. Amended by D-557, D-558 and D-559.
+
+D-557 amends this entry: "Not yet" no longer holds for the reads. Resolve, the acceptance of a sale, the plan checks and the offered-currency check of a new book read these settings; none of them reads the `pricing_settings` row. The two `/settings` doors still read and write that row, and what they store reaches no pricing decision.
+
+D-558 amends this entry: the two `/settings` doors are removed. The sentences above about what `PUT /settings` refuses (`CURRENCY_INVALID`, `LINE_TEMPLATE_EMPTY`) describe a door that no longer exists, and nothing is left of "Not yet": these settings are the tenant settings, read by pricing (D-557) and written through the Settings Service only. The `pricing_settings` row is read and written by nothing.
+
+D-559 amends this entry: there is no `pricing_settings` row any more; the table is dropped.
+
+#### D-557 [H] Pricing reads the tenant settings from the Settings Service, outside its transactions
+
+**Status:** DECIDED 2026-11-21.
+
+- **The read.** A decision that needs the tenant settings reads them when it is made, through the Settings Service's reader (`SettingsReaderClient`) found in the ClientHub at each read. One bulk read names the declared keys (D-556) at the scope `/tenants/{tenant_id}`, as pricing's system actor for that tenant, the actor that reads Products (D-424). The gear subscribes to nothing and keeps no copy of its own. A read is bounded by a timeout of 5 seconds.
+- **What a value means.** Each value is an object, read by the fields its setting states (D-556): `timing` of `default_timing`, `code` of `default_gl`, `category` of `default_tax_category`, `currencies` of `offered_currencies`, and one text per SKU type in `invoice_line_templates`, which resolve takes as the map it looks a template up in. An absent field is "not set" for the GL code, the tax category and each template, and so is an empty string. Resolve also treats a text made only of blanks as absent and falls through to the next source (D-421), so a template of spaces is no template there. `timing` is `advance` or `arrears`; `currencies` is the list in its stored order, and the empty list offers any currency. A field the reader does not name is passed over, since a later revision of a setting's type may add one; a value that is no object, or a named field of another shape, makes the settings unavailable.
+- **All or nothing.** The settings are unavailable when no reader is bound, the read fails or does not answer in time, any one key is refused (not declared, retired, any other error), a key is missing from the answer, or a value has another shape than its type. Pricing then guesses nothing, a declared default included: the defaults it acts on are the ones the Settings Service answers.
+- **Never inside a transaction.** The reader cannot be called inside a database transaction. So every read is made before or after pricing's transaction, and the values are passed in. Resolve reads them after its read transaction, beside the SKU versions. Book creation reads the offered currencies before its transaction and carries the outcome in, a failed read included. The stored read of the plan checks reads no settings (D-482). `tests/tenant_settings_reads.rs` runs each decision over a reader that refuses and counts a read made inside a transaction.
+- **Unavailable: refused or shown without.** `GET /resolve`, `PricingReadV1::resolve`, `SellabilityV1::check` and `POST /price-books` answer 503 `SETTINGS_UNAVAILABLE` and record nothing of the request: no receipt, command, book, audit row or idempotency claim. One write can come before the refusal and stays: `check` first persists a scheduled revision's due switch, with its event and its `plan_revision.switch` audit row, in a transaction of its own (D-450). That is the switch the job would have made, and it is no part of the sale. The caller reads that code and nothing of the cause; the tenant, the Settings Service's answer and its diagnostic go to the log. A default in place of an unread value would bill a tenant by rules it did not set, and an unread currency list would admit any currency. An exact replay of an accepted sale needs no settings and is answered. The plan checks stay 200: their `DESCRIPTORS` row is information (D-408), so it names no GL code and no tax category when they cannot be read, and `ready` does not depend on it. Submit and apply of a plan revision take only the rules from the checks and read no settings.
+- **Acceptance reads once per capture.** The settings are an external observation, like the SKU read and the meter evidence. `check` reads them once in a capture and the receipt freezes the resolved invoice inputs. The commit does not read them again, nor does a replay or a read of the stored receipt. A capture that is made again reads them again: the commit's `SelectionMoved` on its local rows and a contended transaction start a fresh capture, and that read can answer `SETTINGS_UNAVAILABLE` where the first one succeeded. They are not part of the local rows the commit rechecks (D-507), so a setting changed between capture and commit does not answer `SelectionMoved` and by itself starts no fresh capture; the sale commits on the values it captured.
+- **The guard is the digest.** The caller's `resolved_bindings_digest` covers the resolved invoice inputs of the selected bindings, not the settings themselves. When a setting read at capture gives a selected binding another invoice input than the offer was resolved with, the digests differ and `check` answers `ResolutionChanged` at once, with no second read. A changed setting that no selected binding takes its value from changes no digest: a tenant default GL code beside a SKU that carries its own, for one.
+- **When a change takes effect.** Pricing acts on the value the Settings Service answers at the read. How soon a written value is answered, and whether two replicas answer alike meanwhile, is the Settings Service's (its value resolution and its cache). While they can answer differently, a resolve followed by a `check` can end in `ResolutionChanged`. Orders records that as a refusal of the order line and does not retry by itself; the sale is offered again. For the same time, and for as long after it as the book's own transaction takes (below), a book can still be created in a currency just removed from the list, or refused in one just added.
+- **The order at a new book.** `POST /price-books` refuses in the order it always did, and the unread list takes the place of `CURRENCY_NOT_OFFERED`: a body that does not parse and a code or a name over its cap (`FIELD_TOO_LONG`) are refused first, before the key is looked at; then a replay of the key answers the stored 201, a key reused for another body is `IDEMPOTENCY_CONFLICT`, the book's other 400s come next, and only then 503 `SETTINGS_UNAVAILABLE`. So a created book replays and an invalid body is refused while the settings cannot be read. `BOOK_CODE_TAKEN` is judged at the insert, after the list, as it was after `CURRENCY_NOT_OFFERED`.
+- **Atomicity given up.** The offered list is no longer read in the transaction that inserts the book. The door reads it once, before the transaction, and a transaction that is retried uses the same list. So the list a book is judged by is older at the insert by the time from the read to the commit, waits and retries included. The list narrows new books only and changes rarely.
+- **Currency codes.** An offered code is judged by its form only (D-556). The check that the currency table knows the code (`CURRENCY_INVALID`, D-528) applies to `PUT /settings` alone, whose list no decision reads. A listed code the table does not know admits no book: `BOOK_CURRENCY_INVALID` refuses it first (D-529).
+- **The `/settings` doors and the table.** `GET` and `PUT /bss-pricing/v1/settings` and the `pricing_settings` table are unchanged, and are removed by a later change. No decision reads the table.
+- **Stored values are not carried over.** A value a tenant wrote through `PUT /settings` does not reach the Settings Service: no migration, script or import copies the `pricing_settings` rows. A tenant that had a row reads the declared defaults (D-556) until it writes its values through the Settings Service, and a sale accepted before then freezes those defaults in its receipt. Pricing had no real users when this was built, so no stored value was in use.
+- **The tests.** `src/infra/tenant_settings_tests.rs` holds the adapter to one bulk read, the scope, the actor and each way of being unavailable. `tests/settings_declarations.rs` runs the same read against the real Settings Service: the declared defaults, then values stored through its write path. `tests/tenant_settings_reads.rs` holds resolve, acceptance, book creation and the checks to the above. The contract goldens are unchanged: the same sale gives the same invoice inputs and sources.
+
+**Source:** Owner, 2026-11-21 (read on demand and not by subscription; once per decision, no second read; refuse while unavailable); pricing owner, 2026-11-26 (stored values are not carried over). Amends D-421, D-438, D-482, D-507, D-529 and D-556. Amended by D-558, D-559 and D-573.
+
+D-558 amends this entry: the later change is made. `GET` and `PUT /bss-pricing/v1/settings` are removed; the `pricing_settings` table stays in the schema, read and written by nothing, until a later migration drops it. In "Currency codes", no door is left that answers `CURRENCY_INVALID`.
+
+D-559 amends this entry: the `pricing_settings` table is dropped, and its rows with it. "Stored values are not carried over" holds as written: nothing copies a row before the drop.
+
+D-573 amends this entry: `GET /bss-pricing/v1/settings` is served again for a time. It makes no decision; it answers the values of the same one bulk read, and it is one more door that answers 503 `SETTINGS_UNAVAILABLE` while they cannot be read.
+
+#### D-558 [H] The /settings doors are removed; the tenant settings are edited through the Settings Service
+
+**Status:** DECIDED 2026-11-26.
+
+- **The doors are gone.** `GET` and `PUT /bss-pricing/v1/settings` are not mounted. A request to either is a request to an unknown route. The served contract loses both operations, their two schemas, `PricingSettingsDto` and `PricingSettingsPut`, and the `PricingBillingTiming` enum that only they carried.
+- **Breaking.** The console's settings page and the published API contract use the two doors, and both are kept outside this repository. Each moves to the Settings Service's surface; nothing in pricing answers for the doors in the meantime.
+- **No facade.** Pricing keeps no door that forwards to the Settings Service. The Settings Service's SDK gives pricing a reader and a client that declares settings, and no client that writes a value. Every one of these settings requires step-up (D-556), and a setting that does refuses a write made by a service: a facade would have to carry the caller's own step-up through, and would add nothing to the Settings Service's own door.
+- **Where the settings are read and written.** On the Settings Service's own REST surface, under the keys `gts.cf.core.settings.setting_type.v2~cf.bss.pricing.<name>.v1~` (D-556), for the tenant the request names. What the door took as one body is five settings, each value an object of the fields D-556 names: the four templates are the fields of `invoice_line_templates`, and `currencies` is the field of `offered_currencies`. Every setting is `local`, so a value belongs to that tenant alone and no tenant inherits it. The Settings Service's own permissions decide who reads and who writes a value, and a write needs a step-up. Pricing judges neither.
+- **Pricing's `config` permissions.** `config:read` and `config:settings` no longer gate the tenant settings. They gate what they gated besides: `config:read` the reads of the dimension registry and of the approval policy (`GET /dimension-keys`, `GET /approval-policy`); `config:settings` the writes of both (`PUT` and `PATCH /dimension-keys`, `PUT /approval-policy`, `DELETE /approval-policy/{kind}`) and `GET /reference-ops`. Both stay in the permission catalog, which holds its nineteen pairs (D-526). A role that held `config:settings` in order to edit the tenant settings no longer edits them; that right is granted in the Settings Service.
+- **One version over the row, given up.** The door kept one integer version over the whole row. A `PUT` sent it as `If-Match` and replaced every field or none, and a stale one was 409 `STALE_REVISION` (D-438). The Settings Service guards each setting's value by that setting's own tag, sent as `If-Match` on the write of that setting. A change of several settings is several writes, or one batch whose items are stored or refused each on its own. So some settings of one change can be stored while another is refused, and a decision that pricing makes between two of the writes reads the new value of one setting and the old value of another (D-557 reads the five in one bulk read).
+- **No 304.** Pricing serves no settings read. The strong version tag of `GET /settings`, its 304 on a matching `If-None-Match` and its `Cache-Control: private, no-cache` (D-518) are gone. D-518 holds for the plan list, the plan counts and the book list.
+- **Who changed a value.** `updated_at`, `updated_by` and `updated_by_name` (D-438, D-519) are gone with the answer that carried them. Who set a value, and when, is the Settings Service's own record of that setting, shown under its own rules.
+- **The audit.** A settings write added the row `settings.update` to pricing's audit. Nothing writes that row now: a change of a setting is recorded in the Settings Service's history of that setting. The rows written before stay in pricing's audit.
+- **The texts.** The door capped a GL code and a tax category at 64 characters and a template at 2000 (D-457), and judged a template's placeholders. The setting types state the same limits themselves (D-556): a GL code and a tax category at most 64 characters, a template at most 2000 and only the placeholders an entry's own template may use, none of them with a NUL character, which the door refused in every text, and the billing timing one of `advance` and `arrears`. The Settings Service judges every write of a setting by its type and answers the refusal. Pricing's codes are not answered for a setting: `FIELD_TOO_LONG` on `default_gl`, `default_tax_category` or `invoice_line_templates`, `TIMING_INVALID` and `SKU_TYPE_INVALID`. `LINE_TEMPLATE_EMPTY` and `LINE_TEMPLATE_INVALID` remain the refusals of an entry's own template. Two rules of the door are not kept. It refused an empty or blank template; an absent field or an empty text now means "not set", and a template made only of spaces is a value that resolve treats as absent (D-556, D-557). It capped only a text that differed from the stored one; no stored text is carried over (D-557), so that rule has nothing to apply to.
+- **Currency codes.** The check that the currency table knows an offered code had become the door's alone (D-557). It is gone with the door: nothing answers `CURRENCY_INVALID`. An offered code is judged by its form only, three uppercase letters and each code once, by the Settings Service. A listed code the table does not know still admits no book, because `BOOK_CURRENCY_INVALID` refuses it first (D-529). `GET /currencies` lists the codes the table knows (D-537).
+- **The table.** `pricing_settings` stays in the schema, read and written by nothing. Its entity and its repository are removed. `m20260926_000001` and `m20260927_000014` are untouched (D-534), so the migration chain and the schema goldens do not change. A later migration drops the table. Stored values are not carried over (D-557).
+- **Unchanged.** When a written value takes effect, and what pricing answers while the settings cannot be read, are as D-557 gives them.
+- **The tests.** The route censuses hold 59 ops, not 61 (tests/module_test.rs, tests/rest_authz.rs, tests/rest_support/mod.rs), and tests/read_contract.rs measures 33 write ops, not 34. tests/settings_doors.rs is removed, and so are the settings cases of tests/conditional_reads.rs and tests/actor_names.rs. tests/settings_migration.rs and its Postgres twin still prove m20260927_000014 on a seeded row. The reads of the settings are held by the tests D-557 names.
+
+**Source:** Owner, 2026-11-26 (the doors go with the console's move to the Settings Service; no facade over it). Amends D-421, D-438, D-439, D-457, D-469, D-518, D-519, D-528, D-529, D-534, D-537, D-538, D-556 and D-557. Amended by D-559 (2026-11-27): the table is dropped. Amended by D-573 (2026-12-22): the read is served again for a time.
+
+D-559 amends this entry: in "The table", the later migration is m20261127_000024, so the migration chain and the schema goldens do change. In "The tests", tests/settings_migration.rs and its Postgres twin prove m20260927_000014 on a seeded row and then the drop.
+
+D-573 amends this entry: `GET /bss-pricing/v1/settings` is served again, read-only and for a time, from the values the Settings Service answers. While it is, "No facade" holds for writes only, `config:read` gates that read too, and the served contract holds the operation, `PricingSettingsDto` and `PricingBillingTiming`. `PUT /settings` and `PricingSettingsPut` stay removed, and everything this entry says about where a setting is written, by whom and under what version holds as written.
+
+#### D-559 [M] The pricing_settings table is dropped
+
+**Status:** DECIDED 2026-11-27.
+
+- **The migration.** m20261127_000024_drop_pricing_settings is a new forward migration, as every schema change but D-534's is. It runs `DROP TABLE IF EXISTS` on both dialects, so a replay changes nothing, and it runs in the runner's transaction. No other table references `pricing_settings`, and nothing in the gear reads or writes it (D-557, D-558).
+- **The rows.** They go with the table. No export, copy or check of the rows precedes the drop: stored values are not carried over (D-557).
+- **The older migrations.** `m20260926_000001` and `m20260927_000014` stay in the chain as they are. A deployed database has run them; a fresh one runs them and then the drop, and both end with the same schema.
+- **Down.** The migration's down creates the table again, empty, in the shape the two older migrations left: the same columns in the same order, the same CHECK and key. The rows are not restored. The two older migrations still reverse on the restored table.
+- **Earlier builds.** A build from before D-557 reads the table in resolve, in the plan checks and in book creation, and a build from before D-558 reads and writes it behind the `/settings` doors. On a database this migration has run on, those statements fail. So the reads from the Settings Service, the removal of the doors and the drop are released together.
+- **The guard.** The schema guard's legacy set (D-423) never held `pricing_settings`. A database that still has the table is not refused; it is migrated.
+- **The tests.** tests/migration_chain.rs proves the drop on SQLite: it removes the table and nothing else, replays, and its down gives back the text the database held. tests/settings_migration.rs and tests/postgres_settings_migration.rs run it through the runner on a database that holds a tenant's row, and the Postgres one also proves the down against the schema dump and the columns' stored order. The schema goldens lose the table on both dialects, the table censuses hold eighteen pricing tables (tests/sqlite_schema_dump.rs, tests/postgres_schema_dump.rs, tests/schema_guard.rs), and the gear's whole list holds 28 migrations (tests/skeleton_contract.rs).
+
+**Source:** Owner, 2026-11-27 (the table goes in the same change as the doors). Amends D-438, D-439, D-534, D-556, D-557 and D-558.
+
+#### D-564 [M] An acceptance freezes the plan's code, name and revision number for display
+
+**Status:** DECIDED 2026-12-09.
+
+- **The member.** `AcceptanceReceipt.plan_label {code, name, revision_no}` holds the plan row's code and name and the accepted revision's `rev_no`, as the commit reads them. The commit rechecks the plan row with the generation, so a rename during the check recaptures. `check` returns it, and `acceptance` reads it back on every path, the D-555 service read included.
+- **Display only, outside every digest.** Like `AcceptedBinding.meter` (D-514) and the receipt's identity and instants, it is in none of `pricing.request.v1`, `pricing.terms.v1`, `pricing.bindings.v1` and `pricing.fulfilment-request.v1`. No digest, signature or vector changes. A consumer that recomputes a digest computes it as before. A label is no commercial term.
+- **Stored in schema 1.** The v1 receipt stores the member. It is absent on a receipt written before this decision and omitted when absent, so that receipt keeps its bytes, and its replay and read return it without a label. The schema version stays 1 (D-532). Decoding never supplies a missing label (D-505) and never judges its text.
+- **Frozen, not current.** A later rename changes `plan_labels` (D-541) and the plan lists, never a receipt. The code and the revision number do not change (D-468; `UNIQUE (plan_id, rev_no)`). There is no locale: one name, as authored.
+- **Who sees it.** Any caller that may read the receipt, the caller of `check` included. Consumers serve it from their stored evidence to readers without `plan:read`. Pricing holds the plan name to be no secret from the buyer (D-540).
+- **Tests.** The unlabelled schema-1 golden decodes with the label absent and re-encodes byte-identically. A labelled golden decodes, re-encodes byte-identically, and carries the same request and terms digests as that twin. An unknown member inside the label, and a null label, are corrupt. `check` returns the plan's code, name and `rev_no`; `acceptance` reads them back. After a plan rename the receipt keeps the old name while `plan_labels` answers the new one. A replay with the same key returns the same label. A pre-label row replays and reads without a label. The D-555 service read returns the label. Postgres stores the labelled document as the same bytes.
+
+**Source:** Orders and Subscriptions, 2026-12 (an order line and a subscription show the plan they were sold under without `plan:read` and without a read-time call). Extends D-505 and D-507; follows D-514; relates to D-541.
+
+#### D-565 [H] A price per unit needs a SKU with a unit, and its author reads the refusal
+
+**Status:** DECIDED 2026-12-13.
+
+A `per_unit` price is a rate for one of something. On a usage entry the meter says what is counted. On a recurring or one-time entry the SKU's unit says it: a seat, a piece, a licence. Until now nothing asked for that unit before the sale. An author could create the entry, price it and publish a plan on it, and the buyer then met a refusal at the sale (D-504 requires the unit of a per-unit line). Products now serves the unit a recurring or one-time SKU stores (products P-D-286), so Pricing can ask for it where the price is made.
+
+- **The entry.** `POST /price-books/{id}/entries` with `model: per_unit` on a recurring or one-time SKU without a unit is 400 `MODEL_NEEDS_SKU_UNIT` on `model`. The detail says what to do: give the SKU a unit first, or price it `flat`. The door judges it on its fresh SKU read, before it claims the key or reserves anything. Tx B judges it again on the SKU read after the reservation, because the SKU can change between the two; a refusal there is a 400 receipt, and the op releases its reservation. A blank unit is no unit, as the sale reads it.
+- **Creates only.** A rereserve restores an entry that exists, and an unarchive rereserves the entries of its book. A copy of a plan attaches the items it copied (D-413). None of them judges the unit: a refusal there would lose an entry that its plans still name, or an item of the copy. The copy's checks name the item instead. `flat` counts nothing, and a usage entry keeps its own rules (D-503, D-514).
+- **The plan.** A new check, `ITEM_SKU_UNIT_MISSING`, "Every item priced per unit has a SKU with a unit", names every item whose entry is `per_unit`, recurring or one-time, and whose SKU has no unit. It stands after `CHARGE_KIND_SKU_TYPE` in the list, and names its items as every item row does (D-466). It reads the SKUs that the checks already read fresh (D-408), so it costs no call. It is judged where every check is: at `GET /plan-revisions/{id}/checks`, at submit (400 `REVISION_CHECKS_RED`) and at apply (409 `APPLY_REFUSED`). It covers an entry that was created before this decision, and a revision that was pending before it: its approve is the 409, and the unit stays pending until the SKU has its unit or the author withdraws it. An item whose SKU the read did not answer is `ITEM_SKU_UNAVAILABLE` alone.
+- **The sale stays as it is.** D-504 still requires the unit on a per-unit line, for two cases that no earlier check can see:
+  - a plan published before this decision. Its entry and its revision were never judged;
+  - a date. The entry and the checks read the SKU's head, and the sale reads the SKU version in force on its date. A unit that a change gave from a later date is on the head at once, and the version in force before that date has none.
+- **What an operator does with such a plan.** Give the SKU its unit through the Products change door. The plan then sells from the date of that SKU version, with no new revision and no new price.
+- **Not the price doors.** The unit belongs to the SKU and the model to the entry, so neither can change at a price. A draft price on an entry that was created before this decision is still accepted; the plan check refuses to publish it.
+- **No schema change and no migration.** Entries, prices and revisions are stored as before.
+- **The tests.** `src/domain/price_book_entry_tests.rs`: every charge kind, model and unit. `src/domain/plan_tests.rs`: the check, and its place in the list. `tests/entry_doors.rs`: the door, with nothing claimed or reserved, and Tx B, with the reservation released. `tests/book_archive.rs`: an unarchive rereserves such an entry. `tests/plan_doors.rs`: a copy attaches such an item. `tests/plan_revision_approvals.rs`: red at the checks, at submit and at apply, green once the SKU has its unit. `tests/acceptance_transaction/mod.rs`: a recurring per-unit sale, refused on a SKU version without a unit and accepted on one with it. `tests/served_contract.rs`: the doors' texts name both codes. With Products: `derived_meter_e2e.rs` of the Products gear, from the SKU to the receipt.
+
+**Source:** Owner, 2026-12-13. Twin of products P-D-286. Extends D-403 and D-427 (a refusal of the entry's model), D-466 (a check row) and D-504 (its unit rule, asked earlier).
+
+#### D-567 [M] A service principal makes every read of the read contract in the catalog's tenant (`price`, `plan` `service_read`)
+
+**Status:** DECIDED 2026-12-17. Amended 2026-12-21 (review): the plan service read covers all four plan reads of the read contract, not `resolve` alone, and one predicate chooses the path for this decision and D-555.
+
+- **The gap.** Every read of `PricingReadV1` was decided at the caller's own tenant (D-523). Rating reads each seller's prices and resolves its plan revisions in the background, with no user. Acting as one platform service principal homed at the platform root, as Subscriptions does for the receipt (D-555), its decision never held a seller's catalog tenant, and every read was refused as a cross-tenant read. The only way through was a principal per seller tenant, provisioned for each seller.
+- **The reads.** All five reads of the read contract take the path: `price` on `price × service_read` with the price's id; `resolve` (with the revision's id), `current_revision` (with the plan's id), `published_plans` and `plan_labels` (with no id) on `plan × service_read`. One permission per resource cannot tell one plan read from another, so the plan reads move together: a principal granted `plan:service_read` at a seller reads that seller's plans as the seller's own reader with `plan:read` does, read-only, and nothing more.
+- **The path.** As D-555 for the receipt. A caller whose subject type is a platform service subject (the two types of D-555) and whose tenant is not the catalog's tenant takes the service read path (`authz::takes_service_read`, which D-555's receipt read asks too): one decision on the resource's `service_read`, with the catalog tenant as the decision's context tenant and its single target (`OWNER_TENANT_ID`), under `RootOnly` (`authz::service_access_scope`). The returned scope must hold the catalog tenant; a scope without it is a 403 on the price or the plan the read asked about. The read then filters by that scope and the catalog tenant, as every read does, so the answer is the one the catalog tenant's own reader gets; a list's scope narrows the list as `plan:read`'s does (D-540, D-541). A read naming a nil catalog tenant keeps the `read` gate, which refuses it; a caller with a nil subject or subject tenant is 401 before either gate is asked.
+- **Permissions of their own.** `service_read` is registered as `cf.bss.pricing.price_service_read.v1` and `cf.bss.pricing.plan_service_read.v1`, so a deployment grants each to a service principal deliberately. A role that names only `read` does not reach them. A role that names only `service_read` does not reach `read`: a service subject of the catalog's tenant asks `read` there, as before. The catalog now holds twenty-two permissions (D-526); `authz_tests::twenty_two_permissions_cover_exactly_the_enforced_pairs_and_inventory` pins the set.
+- **Resolve's own reads stand (D-424, D-557).** Resolve reads each item's SKU version, and the tenant settings, as pricing's system actor for the catalog tenant, and only after the caller passed its plan gate there and the revision was found there. On the service path that tenant is the seller's, the one the decision admitted, so no code changes: where D-424 says "the caller's tenant", it is the catalog tenant the gate admitted. Resolve therefore needs `plan × service_read` alone, and no grant in Products or in the Settings Service; `price × service_read` is the `price` read's. It does not hide amounts: each binding `resolve` answers carries its price (`AcceptedBinding::price`), as it does for the catalog tenant's own reader, so a deployment that withholds `price:service_read` still shows the prices of every plan it grants.
+- **Where the grant is assigned.** As D-555 found, the decision point materializes a `RootOnly` scope at the tenant of the matching role assignment. Pricing asks only `service_read` in the catalog tenant, and the scope must hold it. So one assignment at the platform root reaches the sellers only where the decision point answers each tenant below the root; one that answers a root assignment with the root alone (`In([root])`) is refused on every read (`a_service_read_scope_without_the_catalog_tenant_is_refused`), and such a deployment assigns the role at each seller's tenant.
+- **Unchanged.** A caller of the catalog's tenant keeps the `read` gate there (D-523). So does a user or another gear's system subject of another tenant, and that gate refuses it. The new-sale check keeps `plan:read` for its revision and `price:read` for its prices (D-506, D-511), and so does the fulfilment check's price read for a caller of the catalog's tenant: they ask `PricingReadProvider::scope`, which this path does not change. On the fulfilment check's own service path (D-555) the authorized receipt's scope reads its prices: neither `price:read` nor `price:service_read` is asked there. The REST doors `GET /resolve` and `GET /prices/{id}` name no catalog tenant and still read the caller's own.
+- **The tests.** `tests/pricing_read_sdk.rs`, on the recording policy D-555's tests use (`tests/service_grant_support`):
+  - `a_service_principal_of_another_tenant_reads_on_one_service_read_decision_each`: both subject types; one decision for each of the five reads, each with its owner and resource id; the seller's own answers; and exactly one SKU version read for the fixture's one SKU, as pricing's system actor in the seller's tenant.
+  - `a_service_read_scope_without_the_catalog_tenant_is_refused`: a root assignment's `In([root])` is 403 on every read.
+  - `a_role_that_names_only_read_does_not_reach_the_service_read`: 403 on the price or the plan.
+  - `other_callers_keep_the_read_gate`: a service subject of the catalog's tenant, a user of another tenant and a nil catalog tenant on all five reads, each decision in full.
+  - `an_unreachable_pdp_on_the_service_path_is_503`: every read, each having asked its `service_read` in the seller's tenant.
+  - `tests/fulfilment_holds.rs`: D-555's receipt decisions are asserted in full, the receipt's id included, and `a_service_principal_naming_a_nil_catalog_tenant_keeps_the_read_gate` covers the shared predicate's nil tenant on the receipt read.
+
+**Source:** Rating, 2026-12-17 (it rates every seller's usage as one platform service principal homed at the platform root, in place of a principal per seller of rating's `cpt-cf-bss-rating-upreq-pricing-read-grant`, the grant reaching each seller as the bullet on the grant's assignment says). Extends D-555. Amends D-523 for these five reads. Twin of products P-D-287.
+
+#### D-568 [M] A basket is assessed without being admitted: `PricingAssessmentV1::assess`, behind plan, price and Products SKU reads
+
+**Status:** DECIDED 2026-12-07.
+
+- **What it answers.** `PricingAssessmentV1::assess` takes a seller catalog's tenant axes and a basket of lines and returns, per line, one verdict for each Pricing predicate the line can be judged on, plus, for each fully resolved line, its selected bindings and their digest. It is an observation of the catalog now: it creates no receipt, no hold and no command, and the caller may repeat it freely. Its consumer is BSS Orders' pre-acceptance gate (Orders D-189: the assessment is an observation, and acceptance re-validates).
+- **Predicates.** Each result carries a predicate and a verdict (passed, failed with a `CommercialReason`, or `Unevaluable`).
+
+| Predicate (wire token) | Judged | Verdict notes |
+| --- | --- | --- |
+| `revision-available` | Once per line: the revision exists for the plan, is published and in effect on the judged date | Fails `NotSellable`. A revision that is unknown, of another plan or out of the caller's scope fails as `check` fails it. A revision not in effect on the judged date (scheduled for a later day, or not published) also fails `NotSellable`, because `CommercialReason` has no reason for it; `check` refuses it with the read's own `REVISION_NOT_YET_AVAILABLE` or `REVISION_NOT_PUBLISHED` |
+| `eligibility-rules` | Once per line: the revision's book sells both today and on the judged date, as `check` asks of the acceptance day and the activation day (D-524), and every selected SKU is published, sellable and not retiring | The book is judged first: a book that does not sell fails `NotSellable` whatever Products answered, so a line that cannot pass is never reported as retryable. A retired, retiring or unsellable SKU fails `NotSellable` even if another live SKU could not be read; a dependency that did not answer makes it `Unevaluable(DependencyUnavailable)`, one that refused the line's read definitely `Unevaluable(DependencyRefused)`; no resolved binding, incomplete catalog data, or a requested slot that did not resolve while the resolved SKUs pass makes it `Unevaluable(PrerequisiteNotMet)`: the unresolved slot's SKU was never observed, so the line is not passed (Orders D-189) |
+| `dimension-market` | One per distinct selected (item, dimension) of the line, then one per revision item the line does not select | The requested cell must resolve in the line's market, and its price must sell today and on the judged date by the rule `check` applies at commit (the shared `validate_price_on_sale`): a temporary price fails `UnsupportedTerms`, a price closed, not approved, or not in force on either day `PriceClosed`. Otherwise fails `MarketMismatch` (region), `CurrencyMismatch`, `DimensionMismatch`, `IncompleteSelection` or `ResolutionChanged`. A revision item the line does not select fails `IncompleteSelection`; its result carries the item and no dimension value. When the revision's catalog data is incomplete for a sale (a SKU version without the unit, template or billing timing a binding needs: `check`'s `INCOMPLETE_COMMERCIAL_INPUTS`), each requested slot fails `IncompleteCommercialInputs`. When the revision is visible and available, omitted items are known even during a dependency outage. Resolved slots share admission’s catalog checks for entry identity, model, policy, money and invoice inputs. Cycle and anchor checks remain with admission |
+| `market-consistency` | Once per line: the market is well-formed (a currency code, a region that is not blank when given) and its currency is the revision book's currency | Fails `CurrencyMismatch` for another currency, else the reason `check` gives for a malformed market. Whether a region is one the revision sells in is judged per slot by `dimension-market` |
+
+  A failed `revision-available` makes the other predicates of that line `Unevaluable(PrerequisiteNotMet)`. Failures carry the `CommercialReason` that `check` gives for the same fault, except a revision not in effect on the judged date, which `check` refuses with a read code rather than a `CommercialReason` (see the table). A shared rule that refused without a `CommercialReason` would be answered by `check` as `invalid_argument` with the rule's code; an assessment answers it the same way, failing the whole call, so the two never differ on it.
+- **Dependency failures and shared outages.** Resolving a line reads its price matrix, the tenant settings and Products' SKU versions, and its eligibility reads the live SKUs from Products. When one of these reads fails for a line, that line's `dimension-market` and `eligibility-rules` results that depend on it are `Unevaluable`, and independent lines are judged as usual. A Products outage is shared across the call. After a 503, Pricing skips further Products reads, so even a line whose SKU might have answered can be unevaluable. An outage, a timeout, rate limiting or contention is `DependencyUnavailable`: asking again may answer it. A definite refusal, such as Products' 404 for a SKU head it no longer serves or a matrix the revision cannot resolve, is `DependencyRefused`: acceptance would refuse the line too. Each distinct fault of a call is logged once, as a warning with the assessment id, the seller tenant, the dependency, its error, how many lines it left unevaluable and the first such line's key and revision; each line is logged at debug. One outage met by every line of a basket is therefore one warning. An authorization refusal (401 or 403: the caller may not see something the line needs, Products' refusal of the caller included) is not a line's fault; it fails the whole call, as it fails `check`. Pricing's own failure to read the stored catalog fails the call too: a storage fault, a corrupt row met while the revision is read or while its resolution is projected to bindings (500), and contention that outlasts the retries, which is the retryable `UNIT_CONTENDED` conflict, never `ResolutionChanged`. Incomplete catalog data is no fault of a dependency: it is the failed `dimension-market` above.
+- **A call's cost follows the basket's distinct facts.** Orders D-94 gives this port a budget for the whole basket, so no read is repeated per line. The decision point is asked `plan:read` for every distinct revision and `price:read` for every distinct bound price (the enforcer’s `access_scope_execute_all`, inspecting decisions in order within each batch before starting the next. Set `commercial_reads.pdp_batch_size` at or below the resolver’s `batch.max_items`); the first denial fails the call, as it fails one line alone. Each distinct revision and judged date is read once in the one read transaction and resolved once, and the lines that name it share that resolution. The tenant settings are read once per call, and each SKU version once per distinct SKU and date across every line. The live SKUs of every line are one batch read (`skus_for_write`), with a single read for each id the batch left out. Assessment charges only time spent awaiting Products against `commercial_reads.products_timeout_ms`. This does not bound total latency under D-94. Dated lookups and individual fallback reads run with bounded concurrency. A SKU-specific internal failure affects only its dependent lines. Once assessment observes an outage, it drops pending reads and starts no more Products calls. Then every later line that needs Products is answered `DependencyUnavailable` at once.
+- **Bounded basket.** A call names at most `ASSESSMENT_LINES_MAX` lines (200, the Orders line cap, so any order Orders accepts can be assessed whole), each with at most `ASSESSMENT_SELECTIONS_MAX` selections (200, the most items a revision holds, `MAX_ITEMS`: a complete selection names each item once, so no line `check` could accept is refused), each line key, region and dimension value within `ASSESSMENT_TEXT_MAX` characters, and no `line_key` twice, since the key is the only link from a result to its line. A basket outside these bounds is `invalid_argument` on `lines` (see `validate_basket` for the violation codes), judged after authentication and before the decision point is asked or anything is read.
+- **The judged date.** An activation outside the representable UTC range is invalid. The line is judged on the UTC date of `start_at` (`check` normalises `start_at` to UTC as well), else on the service clock's date.
+- **The bindings and the digest.** `resolved_lines` carries a `ResolvedLine` for each fully resolved line, in line order: the line’s key and revision id, the selected bindings (one per selection, in selection order, as `check` would select them) and their digest, the one `check` compares against a later acceptance. The caller can match the bindings with its own inputs (for example its rating input) without a second `resolve`, which could observe another catalog, and can see from the digest whether the resolution it observed is still the one admission would use. They are present whenever the selection resolved, even if `eligibility-rules` or `dimension-market` failed, so a present digest is not a pass.
+- **Writes nothing.** `assess` reads the revisions in the read-only unit transaction the fulfilment check uses. Visibility reads group bound prices with the same access scope and run on the plain connection outside that transaction, as in `check`. It never catches up a scheduled revision, and it writes no acceptance, command or audit row.
+- **Authorization.** The caller must be authenticated and hold `plan:read` on each revision and `price:read` on the price of each selected binding, decided as `resolve` decides them. The live SKUs are read from Products as the caller in the catalog's tenant, as `check` and the fulfilment check read them (D-555), so the caller also needs Products' SKU `read` there, and Products judges it. The SKU versions a line resolves are read as Pricing's internal system actor, as `resolve` reads them (D-424), so they need no grant of the caller's. A refusal of any of these fails the whole call. It never asks for `acceptance:create`: assessing is not admitting, and a principal that may only look must not need the right to commit.
+- **What it does not judge.** Only admission judges quantity, term, billing terms, meter semantics, the hold-policy version, the activation window and the re-check of a due revision. A basket that passes `assess` can therefore still be refused by `check` (D-189). The fields for quantity, term and billing terms are carried so a caller can state the whole line, not because the assessment judges them; the SDK says so on `AssessmentLineQuery`.
+- **`check`'s order of reads.** `check` reads every live SKU before it resolves any meter, so when Products fails and a meter would also refuse, its caller sees the Products error. The SKUs are one batch read the meters then reuse, and either error refuses the sale; an assessment reads no meter.
+- **Why not `check`.** `check` is an idempotent write: it takes a command key, writes the acceptance, command and audit rows in one transaction and authorizes `acceptance:create`. A gate that only needs the verdict must not mint receipts, consume idempotency keys or require the commit right.
+
+**Source:** Orders, 2026-12-07 (the pre-acceptance gate needed Pricing's verdict without admitting the basket). Extends D-506 (the commercial provider boundary) with a further SDK capability, and reuses D-524 for eligibility.
+
+#### D-569 [L] The seller hold policy is a read: `PricingAssessmentV1::hold_policy`, in a named catalog
+
+**Status:** DECIDED 2026-12-07.
+
+- **The read.** `PricingAssessmentV1::hold_policy(ctx, HoldPolicyQuery)` (served by `CommercialTermsService::hold_policy`) answers the deployment's `seller_hold_policy`: its version and `duration_seconds`, and `observed_at`, Pricing's clock at the read (Orders D-191 asks for the observation time). `HoldPolicyQuery` is `#[non_exhaustive]` with `Default`; its `catalog` names the seller catalog the read is authorized in (`HoldPolicyQuery::in_catalog`), and `None` is the caller's own tenant. The policy is the deployment's, so the field changes only where the read is authorized, never the answer.
+- **Authorization.** The caller must be authenticated and hold the collection-level `plan:read` in the named catalog's tenant, else in its own (decided through `authz::access_scope`, with that tenant as the owner the scope must hold). A caller without it is refused as a plan read is (`plan_denied`, the error `assess` gives for its plan gate), never with an error that names the acceptance resource. D-523 limits this gate to the caller’s tenant. A cross-tenant catalog requires a separate service read. The answer is deployment configuration, not tenant data, so no storage is read and no row filters apply.
+- **Consumer.** BSS Orders' acceptance-policy port reads the hold duration here instead of copying it into Orders' own configuration.
+- **The policy stays deployment configuration.** The read does not make the policy a tenant setting. It is validated at startup as D-506 states, no issued receipt changes when it changes, and a hold keeps the version stored on its receipt.
+
+**Source:** Orders, 2026-12-07 (the acceptance-policy port needed the deployment's hold duration). Extends D-506.
+
+#### D-573 [M] GET /settings is served again for a time, read from the Settings Service
+
+**Status:** DECIDED 2026-12-22. Temporary: this entry ends when the console reads the Settings Service itself.
+
+- **Why.** D-558 removed the two `/settings` doors together with the console's move to the Settings Service. The console has not moved yet: its settings page does not load, a new book offers every currency, and the SKU and price dialogs show none of the tenant's defaults. The move needs more than a changed path. The roles that work with pricing hold no read grant in the Settings Service, and the console has no editor there for these values.
+- **The read.** `GET /bss-pricing/v1/settings` answers the five settings of the caller's tenant in the shape the removed door had, `PricingSettingsDto`: `default_timing`, `default_gl`, `default_tax_category`, `invoice_line_templates` and `currencies` (the `offered_currencies` setting). The values are the ones every pricing decision acts on: the one bulk read of D-557, made when the door is asked, as pricing's system actor and outside any transaction. A setting nobody set answers its declared default (D-556). An absent field or an empty text is null, or no template for the SKU type (D-557). Pricing keeps no copy and stores nothing.
+- **Who reads.** A caller with `config:read`, as before D-558. It needs no grant in the Settings Service. The values are read under an actor that could read any tenant's, and no storage read narrows them by the caller's scope, so the scope the decision point answers must itself hold the caller's tenant; else 403. The permission is judged first: a caller without it is 403 and the Settings Service is not asked.
+- **What has no source.** The Settings Service's reader answers a value and where it comes from. It tells no version, time or author, and the five settings have no common version (D-558). So `version` is always 0, and `updated_at`, `updated_by` and `updated_by_name` are always null. The fields stay because the console's client reads them. A null `updated_at` no longer means that nothing was ever changed; who changed a setting, and when, is in the Settings Service.
+- **No ETag, no 304.** The removed door answered the row version as a strong `ETag` and 304 on a match (D-518). There is no version to answer now, and a constant tag would confirm a stale copy for ever. The body is one small document, so it takes no weak tag of itself either, as the lists of D-518 do.
+- **Unavailable.** Settings that cannot be read are 503 `SETTINGS_UNAVAILABLE`, as D-557 gives it for the decisions. The door shows no default in place of an unread value.
+- **Read-only.** `PUT /settings` stays removed, for the reasons D-558 gives: any other method on the path is 405. A value is changed through the Settings Service, under its permissions and a step-up.
+- **When it goes.** With the change that moves the console to the Settings Service. The operation, `PricingSettingsDto` and `PricingBillingTiming` leave the contract then, and D-558 holds as written. The operation's summary and description say that it is temporary. A new client reads the Settings Service.
+- **The tests.** `tests/tenant_settings_reads.rs` holds the answer with nothing set and with every setting set, the one bulk read and its actor, `config:read` judged first, and 503 in each outage. `tests/module_test.rs` holds that the path has no write, and that a scope without the caller's tenant is refused. The route censuses hold 60 ops, not 59.
+
+**Source:** Console, 2026-12-22 (its settings page moves to the Settings Service in a later release). Amends D-438, D-439, D-469, D-518, D-519, D-557 and D-558.

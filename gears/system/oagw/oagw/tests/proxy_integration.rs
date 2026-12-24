@@ -1,6 +1,6 @@
 //! Skipped under `--features fips`: `AppHarness` wires its token HTTP client
-//! via `HttpClientConfig::for_testing()` (plaintext), which `toolkit-http`
-//! rejects with `HttpError::InsecureTransport` under FIPS — see PR #1985.
+//! via `HttpClientConfig::for_testing()` (plaintext) against plaintext mocks
+//! and does not install the FIPS crypto provider.
 
 #![cfg(not(feature = "fips"))]
 
@@ -9,8 +9,8 @@ use toolkit_gts::{GTS_ID_URI_PREFIX, gts_id};
 
 use http::{Method, StatusCode};
 use oagw::test_support::{
-    APIKEY_AUTH_PLUGIN_ID, AppHarness, MockBody, MockGuard, MockResponse, MockUpstream,
-    OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID,
+    APIKEY_AUTH_PLUGIN_ID, AppHarness, MockBody, MockGuard, MockResponse, MockStreamEnd,
+    MockUpstream, OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID,
 };
 use oagw_sdk::api::ErrorSource;
 use oagw_sdk::{Body, HTTP_PROTOCOL_ID};
@@ -109,6 +109,8 @@ async fn proxy_chat_completion_round_trip() {
 }
 
 // 6.13 (auth): Verify the mock received the Authorization header.
+/// SREF-REG-001: API-key auth in `config` mode (no `credential_mode`) is
+/// unchanged by per-request secret references.
 #[tokio::test]
 async fn proxy_injects_auth_header() {
     let mut guard = MockGuard::new();
@@ -210,6 +212,295 @@ async fn proxy_injects_auth_header() {
     assert_eq!(auth_header, "Bearer sk-test123");
 }
 
+// 7.2: with an auth plugin, a header the client repeats reaches the upstream
+// once per line, and the client's own line of the plugin's header is
+// replaced (#4982).
+#[tokio::test]
+async fn proxy_auth_plugin_keeps_repeated_headers() {
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "GET",
+        "/v1/multi",
+        MockResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: MockBody::Json(json!({"ok": true})),
+        },
+    );
+
+    let h = AppHarness::builder()
+        .with_credentials(vec![("cred://openai-key".into(), "sk-test123".into())])
+        .build()
+        .await;
+    let ctx = h.security_context().clone();
+
+    let upstream = h
+        .facade()
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(
+                Server {
+                    endpoints: vec![Endpoint {
+                        scheme: Scheme::Http,
+                        host: "127.0.0.1".into(),
+                        port: h.mock_port(),
+                    }],
+                },
+                HTTP_PROTOCOL_ID,
+            )
+            .alias("auth-multi-test")
+            .headers(HeadersConfig {
+                request: Some(RequestHeaderRules {
+                    passthrough: PassthroughMode::All,
+                    ..Default::default()
+                }),
+                response: None,
+            })
+            .auth(oagw_sdk::AuthConfig {
+                plugin_type: APIKEY_AUTH_PLUGIN_ID.into(),
+                sharing: SharingMode::Private,
+                config: Some(
+                    [
+                        ("header".into(), "authorization".into()),
+                        ("prefix".into(), "Bearer ".into()),
+                        ("secret_ref".into(), "cred://openai-key".into()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            })
+            .build(),
+        )
+        .await
+        .unwrap();
+
+    h.facade()
+        .create_route(
+            ctx.clone(),
+            CreateRouteRequest::builder(
+                upstream.id,
+                MatchRules {
+                    http: Some(HttpMatch {
+                        methods: vec![HttpMethod::Get],
+                        path: guard.path("/v1/multi"),
+                        query_allowlist: vec![],
+                        path_suffix_mode: PathSuffixMode::Disabled,
+                    }),
+                    grpc: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+
+    let req = http::Request::builder()
+        .method(Method::GET)
+        .uri(format!("/auth-multi-test{}", guard.path("/v1/multi")))
+        .header("x-multi", "a")
+        .header("x-multi", "b")
+        .header(http::header::AUTHORIZATION, "Bearer client-token")
+        .body(Body::Empty)
+        .unwrap();
+    let response = h.facade().proxy_request(ctx, req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let recorded = guard.recorded_requests().await;
+    assert_eq!(recorded.len(), 1);
+    let values = |name: &str| -> Vec<&str> {
+        recorded[0]
+            .headers
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    };
+    assert_eq!(values("x-multi"), ["a", "b"]);
+    assert_eq!(values("authorization"), ["Bearer sk-test123"]);
+}
+
+/// An upstream on the mock with apikey auth reading `cred://openai-key`,
+/// passthrough of all request headers and the request_id transform bound,
+/// and a `GET` route on `path`.
+async fn setup_auth_and_transform(h: &AppHarness, guard: &MockGuard, alias: &str, path: &str) {
+    let ctx = h.security_context().clone();
+    let upstream = h
+        .facade()
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(
+                Server {
+                    endpoints: vec![Endpoint {
+                        scheme: Scheme::Http,
+                        host: "127.0.0.1".into(),
+                        port: h.mock_port(),
+                    }],
+                },
+                HTTP_PROTOCOL_ID,
+            )
+            .alias(alias)
+            .headers(HeadersConfig {
+                request: Some(RequestHeaderRules {
+                    passthrough: PassthroughMode::All,
+                    ..Default::default()
+                }),
+                response: None,
+            })
+            .auth(oagw_sdk::AuthConfig {
+                plugin_type: APIKEY_AUTH_PLUGIN_ID.into(),
+                sharing: SharingMode::Private,
+                config: Some(
+                    [
+                        ("header".into(), "authorization".into()),
+                        ("prefix".into(), "Bearer ".into()),
+                        ("secret_ref".into(), "cred://openai-key".into()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+            })
+            .plugins(PluginsConfig {
+                sharing: SharingMode::Private,
+                items: vec![PluginBinding {
+                    plugin_ref: REQUEST_ID_TRANSFORM_PLUGIN_ID.to_string(),
+                    config: Default::default(),
+                }],
+            })
+            .build(),
+        )
+        .await
+        .unwrap();
+
+    h.facade()
+        .create_route(
+            ctx,
+            CreateRouteRequest::builder(
+                upstream.id,
+                MatchRules {
+                    http: Some(HttpMatch {
+                        methods: vec![HttpMethod::Get],
+                        path: guard.path(path),
+                        query_allowlist: vec![],
+                        path_suffix_mode: PathSuffixMode::Disabled,
+                    }),
+                    grpc: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+}
+
+// 7.2: a request transform applies only its own change. The credential the
+// auth plugin set (an obs-text value here), repeated client headers and a
+// non-UTF-8 client value reach the upstream as before the transform.
+#[tokio::test]
+async fn proxy_transform_keeps_auth_and_client_headers() {
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "GET",
+        "/v1/transform-multi",
+        MockResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: MockBody::Json(json!({"ok": true})),
+        },
+    );
+    let h = AppHarness::builder()
+        .with_credentials(vec![("cred://openai-key".into(), "sk-café".into())])
+        .build()
+        .await;
+    setup_auth_and_transform(&h, &guard, "auth-transform-test", "/v1/transform-multi").await;
+
+    let req = http::Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/auth-transform-test{}",
+            guard.path("/v1/transform-multi")
+        ))
+        .header("x-multi", "a")
+        .header("x-multi", "b")
+        .header("x-raw", http::HeaderValue::from_bytes(b"caf\xe9").unwrap())
+        .header(http::header::AUTHORIZATION, "Bearer client-token")
+        .body(Body::Empty)
+        .unwrap();
+    let response = h
+        .facade()
+        .proxy_request(h.security_context().clone(), req)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let recorded = guard.recorded_requests().await;
+    assert_eq!(recorded.len(), 1);
+    let values = |name: &str| -> Vec<&str> {
+        recorded[0]
+            .headers
+            .iter()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    };
+    assert_eq!(values("authorization"), ["Bearer sk-café"]);
+    assert_eq!(values("x-multi"), ["a", "b"]);
+    // The mock records values lossily: 0xE9 alone is not UTF-8.
+    assert_eq!(values("x-raw"), ["caf\u{FFFD}"]);
+    let request_id = values("x-request-id");
+    assert_eq!(request_id.len(), 1, "{request_id:?}");
+    assert!(
+        uuid::Uuid::parse_str(request_id[0]).is_ok(),
+        "{request_id:?}"
+    );
+}
+
+// 7.2: with a transform bound, repeated and obs-text response headers reach
+// the client as the upstream sent them.
+#[tokio::test]
+async fn proxy_transform_keeps_response_headers() {
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "GET",
+        "/v1/transform-resp",
+        MockResponse {
+            status: 200,
+            headers: vec![
+                ("content-type".into(), "application/json".into()),
+                ("x-multi".into(), "a".into()),
+                ("x-multi".into(), "b".into()),
+                ("x-raw".into(), "café".into()),
+            ],
+            body: MockBody::Json(json!({"ok": true})),
+        },
+    );
+    let h = AppHarness::builder()
+        .with_credentials(vec![("cred://openai-key".into(), "sk-test123".into())])
+        .build()
+        .await;
+    setup_auth_and_transform(&h, &guard, "transform-resp-test", "/v1/transform-resp").await;
+
+    let req = http::Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/transform-resp-test{}",
+            guard.path("/v1/transform-resp")
+        ))
+        .body(Body::Empty)
+        .unwrap();
+    let response = h
+        .facade()
+        .proxy_request(h.security_context().clone(), req)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let multi: Vec<_> = response.headers().get_all("x-multi").iter().collect();
+    assert_eq!(multi, ["a", "b"]);
+    assert_eq!(
+        response.headers().get("x-raw").map(|v| v.as_bytes()),
+        Some("café".as_bytes())
+    );
+}
+
 // 6.14: SSE streaming — proxy to dynamic SSE mock via MockGuard.
 #[tokio::test]
 async fn proxy_sse_streaming() {
@@ -295,6 +586,562 @@ async fn proxy_sse_streaming() {
     let body_bytes = response.into_body().into_bytes().await.unwrap();
     let body_str = String::from_utf8(body_bytes.to_vec()).unwrap();
     assert!(body_str.contains("data: [DONE]"));
+}
+
+// 13.3: the Data Plane subscribes its SSE bodies to the signal the gear stops
+// streams with. Stopped first, so the mock's whole-body SSE answer cannot
+// end the stream before the stop does.
+#[tokio::test]
+async fn proxy_sse_stream_ends_when_streams_were_stopped() {
+    use futures_util::StreamExt as _;
+
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "POST",
+        "/v1/chat/completions/stream",
+        MockResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/event-stream".into())],
+            body: MockBody::Sse(vec!["[DONE]".to_string()]),
+        },
+    );
+
+    let h = AppHarness::builder().build().await;
+    let ctx = h.security_context().clone();
+    let upstream = h
+        .facade()
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(
+                Server {
+                    endpoints: vec![Endpoint {
+                        scheme: Scheme::Http,
+                        host: "127.0.0.1".into(),
+                        port: h.mock_port(),
+                    }],
+                },
+                HTTP_PROTOCOL_ID,
+            )
+            .alias("sse-stopped")
+            .build(),
+        )
+        .await
+        .unwrap();
+    h.facade()
+        .create_route(
+            ctx.clone(),
+            CreateRouteRequest::builder(
+                upstream.id,
+                MatchRules {
+                    http: Some(HttpMatch {
+                        methods: vec![HttpMethod::Post],
+                        path: guard.path("/v1/chat/completions/stream"),
+                        query_allowlist: vec![],
+                        path_suffix_mode: PathSuffixMode::Disabled,
+                    }),
+                    grpc: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+
+    h.end_streams();
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "/sse-stopped{}",
+            guard.path("/v1/chat/completions/stream")
+        ))
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"stream":true}"#))
+        .unwrap();
+    let response = h.facade().proxy_request(ctx, req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_stream();
+    match body.next().await {
+        Some(Err(e)) => assert!(
+            e.downcast_ref::<oagw_sdk::StreamClosedByGateway>()
+                .is_some(),
+            "not the shutdown error: {e}"
+        ),
+        other => panic!("expected the shutdown error, got {other:?}"),
+    }
+    assert!(body.next().await.is_none(), "the stream goes on");
+}
+
+/// An upstream on the shared mock with one route, `method path` with no
+/// path suffix.
+async fn setup_mock_route(h: &AppHarness, alias: &str, method: HttpMethod, path: String) {
+    let ctx = h.security_context().clone();
+    let upstream = h
+        .facade()
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(
+                Server {
+                    endpoints: vec![Endpoint {
+                        scheme: Scheme::Http,
+                        host: "127.0.0.1".into(),
+                        port: h.mock_port(),
+                    }],
+                },
+                HTTP_PROTOCOL_ID,
+            )
+            .alias(alias)
+            .build(),
+        )
+        .await
+        .unwrap();
+    h.facade()
+        .create_route(
+            ctx,
+            CreateRouteRequest::builder(
+                upstream.id,
+                MatchRules {
+                    http: Some(HttpMatch {
+                        methods: vec![method],
+                        path,
+                        query_allowlist: vec![],
+                        path_suffix_mode: PathSuffixMode::Disabled,
+                    }),
+                    grpc: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+}
+
+fn sse_stream_mock(chunks: &[&str], end: MockStreamEnd) -> MockResponse {
+    MockResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "text/event-stream".into())],
+        body: MockBody::Stream {
+            chunks: chunks.iter().map(|c| (*c).to_owned()).collect(),
+            end,
+        },
+    }
+}
+
+/// Sends `POST path` over HTTP/1.1 to a server started with
+/// `start_oagw_server`.
+async fn http1_post(
+    addr: std::net::SocketAddr,
+    path: &str,
+) -> http::Response<hyper::body::Incoming> {
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(http::header::HOST, addr.to_string())
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .body(http_body_util::Full::new(bytes::Bytes::from_static(
+            br#"{"stream":true}"#,
+        )))
+        .unwrap();
+    sender.send_request(req).await.unwrap()
+}
+
+/// Reads `body` until it ends: the data received, and how it ended.
+async fn read_http_body(body: &mut hyper::body::Incoming) -> (Vec<u8>, Result<(), hyper::Error>) {
+    use http_body_util::BodyExt as _;
+    let mut data = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), body.frame())
+            .await
+            .expect("the body neither ends nor fails");
+        match frame {
+            None => return (data, Ok(())),
+            Some(Err(e)) => return (data, Err(e)),
+            Some(Ok(frame)) => {
+                if let Ok(chunk) = frame.into_data() {
+                    data.extend_from_slice(&chunk);
+                }
+            }
+        }
+    }
+}
+
+// 13.3: a stop does not cut a non-SSE body: every upstream response is
+// streamed, and the HTTP drain lets it finish.
+#[tokio::test]
+async fn proxy_non_sse_body_is_not_cut_when_streams_are_stopped() {
+    use futures_util::StreamExt as _;
+
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "GET",
+        "/download",
+        MockResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/octet-stream".into())],
+            body: MockBody::Stream {
+                chunks: vec!["part-1".into()],
+                end: MockStreamEnd::Hold,
+            },
+        },
+    );
+    let h = AppHarness::builder().build().await;
+    setup_mock_route(
+        &h,
+        "download-stop",
+        HttpMethod::Get,
+        guard.path("/download"),
+    )
+    .await;
+
+    let req = http::Request::builder()
+        .method(Method::GET)
+        .uri(format!("/download-stop{}", guard.path("/download")))
+        .body(Body::Empty)
+        .unwrap();
+    let response = h
+        .facade()
+        .proxy_request(h.security_context().clone(), req)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_stream();
+    assert_eq!(body.next().await.unwrap().unwrap(), "part-1");
+
+    h.end_streams();
+    let next = tokio::time::timeout(std::time::Duration::from_millis(500), body.next()).await;
+    assert!(next.is_err(), "the stop ended the body: {next:?}");
+}
+
+// 13.4: an SSE stream the upstream leaves silent past the streaming idle
+// timeout ends with `StreamingError::IdleTimeout` for SDK readers, not as a
+// complete stream.
+#[tokio::test]
+async fn proxy_sse_idle_timeout_ends_the_stream_with_an_error() {
+    use futures_util::StreamExt as _;
+    use oagw_sdk::{ServerEvent, ServerEventsResponse, ServerEventsStream, StreamingError};
+
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "POST",
+        "/sse/hold",
+        sse_stream_mock(&["data: held\n\n"], MockStreamEnd::Hold),
+    );
+    let h = AppHarness::builder()
+        .with_streaming_idle_timeout(std::time::Duration::from_millis(300))
+        .build()
+        .await;
+    setup_mock_route(
+        &h,
+        "sse-idle-sdk",
+        HttpMethod::Post,
+        guard.path("/sse/hold"),
+    )
+    .await;
+
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri(format!("/sse-idle-sdk{}", guard.path("/sse/hold")))
+        .body(Body::from(r#"{"stream":true}"#))
+        .unwrap();
+    let response = h
+        .facade()
+        .proxy_request(h.security_context().clone(), req)
+        .await
+        .unwrap();
+    let ServerEventsResponse::Events(mut events) =
+        ServerEventsStream::from_response::<ServerEvent>(response)
+    else {
+        panic!("not an SSE response");
+    };
+    assert_eq!(events.next().await.unwrap().unwrap().data, "held");
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), events.next())
+        .await
+        .expect("the idle timeout ends the stream");
+    assert!(
+        matches!(next, Some(Err(StreamingError::IdleTimeout))),
+        "expected IdleTimeout, got {next:?}"
+    );
+    assert!(events.next().await.is_none());
+}
+
+// 13.4 over HTTP: the idle cut aborts the chunked body (no terminating
+// chunk) after the events already sent; nothing is written after them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_sse_idle_timeout_aborts_the_http_body() {
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "POST",
+        "/sse/hold",
+        sse_stream_mock(&["data: held\n\n"], MockStreamEnd::Hold),
+    );
+    let h = AppHarness::builder()
+        .with_streaming_idle_timeout(std::time::Duration::from_secs(1))
+        .build()
+        .await;
+    setup_mock_route(
+        &h,
+        "sse-idle-http",
+        HttpMethod::Post,
+        guard.path("/sse/hold"),
+    )
+    .await;
+    let (addr, server_handle) = start_oagw_server(&h).await;
+
+    // Before the request: the idle timer starts before the head is sent.
+    let started = std::time::Instant::now();
+    let response = http1_post(
+        addr,
+        &format!("/oagw/v1/proxy/sse-idle-http{}", guard.path("/sse/hold")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut body = response.into_body();
+    let (data, end) = read_http_body(&mut body).await;
+    assert_eq!(data, b"data: held\n\n");
+    assert!(end.is_err(), "the idle cut passed for a complete stream");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(1),
+        "cut before the idle timeout: {:?}",
+        started.elapsed()
+    );
+
+    server_handle.abort();
+}
+
+// 13.5: the upstream fails mid-stream. The caller gets the events sent before
+// the failure and then a broken body: no JSON error is injected after the
+// head, and the stream does not end cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_sse_upstream_failure_mid_stream_aborts_the_http_body() {
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "POST",
+        "/sse/fail",
+        sse_stream_mock(&["data: one\n\n", "data: two\n\n"], MockStreamEnd::Abort),
+    );
+    let h = AppHarness::builder().build().await;
+    setup_mock_route(
+        &h,
+        "sse-fail-http",
+        HttpMethod::Post,
+        guard.path("/sse/fail"),
+    )
+    .await;
+    let (addr, server_handle) = start_oagw_server(&h).await;
+
+    let response = http1_post(
+        addr,
+        &format!("/oagw/v1/proxy/sse-fail-http{}", guard.path("/sse/fail")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    assert_eq!(response.headers()["x-oagw-error-source"], "upstream");
+    let mut body = response.into_body();
+    let (data, end) = read_http_body(&mut body).await;
+    assert_eq!(data, b"data: one\n\ndata: two\n\n");
+    assert!(end.is_err(), "the broken stream passed for a complete one");
+
+    server_handle.abort();
+}
+
+/// A raw HTTP/1.1 upstream that answers each request with a chunked
+/// `content_type` head and one chunk in a single write, then closes (FIN)
+/// without the body's terminating chunk.
+async fn start_upstream_that_dies(content_type: &'static str) -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = [0u8; 1024];
+                while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match tcp.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n\
+                     transfer-encoding: chunked\r\n\r\nb\r\ndata: one\n\n\r\n"
+                );
+                let _ = tcp.write_all(response.as_bytes()).await;
+                let _ = tcp.shutdown().await;
+            });
+        }
+    });
+    addr
+}
+
+/// The chunk and the upstream's EOF arrive together. The caller still gets
+/// the head and the chunk before the body breaks, every time.
+async fn assert_chunk_sent_just_before_the_upstream_dies_arrives(
+    alias: &str,
+    content_type: &'static str,
+) {
+    let upstream_addr = start_upstream_that_dies(content_type).await;
+    let h = AppHarness::builder().build().await;
+    let ctx = h.security_context().clone();
+    let upstream = h
+        .facade()
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(
+                Server {
+                    endpoints: vec![Endpoint {
+                        scheme: Scheme::Http,
+                        host: "127.0.0.1".into(),
+                        port: upstream_addr.port(),
+                    }],
+                },
+                HTTP_PROTOCOL_ID,
+            )
+            .alias(alias)
+            .build(),
+        )
+        .await
+        .unwrap();
+    h.facade()
+        .create_route(
+            ctx,
+            CreateRouteRequest::builder(
+                upstream.id,
+                MatchRules {
+                    http: Some(HttpMatch {
+                        methods: vec![HttpMethod::Post],
+                        path: "/dies".into(),
+                        query_allowlist: vec![],
+                        path_suffix_mode: PathSuffixMode::Disabled,
+                    }),
+                    grpc: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+    let (addr, server_handle) = start_oagw_server(&h).await;
+
+    for _ in 0..20 {
+        let response = http1_post(addr, &format!("/oagw/v1/proxy/{alias}/dies")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], content_type);
+        let mut body = response.into_body();
+        let (data, end) = read_http_body(&mut body).await;
+        assert_eq!(data, b"data: one\n\n");
+        assert!(end.is_err(), "the broken body passed for a complete one");
+    }
+
+    server_handle.abort();
+}
+
+// 13.5: the event and the upstream's EOF arrive together. The caller still
+// gets the event before the body breaks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_sse_event_sent_just_before_the_upstream_dies_reaches_the_caller() {
+    assert_chunk_sent_just_before_the_upstream_dies_arrives("sse-dies", "text/event-stream").await;
+}
+
+// The same for a non-SSE body: the chunk is not lost with the body error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_chunk_sent_just_before_the_upstream_dies_reaches_the_caller() {
+    assert_chunk_sent_just_before_the_upstream_dies_arrives(
+        "download-dies",
+        "application/octet-stream",
+    )
+    .await;
+}
+
+// 13.3 over HTTP: an SSE request answered after the stop still gets its head,
+// then a broken body, not a dropped connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_sse_stream_cut_before_its_first_event_keeps_its_head() {
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "POST",
+        "/sse/hold",
+        sse_stream_mock(&["data: held\n\n"], MockStreamEnd::Hold),
+    );
+    let h = AppHarness::builder().build().await;
+    setup_mock_route(
+        &h,
+        "sse-stopped-http",
+        HttpMethod::Post,
+        guard.path("/sse/hold"),
+    )
+    .await;
+    let (addr, server_handle) = start_oagw_server(&h).await;
+
+    h.end_streams();
+    let response = http1_post(
+        addr,
+        &format!("/oagw/v1/proxy/sse-stopped-http{}", guard.path("/sse/hold")),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "text/event-stream");
+    let mut body = response.into_body();
+    let (data, end) = read_http_body(&mut body).await;
+    assert!(data.is_empty(), "data after the stop: {data:?}");
+    assert!(end.is_err(), "the cut stream passed for a complete one");
+
+    server_handle.abort();
+}
+
+// 13.5 in process: an SDK reader gets the events, then a stream error.
+#[tokio::test]
+async fn proxy_sse_upstream_failure_mid_stream_is_a_stream_error() {
+    use futures_util::StreamExt as _;
+    use oagw_sdk::{ServerEvent, ServerEventsResponse, ServerEventsStream, StreamingError};
+
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "POST",
+        "/sse/fail",
+        sse_stream_mock(&["data: one\n\n"], MockStreamEnd::Abort),
+    );
+    let h = AppHarness::builder().build().await;
+    setup_mock_route(
+        &h,
+        "sse-fail-sdk",
+        HttpMethod::Post,
+        guard.path("/sse/fail"),
+    )
+    .await;
+
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri(format!("/sse-fail-sdk{}", guard.path("/sse/fail")))
+        .body(Body::from(r#"{"stream":true}"#))
+        .unwrap();
+    let response = h
+        .facade()
+        .proxy_request(h.security_context().clone(), req)
+        .await
+        .unwrap();
+    let ServerEventsResponse::Events(mut events) =
+        ServerEventsStream::from_response::<ServerEvent>(response)
+    else {
+        panic!("not an SSE response");
+    };
+    assert_eq!(events.next().await.unwrap().unwrap().data, "one");
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), events.next())
+        .await
+        .expect("the upstream failure ends the stream");
+    assert!(
+        matches!(next, Some(Err(StreamingError::Stream(_)))),
+        "expected a stream error, got {next:?}"
+    );
+    assert!(events.next().await.is_none());
 }
 
 // 6.15: Upstream 500 error passthrough.
@@ -884,8 +1731,14 @@ async fn proxy_upstream_timeout_returns_504() {
         .uri(format!("/timeout-upstream{}", guard.path("/timeout")))
         .body(Body::Empty)
         .unwrap();
+    // The request went out before the deadline: a retry is safe only for
+    // idempotent methods.
     match h.facade().proxy_request(ctx.clone(), req).await {
-        Err(err) => assert!(matches!(err, CanonicalError::DeadlineExceeded { .. })),
+        Err(CanonicalError::DeadlineExceeded { ctx, .. }) => assert_eq!(
+            ctx.reason.as_deref(),
+            Some(oagw_sdk::reason::timeout::REQUEST_MAY_HAVE_BEEN_SENT)
+        ),
+        Err(err) => panic!("expected DeadlineExceeded, got {err:?}"),
         Ok(_) => panic!("expected timeout error"),
     }
 }
@@ -1001,16 +1854,33 @@ async fn proxy_query_allowlist_unknown_param_rejected() {
     }
 }
 
-// 13.5: Non-existent auth plugin ID returns error through proxy pipeline.
-#[tokio::test]
-async fn proxy_nonexistent_auth_plugin_returns_error() {
-    let h = AppHarness::builder().build().await;
-    let ctx = h.security_context().clone();
+/// Assert `err` is a 400 field violation with `reason`.
+fn assert_invalid_argument(err: CanonicalError, field: &str, reason: &str) {
+    match err {
+        CanonicalError::InvalidArgument { ctx, .. } => match ctx {
+            toolkit_canonical_errors::InvalidArgument::FieldViolations { field_violations } => {
+                assert!(
+                    field_violations
+                        .iter()
+                        .any(|v| v.field == field && v.reason == reason),
+                    "{field_violations:?}"
+                );
+            }
+            other => panic!("expected FieldViolations, got {other:?}"),
+        },
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+}
 
-    let upstream = h
+// 13.5: an auth plugin OAGW does not implement is refused on write (#4974),
+// not left to fail every proxied request.
+#[tokio::test]
+async fn create_with_unknown_auth_plugin_is_rejected() {
+    let h = AppHarness::builder().build().await;
+    let err = h
         .facade()
         .create_upstream(
-            ctx.clone(),
+            h.security_context().clone(),
             CreateUpstreamRequest::builder(
                 Server {
                     endpoints: vec![Endpoint {
@@ -1031,37 +1901,8 @@ async fn proxy_nonexistent_auth_plugin_returns_error() {
             .build(),
         )
         .await
-        .unwrap();
-
-    h.facade()
-        .create_route(
-            ctx.clone(),
-            CreateRouteRequest::builder(
-                upstream.id,
-                MatchRules {
-                    http: Some(HttpMatch {
-                        methods: vec![HttpMethod::Get],
-                        path: "/v1/test".into(),
-                        query_allowlist: vec![],
-                        path_suffix_mode: PathSuffixMode::Append,
-                    }),
-                    grpc: None,
-                },
-            )
-            .build(),
-        )
-        .await
-        .unwrap();
-
-    let req = http::Request::builder()
-        .method(Method::GET)
-        .uri("/bad-auth/v1/test")
-        .body(Body::Empty)
-        .unwrap();
-    match h.facade().proxy_request(ctx.clone(), req).await {
-        Err(err) => assert!(matches!(err, CanonicalError::Unauthenticated { .. })),
-        Ok(_) => panic!("expected authentication error for non-existent plugin"),
-    }
+        .expect_err("an unknown auth plugin must be refused");
+    assert_invalid_argument(err, "auth.type", "NOT_IMPLEMENTED");
 }
 
 // 13.6: Assert on recorded_requests() URI and body content.
@@ -1143,6 +1984,82 @@ async fn proxy_recorded_request_has_correct_uri_and_body() {
     let body_str = String::from_utf8(recorded[0].body.clone()).unwrap();
     assert!(body_str.contains("gpt-4"));
     assert!(body_str.contains("Hello"));
+}
+
+// A route path ending in `/` matches a request that continues its last
+// segment; the upstream gets the path the client sent, without a `/` before
+// the suffix.
+#[tokio::test]
+async fn proxy_trailing_slash_route_forwards_segment_suffix_unchanged() {
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "GET",
+        "/v1/admin.json",
+        MockResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: MockBody::Json(json!({"ok": true})),
+        },
+    );
+
+    let h = AppHarness::builder().build().await;
+    let ctx = h.security_context().clone();
+
+    let upstream = h
+        .facade()
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(
+                Server {
+                    endpoints: vec![Endpoint {
+                        scheme: Scheme::Http,
+                        host: "127.0.0.1".into(),
+                        port: h.mock_port(),
+                    }],
+                },
+                HTTP_PROTOCOL_ID,
+            )
+            .alias("trailing-slash")
+            .build(),
+        )
+        .await
+        .unwrap();
+
+    h.facade()
+        .create_route(
+            ctx.clone(),
+            CreateRouteRequest::builder(
+                upstream.id,
+                MatchRules {
+                    http: Some(HttpMatch {
+                        methods: vec![HttpMethod::Get],
+                        path: guard.path("/v1/admin/"),
+                        query_allowlist: vec![],
+                        path_suffix_mode: PathSuffixMode::Append,
+                    }),
+                    grpc: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+
+    let req = http::Request::builder()
+        .method(Method::GET)
+        .uri(format!("/trailing-slash{}", guard.path("/v1/admin.json")))
+        .body(Body::Empty)
+        .unwrap();
+    let response = h.facade().proxy_request(ctx, req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let recorded = guard.recorded_requests().await;
+    assert_eq!(recorded.len(), 1);
+    assert!(
+        recorded[0].uri.ends_with("/v1/admin.json"),
+        "forwarded {}",
+        recorded[0].uri
+    );
 }
 
 // Response header sanitization: hop-by-hop and x-oagw-* headers stripped from upstream response.
@@ -1313,7 +2230,7 @@ async fn proxy_path_suffix_disabled_rejects_extra_path() {
 // Uses a single mock on 127.0.0.1 with two identical endpoint entries so the
 // test works on all platforms (macOS only has 127.0.0.1 on loopback by default).
 // Actual round-robin distribution across distinct backends is covered by unit
-// tests in pingora_proxy.rs (`select_round_robin_distribution`) and service.rs
+// tests in endpoint_selector_tests.rs (`select_round_robin_distribution`) and service.rs
 // (`select_endpoint_round_robin_fallback`).  This integration test verifies the
 // full proxy pipeline succeeds with a multi-endpoint upstream configuration.
 #[tokio::test]
@@ -1580,25 +2497,19 @@ async fn proxy_all_backends_unreachable() {
         .body(Body::Empty)
         .unwrap();
 
-    match h.facade().proxy_request(ctx.clone(), req).await {
-        Err(err) => assert!(
-            matches!(err, CanonicalError::ServiceUnavailable { .. }),
-            "expected DownstreamError for unreachable backend, got: {err:?}"
-        ),
-        Ok(resp) => {
-            // Pingora may write the gateway response directly via
-            // fail_to_proxy. An unreachable backend maps to 502 (DownstreamError
-            // — connection refused/closed), 503 (LinkUnavailable — no route),
-            // or 504 (connect timeout), depending on how the connection fails.
-            assert!(
-                resp.status() == StatusCode::BAD_GATEWAY
-                    || resp.status() == StatusCode::SERVICE_UNAVAILABLE
-                    || resp.status() == StatusCode::GATEWAY_TIMEOUT,
-                "expected 502, 503, or 504, got: {}",
-                resp.status()
-            );
-        }
-    }
+    // Nothing listens on the port: the connection is refused, a 502 that
+    // says the upstream was not contacted.
+    let err = h
+        .facade()
+        .proxy_request(ctx.clone(), req)
+        .await
+        .expect_err("an unreachable backend is a gateway error");
+    assert_eq!(err.status_code(), 502, "{err:?}");
+    assert!(
+        matches!(&err, CanonicalError::ServiceUnavailable { ctx, .. }
+            if ctx.reason.as_deref() == Some(oagw_sdk::reason::unavailable::REQUEST_NOT_SENT)),
+        "{err:?}"
+    );
 }
 
 // positive-2.13 (upstreams): CRUD invalidation — update upstream endpoints, verify new endpoint used.
@@ -1782,6 +2693,8 @@ async fn proxy_with_mock_guard_custom_response() {
 }
 
 // WebSocket upgrade request returns 101 Switching Protocols when upstream accepts.
+/// SREF-REG-001: an upstream with no auth is unchanged by per-request
+/// secret references.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_websocket_upgrade_returns_101() {
     let h = AppHarness::builder().build().await;
@@ -1858,9 +2771,11 @@ async fn proxy_websocket_upgrade_returns_101() {
     );
 }
 
-// WebSocket upgrade rejected by upstream returns 502 ProtocolError with gateway error source.
+// A WebSocket upgrade the upstream answers without switching protocols
+// returns that answer (status, headers, bounded body) as the upstream's own,
+// not a gateway 502.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn proxy_websocket_upgrade_rejected_returns_502_protocol_error() {
+async fn proxy_websocket_upgrade_refused_returns_the_upstream_answer() {
     let h = AppHarness::builder().build().await;
     let ctx = h.security_context().clone();
 
@@ -1916,16 +2831,27 @@ async fn proxy_websocket_upgrade_rejected_returns_502_protocol_error() {
         .body(Body::Empty)
         .unwrap();
 
-    let err = h
+    let resp = h
         .facade()
         .proxy_request(ctx, req)
         .await
-        .expect_err("expected ProtocolError for rejected WebSocket upgrade");
+        .expect("the upstream's answer is returned");
 
-    assert!(
-        matches!(err, CanonicalError::ServiceUnavailable { .. }),
-        "expected ProtocolError, got {err:?}"
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.extensions().get::<ErrorSource>(),
+        Some(&ErrorSource::Upstream)
     );
+    assert!(resp.extensions().get::<oagw_sdk::BodyTruncated>().is_none());
+    let len: usize = resp.headers()[http::header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body = resp.into_body().into_bytes().await.unwrap();
+    assert_eq!(body.len(), len, "Content-Length states the relayed body");
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert!(json.is_object(), "the upstream's JSON body: {json}");
 }
 
 // WebSocket E2E: upgrade through real TCP, send text frame, receive echo.
@@ -1953,6 +2879,134 @@ async fn proxy_websocket_e2e_echo() {
     if let Some((op, _)) = read_ws_frame(&mut stream).await {
         assert_eq!(op, 0x8, "expected close frame opcode");
     }
+
+    server_handle.abort();
+}
+
+/// A TLS WebSocket echo upstream on `/ws/echo`. It offers `h2` in ALPN but
+/// serves HTTP/1.1 only, so a gateway that offered `h2` for the upgrade
+/// fails the connection. Records the HTTP version of each upgrade request.
+async fn start_wss_echo() -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<http::Version>>>,
+) {
+    use axum::extract::WebSocketUpgrade;
+    use axum::extract::ws::Message;
+
+    let mut tls = oagw::test_support::test_server_config();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let versions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let seen = std::sync::Arc::clone(&versions);
+    let app = axum::Router::new().route(
+        "/ws/echo",
+        axum::routing::get(move |version: http::Version, ws: WebSocketUpgrade| {
+            seen.lock().unwrap().push(version);
+            async move {
+                ws.on_upgrade(|mut socket| async move {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        if matches!(msg, Message::Close(_)) || socket.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                })
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                continue;
+            };
+            let acceptor = acceptor.clone();
+            let app = app.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .http1_only()
+                .serve_connection_with_upgrades(
+                    hyper_util::rt::TokioIo::new(tls),
+                    hyper_util::service::TowerToHyperService::new(app),
+                )
+                .await;
+            });
+        }
+    });
+    (addr, versions)
+}
+
+// 14.1 over TLS: a `wss` upstream gets the upgrade as HTTP/1.1 inside TLS,
+// and frames go both ways through the relay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_websocket_round_trip_over_tls() {
+    use tokio::io::AsyncWriteExt;
+
+    let (upstream_addr, versions) = start_wss_echo().await;
+    let h = AppHarness::builder()
+        .with_skip_upstream_tls_verify(true)
+        .build()
+        .await;
+    let ctx = h.security_context().clone();
+    let upstream = h
+        .facade()
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(
+                Server {
+                    endpoints: vec![Endpoint {
+                        scheme: Scheme::Wss,
+                        host: "127.0.0.1".into(),
+                        port: upstream_addr.port(),
+                    }],
+                },
+                HTTP_PROTOCOL_ID,
+            )
+            .alias("wss-echo")
+            .build(),
+        )
+        .await
+        .unwrap();
+    h.facade()
+        .create_route(
+            ctx,
+            CreateRouteRequest::builder(
+                upstream.id,
+                MatchRules {
+                    http: Some(HttpMatch {
+                        methods: vec![HttpMethod::Get],
+                        path: "/ws/echo".into(),
+                        query_allowlist: vec![],
+                        path_suffix_mode: PathSuffixMode::Disabled,
+                    }),
+                    grpc: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+    let (addr, server_handle) = start_oagw_server(&h).await;
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    ws_handshake(&mut stream, "/oagw/v1/proxy/wss-echo/ws/echo").await;
+    for payload in [b"over tls".as_slice(), b"second".as_slice()] {
+        stream
+            .write_all(&build_masked_frame(0x1, payload))
+            .await
+            .unwrap();
+        let (opcode, echoed) = read_ws_frame(&mut stream).await.expect("echo frame");
+        assert_eq!(opcode, 0x1, "expected text frame opcode");
+        assert_eq!(echoed, payload);
+    }
+    let seen = versions.lock().unwrap().clone();
+    assert_eq!(seen, [http::Version::HTTP_11]);
 
     server_handle.abort();
 }
@@ -2041,17 +3095,18 @@ async fn proxy_websocket_auth_injected_during_handshake() {
         .unwrap();
 
     // The MockGuard returns 200 (it can't do a real WebSocket handshake),
-    // so the proxy correctly returns ProtocolError. The upgrade request was
-    // already sent to upstream before the response is checked, so
-    // guard.recorded_requests() still captures the outbound headers we need.
-    let err = h
+    // so the proxy returns that answer as the upstream's own. The upgrade
+    // request was sent first, so guard.recorded_requests() captures the
+    // outbound headers we need.
+    let resp = h
         .facade()
         .proxy_request(ctx, req)
         .await
-        .expect_err("mock returns 200, so upgrade should fail with ProtocolError");
-    assert!(
-        matches!(err, CanonicalError::ServiceUnavailable { .. }),
-        "expected ProtocolError, got {err:?}"
+        .expect("the upstream's non-101 answer is returned");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.extensions().get::<ErrorSource>(),
+        Some(&ErrorSource::Upstream)
     );
 
     let recorded = guard.recorded_requests().await;
@@ -2185,7 +3240,7 @@ async fn proxy_websocket_rate_limit_on_handshake() {
 // 14.4: WebSocket idle timeout — gateway closes the connection after inactivity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proxy_websocket_idle_timeout_closes_connection() {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // 1000ms instead of 200ms: the readiness probe (Ping→Pong roundtrip
     // through proxy→upstream→proxy) can exceed 200ms under CI resource
@@ -2209,16 +3264,67 @@ async fn proxy_websocket_idle_timeout_closes_connection() {
     // Wait longer than the idle timeout (1s).
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
-    // Expect EOF or close frame indicating gateway closed the connection.
-    if let Some((op, _)) = read_ws_frame(&mut stream).await {
-        // Close frame received; EOF (None) is also valid — gateway closed TCP.
-        assert_eq!(op, 0x8, "expected close frame after idle timeout");
-    }
+    // Close 1001 "Going Away", then the gateway half-closes: a bare EOF
+    // would be a dropped connection, not an idle close.
+    let mut close = [0u8; 14];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut close),
+    )
+    .await
+    .expect("the gateway sends a Close frame on idle")
+    .expect("a Close frame, not EOF");
+    let mut expected = vec![0x88, 0x0c, 0x03, 0xe9];
+    expected.extend_from_slice(b"Going Away");
+    assert_eq!(close.as_slice(), expected.as_slice());
+    let mut rest = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_to_end(&mut rest),
+    )
+    .await
+    .expect("the gateway closes the connection after the Close frame")
+    .unwrap();
+    assert!(rest.is_empty(), "data after the Close frame: {rest:?}");
 
     server_handle.abort();
 }
 
-// P4 #18: Pingora fail_to_proxy produces valid RFC 9457 Problem body with correct GTS type.
+// 13.3: the Data Plane subscribes its WebSocket relays to the signal the gear
+// stops streams with. The default idle timeout is kept: it would send the same
+// Close 1001 and hide a broken wiring.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_websocket_closes_when_streams_were_stopped() {
+    use tokio::io::AsyncReadExt;
+
+    let h = AppHarness::builder().build().await;
+    setup_ws_upstream(&h, "ws-stopped").await;
+    let (addr, server_handle) = start_oagw_server(&h).await;
+
+    h.end_streams();
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    ws_send_upgrade_request(
+        &mut stream,
+        &default_ws_upgrade_request("/oagw/v1/proxy/ws-stopped/ws/echo"),
+    )
+    .await;
+
+    let mut close = [0u8; 14];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        stream.read_exact(&mut close),
+    )
+    .await
+    .expect("the gateway closes the relay at once")
+    .unwrap();
+    let mut expected = vec![0x88, 0x0c, 0x03, 0xe9];
+    expected.extend_from_slice(b"Going Away");
+    assert_eq!(close.as_slice(), expected.as_slice());
+
+    server_handle.abort();
+}
+
+// P4 #18: an unreachable upstream produces a valid RFC 9457 Problem body with correct GTS type.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_unreachable_backend_returns_rfc9457_problem_body() {
     let h = AppHarness::builder()
@@ -2288,7 +3394,7 @@ async fn proxy_unreachable_backend_returns_rfc9457_problem_body() {
             );
         }
         Ok(resp) => {
-            // Pingora wrote the response directly via fail_to_proxy. An
+            // A gateway-generated error response. An
             // unreachable backend maps to 502 (DownstreamError), 503
             // (LinkUnavailable), or 504 (connect timeout).
             let status = resp.status();
@@ -2418,7 +3524,7 @@ async fn proxy_streaming_body_exceeding_limit_returns_413() {
 }
 
 // Body::Stream POST must reach the upstream intact via chunked transfer
-// encoding on the internal Pingora bridge.
+// encoding through the upstream engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_streaming_body_post_arrives_intact() {
     let mut guard = MockGuard::new();
@@ -2687,9 +3793,8 @@ async fn proxy_streaming_body_single_chunk() {
     );
 }
 
-// A stream error mid-body sends the cause on the abort channel so the chunked
-// terminator is NOT written.  The main select! receives the reason immediately,
-// returning a DownstreamError without waiting for the request timeout.
+// A stream error mid-body aborts the upload without the chunked terminator
+// and fails the request at once, without waiting for the request timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_streaming_body_error_mid_stream_does_not_send_terminator() {
     let mut guard = MockGuard::new();
@@ -2761,16 +3866,155 @@ async fn proxy_streaming_body_error_mid_stream_does_not_send_terminator() {
         .body(body)
         .unwrap();
 
+    // The caller's stream failed: a 400 about the body, not an upstream
+    // failure.
     match h.facade().proxy_request(ctx.clone(), req).await {
-        Err(err) => assert!(
-            matches!(err, CanonicalError::ServiceUnavailable { .. }),
-            "expected DownstreamError, got: {err:?}"
-        ),
+        Err(err) => assert_invalid_argument(err, "body", oagw_sdk::field::BODY_READ_FAILED),
         Ok(resp) => panic!(
-            "expected DownstreamError, got response with status {}",
+            "expected BODY_READ_FAILED, got response with status {}",
             resp.status()
         ),
     }
+    assert!(guard.recorded_requests().await.is_empty());
+}
+
+fn ok_mock() -> MockResponse {
+    MockResponse {
+        status: 200,
+        headers: vec![],
+        body: MockBody::Json(serde_json::json!({"received": true})),
+    }
+}
+
+fn sdk_stream(parts: &[&'static [u8]]) -> Body {
+    let chunks: Vec<Result<bytes::Bytes, oagw_sdk::body::BoxError>> = parts
+        .iter()
+        .map(|p| Ok(bytes::Bytes::from_static(p)))
+        .collect();
+    Body::Stream(Box::pin(futures_util::stream::iter(chunks)))
+}
+
+fn recorded_header<'a>(r: &'a oagw::test_support::RecordedRequest, name: &str) -> Option<&'a str> {
+    r.headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// An SDK stream with a declared `Content-Length` reaches the upstream with
+/// that length; without one it is chunked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_streaming_body_keeps_the_declared_content_length() {
+    let mut guard = MockGuard::new();
+    guard.mock("POST", "/v1/upload", ok_mock());
+    let h = AppHarness::builder().build().await;
+    let ctx = h.security_context().clone();
+    setup_mock_route(
+        &h,
+        "stream-sized",
+        HttpMethod::Post,
+        guard.path("/v1/upload"),
+    )
+    .await;
+
+    for declared in [Some("20"), None] {
+        let mut req = http::Request::post(format!("/stream-sized{}/v1/upload", guard.prefix()))
+            .header(http::header::CONTENT_TYPE, "application/octet-stream");
+        if let Some(len) = declared {
+            req = req.header(http::header::CONTENT_LENGTH, len);
+        }
+        let body = sdk_stream(&[b"hello ", b"streamed ", b"world"]);
+        let resp = h
+            .facade()
+            .proxy_request(ctx.clone(), req.body(body).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let rec = guard.recorded_requests().await;
+        let last = rec.last().unwrap();
+        assert_eq!(last.body, b"hello streamed world");
+        assert_eq!(recorded_header(last, "content-length"), declared);
+        let chunked = declared.is_none().then_some("chunked");
+        assert_eq!(recorded_header(last, "transfer-encoding"), chunked);
+    }
+}
+
+/// A stream longer or shorter than its declared `Content-Length` fails with
+/// a 400 `INVALID_CONTENT_LENGTH`, and the upstream gets no complete request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_streaming_body_of_the_wrong_length_is_rejected() {
+    let mut guard = MockGuard::new();
+    guard.mock("POST", "/v1/upload", ok_mock());
+    let h = AppHarness::builder().build().await;
+    let ctx = h.security_context().clone();
+    setup_mock_route(
+        &h,
+        "stream-mismatch",
+        HttpMethod::Post,
+        guard.path("/v1/upload"),
+    )
+    .await;
+
+    for (declared, parts) in [
+        ("20", &[&b"hello "[..], b"streamed"][..]),
+        ("20", &[&b"hello "[..], b"streamed ", b"world", b"!"][..]),
+        ("5", &[&b"hello world"[..]][..]),
+        // Read whole before dispatch: HTTP/1.1 would never poll it.
+        ("0", &[&b"x"[..]][..]),
+    ] {
+        let req = http::Request::post(format!("/stream-mismatch{}/v1/upload", guard.prefix()))
+            .header(http::header::CONTENT_TYPE, "application/octet-stream")
+            .header(http::header::CONTENT_LENGTH, declared)
+            .body(sdk_stream(parts))
+            .unwrap();
+        let err = h
+            .facade()
+            .proxy_request(ctx.clone(), req)
+            .await
+            .unwrap_err();
+        assert_invalid_argument(
+            err,
+            "content-length",
+            oagw_sdk::field::INVALID_CONTENT_LENGTH,
+        );
+    }
+    assert!(guard.recorded_requests().await.is_empty());
+}
+
+/// A declared length over `max_body_size` is refused before the stream is
+/// read or the upstream contacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_streaming_body_declared_over_the_limit_is_refused_up_front() {
+    let mut guard = MockGuard::new();
+    guard.mock("POST", "/v1/upload", ok_mock());
+    let h = AppHarness::builder().with_max_body_size(64).build().await;
+    let ctx = h.security_context().clone();
+    setup_mock_route(
+        &h,
+        "stream-declared-big",
+        HttpMethod::Post,
+        guard.path("/v1/upload"),
+    )
+    .await;
+
+    // Never yields: reading it would hang the request.
+    let body = Body::Stream(Box::pin(futures_util::stream::pending()));
+    let req = http::Request::post(format!("/stream-declared-big{}/v1/upload", guard.prefix()))
+        .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        .header(http::header::CONTENT_LENGTH, "65")
+        .body(body)
+        .unwrap();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        h.facade().proxy_request(ctx.clone(), req),
+    )
+    .await
+    .expect("the declared length alone must refuse the request");
+    assert!(
+        matches!(result, Err(CanonicalError::OutOfRange { .. })),
+        "{result:?}"
+    );
+    assert!(guard.recorded_requests().await.is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -2778,6 +4022,8 @@ async fn proxy_streaming_body_error_mid_stream_does_not_send_terminator() {
 // ---------------------------------------------------------------------------
 
 /// 9.5: OAuth2 CC happy path — token fetched from mock IdP, injected as Bearer.
+///
+/// SREF-REG-001: OAuth2 auth is unchanged by per-request secret references.
 #[tokio::test]
 async fn proxy_oauth2_client_cred_injects_bearer_token() {
     let mut guard = MockGuard::new();
@@ -2902,28 +4148,16 @@ async fn proxy_oauth2_client_cred_injects_bearer_token() {
     assert_eq!(auth_header, "Bearer tok-oauth2-test");
 }
 
-/// 9.5: OAuth2 CC with missing credentials — credstore returns not found.
+/// 9.5: OAuth2 CC refs that the credential store does not hold are refused
+/// on write (#4974), naming the key, instead of failing every request.
 #[tokio::test]
-async fn proxy_oauth2_missing_credentials_returns_error() {
-    let mut guard = MockGuard::new();
-    guard.mock(
-        "GET",
-        "/api/resource",
-        MockResponse {
-            status: 200,
-            headers: vec![],
-            body: MockBody::Json(json!({"status":"ok"})),
-        },
-    );
-
+async fn oauth2_refs_are_checked_on_write() {
     // No credentials loaded for the OAuth2 refs.
     let h = AppHarness::builder().build().await;
-    let ctx = h.security_context().clone();
-
-    let upstream = h
+    let err = h
         .facade()
         .create_upstream(
-            ctx.clone(),
+            h.security_context().clone(),
             CreateUpstreamRequest::builder(
                 Server {
                     endpoints: vec![Endpoint {
@@ -2942,11 +4176,7 @@ async fn proxy_oauth2_missing_credentials_returns_error() {
                     [
                         (
                             "token_endpoint".into(),
-                            format!(
-                                "http://127.0.0.1:{}{}",
-                                h.mock_port(),
-                                guard.path("/oauth/token")
-                            ),
+                            format!("http://127.0.0.1:{}/oauth/token", h.mock_port()),
                         ),
                         ("client_id_ref".into(), "cred://missing-id".into()),
                         ("client_secret_ref".into(), "cred://missing-secret".into()),
@@ -2958,40 +4188,23 @@ async fn proxy_oauth2_missing_credentials_returns_error() {
             .build(),
         )
         .await
-        .unwrap();
-
-    h.facade()
-        .create_route(
-            ctx.clone(),
-            CreateRouteRequest::builder(
-                upstream.id,
-                MatchRules {
-                    http: Some(HttpMatch {
-                        methods: vec![HttpMethod::Get],
-                        path: guard.path("/api/resource"),
-                        query_allowlist: vec![],
-                        path_suffix_mode: PathSuffixMode::Disabled,
-                    }),
-                    grpc: None,
-                },
-            )
-            .build(),
-        )
-        .await
-        .unwrap();
-
-    let req = http::Request::builder()
-        .method(Method::GET)
-        .uri(format!(
-            "/oauth2-missing-creds{}",
-            guard.path("/api/resource")
-        ))
-        .body(Body::Empty)
-        .unwrap();
-    let response = h.facade().proxy_request(ctx, req).await;
-
-    // Should fail with a secret-not-found error.
-    assert!(response.is_err());
+        .expect_err("refs the credential store does not hold must be refused");
+    match err {
+        CanonicalError::FailedPrecondition { ctx, detail, .. } => {
+            let subjects: Vec<&str> = ctx.violations.iter().map(|v| v.subject.as_str()).collect();
+            assert_eq!(subjects, ["auth.config.client_id_ref"]);
+            // The reference itself is not echoed.
+            assert!(!detail.contains("missing-id"), "{detail}");
+            assert!(
+                ctx.violations
+                    .iter()
+                    .all(|v| !v.description.contains("missing-id")),
+                "{:?}",
+                ctx.violations
+            );
+        }
+        other => panic!("expected FailedPrecondition, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3474,29 +4687,14 @@ async fn proxy_transform_preserves_request_id() {
     );
 }
 
-/// Verify that a failing transform plugin (unknown GTS ID) does not block the
-/// proxy pipeline — the request still succeeds (log-and-continue).
+/// A transform plugin OAGW does not implement is refused on write (#4974).
 #[tokio::test]
-async fn proxy_transform_error_continues_pipeline() {
-    let mut guard = MockGuard::new();
-    guard.mock(
-        "POST",
-        "/transform-error",
-        MockResponse {
-            status: 200,
-            headers: vec![("content-type".into(), "application/json".into())],
-            body: MockBody::Json(json!({"ok": true})),
-        },
-    );
-
+async fn create_with_unknown_transform_plugin_is_rejected() {
     let h = AppHarness::builder().build().await;
-    let ctx = h.security_context().clone();
-
-    // Bind a non-existent transform plugin — resolution will fail.
-    let upstream = h
+    let err = h
         .facade()
         .create_upstream(
-            ctx.clone(),
+            h.security_context().clone(),
             CreateUpstreamRequest::builder(
                 Server {
                     endpoints: vec![Endpoint {
@@ -3521,45 +4719,8 @@ async fn proxy_transform_error_continues_pipeline() {
             .build(),
         )
         .await
-        .unwrap();
-
-    h.facade()
-        .create_route(
-            ctx.clone(),
-            CreateRouteRequest::builder(
-                upstream.id,
-                MatchRules {
-                    http: Some(HttpMatch {
-                        methods: vec![HttpMethod::Post],
-                        path: guard.path("/transform-error"),
-                        query_allowlist: vec![],
-                        path_suffix_mode: PathSuffixMode::Disabled,
-                    }),
-                    grpc: None,
-                },
-            )
-            .build(),
-        )
-        .await
-        .unwrap();
-
-    // Request should succeed despite the broken transform plugin.
-    let req = http::Request::builder()
-        .method(Method::POST)
-        .uri(format!(
-            "/transform-error{}",
-            guard.path("/transform-error")
-        ))
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"test": true}"#))
-        .unwrap();
-
-    let response = h.facade().proxy_request(ctx.clone(), req).await.unwrap();
-    assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "pipeline should continue despite transform resolution failure"
-    );
+        .expect_err("an unknown transform plugin must be refused");
+    assert_invalid_argument(err, "plugins.items.plugin_ref", "NOT_IMPLEMENTED");
 }
 
 // ---------------------------------------------------------------------------
@@ -4492,53 +5653,6 @@ async fn proxy_websocket_close_frame_propagated() {
     server_handle.abort();
 }
 
-// 14.6: Idle timeout sends Close 1001 (Going Away) to the client.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn proxy_websocket_idle_timeout_sends_1001() {
-    // See comment in `proxy_websocket_idle_timeout_closes_connection` — 200ms
-    // is too tight for CI; the readiness probe races the idle timer.
-    let h = AppHarness::builder()
-        .with_websocket_idle_timeout(std::time::Duration::from_secs(1))
-        .build()
-        .await;
-    setup_ws_upstream(&h, "ws-idle-1001").await;
-    let (addr, server_handle) = start_oagw_server(&h).await;
-
-    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-    ws_handshake(&mut stream, "/oagw/v1/proxy/ws-idle-1001/ws/echo").await;
-
-    // Confirm connection works.
-    let text_frame = build_masked_frame(0x1, b"ping");
-    tokio::io::AsyncWriteExt::write_all(&mut stream, &text_frame)
-        .await
-        .unwrap();
-    let echo = read_ws_frame(&mut stream).await.unwrap();
-    assert_eq!(echo.0, 0x1);
-
-    // Wait for idle timeout to fire.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-    // Should receive Close 1001.
-    let frame = read_ws_frame(&mut stream).await;
-    match frame {
-        Some((opcode, payload)) => {
-            assert_eq!(opcode, 0x8, "expected Close frame after idle timeout");
-            assert!(
-                payload.len() >= 2,
-                "close payload should contain status code"
-            );
-            let code = u16::from_be_bytes([payload[0], payload[1]]);
-            assert_eq!(code, 1001, "idle timeout should send Close 1001 Going Away");
-        }
-        None => {
-            // EOF is acceptable if the connection was torn down before we could read.
-            // The key assertion is that the gateway closed the connection.
-        }
-    }
-
-    server_handle.abort();
-}
-
 // 14.8: Caller disconnect mid-session triggers upstream Close.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proxy_websocket_caller_disconnect_mid_session() {
@@ -4685,7 +5799,7 @@ async fn proxy_websocket_binary_frame_opcode_preserved() {
 
 // 14.12: Sustained multi-message session with extended-length payloads.
 // Sends 60 frames of varying sizes (including 2-byte and 8-byte extended length
-// encodings) through the full Axum→Pingora→mock→relay→client stack, exercising
+// encodings) through the full Axum→engine→mock→relay→client stack, exercising
 // the relay loop's long-running behavior.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn proxy_websocket_sustained_multi_message_extended_lengths() {
@@ -5000,4 +6114,1717 @@ async fn proxy_websocket_handshake_retries_on_early_close() {
 
     proxy_handle.abort();
     server_handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Header boundaries (#4982)
+// ---------------------------------------------------------------------------
+
+/// An upstream on the mock with one POST route at `guard.path(path)`.
+async fn header_boundary_upstream(
+    h: &AppHarness,
+    guard: &MockGuard,
+    alias: &str,
+    path: &str,
+    headers: Option<HeadersConfig>,
+    plugins: Option<PluginsConfig>,
+    auth: Option<oagw_sdk::AuthConfig>,
+) {
+    let ctx = h.security_context().clone();
+    let mut builder = CreateUpstreamRequest::builder(
+        Server {
+            endpoints: vec![Endpoint {
+                scheme: Scheme::Http,
+                host: "127.0.0.1".into(),
+                port: h.mock_port(),
+            }],
+        },
+        HTTP_PROTOCOL_ID,
+    )
+    .alias(alias);
+    if let Some(headers) = headers {
+        builder = builder.headers(headers);
+    }
+    if let Some(plugins) = plugins {
+        builder = builder.plugins(plugins);
+    }
+    if let Some(auth) = auth {
+        builder = builder.auth(auth);
+    }
+    let upstream = h
+        .facade()
+        .create_upstream(ctx.clone(), builder.build())
+        .await
+        .unwrap();
+    h.facade()
+        .create_route(
+            ctx,
+            CreateRouteRequest::builder(
+                upstream.id,
+                MatchRules {
+                    http: Some(HttpMatch {
+                        methods: vec![HttpMethod::Post],
+                        path: guard.path(path),
+                        query_allowlist: vec![],
+                        path_suffix_mode: PathSuffixMode::Disabled,
+                    }),
+                    grpc: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+}
+
+fn ok_response() -> MockResponse {
+    MockResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: MockBody::Json(json!({"ok": true})),
+    }
+}
+
+/// Assert `err` is the required-headers guard's rejection.
+fn assert_required_header_missing(err: CanonicalError) {
+    match err {
+        CanonicalError::InvalidArgument { ctx, .. } => match ctx {
+            toolkit_canonical_errors::InvalidArgument::FieldViolations { field_violations } => {
+                assert_eq!(
+                    field_violations.first().map(|v| v.reason.as_str()),
+                    Some("REQUIRED_HEADER_MISSING")
+                );
+            }
+            other => panic!("expected FieldViolations, got {other:?}"),
+        },
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+}
+
+fn required_header_guard(header: &str) -> PluginsConfig {
+    PluginsConfig {
+        sharing: SharingMode::Private,
+        items: vec![PluginBinding {
+            plugin_ref: REQUIRED_HEADERS_GUARD_PLUGIN_ID.to_string(),
+            config: [("required_request_headers".into(), header.into())].into(),
+        }],
+    }
+}
+
+/// Guards check the client's headers: under the default `passthrough: none`
+/// the outbound map does not carry `x-correlation-id`, but the client sent it.
+#[tokio::test]
+async fn proxy_guard_checks_client_headers_under_default_passthrough() {
+    let mut guard = MockGuard::new();
+    guard.mock("POST", "/guard-inbound", ok_response());
+    let h = AppHarness::builder().build().await;
+    header_boundary_upstream(
+        &h,
+        &guard,
+        "guard-inbound",
+        "/guard-inbound",
+        None,
+        Some(required_header_guard("x-correlation-id")),
+        None,
+    )
+    .await;
+
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri(format!("/guard-inbound{}", guard.path("/guard-inbound")))
+        .header("x-correlation-id", "test-123")
+        .body(Body::Empty)
+        .unwrap();
+    let response = h
+        .facade()
+        .proxy_request(h.security_context().clone(), req)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Without the header the guard rejects: it is bound and runs.
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri(format!("/guard-inbound{}", guard.path("/guard-inbound")))
+        .body(Body::Empty)
+        .unwrap();
+    let err = h
+        .facade()
+        .proxy_request(h.security_context().clone(), req)
+        .await
+        .expect_err("the guard must reject a request without the header");
+    assert_required_header_missing(err);
+}
+
+/// The credential the auth plugin injects does not satisfy a guard that
+/// requires the client to send `authorization`.
+#[tokio::test]
+async fn proxy_guard_does_not_see_injected_credential() {
+    let mut guard = MockGuard::new();
+    guard.mock("POST", "/guard-cred", ok_response());
+    let h = AppHarness::builder()
+        .with_credentials(vec![("cred://guard-key".into(), "sk-guard".into())])
+        .build()
+        .await;
+    header_boundary_upstream(
+        &h,
+        &guard,
+        "guard-cred",
+        "/guard-cred",
+        None,
+        Some(required_header_guard("authorization")),
+        Some(oagw_sdk::AuthConfig {
+            plugin_type: APIKEY_AUTH_PLUGIN_ID.into(),
+            sharing: SharingMode::Private,
+            config: Some(
+                [
+                    ("header".into(), "authorization".into()),
+                    ("prefix".into(), "Bearer ".into()),
+                    ("secret_ref".into(), "cred://guard-key".into()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        }),
+    )
+    .await;
+
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri(format!("/guard-cred{}", guard.path("/guard-cred")))
+        .body(Body::Empty)
+        .unwrap();
+    let err = h
+        .facade()
+        .proxy_request(h.security_context().clone(), req)
+        .await
+        .expect_err("the guard must reject: the client sent no authorization");
+    assert_required_header_missing(err);
+    assert!(guard.recorded_requests().await.is_empty());
+}
+
+/// Client-sent forwarding headers do not reach the upstream under
+/// `passthrough: all`, but do when the allowlist names them.
+#[tokio::test]
+async fn proxy_strips_client_forwarding_headers() {
+    let mut guard = MockGuard::new();
+    guard.mock("POST", "/fwd-all", ok_response());
+    guard.mock("POST", "/fwd-allow", ok_response());
+    let h = AppHarness::builder().build().await;
+    let passthrough = |passthrough, allowlist: Vec<String>| {
+        Some(HeadersConfig {
+            request: Some(RequestHeaderRules {
+                passthrough,
+                passthrough_allowlist: allowlist,
+                ..Default::default()
+            }),
+            response: None,
+        })
+    };
+    header_boundary_upstream(
+        &h,
+        &guard,
+        "fwd-all",
+        "/fwd-all",
+        passthrough(PassthroughMode::All, vec![]),
+        None,
+        None,
+    )
+    .await;
+    header_boundary_upstream(
+        &h,
+        &guard,
+        "fwd-allow",
+        "/fwd-allow",
+        passthrough(
+            PassthroughMode::Allowlist,
+            vec!["x-forwarded-for".into(), "x-custom".into()],
+        ),
+        None,
+        None,
+    )
+    .await;
+
+    for alias in ["fwd-all", "fwd-allow"] {
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/{alias}{}", guard.path(&format!("/{alias}"))))
+            .header("x-forwarded-for", "203.0.113.7")
+            .header("x-forwarded-host", "evil.example")
+            .header("x-real-ip", "203.0.113.8")
+            .header("forwarded", "for=203.0.113.9;host=internal")
+            .header("x-client-ip", "203.0.113.10")
+            .header("x-custom", "keep")
+            .body(Body::Empty)
+            .unwrap();
+        let response = h
+            .facade()
+            .proxy_request(h.security_context().clone(), req)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let recorded = guard.recorded_requests().await;
+    let header = |alias: &str, name: &str| {
+        recorded
+            .iter()
+            .find(|r| r.uri.ends_with(alias))
+            .expect("request recorded")
+            .headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(header("/fwd-all", "x-forwarded-for"), None);
+    assert_eq!(header("/fwd-all", "x-forwarded-host"), None);
+    assert_eq!(header("/fwd-all", "x-real-ip"), None);
+    assert_eq!(header("/fwd-all", "forwarded"), None);
+    assert_eq!(header("/fwd-all", "x-client-ip"), None);
+    assert_eq!(header("/fwd-all", "x-custom").as_deref(), Some("keep"));
+    assert_eq!(
+        header("/fwd-allow", "x-forwarded-for").as_deref(),
+        Some("203.0.113.7")
+    );
+    assert_eq!(header("/fwd-allow", "x-forwarded-host"), None);
+}
+
+/// Hop-by-hop headers an operator header rule sets do not reach the upstream:
+/// OAGW strips them again after the header rules and transforms ran, and does
+/// not rely on the engine for `Trailer` (#4982, scenario 11.3).
+#[tokio::test]
+async fn proxy_drops_hop_by_hop_headers_set_by_header_rules() {
+    let mut guard = MockGuard::new();
+    guard.mock("POST", "/hop-rules", ok_response());
+    let h = AppHarness::builder().build().await;
+    header_boundary_upstream(
+        &h,
+        &guard,
+        "hop-rules",
+        "/hop-rules",
+        Some(HeadersConfig {
+            request: Some(RequestHeaderRules {
+                set: [
+                    ("keep-alive".to_owned(), "timeout=5".to_owned()),
+                    ("proxy-connection".to_owned(), "keep-alive".to_owned()),
+                    ("trailer".to_owned(), "x-checksum".to_owned()),
+                    ("x-kept".to_owned(), "1".to_owned()),
+                ]
+                .into(),
+                ..Default::default()
+            }),
+            response: None,
+        }),
+        None,
+        None,
+    )
+    .await;
+
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri(format!("/hop-rules{}", guard.path("/hop-rules")))
+        .body(Body::Empty)
+        .unwrap();
+    let response = h
+        .facade()
+        .proxy_request(h.security_context().clone(), req)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let recorded = guard.recorded_requests().await;
+    let names: Vec<&str> = recorded[0]
+        .headers
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert!(!names.contains(&"keep-alive"), "{names:?}");
+    assert!(!names.contains(&"proxy-connection"), "{names:?}");
+    assert!(!names.contains(&"trailer"), "{names:?}");
+    assert!(names.contains(&"x-kept"), "{names:?}");
+}
+
+/// A changed rate limit takes effect at once: the update drops the old
+/// bucket in the limiter the proxy enforces (the Control Plane and the Data
+/// Plane share it), so an exhausted caller is admitted again. Only a field
+/// the limiter does not compare changes, so the limiter's own rebuild on a
+/// capacity change cannot be what admits the request.
+#[tokio::test]
+async fn changing_a_rate_limit_drops_the_exhausted_bucket() {
+    let h = AppHarness::builder().build().await;
+    let ctx = h.security_context().clone();
+    let limit = |response_headers| RateLimitConfig {
+        sharing: SharingMode::Private,
+        algorithm: RateLimitAlgorithm::TokenBucket,
+        sustained: SustainedRate {
+            rate: 1,
+            window: Window::Minute,
+        },
+        burst: Some(BurstConfig { capacity: 1 }),
+        scope: RateLimitScope::Tenant,
+        strategy: RateLimitStrategy::Reject,
+        cost: 1,
+        response_headers,
+        budget: None,
+    };
+    let upstream = h
+        .facade()
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(
+                Server {
+                    endpoints: vec![Endpoint {
+                        scheme: Scheme::Http,
+                        host: "127.0.0.1".into(),
+                        port: h.mock_port(),
+                    }],
+                },
+                HTTP_PROTOCOL_ID,
+            )
+            .alias("rate-raised")
+            .rate_limit(limit(true))
+            .build(),
+        )
+        .await
+        .unwrap();
+    h.facade()
+        .create_route(
+            ctx.clone(),
+            CreateRouteRequest::builder(
+                upstream.id,
+                MatchRules {
+                    http: Some(HttpMatch {
+                        methods: vec![HttpMethod::Get],
+                        path: "/v1/models".into(),
+                        query_allowlist: vec![],
+                        path_suffix_mode: PathSuffixMode::Append,
+                    }),
+                    grpc: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+    let get = || {
+        http::Request::builder()
+            .method(Method::GET)
+            .uri("/rate-raised/v1/models")
+            .body(Body::Empty)
+            .unwrap()
+    };
+
+    h.facade().proxy_request(ctx.clone(), get()).await.unwrap();
+    assert!(matches!(
+        h.facade().proxy_request(ctx.clone(), get()).await,
+        Err(CanonicalError::ResourceExhausted { .. })
+    ));
+
+    let update =
+        oagw_sdk::UpdateUpstreamRequest::builder(upstream.server.clone(), HTTP_PROTOCOL_ID)
+            .alias(upstream.alias.clone())
+            .rate_limit(limit(false))
+            .build();
+    h.facade()
+        .update_upstream(ctx.clone(), upstream.id, update)
+        .await
+        .unwrap();
+    let response = h.facade().proxy_request(ctx.clone(), get()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Calling two routes in turn does not refill the upstream's bucket: each
+/// route's limit is checked on the route's bucket, and the upstream bucket
+/// keeps the upstream's limit whichever route matched.
+#[tokio::test]
+async fn alternating_routes_do_not_refill_the_upstream_bucket() {
+    let mut guard = MockGuard::new();
+    guard.mock(
+        "GET",
+        "/v1/embeddings",
+        MockResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: MockBody::Json(json!({"object": "list", "data": []})),
+        },
+    );
+    let h = AppHarness::builder().build().await;
+    let ctx = h.security_context().clone();
+    let limit = |rate, window| RateLimitConfig {
+        sharing: SharingMode::Inherit,
+        algorithm: RateLimitAlgorithm::TokenBucket,
+        sustained: SustainedRate { rate, window },
+        burst: None,
+        scope: RateLimitScope::Tenant,
+        strategy: RateLimitStrategy::Reject,
+        cost: 1,
+        response_headers: true,
+        budget: None,
+    };
+    let upstream = h
+        .facade()
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(
+                Server {
+                    endpoints: vec![Endpoint {
+                        scheme: Scheme::Http,
+                        host: "127.0.0.1".into(),
+                        port: h.mock_port(),
+                    }],
+                },
+                HTTP_PROTOCOL_ID,
+            )
+            .alias("rl-alternate")
+            .rate_limit(limit(2, Window::Minute))
+            .build(),
+        )
+        .await
+        .unwrap();
+    // Two route limits stricter per second than the upstream's, with
+    // different capacities: merged into the upstream's limit they used to
+    // reconfigure (and refill) its bucket on every switch.
+    let second_path = guard.path("/v1/embeddings");
+    for (path, rate) in [("/v1/models".to_owned(), 10), (second_path.clone(), 20)] {
+        h.facade()
+            .create_route(
+                ctx.clone(),
+                CreateRouteRequest::builder(
+                    upstream.id,
+                    MatchRules {
+                        http: Some(HttpMatch {
+                            methods: vec![HttpMethod::Get],
+                            path,
+                            query_allowlist: vec![],
+                            path_suffix_mode: PathSuffixMode::Append,
+                        }),
+                        grpc: None,
+                    },
+                )
+                .rate_limit(limit(rate, Window::Hour))
+                .build(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut admitted = Vec::new();
+    for path in ["/v1/models", second_path.as_str(), "/v1/models"] {
+        let req = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/rl-alternate{path}"))
+            .body(Body::Empty)
+            .unwrap();
+        admitted.push(match h.facade().proxy_request(ctx.clone(), req).await {
+            Ok(resp) => resp.status() == StatusCode::OK,
+            Err(CanonicalError::ResourceExhausted { .. }) => false,
+            Err(err) => panic!("unexpected error: {err:?}"),
+        });
+    }
+    assert_eq!(admitted, [true, true, false]);
+}
+
+// -- Circuit breaker (#4974) --
+
+/// A breaker that opens after two failures, stays open `timeout_seconds` and
+/// closes on one successful probe.
+fn breaker(timeout_seconds: u32) -> serde_json::Value {
+    json!({
+        "failure_threshold": 2,
+        "timeout_seconds": timeout_seconds,
+        "success_threshold": 1
+    })
+}
+
+/// An upstream at `endpoint` with `circuit_breaker`, and `GET /status` and
+/// `GET /ws/echo` routes. `alias` only for an IP endpoint: a host name is
+/// its own. Returns the upstream's JSON body.
+async fn breaker_upstream_at(
+    h: &AppHarness,
+    alias: Option<&str>,
+    endpoint: serde_json::Value,
+    circuit_breaker: serde_json::Value,
+) -> serde_json::Value {
+    let mut body = json!({
+        "server": {"endpoints": [endpoint]},
+        "protocol": HTTP_PROTOCOL_ID,
+        "circuit_breaker": circuit_breaker
+    });
+    if let Some(alias) = alias {
+        body["alias"] = json!(alias);
+    }
+    let upstream = h
+        .api_v1()
+        .post_upstream()
+        .with_body(body)
+        .expect_status(201)
+        .await
+        .json();
+    for path in ["/status", "/ws/echo"] {
+        h.api_v1()
+            .post_route()
+            .with_body(json!({
+                "upstream_id": upstream["id"],
+                "match": {"http": {"methods": ["GET"], "path": path}}
+            }))
+            .expect_status(201)
+            .await;
+    }
+    upstream
+}
+
+/// [`breaker_upstream_at`] the mock, with [`breaker`].
+async fn circuit_breaker_upstream(
+    h: &AppHarness,
+    alias: &str,
+    timeout_seconds: u32,
+) -> serde_json::Value {
+    breaker_upstream_at(
+        h,
+        Some(alias),
+        json!({"host": "127.0.0.1", "port": h.mock_port(), "scheme": "http"}),
+        breaker(timeout_seconds),
+    )
+    .await
+}
+
+/// The answer of the upstream, not of the gateway.
+fn assert_from_upstream(resp: &oagw::test_support::TestResponse, status: u16) {
+    resp.assert_status(status);
+    assert_eq!(resp.headers()["x-oagw-error-source"], "upstream");
+}
+
+/// The gateway's error with its own retry hint, not the breaker's.
+fn assert_gateway_error(resp: &oagw::test_support::TestResponse, status: u16, retry_after: &str) {
+    resp.assert_status(status);
+    assert_eq!(resp.headers()["x-oagw-error-source"], "gateway");
+    assert_eq!(resp.headers()["retry-after"], retry_after);
+}
+
+/// The gateway's fail-fast answer while the circuit is open, `retry_after`
+/// seconds before a probe.
+fn assert_circuit_open(resp: &oagw::test_support::TestResponse, retry_after: &str) {
+    resp.assert_status(503);
+    assert_eq!(resp.headers()["x-oagw-error-source"], "gateway");
+    assert_eq!(resp.headers()["retry-after"], retry_after);
+    let body = resp.json();
+    assert_eq!(body["status"], 503, "{body}");
+    assert!(
+        body["type"]
+            .as_str()
+            .is_some_and(|t| t.contains("service_unavailable")),
+        "{body}"
+    );
+}
+
+/// Consecutive upstream 503s open the circuit: the next request fails fast
+/// with 503 and `Retry-After` without reaching the upstream. After the
+/// timeout one probe goes through; its success closes the circuit, and a
+/// single failure no longer opens it.
+#[tokio::test]
+async fn circuit_breaker_opens_then_a_probe_closes_it() {
+    let h = AppHarness::builder().build().await;
+    let upstream = circuit_breaker_upstream(&h, "cb-open", 1).await;
+    assert_eq!(
+        upstream["circuit_breaker"],
+        json!({
+            "sharing": "private",
+            "enabled": true,
+            "failure_threshold": 2,
+            "timeout_seconds": 1,
+            "success_threshold": 1
+        })
+    );
+    let get = |code: u16| {
+        h.api_v1()
+            .proxy_get("cb-open", &format!("status/{code}"))
+            .send()
+    };
+
+    // A success in between resets the count.
+    assert_from_upstream(&get(503).await, 503);
+    get(200).await.assert_status(200);
+    assert_from_upstream(&get(502).await, 502);
+    assert_from_upstream(&get(504).await, 504);
+    assert_circuit_open(&get(200).await, "1");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    get(200).await.assert_status(200);
+    assert_from_upstream(&get(503).await, 503);
+    get(200).await.assert_status(200);
+}
+
+/// A failed probe opens the circuit again for another timeout.
+#[tokio::test]
+async fn circuit_breaker_failed_probe_reopens() {
+    let h = AppHarness::builder().build().await;
+    circuit_breaker_upstream(&h, "cb-reopen", 1).await;
+    let get = |code: u16| {
+        h.api_v1()
+            .proxy_get("cb-reopen", &format!("status/{code}"))
+            .send()
+    };
+    assert_from_upstream(&get(503).await, 503);
+    assert_from_upstream(&get(503).await, 503);
+    assert_circuit_open(&get(200).await, "1");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_from_upstream(&get(503).await, 503);
+    assert_circuit_open(&get(200).await, "1");
+}
+
+/// A write that changes the breaker or only the endpoints resets it at
+/// once; an unchanged write does not. Nothing here relies on the Control
+/// Plane dropping the breaker: the Data Plane rebuilds it on the next
+/// request, as another replica, which saw no write, does.
+#[tokio::test]
+async fn circuit_breaker_resets_on_config_or_endpoint_change() {
+    let h = AppHarness::builder().build().await;
+    let upstream = circuit_breaker_upstream(&h, "cb-reset", 60).await;
+    let id = upstream["id"].as_str().unwrap().to_owned();
+    let other = MockUpstream::start().await;
+    let get = |code: u16| {
+        h.api_v1()
+            .proxy_get("cb-reset", &format!("status/{code}"))
+            .send()
+    };
+    let put = |port: u16, failure_threshold: u32| {
+        h.api_v1()
+            .put_upstream(&id)
+            .with_body(json!({
+                "server": {
+                    "endpoints": [{"host": "127.0.0.1", "port": port, "scheme": "http"}]
+                },
+                "protocol": HTTP_PROTOCOL_ID,
+                "alias": "cb-reset",
+                "tags": [],
+                "enabled": true,
+                "circuit_breaker": {
+                    "failure_threshold": failure_threshold,
+                    "timeout_seconds": 60,
+                    "success_threshold": 1
+                }
+            }))
+            .expect_status(200)
+    };
+    let open = async || {
+        assert_from_upstream(&get(503).await, 503);
+        assert_from_upstream(&get(503).await, 503);
+        assert_circuit_open(&get(200).await, "60");
+    };
+
+    open().await;
+    put(h.mock_port(), 2).await;
+    assert_circuit_open(&get(200).await, "60");
+
+    // Same breaker, another endpoint.
+    put(other.addr().port(), 2).await;
+    get(200).await.assert_status(200);
+
+    open().await;
+    let updated = put(other.addr().port(), 3).await.json();
+    assert_eq!(updated["circuit_breaker"]["failure_threshold"], 3);
+    get(200).await.assert_status(200);
+}
+
+/// An omitted field takes the ADR-0005 default.
+#[tokio::test]
+async fn circuit_breaker_defaults() {
+    let h = AppHarness::builder().build().await;
+    let upstream = breaker_upstream_at(
+        &h,
+        Some("cb-defaults"),
+        json!({"host": "127.0.0.1", "port": h.mock_port(), "scheme": "http"}),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        upstream["circuit_breaker"],
+        json!({
+            "sharing": "private",
+            "enabled": true,
+            "failure_threshold": 5,
+            "timeout_seconds": 30,
+            "success_threshold": 3
+        })
+    );
+}
+
+/// A misspelled field is refused like any other body that does not
+/// deserialize (422), and a value above its maximum is a 400: not a silent
+/// default or a breaker that stays open for months.
+#[tokio::test]
+async fn circuit_breaker_rejects_unknown_fields_and_values_too_large() {
+    let h = AppHarness::builder().build().await;
+    let post = |circuit_breaker: serde_json::Value| {
+        h.api_v1().post_upstream().with_body(json!({
+            "server": {
+                "endpoints": [{"host": "127.0.0.1", "port": h.mock_port(), "scheme": "http"}]
+            },
+            "protocol": HTTP_PROTOCOL_ID,
+            "circuit_breaker": circuit_breaker
+        }))
+    };
+    post(json!({"failure_treshold": 1}))
+        .expect_status(422)
+        .await;
+    for (circuit_breaker, detail) in [
+        (
+            json!({"failure_threshold": 1001}),
+            "circuit_breaker.failure_threshold must be at most 1000",
+        ),
+        (
+            json!({"timeout_seconds": 86_401}),
+            "circuit_breaker.timeout_seconds must be at most 86400",
+        ),
+        (
+            json!({"success_threshold": 101}),
+            "circuit_breaker.success_threshold must be at most 100",
+        ),
+    ] {
+        let body = post(circuit_breaker.clone())
+            .expect_status(400)
+            .await
+            .text();
+        assert!(body.contains(detail), "{circuit_breaker}: {body}");
+    }
+}
+
+/// A free local port nothing listens on.
+fn closed_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
+/// An upstream that refuses connections opens the circuit.
+#[tokio::test]
+async fn circuit_breaker_opens_on_refused_connections() {
+    let h = AppHarness::builder().build().await;
+    breaker_upstream_at(
+        &h,
+        Some("cb-refused"),
+        json!({"host": "127.0.0.1", "port": closed_port(), "scheme": "http"}),
+        breaker(60),
+    )
+    .await;
+    // Refused: 502 with the transient hint.
+    let get = || h.api_v1().proxy_get("cb-refused", "status/200").send();
+    assert_gateway_error(&get().await, 502, "5");
+    assert_gateway_error(&get().await, 502, "5");
+    assert_circuit_open(&get().await, "60");
+}
+
+/// A host that does not resolve opens the circuit.
+#[tokio::test]
+async fn circuit_breaker_opens_on_dns_failures() {
+    let h = AppHarness::builder().build().await;
+    breaker_upstream_at(
+        &h,
+        None,
+        json!({"host": "oagw-cb-test.invalid", "port": 80, "scheme": "http"}),
+        breaker(60),
+    )
+    .await;
+    // Link unavailable: 503 with the link hint.
+    let get = || {
+        h.api_v1()
+            .proxy_get("oagw-cb-test.invalid", "status/200")
+            .send()
+    };
+    assert_gateway_error(&get().await, 503, "10");
+    assert_gateway_error(&get().await, 503, "10");
+    assert_circuit_open(&get().await, "60");
+}
+
+/// The SSRF policy refusing the upstream's addresses is the gateway's
+/// decision, not an upstream failure: the circuit stays closed.
+#[tokio::test]
+async fn circuit_breaker_ignores_ssrf_refusals() {
+    let h = AppHarness::builder()
+        .with_upstream_ssrf_policy()
+        .build()
+        .await;
+    let upstream = breaker_upstream_at(
+        &h,
+        None,
+        json!({"host": "localhost", "port": h.mock_port(), "scheme": "http"}),
+        json!({"failure_threshold": 1, "timeout_seconds": 60, "success_threshold": 1}),
+    )
+    .await;
+    let alias = upstream["alias"].as_str().unwrap();
+    for _ in 0..3 {
+        let resp = h.api_v1().proxy_get(alias, "status/200").send().await;
+        assert_gateway_error(&resp, 503, "10");
+    }
+}
+
+/// A client that trickles its body until the deadline is not an upstream
+/// failure: the circuit stays closed for everyone else.
+#[tokio::test]
+async fn circuit_breaker_ignores_a_slow_upload() {
+    use futures_util::StreamExt as _;
+    let h = AppHarness::builder()
+        .with_request_timeout(std::time::Duration::from_millis(300))
+        .build()
+        .await;
+    let ctx = h.security_context().clone();
+    let upstream = breaker_upstream_at(
+        &h,
+        Some("cb-slow-upload"),
+        json!({"host": "127.0.0.1", "port": h.mock_port(), "scheme": "http"}),
+        json!({"failure_threshold": 1, "timeout_seconds": 60, "success_threshold": 1}),
+    )
+    .await;
+    h.api_v1()
+        .post_route()
+        .with_body(json!({
+            "upstream_id": upstream["id"],
+            "match": {"http": {"methods": ["POST"], "path": "/echo"}}
+        }))
+        .expect_status(201)
+        .await;
+    for _ in 0..2 {
+        // One chunk, then nothing until the deadline.
+        let chunk: Result<bytes::Bytes, oagw_sdk::body::BoxError> =
+            Ok(bytes::Bytes::from_static(b"part"));
+        let stream: oagw_sdk::body::BodyStream =
+            Box::pin(futures_util::stream::iter([chunk]).chain(futures_util::stream::pending()));
+        let req = http::Request::builder()
+            .method(Method::POST)
+            .uri("/cb-slow-upload/echo")
+            .header(http::header::CONTENT_TYPE, "application/octet-stream")
+            .body(Body::Stream(stream))
+            .unwrap();
+        h.facade()
+            .proxy_request(ctx.clone(), req)
+            .await
+            .expect_err("the upload never ends");
+    }
+    h.api_v1()
+        .proxy_get("cb-slow-upload", "status/200")
+        .send()
+        .await
+        .assert_status(200);
+}
+
+/// Reading a REST client's body is the gateway's step, not the upstream's:
+/// an upload that has not finished does not hold the half-open circuit's
+/// probe slot, so another caller's request is the probe and closes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn circuit_breaker_probe_is_not_held_by_an_unfinished_rest_upload() {
+    use futures_util::StreamExt as _;
+    let h = AppHarness::builder()
+        .with_request_timeout(std::time::Duration::from_secs(5))
+        .build()
+        .await;
+    let upstream = breaker_upstream_at(
+        &h,
+        Some("cb-upload-probe"),
+        json!({"host": "127.0.0.1", "port": h.mock_port(), "scheme": "http"}),
+        json!({"failure_threshold": 1, "timeout_seconds": 1, "success_threshold": 1}),
+    )
+    .await;
+    h.api_v1()
+        .post_route()
+        .with_body(json!({
+            "upstream_id": upstream["id"],
+            "match": {"http": {"methods": ["POST"], "path": "/echo"}}
+        }))
+        .expect_status(201)
+        .await;
+    let get = |code: u16| {
+        h.api_v1()
+            .proxy_get("cb-upload-probe", &format!("status/{code}"))
+            .send()
+    };
+    assert_from_upstream(&get(503).await, 503);
+    assert_circuit_open(&get(200).await, "1");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    // A REST upload declaring 10 bytes sends 1 and holds the rest.
+    let (addr, server) = start_oagw_server(&h).await;
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let (hold, held) = tokio::sync::oneshot::channel::<()>();
+    let first = futures_util::stream::iter([Ok::<_, std::io::Error>(hyper::body::Frame::data(
+        bytes::Bytes::from_static(b"u"),
+    ))]);
+    let rest = futures_util::stream::once(async move {
+        let _ = held.await;
+        Err(std::io::Error::other("client gave up"))
+    });
+    let req = http::Request::post("/oagw/v1/proxy/cb-upload-probe/echo")
+        .header(http::header::HOST, addr.to_string())
+        .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        .header(http::header::CONTENT_LENGTH, 10)
+        .body(http_body_util::StreamBody::new(first.chain(rest)))
+        .unwrap();
+    let upload = tokio::spawn(async move { sender.send_request(req).await });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+    // Another caller while the upload is open: the probe, answered 200.
+    let resp = get(200).await;
+    drop(hold);
+    let _ = upload.await;
+    server.abort();
+    resp.assert_status(200);
+}
+
+/// The same for an SDK caller's stream that has not ended: it is read whole
+/// before the permit while the circuit is not closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn circuit_breaker_probe_is_not_held_by_an_unfinished_sdk_stream() {
+    use futures_util::StreamExt as _;
+    let h = AppHarness::builder()
+        .with_request_timeout(std::time::Duration::from_secs(2))
+        .build()
+        .await;
+    let ctx = h.security_context().clone();
+    let upstream = breaker_upstream_at(
+        &h,
+        Some("cb-stream-probe"),
+        json!({"host": "127.0.0.1", "port": h.mock_port(), "scheme": "http"}),
+        json!({"failure_threshold": 1, "timeout_seconds": 1, "success_threshold": 1}),
+    )
+    .await;
+    h.api_v1()
+        .post_route()
+        .with_body(json!({
+            "upstream_id": upstream["id"],
+            "match": {"http": {"methods": ["POST"], "path": "/echo"}}
+        }))
+        .expect_status(201)
+        .await;
+    let get = |code: u16| {
+        h.api_v1()
+            .proxy_get("cb-stream-probe", &format!("status/{code}"))
+            .send()
+    };
+    assert_from_upstream(&get(503).await, 503);
+    assert_circuit_open(&get(200).await, "1");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+
+    // One chunk, then nothing until the deadline.
+    let chunk: Result<bytes::Bytes, oagw_sdk::body::BoxError> = Ok(bytes::Bytes::from_static(b"u"));
+    let stream: oagw_sdk::body::BodyStream =
+        Box::pin(futures_util::stream::iter([chunk]).chain(futures_util::stream::pending()));
+    let req = http::Request::builder()
+        .method(Method::POST)
+        .uri("/cb-stream-probe/echo")
+        .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        .body(Body::Stream(stream))
+        .unwrap();
+    let (upload, resp) = tokio::join!(h.facade().proxy_request(ctx, req), async {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        get(200).await
+    });
+    upload.expect_err("the stream never ends");
+    resp.assert_status(200);
+}
+
+/// A deadline hit after a late upload counts against the upstream only if
+/// it still had its full budget once the body was in. An upload that ends
+/// at once leaves it that budget, so a silent upstream opens the circuit.
+#[tokio::test]
+async fn circuit_breaker_takes_a_late_upload_off_the_upstream_budget() {
+    use futures_util::StreamExt as _;
+    let h = AppHarness::builder()
+        .with_request_timeout(std::time::Duration::from_millis(300))
+        .build()
+        .await;
+    let ctx = h.security_context().clone();
+    // Reads every request and never answers.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = silent.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = silent.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while matches!(
+                    tokio::io::AsyncReadExt::read(&mut tcp, &mut buf).await,
+                    Ok(n) if n > 0
+                ) {}
+            });
+        }
+    });
+    for (alias, upload_ends_after_ms, circuit_opens) in [
+        ("cb-late-upload", 200, false),
+        ("cb-prompt-upload", 0, true),
+    ] {
+        let upstream = breaker_upstream_at(
+            &h,
+            Some(alias),
+            json!({"host": "127.0.0.1", "port": port, "scheme": "http"}),
+            json!({"failure_threshold": 1, "timeout_seconds": 60, "success_threshold": 1}),
+        )
+        .await;
+        h.api_v1()
+            .post_route()
+            .with_body(json!({
+                "upstream_id": upstream["id"],
+                "match": {"http": {"methods": ["POST"], "path": "/echo"}}
+            }))
+            .expect_status(201)
+            .await;
+        let mut statuses = Vec::new();
+        for _ in 0..2 {
+            let chunk: Result<bytes::Bytes, oagw_sdk::body::BoxError> =
+                Ok(bytes::Bytes::from_static(b"part"));
+            let end = futures_util::stream::once(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(upload_ends_after_ms)).await;
+            })
+            .filter_map(|()| std::future::ready(None));
+            let stream: oagw_sdk::body::BodyStream =
+                Box::pin(futures_util::stream::iter([chunk]).chain(end));
+            let req = http::Request::builder()
+                .method(Method::POST)
+                .uri(format!("/{alias}/echo"))
+                .header(http::header::CONTENT_TYPE, "application/octet-stream")
+                .body(Body::Stream(stream))
+                .unwrap();
+            let err = h
+                .facade()
+                .proxy_request(ctx.clone(), req)
+                .await
+                .expect_err("the upstream never answers");
+            statuses.push(err.status_code());
+        }
+        // 504: the deadline; 503: the open circuit.
+        let expected = if circuit_opens {
+            [504, 503]
+        } else {
+            [504, 504]
+        };
+        assert_eq!(statuses, expected, "{alias}");
+    }
+}
+
+/// A request pinned with `X-OAGW-Target-Host` to one endpoint of several
+/// says nothing about the others: failures on a dead endpoint leave the
+/// circuit closed (an open one would answer every request with its own
+/// 60 s hint).
+#[tokio::test]
+async fn circuit_breaker_ignores_requests_pinned_to_one_endpoint() {
+    let h = AppHarness::builder().build().await;
+    let upstream = h
+        .api_v1()
+        .post_upstream()
+        .with_body(json!({
+            "alias": "cb-pinned",
+            "server": {"endpoints": [
+                {"host": "localhost", "port": h.mock_port(), "scheme": "http"},
+                {"host": "oagw-cb-pinned.invalid", "port": h.mock_port(), "scheme": "http"}
+            ]},
+            "protocol": HTTP_PROTOCOL_ID,
+            "circuit_breaker": {"failure_threshold": 1, "timeout_seconds": 60, "success_threshold": 1}
+        }))
+        .expect_status(201)
+        .await
+        .json();
+    h.api_v1()
+        .post_route()
+        .with_body(json!({
+            "upstream_id": upstream["id"],
+            "match": {"http": {"methods": ["GET"], "path": "/status"}}
+        }))
+        .expect_status(201)
+        .await;
+    let pinned = |host: &'static str| {
+        h.api_v1()
+            .proxy_get("cb-pinned", "status/200")
+            .with_header(
+                http::HeaderName::from_static("x-oagw-target-host"),
+                http::HeaderValue::from_static(host),
+            )
+            .send()
+    };
+    for _ in 0..3 {
+        // Link unavailable, not the open circuit.
+        assert_gateway_error(&pinned("oagw-cb-pinned.invalid").await, 503, "10");
+    }
+}
+
+/// Requests the open circuit rejects take no rate-limit tokens: once a
+/// config change closes it, the whole budget is left.
+#[tokio::test]
+async fn circuit_breaker_rejections_take_no_rate_limit_tokens() {
+    let h = AppHarness::builder().build().await;
+    let body = |failure_threshold: u32| {
+        json!({
+            "server": {
+                "endpoints": [{"host": "127.0.0.1", "port": h.mock_port(), "scheme": "http"}]
+            },
+            "protocol": HTTP_PROTOCOL_ID,
+            "alias": "cb-rate",
+            "tags": [],
+            "enabled": true,
+            "rate_limit": {
+                "algorithm": "token_bucket",
+                "sustained": {"rate": 3, "window": "minute"},
+                "burst": {"capacity": 3},
+                "scope": "tenant",
+                "strategy": "reject"
+            },
+            "circuit_breaker": {
+                "failure_threshold": failure_threshold,
+                "timeout_seconds": 60,
+                "success_threshold": 1
+            }
+        })
+    };
+    let upstream = h
+        .api_v1()
+        .post_upstream()
+        .with_body(body(1))
+        .expect_status(201)
+        .await
+        .json();
+    let id = upstream["id"].as_str().unwrap().to_owned();
+    h.api_v1()
+        .post_route()
+        .with_body(json!({
+            "upstream_id": upstream["id"],
+            "match": {"http": {"methods": ["GET"], "path": "/status"}}
+        }))
+        .expect_status(201)
+        .await;
+    let get = |code: u16| {
+        h.api_v1()
+            .proxy_get("cb-rate", &format!("status/{code}"))
+            .send()
+    };
+
+    assert_from_upstream(&get(503).await, 503);
+    for _ in 0..5 {
+        assert_circuit_open(&get(200).await, "60");
+    }
+    h.api_v1()
+        .put_upstream(&id)
+        .with_body(body(2))
+        .expect_status(200)
+        .await;
+    get(200).await.assert_status(200);
+    get(200).await.assert_status(200);
+    get(200).await.assert_status(429);
+}
+
+/// A WebSocket upgrade request for `path` on `alias`.
+fn ws_upgrade(alias: &str, path: &str) -> http::Request<Body> {
+    http::Request::builder()
+        .method(Method::GET)
+        .uri(format!("/{alias}/{path}"))
+        .header("upgrade", "websocket")
+        .header("connection", "Upgrade")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("sec-websocket-version", "13")
+        .body(Body::Empty)
+        .unwrap()
+}
+
+/// A WebSocket handshake counts like a request: the upstream refusing it
+/// with 503 is a failure, so two of them open the circuit and the next
+/// upgrade fails fast. After the timeout a 101 is a successful probe that
+/// closes the circuit. What happens on an open tunnel is not counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn circuit_breaker_counts_websocket_handshakes() {
+    let h = AppHarness::builder().build().await;
+    let ctx = h.security_context().clone();
+    circuit_breaker_upstream(&h, "cb-ws", 1).await;
+    let refused = || ws_upgrade("cb-ws", "status/503");
+    let echo = || ws_upgrade("cb-ws", "ws/echo");
+    // The refused handshake is the upstream's own 503; the open circuit a
+    // gateway 503 with the breaker's hint.
+    let retry_after = |err: CanonicalError| {
+        let status = err.http_status_override();
+        match err {
+            CanonicalError::ServiceUnavailable { ctx, .. } => (status, ctx.retry_after_seconds),
+            other => panic!("expected ServiceUnavailable, got {other:?}"),
+        }
+    };
+    let proxy = |req| h.facade().proxy_request(ctx.clone(), req);
+    let upstream_503 = |resp: http::Response<Body>| {
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            resp.extensions().get::<ErrorSource>(),
+            Some(&ErrorSource::Upstream)
+        );
+    };
+    for _ in 0..2 {
+        upstream_503(proxy(refused()).await.expect("the upstream's own refusal"));
+    }
+    let err = proxy(echo()).await.expect_err("the circuit is open");
+    assert_eq!(retry_after(err), (None, Some(1)));
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let tunnel = proxy(echo()).await.expect("the probe switches protocols");
+    assert_eq!(tunnel.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+    // Closed: one refusal does not open it, and a tunnel cut off after it
+    // does not count as the second failure.
+    upstream_503(proxy(refused()).await.expect("the upstream's own refusal"));
+    drop(tunnel);
+    let tunnel = proxy(echo()).await.expect("the circuit is closed");
+    assert_eq!(tunnel.status(), StatusCode::SWITCHING_PROTOCOLS);
+}
+
+// ---------------------------------------------------------------------------
+// Early upstream responses to streamed uploads (#4981)
+// ---------------------------------------------------------------------------
+
+/// An upstream that answers `413` once it has the request head and at least
+/// `read_first` body bytes, reads no further, and closes the connection soon
+/// after. Reports the head it got.
+///
+/// A test with a client socket passes all that its client sends: the gateway
+/// closes the connection after an early answer, and a client that is mid-write
+/// then may see a broken pipe instead of the answer.
+async fn start_upstream_refusing_uploads(
+    read_first: usize,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (heads, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            let heads = heads.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                let body_start = loop {
+                    if let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                    match tcp.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => head.extend_from_slice(&buf[..n]),
+                    }
+                };
+                let mut body_read = head.len() - body_start;
+                head.truncate(body_start);
+                let _ = heads.send(String::from_utf8_lossy(&head).into_owned());
+                while body_read < read_first {
+                    match tcp.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => body_read += n,
+                    }
+                }
+                let _ = tcp
+                    .write_all(
+                        b"HTTP/1.1 413 Payload Too Large\r\ncontent-type: text/plain\r\n\
+                          content-length: 8\r\nconnection: close\r\n\r\ntoo big!",
+                    )
+                    .await;
+                // A lingering close, as servers do: closing with upload bytes
+                // unread would reset the connection and could destroy the
+                // answer in the gateway's receive buffer.
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let _ = tcp.shutdown().await;
+            });
+        }
+    });
+    (addr, rx)
+}
+
+/// An upstream on `addr` with a `POST` route on `/v1/upload`.
+async fn setup_raw_upload_route(h: &AppHarness, alias: &str, addr: std::net::SocketAddr) {
+    let ctx = h.security_context().clone();
+    let upstream = h
+        .facade()
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(
+                Server {
+                    endpoints: vec![Endpoint {
+                        scheme: Scheme::Http,
+                        host: "127.0.0.1".into(),
+                        port: addr.port(),
+                    }],
+                },
+                HTTP_PROTOCOL_ID,
+            )
+            .alias(alias)
+            .build(),
+        )
+        .await
+        .unwrap();
+    h.facade()
+        .create_route(
+            ctx,
+            CreateRouteRequest::builder(
+                upstream.id,
+                MatchRules {
+                    http: Some(HttpMatch {
+                        methods: vec![HttpMethod::Post],
+                        path: "/v1/upload".into(),
+                        query_allowlist: vec![],
+                        path_suffix_mode: PathSuffixMode::Disabled,
+                    }),
+                    grpc: None,
+                },
+            )
+            .build(),
+        )
+        .await
+        .unwrap();
+}
+
+/// The declared length of the upload.
+const EARLY_UPLOAD_LEN: usize = 8 * 1024 * 1024;
+
+/// How much of the upload the client sends before it goes quiet.
+const EARLY_UPLOAD_SENT: usize = 1024 * 1024;
+
+/// A body of `EARLY_UPLOAD_LEN` declared bytes: one chunk of
+/// `EARLY_UPLOAD_SENT`, then nothing until the sender of `hold` is dropped.
+/// The upstream must answer before it ends.
+fn held_open_upload(
+    hold: tokio::sync::oneshot::Receiver<()>,
+) -> impl futures_util::Stream<Item = Result<bytes::Bytes, std::io::Error>> + Send + 'static {
+    use futures_util::StreamExt as _;
+    let first = futures_util::stream::iter([Ok(bytes::Bytes::from(vec![b'u'; EARLY_UPLOAD_SENT]))]);
+    let rest = futures_util::stream::once(async move {
+        let _ = hold.await;
+        Err(std::io::Error::other("client gave up"))
+    });
+    first.chain(rest)
+}
+
+/// REST: the upstream answers 413 before a large upload ends and closes.
+/// The client gets the upstream's 413 while its upload is still open, not a
+/// gateway error, and the upstream got the client's `Content-Length`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_rest_early_upstream_response_to_an_upload_is_relayed() {
+    let (upstream_addr, mut heads) = start_upstream_refusing_uploads(EARLY_UPLOAD_SENT).await;
+    let h = AppHarness::builder().build().await;
+    setup_raw_upload_route(&h, "early-413-rest", upstream_addr).await;
+    let (addr, server) = start_oagw_server(&h).await;
+
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let (hold, held) = tokio::sync::oneshot::channel::<()>();
+    let body = http_body_util::StreamBody::new(futures_util::TryStreamExt::map_ok(
+        held_open_upload(held),
+        hyper::body::Frame::data,
+    ));
+    let req = http::Request::post("/oagw/v1/proxy/early-413-rest/v1/upload")
+        .header(http::header::HOST, addr.to_string())
+        .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        .header(http::header::CONTENT_LENGTH, EARLY_UPLOAD_LEN)
+        .body(body)
+        .unwrap();
+    let mut resp =
+        tokio::time::timeout(std::time::Duration::from_secs(10), sender.send_request(req))
+            .await
+            .expect("the upstream's answer must arrive while the upload is open")
+            .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        resp.headers()
+            .get("x-oagw-error-source")
+            .and_then(|v| v.to_str().ok()),
+        Some(ErrorSource::Upstream.as_str())
+    );
+    let (data, _) = read_http_body(resp.body_mut()).await;
+    assert_eq!(data, b"too big!");
+
+    let head = heads.recv().await.unwrap().to_ascii_lowercase();
+    assert!(
+        head.contains(&format!("content-length: {EARLY_UPLOAD_LEN}")),
+        "{head}"
+    );
+    assert!(!head.contains("transfer-encoding"), "{head}");
+    drop(hold);
+    server.abort();
+}
+
+/// SDK: the same early 413 reaches an in-process caller whose stream is
+/// still open, from an upstream that reads none of the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_sdk_early_upstream_response_to_an_upload_is_relayed() {
+    use futures_util::TryStreamExt as _;
+
+    let (upstream_addr, mut heads) = start_upstream_refusing_uploads(0).await;
+    let h = AppHarness::builder().build().await;
+    setup_raw_upload_route(&h, "early-413-sdk", upstream_addr).await;
+
+    let (hold, held) = tokio::sync::oneshot::channel::<()>();
+    let stream = held_open_upload(held).map_err(|e| -> oagw_sdk::body::BoxError { Box::new(e) });
+    let req = http::Request::post("/early-413-sdk/v1/upload")
+        .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        .header(http::header::CONTENT_LENGTH, EARLY_UPLOAD_LEN)
+        .body(Body::Stream(Box::pin(stream)))
+        .unwrap();
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        h.facade().proxy_request(h.security_context().clone(), req),
+    )
+    .await
+    .expect("the upstream's answer must arrive while the upload is open")
+    .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        resp.into_body().into_bytes().await.unwrap(),
+        bytes::Bytes::from_static(b"too big!")
+    );
+    let head = heads.recv().await.unwrap().to_ascii_lowercase();
+    assert!(
+        head.contains(&format!("content-length: {EARLY_UPLOAD_LEN}")),
+        "{head}"
+    );
+    drop(hold);
+}
+
+// ---------------------------------------------------------------------------
+// Early upstream responses to a REST client that is still writing
+// ---------------------------------------------------------------------------
+
+/// A client socket that sends at most 64 KiB per write, 50 ms apart.
+struct SlowWrites {
+    tcp: tokio::net::TcpStream,
+    pause: std::pin::Pin<Box<tokio::time::Sleep>>,
+}
+
+impl SlowWrites {
+    const CHUNK: usize = 64 * 1024;
+    const PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
+
+    fn new(tcp: tokio::net::TcpStream) -> Self {
+        Self {
+            tcp,
+            pause: Box::pin(tokio::time::sleep(Self::PAUSE)),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for SlowWrites {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.tcp).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for SlowWrites {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::future::Future as _;
+        std::task::ready!(self.pause.as_mut().poll(cx));
+        let len = buf.len().min(Self::CHUNK);
+        let written =
+            std::task::ready!(std::pin::Pin::new(&mut self.tcp).poll_write(cx, &buf[..len]));
+        self.pause
+            .as_mut()
+            .reset(tokio::time::Instant::now() + Self::PAUSE);
+        std::task::Poll::Ready(written)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.tcp).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.tcp).poll_shutdown(cx)
+    }
+}
+
+/// REST: the upstream answers 413 to the request head while the client
+/// still writes its upload, slowly. The client gets the answer, not a
+/// broken pipe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_rest_early_upstream_response_reaches_a_client_still_writing() {
+    let (upstream_addr, _heads) = start_upstream_refusing_uploads(0).await;
+    let h = AppHarness::builder().build().await;
+    setup_raw_upload_route(&h, "early-413-slow", upstream_addr).await;
+    let (addr, server) = start_oagw_server(&h).await;
+
+    let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(SlowWrites::new(tcp)))
+            .await
+            .unwrap();
+    let conn = tokio::spawn(conn);
+    let req = http::Request::post("/oagw/v1/proxy/early-413-slow/v1/upload")
+        .header(http::header::HOST, addr.to_string())
+        .header(http::header::CONTENT_TYPE, "application/octet-stream")
+        .body(http_body_util::Full::new(bytes::Bytes::from(vec![
+            b'u';
+            1024 * 1024
+        ])))
+        .unwrap();
+    let mut resp =
+        tokio::time::timeout(std::time::Duration::from_secs(10), sender.send_request(req))
+            .await
+            .expect("the upstream's answer must arrive")
+            .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let (data, end) = read_http_body(resp.body_mut()).await;
+    assert_eq!(data, b"too big!");
+    end.unwrap();
+    // The rest of the upload is taken too: no write fails.
+    drop(sender);
+    tokio::time::timeout(std::time::Duration::from_secs(10), conn)
+        .await
+        .expect("the client connection must end")
+        .unwrap()
+        .unwrap();
+    server.abort();
+}
+
+/// REST: a client that writes its whole upload before it reads anything
+/// gets the early answer, and its connection serves a next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_rest_early_upstream_response_reaches_a_client_that_reads_last() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (upstream_addr, _heads) = start_upstream_refusing_uploads(0).await;
+    let h = AppHarness::builder().build().await;
+    setup_raw_upload_route(&h, "early-413-last", upstream_addr).await;
+    let (addr, server) = start_oagw_server(&h).await;
+
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /oagw/v1/proxy/early-413-last/v1/upload HTTP/1.1\r\nhost: {addr}\r\n\
+         content-type: application/octet-stream\r\ncontent-length: {EARLY_UPLOAD_LEN}\r\n\r\n"
+    );
+    let chunk = vec![b'u'; 64 * 1024];
+    for _ in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tcp.write_all(head.as_bytes()).await.unwrap();
+            for _ in 0..EARLY_UPLOAD_LEN / chunk.len() {
+                tcp.write_all(&chunk).await.unwrap();
+            }
+            let resp = read_http_response_headers(&mut tcp).await;
+            assert!(resp.starts_with("HTTP/1.1 413"), "{resp}");
+            assert!(
+                resp.to_ascii_lowercase().contains("content-length: 8"),
+                "{resp}"
+            );
+            let mut body = [0u8; 8];
+            tcp.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, b"too big!");
+        })
+        .await
+        .expect("the upload must be taken and answered");
+    }
+    server.abort();
+}
+
+/// Send an upload's head and first 64 KiB over a raw socket and read the
+/// upstream's early 413. The rest of the upload is left to the caller.
+async fn start_refused_upload(
+    addr: std::net::SocketAddr,
+    alias: &str,
+    framing: &str,
+    first: &[u8],
+) -> tokio::net::TcpStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /oagw/v1/proxy/{alias}/v1/upload HTTP/1.1\r\nhost: {addr}\r\n\
+         content-type: application/octet-stream\r\n{framing}\r\n\r\n"
+    );
+    tcp.write_all(head.as_bytes()).await.unwrap();
+    tcp.write_all(first).await.unwrap();
+    let resp = read_http_response_headers(&mut tcp).await;
+    assert!(resp.starts_with("HTTP/1.1 413"), "{resp}");
+    let mut body = [0u8; 8];
+    tcp.read_exact(&mut body).await.unwrap();
+    assert_eq!(&body, b"too big!");
+    tcp
+}
+
+/// REST: after an early answer the client's connection stays open for the
+/// rest of the upload, but not past the gateway's stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_rest_unfinished_upload_is_let_go_when_the_gateway_stops() {
+    use tokio::io::AsyncReadExt;
+
+    let (upstream_addr, _heads) = start_upstream_refusing_uploads(0).await;
+    let h = AppHarness::builder().build().await;
+    setup_raw_upload_route(&h, "early-413-stop", upstream_addr).await;
+    let (addr, server) = start_oagw_server(&h).await;
+    let mut tcp = start_refused_upload(
+        addr,
+        "early-413-stop",
+        &format!("content-length: {EARLY_UPLOAD_LEN}"),
+        &[b'u'; 64 * 1024],
+    )
+    .await;
+
+    let mut byte = [0u8; 1];
+    let open =
+        tokio::time::timeout(std::time::Duration::from_millis(300), tcp.read(&mut byte)).await;
+    assert!(open.is_err(), "closed with the upload open: {open:?}");
+
+    h.end_streams();
+    // Well under the 5 s a silent client is given otherwise.
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(3), tcp.read(&mut byte))
+        .await
+        .expect("the stop must let the connection go");
+    assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+    server.abort();
+}
+
+/// REST: a client that keeps sending after an early answer is cut at the
+/// body limit; it cannot feed the gateway forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proxy_rest_endless_upload_is_cut_after_an_early_answer() {
+    use tokio::io::AsyncWriteExt;
+
+    let (upstream_addr, _heads) = start_upstream_refusing_uploads(0).await;
+    let h = AppHarness::builder()
+        .with_max_body_size(1024 * 1024)
+        .build()
+        .await;
+    setup_raw_upload_route(&h, "early-413-endless", upstream_addr).await;
+    let (addr, server) = start_oagw_server(&h).await;
+    let mut chunk = b"10000\r\n".to_vec();
+    chunk.extend_from_slice(&[b'u'; 64 * 1024]);
+    chunk.extend_from_slice(b"\r\n");
+    let mut tcp = start_refused_upload(
+        addr,
+        "early-413-endless",
+        "transfer-encoding: chunked",
+        &chunk,
+    )
+    .await;
+
+    // The limit plus what the socket buffers hold, with much to spare.
+    let cut = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for _ in 0..1024 {
+            if tcp.write_all(&chunk).await.is_err() {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .expect("the gateway must close the connection");
+    assert!(cut, "64 MiB went into a 1 MiB limit");
+    server.abort();
 }

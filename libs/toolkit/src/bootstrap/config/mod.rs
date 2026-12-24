@@ -53,6 +53,11 @@ pub struct GearConfig {
     pub runtime: Option<GearRuntime>,
     #[serde(default)] // Used by the CLI
     pub metadata: serde_json::Value,
+    /// Settings for the clients the gear builds through wiring
+    /// (`defaults`, `consumes.<dep>`, `provides.<contract>`); read by
+    /// [`crate::clients_config`].
+    #[serde(default)]
+    pub clients: serde_json::Value,
 }
 
 /// Runtime configuration for a gear (local vs out-of-process).
@@ -81,6 +86,11 @@ pub struct ExecutionConfig {
     /// Environment variables to set for the process.
     #[serde(default)]
     pub environment: HashMap<String, String>,
+    /// How a crashed process is restarted (Profile 2); see
+    /// [`RestartPolicy`](crate::backends::RestartPolicy) for the fields and
+    /// their defaults.
+    #[serde(default)]
+    pub restart: crate::backends::RestartPolicy,
 }
 
 /// Gear runtime kind.
@@ -160,6 +170,18 @@ pub struct OopHttpConfig {
     /// slow dependencies. Mirrors the `api-gateway` `healthcheck_timeout_ms`.
     #[serde(default = "default_healthcheck_timeout_ms")]
     pub healthcheck_timeout_ms: u64,
+    /// Limits for request bodies and response creation on published gear routes. On by
+    /// default (16 MiB, 30 s); a partial map fills missing fields from the defaults.
+    ///
+    /// For a slow route, set the deadline on its operation with `.request_timeout(..)` or
+    /// `.no_request_timeout()`; the body cap stays in force. `{enabled: false}` removes the
+    /// global body cap as well as the global deadline; only routes that declare their own
+    /// body limit keep one. `None` here means disabled.
+    #[serde(
+        default = "crate::runtime::request_limits_config::default_value",
+        with = "crate::runtime::request_limits_config"
+    )]
+    pub request_limits: Option<crate::runtime::OopRequestLimits>,
     /// Base URL other services use to reach this instance (registered as the
     /// instance's REST endpoint). Defaults to `http://<listen_addr>` with an
     /// unspecified host (`0.0.0.0`) rewritten to `127.0.0.1`.
@@ -172,6 +194,13 @@ pub struct OopHttpConfig {
     /// Set `true` only for single-host / local-dev.
     #[serde(default)]
     pub allow_loopback_advertise: bool,
+    /// Development only: serve without a tenant authenticator. Non-platform routes
+    /// run with the default tenant `SecurityContext`, as `api-gateway`'s
+    /// `auth_disabled` does; platform routes still need a validated internal token.
+    /// An installed tenant authenticator still wins. Off by default: a worker serving
+    /// tenant operations without an authenticator refuses to start.
+    #[serde(default)]
+    pub auth_disabled: bool,
     /// Platform-plane (`InternalAuthenticator`) configuration. When present it
     /// drives both the *inbound* HTTP validator on the gear's own routes and
     /// the *outbound* credential attached to the gear's `DirectoryService`
@@ -260,6 +289,29 @@ pub struct ServerConfig {
     pub name: String,
     #[serde(default = "default_home_dir")]
     pub home_dir: PathBuf, // will be normalized to absolute path
+    /// Per-gear deadline for context construction + `init()` (seconds); absent
+    /// keeps [`DEFAULT_INIT_DEADLINE`](crate::runtime::DEFAULT_INIT_DEADLINE).
+    #[serde(default)]
+    pub init_deadline_secs: Option<u64>,
+    /// Per-gear graceful-shutdown deadline before hard-stop (seconds); absent
+    /// keeps [`DEFAULT_SHUTDOWN_DEADLINE`](crate::runtime::DEFAULT_SHUTDOWN_DEADLINE).
+    #[serde(default)]
+    pub shutdown_deadline_secs: Option<u64>,
+}
+
+impl ServerConfig {
+    /// Configured per-gear init deadline, if set.
+    #[must_use]
+    pub fn init_deadline(&self) -> Option<std::time::Duration> {
+        self.init_deadline_secs.map(std::time::Duration::from_secs)
+    }
+
+    /// Configured per-gear graceful-shutdown deadline, if set.
+    #[must_use]
+    pub fn shutdown_deadline(&self) -> Option<std::time::Duration> {
+        self.shutdown_deadline_secs
+            .map(std::time::Duration::from_secs)
+    }
 }
 
 fn default_server_name() -> String {
@@ -275,6 +327,8 @@ impl Default for ServerConfig {
         Self {
             name: default_server_name(),
             home_dir: default_home_dir(),
+            init_deadline_secs: None,
+            shutdown_deadline_secs: None,
         }
     }
 }
@@ -307,6 +361,12 @@ pub enum ConsoleFormat {
 
 /// Logging configuration - maps subsystem names to their logging settings.
 /// Key "default" is the catch-all for logs that don't match explicit subsystems.
+///
+/// Every other key is a log target prefix: it covers the target `<key>` and
+/// every `<key>::…` below it. Rust spells crate names with underscores, and a
+/// hyphen in a key also matches an underscore, so `api-gateway` and
+/// `api_gateway` both select the `api_gateway` crate. When both spellings are
+/// present, the underscore one applies to that crate.
 pub type LoggingConfig = HashMap<String, Section>;
 
 /// Per-vendor configuration bag: vendor name → arbitrary JSON/YAML value.
@@ -470,12 +530,25 @@ fn reject_legacy_tracing_key(figment: &figment::Figment) -> Result<()> {
          \x20 tracing.metrics       -> opentelemetry.metrics\n\
          \x20 tracing.exporter      -> opentelemetry.exporter (shared) or \
          opentelemetry.tracing.exporter\n\
-         \x20 tracing.sampler, .propagation, .http, .logs_correlation \
-         -> opentelemetry.tracing.*\n\
+         \x20 tracing.sampler, .logs_correlation -> opentelemetry.tracing.*\n\
+         \x20 tracing.propagation, .http        -> (removed; never read by code)\n\
          \n\
          Environment overrides use the same path, so APP__TRACING__* becomes \
          APP__OPENTELEMETRY__*. See docs/TRACING_SETUP.md."
     );
+}
+
+/// figment quotes the offending value, which in the `database` section may be a
+/// DSN or a password. Errors of other sections are kept as they are.
+fn redact_database_section_error(err: figment::Error) -> anyhow::Error {
+    if err.path.first().is_none_or(|section| section != "database") {
+        return err.into();
+    }
+    let description = toolkit_db::redact_config_error(&err.path, &err.kind.to_string());
+    match err.metadata {
+        Some(metadata) => anyhow::anyhow!("{description} (in {})", metadata.name),
+        None => anyhow::anyhow!(description),
+    }
 }
 
 impl AppConfig {
@@ -507,6 +580,7 @@ impl AppConfig {
 
         let mut config: AppConfig = figment
             .extract()
+            .map_err(redact_database_section_error)
             .with_context(|| "Failed to extract config from figment".to_owned())?;
 
         // Normalize + create home_dir immediately.
@@ -714,14 +788,15 @@ pub fn resolve_password(password: Option<&str>) -> Result<Option<String>> {
 /// Note: `SQLite` DSNs have special formats that dsn crate doesn't recognize, so we skip validation for them.
 ///
 /// # Errors
-/// Returns an error if the DSN is invalid.
+/// Returns an error if the DSN is invalid. The error does not contain the DSN,
+/// which may hold a password.
 pub fn validate_dsn(dsn: &str) -> Result<()> {
     // Skip validation for SQLite DSNs as they use special syntax not recognized by dsn crate
     if dsn.starts_with("sqlite:") {
         return Ok(());
     }
 
-    let _parsed = dsn::parse(dsn).map_err(|e| anyhow::anyhow!("Invalid DSN '{dsn}': {e}"))?;
+    let _parsed = dsn::parse(dsn).context("Invalid DSN")?;
 
     Ok(())
 }
@@ -770,7 +845,7 @@ fn resolve_sqlite_dsn(
             return Ok(format!("sqlite://{normalized_path}"));
         }
         return Err(anyhow::anyhow!(
-            "Invalid @file() syntax in SQLite DSN: {dsn}"
+            "Invalid @file() syntax in SQLite DSN of gear '{gear_name}'"
         ));
     }
 
@@ -923,7 +998,7 @@ fn build_sqlite_dsn(
             );
         }
 
-        validate_dsn(&resolved_dsn)?;
+        validate_dsn(&resolved_dsn).with_context(|| format!("SQLite DSN of gear '{gear_name}'"))?;
         return Ok(resolved_dsn);
     }
 
@@ -1022,7 +1097,8 @@ impl DbConfigBuilder {
             } else {
                 expanded_dsn
             };
-            validate_dsn(&resolved_dsn)?;
+            validate_dsn(&resolved_dsn)
+                .with_context(|| format!("DSN of the server used by gear '{gear_name}'"))?;
             self.dsn = Some(resolved_dsn);
         }
 
@@ -1071,7 +1147,7 @@ impl DbConfigBuilder {
         } else {
             gear_dsn.to_owned()
         };
-        validate_dsn(&resolved_dsn)?;
+        validate_dsn(&resolved_dsn).with_context(|| format!("DSN of gear '{gear_name}'"))?;
         self.dsn = Some(resolved_dsn);
         Ok(())
     }
@@ -1228,20 +1304,6 @@ fn finalize_server_dsn(builder: &DbConfigBuilder, gear_name: &str) -> Result<Str
     }
 }
 
-/// Redacts password from DSN for logging
-fn redact_dsn_for_logging(dsn: &str) -> Result<String> {
-    if dsn.contains('@') {
-        let parsed = Url::parse(dsn)?;
-        let mut log_url = parsed;
-        if log_url.password().is_some() {
-            log_url.set_password(Some("***")).ok();
-        }
-        Ok(log_url.to_string())
-    } else {
-        Ok(dsn.to_owned())
-    }
-}
-
 // ---- OoP Gear Configuration Support ----
 
 /// Environment variable name for passing rendered gear config to `OoP` gears.
@@ -1287,6 +1349,9 @@ pub struct RenderedGearConfig {
     /// Gear-specific config section (passed as-is)
     #[serde(default)]
     pub config: serde_json::Value,
+    /// The gear's `clients` section (passed as-is).
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub clients: serde_json::Value,
     /// Logging configuration from master host.
     /// `OoP` gear will merge this with local --config (local keys override master keys).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1348,9 +1413,9 @@ pub fn render_gear_config_for_oop(
         None
     };
 
-    // Get the gear's config section (excluding database and runtime)
-    let config = parse_gear_config(app, gear_name)
-        .map(|entry| entry.config)
+    // Get the gear's config and clients sections (excluding database and runtime)
+    let (config, clients) = parse_gear_config(app, gear_name)
+        .map(|entry| (entry.config, entry.clients))
         .unwrap_or_default();
 
     // Pass logging config from master host so OoP gears can merge with their local config
@@ -1366,6 +1431,7 @@ pub fn render_gear_config_for_oop(
     Ok(RenderedGearConfig {
         database,
         config,
+        clients,
         logging: Some(logging),
         opentelemetry,
     })
@@ -1382,8 +1448,8 @@ pub fn parse_gear_config(app: &AppConfig, gear_name: &str) -> Result<GearConfig>
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Gear '{gear_name}' not found in config"))?;
 
-    let gear_config: GearConfig = serde_json::from_value(gear_raw)?;
-    Ok(gear_config)
+    toolkit_db::from_value_redacted(gear_raw)
+        .map_err(|e| anyhow::anyhow!("Invalid gear config structure for '{gear_name}': {e}"))
 }
 
 /// Helper to get runtime config for a gear (if present).
@@ -1416,8 +1482,8 @@ pub fn build_final_db_for_gear(
         return Ok(None); // No gear config
     };
 
-    let gear_entry: GearConfig = serde_json::from_value(gear_raw.clone())
-        .with_context(|| format!("Invalid gear config structure for '{gear_name}'"))?;
+    let gear_entry: GearConfig = toolkit_db::from_value_redacted(gear_raw.clone())
+        .map_err(|e| anyhow::anyhow!("Invalid gear config structure for '{gear_name}': {e}"))?;
 
     let Some(gear_db_config) = gear_entry.database else {
         tracing::warn!(
@@ -1462,10 +1528,10 @@ pub fn build_final_db_for_gear(
     };
 
     // Validate final DSN
-    validate_dsn(&result_dsn)?;
+    validate_dsn(&result_dsn).with_context(|| format!("final DSN of gear '{gear_name}'"))?;
 
     // Redact password for logging
-    let log_dsn = redact_dsn_for_logging(&result_dsn)?;
+    let log_dsn = toolkit_db::redact_credentials_in_dsn(Some(&result_dsn));
 
     tracing::info!(
         "Built final DB config for gear '{}': {}",
@@ -1509,6 +1575,24 @@ mod tests {
     /// Helper: platform default subdirectory name.
     fn default_subdir() -> &'static str {
         ".cf-gears"
+    }
+
+    #[test]
+    fn the_clients_section_is_rendered_for_an_oop_gear() {
+        let mut app = AppConfig::default();
+        app.gears.insert(
+            "orders".to_owned(),
+            serde_json::json!({
+                "config": { "k": 1 },
+                "clients": { "consumes": { "billing": { "timeout": "2s" } } },
+            }),
+        );
+        let rendered = render_gear_config_for_oop(&app, "orders", Path::new(".")).unwrap();
+        assert_eq!(rendered.clients["consumes"]["billing"]["timeout"], "2s");
+
+        let json = serde_json::to_string(&rendered).unwrap();
+        let back = RenderedGearConfig::from_json(&json).unwrap();
+        assert_eq!(back.clients, rendered.clients);
     }
 
     #[test]
@@ -2607,6 +2691,8 @@ logging:
         assert!(result.is_err());
         let error_msg = result.unwrap_err().to_string();
         assert!(error_msg.contains("Invalid @file() syntax"));
+        assert!(error_msg.contains("test_gear"), "{error_msg}");
+        assert!(!error_msg.contains("missing_closing_paren"), "{error_msg}");
     }
 
     #[test]
@@ -2881,6 +2967,122 @@ logging:
             redacted,
             "postgres://user:***REDACTED***@localhost:5432/mydb"
         );
+    }
+
+    #[test]
+    fn test_redact_dsn_password_in_query() {
+        let redacted =
+            redact_dsn_password("postgres://localhost/mydb?user=u&password=secretpass").unwrap();
+        assert_eq!(
+            redacted,
+            "postgres://localhost/mydb?user=u&password=***REDACTED***"
+        );
+    }
+
+    #[test]
+    fn test_dsn_errors_do_not_contain_the_password() {
+        let err = validate_dsn("user:secretpass@localhost:5432/mydb").unwrap_err();
+        assert!(!format!("{err:?}").contains("secretpass"), "{err:?}");
+        assert_eq!(
+            redact_dsn_password("user:secretpass@localhost/mydb").unwrap(),
+            "***REDACTED***"
+        );
+    }
+
+    fn app_with_gear_database(database: &serde_json::Value) -> AppConfig {
+        AppConfig {
+            gears: HashMap::from([(
+                "test_gear".to_owned(),
+                serde_json::json!({ "database": database, "config": { "k": "kept" } }),
+            )]),
+            ..Default::default()
+        }
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn test_dsn_in_place_of_the_database_table_is_not_quoted() {
+        let app = app_with_gear_database(&serde_json::json!(
+            "postgres://user:secretpass@localhost/db"
+        ));
+
+        for err in [
+            parse_gear_config(&app, "test_gear").unwrap_err(),
+            build_final_db_for_gear(&app, "test_gear", Path::new("/unused"), true).unwrap_err(),
+        ] {
+            let text = format!("{err:?}");
+            assert!(text.contains("database: invalid type"), "{text}");
+            assert!(!text.contains("secretpass"), "{text}");
+        }
+
+        render_effective_gears_config(&app).unwrap();
+        assert!(logs_contain("Failed to parse gear config"));
+        assert!(!logs_contain("secretpass"));
+    }
+
+    #[tracing_test::traced_test]
+    #[test]
+    fn test_query_password_is_not_logged_or_dumped() {
+        let app = app_with_gear_database(&serde_json::json!({
+            "dsn": "postgres://localhost/mydb?user=u&password=secretpass"
+        }));
+
+        let dump = render_effective_gears_config(&app).unwrap().to_string();
+        assert!(dump.contains("password=***REDACTED***"), "{dump}");
+        assert!(!dump.contains("secretpass"), "{dump}");
+        assert!(logs_contain("Built final DB config"));
+        assert!(!logs_contain("secretpass"));
+    }
+
+    #[test]
+    fn test_dump_keeps_the_section_of_a_dsn_it_cannot_redact() {
+        let app = app_with_gear_database(&serde_json::json!({
+            "dsn": "postgres://user:12/secretpass@localhost/mydb",
+            "pool": { "max_conns": 7 }
+        }));
+
+        let dump = render_effective_gears_config(&app).unwrap();
+        let gear = &dump["test_gear"];
+        assert_eq!(gear["database"]["dsn"], "***REDACTED***", "{dump}");
+        assert_eq!(gear["database"]["pool"]["max_conns"], 7, "{dump}");
+        assert_eq!(gear["config"]["k"], "kept", "{dump}");
+        assert!(!dump.to_string().contains("secretpass"), "{dump}");
+    }
+
+    #[test]
+    fn test_invalid_dsn_error_names_the_gear() {
+        let app = app_with_gear_database(&serde_json::json!({
+            "dsn": "user:secretpass@localhost:5432/mydb"
+        }));
+        let err =
+            build_final_db_for_gear(&app, "test_gear", Path::new("/unused"), true).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("DSN of gear 'test_gear': Invalid DSN: "),
+            "{text}"
+        );
+        assert!(!text.contains("secretpass"), "{text}");
+    }
+
+    #[test]
+    fn test_load_error_in_database_section_does_not_quote_the_value() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        for (yaml, expected) in [
+            (
+                "database:\n  servers:\n    main: postgres://user:secretpass@localhost/db\n",
+                "database.servers.main: invalid type",
+            ),
+            (
+                "database: postgres://user:secretpass@localhost/db\n",
+                "database: invalid type",
+            ),
+        ] {
+            fs::write(&path, yaml).unwrap();
+            let text = format!("{:?}", AppConfig::load_layered(&path).unwrap_err());
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("secretpass"), "{text}");
+        }
     }
 
     #[test]

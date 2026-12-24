@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-toolkit-macros"
-version = "0.6.6"
+version = "0.8.1"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -24,4 +24,4 @@ proc-macro2 = { workspace = true }
 quote = { workspace = true }
 syn = { workspace = true }
 heck = { workspace = true }
-strsim = { workspace = true }
+toolkit-macro-model = { workspace = true }

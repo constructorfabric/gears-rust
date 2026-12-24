@@ -192,7 +192,7 @@ A full local mirror that synchronizes incrementally with GitHub, serves a GitHub
 
 ### 4.1 In Scope
 
-- Full synchronization of all supported GitHub entity types: repository metadata, branches, tags, releases, milestones, labels, issues, issue comments, issue events, issue timeline, issue reactions, pull requests, PR reviews, PR review comments, PR issue comments, PR commits, PR files, PR diff/patch, PR merge status, commits, commit comments, commit statuses, check runs, check suites, workflow runs, workflow jobs, deployments, deployment statuses, project/card references (where API access allows), and security/dependabot/code-scanning alerts (when token scopes allow)
+- Full synchronization of all supported GitHub entity types: repository metadata, branches, tags, releases, milestones, labels, issues, issue comments, issue events, issue timeline, issue reactions, pull requests, PR reviews, PR review comments, PR issue comments, PR commits, PR files, PR diff/patch, PR merge status, commits, commit comments, commit statuses, check runs, check suites, workflow runs, workflow jobs, workflow artifacts, deployments, deployment statuses, project/card references (where API access allows), and security/dependabot/code-scanning alerts (when token scopes allow)
 - Derived contributors / people index from embedded user objects (no additional API calls)
 - Detection of `pull_request` field on issues and automatic PR-specific refinement
 - GitHub-compatible REST API surface mirroring GitHub's native REST API v3
@@ -254,10 +254,21 @@ so the unchecked boxes below read as "not yet", not "abandoned".
   (repositories the pool runs at once) and `max_concurrent_tasks` (tasks inside one
   repository's run)
 
+**Delivered by the Constructor Studio read increment**
+([gears-rust#5573](https://github.com/constructorfabric/gears-rust/pull/5573)):
+
+- Two more entity families, workflows and artifacts (`gm_workflows`, `gm_artifacts`,
+  migration `m0002_artifacts`), synced with the workflow runs
+- Four more GitHub-compatible endpoints: repository-wide issue comments
+  (`/repos/{owner}/{repo}/issues/comments`), workflows (`/actions/workflows`), runs of
+  one workflow by id or file name (`/actions/workflows/{workflow_id}/runs`), and
+  artifacts (`/actions/artifacts`)
+
 **Deferred to tracked follow-ups**:
 
-- A GitHub token per tenant and token pools (`cpt-cf-github-mirror-fr-token-pool`):
-  not yet scheduled
+- Token pools (`cpt-cf-github-mirror-fr-token-pool`): not yet scheduled. A sync can
+  already name its own credential, and the repository stays bound to it
+  ([gears-rust#5970](https://github.com/constructorfabric/gears-rust/issues/5970))
 - Write-back operations, Python bindings, state-change events: later
   increments of this PRD, not yet scheduled
 - Annotated-tag metadata: tags are mirrored as list-tags returns them (`name` plus
@@ -299,10 +310,10 @@ so the unchecked boxes below read as "not yet", not "abandoned".
   Mirrored data is treated as shared within the tenant that configured the sync.
 - *`target_url`/`details_url` pass through verbatim.* The mirror is a faithful
   replica; redacting or allow-listing CI/status URLs is a consumer-side concern.
-- *One gear-wide `github_token` is an interim shortcut.* Until
-  [gears-rust#4534](https://github.com/constructorfabric/gears-rust/issues/4534)
-  lands, every tenant's sync authenticates to GitHub with the same credential; the
-  README documents the operational caveat.
+- *The gear has no token of its own.* A sync names a tenant's own credential, and the
+  repository is then bound to that one; a sync that names no credential, of a
+  repository no credential is bound to, reads GitHub without a token
+  ([gears-rust#5970](https://github.com/constructorfabric/gears-rust/issues/5970)).
 - *The health endpoint is runtime infrastructure.* `/github-mirror/v1/health` reports
   gear liveness/version/configuration and sits outside this PRD's requirement
   tracking, like every other gear's health probe.
@@ -561,6 +572,7 @@ The following endpoint families **MUST** be supported (reading from the local no
 - `/repos/{owner}/{repo}` — repository metadata
 - `/repos/{owner}/{repo}/issues` and `/repos/{owner}/{repo}/issues/{number}` — issues
 - `/repos/{owner}/{repo}/issues/{number}/comments` — issue comments
+- `/repos/{owner}/{repo}/issues/comments` — issue and PR comments of the whole repository
 - `/repos/{owner}/{repo}/issues/{number}/events` — issue events
 - `/repos/{owner}/{repo}/issues/{number}/timeline` — issue timeline
 - `/repos/{owner}/{repo}/issues/{number}/reactions` — issue reactions
@@ -580,6 +592,9 @@ The following endpoint families **MUST** be supported (reading from the local no
 - `/repos/{owner}/{repo}/labels` — labels
 - `/repos/{owner}/{repo}/actions/runs` — workflow runs
 - `/repos/{owner}/{repo}/actions/runs/{run_id}/jobs` — workflow jobs
+- `/repos/{owner}/{repo}/actions/workflows` — workflows
+- `/repos/{owner}/{repo}/actions/workflows/{workflow_id}/runs` — workflow runs of one workflow, by id or file name
+- `/repos/{owner}/{repo}/actions/artifacts` — workflow artifacts
 - `/repos/{owner}/{repo}/deployments` — deployments
 - `/repos/{owner}/{repo}/contributors` — derived contributors
 

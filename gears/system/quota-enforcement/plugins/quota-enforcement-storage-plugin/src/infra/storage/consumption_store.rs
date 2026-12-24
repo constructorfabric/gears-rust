@@ -1,5 +1,6 @@
-//! The consumption primitives: debit, credit, rollback, the snapshot read, and
-//! the reclamation the retention sweeper drives.
+//! The consumption primitives: debit, credit, the snapshot read, and the
+//! reclamation the retention sweeper drives. Return and rollback live in
+//! `return_store`.
 //!
 //! Every mutation is one transaction that moves the counters, writes the
 //! idempotency record, appends the operation-log row, and enqueues the events
@@ -15,42 +16,43 @@
 use std::sync::Arc;
 
 use quota_enforcement_sdk::{
-    ApplicableQuotas, AppliedMutation, AttributionDigest, CounterSnapshot, DECISION_BLOB_VERSION,
-    Decision, DecisionResult, EvaluatedDebit, EvaluatedMutation, EvaluationContext,
-    EvaluationFailure, EvaluationQuota, IdempotencyRecord, IdempotencyScope, IdempotencySubjectKey,
+    ApplicableQuotas, AppliedMutation, AttributionDigest, ChargeReturn, CounterSnapshot,
+    DECISION_BLOB_VERSION, Decision, DecisionResult, EvaluatedDebit, EvaluatedMutation,
+    EvaluationContext, EvaluationFailure, EvaluationQuota, IdempotencyRecord, IdempotencyScope,
     IdempotencyWrite, MutationResult, NO_APPLICABLE_QUOTA, NotificationEvent,
-    NotificationEventKind, NotificationScope, OperationType, PartialIdempotencyWrite, PayloadHash,
-    PeriodId, PeriodType, PeriodWindow, PolicyScope, PolicyVersion, Quota, QuotaId, QuotaScopeTier,
-    QuotaSnapshot, QuotaStatus, QuotaType, Retention, RollbackTarget, StorageError, TenantId,
-    ThresholdCrossing, TransitionOutcome, threshold_crossings,
+    NotificationEventKind, NotificationScope, OperationType, PageRequest, PageResult,
+    PartialIdempotencyWrite, PayloadHash, PeriodId, PeriodType, PeriodWindow, PolicyScope,
+    PolicyVersion, Quota, QuotaId, QuotaScopeTier, QuotaSnapshot, QuotaStatus, QuotaType,
+    Retention, RollbackTarget, StorageError, TenantId, ThresholdCrossing, TransitionOutcome,
+    conditions_hold, plan_entries, plan_of, threshold_crossings,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use toolkit_db::secure::{DBRunner, ScopeError};
 use toolkit_db::{Db, DbError};
-use toolkit_security::{AccessScope, SecurityContext};
+use toolkit_security::AccessScope;
 use uuid::Uuid;
 
+use super::config_cache::{ConfigCache, ConfigSnapshot, DEFAULT_REFRESH};
 use super::entity::quota_consumption_counter;
+use super::locking::{ContentionBudget, lock_scopes, with_budget};
 use super::policy_store::{decode_version, scope_key};
 use super::quota_mapping::{self, MappingError};
 use super::repo::operation_log_repo::Entry;
 use super::repo::{
-    config_repo, consumption_counter_repo as counter_repo, idempotency_repo as idem_repo,
-    operation_log_repo, policy_repo, quota_repo,
+    RowWait, charge_repo, consumption_counter_repo as counter_repo, idempotency_repo as idem_repo,
+    lease_repo, operation_log_repo, policy_repo, quota_repo,
 };
 use crate::domain::ports::Actor;
-use crate::infra::outbox::{EnqueueError, NotificationEnqueuer};
+use crate::infra::outbox::{
+    AttemptWakes, EnqueueError, NotificationEnqueuer, NotificationOutbox, settling,
+};
 
 const LOG_TARGET: &str = "qe.storage";
 
-/// Fallback retention when no configuration row exists: 24 hours (PRD 5.8).
-const DEFAULT_RETENTION_SECS: i64 = 86_400;
-
 /// How many times a transaction that lost the record's primary key is retried.
 /// Two: one to observe the winner, and the original attempt.
-const RACE_ATTEMPTS: u32 = 2;
+pub(super) const RACE_ATTEMPTS: u32 = 2;
 
 /// Wall clock of a store, replaceable in tests so that period boundaries and
 /// retention deadlines can be driven without waiting for them. The Quota store
@@ -65,17 +67,19 @@ pub type Clock = Arc<dyn Fn() -> OffsetDateTime + Send + Sync>;
 // @cpt-state:cpt-cf-quota-enforcement-state-consumption-period:p1
 // @cpt-state:cpt-cf-quota-enforcement-state-idempotency-record:p1
 // @cpt-flow:cpt-cf-quota-enforcement-flow-credit:p1
-// @cpt-flow:cpt-cf-quota-enforcement-flow-rollback:p1
+// @cpt-algo:cpt-cf-quota-enforcement-algo-lazy-expiry:p1
+// @cpt-dod:cpt-cf-quota-enforcement-dod-lazy-expiry:p1
 // @cpt-dod:cpt-cf-quota-enforcement-dod-counter-period:p1
 #[derive(Clone)]
 pub struct SqlConsumptionStore {
-    db: Db,
-    enqueuer: Arc<dyn NotificationEnqueuer>,
-    clock: Clock,
+    pub(super) db: Db,
+    pub(super) enqueuer: Arc<dyn NotificationOutbox>,
+    pub(super) clock: Clock,
+    pub(super) config: Arc<ConfigCache>,
 }
 
 #[derive(Debug, thiserror::Error)]
-enum TxError {
+pub(super) enum TxError {
     #[error(transparent)]
     Db(#[from] DbError),
     #[error(transparent)]
@@ -97,7 +101,7 @@ enum TxError {
     Raced(Box<IdempotencyWrite>),
 }
 
-fn unavailable(
+pub(super) fn unavailable(
     operation: &'static str,
     source: &'static str,
     error: &dyn std::fmt::Display,
@@ -122,7 +126,10 @@ fn corrupt(operation: &'static str, error: &dyn std::fmt::Display) -> StorageErr
     StorageError::Internal(format!("{operation} found inconsistent counter state"))
 }
 
-fn lift(operation: &'static str, error: TxError) -> StorageError {
+pub(super) fn lift(operation: &'static str, error: TxError) -> StorageError {
+    if super::locking::is_lock_not_available(&error) {
+        return StorageError::LeaseContentionTimeout;
+    }
     match error {
         TxError::Storage(error) => error,
         TxError::Db(error) => unavailable(operation, "transaction", &error),
@@ -143,7 +150,7 @@ fn lift(operation: &'static str, error: TxError) -> StorageError {
         TxError::Map(error) => corrupt(operation, &error),
         TxError::Json(error) => corrupt(operation, &error),
         TxError::Enqueue(error) => corrupt(operation, &error),
-        // The retry loop consumes this; seeing it here means the loop gave up.
+        // Consumed by a retry loop; seeing it here means the loop gave up.
         TxError::Raced(_) => StorageError::Unavailable(format!(
             "{operation} failed: the idempotency key is being written concurrently"
         )),
@@ -156,25 +163,23 @@ fn lift(operation: &'static str, error: TxError) -> StorageError {
 /// caller, so the borrowed [`EvaluatedMutation`] is copied into this before the
 /// transaction opens. Only the evaluation callback is shared rather than
 /// cloned, which is why the contract passes it as a handle.
-struct OwnedMutation {
-    applicable: ApplicableQuotas,
-    request: Value,
-    resource: Value,
-    user_projection: Option<gts::GtsTypeId>,
+pub(super) struct OwnedMutation {
+    pub(super) applicable: ApplicableQuotas,
+    pub(super) request: Value,
+    metric_id: Option<String>,
     limits: quota_enforcement_sdk::engine::EvaluationLimits,
-    amount: u64,
-    idempotency: IdempotencyWrite,
-    authorized: AttributionDigest,
+    pub(super) amount: u64,
+    pub(super) idempotency: IdempotencyWrite,
+    pub(super) authorized: AttributionDigest,
     evaluate: Arc<quota_enforcement_sdk::engine::TransactionEvaluator>,
 }
 
 impl OwnedMutation {
-    fn of(mutation: &EvaluatedMutation<'_>) -> Self {
+    pub(super) fn of(mutation: &EvaluatedMutation<'_>) -> Self {
         Self {
             applicable: mutation.applicable.clone(),
             request: mutation.request.clone(),
-            resource: mutation.resource.clone(),
-            user_projection: mutation.user_projection.cloned(),
+            metric_id: mutation.metric_id.map(str::to_owned),
             limits: mutation.limits,
             amount: mutation.amount,
             idempotency: mutation.idempotency.clone(),
@@ -184,23 +189,38 @@ impl OwnedMutation {
     }
 }
 
-/// One counter movement, as the record stores it. Rollback reverses exactly
-/// these, against the period each was attributed to (I5).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct AppliedEntry {
-    quota_id: Uuid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    period_id: Option<Uuid>,
-    amount: u64,
+/// One counter movement of a plan entry. A charge keeps one entry per
+/// movement, against the period it was attributed to (I5).
+#[derive(Debug, Clone)]
+pub(super) struct AppliedEntry {
+    pub(super) quota_id: Uuid,
+    pub(super) period_id: Option<Uuid>,
+    pub(super) amount: u64,
     /// Counter value after the movement, for the caller's mutation result.
-    #[serde(default)]
-    value: u64,
+    pub(super) value: u64,
+    /// Chain of the plan entry this movement applied.
+    pub(super) chain: u32,
+    /// Position of that entry inside its chain.
+    pub(super) position: u32,
+}
+
+impl AppliedEntry {
+    /// The entry as part of a plan, tagged with its `(chain, position)`.
+    pub(super) fn planned(&self) -> ((u32, u32), quota_enforcement_sdk::QuotaDebitPlan) {
+        (
+            (self.chain, self.position),
+            quota_enforcement_sdk::QuotaDebitPlan {
+                quota_id: QuotaId::new(self.quota_id),
+                amount: self.amount,
+            },
+        )
+    }
 }
 
 /// What a debit committed, before it becomes the caller's result.
-struct Applied {
-    entries: Vec<AppliedEntry>,
-    crossings: Vec<ThresholdCrossing>,
+pub(super) struct Applied {
+    pub(super) entries: Vec<AppliedEntry>,
+    pub(super) crossings: Vec<ThresholdCrossing>,
 }
 
 // ---------------------------------------------------------------------------
@@ -208,7 +228,7 @@ struct Applied {
 // ---------------------------------------------------------------------------
 
 /// The window a Quota's period type puts `now` in.
-fn window_of(quota: &Quota, now: OffsetDateTime) -> PeriodWindow {
+pub(super) fn window_of(quota: &Quota, now: OffsetDateTime) -> PeriodWindow {
     quota
         .period
         .unwrap_or(PeriodType::OneTime)
@@ -221,13 +241,14 @@ fn window_of(quota: &Quota, now: OffsetDateTime) -> PeriodWindow {
 /// Materialization creates the successor row and nothing else: settling the row
 /// it succeeds belongs to a mutating primitive, so a snapshot read enqueues no
 /// event.
-async fn ensure_current_period(
+pub(super) async fn ensure_current_period(
     tx: &impl DBRunner,
     scope: &AccessScope,
     quota: &Quota,
     now: OffsetDateTime,
+    wait: RowWait,
 ) -> Result<quota_consumption_counter::Model, TxError> {
-    let latest = counter_repo::find_latest_for_update(tx, scope, quota.id.as_uuid()).await?;
+    let latest = counter_repo::find_latest_for_update(tx, scope, quota.id.as_uuid(), wait).await?;
     if let Some(row) = latest
         && row.period_start <= now
         && now < row.period_end
@@ -254,7 +275,7 @@ async fn ensure_current_period(
         Ok(row) => Ok(row),
         Err(error) if error.is_unique_violation() => {
             // The unique `(quota_id, period_start)` key arbitrates concurrent opens.
-            counter_repo::find_latest_for_update(tx, scope, quota.id.as_uuid())
+            counter_repo::find_latest_for_update(tx, scope, quota.id.as_uuid(), wait)
                 .await?
                 .ok_or_else(|| {
                     TxError::Storage(StorageError::Internal(
@@ -268,31 +289,67 @@ async fn ensure_current_period(
 
 /// Settle every elapsed, unsettled row of `quota`, emitting one rollover event
 /// each. Only a mutation against the current period calls this.
-async fn settle_elapsed_rows(
+pub(super) async fn settle_elapsed_rows(
     tx: &impl DBRunner,
     scope: &AccessScope,
+    actor: &Actor,
     quota: &Quota,
     now: OffsetDateTime,
     enqueuer: &Arc<dyn NotificationEnqueuer>,
+    wait: RowWait,
 ) -> Result<(), TxError> {
     let closing =
-        counter_repo::find_elapsed_unsettled_for_update(tx, scope, quota.id.as_uuid(), now).await?;
+        counter_repo::find_elapsed_unsettled_for_update(tx, scope, quota.id.as_uuid(), now, wait)
+            .await?;
     // @cpt-begin:cpt-cf-quota-enforcement-algo-period-rollover:p1:inst-per-settle
     // @cpt-begin:cpt-cf-quota-enforcement-algo-period-rollover:p1:inst-per-window
     // @cpt-begin:cpt-cf-quota-enforcement-algo-period-rollover:p1:inst-per-forfeit
     // @cpt-begin:cpt-cf-quota-enforcement-algo-period-rollover:p1:inst-per-return
     // @cpt-begin:cpt-cf-quota-enforcement-state-consumption-period:p1:inst-perst-settle
     for row in closing {
+        // A lease acquired in this period settles against it whenever it
+        // resolves (I5), so the period is not closed while one is still live:
+        // the rollover event would report a consumed amount that can still
+        // move, and a later commit would land on a settled row.
+        if lease_repo::has_live_holds(tx, scope, row.period_id, now).await? {
+            continue;
+        }
+        // Expired holds on the closing row are returned before its total is
+        // read, so the payload states what the period actually consumed.
+        let owed = return_expired_holds(tx, scope, row.quota_id, Some(row.period_id), now).await?;
+        let closing_consumed = u64::try_from(row.consumed)
+            .unwrap_or(0)
+            .saturating_sub(owed);
+        // The holds are stamped returned now, so no reader subtracts them any
+        // more: the row itself has to drop them, in this transaction.
+        if owed > 0 {
+            let stored = i64::try_from(closing_consumed).unwrap_or(i64::MAX);
+            let written = counter_repo::write_counter(
+                tx,
+                scope,
+                row.period_id,
+                row.record_version,
+                stored,
+                row.highest_crossed_threshold_pct,
+                now,
+            )
+            .await?;
+            if !written {
+                return Err(TxError::Storage(StorageError::Internal(
+                    "the locked closing period row moved before the write".to_owned(),
+                )));
+            }
+        }
         if !counter_repo::mark_settled(tx, scope, row.period_id, now).await? {
             continue;
         }
-        let consumed = u64::try_from(row.consumed).unwrap_or(0);
         let event = quota_event(
+            actor,
             quota,
             NotificationEventKind::PeriodRollover,
             json!({
                 "closing_period_id": PeriodId::new(row.period_id),
-                "closing_consumed": consumed,
+                "closing_consumed": closing_consumed,
                 "closing_cap": quota.cap,
                 "new_period_boundary": row.period_end,
             }),
@@ -310,7 +367,8 @@ async fn settle_elapsed_rows(
     Ok(())
 }
 
-fn quota_event(
+pub(super) fn quota_event(
+    actor: &Actor,
     quota: &Quota,
     kind: NotificationEventKind,
     payload: Value,
@@ -319,6 +377,7 @@ fn quota_event(
     NotificationEvent {
         event_id: quota_enforcement_sdk::EventId::generate(),
         kind,
+        actor: actor.clone(),
         scope: NotificationScope::Tenant {
             tenant_id: quota.tenant_id,
         },
@@ -335,13 +394,65 @@ fn quota_event(
 /// Emission is silent for a row past its boundary: that row is being closed,
 /// and ADR-0004 keeps threshold and adjustment events out of the settlement
 /// window.
-async fn debit_counter(
+/// Give back every expired hold on one counter row that nobody has returned
+/// yet, and report what that came to.
+///
+/// An expired lease is released the moment its TTL passes (I4), but its
+/// capacity sits in the counter until someone gives it back. The writer that
+/// holds the row is the one that does it: it stamps each hold `returned_at`
+/// under that lock (rank 5b) and folds the total into its own single write, so
+/// the row moves once and a later sweep finds nothing left to credit.
+///
+/// Doing it here rather than only in the reader is what keeps a credit from
+/// flooring away capacity that is still owed: the stored counter and the
+/// logical one agree from the end of this call onward.
+pub(super) async fn return_expired_holds(
     tx: &impl DBRunner,
     scope: &AccessScope,
+    quota_id: Uuid,
+    period_id: Option<Uuid>,
+    now: OffsetDateTime,
+) -> Result<u64, TxError> {
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-lazy-expiry:p1:inst-lzy-rule
+    let holds = lease_repo::unreturned_expired_holds(tx, scope, quota_id, period_id, now).await?;
+    let mut total = 0_u64;
+    for hold in holds {
+        if lease_repo::mark_hold_returned(tx, scope, hold.lease_token, hold.quota_id, now).await? {
+            total = total.saturating_add(u64::try_from(hold.held_amount).unwrap_or(0));
+        }
+    }
+    Ok(total)
+    // @cpt-end:cpt-cf-quota-enforcement-algo-lazy-expiry:p1:inst-lzy-rule
+}
+
+/// What expired holds still occupy on one counter row, for a reader that may
+/// not write (I3): a snapshot subtracts this instead of returning it.
+pub(super) async fn unreturned_expired(
+    tx: &impl DBRunner,
+    scope: &AccessScope,
+    quota_id: Uuid,
+    period_id: Option<Uuid>,
+    now: OffsetDateTime,
+) -> Result<u64, TxError> {
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-lazy-expiry:p1:inst-lzy-return
+    let holds = lease_repo::unreturned_expired_holds(tx, scope, quota_id, period_id, now).await?;
+    Ok(holds
+        .into_iter()
+        .map(|hold| u64::try_from(hold.held_amount).unwrap_or(0))
+        .fold(0_u64, u64::saturating_add))
+    // @cpt-end:cpt-cf-quota-enforcement-algo-lazy-expiry:p1:inst-lzy-return
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn debit_counter(
+    tx: &impl DBRunner,
+    scope: &AccessScope,
+    actor: &Actor,
     quota: &Quota,
     amount: u64,
     now: OffsetDateTime,
     enqueuer: &Arc<dyn NotificationEnqueuer>,
+    wait: RowWait,
 ) -> Result<(AppliedEntry, Option<ThresholdCrossing>), TxError> {
     let overflow = || {
         TxError::Storage(StorageError::Internal(format!(
@@ -352,7 +463,7 @@ async fn debit_counter(
     // @cpt-begin:cpt-cf-quota-enforcement-algo-period-rollover:p1:inst-per-attr
     // @cpt-begin:cpt-cf-quota-enforcement-state-consumption-period:p1:inst-perst-boundary
     let (period_id, pre, version, silent) = if quota.quota_type == QuotaType::Consumption {
-        let row = ensure_current_period(tx, scope, quota, now).await?;
+        let row = ensure_current_period(tx, scope, quota, now, wait).await?;
         let pre = u64::try_from(row.consumed).unwrap_or(0);
         (
             Some(row.period_id),
@@ -361,7 +472,7 @@ async fn debit_counter(
             now >= row.period_end,
         )
     } else {
-        let row = counter_repo::find_allocation_for_update(tx, scope, quota.id.as_uuid())
+        let row = counter_repo::find_allocation_for_update(tx, scope, quota.id.as_uuid(), wait)
             .await?
             .ok_or_else(|| {
                 TxError::Storage(StorageError::Internal(format!(
@@ -378,8 +489,12 @@ async fn debit_counter(
     };
     // @cpt-end:cpt-cf-quota-enforcement-state-consumption-period:p1:inst-perst-boundary
     // @cpt-end:cpt-cf-quota-enforcement-algo-period-rollover:p1:inst-per-attr
+    // The row is held, so this writer reconciles the expired holds still
+    // sitting in it (I4) and carries the correction into its own write.
+    let expired = return_expired_holds(tx, scope, quota.id.as_uuid(), period_id, now).await?;
+    let pre = pre.saturating_sub(expired);
     let post = pre.checked_add(amount).ok_or_else(overflow)?;
-    let marker = current_marker(tx, scope, quota, period_id).await?;
+    let marker = current_marker(tx, scope, quota, period_id, wait).await?;
     let crossing = threshold_crossings(
         quota.id,
         pre,
@@ -425,6 +540,7 @@ async fn debit_counter(
         && !silent
     {
         let event = quota_event(
+            actor,
             quota,
             NotificationEventKind::ThresholdCrossed,
             json!({
@@ -448,6 +564,8 @@ async fn debit_counter(
             period_id,
             amount,
             value: post,
+            chain: 0,
+            position: 0,
         },
         if silent { None } else { crossing },
     ))
@@ -458,12 +576,13 @@ async fn current_marker(
     scope: &AccessScope,
     quota: &Quota,
     period_id: Option<Uuid>,
+    wait: RowWait,
 ) -> Result<Option<u8>, TxError> {
     let raw = match period_id {
-        Some(period_id) => counter_repo::find_by_period_id_for_update(tx, scope, period_id)
+        Some(period_id) => counter_repo::find_by_period_id_for_update(tx, scope, period_id, wait)
             .await?
             .and_then(|row| row.highest_crossed_threshold_pct),
-        None => counter_repo::find_allocation_for_update(tx, scope, quota.id.as_uuid())
+        None => counter_repo::find_allocation_for_update(tx, scope, quota.id.as_uuid(), wait)
             .await?
             .and_then(|row| row.highest_crossed_threshold_pct),
     };
@@ -473,16 +592,17 @@ async fn current_marker(
 /// Lower one counter, flooring at zero. A downward move emits no threshold: the
 /// marker only advances, so a threshold crossed once stays crossed until the
 /// period rolls over.
-async fn credit_counter(
+pub(super) async fn credit_counter(
     tx: &impl DBRunner,
     scope: &AccessScope,
     quota_id: Uuid,
     period_id: Option<Uuid>,
     amount: u64,
     now: OffsetDateTime,
+    wait: RowWait,
 ) -> Result<u64, TxError> {
     let (value, version, marker) = if let Some(period_id) = period_id {
-        let row = counter_repo::find_by_period_id_for_update(tx, scope, period_id)
+        let row = counter_repo::find_by_period_id_for_update(tx, scope, period_id, wait)
             .await?
             .ok_or_else(|| {
                 TxError::Storage(StorageError::Internal(
@@ -495,7 +615,7 @@ async fn credit_counter(
             row.highest_crossed_threshold_pct,
         )
     } else {
-        let row = counter_repo::find_allocation_for_update(tx, scope, quota_id)
+        let row = counter_repo::find_allocation_for_update(tx, scope, quota_id, wait)
             .await?
             .ok_or_else(|| {
                 TxError::Storage(StorageError::Internal(
@@ -508,7 +628,13 @@ async fn credit_counter(
             row.highest_crossed_threshold_pct,
         )
     };
-    let pre = u64::try_from(value).unwrap_or(0);
+    // Reconcile before crediting: flooring at zero against a counter that still
+    // carries an expired hold would lose the difference when the sweep arrives.
+    let expired = return_expired_holds(tx, scope, quota_id, period_id, now).await?;
+    let pre = u64::try_from(value).unwrap_or(0).saturating_sub(expired);
+    if expired == 0 && amount == 0 {
+        return Ok(pre);
+    }
     let post = pre.saturating_sub(amount);
     let stored = i64::try_from(post).unwrap_or(0);
     let written = match period_id {
@@ -532,10 +658,9 @@ async fn credit_counter(
 // Idempotency helpers
 // ---------------------------------------------------------------------------
 
-fn scope_key_of(scope_of: &IdempotencyScope) -> idem_repo::ScopeKey<'_> {
+pub(super) fn scope_key_of(scope_of: &IdempotencyScope) -> idem_repo::ScopeKey<'_> {
     idem_repo::ScopeKey {
         tenant_id: scope_of.tenant_id.as_uuid(),
-        subject_key: scope_of.subject_key.as_bytes(),
         operation_type: scope_of.operation_type.as_str(),
         idem_key: &scope_of.key,
     }
@@ -543,7 +668,7 @@ fn scope_key_of(scope_of: &IdempotencyScope) -> idem_repo::ScopeKey<'_> {
 
 /// The decision blob a record stores: the decision plus its schema version,
 /// which the decision's own deserializer ignores when reading it back.
-fn versioned_blob(decision: &Decision) -> Result<String, TxError> {
+pub(super) fn versioned_blob(decision: &Decision) -> Result<String, TxError> {
     let mut blob = serde_json::to_value(decision)?;
     if let Value::Object(map) = &mut blob {
         map.insert("__version".to_owned(), Value::from(DECISION_BLOB_VERSION));
@@ -551,62 +676,131 @@ fn versioned_blob(decision: &Decision) -> Result<String, TxError> {
     Ok(serde_json::to_string(&blob)?)
 }
 
-fn decision_of(blob: &str) -> Result<Decision, TxError> {
+pub(super) fn decision_of(blob: &str) -> Result<Decision, TxError> {
     Ok(serde_json::from_str(blob)?)
 }
 
+/// What answers a repeated request: a charge or an idempotency record.
+pub(super) struct StoredRecord {
+    pub(super) payload_hash: Vec<u8>,
+    pub(super) blob: String,
+    engine_id: Option<String>,
+    policy_id: Option<String>,
+    policy_version: Option<i32>,
+    created_at: OffsetDateTime,
+    /// For a charge, the end of its return window.
+    pub(super) expires_at: OffsetDateTime,
+}
+
+impl From<charge::Model> for StoredRecord {
+    fn from(row: charge::Model) -> Self {
+        Self {
+            payload_hash: row.payload_hash,
+            blob: row.decision_blob,
+            engine_id: row.engine_id,
+            policy_id: row.policy_id,
+            policy_version: row.policy_version,
+            created_at: row.created_at,
+            expires_at: row.return_window_end,
+        }
+    }
+}
+
+impl From<idempotency_row::Model> for StoredRecord {
+    fn from(row: idempotency_row::Model) -> Self {
+        Self {
+            payload_hash: row.payload_hash,
+            blob: row.decision_blob,
+            engine_id: row.engine_id,
+            policy_id: row.policy_id,
+            policy_version: row.policy_version,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+        }
+    }
+}
+
+/// The record under `of`. A debit or a commit is answered by its charge for as
+/// long as the charge lives, otherwise by its unexpired idempotency record.
+pub(super) async fn find_stored(
+    runner: &impl DBRunner,
+    scope: &AccessScope,
+    of: &IdempotencyScope,
+    now: OffsetDateTime,
+    lock: Option<RowWait>,
+) -> Result<Option<StoredRecord>, ScopeError> {
+    let key = scope_key_of(of);
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-idempotency-replay:p1:inst-idem-window
+    if matches!(
+        of.operation_type,
+        OperationType::Debit | OperationType::Commit
+    ) && let Some(charge) = charge_repo::find(runner, scope, &key, now).await?
+    {
+        return Ok(Some(charge.into()));
+    }
+    // @cpt-end:cpt-cf-quota-enforcement-algo-idempotency-replay:p1:inst-idem-window
+    Ok(idem_repo::find(runner, scope, &key, now, lock)
+        .await?
+        .map(StoredRecord::from))
+}
+
 /// What an existing record says about this attempt.
-enum Replay {
+pub(super) enum Replay {
     /// No record: the operation is new.
     Fresh,
     /// The same payload was recorded; return what it decided.
-    Stored(Box<idempotency_row::Model>),
+    Stored(Box<StoredRecord>),
 }
 
-use super::entity::idempotency_record as idempotency_row;
+use super::entity::{charge, charge_entry, idempotency_record as idempotency_row};
 
 /// Look up the record under `write`'s scope, refusing a divergent payload.
-async fn replay_of(
+pub(super) async fn replay_of(
     tx: &impl DBRunner,
     scope: &AccessScope,
     write: &IdempotencyWrite,
     now: OffsetDateTime,
-    lock: bool,
+    lock: Option<RowWait>,
 ) -> Result<Replay, TxError> {
-    let key = scope_key_of(&write.scope);
-    let Some(row) = idem_repo::find(tx, scope, &key, now, lock).await? else {
+    let Some(stored) = find_stored(tx, scope, &write.scope, now, lock).await? else {
         return Ok(Replay::Fresh);
     };
-    if row.payload_hash != write.payload_hash.as_bytes() {
+    if stored.payload_hash != write.payload_hash.as_bytes() {
         return Err(StorageError::IdempotencyPayloadMismatch.into());
     }
-    Ok(Replay::Stored(Box::new(row)))
+    Ok(Replay::Stored(Box::new(stored)))
 }
 
-/// Retention deadline of a record written now for `(tenant, metric)`.
-async fn expires_at(
-    tx: &impl DBRunner,
+/// Retention deadline of a record written now for `(tenant, metric)`; for a
+/// charge, the end of its return window.
+pub(super) fn expires_at(
+    config: &ConfigSnapshot,
     tenant: TenantId,
     metric: &str,
     now: OffsetDateTime,
-) -> Result<OffsetDateTime, TxError> {
-    let seconds =
-        config_repo::read_idempotency_retention(tx, &tenant.as_uuid().to_string(), metric)
-            .await?
-            .unwrap_or(DEFAULT_RETENTION_SECS)
-            .max(0);
-    Ok(now + time::Duration::seconds(seconds))
+) -> OffsetDateTime {
+    now + config.idempotency_retention(tenant, metric)
 }
 
 /// Everything a record write needs beyond its scope.
-struct RecordWrite<'a> {
-    write: &'a IdempotencyWrite,
-    decision: &'a Decision,
-    entries: Option<&'a [AppliedEntry]>,
-    authorized: Option<AttributionDigest>,
-    policy: Option<&'a PolicyVersion>,
-    expires_at: OffsetDateTime,
-    now: OffsetDateTime,
+pub(super) struct RecordWrite<'a> {
+    pub(super) write: &'a IdempotencyWrite,
+    /// What a replay answers with. A denied debit or a credit records its
+    /// decision; an acquisition records its whole outcome,
+    /// because a replay must return the token it issued and not merely the
+    /// verdict.
+    pub(super) blob: RecordBlob<'a>,
+    pub(super) policy: Option<&'a PolicyVersion>,
+    pub(super) expires_at: OffsetDateTime,
+    pub(super) now: OffsetDateTime,
+}
+
+/// What a record stores under its key.
+pub(super) enum RecordBlob<'a> {
+    /// The transaction's decision, wrapped with its schema version.
+    Decision(&'a Decision),
+    /// A document the caller already serialized, version and all.
+    Verbatim(&'a str),
 }
 
 /// Insert the record, reporting a lost primary-key race as [`TxError::Raced`]
@@ -614,24 +808,20 @@ struct RecordWrite<'a> {
 ///
 /// An expired row under the same key is deleted first: a replay past the
 /// retention window is a new operation, so the key must be free for it.
-async fn write_record(
+pub(super) async fn write_record(
     tx: &impl DBRunner,
     scope: &AccessScope,
     record: &RecordWrite<'_>,
 ) -> Result<(), TxError> {
     let key = scope_key_of(&record.write.scope);
     idem_repo::delete_expired_at_key(tx, scope, &key, record.now).await?;
-    let entries = record
-        .entries
-        .filter(|entries| !entries.is_empty())
-        .map(serde_json::to_string)
-        .transpose()?;
     let new = idem_repo::NewRecord {
         key,
         payload_hash: record.write.payload_hash.as_bytes(),
-        decision_blob: versioned_blob(record.decision)?,
-        applied_entries: entries,
-        attribution_hash: record.authorized.map(|d| d.as_bytes().to_vec()),
+        decision_blob: match record.blob {
+            RecordBlob::Decision(decision) => versioned_blob(decision)?,
+            RecordBlob::Verbatim(blob) => blob.to_owned(),
+        },
         engine_id: record.policy.map(|p| p.engine_id.clone()),
         policy_id: record.policy.map(|p| p.policy_id.to_string()),
         policy_version: record.policy.and_then(|p| i32::try_from(p.version).ok()),
@@ -648,50 +838,99 @@ async fn write_record(
     }
 }
 
-fn record_to_model(row: idempotency_row::Model) -> Result<IdempotencyRecord, TxError> {
-    let bad = |what: &str| {
+/// Everything the charge of an allowed debit or a lease commit records.
+pub(super) struct ChargeWrite<'a> {
+    pub(super) write: &'a IdempotencyWrite,
+    pub(super) decision: &'a Decision,
+    pub(super) policy: Option<&'a PolicyVersion>,
+    pub(super) authorized: AttributionDigest,
+    pub(super) metric: &'a str,
+    pub(super) amount: u64,
+    pub(super) entries: &'a [AppliedEntry],
+    pub(super) return_window_end: OffsetDateTime,
+    pub(super) now: OffsetDateTime,
+}
+
+/// Write the charge, which is the operation's idempotency record (ADR-0011),
+/// in the transaction of its counters. A deleted charge under the scope is
+/// replaced; a live one is [`TxError::Raced`].
+pub(super) async fn write_charge(
+    tx: &impl DBRunner,
+    scope: &AccessScope,
+    charge: &ChargeWrite<'_>,
+) -> Result<(), TxError> {
+    let (row, entries) = charge_rows(charge)?;
+    charge_repo::delete_deleted_at_key(tx, scope, &scope_key_of(&charge.write.scope), charge.now)
+        .await?;
+    match charge_repo::insert(tx, scope, row, entries).await? {
+        idem_repo::Inserted::Yes => Ok(()),
+        idem_repo::Inserted::Raced => Err(TxError::Raced(Box::new(charge.write.clone()))),
+    }
+}
+
+/// The rows of `charge`: the charge and its entries, before the holding flags
+/// and the expiry are set.
+pub(super) fn charge_rows(
+    charge: &ChargeWrite<'_>,
+) -> Result<(charge::Model, Vec<charge_entry::Model>), TxError> {
+    let column = |what: &str| {
         TxError::Storage(StorageError::Internal(format!(
-            "idempotency record has an unreadable {what}"
+            "the {what} of a charge does not fit its column"
         )))
     };
-    let subject_key: [u8; 32] = row
-        .subject_key
-        .clone()
-        .try_into()
-        .map_err(|_| bad("subject key"))?;
-    let payload_hash: [u8; 32] = row
-        .payload_hash
-        .clone()
-        .try_into()
-        .map_err(|_| bad("payload hash"))?;
-    let operation_type = [
-        OperationType::Debit,
-        OperationType::Credit,
-        OperationType::Rollback,
-        OperationType::Reserve,
-        OperationType::Commit,
-        OperationType::Release,
-        OperationType::BatchDebit,
-    ]
-    .into_iter()
-    .find(|op| op.as_str() == row.operation_type)
-    .ok_or_else(|| bad("operation type"))?;
+    let id = Uuid::now_v7();
+    let tenant_id = charge.write.scope.tenant_id.as_uuid();
+    let mut entries = Vec::with_capacity(charge.entries.len());
+    for entry in charge.entries {
+        entries.push(charge_entry::Model {
+            charge_id: id,
+            chain: i32::try_from(entry.chain).map_err(|_| column("chain"))?,
+            position: i32::try_from(entry.position).map_err(|_| column("position"))?,
+            tenant_id,
+            quota_id: entry.quota_id,
+            period_id: entry.period_id,
+            charged: i64::try_from(entry.amount).map_err(|_| column("charged amount"))?,
+            returned: 0,
+            holding: false,
+        });
+    }
+    let row = charge::Model {
+        id,
+        tenant_id,
+        operation: charge.write.scope.operation_type.as_str().to_owned(),
+        idem_key: charge.write.scope.key.clone(),
+        payload_hash: charge.write.payload_hash.as_bytes().to_vec(),
+        attribution_digest: charge.authorized.as_bytes().to_vec(),
+        decision_blob: versioned_blob(charge.decision)?,
+        engine_id: charge.policy.map(|p| p.engine_id.clone()),
+        policy_id: charge.policy.map(|p| p.policy_id.to_string()),
+        policy_version: charge.policy.and_then(|p| i32::try_from(p.version).ok()),
+        metric: charge.metric.to_owned(),
+        amount: i64::try_from(charge.amount).map_err(|_| column("amount"))?,
+        created_at: charge.now,
+        return_window_end: charge.return_window_end,
+        kept_until: None,
+        expires_at: None,
+    };
+    Ok((row, entries))
+}
+
+fn record_to_model(
+    scope_of: &IdempotencyScope,
+    row: StoredRecord,
+) -> Result<IdempotencyRecord, TxError> {
+    let payload_hash: [u8; 32] = row.payload_hash.try_into().map_err(|_| {
+        TxError::Storage(StorageError::Internal(
+            "idempotency record has an unreadable payload hash".to_owned(),
+        ))
+    })?;
     Ok(IdempotencyRecord {
-        scope: IdempotencyScope {
-            tenant_id: TenantId::new(row.tenant_id),
-            subject_key: IdempotencySubjectKey::from_bytes(subject_key),
-            operation_type,
-            key: row.idem_key,
-        },
+        scope: scope_of.clone(),
         payload_hash: PayloadHash::from_bytes(payload_hash),
-        decision_blob: serde_json::from_str(&row.decision_blob)?,
+        decision_blob: serde_json::from_str(&row.blob)?,
         engine_id: row.engine_id,
         policy_id: row.policy_id.map(quota_enforcement_sdk::PolicyId::new),
         policy_version: row.policy_version.and_then(|v| u32::try_from(v).ok()),
-        attribution_hash: row
-            .attribution_hash
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .map(AttributionDigest::from_bytes),
         created_at: row.created_at,
         expires_at: row.expires_at,
     })
@@ -704,39 +943,52 @@ fn record_to_model(row: idempotency_row::Model) -> Result<IdempotencyRecord, TxE
 impl SqlConsumptionStore {
     /// Bind the database and the same-transaction event enqueuer.
     #[must_use]
-    pub fn new(db: Db, enqueuer: Arc<dyn NotificationEnqueuer>) -> Self {
-        Self {
-            db,
-            enqueuer,
-            clock: Arc::new(OffsetDateTime::now_utc),
-        }
+    pub fn new(db: Db, enqueuer: Arc<dyn NotificationOutbox>) -> Self {
+        Self::with_clock(db, enqueuer, Arc::new(OffsetDateTime::now_utc))
     }
 
     /// The same store on a caller-driven clock. Tests move period boundaries
     /// and retention deadlines this way instead of waiting for them.
     #[must_use]
-    pub fn with_clock(db: Db, enqueuer: Arc<dyn NotificationEnqueuer>, clock: Clock) -> Self {
+    pub fn with_clock(db: Db, enqueuer: Arc<dyn NotificationOutbox>, clock: Clock) -> Self {
         Self {
             db,
             enqueuer,
             clock,
+            config: Arc::new(ConfigCache::new(DEFAULT_REFRESH)),
         }
+    }
+
+    /// The same store, reading the configuration through `config`.
+    #[must_use]
+    pub fn with_config(mut self, config: Arc<ConfigCache>) -> Self {
+        self.config = config;
+        self
     }
 
     fn now(&self) -> OffsetDateTime {
         (self.clock)()
     }
 
-    /// The Quotas of an applicable set, locked ascending by id (ADR-0002).
-    async fn lock_applicable(
+    /// The configuration snapshot, reloaded once the refresh interval passed.
+    pub(super) async fn config(&self) -> Result<Arc<ConfigSnapshot>, StorageError> {
+        self.config.read(&self.db, self.now()).await
+    }
+
+    /// The Quotas of `mutation`'s applicable set, locked ascending by id
+    /// (ADR-0002), that are active and whose conditions hold on its request
+    /// (I15). The conditions are judged on the locked rows.
+    pub(super) async fn lock_applicable(
         tx: &impl DBRunner,
         scope: &AccessScope,
-        applicable: &ApplicableQuotas,
+        mutation: &OwnedMutation,
+        wait: RowWait,
     ) -> Result<Vec<Quota>, TxError> {
+        let applicable = &mutation.applicable;
         let subjects: Vec<(String, String)> = applicable
             .subjects
             .iter()
-            .map(|s| (s.projection_type.to_string(), s.subject_id.clone()))
+            .map(|s| (s.subject_type.to_string(), s.subject_id.clone()))
             .collect();
         let ids = quota_repo::find_applicable_ids(
             tx,
@@ -749,9 +1001,11 @@ impl SqlConsumptionStore {
         // @cpt-begin:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-lockread
         let mut quotas = Vec::with_capacity(ids.len());
         for id in ids {
-            if let Some(row) = quota_repo::find_by_id(tx, scope, id, true).await? {
+            if let Some(row) = quota_repo::find_by_id(tx, scope, id, Some(wait)).await? {
                 let quota = quota_mapping::row_to_quota(row)?;
-                if quota.status == QuotaStatus::Active {
+                if quota.status == QuotaStatus::Active
+                    && conditions_hold(&quota.metadata, &mutation.request)
+                {
                     quotas.push(quota);
                 }
             }
@@ -784,42 +1038,74 @@ impl SqlConsumptionStore {
         Ok(decode_version(&row)?)
     }
 
-    /// Evaluate the selected policy against the locked rows.
-    async fn evaluate(
+    /// Evaluate the selected policy against the locked Quota rows, reading
+    /// their counters without locking them. Lease acquisition evaluates this
+    /// way: it takes its capacity row (rank 4) only after an allowed verdict,
+    /// so it may not hold counter rows (rank 5) before it.
+    pub(super) async fn evaluate(
         tx: &impl DBRunner,
         scope: &AccessScope,
         quotas: &[Quota],
         mutation: &OwnedMutation,
         now: OffsetDateTime,
     ) -> Result<(PolicyVersion, Decision), TxError> {
-        let policy = Self::select_policy(tx, &mutation.applicable.metric).await?;
         let mut snapshots = Vec::with_capacity(quotas.len());
         for quota in quotas {
             snapshots.push(snapshot_of(tx, scope, quota, now).await?);
         }
-        let arbitration: Vec<Value> = snapshots
-            .iter()
-            .map(|s| Value::Object(s.metadata.clone()))
-            .collect();
+        Self::decide(tx, &snapshots, mutation, now, None).await
+    }
+
+    /// [`Self::evaluate`] over counter rows it locks first (rank 5), so the
+    /// counter and the expired-hold correction come from one state: every
+    /// writer that lowers a counter holds that row before stamping a hold.
+    pub(super) async fn evaluate_locked(
+        tx: &impl DBRunner,
+        scope: &AccessScope,
+        quotas: &[Quota],
+        mutation: &OwnedMutation,
+        now: OffsetDateTime,
+    ) -> Result<(PolicyVersion, Decision), TxError> {
+        let mut locked = Vec::with_capacity(quotas.len());
+        for quota in quotas {
+            locked.push(lock_counters_of(tx, scope, quota, now, RowWait::Nowait).await?);
+        }
+        let mut snapshots = Vec::with_capacity(quotas.len());
+        for (quota, counter) in quotas.iter().zip(&locked) {
+            snapshots.push(snapshot_of_locked(tx, scope, quota, counter, now).await?);
+        }
+        Self::decide(tx, &snapshots, mutation, now, None).await
+    }
+
+    /// Run the policy of `mutation`'s metric over `snapshots`. `budget`
+    /// replaces the policy's own timeout when given: a batch item runs on
+    /// what remains of the batch timer.
+    pub(super) async fn decide(
+        tx: &impl DBRunner,
+        snapshots: &[QuotaSnapshot],
+        mutation: &OwnedMutation,
+        now: OffsetDateTime,
+        budget: Option<quota_enforcement_sdk::engine::EvaluationBudget>,
+    ) -> Result<(PolicyVersion, Decision), TxError> {
+        let policy = Self::select_policy(tx, &mutation.applicable.metric).await?;
         let evaluation: Vec<EvaluationQuota<'_>> = snapshots
             .iter()
-            .zip(&arbitration)
-            .map(|(snapshot, arbitration)| EvaluationQuota {
+            .map(|snapshot| EvaluationQuota {
                 snapshot,
-                tier: match &mutation.user_projection {
-                    Some(user) if snapshot.subject.projection_type == *user => QuotaScopeTier::User,
-                    _ => QuotaScopeTier::Tenant,
-                },
-                arbitration,
+                tier: QuotaScopeTier::of(&snapshot.subject),
             })
             .collect();
-        // Resolve the budget from the version selected by this transaction.
-        let budget = mutation.limits.budget(policy.timeout_ms).map_err(|error| {
-            TxError::Storage(StorageError::EvaluationFailed {
-                engine_id: policy.engine_id.clone(),
-                failure: error.into(),
-            })
-        })?;
+        // Resolve the budget from the version selected by this transaction,
+        // unless the caller fixed it.
+        let budget = match budget {
+            Some(budget) => budget,
+            None => mutation.limits.budget(policy.timeout_ms).map_err(|error| {
+                TxError::Storage(StorageError::EvaluationFailed {
+                    engine_id: policy.engine_id.clone(),
+                    failure: error.into(),
+                })
+            })?,
+        };
         let context = EvaluationContext {
             policy: &policy,
             metric: &mutation.applicable.metric,
@@ -827,7 +1113,7 @@ impl SqlConsumptionStore {
             time: now,
             quotas: &evaluation,
             request: &mutation.request,
-            resource: &mutation.resource,
+            metric_id: mutation.metric_id.as_deref(),
             budget,
         };
         // @cpt-begin:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-engine
@@ -847,10 +1133,11 @@ impl SqlConsumptionStore {
     }
 
     /// Apply a validated plan: settle what the plan's Quotas outgrew, then move
-    /// each counter in plan order.
-    async fn apply_plan(
+    /// each counter, in ascending `quota_id` order (ADR-0002).
+    pub(super) async fn apply_plan(
         tx: &impl DBRunner,
         scope: &AccessScope,
+        actor: &Actor,
         quotas: &[Quota],
         decision: &Decision,
         now: OffsetDateTime,
@@ -858,23 +1145,40 @@ impl SqlConsumptionStore {
     ) -> Result<Applied, TxError> {
         let mut entries = Vec::new();
         let mut crossings = Vec::new();
-        for (quota_id, plan) in &decision.debit_plan {
+        let mut planned: Vec<_> = plan_entries(&decision.debit_plan).collect();
+        planned.sort_by_key(|(_, plan)| plan.quota_id);
+        for ((chain, position), plan) in planned {
+            let quota_id = plan.quota_id;
             let quota = quotas
                 .iter()
-                .find(|quota| quota.id == *quota_id)
+                .find(|quota| quota.id == quota_id)
                 .ok_or_else(|| {
                     TxError::Storage(StorageError::Internal(format!(
                         "the plan names quota {quota_id}, which is not applicable"
                     )))
                 })?;
             if quota.quota_type == QuotaType::Consumption {
-                settle_elapsed_rows(tx, scope, quota, now, enqueuer).await?;
+                settle_elapsed_rows(tx, scope, actor, quota, now, enqueuer, RowWait::Nowait)
+                    .await?;
             }
             // @cpt-begin:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-apply
-            let (entry, crossing) =
-                debit_counter(tx, scope, quota, plan.amount, now, enqueuer).await?;
+            let (entry, crossing) = debit_counter(
+                tx,
+                scope,
+                actor,
+                quota,
+                plan.amount,
+                now,
+                enqueuer,
+                RowWait::Nowait,
+            )
+            .await?;
             // @cpt-end:cpt-cf-quota-enforcement-algo-evaluation-pipeline:p1:inst-pipe-apply
-            entries.push(entry);
+            entries.push(AppliedEntry {
+                chain,
+                position,
+                ..entry
+            });
             crossings.extend(crossing);
         }
         Ok(Applied { entries, crossings })
@@ -888,37 +1192,170 @@ async fn snapshot_of(
     quota: &Quota,
     now: OffsetDateTime,
 ) -> Result<QuotaSnapshot, TxError> {
-    let (consumed, period) = if quota.quota_type == QuotaType::Consumption {
+    // A read may not write (I3), so it subtracts the expired holds nobody has
+    // returned yet rather than returning them: an expired lease stops counting
+    // against capacity at its TTL, whether or not a sweeper has been by (I4).
+    let counter = if quota.quota_type == QuotaType::Consumption {
         let latest = counter_repo::find_latest(tx, scope, quota.id.as_uuid()).await?;
-        let window = window_of(quota, now);
-        let consumed = latest
-            .filter(|row| row.period_start <= now && now < row.period_end)
-            .map_or(0, |row| u64::try_from(row.consumed).unwrap_or(0));
-        (consumed, Some(window))
+        LockedCounter::consumption(quota, latest, now)
     } else {
         let row = counter_repo::find_allocation(tx, scope, quota.id.as_uuid()).await?;
-        (
-            row.map_or(0, |row| u64::try_from(row.in_flight).unwrap_or(0)),
-            None,
-        )
+        LockedCounter::allocation(row.map(|row| row.in_flight))
     };
-    Ok(QuotaSnapshot {
-        quota_id: quota.id,
-        subject: quota.subject.clone(),
-        metric: quota.metric.clone(),
-        quota_type: quota.quota_type,
-        enforcement_mode: quota.enforcement_mode,
-        cap: quota.cap,
-        consumed,
-        remaining: quota.cap.map(|cap| cap.saturating_sub(consumed)),
-        period,
-        metadata: quota.metadata.clone(),
-        validity_window: quota.validity_window,
-        currently_within_window: quota.validity_window.is_none_or(|w| w.contains(now)),
-    })
+    snapshot_of_locked(tx, scope, quota, &counter, now).await
 }
 
-fn counters_of(entries: &[AppliedEntry]) -> Vec<CounterSnapshot> {
+/// What a Quota's counter holds: the stored value of its current period (or
+/// its allocation row), which period that is, and the window it falls in.
+pub(super) struct LockedCounter {
+    stored: u64,
+    period_id: Option<Uuid>,
+    window: Option<PeriodWindow>,
+}
+
+impl LockedCounter {
+    pub(super) fn consumption(
+        quota: &Quota,
+        latest: Option<quota_consumption_counter::Model>,
+        now: OffsetDateTime,
+    ) -> Self {
+        let current = latest.filter(|row| row.period_start <= now && now < row.period_end);
+        Self {
+            stored: current
+                .as_ref()
+                .map_or(0, |row| u64::try_from(row.consumed).unwrap_or(0)),
+            period_id: current.as_ref().map(|row| row.period_id),
+            window: Some(window_of(quota, now)),
+        }
+    }
+
+    pub(super) fn allocation(in_flight: Option<i64>) -> Self {
+        Self {
+            stored: in_flight.map_or(0, |value| u64::try_from(value).unwrap_or(0)),
+            period_id: None,
+            window: None,
+        }
+    }
+
+    /// The current period row this counter reads, `None` for an allocation
+    /// row or a period with no row yet.
+    pub(super) fn period_id(&self) -> Option<Uuid> {
+        self.period_id
+    }
+}
+
+/// Lock every counter row of `quota` that a write in this transaction can
+/// touch, in the order every writer takes them: its elapsed unsettled periods
+/// oldest first (what settlement locks), then its latest period whatever its
+/// state (what materializing a successor locks), or its allocation row.
+/// Nothing is written: a missing current period reads as zero.
+pub(super) async fn lock_counters_of(
+    tx: &impl DBRunner,
+    scope: &AccessScope,
+    quota: &Quota,
+    now: OffsetDateTime,
+    wait: RowWait,
+) -> Result<LockedCounter, TxError> {
+    if quota.quota_type == QuotaType::Consumption {
+        counter_repo::find_elapsed_unsettled_for_update(tx, scope, quota.id.as_uuid(), now, wait)
+            .await?;
+        let latest =
+            counter_repo::find_latest_for_update(tx, scope, quota.id.as_uuid(), wait).await?;
+        Ok(LockedCounter::consumption(quota, latest, now))
+    } else {
+        let row =
+            counter_repo::find_allocation_for_update(tx, scope, quota.id.as_uuid(), wait).await?;
+        Ok(LockedCounter::allocation(row.map(|row| row.in_flight)))
+    }
+}
+
+/// The snapshot of `quota` from its `counter`, less the expired holds nobody
+/// has returned yet: the per-Quota state every evaluation sees.
+pub(super) async fn snapshot_of_locked(
+    tx: &impl DBRunner,
+    scope: &AccessScope,
+    quota: &Quota,
+    counter: &LockedCounter,
+    now: OffsetDateTime,
+) -> Result<QuotaSnapshot, TxError> {
+    let owed = unreturned_expired(tx, scope, quota.id.as_uuid(), counter.period_id, now).await?;
+    Ok(snapshot_from(quota, counter, owed, now))
+}
+
+/// The snapshot of `quota` from its `counter`, less `owed`, what its expired
+/// holds still occupy: the per-Quota state every snapshot read returns.
+// @cpt-algo:cpt-cf-quota-enforcement-algo-snapshot-state:p1
+// @cpt-dod:cpt-cf-quota-enforcement-dod-snapshot-state-contract:p1
+pub(super) fn snapshot_from(
+    quota: &Quota,
+    counter: &LockedCounter,
+    owed: u64,
+    now: OffsetDateTime,
+) -> QuotaSnapshot {
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-identity
+    let (quota_id, subject, metric, quota_type) = (
+        quota.id,
+        quota.subject.clone(),
+        quota.metric.clone(),
+        quota.quota_type,
+    );
+    // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-identity
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-amounts
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-lazy-expiry:p1:inst-lzy-capacity
+    let consumed = counter.stored.saturating_sub(owed);
+    // @cpt-end:cpt-cf-quota-enforcement-algo-lazy-expiry:p1:inst-lzy-capacity
+    let remaining = quota.cap.map(|cap| cap.saturating_sub(consumed));
+    // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-amounts
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-mode
+    let enforcement_mode = quota.enforcement_mode;
+    // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-mode
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-period-if
+    let period = if quota_type == QuotaType::Consumption {
+        // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-period
+        // The current window: its row's bounds when the row exists, the same
+        // bounds computed from the period type when it does not yet.
+        counter.window
+        // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-period
+    } else {
+        // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-noperiod-else
+        // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-noperiod
+        None
+        // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-noperiod
+        // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-noperiod-else
+    };
+    // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-period-if
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-metadata
+    let metadata = quota.metadata.clone();
+    // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-metadata
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-window
+    let validity_window = quota.validity_window;
+    let currently_within_window = validity_window.is_none_or(|window| window.contains(now));
+    // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-window
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-noattr
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-noheadline
+    // @cpt-begin:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-return
+    // One Quota's own state: the type has no field for policy attribution
+    // and nothing here sums across Quotas.
+    QuotaSnapshot {
+        quota_id,
+        subject,
+        metric,
+        quota_type,
+        enforcement_mode,
+        cap: quota.cap,
+        consumed,
+        remaining,
+        period,
+        metadata,
+        validity_window,
+        currently_within_window,
+    }
+    // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-return
+    // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-noheadline
+    // @cpt-end:cpt-cf-quota-enforcement-algo-snapshot-state:p1:inst-sst-noattr
+}
+
+pub(super) fn counters_of(entries: &[AppliedEntry]) -> Vec<CounterSnapshot> {
     entries
         .iter()
         .map(|entry| CounterSnapshot {
@@ -929,122 +1366,181 @@ fn counters_of(entries: &[AppliedEntry]) -> Vec<CounterSnapshot> {
         .collect()
 }
 
+/// Who a transaction acts as, and what it reads the time and configuration
+/// from and enqueues into.
+#[derive(Clone, Copy)]
+struct TxEnv<'a> {
+    actor: &'a Actor,
+    clock: &'a Clock,
+    enqueuer: &'a Arc<dyn NotificationEnqueuer>,
+    config: &'a ConfigSnapshot,
+}
+
+impl SqlConsumptionStore {
+    /// One attempt of `apply_debit_plan`: lock, replay or evaluate, apply,
+    /// record, all in the caller's transaction.
+    async fn debit_in_tx(
+        tx: &impl DBRunner,
+        scope: &AccessScope,
+        mutation: &OwnedMutation,
+        events: &[NotificationEvent],
+        env: &TxEnv<'_>,
+    ) -> Result<TransitionOutcome<EvaluatedDebit>, TxError> {
+        let TxEnv {
+            actor,
+            clock,
+            enqueuer,
+            config,
+        } = *env;
+        let quotas = Self::lock_applicable(tx, scope, mutation, RowWait::Nowait).await?;
+        // Rank 2: the scope's stripe keeps out a writer of the
+        // same key over other Quotas (I8).
+        lock_scopes::<TxError>(tx, &[&mutation.idempotency.scope]).await?;
+        // Sample time after locking so boundary waits charge the
+        // period in which the transaction commits.
+        let now = clock();
+        if let Replay::Stored(row) =
+            replay_of(tx, scope, &mutation.idempotency, now, Some(RowWait::Nowait)).await?
+        {
+            // Replays return the recorded decision without side effects.
+            return Ok(TransitionOutcome::NoOp(EvaluatedDebit {
+                decision: decision_of(&row.blob)?,
+                mutation: MutationResult::default(),
+                retention: Retention::Recorded {
+                    expires_at: row.expires_at,
+                },
+            }));
+        }
+        let (policy, decision) = Self::evaluate_locked(tx, scope, &quotas, mutation, now).await?;
+        if decision.denied_reason() == Some(NO_APPLICABLE_QUOTA) {
+            // The one denial that records nothing at all:
+            // provisioning a Quota must change the answer.
+            return Ok(TransitionOutcome::Applied(EvaluatedDebit {
+                decision,
+                mutation: MutationResult::default(),
+                retention: Retention::Unrecorded,
+            }));
+        }
+        let expires_at = expires_at(
+            config,
+            mutation.applicable.tenant_id,
+            mutation.applicable.metric.as_str(),
+            now,
+        );
+        let applied = if matches!(decision.result, DecisionResult::Allowed) {
+            let applied =
+                Self::apply_plan(tx, scope, actor, &quotas, &decision, now, enqueuer).await?;
+            write_charge(
+                tx,
+                scope,
+                &ChargeWrite {
+                    write: &mutation.idempotency,
+                    decision: &decision,
+                    policy: Some(&policy),
+                    authorized: mutation.authorized,
+                    metric: mutation.applicable.metric.as_str(),
+                    amount: mutation.amount,
+                    entries: &applied.entries,
+                    return_window_end: expires_at,
+                    now,
+                },
+            )
+            .await?;
+            applied
+        } else {
+            write_record(
+                tx,
+                scope,
+                &RecordWrite {
+                    write: &mutation.idempotency,
+                    blob: RecordBlob::Decision(&decision),
+                    policy: Some(&policy),
+                    expires_at,
+                    now,
+                },
+            )
+            .await?;
+            Applied {
+                entries: Vec::new(),
+                crossings: Vec::new(),
+            }
+        };
+        let mut result = MutationResult {
+            counters: counters_of(&applied.entries),
+            threshold_crossings: applied.crossings,
+            event_ids: Vec::new(),
+        };
+        if !applied.entries.is_empty() {
+            for entry in &applied.entries {
+                operation_log_repo::append(
+                    tx,
+                    scope,
+                    Entry {
+                        tenant_id: mutation.applicable.tenant_id.as_uuid(),
+                        quota_id: entry.quota_id,
+                        operation: operation_log_repo::OP_DEBIT,
+                        actor,
+                        record_version: 1,
+                        detail: String::new(),
+                        occurred_at: now,
+                    },
+                )
+                .await?;
+            }
+            // Caller events belong to a mutation that happened.
+            enqueuer.enqueue_all(tx, events).await?;
+            result.event_ids = events.iter().map(|e| e.event_id).collect();
+        }
+        Ok(TransitionOutcome::Applied(EvaluatedDebit {
+            decision,
+            mutation: result,
+            retention: Retention::Recorded { expires_at },
+        }))
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
     async fn apply_debit_plan(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         scope: &AccessScope,
         mutation: &EvaluatedMutation<'_>,
         events: &[NotificationEvent],
     ) -> Result<TransitionOutcome<EvaluatedDebit>, StorageError> {
         const OPERATION: &str = "apply debit plan";
-        let actor = actor_of(ctx);
+        let actor = actor.clone();
+        let config = self.config().await?;
+        let budget = ContentionBudget::of(&config, [mutation.applicable.metric.as_str()]);
         // Each retry is a complete transaction.
         for attempt in 0..RACE_ATTEMPTS {
-            let enqueuer = Arc::clone(&self.enqueuer);
-            let clock = Arc::clone(&self.clock);
-            let actor = actor.clone();
-            let scope = scope.clone();
-            let events = events.to_vec();
-            let mutation = OwnedMutation::of(mutation);
-            let result = self
-                .db
-                .transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
-                        let scope = &scope;
-                        let mutation = &mutation;
-                        let events = &events;
-                        let quotas = Self::lock_applicable(tx, scope, &mutation.applicable).await?;
-                        // Sample time after locking so boundary waits charge the
-                        // period in which the transaction commits.
-                        let now = clock();
-                        if let Replay::Stored(row) =
-                            replay_of(tx, scope, &mutation.idempotency, now, true).await?
-                        {
-                            // Replays return the recorded decision without side effects.
-                            return Ok(TransitionOutcome::NoOp(EvaluatedDebit {
-                                decision: decision_of(&row.decision_blob)?,
-                                mutation: MutationResult::default(),
-                                retention: Retention::Recorded {
-                                    expires_at: row.expires_at,
-                                },
-                            }));
-                        }
-                        let (policy, decision) =
-                            Self::evaluate(tx, scope, &quotas, mutation, now).await?;
-                        if decision.denied_reason() == Some(NO_APPLICABLE_QUOTA) {
-                            // The one denial that records nothing at all:
-                            // provisioning a Quota must change the answer.
-                            return Ok(TransitionOutcome::Applied(EvaluatedDebit {
-                                decision,
-                                mutation: MutationResult::default(),
-                                retention: Retention::Unrecorded,
-                            }));
-                        }
-                        let applied = if matches!(decision.result, DecisionResult::Allowed) {
-                            Self::apply_plan(tx, scope, &quotas, &decision, now, &enqueuer).await?
-                        } else {
-                            Applied {
-                                entries: Vec::new(),
-                                crossings: Vec::new(),
-                            }
-                        };
-                        let expires_at = expires_at(
-                            tx,
-                            mutation.applicable.tenant_id,
-                            mutation.applicable.metric.as_str(),
-                            now,
-                        )
-                        .await?;
-                        write_record(
-                            tx,
-                            scope,
-                            &RecordWrite {
-                                write: &mutation.idempotency,
-                                decision: &decision,
-                                entries: Some(&applied.entries),
-                                authorized: Some(mutation.authorized),
-                                policy: Some(&policy),
-                                expires_at,
-                                now,
-                            },
-                        )
-                        .await?;
-                        let mut result = MutationResult {
-                            counters: counters_of(&applied.entries),
-                            threshold_crossings: applied.crossings,
-                            event_ids: Vec::new(),
-                        };
-                        if !applied.entries.is_empty() {
-                            for entry in &applied.entries {
-                                operation_log_repo::append(
-                                    tx,
-                                    scope,
-                                    Entry {
-                                        tenant_id: mutation.applicable.tenant_id.as_uuid(),
-                                        quota_id: entry.quota_id,
-                                        operation: operation_log_repo::OP_DEBIT,
-                                        actor: &actor,
-                                        record_version: 1,
-                                        detail: String::new(),
-                                        occurred_at: now,
-                                    },
-                                )
-                                .await?;
-                            }
-                            // Caller events belong to a mutation that happened.
-                            enqueuer.enqueue_all(tx, events).await?;
-                            result.event_ids = events.iter().map(|e| e.event_id).collect();
-                        }
-                        Ok::<_, TxError>(TransitionOutcome::Applied(EvaluatedDebit {
-                            decision,
-                            mutation: result,
-                            retention: Retention::Recorded { expires_at },
-                        }))
-                    })
-                })
-                .await;
+            // A refused lock rolls this transaction back and runs it
+            // again under the budget; a race goes to the arbiter below.
+            let result = with_budget(budget, || {
+                let wakes = AttemptWakes::begin(&self.enqueuer);
+                let enqueuer = wakes.enqueuer();
+                let clock = Arc::clone(&self.clock);
+                let actor = actor.clone();
+                let scope = scope.clone();
+                let events = events.to_vec();
+                let mutation = OwnedMutation::of(mutation);
+                let config = Arc::clone(&config);
+                settling(
+                    wakes,
+                    self.db.transaction_ref_mapped(move |tx| {
+                        Box::pin(async move {
+                            let env = TxEnv {
+                                actor: &actor,
+                                clock: &clock,
+                                enqueuer: &enqueuer,
+                                config: &config,
+                            };
+                            Self::debit_in_tx(tx, &scope, &mutation, &events, &env).await
+                        })
+                    }),
+                )
+            })
+            .await;
             match result {
                 Ok(outcome) => return Ok(outcome),
                 Err(TxError::Raced(lost)) => {
@@ -1052,7 +1548,7 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
                     // record; if it has since gone, run the operation again.
                     if let Some(record) = self.winner_of(&lost).await? {
                         return Ok(TransitionOutcome::NoOp(EvaluatedDebit {
-                            decision: decision_of(&record.decision_blob)
+                            decision: decision_of(&record.blob)
                                 .map_err(|error| lift(OPERATION, error))?,
                             mutation: MutationResult::default(),
                             retention: Retention::Recorded {
@@ -1073,9 +1569,20 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
         ))
     }
 
+    async fn apply_batch_debit(
+        &self,
+        actor: &Actor,
+        scope: &AccessScope,
+        batch: &quota_enforcement_sdk::EvaluatedBatch<'_>,
+        events: &[NotificationEvent],
+    ) -> Result<TransitionOutcome<Vec<EvaluatedDebit>>, StorageError> {
+        self.apply_batch_debit_impl(actor, scope, batch, events)
+            .await
+    }
+
     async fn apply_credit(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         scope: &AccessScope,
         quota_id: QuotaId,
         amount: u64,
@@ -1083,149 +1590,182 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
         events: &[NotificationEvent],
     ) -> Result<TransitionOutcome<AppliedMutation>, StorageError> {
         const OPERATION: &str = "apply credit";
-        let actor = actor_of(ctx);
+        let actor = actor.clone();
+        let metric = self
+            .metric_of(scope, quota_id.as_uuid())
+            .await
+            .map_err(|error| lift(OPERATION, error))?;
+        let config = self.config().await?;
+        let budget = ContentionBudget::of(&config, metric.as_deref());
         // The Quota row lock normally serializes credits; the arbiter is a
         // defensive fallback.
         for attempt in 0..RACE_ATTEMPTS {
-            let actor = actor.clone();
-            let enqueuer = Arc::clone(&self.enqueuer);
-            let clock = Arc::clone(&self.clock);
-            let scope = scope.clone();
-            let events = events.to_vec();
-            let idempotency = idempotency.clone();
-            let result = self
-                .db
-                .transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
-                        let scope = &scope;
-                        let events: &[NotificationEvent] = &events;
-                        // Check replay before guards that apply only to fresh credits.
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-lock
-                        let row = quota_repo::find_by_id(tx, scope, quota_id.as_uuid(), true)
+            // A refused lock rolls this transaction back and runs it
+            // again under the budget; a race goes to the arbiter below.
+            let result = with_budget(budget, || {
+                let actor = actor.clone();
+                let wakes = AttemptWakes::begin(&self.enqueuer);
+                let enqueuer = wakes.enqueuer();
+                let clock = Arc::clone(&self.clock);
+                let scope = scope.clone();
+                let events = events.to_vec();
+                let idempotency = idempotency.clone();
+                let config = Arc::clone(&config);
+                settling(
+                    wakes,
+                    self.db.transaction_ref_mapped(move |tx| {
+                        Box::pin(async move {
+                            let scope = &scope;
+                            let events: &[NotificationEvent] = &events;
+                            // Check replay before guards that apply only to fresh credits.
+                            // @cpt-begin:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-lock
+                            let row = quota_repo::find_by_id(
+                                tx,
+                                scope,
+                                quota_id.as_uuid(),
+                                Some(RowWait::Nowait),
+                            )
                             .await?
                             .ok_or(StorageError::QuotaNotFound { id: quota_id })?;
-                        let quota = quota_mapping::row_to_quota(row)?;
-                        // @cpt-end:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-lock
-                        // The row is locked now, so this is the instant the period
-                        // guard and the record's retention are both keyed on.
-                        let now = clock();
-                        if quota.tenant_id != TenantId::new(idempotency.tenant_id.as_uuid()) {
-                            return Err(StorageError::SubjectOutOfScope.into());
-                        }
-                        let write = idempotency.clone().complete(
-                            IdempotencySubjectKey::of(std::slice::from_ref(&quota.subject)),
-                            OperationType::Credit,
-                        );
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-idem
-                        if let Replay::Stored(stored) =
-                            replay_of(tx, scope, &write, now, true).await?
-                        {
-                            return Ok(TransitionOutcome::NoOp(AppliedMutation {
-                                decision: decision_of(&stored.decision_blob)?,
-                                mutation: MutationResult::default(),
-                                expires_at: stored.expires_at,
-                            }));
-                        }
-                        // @cpt-end:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-idem
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-guard-if
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-guard
-                        if quota.status == QuotaStatus::Deactivated {
-                            return Err(StorageError::QuotaDeactivated { id: quota_id }.into());
-                        }
-                        let period_id = if quota.quota_type == QuotaType::Consumption {
-                            // Credit uses calendar closure; materialize an absent
-                            // current row.
-                            let latest =
-                                counter_repo::find_latest_for_update(tx, scope, quota_id.as_uuid())
-                                    .await?;
-                            if latest.is_some_and(|row| now >= row.period_end) {
-                                return Err(StorageError::PeriodClosed.into());
+                            let quota = quota_mapping::row_to_quota(row)?;
+                            // @cpt-end:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-lock
+                            // The row is locked now, so this is the instant the period
+                            // guard and the record's retention are both keyed on.
+                            let now = clock();
+                            if quota.tenant_id != TenantId::new(idempotency.tenant_id.as_uuid()) {
+                                return Err(StorageError::SubjectOutOfScope.into());
                             }
-                            // @cpt-end:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-guard
-                            // @cpt-end:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-guard-if
-                            let row = ensure_current_period(tx, scope, &quota, now).await?;
-                            settle_elapsed_rows(tx, scope, &quota, now, &enqueuer).await?;
-                            Some(row.period_id)
-                        } else {
-                            None
-                        };
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-apply
-                        let value =
-                            credit_counter(tx, scope, quota_id.as_uuid(), period_id, amount, now)
+                            let write = idempotency.clone().complete(OperationType::Credit);
+                            // Rank 2: the scope's stripe (I8).
+                            lock_scopes::<TxError>(tx, &[&write.scope]).await?;
+                            // @cpt-begin:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-idem
+                            if let Replay::Stored(stored) =
+                                replay_of(tx, scope, &write, now, Some(RowWait::Nowait)).await?
+                            {
+                                return Ok(TransitionOutcome::NoOp(AppliedMutation {
+                                    decision: decision_of(&stored.blob)?,
+                                    mutation: MutationResult::default(),
+                                }));
+                            }
+                            // @cpt-end:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-idem
+                            // @cpt-begin:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-guard-if
+                            // @cpt-begin:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-guard
+                            if quota.status == QuotaStatus::Deactivated {
+                                return Err(StorageError::QuotaDeactivated { id: quota_id }.into());
+                            }
+                            let period_id = if quota.quota_type == QuotaType::Consumption {
+                                // Credit uses calendar closure; materialize an absent
+                                // current row.
+                                let latest = counter_repo::find_latest_for_update(
+                                    tx,
+                                    scope,
+                                    quota_id.as_uuid(),
+                                    RowWait::Nowait,
+                                )
                                 .await?;
-                        let entry = AppliedEntry {
-                            quota_id: quota_id.as_uuid(),
-                            period_id,
-                            amount,
-                            value,
-                        };
-                        let decision = Decision::allowed_with_plan(
-                            [(quota_id, quota_enforcement_sdk::QuotaDebitPlan { amount })]
-                                .into_iter()
-                                .collect(),
-                        );
-                        let expires_at =
-                            expires_at(tx, quota.tenant_id, quota.metric.as_str(), now).await?;
-                        // A credit evaluates no policy, so its record carries
-                        // neither engine attribution nor a reversible movement.
-                        write_record(
-                            tx,
-                            scope,
-                            &RecordWrite {
-                                write: &write,
-                                decision: &decision,
-                                entries: None,
-                                authorized: None,
-                                policy: None,
-                                expires_at,
+                                if latest.is_some_and(|row| now >= row.period_end) {
+                                    return Err(StorageError::PeriodClosed.into());
+                                }
+                                // @cpt-end:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-guard
+                                // @cpt-end:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-guard-if
+                                let row =
+                                    ensure_current_period(tx, scope, &quota, now, RowWait::Nowait)
+                                        .await?;
+                                settle_elapsed_rows(
+                                    tx,
+                                    scope,
+                                    &actor,
+                                    &quota,
+                                    now,
+                                    &enqueuer,
+                                    RowWait::Nowait,
+                                )
+                                .await?;
+                                Some(row.period_id)
+                            } else {
+                                None
+                            };
+                            // @cpt-begin:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-apply
+                            let value = credit_counter(
+                                tx,
+                                scope,
+                                quota_id.as_uuid(),
+                                period_id,
+                                amount,
                                 now,
-                            },
-                        )
-                        .await?;
-                        operation_log_repo::append(
-                            tx,
-                            scope,
-                            Entry {
-                                tenant_id: quota.tenant_id.as_uuid(),
-                                quota_id: quota_id.as_uuid(),
-                                operation: operation_log_repo::OP_CREDIT,
-                                actor: &actor,
-                                record_version: 1,
-                                detail: String::new(),
-                                occurred_at: now,
-                            },
-                        )
-                        .await?;
-                        let adjusted = quota_event(
-                            &quota,
-                            NotificationEventKind::QuotaCounterAdjusted,
-                            // The consumer identity the operation was authorized
-                            // under travels with the event, not only to the log:
-                            // a sink has to answer who adjusted the counter.
-                            json!({
-                                "credited_amount": amount,
-                                "quota_id": quota_id,
-                                "principal": actor.subject_id,
-                            }),
-                            now,
-                        );
-                        enqueuer
-                            .enqueue_all(tx, std::slice::from_ref(&adjusted))
+                                RowWait::Nowait,
+                            )
                             .await?;
-                        enqueuer.enqueue_all(tx, events).await?;
-                        // @cpt-end:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-apply
-                        Ok::<_, TxError>(TransitionOutcome::Applied(AppliedMutation {
-                            decision,
-                            mutation: MutationResult {
-                                counters: counters_of(std::slice::from_ref(&entry)),
-                                threshold_crossings: Vec::new(),
-                                event_ids: events.iter().map(|e| e.event_id).collect(),
-                            },
-                            expires_at,
-                        }))
-                    })
-                })
-                .await;
+                            let entry = AppliedEntry {
+                                quota_id: quota_id.as_uuid(),
+                                period_id,
+                                amount,
+                                value,
+                                chain: 0,
+                                position: 0,
+                            };
+                            let decision = Decision::allowed_with_plan(plan_of([entry.planned()]));
+                            let expires_at =
+                                expires_at(&config, quota.tenant_id, quota.metric.as_str(), now);
+                            // A credit evaluates no policy and writes no charge.
+                            write_record(
+                                tx,
+                                scope,
+                                &RecordWrite {
+                                    write: &write,
+                                    blob: RecordBlob::Decision(&decision),
+                                    policy: None,
+                                    expires_at,
+                                    now,
+                                },
+                            )
+                            .await?;
+                            operation_log_repo::append(
+                                tx,
+                                scope,
+                                Entry {
+                                    tenant_id: quota.tenant_id.as_uuid(),
+                                    quota_id: quota_id.as_uuid(),
+                                    operation: operation_log_repo::OP_CREDIT,
+                                    actor: &actor,
+                                    record_version: 1,
+                                    detail: String::new(),
+                                    occurred_at: now,
+                                },
+                            )
+                            .await?;
+                            let adjusted = quota_event(
+                                &actor,
+                                &quota,
+                                NotificationEventKind::QuotaCounterAdjusted,
+                                // The consumer identity the operation was authorized
+                                // under travels with the event, not only to the log:
+                                // a sink has to answer who adjusted the counter.
+                                json!({
+                                    "credited_amount": amount,
+                                    "quota_id": quota_id,
+                                    "principal": actor.to_string(),
+                                }),
+                                now,
+                            );
+                            enqueuer
+                                .enqueue_all(tx, std::slice::from_ref(&adjusted))
+                                .await?;
+                            enqueuer.enqueue_all(tx, events).await?;
+                            // @cpt-end:cpt-cf-quota-enforcement-flow-credit:p1:inst-cre-apply
+                            Ok::<_, TxError>(TransitionOutcome::Applied(AppliedMutation {
+                                decision,
+                                mutation: MutationResult {
+                                    counters: counters_of(std::slice::from_ref(&entry)),
+                                    threshold_crossings: Vec::new(),
+                                    event_ids: events.iter().map(|e| e.event_id).collect(),
+                                },
+                            }))
+                        })
+                    }),
+                )
+            })
+            .await;
             match result {
                 Ok(outcome) => return Ok(outcome),
                 Err(TxError::Raced(lost)) => {
@@ -1244,310 +1784,49 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
             "idempotency arbiter",
             &"the key is being written concurrently",
         ))
+    }
+
+    async fn apply_return(
+        &self,
+        actor: &Actor,
+        scope: &AccessScope,
+        ret: &ChargeReturn,
+        events: &[NotificationEvent],
+    ) -> Result<TransitionOutcome<AppliedMutation>, StorageError> {
+        self.apply_return_impl(actor, scope, ret, events).await
     }
 
     async fn apply_rollback(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         scope: &AccessScope,
         target: &RollbackTarget,
-        idempotency: &IdempotencyWrite,
         events: &[NotificationEvent],
     ) -> Result<TransitionOutcome<AppliedMutation>, StorageError> {
-        const OPERATION: &str = "apply rollback";
-        let actor = actor_of(ctx);
-        // The original row lock normally serializes rollbacks; the arbiter also
-        // protects a reused key that reaches different Quotas.
-        for attempt in 0..RACE_ATTEMPTS {
-            let actor = actor.clone();
-            let enqueuer = Arc::clone(&self.enqueuer);
-            let clock = Arc::clone(&self.clock);
-            let scope = scope.clone();
-            let events = events.to_vec();
-            let idempotency = idempotency.clone();
-            let target = target.clone();
-            let result = self
-                .db
-                .transaction_ref_mapped(move |tx| {
-                    Box::pin(async move {
-                        let scope = &scope;
-                        let events: &[NotificationEvent] = &events;
-                        let target = &target;
-                        let idempotency = &idempotency;
-                        let now = clock();
-                        // Check the rollback key first so replay outlives the
-                        // original record's retention window.
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-idem
-                        if let Replay::Stored(stored) =
-                            replay_of(tx, scope, idempotency, now, true).await?
-                        {
-                            return Ok(TransitionOutcome::NoOp(AppliedMutation {
-                                decision: decision_of(&stored.decision_blob)?,
-                                mutation: MutationResult::default(),
-                                expires_at: stored.expires_at,
-                            }));
-                        }
-                        // @cpt-end:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-idem
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-unknown-if
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-unknown
-                        let unknown = || StorageError::OperationNotFound {
-                            key: target.original.key.clone(),
-                        };
-                        // @cpt-begin:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-lookup
-                        let original_key = scope_key_of(&target.original);
-                        let original = idem_repo::find(tx, scope, &original_key, now, true)
-                            .await?
-                            .ok_or_else(unknown)?;
-                        // @cpt-end:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-lookup
-                        // Bind authorization to the original metric and resource,
-                        // not only its subjects.
-                        let authorized = original
-                            .attribution_hash
-                            .clone()
-                            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-                            .map(AttributionDigest::from_bytes);
-                        if authorized != Some(target.authorized) {
-                            return Err(unknown().into());
-                        }
-                        let entries: Vec<AppliedEntry> = match &original.applied_entries {
-                            Some(json) => serde_json::from_str(json)?,
-                            None => return Err(unknown().into()),
-                        };
-                        if entries.is_empty() {
-                            return Err(unknown().into());
-                        }
-                        // @cpt-end:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-unknown
-                        // @cpt-end:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-unknown-if
-                        let already_reversed = original.reversed_by_key.is_some();
-                        let mut reversed = Vec::new();
-                        let mut quotas = Vec::new();
-                        if !already_reversed {
-                            let mut ordered = entries.clone();
-                            ordered.sort_by_key(|entry| entry.quota_id);
-                            for entry in &ordered {
-                                let row = quota_repo::find_by_id(tx, scope, entry.quota_id, true)
-                                    .await?
-                                    .ok_or_else(unknown)?;
-                                // A Quota deactivated since is still reversed:
-                                // deactivation forbids new consumption, not the
-                                // undo of a committed one.
-                                let quota = quota_mapping::row_to_quota(row)?;
-                                if let Some(period_id) = entry.period_id {
-                                    let period = counter_repo::find_by_period_id_for_update(
-                                        tx, scope, period_id,
-                                    )
-                                    .await?
-                                    .ok_or_else(unknown)?;
-                                    // Closure is settlement-keyed here: the closing
-                                    // period stays reversible until its rollover
-                                    // event has been emitted.
-                                    // @cpt-begin:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-settled-if
-                                    // @cpt-begin:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-settled
-                                    if period.is_settled {
-                                        return Err(StorageError::PeriodClosed.into());
-                                    }
-                                    // @cpt-end:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-settled
-                                    // @cpt-end:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-settled-if
-                                }
-                                quotas.push(quota);
-                            }
-                            // @cpt-begin:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-apply
-                            for (entry, quota) in ordered.iter().zip(&quotas) {
-                                let value = credit_counter(
-                                    tx,
-                                    scope,
-                                    entry.quota_id,
-                                    entry.period_id,
-                                    entry.amount,
-                                    now,
-                                )
-                                .await?;
-                                reversed.push(AppliedEntry {
-                                    value,
-                                    ..entry.clone()
-                                });
-                                let _ = quota;
-                            }
-                        }
-                        let plan = if already_reversed {
-                            std::collections::BTreeMap::new()
-                        } else {
-                            reversed
-                                .iter()
-                                .map(|entry| {
-                                    (
-                                        QuotaId::new(entry.quota_id),
-                                        quota_enforcement_sdk::QuotaDebitPlan {
-                                            amount: entry.amount,
-                                        },
-                                    )
-                                })
-                                .collect()
-                        };
-                        let decision = Decision::allowed_with_plan(plan);
-                        let metric = quotas
-                            .first()
-                            .map_or_else(String::new, |quota| quota.metric.as_str().to_owned());
-                        let expires_at =
-                            expires_at(tx, idempotency.scope.tenant_id, &metric, now).await?;
-                        write_record(
-                            tx,
-                            scope,
-                            &RecordWrite {
-                                write: idempotency,
-                                decision: &decision,
-                                entries: None,
-                                authorized: None,
-                                policy: None,
-                                expires_at,
-                                now,
-                            },
-                        )
-                        .await?;
-                        if !already_reversed {
-                            // Reversal happens once however many rollback keys
-                            // target the original.
-                            idem_repo::mark_reversed(
-                                tx,
-                                scope,
-                                &original_key,
-                                &idempotency.scope.key,
-                            )
-                            .await?;
-                            for (entry, quota) in reversed.iter().zip(&quotas) {
-                                operation_log_repo::append(
-                                    tx,
-                                    scope,
-                                    Entry {
-                                        tenant_id: quota.tenant_id.as_uuid(),
-                                        quota_id: entry.quota_id,
-                                        operation: operation_log_repo::OP_ROLLBACK,
-                                        actor: &actor,
-                                        record_version: 1,
-                                        detail: String::new(),
-                                        occurred_at: now,
-                                    },
-                                )
-                                .await?;
-                                // Emitted even inside the settlement window:
-                                // ADR-0004 silences adjusted and threshold events
-                                // there, not this one.
-                                let event = quota_event(
-                                    quota,
-                                    NotificationEventKind::QuotaRollbackApplied,
-                                    json!({
-                                        "original_idempotency_key": target.original.key,
-                                        "rolled_back_amount": entry.amount,
-                                        "quota_id": QuotaId::new(entry.quota_id),
-                                        "principal": actor.subject_id,
-                                    }),
-                                    now,
-                                );
-                                enqueuer
-                                    .enqueue_all(tx, std::slice::from_ref(&event))
-                                    .await?;
-                            }
-                            enqueuer.enqueue_all(tx, events).await?;
-                            // @cpt-end:cpt-cf-quota-enforcement-flow-rollback:p1:inst-rlb-apply
-                        }
-                        Ok::<_, TxError>(TransitionOutcome::Applied(AppliedMutation {
-                            decision,
-                            mutation: MutationResult {
-                                counters: counters_of(&reversed),
-                                threshold_crossings: Vec::new(),
-                                event_ids: if already_reversed {
-                                    Vec::new()
-                                } else {
-                                    events.iter().map(|e| e.event_id).collect()
-                                },
-                            },
-                            expires_at,
-                        }))
-                    })
-                })
-                .await;
-            match result {
-                Ok(outcome) => return Ok(outcome),
-                Err(TxError::Raced(lost)) => {
-                    if let Some(outcome) = self.applied_winner(OPERATION, &lost).await? {
-                        return Ok(outcome);
-                    }
-                    if attempt + 1 == RACE_ATTEMPTS {
-                        return Err(lift(OPERATION, TxError::Raced(lost)));
-                    }
-                }
-                Err(error) => return Err(lift(OPERATION, error)),
-            }
-        }
-        Err(unavailable(
-            OPERATION,
-            "idempotency arbiter",
-            &"the key is being written concurrently",
-        ))
+        self.apply_rollback_impl(actor, scope, target, events).await
     }
 
+    // The counter and the expired holds that correct it are two statements, so
+    // they are read under `RepeatableRead`: at `ReadCommitted` a sweeper
+    // committing between them would pair a pre-return counter with a
+    // post-return correction and over-report usage, denying work that fits.
     async fn read_quota_snapshot(
         &self,
-        _ctx: &SecurityContext,
         scope: &AccessScope,
         applicable: &ApplicableQuotas,
     ) -> Result<Vec<QuotaSnapshot>, StorageError> {
-        const OPERATION: &str = "read quota snapshot";
-        let now = self.now();
-        let subjects: Vec<(String, String)> = applicable
-            .subjects
-            .iter()
-            .map(|s| (s.projection_type.to_string(), s.subject_id.clone()))
-            .collect();
-        let conn = self
-            .db
-            .conn()
-            .map_err(|error| unavailable(OPERATION, "connection", &error))?;
-        let ids = quota_repo::find_applicable_ids(
-            &conn,
-            scope,
-            applicable.tenant_id.as_uuid(),
-            applicable.metric.as_str(),
-            &subjects,
-        )
-        .await
-        .map_err(|error| lift(OPERATION, error.into()))?;
-        let mut snapshots = Vec::with_capacity(ids.len());
-        for id in ids {
-            let Some(row) = quota_repo::find_by_id(&conn, scope, id, false)
-                .await
-                .map_err(|error| lift(OPERATION, error.into()))?
-            else {
-                continue;
-            };
-            let quota =
-                quota_mapping::row_to_quota(row).map_err(|error| lift(OPERATION, error.into()))?;
-            // I3 permits materializing only the row being read, without
-            // settlement or outbox events.
-            if quota.quota_type == QuotaType::Consumption {
-                let quota = quota.clone();
-                let scope = scope.clone();
-                let clock = Arc::clone(&self.clock);
-                self.db
-                    .transaction_ref_mapped(move |tx| {
-                        Box::pin(async move {
-                            // Read under the lock this transaction takes, so a
-                            // read that waited out a boundary materializes the
-                            // period it is actually in.
-                            ensure_current_period(tx, &scope, &quota, clock()).await?;
-                            Ok::<_, TxError>(())
-                        })
-                    })
-                    .await
-                    .map_err(|error| lift(OPERATION, error))?;
-            }
-            snapshots.push(
-                snapshot_of(&conn, scope, &quota, now)
-                    .await
-                    .map_err(|error| lift(OPERATION, error))?,
-            );
-        }
-        Ok(snapshots)
+        self.read_quota_snapshot_impl(scope, applicable).await
+    }
+
+    async fn bulk_read_quota_snapshot(
+        &self,
+        scope: &AccessScope,
+        pairs: &[ApplicableQuotas],
+        page: PageRequest,
+        in_window_only: bool,
+    ) -> Result<PageResult<QuotaSnapshot>, StorageError> {
+        self.bulk_read_quota_snapshot_impl(scope, pairs, page, in_window_only)
+            .await
     }
 
     async fn lookup_idempotency(
@@ -1556,7 +1835,6 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
     ) -> Result<Option<IdempotencyRecord>, StorageError> {
         const OPERATION: &str = "lookup idempotency";
         let now = self.now();
-        let key = scope_key_of(scope_of);
         // A lookup is the caller's own key; the tenant scope it carries is the
         // one the PDP authorized for this operation.
         let scope = AccessScope::allow_all();
@@ -1564,10 +1842,12 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
             .db
             .conn()
             .map_err(|error| unavailable(OPERATION, "connection", &error))?;
-        let row = idem_repo::find(&conn, &scope, &key, now, false)
+        // @cpt-begin:cpt-cf-quota-enforcement-algo-idempotency-replay:p1:inst-idem-lookup
+        let row = find_stored(&conn, &scope, scope_of, now, None)
             .await
             .map_err(|error| lift(OPERATION, error.into()))?;
-        row.map(record_to_model)
+        // @cpt-end:cpt-cf-quota-enforcement-algo-idempotency-replay:p1:inst-idem-lookup
+        row.map(|row| record_to_model(scope_of, row))
             .transpose()
             .map_err(|error| lift(OPERATION, error))
     }
@@ -1578,28 +1858,34 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
         before: OffsetDateTime,
     ) -> Result<u64, StorageError> {
         const OPERATION: &str = "reclaim idempotency";
-        let conn = self
-            .db
-            .conn()
-            .map_err(|error| unavailable(OPERATION, "connection", &error))?;
-        let scope = AccessScope::allow_all();
-        let doomed = idem_repo::select_expired(&conn, &scope, batch_size, before)
+        // One transaction per batch, under the writers' protocol: the scopes'
+        // stripes first — skipped, not waited on, while a writer holds one —
+        // then a delete that re-checks the expiry, so a record a writer put
+        // in place of an expired one since the selection survives. Charges
+        // live in their own table and are never touched here.
+        self.db
+            .transaction_ref_mapped(move |tx| {
+                Box::pin(async move {
+                    let all = AccessScope::allow_all();
+                    let doomed = idem_repo::select_expired(tx, &all, batch_size, before).await?;
+                    let mut keys: Vec<_> = doomed
+                        .iter()
+                        .map(
+                            |(tenant_id, operation_type, idem_key)| idem_repo::ScopeKey {
+                                tenant_id: *tenant_id,
+                                operation_type,
+                                idem_key,
+                            },
+                        )
+                        .collect();
+                    let stripes: Vec<i32> = keys.iter().map(idem_repo::stripe_of).collect();
+                    let locked = idem_repo::try_lock_stripes(tx, &stripes).await?;
+                    keys.retain(|key| locked.contains(&idem_repo::stripe_of(key)));
+                    Ok::<_, TxError>(idem_repo::delete_if_expired(tx, &all, &keys, before).await?)
+                })
+            })
             .await
-            .map_err(|error| lift(OPERATION, error.into()))?;
-        // Re-checked per key, so a record a writer replaced meanwhile survives.
-        let mut deleted = 0;
-        for (tenant_id, subject_key, operation_type, idem_key) in &doomed {
-            let key = idem_repo::ScopeKey {
-                tenant_id: *tenant_id,
-                subject_key,
-                operation_type,
-                idem_key,
-            };
-            deleted += idem_repo::delete_if_expired(&conn, &scope, &key, before)
-                .await
-                .map_err(|error| lift(OPERATION, error.into()))?;
-        }
-        Ok(deleted)
+            .map_err(|error| lift(OPERATION, error))
     }
 
     async fn reclaim_operation_log(
@@ -1616,27 +1902,55 @@ impl crate::domain::ports::ConsumptionStore for SqlConsumptionStore {
             .await
             .map_err(|error| lift(OPERATION, error.into()))
     }
+
+    async fn reclaim_expired_charges(
+        &self,
+        batch_size: u32,
+        now: OffsetDateTime,
+    ) -> Result<u64, StorageError> {
+        self.reclaim_expired_charges_impl(batch_size, now).await
+    }
+
+    async fn read_held_allocation_charge_stats(
+        &self,
+        before: OffsetDateTime,
+    ) -> Result<Vec<quota_enforcement_sdk::HeldAllocationCharges>, StorageError> {
+        self.read_held_allocation_charge_stats_impl(before).await
+    }
 }
 
 impl SqlConsumptionStore {
+    /// The metric of a Quota, read without a lock: it names the contention
+    /// budget, which has to be known before the first lock is taken. `None`
+    /// for an unknown Quota, whose transaction then reports it properly.
+    pub(super) async fn metric_of(
+        &self,
+        scope: &AccessScope,
+        quota_id: Uuid,
+    ) -> Result<Option<String>, TxError> {
+        let conn = self.db.conn().map_err(TxError::Db)?;
+        Ok(quota_repo::find_by_id(&conn, scope, quota_id, None)
+            .await?
+            .map(|row| row.metric))
+    }
+
     /// After losing the record's primary key, read the record that won.
     ///
     /// `None` means the winner rolled back too, so the operation simply runs
     /// again. A record under the same scope carrying a different payload is
     /// the caller's conflict, not a race to retry.
-    async fn winner_of(
+    pub(super) async fn winner_of(
         &self,
         lost: &IdempotencyWrite,
-    ) -> Result<Option<idempotency_row::Model>, StorageError> {
+    ) -> Result<Option<StoredRecord>, StorageError> {
         const OPERATION: &str = "resolve idempotency race";
         let now = self.now();
-        let key = scope_key_of(&lost.scope);
         let scope = AccessScope::allow_all();
         let conn = self
             .db
             .conn()
             .map_err(|error| unavailable(OPERATION, "connection", &error))?;
-        let Some(row) = idem_repo::find(&conn, &scope, &key, now, false)
+        let Some(row) = find_stored(&conn, &scope, &lost.scope, now, None)
             .await
             .map_err(|error| lift(OPERATION, error.into()))?
         else {
@@ -1658,23 +1972,15 @@ impl SqlConsumptionStore {
         let Some(row) = self.winner_of(lost).await? else {
             return Ok(None);
         };
-        let decision = decision_of(&row.decision_blob).map_err(|error| lift(operation, error))?;
+        let decision = decision_of(&row.blob).map_err(|error| lift(operation, error))?;
         Ok(Some(TransitionOutcome::NoOp(AppliedMutation {
             decision,
             mutation: MutationResult::default(),
-            expires_at: row.expires_at,
         })))
-    }
-}
-
-fn actor_of(ctx: &SecurityContext) -> Actor {
-    Actor {
-        subject_id: ctx.subject_id(),
-        subject_type: None,
     }
 }
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "consumption_store_tests.rs"]
-mod tests;
+pub(super) mod tests;

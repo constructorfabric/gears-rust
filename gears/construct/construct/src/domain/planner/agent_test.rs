@@ -1,12 +1,17 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio::time::Instant;
+use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::agent::{AgentMessage, Planner, PlannerCaps};
 use super::test_data::{
-    Answer, SUBJECT, ScriptedModel, TENANT, caps, catalog, done, origin, profile, tool_calls, usage,
+    Answer, SUBJECT, ScriptedModel, TENANT, caps, catalog, done, origin, profile, screen_text,
+    tool_calls, usage,
 };
 use crate::domain::model_client::{Message, ModelError, ModelOutput, ModelResponse, ToolCall};
 use crate::domain::plan::{Change, Origin, Plan, Step};
@@ -16,7 +21,7 @@ use crate::test_support::{RecordingEvents, context_in, received_chat_record};
 fn add_go() -> (&'static str, Value) {
     (
         "add",
-        json!({ "property": "skills", "value": { "name": "Go" }, "confidence": 0.5 }),
+        json!({ "kind": "project", "value": { "name": "Zeta" }, "confidence": 0.5 }),
     )
 }
 
@@ -51,14 +56,14 @@ async fn the_tool_calls_of_each_round_become_a_plan_for_the_record_subject() {
             Ok(tool_calls(
                 &[(
                     "add",
-                    json!({ "property": "skills", "value": { "name": "Rust" }, "confidence": 0.8 }),
+                    json!({ "kind": "project", "value": { "name": "Orion" }, "confidence": 0.8 }),
                 )],
                 900,
             )),
             Ok(tool_calls(
                 &[(
                     "replace",
-                    json!({ "number": 1, "value": "school principal", "confidence": 0.9 }),
+                    json!({ "number": 3, "value": { "name": "Atlas", "status": "on hold" }, "confidence": 0.9 }),
                 )],
                 950,
             )),
@@ -95,7 +100,12 @@ async fn the_tool_calls_of_each_round_become_a_plan_for_the_record_subject() {
         "{:?}",
         plan.steps
     );
-    assert_eq!(model.requests().len(), 3);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    assert!(
+        requests.iter().all(|request| request.subject_id == SUBJECT),
+        "every round names the record's subject"
+    );
     assert!(events.taken().is_empty());
 }
 
@@ -106,7 +116,7 @@ async fn each_round_sends_the_assistant_message_before_its_tool_results() {
             Ok(tool_calls(
                 &[(
                     "add",
-                    json!({ "property": "role", "value": "dean", "confidence": 0.5 }),
+                    json!({ "kind": "project", "value": { "name": "Atlas" }, "confidence": 0.5 }),
                 )],
                 900,
             )),
@@ -126,12 +136,13 @@ async fn each_round_sends_the_assistant_message_before_its_tool_results() {
                 tool_calls: vec![ToolCall {
                     id: "call_0".to_owned(),
                     name: "add".to_owned(),
-                    arguments: json!({ "property": "role", "value": "dean", "confidence": 0.5 }),
+                    arguments: json!({ "kind": "project", "value": { "name": "Atlas" }, "confidence": 0.5 }),
                 }],
             },
             &Message::ToolResult {
                 call_id: "call_0".to_owned(),
-                content: "`role` holds one value, and value 1 is it; use replace 1".to_owned(),
+                content: "the profile already holds this project as 3; use 3 and link to it, or replace it"
+                    .to_owned(),
             },
         ]
     );
@@ -152,7 +163,7 @@ async fn the_model_gets_the_record_and_the_profile_as_data_but_no_id() {
     );
     assert!(
         input.ends_with(
-            "<profile>\n1. role (role): \"teacher\"\n2. skills (skill): {\"name\":\"Python\"}\n3. full_name (identity): \"Jane Doe\"\n</profile>"
+            "<profile>\n1. me: {\"name\":\"Jane Doe\"}\n2. person: {\"name\":\"Priya Shah\",\"space\":\"work\"}\n3. project: {\"name\":\"Atlas\"}\n4. commitment (owned by 3): {\"kind\":\"action\",\"text\":\"book the review\"}\n5. link works_on from 2 to 3: {\"role\":\"lead\"}\n</profile>"
         ),
         "{input}"
     );
@@ -176,9 +187,14 @@ async fn the_model_gets_the_record_and_the_profile_as_data_but_no_id() {
 }
 
 #[tokio::test]
-async fn each_round_may_answer_with_the_tokens_still_left() {
-    let (_, model, _) = plan_with(
-        vec![Ok(tool_calls(&[add_go()], 900)), Ok(done(950))],
+async fn each_round_may_answer_with_the_tokens_still_left_up_to_one_answer() {
+    let caps = PlannerCaps {
+        max_tokens: NonZeroU64::new(20_000).expect("tokens"),
+        ..caps()
+    };
+    let (_, model, _) = plan_under(
+        caps,
+        vec![Ok(tool_calls(&[add_go()], 4_980)), Ok(done(950))],
         &record(),
     )
     .await;
@@ -188,7 +204,7 @@ async fn each_round_may_answer_with_the_tokens_still_left() {
         .iter()
         .map(|request| request.max_output_tokens)
         .collect();
-    assert_eq!(limits, vec![Some(10_000), Some(10_000 - 920)]);
+    assert_eq!(limits, vec![Some(16_384), Some(20_000 - 5_000)]);
 }
 
 #[tokio::test]
@@ -220,7 +236,7 @@ async fn the_tokens_of_all_rounds_add_up_to_the_cap() {
 }
 
 #[tokio::test]
-async fn a_cap_past_the_largest_answer_limit_asks_for_the_largest() {
+async fn a_cap_past_the_largest_answer_limit_asks_for_one_answer() {
     let caps = PlannerCaps {
         max_tokens: NonZeroU64::new(u64::from(u32::MAX) + 1_000).expect("tokens"),
         ..caps()
@@ -228,7 +244,7 @@ async fn a_cap_past_the_largest_answer_limit_asks_for_the_largest() {
 
     let (_, model, _) = plan_under(caps, vec![Ok(done(900))], &record()).await;
 
-    assert_eq!(model.requests()[0].max_output_tokens, Some(u32::MAX));
+    assert_eq!(model.requests()[0].max_output_tokens, Some(16_384));
 }
 
 #[tokio::test]
@@ -295,7 +311,7 @@ async fn a_step_carries_no_more_confidence_than_its_record() {
         Ok(tool_calls(
             &[(
                 "add",
-                json!({ "property": "skills", "value": { "name": "Go" }, "confidence": confidence }),
+                json!({ "kind": "project", "value": { "name": "Zeta" }, "confidence": confidence }),
             )],
             900,
         ))
@@ -304,11 +320,13 @@ async fn a_step_carries_no_more_confidence_than_its_record() {
     let (above, _, _) = plan_with(vec![adds(0.9), Ok(done(950))], &candidate).await;
     let (below, _, _) = plan_with(vec![adds(0.5), Ok(done(950))], &candidate).await;
     let (no_cap, _, _) = plan_with(vec![adds(0.9), Ok(done(950))], &record()).await;
+    let (seen, _, _) = plan_with(vec![adds(0.9), Ok(done(950))], &screen_text()).await;
 
     let confidence = |plan: Option<Plan>| plan.expect("a plan").steps[0].confidence;
     assert_eq!(confidence(above), Some(0.6));
     assert_eq!(confidence(below), Some(0.5));
     assert_eq!(confidence(no_cap), Some(0.9));
+    assert_eq!(confidence(seen), Some(0.7));
 }
 
 #[tokio::test]
@@ -414,7 +432,7 @@ async fn what_a_subject_told_an_agent_becomes_a_plan_with_the_agent_as_origin() 
     let planner = Planner::new(model.clone(), Arc::new(catalog()), events.clone(), caps());
 
     let plan = planner
-        .plan_message(&context_in(TENANT), &agent_message(), profile())
+        .plan_message(&context_in(TENANT), &agent_message(), profile(), None)
         .await
         .expect("a plan");
 
@@ -426,6 +444,7 @@ async fn what_a_subject_told_an_agent_becomes_a_plan_with_the_agent_as_origin() 
         }
     );
     assert_eq!(plan.steps.len(), 1);
+    assert_eq!(model.requests()[0].subject_id, SUBJECT);
     let Message::User(input) = &model.requests()[0].messages[1] else {
         panic!("the input as the user message");
     };
@@ -443,9 +462,72 @@ async fn a_message_the_planner_drops_answers_its_reason_and_sends_no_drop_event(
     let planner = Planner::new(model, Arc::new(catalog()), events.clone(), caps());
 
     let dropped = planner
-        .plan_message(&context_in(TENANT), &agent_message(), profile())
+        .plan_message(&context_in(TENANT), &agent_message(), profile(), None)
         .await;
 
     assert_eq!(dropped, Err(DropReason::ModelFailed));
     assert!(events.taken().is_empty());
+}
+
+/// Answers the first round at once and then never answers.
+struct StallsAfterFirstRound {
+    first: ModelResponse,
+    asked: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl crate::domain::model_client::ModelClient for StallsAfterFirstRound {
+    async fn complete(
+        &self,
+        _: &SecurityContext,
+        _: &crate::domain::model_client::ModelRequest,
+    ) -> Result<ModelResponse, ModelError> {
+        if self.asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::future::pending().await
+        } else {
+            Ok(self.first.clone())
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_message_planned_out_of_time_keeps_the_steps_made_so_far() {
+    let model = Arc::new(StallsAfterFirstRound {
+        first: tool_calls(&[add_go()], 900),
+        asked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let events = Arc::new(RecordingEvents::default());
+    let planner = Planner::new(model, Arc::new(catalog()), events, caps());
+    let until = Instant::now() + Duration::from_millis(100);
+
+    let plan = planner
+        .plan_message(
+            &context_in(TENANT),
+            &agent_message(),
+            profile(),
+            Some(until),
+        )
+        .await
+        .expect("the steps made before the time ran out");
+
+    assert_eq!(plan.steps.len(), 1);
+}
+
+#[tokio::test]
+async fn a_message_with_nothing_planned_yet_keeps_waiting_past_the_planning_time() {
+    let model = ScriptedModel::answering(vec![Ok(tool_calls(&[add_go()], 900)), Ok(done(950))]);
+    let planner = Planner::new(
+        model,
+        Arc::new(catalog()),
+        Arc::new(RecordingEvents::default()),
+        caps(),
+    );
+    let over = Instant::now();
+
+    let plan = planner
+        .plan_message(&context_in(TENANT), &agent_message(), profile(), Some(over))
+        .await
+        .expect("a plan");
+
+    assert_eq!(plan.steps.len(), 1);
 }

@@ -1,0 +1,36 @@
+{
+  "$id": "gts://gts.cf.core.settings.setting_type.v2~cf.bss.pricing.default_timing.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Default billing timing",
+  "description": "Whether a charge is billed in advance or in arrears when its SKU does not say.",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.settings.setting_type.v2~"
+    }
+  ],
+  "properties": {
+    "value": {
+      "type": "object",
+      "required": [
+        "timing"
+      ],
+      "properties": {
+        "timing": {
+          "description": "When a charge is billed.",
+          "type": "string",
+          "enum": [
+            "advance",
+            "arrears"
+          ],
+          "default": "advance"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "x-gts-traits": {
+    "scope_class": "local",
+    "data_classification": "public",
+    "requires_step_up": true
+  }
+}

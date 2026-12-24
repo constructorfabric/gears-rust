@@ -1,6 +1,6 @@
 [package]
 name = "cf-gears-toolkit-durable-execution"
-version = "0.1.0"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -22,6 +22,12 @@ test-util = ["tokio/rt"]
 # PostgreSQL and subprocess recovery tests (testcontainers).
 integration = []
 
+# The unit and integration suites live under `tests/` but are compiled into the
+# library's own test build through `#[cfg(test)] #[path = "../tests/..."]`
+# modules, which cargo-shear cannot follow, so it reports the files as unlinked.
+[package.metadata.cargo-shear]
+ignored-paths = ["tests/unit/*.rs", "tests/integration/*.rs"]
+
 [lints]
 workspace = true
 
@@ -31,7 +37,6 @@ async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-aws-lc-rs.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros", "time", "rt", "sync"] }
@@ -49,6 +54,7 @@ anyhow.workspace = true
 apalis.workspace = true
 apalis-core.workspace = true
 apalis-postgres.workspace = true
+apalis-sqlite.workspace = true
 sqlx.workspace = true
 
 [dev-dependencies]
@@ -59,6 +65,7 @@ test-containers.workspace = true
 testcontainers.workspace = true
 testcontainers-modules.workspace = true
 temp-env.workspace = true
+tempfile.workspace = true
 proptest.workspace = true
 trybuild.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

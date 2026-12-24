@@ -219,7 +219,10 @@ A usage SKU shall declare the meter reference and unit needed by consumers befor
 - The reference must resolve through the pluggable usage-type catalog port (`USAGE_TYPE_UNRESOLVED` when it
   cannot resolve); the catalog integration remains in force. The catalog is read as the caller: a catalog
   that refuses the caller is 403 `USAGE_TYPE_FORBIDDEN` at submit and approve, never an outage (P-D-207).
-- Metering fields are usage-only; in particular, a bundle rejects them (`BUNDLE_HAS_NO_METER`).
+- The meter reference is usage-only. A recurring or one-time SKU may name the unit it counts (a seat, a piece, a
+  licence), which a price per unit needs, and every read serves it. Once published, the unit is never renamed or removed
+  (`SKU_UNIT_IMMUTABLE`); a published SKU without one takes it through a change (P-D-286). A bundle rejects both fields
+  (`BUNDLE_HAS_NO_METER`).
 - Submit validates the proposed content and apply revalidates it before publication or change.
 
 **Rationale**: spec §4 (usage rule), §6 (subject validation), §15 (usage-type catalog design retained).
@@ -859,6 +862,16 @@ transport (`GET /bss-products/v1/browse`) remain until phase 2, as required by t
   prices it, publishes a plan revision, and a sale is checked.
 - **Then** the sale is accepted; a policy with another unit or another accrual is refused `METER_POLICY_MISMATCH`, a raw
   meter is answered as unconfigured, another tenant's type is unknown, and a store outage is 503 (P-D-233).
+
+**AC #33. A service reads a stored derived declaration — `fr-derived-usage-type`**
+
+- **Given** the cloudlet derived usage type with versions 1 and 2 in a seller's tenant, and a platform service principal
+  of another tenant granted `sku:service_read` at that seller.
+- **When** a caller of the seller's tenant, and then the principal, read version 1's declaration through the ClientHub's
+  typed read, naming the seller's tenant.
+- **Then** both receive version 1's declaration and its stored digest, never version 2's, and an unknown version is none;
+  a principal whose grant does not reach the seller is refused, a user of another tenant is refused without a policy
+  decision, and a policy or store outage is 503 (P-D-287).
 
 ## 10. Dependencies
 

@@ -688,7 +688,7 @@ async fn get_effective_returns_per_session_when_set() {
         .get_effective_retention_policy(&ctx(), session_id)
         .await
         .unwrap();
-    assert!(matches!(out, RetentionPolicy::AgeBased { max_age_days: 7 }));
+    assert_eq!(out, RetentionPolicy::AgeBased { max_age_days: 7 });
 }
 
 #[tokio::test]
@@ -702,7 +702,7 @@ async fn get_effective_falls_back_to_none_when_unset() {
         .get_effective_retention_policy(&ctx(), session_id)
         .await
         .unwrap();
-    assert!(matches!(out, RetentionPolicy::None));
+    assert_eq!(out, RetentionPolicy::None);
 }
 
 // ----- update_session_retention_policy ----------------------------

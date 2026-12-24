@@ -28,12 +28,16 @@ use std::time::Duration;
 
 use graph_storage::domain::embedding::{EmbeddingCoordinator, SpaceState};
 use graph_storage::infra::embedding::fake::FakeEmbeddingProvider;
+use std::collections::BTreeMap;
+
 use graph_storage_sdk::models::{
-    DeleteRequest, EdgeSpec, IngestOptions, IngestRequest, ItemFamily, NodeSpec, ProjectionRequest,
-    ReadSnapshot, RemainingBudget, ReplaceScope, SearchMode, SearchRequest, Subject,
-    TypeRegistration,
+    DeleteRequest, Direction, EdgeSpec, HopBudget, IngestOptions, IngestRequest, ItemFamily,
+    NodeId, NodeSpec, ProjectionRequest, PurgeOptions, ReadSnapshot, RemainingBudget, ReplaceScope,
+    SearchMode, SearchRequest, Subject, TypeRegistration,
 };
-use graph_storage_sdk::plugin_api::{EmbeddingPlan, GraphStoreError, GraphStoreV1, StoreCtx};
+use graph_storage_sdk::plugin_api::{
+    EmbeddingPlan, ExpandRequest, GraphEngineV1, GraphStoreError, GraphStoreV1, StoreCtx,
+};
 use tokio_util::sync::CancellationToken;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -1890,7 +1894,7 @@ pub const EVOLVING: &str =
 /// (gts sec 4.4) and the checker reports `incompatible`. Measured over the
 /// Studio domain model as the exporter emits it today, that is 188 of 188 node
 /// types.
-fn requirement_revision(
+pub fn requirement_revision(
     properties: &serde_json::Value,
     required: &[&str],
     index: &[&str],
@@ -1921,7 +1925,7 @@ fn requirement_revision(
     }
 }
 
-fn requirement_properties(
+pub fn requirement_properties(
     status_values: &[&str],
     with_owner: bool,
     urgency: bool,
@@ -1941,7 +1945,7 @@ fn requirement_properties(
 }
 
 /// Model v7: what the graph already holds 10 000 of.
-fn requirement_v1() -> TypeRegistration {
+pub fn requirement_v1() -> TypeRegistration {
     requirement_revision(
         &requirement_properties(&["proposed", "approved"], false, false),
         &["key", "statement"],
@@ -1949,7 +1953,7 @@ fn requirement_v1() -> TypeRegistration {
     )
 }
 
-fn requirement(key: &str, status: &str) -> NodeSpec {
+pub fn requirement(key: &str, status: &str) -> NodeSpec {
     NodeSpec {
         node_key: key.to_owned(),
         type_id: EVOLVING.to_owned(),
@@ -1982,7 +1986,7 @@ async fn seed_requirements(store: &dyn GraphStoreV1, ctx: &StoreCtx<'_>, statuse
         .expect("the requirements commit");
 }
 
-fn update_options() -> graph_storage_sdk::models::TypeRegistrationOptions {
+pub fn update_options() -> graph_storage_sdk::models::TypeRegistrationOptions {
     graph_storage_sdk::models::TypeRegistrationOptions {
         on_existing: graph_storage_sdk::models::OnExisting::Update,
         revalidate: false,
@@ -2089,6 +2093,93 @@ pub async fn an_incompatible_change_is_refused_with_its_location(
     );
 
     // Nothing was written.
+    let stored = store
+        .get_type(&ctx, &EVOLVING.to_owned())
+        .await
+        .expect("the type is untouched");
+    assert_eq!(stored.revision, 1);
+}
+
+/// The evolving requirement with a payload property that references the
+/// provenance attribute — a sibling family, never an ancestor.
+fn referencing_revision(
+    with_owner: bool,
+    without_priority: bool,
+    required: &[&str],
+) -> TypeRegistration {
+    let mut properties = requirement_properties(&["proposed", "approved"], with_owner, false);
+    properties["origin"] = serde_json::json!({
+        "$ref": format!("gts://{}", graph_storage_sdk::gts::PROVENANCE_ATTRIBUTE_TYPE)
+    });
+    if without_priority && let Some(map) = properties.as_object_mut() {
+        map.remove("priority");
+    }
+    requirement_revision(&properties, required, &["/payload/status"])
+}
+
+/// A `$ref` to a type outside the chain does not stop the comparison: adding an
+/// optional property to a closed payload is still proved compatible.
+pub async fn a_type_referencing_a_non_ancestor_gains_an_optional_property(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    let mut types = ontology_batch();
+    types.push(referencing_revision(false, false, &["key", "statement"]));
+    store
+        .register_types(&ctx, types)
+        .await
+        .expect("the type registers");
+
+    let registered = store
+        .register_types_with(
+            &ctx,
+            vec![referencing_revision(true, false, &["key", "statement"])],
+            update_options(),
+        )
+        .await
+        .expect("an optional property is admitted on a type with a non-ancestor reference");
+    let updated = registered
+        .iter()
+        .find(|item| item.record.type_id == EVOLVING)
+        .expect("the edited type is reported");
+    assert_eq!(
+        updated.basis,
+        Some(graph_storage_sdk::models::AdmissionBasis::SchemaProved)
+    );
+    assert_eq!(updated.record.revision, 2);
+}
+
+/// The same type still refuses what is not backward compatible: a removed
+/// property and a new required one.
+pub async fn a_type_referencing_a_non_ancestor_still_refuses_a_breaking_change(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    let mut types = ontology_batch();
+    types.push(referencing_revision(true, false, &["key", "statement"]));
+    store
+        .register_types(&ctx, types)
+        .await
+        .expect("the type registers");
+
+    let breaking = [
+        referencing_revision(true, true, &["key", "statement"]),
+        referencing_revision(true, false, &["key", "statement", "owner"]),
+    ];
+    for candidate in breaking {
+        let error = store
+            .register_types_with(&ctx, vec![candidate], update_options())
+            .await
+            .expect_err("a breaking change is refused");
+        assert!(
+            matches!(error, GraphStoreError::Conflict { .. }),
+            "a refused change is a conflict, not {error:?}"
+        );
+    }
     let stored = store
         .get_type(&ctx, &EVOLVING.to_owned())
         .await
@@ -3808,10 +3899,19 @@ pub async fn every_update_of_a_node_advances_its_version(
             .expect("the update commits");
     }
 
-    // One create plus eight updates is version nine, and the only way to ask
-    // is to offer a version and see whether it is accepted.
-    let mut probe = batch(vec![node("versioned", "probe")], Vec::new());
+    // One create plus eight updates is version nine: the read says so, and
+    // the store accepts a write offering exactly that.
     let expected = i64::try_from(WRITERS + 1).expect("the writer count fits an i64");
+    let read = store
+        .get_node(&reader, &"versioned".to_owned(), 1)
+        .await
+        .expect("the node reads");
+    assert_eq!(
+        read.envelope.version,
+        Some(expected),
+        "the read reports the version"
+    );
+    let mut probe = batch(vec![node("versioned", "probe")], Vec::new());
     probe.nodes[0].expected_version = Some(expected);
     ingest_batch(store.as_ref(), &reader, probe)
         .await
@@ -5431,7 +5531,7 @@ pub async fn an_edge_type_evolves_over_its_own_rows(store: &dyn GraphStoreV1, te
 pub const OTHER_THING: &str =
     "gts.cf.core.graph.node.v1~cf.core.graph.owned_node.v1~acme.gs._.other_thing.v1~";
 
-fn other_thing_type() -> TypeRegistration {
+pub fn other_thing_type() -> TypeRegistration {
     TypeRegistration {
         type_id: OTHER_THING.to_owned(),
         schema: serde_json::json!({
@@ -5485,6 +5585,10 @@ pub async fn a_same_key_ingest_may_not_change_the_type(store: &dyn GraphStoreV1,
 /// `options.report_per_item` answers with one outcome per item of the batch,
 /// in batch order — the convergence-observability lever DESIGN § 3.3 names,
 /// and off by default so a producer that only wants the counts pays nothing.
+///
+/// Batch order, not write order: a store may write in key order (the
+/// built-in one does, so overlapping batches cannot deadlock), and the
+/// batches below are deliberately not in key order.
 pub async fn per_item_outcomes_follow_the_batch_order(store: &dyn GraphStoreV1, tenant: Uuid) {
     use graph_storage_sdk::models::ItemOutcome as O;
 
@@ -5512,9 +5616,9 @@ pub async fn per_item_outcomes_follow_the_batch_order(store: &dyn GraphStoreV1, 
     // the batch, so it shows in the counts and not in the list.
     let mut told = batch(
         vec![
+            node("pi-c", "c"),
             node("pi-a", "a"),
             node("pi-b", "b, renamed"),
-            node("pi-c", "c"),
         ],
         vec![edge("pi-a", "pi-b"), edge("pi-b", "pi-d")],
     );
@@ -5524,7 +5628,7 @@ pub async fn per_item_outcomes_follow_the_batch_order(store: &dyn GraphStoreV1, 
         .expect("reported batch commits");
     assert_eq!(
         first.per_item_nodes.as_deref(),
-        Some(&[O::Unchanged, O::Updated, O::Inserted][..])
+        Some(&[O::Inserted, O::Unchanged, O::Updated][..])
     );
     assert_eq!(
         first.per_item_edges.as_deref(),
@@ -5552,6 +5656,41 @@ pub async fn per_item_outcomes_follow_the_batch_order(store: &dyn GraphStoreV1, 
     assert_eq!(
         again.per_item_edges.as_deref(),
         Some(&[O::Unchanged, O::Unchanged][..])
+    );
+
+    // Edges stored under a derived key, so their key order is unrelated to
+    // the request's: existing and new ones alternate, and a list replayed in
+    // any other order than the request's breaks the alternation.
+    let ring = |n: usize| -> Vec<EdgeSpec> {
+        (0..n)
+            .map(|i| edge(&format!("pi-r{i}"), &format!("pi-r{}", (i + 1) % n)))
+            .collect()
+    };
+    ingest_batch(store, &ctx, batch(Vec::new(), ring(6)))
+        .await
+        .expect("the existing edges commit");
+    let mut mixed = batch(Vec::new(), Vec::new());
+    for (old, new) in ring(6).into_iter().zip(
+        ring(7)
+            .into_iter()
+            .skip(6)
+            .chain((0..5).map(|i| edge(&format!("pi-r{i}"), &format!("pi-r{}", i + 2)))),
+    ) {
+        mixed.edges.push(old);
+        mixed.edges.push(new);
+    }
+    mixed.options.report_per_item = true;
+    let interleaved = ingest_batch(store, &ctx, mixed)
+        .await
+        .expect("the interleaved batch commits");
+    assert_eq!(
+        interleaved.per_item_edges.as_deref(),
+        Some(
+            &(0..6)
+                .flat_map(|_| [O::Unchanged, O::Inserted])
+                .collect::<Vec<_>>()[..]
+        ),
+        "the edge outcomes are in the order the batch listed them"
     );
 
     // Materialization is the fourth node outcome, and it is per item too.
@@ -7109,4 +7248,1781 @@ pub async fn a_replacement_leaves_alone_what_does_not_carry_its_attribute(
         .get_node(&ctx, &"unscoped".to_owned(), 1)
         .await
         .expect("a node without the attribute is left alone by every replacement");
+}
+
+// ---------------------------------------------------------------------------
+// Direction, discriminator and version on reads (gears-rust #5239, #5240,
+// #5529)
+// ---------------------------------------------------------------------------
+
+/// `a → b` twice (discriminators `x` and `y`) and `a → c` with none: the
+/// graph every direction and discriminator case below reads.
+async fn seed_relations(store: &dyn GraphStoreV1, ctx: &StoreCtx<'_>) {
+    store
+        .register_types(ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let related = |dst: &str, discriminator: Option<&str>| EdgeSpec {
+        discriminator: discriminator.map(ToOwned::to_owned),
+        ..edge("rel-a", dst)
+    };
+    ingest_batch(
+        store,
+        ctx,
+        batch(
+            vec![node("rel-a", "a"), node("rel-b", "b"), node("rel-c", "c")],
+            vec![
+                related("rel-b", Some("x")),
+                related("rel-b", Some("y")),
+                related("rel-c", None),
+            ],
+        ),
+    )
+    .await
+    .expect("the relations commit");
+}
+
+async fn hop(
+    engine: &dyn GraphEngineV1,
+    ctx: &StoreCtx<'_>,
+    frontier: Vec<NodeId>,
+    direction: Direction,
+    discriminators: Option<&[&str]>,
+) -> (Vec<NodeId>, Vec<(String, String, Option<String>)>) {
+    let response = engine
+        .expand(
+            ctx,
+            ExpandRequest {
+                frontier,
+                direction,
+                edge_types: None,
+                discriminators: discriminators
+                    .map(|values| values.iter().map(|&v| v.to_owned()).collect()),
+                labels: None,
+                budget: HopBudget {
+                    max_frontier: 100,
+                    max_edges_scanned: 1_000,
+                },
+                with_degrees: false,
+            },
+        )
+        .await
+        .expect("the hop runs");
+    let mut edges: Vec<(String, String, Option<String>)> = response
+        .edges
+        .into_iter()
+        .map(|e| (e.src, e.dst, e.discriminator))
+        .collect();
+    edges.sort();
+    let mut reached = response.reached;
+    reached.sort_unstable();
+    (reached, edges)
+}
+
+/// A hop follows only the direction it is asked for (the acceptance of
+/// gears-rust #5239: edge A → B, from B `Outgoing` finds nothing, `Incoming`
+/// finds A, `Either` finds A).
+pub async fn a_hop_follows_only_its_direction(
+    store: &dyn GraphStoreV1,
+    engine: &dyn GraphEngineV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_relations(store, &ctx).await;
+    let ids: BTreeMap<String, NodeId> = store
+        .resolve_node_ids(&ctx, &["rel-a".into(), "rel-b".into(), "rel-c".into()])
+        .await
+        .expect("the keys resolve")
+        .into_iter()
+        .collect();
+    let (a, b, c) = (ids["rel-a"], ids["rel-b"], ids["rel-c"]);
+
+    let (reached, edges) = hop(engine, &ctx, vec![b], Direction::Outgoing, None).await;
+    assert!(
+        reached.is_empty() && edges.is_empty(),
+        "nothing leaves b: {edges:?}"
+    );
+
+    for direction in [Direction::Incoming, Direction::Either] {
+        let (reached, edges) = hop(engine, &ctx, vec![b], direction, None).await;
+        assert_eq!(reached, vec![a], "{direction:?} from b reaches a");
+        assert_eq!(edges.len(), 2, "{direction:?}: both a → b edges: {edges:?}");
+    }
+
+    // Both ends of a → b in the frontier. `Outgoing` scans the edge for its
+    // source, and must not carry the walk back to that source as if it had
+    // been followed in.
+    let (reached, _) = hop(engine, &ctx, vec![a, b], Direction::Outgoing, None).await;
+    let mut want = vec![b, c];
+    want.sort_unstable();
+    assert_eq!(
+        reached, want,
+        "an outgoing hop reaches only destinations, even when the source is in the frontier"
+    );
+}
+
+/// A traversed edge says which relation it is, and a hop can be narrowed to
+/// some (the acceptance of gears-rust #5240: two edges of one type from A to
+/// B with `x` and `y` both come back with their discriminators, and with the
+/// filter `x` only the `x` edge does).
+pub async fn a_hop_reports_and_filters_discriminators(
+    store: &dyn GraphStoreV1,
+    engine: &dyn GraphEngineV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_relations(store, &ctx).await;
+    let a = store
+        .resolve_node_ids(&ctx, &["rel-a".to_owned()])
+        .await
+        .expect("the key resolves")[0]
+        .1;
+    let b = store
+        .resolve_node_ids(&ctx, &["rel-b".to_owned()])
+        .await
+        .expect("the key resolves")[0]
+        .1;
+    let ab = |d: Option<&str>| {
+        (
+            "rel-a".to_owned(),
+            "rel-b".to_owned(),
+            d.map(ToOwned::to_owned),
+        )
+    };
+    let ac = ("rel-a".to_owned(), "rel-c".to_owned(), None);
+
+    let (_, edges) = hop(engine, &ctx, vec![a], Direction::Outgoing, None).await;
+    assert_eq!(
+        edges,
+        vec![ab(Some("x")), ab(Some("y")), ac.clone()],
+        "every edge carries its own discriminator, and none when it has none"
+    );
+
+    let (reached, edges) = hop(engine, &ctx, vec![a], Direction::Outgoing, Some(&["x"])).await;
+    assert_eq!(
+        edges,
+        vec![ab(Some("x"))],
+        "the filter keeps the x edge only"
+    );
+    assert_eq!(reached, vec![b], "and reaches only through it");
+
+    let (reached, edges) = hop(engine, &ctx, vec![a], Direction::Outgoing, Some(&["z"])).await;
+    assert!(
+        reached.is_empty() && edges.is_empty(),
+        "an edge without a discriminator never matches a filter: {edges:?}"
+    );
+
+    // The node read names the relation too: it is the same question asked
+    // of a node's own edges.
+    let view = store
+        .get_node(&ctx, &"rel-a".to_owned(), 100)
+        .await
+        .expect("the node reads");
+    let mut adjacency: Vec<(String, Option<String>)> = view
+        .adjacency
+        .into_iter()
+        .map(|entry| (entry.neighbor_key, entry.discriminator))
+        .collect();
+    adjacency.sort();
+    assert_eq!(
+        adjacency,
+        vec![
+            ("rel-b".to_owned(), Some("x".to_owned())),
+            ("rel-b".to_owned(), Some("y".to_owned())),
+            ("rel-c".to_owned(), None),
+        ],
+        "the node read's adjacency carries each edge's discriminator"
+    );
+}
+
+/// Every read that returns a node returns the version `expected_version`
+/// compares against, so read → change → write-if-unchanged can be written;
+/// an edge carries none.
+pub async fn a_read_returns_the_version_a_write_compares_against(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_relations(store, &ctx).await;
+
+    let version_of = |view: &graph_storage_sdk::models::NodeView| view.envelope.version;
+    let first = store
+        .get_node(&ctx, &"rel-a".to_owned(), 10)
+        .await
+        .expect("the node reads");
+    assert_eq!(version_of(&first), Some(1), "a new node is at version 1");
+
+    // Write back on the version just read: accepted, and the read moves.
+    let mut update = batch(vec![node("rel-a", "a, renamed")], Vec::new());
+    update.nodes[0].expected_version = version_of(&first);
+    ingest_batch(store, &ctx, update)
+        .await
+        .expect("a write on the version just read commits");
+    let second = store
+        .get_node(&ctx, &"rel-a".to_owned(), 10)
+        .await
+        .expect("the node reads");
+    assert_eq!(version_of(&second), Some(2), "the update advanced it");
+
+    // The same stale version again: refused, because someone wrote between.
+    let mut stale = batch(vec![node("rel-a", "a, overwritten")], Vec::new());
+    stale.nodes[0].expected_version = version_of(&first);
+    assert!(
+        ingest_batch(store, &ctx, stale).await.is_err(),
+        "a write on a version that moved is refused"
+    );
+
+    // The projection row and the traversal hydration are the other two
+    // reads a producer edits from.
+    let page = store
+        .project_table(&ctx, ProjectionRequest::default())
+        .await
+        .expect("projection succeeds");
+    let row = page
+        .items
+        .iter()
+        .find(|row| row.node_key == "rel-a")
+        .expect("the node is projected");
+    assert_eq!(row.envelope.version, Some(2), "the projection row agrees");
+    let id = store
+        .resolve_node_ids(&ctx, &["rel-a".to_owned()])
+        .await
+        .expect("the key resolves")[0]
+        .1;
+    let hydrated = store
+        .hydrate_nodes(&ctx, &[id])
+        .await
+        .expect("hydration succeeds");
+    assert_eq!(hydrated[0].envelope.version, Some(2), "hydration agrees");
+
+    let edge_key = second.adjacency[0].edge_key.clone();
+    let edge = store
+        .get_edge(&ctx, &edge_key)
+        .await
+        .expect("the edge reads");
+    assert_eq!(edge.envelope.version, None, "an edge carries no version");
+}
+
+/// Batches that overlap on keys, written at once, all land (gears-rust
+/// #5042).
+///
+/// Studio's ordinary shape: two syncs of one repository, a sync and a manual
+/// edit, two backend replicas. Each writer upserts its own random subset of
+/// one shared key pool, in its own order, with edges between the keys it
+/// names -- some of them to keys no batch has written yet, which become
+/// phantoms -- and a few new edges every writer declares alike. Row locks taken in request order made two such batches lock the
+/// same rows in opposite orders, and the server broke the cycle by killing
+/// one: most of these batches came back `SERIALIZATION`. A store whose writes
+/// lock rows in one canonical order has no cycle to break, so every batch
+/// commits and the only waiting is behind a lock, never a retry.
+pub async fn overlapping_batches_all_land(store: std::sync::Arc<dyn GraphStoreV1>, tenant: Uuid) {
+    const KEYS: usize = 40;
+    const WRITERS: usize = 6;
+    const ROUNDS: usize = 4;
+    const PER_BATCH: usize = 16;
+
+    let scope = AccessScope::for_tenant(tenant);
+    let reader = ctx(tenant, &scope, None);
+    store
+        .register_types(&reader, ontology_batch())
+        .await
+        .expect("the ontology registers");
+
+    // A deterministic shuffle per writer and round: a fixed seed is a
+    // reproducible failure, and a different order per writer is the point.
+    let anchors = std::iter::once("anchor".to_owned())
+        .chain((0..ROUNDS).flat_map(|round| (1..=4).map(move |k| format!("anchor-{round}-{k}"))))
+        .map(|key| node(&key, "anchor"))
+        .collect();
+    ingest_batch(store.as_ref(), &reader, batch(anchors, Vec::new()))
+        .await
+        .expect("the anchors commit");
+
+    let pick = |writer: usize, round: usize| -> Vec<usize> {
+        let mut keys: Vec<usize> = (0..KEYS).collect();
+        let mut state = (writer * 7_919 + round * 104_729 + 1) as u64;
+        for i in (1..keys.len()).rev() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let j = usize::try_from(state >> 33).expect("fits") % (i + 1);
+            keys.swap(i, j);
+        }
+        keys.truncate(PER_BATCH);
+        keys
+    };
+
+    for round in 0..ROUNDS {
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(WRITERS));
+        // Collected on purpose: every writer must be spawned before any is
+        // awaited, or the first waits at the gate for writers never started.
+        #[expect(
+            clippy::needless_collect,
+            reason = "spawning lazily would deadlock the barrier"
+        )]
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                let store = std::sync::Arc::clone(&store);
+                let gate = std::sync::Arc::clone(&gate);
+                let keys = pick(writer, round);
+                tokio::spawn(async move {
+                    let scope = AccessScope::for_tenant(tenant);
+                    let ctx = ctx(tenant, &scope, None);
+                    let name = |k: usize| format!("pool-{k}");
+                    let nodes = keys
+                        .iter()
+                        .map(|&k| node(&name(k), &format!("w{writer} r{round}")))
+                        .collect();
+                    // A chain in the writer's own order, plus one edge to a
+                    // key outside the pool, which is a phantom until a node
+                    // of that key is written -- by nobody, here.
+                    let mut edges: Vec<EdgeSpec> = keys
+                        .windows(2)
+                        .map(|pair| edge(&name(pair[0]), &name(pair[1])))
+                        .collect();
+                    edges.push(edge(&name(keys[0]), &format!("far-{}", keys[1] % 8)));
+                    gate.wait().await;
+                    ingest_batch(store.as_ref(), &ctx, batch(nodes, edges)).await
+                })
+            })
+            .collect();
+        for (writer, task) in writers.into_iter().enumerate() {
+            task.await
+                .expect("the writer task does not panic")
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "round {round}, writer {writer}: overlapping batches must not abort \
+                         each other: {error}"
+                    )
+                });
+        }
+    }
+
+    // Edge-only batches: every writer declares the same new edges between
+    // anchors that exist and that no batch writes, so no node lock orders the
+    // writers first and two of them race to insert one new edge key.
+    for round in 0..ROUNDS {
+        let gate = std::sync::Arc::new(tokio::sync::Barrier::new(WRITERS));
+        #[expect(
+            clippy::needless_collect,
+            reason = "spawning lazily would deadlock the barrier"
+        )]
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|_| {
+                let store = std::sync::Arc::clone(&store);
+                let gate = std::sync::Arc::clone(&gate);
+                let edges = (1..=4)
+                    .map(|k| edge("anchor", &format!("anchor-{round}-{k}")))
+                    .collect();
+                tokio::spawn(async move {
+                    let scope = AccessScope::for_tenant(tenant);
+                    let ctx = ctx(tenant, &scope, None);
+                    gate.wait().await;
+                    ingest_batch(store.as_ref(), &ctx, batch(Vec::new(), edges)).await
+                })
+            })
+            .collect();
+        for (writer, task) in writers.into_iter().enumerate() {
+            task.await
+                .expect("the writer task does not panic")
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "edge round {round}, writer {writer}: one new edge declared by \
+                         several batches must not abort any of them: {error}"
+                    )
+                });
+        }
+    }
+}
+
+/// A count answers how many rows the listing with the same type set and
+/// `$filter` holds across all its pages, and says when it stopped counting
+/// (gears-rust #5108 point 1, #5529 item 2).
+pub async fn a_count_agrees_with_the_listing(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_tickets(store, &ctx).await;
+    let count = |filter: &str, max: u64| {
+        let request = projection(&[INDEXED], filter, &[]);
+        let ctx = &ctx;
+        async move {
+            store
+                .count_table(ctx, request, max)
+                .await
+                .expect("the count answers")
+        }
+    };
+
+    let all = count("", 100).await;
+    assert_eq!((all.count, all.capped), (5, false), "every ticket");
+    assert!(
+        all.revision.revision > 0,
+        "the count reports what it observed"
+    );
+
+    let high = count("payload/severity eq 'high'", 100).await;
+    let listed = store
+        .project_table(
+            &ctx,
+            projection(
+                &[INDEXED],
+                "payload/severity eq 'high'",
+                &[("node_key", toolkit_odata::SortDir::Asc)],
+            ),
+        )
+        .await
+        .expect("the listing answers");
+    assert_eq!(
+        high.count,
+        listed.items.len() as u64,
+        "the count is the listing's length"
+    );
+    assert_eq!((high.count, high.capped), (3, false));
+
+    assert_eq!(
+        count("payload/severity eq 'none'", 100).await.count,
+        0,
+        "a filter nothing matches counts zero"
+    );
+
+    let capped = count("payload/severity eq 'high'", 2).await;
+    assert_eq!(
+        (capped.count, capped.capped),
+        (2, true),
+        "past the ceiling the count is the ceiling, and says so"
+    );
+    let exact = count("payload/severity eq 'high'", 3).await;
+    assert_eq!(
+        (exact.count, exact.capped),
+        (3, false),
+        "exactly the ceiling is an exact count"
+    );
+
+    // A tombstoned row is not listed, so it is not counted.
+    store
+        .soft_delete(&ctx, DeleteRequest::Node("t1".to_owned()))
+        .await
+        .expect("the delete commits");
+    assert_eq!(count("payload/severity eq 'high'", 100).await.count, 2);
+}
+
+/// The two view reads -- `get_node` and the hydration a traversal ends in --
+/// say whether a vector is stored, for a node that has one and a node that
+/// has none, and return the node as it was written. On the built-in store
+/// both read the presence from the database without fetching the vector.
+pub async fn the_view_reads_report_whether_a_vector_is_stored(
+    store: &impl GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("ontology registers");
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            vec![summarized(
+                "with-vector",
+                "Embedded",
+                "a text the provider embeds",
+            )],
+            Vec::new(),
+        ),
+    )
+    .await
+    .expect("the embedded batch commits");
+    // A node's name is always embedded, so the node without a vector is the
+    // one written with embedding switched off, and nothing stored before it.
+    let mut plain = batch(vec![node("without-vector", "Plain")], Vec::new());
+    plain.options.embed = Some(false);
+    ingest_batch(store, &ctx, plain)
+        .await
+        .expect("the unembedded batch commits");
+
+    let keys = ["with-vector".to_owned(), "without-vector".to_owned()];
+    let ids: Vec<_> = store
+        .resolve_node_ids(&ctx, &keys)
+        .await
+        .expect("the keys resolve")
+        .into_iter()
+        .map(|(_, id)| id)
+        .collect();
+    let hydrated = store
+        .hydrate_nodes(&ctx, &ids)
+        .await
+        .expect("hydration succeeds");
+    assert_eq!(hydrated.len(), 2, "both nodes hydrate: {hydrated:?}");
+
+    for (key, embedded) in [("with-vector", true), ("without-vector", false)] {
+        let view = store
+            .get_node(&ctx, &key.to_owned(), 10)
+            .await
+            .expect("the node is readable");
+        assert_eq!(view.has_embedding, embedded, "get_node on {key}");
+        let row = hydrated
+            .iter()
+            .find(|row| row.node_key == key)
+            .expect("the node is hydrated");
+        assert_eq!(row.has_embedding, embedded, "hydration of {key}");
+        assert_eq!(row.name, view.name, "both reads agree on {key}");
+        assert_eq!(row.payload, view.payload, "both reads agree on {key}");
+        assert_eq!(row.envelope, view.envelope, "both reads agree on {key}");
+    }
+}
+
+/// A batch may carry one key twice, and each occurrence is written over the
+/// one before it, in request order: for a node and for an edge alike. The
+/// built-in store reads a batch's stored rows up front (gears-rust #5040);
+/// what it read for a key describes the row before the batch, and the
+/// second occurrence must be compared with what the first one wrote. Here
+/// the second occurrence puts back what was stored, which only that
+/// comparison sees as a change.
+pub async fn a_key_carried_twice_is_written_twice_in_request_order(
+    store: &impl GraphStoreV1,
+    tenant: Uuid,
+) {
+    use graph_storage_sdk::models::ItemOutcome;
+
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("ontology registers");
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            vec![node("twice", "stored name"), node("other", "other")],
+            vec![edge("twice", "other")],
+        ),
+    )
+    .await
+    .expect("the first batch commits");
+
+    let mut changed = edge("twice", "other");
+    changed.payload = Some(serde_json::json!({ "weight": 1 }));
+    let mut request = batch(
+        vec![
+            node("twice", "changed name"),
+            node("other", "other"),
+            node("twice", "stored name"),
+        ],
+        vec![changed, edge("twice", "other")],
+    );
+    request.options.report_per_item = true;
+    let outcome = ingest_batch(store, &ctx, request)
+        .await
+        .expect("the batch commits");
+
+    assert_eq!(
+        outcome.per_item_nodes,
+        Some(vec![
+            ItemOutcome::Updated,
+            ItemOutcome::Unchanged,
+            ItemOutcome::Updated
+        ]),
+        "the second occurrence changes what the first one wrote back"
+    );
+    assert_eq!(
+        outcome.per_item_edges,
+        Some(vec![ItemOutcome::Updated, ItemOutcome::Updated]),
+        "and the same for an edge"
+    );
+
+    let view = store
+        .get_node(&ctx, &"twice".to_owned(), 10)
+        .await
+        .expect("the node reads");
+    assert_eq!(
+        view.name.as_deref(),
+        Some("stored name"),
+        "the last write wins"
+    );
+    assert_eq!(
+        view.envelope.version,
+        Some(3),
+        "a stored row and two writes, three versions"
+    );
+    assert_eq!(view.adjacency.len(), 1, "one edge, written twice");
+    let stored = store
+        .get_edge(&ctx, &view.adjacency[0].edge_key)
+        .await
+        .expect("the edge reads");
+    // The two stores spell an empty edge payload differently (`{}` and
+    // absent); what matters here is that the first write's weight is gone.
+    assert_eq!(
+        stored.payload.unwrap_or_else(|| serde_json::json!({})),
+        serde_json::json!({}),
+        "the last write wins"
+    );
+}
+
+// --- purge (gears-rust #5194) -------------------------------------------------
+
+/// The ontology plus the analysis edge type the purge cases attach.
+fn ontology_with_analysis() -> Vec<TypeRegistration> {
+    let mut types = ontology_batch();
+    types.push(TypeRegistration {
+        type_id: ANALYSIS.to_owned(),
+        schema: serde_json::json!({
+            "$id": format!("gts://{ANALYSIS}"),
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "allOf": [{ "$ref": "gts://gts.cf.core.graph.edge.v1~cf.core.graph.analysis_edge.v1~" }]
+        }),
+    });
+    types
+}
+
+fn concluded(src: &str, dst: &str) -> EdgeSpec {
+    EdgeSpec {
+        type_id: ANALYSIS.to_owned(),
+        src_node_key: src.to_owned(),
+        dst_node_key: dst.to_owned(),
+        payload: Some(serde_json::json!({
+            "provenance": {
+                "produced_by": {
+                    "subject_id": "00000000-0000-0000-0000-0000000000aa",
+                    "subject_type": "gts.cf.core.security.subject_service.v1~"
+                },
+                "method": "static-analysis"
+            }
+        })),
+        ..EdgeSpec::default()
+    }
+}
+
+/// A purge removes the node, its static and its analysis edges, advances the
+/// revision once, leaves the node in no read, and frees its key.
+pub async fn a_purge_removes_a_node_and_every_edge_and_frees_its_key(
+    store: &impl GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_with_analysis())
+        .await
+        .expect("the ontology registers");
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            vec![
+                summarized("erased", "Erased fact", "a text about the erased fact"),
+                node("neighbour", "Neighbour"),
+                node("observer", "Observer"),
+            ],
+            vec![edge("erased", "neighbour"), concluded("observer", "erased")],
+        ),
+    )
+    .await
+    .expect("the batch commits");
+    let before = store.revision(&ctx).await.expect("revision reads");
+
+    let outcome = store
+        .purge_node(&ctx, "erased".to_owned(), PurgeOptions::default())
+        .await
+        .expect("the purge commits");
+    assert_eq!(
+        (outcome.purged_nodes, outcome.purged_edges),
+        (1, 2),
+        "the node and both edges, the analysis edge included"
+    );
+    assert_eq!(outcome.revision.revision, before.revision + 1, "one change");
+
+    assert!(
+        matches!(
+            store.get_node(&ctx, &"erased".to_owned(), 10).await,
+            Err(GraphStoreError::NotFound)
+        ),
+        "the node reads as absent"
+    );
+    let neighbour = store
+        .get_node(&ctx, &"neighbour".to_owned(), 10)
+        .await
+        .expect("the neighbour stays");
+    assert!(neighbour.adjacency.is_empty(), "no edge is left behind");
+    assert!(
+        !search_vector(store, &ctx, "a text about the erased fact", EPOCH)
+            .await
+            .iter()
+            .any(|key| key == "erased"),
+        "the vector is gone with the row"
+    );
+
+    let mut again = batch(vec![node("erased", "Back again")], Vec::new());
+    again.options.report_per_item = true;
+    let outcome = ingest_batch(store, &ctx, again)
+        .await
+        .expect("the key is free");
+    assert_eq!(
+        outcome.per_item_nodes,
+        Some(vec![graph_storage_sdk::models::ItemOutcome::Inserted]),
+        "a purged key is inserted anew, not refused as tombstoned"
+    );
+}
+
+/// A tombstoned node is purged like a live one: the way to erase what soft
+/// deletes left behind. Purging what is not stored -- never, or again -- is
+/// no change and no error.
+pub async fn a_purge_takes_a_tombstone_and_repeats_as_no_change(
+    store: &impl GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            vec![node("gone", "Gone"), node("peer", "Peer")],
+            vec![edge("gone", "peer")],
+        ),
+    )
+    .await
+    .expect("the batch commits");
+    store
+        .soft_delete(&ctx, DeleteRequest::Node("gone".to_owned()))
+        .await
+        .expect("the soft delete commits");
+
+    let outcome = store
+        .purge_node(&ctx, "gone".to_owned(), PurgeOptions::default())
+        .await
+        .expect("the tombstone is purged");
+    assert_eq!(
+        (outcome.purged_nodes, outcome.purged_edges),
+        (1, 1),
+        "the tombstoned node and its tombstoned edge"
+    );
+
+    let revision = store.revision(&ctx).await.expect("revision reads");
+    for key in ["gone", "never-stored"] {
+        let outcome = store
+            .purge_node(&ctx, key.to_owned(), PurgeOptions::default())
+            .await
+            .expect("purging nothing is not an error");
+        assert_eq!(
+            (outcome.purged_nodes, outcome.purged_edges),
+            (0, 0),
+            "{key}"
+        );
+        assert_eq!(outcome.revision, revision, "{key}: no change, no revision");
+    }
+    let mut again = batch(vec![node("gone", "Back")], Vec::new());
+    again.options.report_per_item = true;
+    assert_eq!(
+        ingest_batch(store, &ctx, again)
+            .await
+            .expect("the key is free")
+            .per_item_nodes,
+        Some(vec![graph_storage_sdk::models::ItemOutcome::Inserted])
+    );
+}
+
+/// An empty replacement is its scope's erasure, and a member soft-deleted
+/// before it is erased with the rest: a tombstone keeps its payload and
+/// vector, and used to stay for good (gears-rust #5194).
+pub async fn a_scope_erasure_removes_its_tombstoned_members(
+    store: &impl GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    ingest_batch(
+        store,
+        &ctx,
+        batch_replacing(
+            vec![
+                scoped_node("member", "acme/infra"),
+                scoped_node("tombstoned-member", "acme/infra"),
+            ],
+            Vec::new(),
+            1,
+        ),
+    )
+    .await
+    .expect("the scope lands");
+    store
+        .soft_delete(&ctx, DeleteRequest::Node("tombstoned-member".to_owned()))
+        .await
+        .expect("the member is tombstoned");
+
+    let outcome = ingest_batch(store, &ctx, batch_replacing(Vec::new(), Vec::new(), 2))
+        .await
+        .expect("the erasure commits");
+    assert_eq!(
+        outcome.counts.scope_removed_nodes, 2,
+        "the live member and the tombstoned one"
+    );
+
+    // The key is free only if the row is gone: a tombstone refuses it.
+    let mut again = batch(
+        vec![scoped_node("tombstoned-member", "acme/other")],
+        Vec::new(),
+    );
+    again.options.report_per_item = true;
+    assert_eq!(
+        ingest_batch(store, &ctx, again)
+            .await
+            .expect("the key is free after the erasure")
+            .per_item_nodes,
+        Some(vec![graph_storage_sdk::models::ItemOutcome::Inserted])
+    );
+}
+
+/// A replacement whose only removal is a tombstoned edge of a departing
+/// node -- the node itself kept by a live analysis edge -- reports that
+/// edge and moves the revision: a row left the store (gears-rust #5906).
+pub async fn a_tombstoned_edge_a_replacement_removes_is_counted(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_both_families(store, &ctx).await;
+    ingest_batch(
+        store,
+        &ctx,
+        batch_replacing(
+            vec![
+                scoped_node("held", "acme/infra"),
+                scoped_node("other", "acme/infra"),
+                scoped_node("third", "acme/infra"),
+            ],
+            vec![
+                analysis_edge("held", "other", "keeps"),
+                analysis_edge("held", "third", "retracted"),
+            ],
+            1,
+        ),
+    )
+    .await
+    .expect("the first snapshot lands");
+    let retracted = store
+        .get_node(&ctx, &"held".to_owned(), 10)
+        .await
+        .expect("the node reads")
+        .adjacency
+        .into_iter()
+        .find(|entry| entry.neighbor_key == "third")
+        .expect("the edge to `third` is adjacent")
+        .edge_key;
+    store
+        .soft_delete(&ctx, DeleteRequest::Edge(retracted))
+        .await
+        .expect("the analysis edge is tombstoned");
+    let before = store.revision(&ctx).await.expect("the revision reads");
+
+    // `held` departs; its live analysis edge keeps it, and its tombstoned
+    // one is removed with nothing else.
+    let outcome = ingest_batch(
+        store,
+        &ctx,
+        batch_replacing(
+            vec![
+                scoped_node("other", "acme/infra"),
+                scoped_node("third", "acme/infra"),
+            ],
+            Vec::new(),
+            2,
+        ),
+    )
+    .await
+    .expect("the second snapshot lands");
+    assert_eq!(
+        (
+            outcome.counts.scope_removed_nodes,
+            outcome.counts.scope_removed_edges
+        ),
+        (0, 1),
+        "the tombstoned edge is the one removal: {:?}",
+        outcome.counts
+    );
+    let after = store.revision(&ctx).await.expect("the revision reads");
+    assert!(
+        after.revision > before.revision,
+        "a removed row moves the revision: {before:?} -> {after:?}"
+    );
+    assert!(
+        store.get_node(&ctx, &"held".to_owned(), 10).await.is_ok(),
+        "the live analysis edge keeps its endpoint"
+    );
+}
+
+/// `only_tombstoned` refuses a live node and leaves it whole, and purges a
+/// tombstoned one: the retry-safe form of a purge where a key can be
+/// written again (gears-rust #5906).
+pub async fn a_purge_of_tombstones_only_refuses_a_live_node(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            vec![node("reused", "live"), node("reused-peer", "peer")],
+            vec![edge("reused", "reused-peer")],
+        ),
+    )
+    .await
+    .expect("the batch commits");
+    let only = PurgeOptions {
+        only_tombstoned: true,
+        ..PurgeOptions::default()
+    };
+
+    let refused = store.purge_node(&ctx, "reused".to_owned(), only).await;
+    assert!(
+        matches!(refused, Err(GraphStoreError::Conflict { .. })),
+        "a live node is not purged under only_tombstoned: {refused:?}"
+    );
+    let kept = store
+        .get_node(&ctx, &"reused".to_owned(), 10)
+        .await
+        .expect("the live node stays");
+    assert_eq!(kept.adjacency.len(), 1, "and keeps its edge");
+
+    store
+        .soft_delete(&ctx, DeleteRequest::Node("reused".to_owned()))
+        .await
+        .expect("the node is tombstoned");
+    let outcome = store
+        .purge_node(&ctx, "reused".to_owned(), only)
+        .await
+        .expect("a tombstone is purged");
+    assert_eq!((outcome.purged_nodes, outcome.purged_edges), (1, 1));
+
+    // The key is free again; a new node under it is refused, not erased, by
+    // a late retry of the same purge.
+    ingest_batch(store, &ctx, batch(vec![node("reused", "new")], Vec::new()))
+        .await
+        .expect("the key is written again");
+    let retried = store.purge_node(&ctx, "reused".to_owned(), only).await;
+    assert!(
+        matches!(retried, Err(GraphStoreError::Conflict { .. })),
+        "a retry meets the new node and leaves it: {retried:?}"
+    );
+    assert!(store.get_node(&ctx, &"reused".to_owned(), 10).await.is_ok());
+}
+
+/// `expected_created_at` binds a purge to one node: the node created at that
+/// instant is purged, and a later node under the same key -- live, or
+/// soft-deleted as in the retry a review described -- is refused and left
+/// whole (gears-rust #5906).
+pub async fn a_purge_bound_to_a_creation_instant_leaves_a_later_node_alone(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    ingest_batch(store, &ctx, batch(vec![node("bound", "first")], Vec::new()))
+        .await
+        .expect("the first node commits");
+    let first = store
+        .get_node(&ctx, &"bound".to_owned(), 10)
+        .await
+        .expect("the first node reads")
+        .envelope
+        .created_at;
+    let bound = PurgeOptions {
+        expected_created_at: Some(first),
+        ..PurgeOptions::default()
+    };
+    let outcome = store
+        .purge_node(&ctx, "bound".to_owned(), bound)
+        .await
+        .expect("the named node is purged");
+    assert_eq!(outcome.purged_nodes, 1);
+
+    // Another writer takes the freed key, and the retry arrives late.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    ingest_batch(
+        store,
+        &ctx,
+        batch(vec![node("bound", "second")], Vec::new()),
+    )
+    .await
+    .expect("the key is written again");
+    let live = store.purge_node(&ctx, "bound".to_owned(), bound).await;
+    assert!(
+        matches!(live, Err(GraphStoreError::Conflict { .. })),
+        "a later live node is refused: {live:?}"
+    );
+    store
+        .soft_delete(&ctx, DeleteRequest::Node("bound".to_owned()))
+        .await
+        .expect("the later node is tombstoned");
+    let tombstoned = store
+        .purge_node(
+            &ctx,
+            "bound".to_owned(),
+            PurgeOptions {
+                only_tombstoned: true,
+                ..bound
+            },
+        )
+        .await;
+    assert!(
+        matches!(tombstoned, Err(GraphStoreError::Conflict { .. })),
+        "a later tombstone is refused too: {tombstoned:?}"
+    );
+    let outcome = store
+        .purge_node(&ctx, "bound".to_owned(), PurgeOptions::default())
+        .await
+        .expect("an unbound purge still takes it");
+    assert_eq!(
+        outcome.purged_nodes, 1,
+        "the later node was there all along"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Edge listing
+// ---------------------------------------------------------------------------
+
+/// Every page of one listing, followed to its end.
+async fn every_page(
+    store: &dyn GraphStoreV1,
+    ctx: &StoreCtx<'_>,
+    mut query: graph_storage_sdk::plugin_api::NodeEdgesQuery,
+) -> Vec<Vec<graph_storage_sdk::models::EdgeView>> {
+    let mut pages = Vec::new();
+    loop {
+        let page = store
+            .list_node_edges(ctx, &query)
+            .await
+            .expect("the listing answers");
+        pages.push(page.items);
+        match page.next_after {
+            Some(after) => query.after = Some(after),
+            None => return pages,
+        }
+        assert!(pages.len() < 20, "the listing ends");
+    }
+}
+
+fn listing(
+    node_key: &str,
+    direction: Direction,
+    limit: u32,
+) -> graph_storage_sdk::plugin_api::NodeEdgesQuery {
+    graph_storage_sdk::plugin_api::NodeEdgesQuery {
+        node_key: node_key.to_owned(),
+        direction,
+        edge_types: None,
+        discriminators: Vec::new(),
+        after: None,
+        limit,
+    }
+}
+
+fn far_ends(pages: &[Vec<graph_storage_sdk::models::EdgeView>], hub: &str) -> Vec<String> {
+    let mut ends: Vec<String> = pages
+        .iter()
+        .flatten()
+        .map(|edge| {
+            if edge.src == hub {
+                edge.dst.clone()
+            } else {
+                edge.src.clone()
+            }
+        })
+        .collect();
+    ends.sort();
+    ends
+}
+
+/// A hub's edges, a page at a time: every incident edge exactly once across
+/// the pages, in the direction asked, narrowed by type and discriminator, each
+/// with its payload and envelope; a tombstoned neighbour's edge is gone.
+pub async fn a_hubs_edges_are_listed_a_page_at_a_time(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_hub(store, &ctx).await;
+    hub_pages_hold_every_edge_once(store, &ctx, tenant).await;
+    hub_filters_narrow_the_listing(store, &ctx).await;
+
+    assert!(
+        matches!(
+            store
+                .list_node_edges(&ctx, &listing("nobody", Direction::Either, 3))
+                .await,
+            Err(GraphStoreError::NotFound)
+        ),
+        "an unknown node is not found, not an empty listing"
+    );
+
+    store
+        .soft_delete(&ctx, DeleteRequest::Node("out-1".to_owned()))
+        .await
+        .expect("a neighbour is tombstoned");
+    let after_delete = every_page(store, &ctx, listing("hub", Direction::Either, 100)).await;
+    assert_eq!(
+        far_ends(&after_delete, "hub"),
+        vec!["hub", "in-0", "out-0", "out-2", "out-3", "out-4", "typed-0"],
+        "the tombstoned neighbour's edge is no longer listed"
+    );
+}
+
+async fn seed_hub(store: &dyn GraphStoreV1, ctx: &StoreCtx<'_>) {
+    let mut types = ontology_batch();
+    types.push(TypeRegistration {
+        type_id: OWNED_ONLY.to_owned(),
+        schema: serde_json::json!({
+            "$id": format!("gts://{OWNED_ONLY}"),
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "object",
+            "allOf": [
+                { "$ref": "gts://gts.cf.core.graph.edge.v1~cf.core.graph.static_edge.v1~" }
+            ]
+        }),
+    });
+    store
+        .register_types(ctx, types)
+        .await
+        .expect("the ontology registers");
+
+    // Five outgoing links, two discriminators between them, each with a
+    // payload naming it; one incoming link; one outgoing edge of a second
+    // type, and a self-loop. Eight incident edges in all.
+    let mut nodes = vec![node("hub", "hub")];
+    let mut edges = Vec::new();
+    for i in 0..5 {
+        let far = format!("out-{i}");
+        nodes.push(node(&far, &far));
+        edges.push(EdgeSpec {
+            discriminator: Some(format!("d{}", i % 2)),
+            payload: Some(serde_json::json!({ "i": i })),
+            ..edge("hub", &far)
+        });
+    }
+    nodes.push(node("in-0", "in-0"));
+    edges.push(edge("in-0", "hub"));
+    nodes.push(node("typed-0", "typed-0"));
+    edges.push(EdgeSpec {
+        type_id: OWNED_ONLY.to_owned(),
+        ..edge("hub", "typed-0")
+    });
+    // A self-loop is incident on both sides and listed once.
+    edges.push(EdgeSpec {
+        discriminator: Some("self".to_owned()),
+        ..edge("hub", "hub")
+    });
+    ingest_batch(store, ctx, batch(nodes, edges))
+        .await
+        .expect("the hub commits");
+}
+
+async fn hub_pages_hold_every_edge_once(
+    store: &dyn GraphStoreV1,
+    ctx: &StoreCtx<'_>,
+    tenant: Uuid,
+) {
+    let pages = every_page(store, ctx, listing("hub", Direction::Either, 3)).await;
+    assert_eq!(
+        pages.iter().map(Vec::len).collect::<Vec<_>>(),
+        vec![3, 3, 2],
+        "eight edges, three a page"
+    );
+    assert_eq!(
+        far_ends(&pages, "hub"),
+        vec![
+            "hub", "in-0", "out-0", "out-1", "out-2", "out-3", "out-4", "typed-0"
+        ],
+        "every incident edge exactly once, the self-loop too"
+    );
+    for edge in pages.iter().flatten() {
+        if let Some(i) = edge.dst.strip_prefix("out-") {
+            let i: i64 = i.parse().expect("an index");
+            assert_eq!(
+                edge.payload,
+                Some(serde_json::json!({ "i": i })),
+                "{} carries its own payload",
+                edge.edge_key
+            );
+            assert_eq!(edge.discriminator, Some(format!("d{}", i % 2)));
+        }
+        assert_eq!(edge.envelope.tenant_id, tenant, "{}", edge.edge_key);
+        assert_eq!(edge.envelope.key, edge.edge_key);
+    }
+
+    let exact = every_page(store, ctx, listing("hub", Direction::Either, 8)).await;
+    assert_eq!(
+        exact.len(),
+        1,
+        "a page that holds the rest ends the listing"
+    );
+
+    let outgoing = every_page(store, ctx, listing("hub", Direction::Outgoing, 100)).await;
+    assert_eq!(far_ends(&outgoing, "hub").len(), 7, "{outgoing:?}");
+    let incoming = every_page(store, ctx, listing("hub", Direction::Incoming, 100)).await;
+    assert_eq!(far_ends(&incoming, "hub"), vec!["hub", "in-0"]);
+}
+
+async fn hub_filters_narrow_the_listing(store: &dyn GraphStoreV1, ctx: &StoreCtx<'_>) {
+    let by_type = every_page(
+        store,
+        ctx,
+        graph_storage_sdk::plugin_api::NodeEdgesQuery {
+            edge_types: Some(graph_storage_sdk::models::TypeIdSet(
+                std::collections::BTreeSet::from([OWNED_ONLY.to_owned()]),
+            )),
+            ..listing("hub", Direction::Either, 100)
+        },
+    )
+    .await;
+    assert_eq!(far_ends(&by_type, "hub"), vec!["typed-0"]);
+
+    let discriminated = every_page(
+        store,
+        ctx,
+        graph_storage_sdk::plugin_api::NodeEdgesQuery {
+            discriminators: vec!["d1".to_owned()],
+            ..listing("hub", Direction::Either, 100)
+        },
+    )
+    .await;
+    assert_eq!(
+        far_ends(&discriminated, "hub"),
+        vec!["out-1", "out-3"],
+        "an edge without a discriminator never matches a non-empty list"
+    );
+}
+
+/// The payloads a traversal adds to its edges: the live edges named, and
+/// nothing for a key that is unknown or tombstoned.
+pub async fn edge_payloads_are_read_for_live_edges_only(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let weighted = |src: &str, dst: &str, weight: i64| EdgeSpec {
+        payload: Some(serde_json::json!({ "weight": weight })),
+        ..edge(src, dst)
+    };
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            vec![node("p-a", "a"), node("p-b", "b"), node("p-c", "c")],
+            vec![weighted("p-a", "p-b", 1), weighted("p-a", "p-c", 2)],
+        ),
+    )
+    .await
+    .expect("the batch commits");
+    let listed = store
+        .list_node_edges(&ctx, &listing("p-a", Direction::Outgoing, 10))
+        .await
+        .expect("the listing answers")
+        .items;
+    let key_to = |dst: &str| {
+        listed
+            .iter()
+            .find(|edge| edge.dst == dst)
+            .map(|edge| edge.edge_key.clone())
+            .expect("the edge is listed")
+    };
+    let (to_b, to_c) = (key_to("p-b"), key_to("p-c"));
+
+    let found = store
+        .edge_payloads(&ctx, &[to_b.clone(), to_c.clone(), "unknown".to_owned()])
+        .await
+        .expect("the payloads read");
+    assert_eq!(
+        found,
+        BTreeMap::from([
+            (to_b.clone(), serde_json::json!({ "weight": 1 })),
+            (to_c.clone(), serde_json::json!({ "weight": 2 })),
+        ])
+    );
+
+    store
+        .soft_delete(&ctx, DeleteRequest::Edge(to_c.clone()))
+        .await
+        .expect("the edge is tombstoned");
+    let found = store
+        .edge_payloads(&ctx, &[to_b.clone(), to_c])
+        .await
+        .expect("the payloads read");
+    assert_eq!(
+        found.keys().collect::<Vec<_>>(),
+        vec![&to_b],
+        "a tombstoned edge has no payload to return"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Tenant offboarding
+// ---------------------------------------------------------------------------
+
+/// Everything a tenant can leave behind: types, nodes and edges, a
+/// tombstone, three idempotency receipts, three replaced scopes and a
+/// claimed source namespace. Three of each multi-column key, so a batch of
+/// two has to delete several rows by key in one statement.
+pub async fn seed_everything(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    seed_reference_ontology(store, &ctx).await;
+    let mut keyed = batch(
+        vec![node("a", "a"), node("b", "b"), node("c", "c")],
+        vec![edge("a", "b"), edge("b", "c")],
+    );
+    keyed.idempotency_key = Some("offboard-key".to_owned());
+    ingest_batch(store, &ctx, keyed)
+        .await
+        .expect("the graph lands");
+    for key in ["k1", "k2"] {
+        let mut keyed = batch(vec![node(key, key)], Vec::new());
+        keyed.idempotency_key = Some(format!("offboard-{key}"));
+        ingest_batch(store, &ctx, keyed)
+            .await
+            .expect("a keyed batch lands");
+    }
+    for repository in ["acme/infra", "acme/web", "acme/data"] {
+        let mut replacing = batch_replacing(
+            vec![scoped_node(&format!("scoped-{repository}"), repository)],
+            Vec::new(),
+            1,
+        );
+        if let Some(scope) = replacing.replace_scope.as_mut() {
+            repository.clone_into(&mut scope.value);
+        }
+        ingest_batch(store, &ctx, replacing)
+            .await
+            .expect("a replaced scope lands");
+    }
+    ingest_batch(
+        store,
+        &ctx,
+        batch(vec![mirror_node("sys", "42")], Vec::new()),
+    )
+    .await
+    .expect("a namespace is claimed");
+    store
+        .soft_delete(&ctx, DeleteRequest::Node("c".to_owned()))
+        .await
+        .expect("a tombstone stays behind");
+}
+
+/// The nodes `seed_everything` leaves, tombstone included.
+const SEEDED_NODES: [&str; 9] = [
+    "a",
+    "b",
+    "c",
+    "k1",
+    "k2",
+    "scoped-acme/infra",
+    "scoped-acme/web",
+    "scoped-acme/data",
+    "sys:repo:42",
+];
+
+/// Fence `tenant` as the gear does: under the tenant's own scope.
+pub async fn fence(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+    deletion_generation: Option<i64>,
+) -> Result<graph_storage_sdk::models::TenantOffboarding, GraphStoreError> {
+    let scope = AccessScope::for_tenant(tenant);
+    let generation = deletion_generation.map(|value| {
+        graph_storage_sdk::models::DeletionGeneration::new(value).expect("a positive generation")
+    });
+    store
+        .fence_tenant(&ctx(tenant, &scope, None), generation)
+        .await
+}
+
+/// `tenant`'s offboarding record, read under its own scope.
+pub async fn record_of(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) -> Option<graph_storage_sdk::models::TenantOffboarding> {
+    let scope = AccessScope::for_tenant(tenant);
+    store
+        .tenant_offboarding(&ctx(tenant, &scope, None))
+        .await
+        .expect("the record reads")
+}
+
+/// The tenants whose deletion is running.
+pub async fn pending_tenants(store: &dyn GraphStoreV1) -> Vec<Uuid> {
+    store
+        .pending_offboardings()
+        .await
+        .expect("pending lists")
+        .into_iter()
+        .map(|record| record.tenant_id)
+        .collect()
+}
+
+/// Step a fenced tenant's deletion to its end, checking that no step removes
+/// more than `batch` rows; answer the record and how many steps it took.
+pub async fn offboard_fully(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+    batch: u64,
+) -> (graph_storage_sdk::models::TenantOffboarding, usize) {
+    let mut before = record_of(store, tenant)
+        .await
+        .map_or(0, |record| record.removed.total());
+    for steps in 1..=500 {
+        let record = store
+            .offboard_step(tenant, std::num::NonZeroU64::new(batch).expect("a batch"))
+            .await
+            .expect("a step runs");
+        let total = record.removed.total();
+        assert!(
+            total - before <= batch,
+            "step {steps} removed {} rows, more than a batch of {batch}",
+            total - before
+        );
+        before = total;
+        if record.is_complete() {
+            return (record, steps);
+        }
+    }
+    panic!("the deletion never finished");
+}
+
+/// Read at the store, below the gear's fence: nothing of `tenant` is left to
+/// find.
+async fn assert_nothing_left(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let gone = ctx(tenant, &scope, None);
+    for key in SEEDED_NODES {
+        assert!(
+            matches!(
+                store.get_node(&gone, &key.to_owned(), 10).await,
+                Err(GraphStoreError::NotFound)
+            ),
+            "`{key}` is gone"
+        );
+    }
+    let types = store
+        .list_types(&gone, graph_storage_sdk::models::TypeQuery::default())
+        .await
+        .expect("types list");
+    assert!(types.items.is_empty(), "no type is left: {:?}", types.items);
+    assert!(
+        store
+            .list_source_namespaces(&gone)
+            .await
+            .expect("namespaces list")
+            .is_empty()
+    );
+}
+
+/// `other` still has every row, and its revision, as before.
+async fn assert_untouched(
+    store: &dyn GraphStoreV1,
+    other: Uuid,
+    before: graph_storage_sdk::models::GraphRevision,
+) {
+    let other_scope = AccessScope::for_tenant(other);
+    let other_ctx = ctx(other, &other_scope, None);
+    for key in SEEDED_NODES.into_iter().filter(|key| *key != "c") {
+        store
+            .get_node(&other_ctx, &key.to_owned(), 10)
+            .await
+            .unwrap_or_else(|error| panic!("the other tenant's `{key}` stays: {error}"));
+    }
+    assert_eq!(
+        store.revision(&other_ctx).await.expect("revision reads"),
+        before
+    );
+    assert_eq!(
+        store
+            .list_source_namespaces(&other_ctx)
+            .await
+            .expect("namespaces list")
+            .len(),
+        1
+    );
+}
+
+/// Offboarding removes every row the tenant has -- tombstones, receipts,
+/// scopes, namespaces and types included -- in steps of at most a batch,
+/// counts each row once, and leaves another tenant exactly as it was.
+pub async fn offboarding_removes_every_row_of_the_tenant_and_no_other(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    let other = Uuid::now_v7();
+    seed_everything(store, tenant).await;
+    seed_everything(store, other).await;
+    let other_scope = AccessScope::for_tenant(other);
+    let other_ctx = ctx(other, &other_scope, None);
+    let other_before = store.revision(&other_ctx).await.expect("revision reads");
+
+    fence(store, tenant, Some(3)).await.expect("the fence");
+    assert_eq!(pending_tenants(store).await, vec![tenant]);
+    let (record, steps) = offboard_fully(store, tenant, 2).await;
+    let removed = record.removed;
+    assert_eq!(removed.edges, 2, "{removed:?}");
+    assert_eq!(removed.nodes, 9, "the tombstone too: {removed:?}");
+    assert_eq!(removed.scopes, 3, "{removed:?}");
+    assert_eq!(removed.receipts, 3, "{removed:?}");
+    assert_eq!(removed.namespaces, 1, "{removed:?}");
+    assert!(removed.types > 0 && removed.meta > 0, "{removed:?}");
+    assert!(
+        steps >= 9,
+        "nine nodes and three scopes and receipts take several batches of two: {steps}"
+    );
+    assert_eq!(
+        record
+            .deletion_generation
+            .map(graph_storage_sdk::models::DeletionGeneration::get),
+        Some(3)
+    );
+    assert!(
+        pending_tenants(store).await.is_empty(),
+        "a finished deletion is not pending"
+    );
+
+    assert_nothing_left(store, tenant).await;
+    assert_untouched(store, other, other_before).await;
+}
+
+/// A fenced tenant takes no write of any kind, and the record stays after
+/// the deletion, so a write after it finished is refused too.
+pub async fn a_fenced_tenant_takes_no_write(store: &dyn GraphStoreV1, tenant: Uuid) {
+    seed_everything(store, tenant).await;
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    fence(store, tenant, None).await.expect("the fence");
+
+    let refused = |result: Result<(), GraphStoreError>, what: &str| match result {
+        Err(GraphStoreError::TenantFenced { tenant: fenced }) => {
+            assert_eq!(fenced, tenant, "{what}");
+        }
+        other => panic!("{what} must be refused as fenced: {other:?}"),
+    };
+    refused(
+        ingest_batch(store, &ctx, batch(vec![node("late", "late")], Vec::new()))
+            .await
+            .map(drop),
+        "an ingest",
+    );
+    refused(
+        store
+            .soft_delete(&ctx, DeleteRequest::Node("a".to_owned()))
+            .await
+            .map(drop),
+        "a delete",
+    );
+    refused(
+        store
+            .register_types(&ctx, vec![requirement_v1()])
+            .await
+            .map(drop),
+        "a type registration",
+    );
+    refused(
+        store
+            .transfer_source_namespace(&ctx, "sys", &producer_b().principal())
+            .await
+            .map(drop),
+        "a namespace transfer",
+    );
+    refused(
+        store
+            .purge_node(&ctx, "a".to_owned(), PurgeOptions::default())
+            .await
+            .map(drop),
+        "a purge",
+    );
+
+    offboard_fully(store, tenant, 100).await;
+    refused(
+        ingest_batch(store, &ctx, batch(vec![node("after", "after")], Vec::new()))
+            .await
+            .map(drop),
+        "an ingest after the deletion finished",
+    );
+    assert!(
+        matches!(
+            store.get_node(&ctx, &"after".to_owned(), 10).await,
+            Err(GraphStoreError::NotFound)
+        ),
+        "nothing recreated the tenant"
+    );
+}
+
+/// A tenant never fenced has no record and no step, and the nil tenant,
+/// which holds the deployment's own rows, cannot be fenced.
+async fn a_tenant_never_fenced_has_no_record_and_the_nil_tenant_none_at_all(
+    store: &dyn GraphStoreV1,
+) {
+    let never = Uuid::now_v7();
+    assert_eq!(record_of(store, never).await, None);
+    assert!(matches!(
+        store
+            .offboard_step(never, std::num::NonZeroU64::new(10).expect("a batch"))
+            .await,
+        Err(GraphStoreError::NotFound)
+    ));
+    assert!(
+        fence(store, Uuid::nil(), None).await.is_err(),
+        "the nil tenant cannot be offboarded"
+    );
+}
+
+/// A failure noted on the record is there for a caller and the worker.
+async fn a_noted_failure_is_on_the_record(store: &dyn GraphStoreV1, tenant: Uuid) {
+    store
+        .record_offboarding_failure(
+            tenant,
+            &GraphStoreError::Unavailable {
+                reason: "down".to_owned(),
+            },
+        )
+        .await
+        .expect("a failure is noted");
+    let noted = record_of(store, tenant).await.expect("the record");
+    assert_eq!(noted.failures, 1);
+    assert_eq!(
+        noted
+            .last_failure
+            .as_ref()
+            .map(|failure| failure.class.as_str()),
+        Some("unavailable")
+    );
+    let pending = store.pending_offboardings().await.expect("pending lists");
+    assert_eq!(pending[0].failures, 1, "the worker sees the failure");
+}
+
+/// Fencing twice keeps the first record; a step after the end answers the
+/// record unchanged; a tenant never fenced has no record and no step; the
+/// nil tenant, which holds the deployment's own rows, is refused; and a
+/// noted failure is on the record until a step runs again.
+pub async fn offboarding_is_idempotent_and_only_for_a_fenced_tenant(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    a_tenant_never_fenced_has_no_record_and_the_nil_tenant_none_at_all(store).await;
+
+    let first = fence(store, tenant, Some(3)).await.expect("the fence");
+    let again = fence(store, tenant, Some(9)).await.expect("a second fence");
+    assert_eq!(again, first, "the first fence's record stands");
+    assert_eq!(record_of(store, tenant).await, Some(first));
+
+    a_noted_failure_is_on_the_record(store, tenant).await;
+
+    let (done, _) = offboard_fully(store, tenant, 100).await;
+    assert_eq!(done.failures, 0, "a step that ran clears the streak");
+    assert_eq!(done.last_failure, None);
+    assert_eq!(
+        store
+            .offboard_step(tenant, std::num::NonZeroU64::new(100).expect("a batch"))
+            .await
+            .expect("a step after the end"),
+        done,
+        "a finished deletion answers its record unchanged"
+    );
+    assert_eq!(
+        fence(store, tenant, None)
+            .await
+            .expect("a fence after the end"),
+        done
+    );
+}
+
+/// The read path's listings: a deletion under way is listed under a scope
+/// that reaches it and under no other, and every fence is listed for the
+/// gear's in-memory set, finished or not. A store that declares offboarding
+/// and leaves either out would serve a tenant under deletion.
+pub async fn the_fenced_tenants_are_listed_for_the_read_path(
+    store: &dyn GraphStoreV1,
+    tenant: Uuid,
+) {
+    use toolkit_security::{ScopeConstraint, ScopeFilter, ScopeValue, pep_properties};
+
+    let other = Uuid::now_v7();
+    seed_everything(store, tenant).await;
+    fence(store, tenant, None).await.expect("the fence");
+    let both = AccessScope::from_constraints(vec![ScopeConstraint::new(vec![ScopeFilter::r#in(
+        pep_properties::OWNER_TENANT_ID,
+        vec![ScopeValue::Uuid(other), ScopeValue::Uuid(tenant)],
+    )])]);
+    let other_only = AccessScope::for_tenant(other);
+
+    let reached = store
+        .fenced_tenants(&ctx(other, &both, None))
+        .await
+        .expect("the listing reads");
+    assert_eq!(
+        reached,
+        [tenant],
+        "a scope that reaches the tenant lists it"
+    );
+    let not_reached = store
+        .fenced_tenants(&ctx(other, &other_only, None))
+        .await
+        .expect("the listing reads");
+    assert!(
+        not_reached.is_empty(),
+        "a scope that does not reach it lists nothing"
+    );
+    // The scope the gear asks with when it cannot narrow a read in memory
+    // at all: one without constraints reaches every tenant.
+    let reached = store
+        .fenced_tenants(&ctx(other, &AccessScope::allow_all(), None))
+        .await
+        .expect("the listing reads");
+    assert!(reached.contains(&tenant), "{reached:?}");
+    let every = store
+        .all_fenced_tenant_ids()
+        .await
+        .expect("the fences read");
+    assert!(
+        every.contains(&tenant) && !every.contains(&other),
+        "{every:?}"
+    );
+
+    offboard_fully(store, tenant, 100).await;
+    let running = store
+        .fenced_tenants(&ctx(other, &both, None))
+        .await
+        .expect("the listing reads");
+    assert!(
+        running.is_empty(),
+        "a finished deletion is no longer under way"
+    );
+    assert!(
+        store
+            .all_fenced_tenant_ids()
+            .await
+            .expect("the fences read")
+            .contains(&tenant),
+        "the fence stays: no write may recreate the tenant"
+    );
 }

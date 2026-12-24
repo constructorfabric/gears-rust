@@ -8,16 +8,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use authn_resolver_sdk::AuthNResolverClient;
+use authn_resolver_sdk::{AuthNResolverApi, AuthenticationOutcome, AuthenticationRequest};
 use clap::{Parser, Subcommand};
 use credstore_sdk::{
     CredStoreClientV1, CredStoreError, SecretRef, SecretValue, SharingMode, WritePrecondition,
 };
 use figment::Figment;
 use figment::providers::Serialized;
-use github_mirror::config::GithubTokenSecret;
 use github_mirror::domain::ports::github::ForceMode;
-use github_mirror::domain::service::{Service, SyncRequest};
+use github_mirror::domain::service::{CredentialRef, Service, SyncRequest};
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -314,7 +313,7 @@ async fn run(cli: Cli) -> Result<()> {
         loaded.tenant_id,
         loaded
             .github_token_secret
-            .as_ref()
+            .as_deref()
             .zip(github_token.as_ref()),
         database_file.as_deref(),
     )
@@ -332,7 +331,7 @@ async fn execute(
     command: Command,
     platform_token: &SecretString,
     tenant_id: Option<Uuid>,
-    github_token: Option<(&GithubTokenSecret, &SecretString)>,
+    github_token: Option<(&str, &SecretString)>,
     database_file: Option<&Path>,
 ) -> Result<Value> {
     let service = runtime.service().await?;
@@ -345,9 +344,13 @@ async fn execute(
             ctx.subject_tenant_id()
         );
     }
-    if let Some((secret, token)) = github_token {
-        runtime.save_github_token(&ctx, secret, token).await?;
+    if let Some((key, token)) = github_token {
+        runtime.save_github_token(&ctx, key, token).await?;
     }
+    let credential = github_token.map(|(key, _)| CredentialRef {
+        tenant_id: ctx.subject_tenant_id(),
+        key: key.to_owned(),
+    });
     match command {
         Command::Sync {
             repo,
@@ -368,6 +371,7 @@ async fn execute(
                 &commands::SyncFlags {
                     force: ForceMode::from_flags(force, force_full),
                     max_concurrent,
+                    credential: credential.as_ref(),
                     since: since.as_deref(),
                     include: include.as_deref(),
                     exclude: exclude.as_deref(),
@@ -387,6 +391,7 @@ async fn execute(
         } => {
             let request = SyncRequest {
                 force: ForceMode::from_flags(force, force_full),
+                credential: credential.clone(),
                 ..SyncRequest::default()
             };
             commands::sync(&service, &ctx, &repo, request, database_file).await
@@ -417,7 +422,9 @@ async fn execute(
         }
         Command::Status { repo } => commands::status(&service, &ctx, &repo, database_file).await,
         Command::ClearCache { repo } => commands::clear_cache(&service, &ctx, &repo).await,
-        Command::CheckRateLimit => commands::check_rate_limit(&service, &ctx).await,
+        Command::CheckRateLimit => {
+            commands::check_rate_limit(&service, &ctx, credential.as_ref()).await
+        }
     }
 }
 
@@ -473,15 +480,37 @@ impl Runtime {
         })
     }
 
+    /// The CLI runs its own `HostRuntime`, so the resolver is taken from the process hub, where
+    /// the in-process resolver publishes it.
     async fn authenticate(&self, platform_token: &str) -> Result<SecurityContext> {
         let authn = self
-            .wait_for(ClientHub::try_get::<dyn AuthNResolverClient>)
+            .wait_for(ClientHub::try_get::<dyn AuthNResolverApi>)
             .await?;
-        let result = authn
-            .authenticate(platform_token)
+        let request = AuthenticationRequest::new(platform_token);
+        let presented = request.bearer_token.clone();
+        let outcome = authn
+            .authenticate(
+                toolkit_security::PlatformSecurityContext::outbound_marker(),
+                request,
+            )
             .await
-            .map_err(|e| anyhow!("the platform token was refused: {e}"))?;
-        Ok(result.security_context)
+            .map_err(|e| anyhow!("the platform token could not be checked: {}", e.title()))?;
+        match outcome {
+            // Only a rejection refuses the token; the rest is a check that failed.
+            AuthenticationOutcome::Authenticated(result) => {
+                result.security_context(presented.as_secret()).map_err(|e| {
+                    anyhow!(
+                        "the AuthN resolver returned an unusable security context: {}",
+                        e.title()
+                    )
+                })
+            }
+            AuthenticationOutcome::Rejected(rejection) => Err(anyhow!(
+                "the platform token was refused ({})",
+                rejection.reason.as_str()
+            )),
+            _ => Err(anyhow!("the platform token could not be checked")),
+        }
     }
 
     async fn service(&self) -> Result<Arc<Service>> {
@@ -492,13 +521,13 @@ impl Runtime {
     async fn save_github_token(
         &self,
         ctx: &SecurityContext,
-        secret: &GithubTokenSecret,
+        key: &str,
         token: &SecretString,
     ) -> Result<()> {
         let credstore = self
             .wait_for(ClientHub::try_get::<dyn CredStoreClientV1>)
             .await?;
-        let key = SecretRef::new(secret.key.clone())?;
+        let key = SecretRef::new(key.to_owned())?;
         let saved = match credstore
             .create(
                 ctx,
@@ -622,6 +651,72 @@ mod tests {
             })
             .await;
         server
+    }
+
+    /// A runtime whose hub already holds `authn` and whose gear phases never finish:
+    /// `Runtime::authenticate` without booting gears, in every feature combination.
+    fn runtime_with(authn: authn_resolver_sdk::testing::MockAuthNResolver) -> Runtime {
+        let hub = Arc::new(ClientHub::default());
+        hub.register::<dyn AuthNResolverApi>(Arc::new(authn));
+        Runtime {
+            hub,
+            cancel: CancellationToken::new(),
+            phases: tokio::spawn(std::future::pending::<Result<()>>()),
+        }
+    }
+
+    /// The resolver's rejection reaches the caller as a refusal with that reason.
+    #[tokio::test]
+    async fn a_rejection_is_refused_with_its_reason() {
+        let authn = authn_resolver_sdk::testing::MockAuthNResolver::new();
+        authn.authenticate_returns(Ok(
+            authn_resolver_sdk::testing::MockAuthNResolver::rejected(
+                authn_resolver_sdk::RejectionReason::Expired,
+            ),
+        ));
+        let runtime = runtime_with(authn);
+
+        let refused = runtime.authenticate("platform").await;
+
+        let message = refused.err().map(|e| e.to_string());
+        assert!(
+            message.as_deref() == Some("the platform token was refused (expired)"),
+            "a rejected platform token must be refused with the reason `expired`"
+        );
+    }
+
+    /// A platform token the resolver rejects is refused. Needs the static plugin alone:
+    /// with `oidc-authn` linked too the runtime does not start (a pre-existing limitation).
+    #[cfg(all(feature = "static-authn", not(feature = "oidc-authn")))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_platform_token_the_resolver_rejects_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let mut loaded = config::load(
+            Path::new("does-not-exist.toml"),
+            false,
+            StorageFlags {
+                storage_dir: Some(home.path().to_path_buf()),
+                database_url: None,
+                database_placement: None,
+                repo: Some(REPO),
+            },
+        )
+        .unwrap();
+        // No token is known, so the static plugin rejects every bearer.
+        loaded.app.gears.insert(
+            "static-authn-plugin".to_owned(),
+            json!({ "config": { "mode": "static_tokens", "tokens": [] } }),
+        );
+        let runtime = Runtime::start(loaded.app).unwrap();
+
+        let refused = runtime.authenticate("platform").await;
+
+        // An unknown token is `invalid` (not, say, `expired`).
+        let message = refused.err().map(|e| e.to_string());
+        assert!(
+            message.as_deref() == Some("the platform token was refused (invalid)"),
+            "a rejected platform token must be refused with the reason `invalid`"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

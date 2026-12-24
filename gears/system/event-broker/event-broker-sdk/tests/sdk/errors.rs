@@ -2,10 +2,11 @@
 
 use std::error::Error;
 
+use event_broker_sdk::backend::BackendError;
 use event_broker_sdk::error::{reasons, resources};
 use event_broker_sdk::{
-    ConsumerError, ConsumerGroupId, EventBrokerError, OffsetManagerError, OutOfRange,
-    PositionViolation, ProducerId, Sequence, StorageBackendError, SubscriptionId,
+    ConsumerError, EventBrokerError, OffsetManagerError, OutOfRange, PositionViolation, ProducerId,
+    Sequence, SubscriptionId,
 };
 use serde_json::{Value, json};
 use toolkit_canonical_errors::{CanonicalError, Problem};
@@ -14,7 +15,7 @@ use uuid::Uuid;
 #[test]
 fn display_interpolates_fields() {
     let e = EventBrokerError::EventTypeNotDeclared {
-        type_id: "gts.cf.core.events.event.v1~example.foo.v1~".into(),
+        event_type: "gts.cf.core.events.event.v1~example.foo.v1~".into(),
         detail: "d".into(),
     };
     assert!(
@@ -37,9 +38,9 @@ fn display_interpolates_fields() {
 
 #[test]
 fn from_conversions() {
-    let storage_err = StorageBackendError::Internal("test".into());
-    let broker_err = EventBrokerError::from(storage_err);
-    assert!(matches!(broker_err, EventBrokerError::StorageBackend(_)));
+    let backend_err = BackendError::Internal("test".into());
+    let broker_err = EventBrokerError::from(backend_err);
+    assert!(matches!(broker_err, EventBrokerError::Backend(_)));
 
     let offset_err = OffsetManagerError::Internal("test".into());
     let broker_err = EventBrokerError::from(offset_err);
@@ -93,7 +94,7 @@ fn assert_problem(err: impl Into<CanonicalError>, expected: Value) {
 
 #[test]
 fn top_level_event_broker_errors_have_full_canonical_representation() {
-    let group_id = ConsumerGroupId(fixed_uuid(1));
+    let group_id = "gts.cf.core.events.consumer_group.v1~00000000-0000-0000-0000-000000000001";
     let subscription_id = SubscriptionId(fixed_uuid(2));
     let producer_id = ProducerId(fixed_uuid(3));
 
@@ -142,7 +143,7 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
         ),
         (
             EventBrokerError::EventTypeNotDeclared {
-                type_id: "gts.cf.core.events.event.v1~example.orders.created.v1~".into(),
+                event_type: "gts.cf.core.events.event.v1~example.orders.created.v1~".into(),
                 detail: "type is not declared".into(),
             },
             json!({
@@ -165,7 +166,7 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
         ),
         (
             EventBrokerError::EventTypeUnknown {
-                type_id: "gts.cf.core.events.event.v1~example.orders.created.v1~".into(),
+                event_type: "gts.cf.core.events.event.v1~example.orders.created.v1~".into(),
                 detail: "event type not found".into(),
             },
             json!({
@@ -183,7 +184,7 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
         ),
         (
             EventBrokerError::TypeNotInDeclaredTopic {
-                type_id: "gts.cf.core.events.event.v1~example.orders.created.v1~".into(),
+                event_type: "gts.cf.core.events.event.v1~example.orders.created.v1~".into(),
                 expected_topic: "orders".into(),
                 detail: "type belongs to another topic".into(),
             },
@@ -207,7 +208,7 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
         ),
         (
             EventBrokerError::SchemaNotPrepared {
-                type_id: "gts.cf.core.events.event.v1~example.orders.created.v1~".into(),
+                event_type: "gts.cf.core.events.event.v1~example.orders.created.v1~".into(),
                 detail: "schema cache missing".into(),
             },
             json!({
@@ -298,7 +299,7 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
         ),
         (
             EventBrokerError::EventDataInvalid {
-                type_id: "gts.cf.core.events.event.v1~example.orders.created.v1~".into(),
+                event_type: "gts.cf.core.events.event.v1~example.orders.created.v1~".into(),
                 errors: vec!["/amount must be >= 0".into()],
                 detail: "payload invalid".into(),
             },
@@ -340,7 +341,7 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
         ),
         (
             EventBrokerError::ConsumerGroupNotFound {
-                group_id,
+                consumer_group: group_id.into(),
                 detail: "consumer group not found".into(),
             },
             json!({
@@ -352,7 +353,10 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
                 "trace_id": "trace-123",
                 "context": {
                     "resource_type": resources::CONSUMER_GROUP,
-                    "resource_name": group_id.to_string()
+                    "resource_name": concat!(
+                        "gts.cf.core.events.consumer_group.v1~",
+                        "00000000-0000-0000-0000-000000000001"
+                    )
                 }
             }),
         ),
@@ -414,7 +418,7 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
         ),
         (
             EventBrokerError::UnknownProducer {
-                producer_id,
+                producer: producer_id,
                 detail: "producer not found".into(),
             },
             json!({
@@ -529,7 +533,7 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
             json!({
                 "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
                 "title": "Invalid Argument",
-                "status": 400,
+                "status": 413,
                 "detail": "Request validation failed",
                 "instance": "/v1/event-broker/test",
                 "trace_id": "trace-123",
@@ -537,16 +541,11 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
                     "field_violations": [
                         {
                             "field": "batch.count",
-                            "description": "batch too large; count=101; max_count=100",
-                            "reason": reasons::BATCH_TOO_LARGE
-                        },
-                        {
-                            "field": "batch.bytes",
-                            "description": "batch too large; bytes=2048; max_bytes=1024",
+                            "description": "batch too large: 101 events (max 100)",
                             "reason": reasons::BATCH_TOO_LARGE
                         }
                     ],
-                    "resource_type": resources::EVENT
+                    "resource_type": resources::REQUEST
                 }
             }),
         ),
@@ -554,6 +553,7 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
             EventBrokerError::SubscriptionRecoveryExhausted {
                 attempts: 3,
                 detail: "rejoin failed".into(),
+                last_error: None,
             },
             json!({
                 "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.service_unavailable.v1~",
@@ -714,10 +714,10 @@ fn top_level_event_broker_errors_have_full_canonical_representation() {
 }
 
 #[test]
-fn nested_storage_backend_errors_have_full_canonical_representation() {
+fn nested_backend_errors_have_full_canonical_representation() {
     let cases = [
         (
-            StorageBackendError::Unavailable {
+            BackendError::Unavailable {
                 reason: "database refused connection".into(),
                 detail: "backend unavailable".into(),
             },
@@ -732,7 +732,7 @@ fn nested_storage_backend_errors_have_full_canonical_representation() {
             }),
         ),
         (
-            StorageBackendError::InvalidConfig {
+            BackendError::InvalidConfig {
                 detail: "missing DSN".into(),
             },
             json!({
@@ -753,7 +753,7 @@ fn nested_storage_backend_errors_have_full_canonical_representation() {
             }),
         ),
         (
-            StorageBackendError::OffsetOutOfRange {
+            BackendError::OffsetOutOfRange {
                 floor: Sequence::assigned(20),
                 ceiling: Sequence::assigned(90),
                 breached: OutOfRange::BelowFloor,
@@ -777,7 +777,7 @@ fn nested_storage_backend_errors_have_full_canonical_representation() {
             }),
         ),
         (
-            StorageBackendError::PartitionNotFound {
+            BackendError::PartitionNotFound {
                 detail: "partition missing".into(),
             },
             json!({
@@ -794,9 +794,9 @@ fn nested_storage_backend_errors_have_full_canonical_representation() {
             }),
         ),
         (
-            StorageBackendError::PersistFailed {
+            BackendError::AppendFailed {
                 reason: "unique index detail".into(),
-                detail: "persist failed".into(),
+                detail: "append failed".into(),
             },
             json!({
                 "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.service_unavailable.v1~",
@@ -809,7 +809,7 @@ fn nested_storage_backend_errors_have_full_canonical_representation() {
             }),
         ),
         (
-            StorageBackendError::ReadFailed {
+            BackendError::ReadFailed {
                 reason: "driver timeout".into(),
                 detail: "read failed".into(),
             },
@@ -824,7 +824,35 @@ fn nested_storage_backend_errors_have_full_canonical_representation() {
             }),
         ),
         (
-            StorageBackendError::Internal("private storage invariant".into()),
+            BackendError::NotProvisioned {
+                detail: "append: the topic has no log on this backend".into(),
+            },
+            json!({
+                "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.service_unavailable.v1~",
+                "title": "Service Unavailable",
+                "status": 503,
+                "detail": "Service temporarily unavailable",
+                "instance": "/v1/event-broker/test",
+                "trace_id": "trace-123",
+                "context": {}
+            }),
+        ),
+        (
+            BackendError::LogConflict {
+                detail: "provision: the backend holds another log id for this topic".into(),
+            },
+            json!({
+                "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.service_unavailable.v1~",
+                "title": "Service Unavailable",
+                "status": 503,
+                "detail": "Service temporarily unavailable",
+                "instance": "/v1/event-broker/test",
+                "trace_id": "trace-123",
+                "context": {}
+            }),
+        ),
+        (
+            BackendError::Internal("private storage invariant".into()),
             json!({
                 "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.internal.v1~",
                 "title": "Internal",

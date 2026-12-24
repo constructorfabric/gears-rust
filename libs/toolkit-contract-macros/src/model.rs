@@ -18,62 +18,9 @@ pub struct ContractModel {
     pub kind: ContractKind,
 }
 
-/// Mirror of `toolkit_contract::descriptor::ContractKind` used inside the
-/// macro crate. Codegen converts it back to absolute-path token form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContractKind {
-    /// Trait name ends in `Api`: a public cross-gear API.
-    Api,
-    /// Trait name ends in `Embedded`: an in-process-only contract.
-    Embedded,
-    /// Trait name ends in `Backend`: a pluggable backend contract.
-    Backend,
-    /// Trait name ends in `Extension`: an extension-point contract.
-    Extension,
-}
-
-impl ContractKind {
-    /// Match a trait-name suffix to a [`ContractKind`].
-    ///
-    /// A trailing major-version marker is ignored, so `PaymentApiV2` classifies
-    /// as [`ContractKind::Api`] exactly like `PaymentApi` (ADR-0007: parallel
-    /// versioned traits). See [`strip_version_suffix`].
-    #[must_use]
-    pub fn from_suffix(name: &str) -> Option<Self> {
-        let name = crate::support::strip_version_suffix(name);
-        if name.ends_with("Api") {
-            Some(ContractKind::Api)
-        } else if name.ends_with("Embedded") {
-            Some(ContractKind::Embedded)
-        } else if name.ends_with("Backend") {
-            Some(ContractKind::Backend)
-        } else if name.ends_with("Extension") {
-            Some(ContractKind::Extension)
-        } else {
-            None
-        }
-    }
-
-    /// Whether this kind permits a transport projection (`*Rest`, `*Grpc`).
-    ///
-    /// Consumed by the REST and gRPC projection parsers to gate remote
-    /// capability, so the suffix rule is encoded here only.
-    #[must_use]
-    pub const fn is_remote_capable(self) -> bool {
-        matches!(self, ContractKind::Api | ContractKind::Backend)
-    }
-
-    /// The contract-type suffix this kind corresponds to, for diagnostics.
-    #[must_use]
-    pub const fn suffix(self) -> &'static str {
-        match self {
-            ContractKind::Api => "Api",
-            ContractKind::Embedded => "Embedded",
-            ContractKind::Backend => "Backend",
-            ContractKind::Extension => "Extension",
-        }
-    }
-}
+/// Contract kind, derived from the trait-name suffix by the shared model.
+/// Codegen converts it back to absolute-path token form.
+pub use toolkit_macro_model::contract::ContractKind;
 
 /// A contract method as parsed from the trait.
 pub struct MethodModel {

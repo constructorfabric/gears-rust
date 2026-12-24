@@ -206,3 +206,139 @@ fn describe_profiles_omitting_cache_features_is_a_decode_error_not_capability_no
          as CapabilityNotMet later; got {result:?}",
     );
 }
+
+/// A resolver that counts invalidations and is never asked for an address.
+struct CountingResolver(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl toolkit::discovery::EndpointResolver for CountingResolver {
+    async fn resolve_endpoint(
+        &self,
+        _gear: &str,
+    ) -> Result<Option<String>, toolkit::discovery::ResolveError> {
+        Ok(None)
+    }
+
+    async fn resolve_grpc_endpoint(
+        &self,
+        _service: &str,
+    ) -> Result<Option<String>, toolkit::discovery::ResolveError> {
+        Ok(None)
+    }
+
+    fn invalidate(&self, _target: &toolkit::discovery::ResolveTarget) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A body that yields its frames in order, then ends.
+struct Frames(std::collections::VecDeque<Result<bytes::Bytes, tonic::Status>>);
+
+impl http_body::Body for Frames {
+    type Data = bytes::Bytes;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(
+            self.0
+                .pop_front()
+                .map(|frame| frame.map(http_body::Frame::data)),
+        )
+    }
+}
+
+fn resolving_channel(
+    resolver: Arc<dyn toolkit::discovery::EndpointResolver>,
+) -> Arc<super::ResolvingChannel> {
+    Arc::new(super::ResolvingChannel {
+        resolver,
+        target: toolkit::discovery::ResolveTarget::grpc(crate::wiring::CLUSTER_GEAR, "cluster"),
+        channels: std::sync::Mutex::new(Vec::new()),
+        last_invalidated: std::sync::Mutex::new(None),
+    })
+}
+
+/// Polls `body` to its end and returns how many error frames it yielded.
+async fn drain(mut body: tonic::body::Body) -> usize {
+    use http_body::Body as _;
+    let mut errors = 0;
+    while let Some(frame) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+    {
+        if frame.is_err() {
+            errors += 1;
+        }
+    }
+    errors
+}
+
+/// A transport failure after the response headers (a watch whose connection
+/// breaks) drops the cached address once; later error frames do not add more.
+#[tokio::test]
+async fn a_body_that_fails_while_streaming_drops_the_cached_address_once() {
+    let resolver = Arc::new(CountingResolver(std::sync::atomic::AtomicUsize::new(0)));
+    let frames = Frames(
+        [
+            Ok(bytes::Bytes::from_static(b"item")),
+            Err(tonic::Status::unavailable("connection reset")),
+            Err(tonic::Status::unavailable("connection reset")),
+        ]
+        .into(),
+    );
+    let body = super::InvalidatingBody::wrap(
+        tonic::body::Body::new(frames),
+        resolving_channel(resolver.clone()),
+    );
+
+    assert_eq!(drain(body).await, 2, "the error frames reach the caller");
+    assert_eq!(resolver.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// A body that ends cleanly leaves the cached address alone.
+#[tokio::test]
+async fn a_body_that_ends_cleanly_keeps_the_cached_address() {
+    let resolver = Arc::new(CountingResolver(std::sync::atomic::AtomicUsize::new(0)));
+    let frames = Frames([Ok(bytes::Bytes::from_static(b"item"))].into());
+    let body = super::InvalidatingBody::wrap(
+        tonic::body::Body::new(frames),
+        resolving_channel(resolver.clone()),
+    );
+
+    assert_eq!(drain(body).await, 0);
+    assert_eq!(resolver.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// A directory that takes every lookup and never answers.
+struct StalledDirectory;
+
+#[async_trait::async_trait]
+impl toolkit::discovery::EndpointResolver for StalledDirectory {
+    async fn resolve_endpoint(
+        &self,
+        _gear: &str,
+    ) -> Result<Option<String>, toolkit::discovery::ResolveError> {
+        std::future::pending().await
+    }
+
+    async fn resolve_grpc_endpoint(
+        &self,
+        _service: &str,
+    ) -> Result<Option<String>, toolkit::discovery::ResolveError> {
+        std::future::pending().await
+    }
+}
+
+/// No RPC deadline covers the lookup, so it has a bound of its own.
+#[tokio::test(start_paused = true)]
+async fn a_stalled_directory_lookup_fails_the_rpc_as_unavailable() {
+    let channel = resolving_channel(Arc::new(StalledDirectory));
+    let started = tokio::time::Instant::now();
+
+    let status = channel.channel().await.expect_err("nothing was resolved");
+
+    assert_eq!(status.code(), tonic::Code::Unavailable);
+    assert_eq!(started.elapsed(), super::CONNECT_TIMEOUT);
+}

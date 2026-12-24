@@ -26,7 +26,12 @@
 // — and until it was one, 16 genuinely unresolved intra-doc links stood in this
 // gear with no gate able to see them. `clippy` compiles doc comments but does
 // not resolve their links.
+#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
 #![allow(rustdoc::private_intra_doc_links)]
+
+// The permission catalog is a local declaration: `bss-products` publishes it
+// (`gts_publication(crates = [crate])`).
+toolkit_gts::declare_gts_inventory!();
 
 #[doc(hidden)]
 pub mod api;
@@ -46,4 +51,5 @@ pub mod infra;
 /// What more than one test module needs, written once. See its own doc for
 /// why a test-support module earns its place in this crate in particular.
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 pub mod test_support;

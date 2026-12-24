@@ -53,6 +53,36 @@ async fn no_deps_no_checks_is_ready() {
     assert_eq!(health.status, HealthcheckStatus::Healthy);
 }
 
+/// A report started before startup completed may miss a check, so the evaluation
+/// that asked for it must not answer ready; the next one may.
+#[tokio::test]
+async fn startup_completing_during_the_report_is_not_ready_yet() {
+    struct CompletesStartup(std::sync::OnceLock<std::sync::Weak<ReadinessState>>);
+
+    #[async_trait]
+    impl Healthcheck for CompletesStartup {
+        fn name(&self) -> &'static str {
+            "completes-startup"
+        }
+        async fn check(&self) -> HealthcheckResult {
+            let state = self.0.get().and_then(std::sync::Weak::upgrade);
+            state.expect("state is alive").mark_startup_complete();
+            HealthcheckResult::healthy()
+        }
+    }
+
+    let check = Arc::new(CompletesStartup(std::sync::OnceLock::new()));
+    let registry = empty_registry();
+    registry.register("gear", check.clone());
+    let state = ReadinessState::new(Vec::<String>::new(), registry);
+    assert!(check.0.set(Arc::downgrade(&state)).is_ok());
+
+    let report = state.evaluate().await;
+    assert!(state.is_startup_complete());
+    assert_eq!(report.state, ReadinessLifecycle::Starting);
+    assert_eq!(state.evaluate().await.state, ReadinessLifecycle::Ready);
+}
+
 #[tokio::test]
 async fn unresolved_deps_block_readiness_until_resolved() {
     let state = ReadinessState::new(["billing", "catalog"], empty_registry());
@@ -106,6 +136,31 @@ async fn unhealthy_check_forces_not_ready() {
 }
 
 #[tokio::test]
+async fn reported_state_follows_full_readiness_not_just_deps() {
+    use crate::runtime::ReportedStateSource;
+    use cf_system_sdks::directory::ReportedState;
+
+    let reported = |state| async { ReportedStateSource::Readiness(state).reported_state().await };
+
+    // Deps resolved but a healthcheck is Unhealthy: the directory-reported state
+    // MUST be Starting (not Serving), so the edge does not route to a gear that
+    // is failing its readiness check (the amended state mapping).
+    let unhealthy = ReadinessState::new(
+        Vec::<String>::new(),
+        registry_with("cache", "cache-warm", HealthcheckResult::unhealthy("cold")),
+    );
+    unhealthy.mark_startup_complete();
+    assert_eq!(reported(unhealthy).await, ReportedState::Starting);
+
+    // All green -> Serving; then draining wins.
+    let healthy = ReadinessState::new(Vec::<String>::new(), empty_registry());
+    healthy.mark_startup_complete();
+    assert_eq!(reported(Arc::clone(&healthy)).await, ReportedState::Serving);
+    healthy.set_draining(true);
+    assert_eq!(reported(healthy).await, ReportedState::Draining);
+}
+
+#[tokio::test]
 async fn degraded_check_stays_ready_but_reported() {
     let state = ReadinessState::new(
         Vec::<String>::new(),
@@ -152,4 +207,20 @@ async fn draining_flips_to_not_ready() {
     let report = state.evaluate().await;
     assert!(!report.ready);
     assert_eq!(report.state, ReadinessLifecycle::Draining);
+}
+
+/// A Profile 2 child given up keeps the process ready, as `degraded`, and
+/// the `/readyz` body names it.
+#[tokio::test]
+async fn a_given_up_child_reports_degraded_and_lists_it() {
+    let state = ReadinessState::new(Vec::<String>::new(), empty_registry());
+    state.mark_startup_complete();
+    state.dependency_checker().mark_child_failed("calculator");
+
+    let report = state.evaluate().await;
+    assert!(report.ready);
+    assert_eq!(report.state, ReadinessLifecycle::Degraded);
+    assert_eq!(report.failed_children, ["calculator".to_owned()]);
+    let body = serde_json::to_value(&report).unwrap();
+    assert_eq!(body["failed_children"], serde_json::json!(["calculator"]));
 }

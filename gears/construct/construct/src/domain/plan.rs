@@ -4,17 +4,39 @@
 //! through [`Plan::values`], [`Origin::written_by_a_person`], and each step's
 //! entity kind, confidence and [`Change::stores_values`].
 
+use std::borrow::Borrow;
+
 use serde_json::Value;
 use time::OffsetDateTime;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
+use super::profile::Candidate;
+use super::profile_read::SourceRecord;
+
 /// The graph storage key of a node. The model never sees one; the planner
 /// maps its numbered values back to node keys and gives each new entity a new
 /// one.
 #[domain_model]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeKey(pub String);
+
+impl NodeKey {
+    /// A new key for an entity in `tenant_id`. Every new entity gets one,
+    /// also a value that returns after a delete or replaces another, because
+    /// a deleted key cannot be reused.
+    #[must_use]
+    pub fn new_in(tenant_id: Uuid) -> Self {
+        Self(format!("construct:{tenant_id}:{}", Uuid::new_v4()))
+    }
+}
+
+/// A key compares as its text, so a set of keys is looked up by `&str`.
+impl Borrow<str> for NodeKey {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
 
 /// Who a plan comes from. The connector of a record is the source of the trust
 /// check.
@@ -38,6 +60,19 @@ pub enum Origin {
     Reviewer { reviewer: Uuid },
     /// A tenant administrator's added or edited fact.
     Administrator { administrator: Uuid },
+    /// The subject's own delete of one of its facts, or of all of them in an
+    /// erasure. Subject Control and Deletion build the only such plans, of
+    /// removals alone; they never reach Admission, and the writer refuses to
+    /// store a fact from one.
+    Subject { subject: Uuid },
+    /// Construct's removal of facts past the tenant's retention period. Only
+    /// Deletion builds such a plan, of removals alone, and the writer refuses
+    /// to store a fact from one.
+    Retention,
+    /// A connector forgetting records it sent. Only the record forget builds
+    /// such a plan, of removals and the records to take out of the sources,
+    /// and the writer refuses to store a fact from one.
+    Forget { connector: String },
 }
 
 impl Origin {
@@ -56,6 +91,9 @@ impl Origin {
             Self::Agent { .. } => "agent",
             Self::Reviewer { .. } => "reviewer",
             Self::Administrator { .. } => "administrator",
+            Self::Subject { .. } => "subject",
+            Self::Retention => "retention",
+            Self::Forget { .. } => "forget",
         }
     }
 
@@ -63,10 +101,12 @@ impl Origin {
     #[must_use]
     pub fn actor(&self) -> String {
         match self {
-            Self::Connector { connector, .. } => connector.clone(),
+            Self::Connector { connector, .. } | Self::Forget { connector } => connector.clone(),
             Self::Agent { agent: id }
             | Self::Reviewer { reviewer: id }
-            | Self::Administrator { administrator: id } => id.to_string(),
+            | Self::Administrator { administrator: id }
+            | Self::Subject { subject: id } => id.to_string(),
+            Self::Retention => "construct".to_owned(),
         }
     }
 }
@@ -93,9 +133,10 @@ impl Property {
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// A new entity with its properties.
+    /// A new entity with its properties, owned by the node `owner` when its kind is an entry kind.
     AddEntity {
         key: NodeKey,
+        owner: Option<NodeKey>,
         properties: Vec<Property>,
     },
     /// A new property on an existing entity.
@@ -104,16 +145,31 @@ pub enum Change {
     /// step.
     ReplaceProperty { entity: NodeKey, property: Property },
     /// A new entity in place of an old one; the old entity goes in the same
-    /// step.
+    /// step. When `key` is `old`, the entity is changed where it stands: its
+    /// links and the nodes it owns stay.
     ReplaceEntity {
         old: NodeKey,
         key: NodeKey,
+        owner: Option<NodeKey>,
         properties: Vec<Property>,
     },
     /// Remove an entity.
     RemoveEntity { entity: NodeKey },
     /// Remove one property of an entity.
     RemoveProperty { entity: NodeKey, name: String },
+    /// A new link of kind `kind` from one entity to another, whose one property holds its fields.
+    AddLink {
+        kind: String,
+        from: NodeKey,
+        to: NodeKey,
+        properties: Vec<Property>,
+    },
+    /// Remove the link of kind `kind` from one entity to another.
+    RemoveLink {
+        kind: String,
+        from: NodeKey,
+        to: NodeKey,
+    },
 }
 
 impl Change {
@@ -121,21 +177,23 @@ impl Change {
     #[must_use]
     pub fn properties(&self) -> &[Property] {
         match self {
-            Self::AddEntity { properties, .. } | Self::ReplaceEntity { properties, .. } => {
-                properties
-            }
+            Self::AddEntity { properties, .. }
+            | Self::ReplaceEntity { properties, .. }
+            | Self::AddLink { properties, .. } => properties,
             Self::AddProperty { property, .. } | Self::ReplaceProperty { property, .. } => {
                 std::slice::from_ref(property)
             }
-            Self::RemoveEntity { .. } | Self::RemoveProperty { .. } => &[],
+            Self::RemoveEntity { .. } | Self::RemoveProperty { .. } | Self::RemoveLink { .. } => {
+                &[]
+            }
         }
     }
 
     pub(crate) fn properties_mut(&mut self) -> Option<&mut Vec<Property>> {
         match self {
-            Self::AddEntity { properties, .. } | Self::ReplaceEntity { properties, .. } => {
-                Some(properties)
-            }
+            Self::AddEntity { properties, .. }
+            | Self::ReplaceEntity { properties, .. }
+            | Self::AddLink { properties, .. } => Some(properties),
             _ => None,
         }
     }
@@ -143,13 +201,29 @@ impl Change {
     /// The value of the `index`th property the change would store.
     pub(crate) fn value_mut(&mut self, index: usize) -> Option<&mut Value> {
         match self {
-            Self::AddEntity { properties, .. } | Self::ReplaceEntity { properties, .. } => {
-                properties.get_mut(index).map(|p| &mut p.value)
-            }
+            Self::AddEntity { properties, .. }
+            | Self::ReplaceEntity { properties, .. }
+            | Self::AddLink { properties, .. } => properties.get_mut(index).map(|p| &mut p.value),
             Self::AddProperty { property, .. } | Self::ReplaceProperty { property, .. } => {
                 (index == 0).then_some(&mut property.value)
             }
-            Self::RemoveEntity { .. } | Self::RemoveProperty { .. } => None,
+            Self::RemoveEntity { .. } | Self::RemoveProperty { .. } | Self::RemoveLink { .. } => {
+                None
+            }
+        }
+    }
+
+    /// The stored entity the change touches: the one it replaces, removes or
+    /// adds a property to. None for a new entity and for a link.
+    #[must_use]
+    pub fn touches(&self) -> Option<&NodeKey> {
+        match self {
+            Self::AddEntity { .. } | Self::AddLink { .. } | Self::RemoveLink { .. } => None,
+            Self::AddProperty { entity, .. }
+            | Self::ReplaceProperty { entity, .. }
+            | Self::RemoveEntity { entity }
+            | Self::RemoveProperty { entity, .. } => Some(entity),
+            Self::ReplaceEntity { old, .. } => Some(old),
         }
     }
 
@@ -158,7 +232,7 @@ impl Change {
     pub fn stores_values(&self) -> bool {
         !matches!(
             self,
-            Self::RemoveEntity { .. } | Self::RemoveProperty { .. }
+            Self::RemoveEntity { .. } | Self::RemoveProperty { .. } | Self::RemoveLink { .. }
         )
     }
 
@@ -177,7 +251,7 @@ impl Change {
 #[domain_model]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
-    /// The entity kind of the entity the step touches.
+    /// The entity kind of the entity the step touches, or the link kind of the link it adds or removes.
     pub entity_kind: String,
     pub change: Change,
     /// The confidence the model gives the step, from 0 to 1. A plan a person
@@ -193,10 +267,27 @@ pub struct Plan {
     pub tenant_id: Uuid,
     pub subject_id: Uuid,
     pub origin: Origin,
+    /// The stored nodes the record names again without changing them: the write adds the record to their
+    /// sources and changes nothing else. Only a connector's plan has them.
+    pub restated: Vec<NodeKey>,
+    /// The records a connector forgets in this profile, empty for any other plan.
+    pub forgetting: Forgetting,
     /// The version of the profile the plan was built on; none for a subject
     /// without a profile yet.
     pub profile_version: Option<u64>,
     pub steps: Vec<Step>,
+    /// The candidates the profile holds once the plan is written, when the plan changes them; none leaves them as
+    /// they are.
+    pub candidates: Option<Vec<Candidate>>,
+}
+
+/// What a connector forgets in one profile: the write takes `records` out of the sources of `nodes`, which stay, and
+/// removes every link that came from one of `records`.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Forgetting {
+    pub records: Vec<SourceRecord>,
+    pub nodes: Vec<NodeKey>,
 }
 
 /// Where a text piece sits in a plan: the step, the property within it, and
@@ -239,6 +330,16 @@ pub struct PlanValue {
 }
 
 impl Plan {
+    /// Whether the plan changes no fact, adds its record to none, forgets no record and leaves the candidates as
+    /// they are.
+    #[must_use]
+    pub fn stores_nothing(&self) -> bool {
+        self.steps.is_empty()
+            && self.restated.is_empty()
+            && self.forgetting.records.is_empty()
+            && self.candidates.is_none()
+    }
+
     /// Every text piece the plan would store. Removals store nothing and have
     /// none.
     #[must_use]

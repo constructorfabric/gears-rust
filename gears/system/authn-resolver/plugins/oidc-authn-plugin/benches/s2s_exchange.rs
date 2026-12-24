@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use toolkit_gts::gts_id;
 
-use authn_resolver_sdk::{AuthNResolverPluginClient, ClientCredentialsRequest};
+use authn_resolver_sdk::{AuthNResolverPluginBackend, ClientCredentialsRequest, ScopeSet};
 use criterion::{Criterion, criterion_group, criterion_main};
 use httpmock::prelude::{GET, MockServer, POST};
 use jsonwebtoken::Algorithm;
@@ -24,8 +24,8 @@ use oidc_authn_plugin::config::{
 };
 use oidc_authn_plugin::domain::metrics::AuthNMetrics;
 use oidc_authn_plugin::infra::runtime::build_oidc_authn_plugin_allowing_insecure_http_for_tests;
-use secrecy::SecretString;
 use serde_json::json;
+use toolkit_security::PlatformSecurityContext;
 
 mod common;
 
@@ -170,11 +170,12 @@ fn make_plugin(issuer: &str) -> OidcAuthNPlugin {
         claim_mapper: claim_mapper::default_config(),
         s2s_claim_mapper: claim_mapper::default_config(),
         claim_mapper_options: claim_mapper::ClaimMapperOptions::default(),
+        authenticate_result_cache_ttl: std::time::Duration::from_secs(30),
         s2s_default_subject_type: BENCH_S2S_DEFAULT_SUBJECT_TYPE.to_owned(),
         circuit_breaker: Some(circuit_breaker_config()),
         retry_policy: retry_policy(),
         s2s: S2sConfig {
-            discovery_url: reqwest::Url::parse(issuer).expect("bench issuer URL should parse"),
+            discovery_url: url::Url::parse(issuer).expect("bench issuer URL should parse"),
             token_cache_ttl_secs: 300,
             token_cache_max_entries: 10_000,
         },
@@ -183,17 +184,15 @@ fn make_plugin(issuer: &str) -> OidcAuthNPlugin {
         base_jwt_validation_config(),
         exact_issuer_trust(issuer.to_owned()).expect("trust config should build"),
         plugin_config,
-        reqwest::Client::new(),
+        oidc_authn_plugin::infra::idp_http::IdpHttpClient::insecure_for_tests(),
         create_test_metrics(),
     )
+    .expect("test plugin config should be valid")
 }
 
 fn make_request(scopes: Vec<String>) -> ClientCredentialsRequest {
-    ClientCredentialsRequest {
-        client_id: TEST_S2S_CLIENT_ID.to_owned(),
-        client_secret: SecretString::from(TEST_S2S_CLIENT_SECRET),
-        scopes,
-    }
+    ClientCredentialsRequest::new(TEST_S2S_CLIENT_ID, TEST_S2S_CLIENT_SECRET)
+        .with_scopes(Some(ScopeSet::new(scopes).expect("bench scopes are valid")))
 }
 
 fn p95(mut samples: Vec<Duration>) -> Duration {
@@ -210,7 +209,10 @@ fn assert_latency_targets(rt: &tokio::runtime::Runtime, plugin: &OidcAuthNPlugin
     let warm_request = make_request(vec!["warm-latency".to_owned()]);
     rt.block_on(async {
         plugin
-            .exchange_client_credentials(&warm_request)
+            .exchange_client_credentials(
+                PlatformSecurityContext::outbound_marker(),
+                warm_request.clone(),
+            )
             .await
             .expect("warm-up exchange should succeed");
     });
@@ -220,7 +222,10 @@ fn assert_latency_targets(rt: &tokio::runtime::Runtime, plugin: &OidcAuthNPlugin
             let start = Instant::now();
             rt.block_on(async {
                 plugin
-                    .exchange_client_credentials(&warm_request)
+                    .exchange_client_credentials(
+                        PlatformSecurityContext::outbound_marker(),
+                        warm_request.clone(),
+                    )
                     .await
                     .expect("warm cache exchange should succeed");
             });
@@ -239,7 +244,10 @@ fn assert_latency_targets(rt: &tokio::runtime::Runtime, plugin: &OidcAuthNPlugin
             let start = Instant::now();
             rt.block_on(async {
                 plugin
-                    .exchange_client_credentials(&request)
+                    .exchange_client_credentials(
+                        PlatformSecurityContext::outbound_marker(),
+                        request.clone(),
+                    )
                     .await
                     .expect("cold cache exchange should succeed");
             });
@@ -255,6 +263,8 @@ fn assert_latency_targets(rt: &tokio::runtime::Runtime, plugin: &OidcAuthNPlugin
 
 fn benchmark_s2s_exchange(c: &mut Criterion) {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    // `HttpClient::build` spawns its buffer worker and needs a runtime context.
+    let _rt_guard = rt.enter();
     let server = MockOidcServer::spawn();
     let issuer = server.issuer();
     let plugin = make_plugin(&issuer);
@@ -264,7 +274,10 @@ fn benchmark_s2s_exchange(c: &mut Criterion) {
     let warm_request = make_request(vec!["read".to_owned(), "write".to_owned()]);
     rt.block_on(async {
         plugin
-            .exchange_client_credentials(&warm_request)
+            .exchange_client_credentials(
+                PlatformSecurityContext::outbound_marker(),
+                warm_request.clone(),
+            )
             .await
             .expect("warm-up exchange should populate token cache");
     });
@@ -273,7 +286,10 @@ fn benchmark_s2s_exchange(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 plugin
-                    .exchange_client_credentials(&warm_request)
+                    .exchange_client_credentials(
+                        PlatformSecurityContext::outbound_marker(),
+                        warm_request.clone(),
+                    )
                     .await
                     .expect("warm token cache exchange should succeed")
             })
@@ -288,7 +304,10 @@ fn benchmark_s2s_exchange(c: &mut Criterion) {
             let request = make_request(vec![format!("bench-cold-{index}")]);
             rt.block_on(async {
                 plugin
-                    .exchange_client_credentials(&request)
+                    .exchange_client_credentials(
+                        PlatformSecurityContext::outbound_marker(),
+                        request.clone(),
+                    )
                     .await
                     .expect("cold token cache exchange should succeed")
             })

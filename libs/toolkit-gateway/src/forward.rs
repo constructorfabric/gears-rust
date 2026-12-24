@@ -2,24 +2,26 @@
 //!
 //! [`Forwarder::forward`] matches the inbound request path against the registry,
 //! forwards the request to the owning gear's endpoint via a
-//! [`toolkit_http::HttpClient`], and returns the upstream response. The
-//! `Authorization: Bearer <jwt>` header is propagated as-is for per-hop
-//! re-validation (ADR-0008); hop-by-hop headers are dropped, and platform-plane
-//! (`x-toolkit-internal-token`) and client-supplied `x-forwarded-*` headers are
-//! stripped so an external caller cannot spoof the system plane or the
-//! forwarding chain.
+//! [`toolkit_http::HttpClient`], and returns the upstream response.
+//!
+//! For per-hop validation (ADR-0008), replace all `Authorization` values with
+//! one sensitive bearer from [`SecurityContext`], preferring the exchanged token.
+//! Without a context bearer, preserve `Authorization`. Strip hop-by-hop headers,
+//! `x-toolkit-internal-token`, `x-forwarded-*` and `x-real-ip` to prevent spoofing.
 
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::response::{IntoResponse, Response};
-use http::{HeaderMap, HeaderName, Method, StatusCode};
+use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use secrecy::{ExposeSecret as _, SecretString};
 use toolkit_canonical_errors::{ForeignPassthrough, Problem};
 use toolkit_http::{HttpClient, HttpError, HttpResponse, RequestBuilder};
+use toolkit_security::SecurityContext;
 use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
 
-use crate::registry::{ProxyRegistry, RouteMatch};
+use crate::registry::{ProxyRegistry, ProxySelection, RouteMatch};
 
 /// Maximum request body buffered in memory before forwarding (100 MiB).
 ///
@@ -57,7 +59,27 @@ impl Forwarder {
     /// `502`/`503`/`504` for upstream failures.
     pub async fn forward(&self, req: Request) -> Response {
         let path = req.uri().path().to_owned();
-        let Some(target) = self.registry.match_path(&path) else {
+        let selection = req
+            .extensions()
+            .get::<ProxySelection>()
+            .cloned()
+            .unwrap_or_else(|| self.registry.select_request(req.method(), &path));
+        let Some(target) = self
+            .registry
+            .confirmed_target(&selection, req.method(), &path)
+        else {
+            if let Some(allowed) = self
+                .registry
+                .allowed_methods(&selection, req.method(), &path)
+                && let Ok(header) = HeaderValue::from_str(&allowed)
+            {
+                let mut response = problem(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    format!("method '{}' is not allowed for '{path}'", req.method()),
+                );
+                response.headers_mut().insert(http::header::ALLOW, header);
+                return response;
+            }
             return problem(
                 StatusCode::NOT_FOUND,
                 format!("no upstream route registered for '{path}'"),
@@ -67,6 +89,13 @@ impl Forwarder {
         let method = req.method().clone();
         let url = build_target_url(&target, req.uri());
         let headers = req.headers().clone();
+        let Ok(effective_bearer) = effective_bearer(&req) else {
+            tracing::error!("authenticated bearer cannot form an Authorization header");
+            return problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the authenticated credential cannot be forwarded".to_owned(),
+            );
+        };
 
         let body = match axum::body::to_bytes(req.into_body(), MAX_PROXY_BODY_BYTES).await {
             Ok(body) => body,
@@ -79,8 +108,23 @@ impl Forwarder {
                 format!("method '{method}' is not supported by the gateway proxy"),
             );
         };
-        let builder = apply_request_headers(builder, &headers).body_bytes(body);
+        let builder = match effective_bearer {
+            Some(bearer) => apply_request_headers_except_authorization(builder, &headers)
+                .bearer_auth(bearer.expose_secret()),
+            None => apply_request_headers(builder, &headers),
+        }
+        .body_bytes(body);
 
+        if self
+            .registry
+            .confirmed_target(&selection, &method, &path)
+            .is_none()
+        {
+            return problem(
+                StatusCode::NOT_FOUND,
+                format!("no upstream route registered for '{path}'"),
+            );
+        }
         match builder.send().await {
             Ok(resp) => upstream_to_response(resp),
             Err(err) => {
@@ -128,11 +172,55 @@ fn build_target_url(target: &RouteMatch, uri: &http::Uri) -> String {
     url
 }
 
+/// Return the authenticated context's bearer or `None` for anonymous or
+/// auth-disabled traffic. The next hop's [`toolkit_http_middleware::extract_bearer_http`]
+/// must recover the exact bytes. If parsing fails or changes the token,
+/// return `500` without forwarding any credential.
+fn effective_bearer(req: &Request) -> Result<Option<SecretString>, Unforwardable> {
+    let Some(bearer) = req
+        .extensions()
+        .get::<SecurityContext>()
+        .and_then(SecurityContext::bearer_token)
+    else {
+        return Ok(None);
+    };
+    let bearer = bearer.expose_secret();
+    let header = HeaderValue::try_from(format!("Bearer {bearer}")).map_err(|_| Unforwardable)?;
+    let mut headers = HeaderMap::new();
+    headers.insert(http::header::AUTHORIZATION, header);
+    let parsed =
+        toolkit_http_middleware::extract_bearer_http(&headers).map_err(|_| Unforwardable)?;
+    if parsed.expose_secret() != bearer {
+        return Err(Unforwardable);
+    }
+    Ok(Some(parsed))
+}
+
+/// The authenticated bearer cannot be carried in an `Authorization` header.
+struct Unforwardable;
+
 /// Copy inbound headers onto the outbound request, dropping hop-by-hop headers.
 /// `Authorization` is preserved for per-hop re-validation.
-fn apply_request_headers(mut builder: RequestBuilder, headers: &HeaderMap) -> RequestBuilder {
+fn apply_request_headers(builder: RequestBuilder, headers: &HeaderMap) -> RequestBuilder {
+    copy_request_headers(builder, headers, false)
+}
+
+/// Like [`apply_request_headers`], but drops every `Authorization` value: the
+/// caller attaches the effective bearer itself.
+fn apply_request_headers_except_authorization(
+    builder: RequestBuilder,
+    headers: &HeaderMap,
+) -> RequestBuilder {
+    copy_request_headers(builder, headers, true)
+}
+
+fn copy_request_headers(
+    mut builder: RequestBuilder,
+    headers: &HeaderMap,
+    drop_authorization: bool,
+) -> RequestBuilder {
     for (name, value) in headers {
-        if strip_from_request(name) {
+        if strip_from_request(name) || (drop_authorization && name == http::header::AUTHORIZATION) {
             continue;
         }
         if let Ok(value) = value.to_str() {
@@ -190,8 +278,8 @@ fn upstream_status(err: &HttpError) -> StatusCode {
 ///   credential the edge must never accept from an external client, otherwise a
 ///   caller could forge it and reach the `internal_auth_middleware` on the
 ///   proxied gear (ADR-0008). It is stripped unconditionally.
-/// - `x-forwarded-*` proxy metadata: dropped so a client cannot spoof the
-///   forwarding chain seen by upstream gears.
+/// - `x-forwarded-*` and `x-real-ip` proxy metadata: dropped so a client
+///   cannot spoof the forwarding chain or its address seen by upstream gears.
 fn strip_from_request(name: &HeaderName) -> bool {
     matches!(
         name.as_str(),
@@ -208,6 +296,7 @@ fn strip_from_request(name: &HeaderName) -> bool {
             | "x-forwarded-for"
             | "x-forwarded-proto"
             | "x-forwarded-host"
+            | "x-real-ip"
     ) || name.as_str().eq_ignore_ascii_case(INTERNAL_TOKEN_HEADER)
 }
 
@@ -293,6 +382,117 @@ mod tests {
         (registry, forwarder)
     }
 
+    /// An upstream that records the `Authorization` values of every request.
+    async fn recording_upstream() -> (String, Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        let seen: Arc<std::sync::Mutex<Vec<Vec<String>>>> = Arc::default();
+        let record = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |headers: HeaderMap| {
+            let record = Arc::clone(&record);
+            async move {
+                let values = headers
+                    .get_all(http::header::AUTHORIZATION)
+                    .iter()
+                    .map(|v| v.to_str().expect("ascii").to_owned())
+                    .collect();
+                record.lock().expect("record").push(values);
+                StatusCode::OK
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn presenting(values: &[&str]) -> Request {
+        let mut builder = Request::builder().method(Method::GET).uri("/p/v1/x");
+        for value in values {
+            builder = builder.header(http::header::AUTHORIZATION, *value);
+        }
+        builder.body(Body::empty()).expect("request builds")
+    }
+
+    fn authenticated_with(bearer: &str) -> toolkit_security::SecurityContext {
+        toolkit_security::SecurityContext::builder()
+            .subject_id(uuid::Uuid::from_u128(1))
+            .subject_tenant_id(uuid::Uuid::from_u128(2))
+            .bearer_token(bearer.to_owned())
+            .build()
+            .expect("context builds")
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_request_forwards_exactly_the_effective_bearer() {
+        let (url, seen) = recording_upstream().await;
+        let (_registry, forwarder) = forwarder_with_route(&url);
+        let mut req = presenting(&["Bearer presented-api-key", "Bearer second-value"]);
+        req.extensions_mut()
+            .insert(authenticated_with("exchanged-access-token"));
+
+        let response = forwarder.forward(req).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![vec!["Bearer exchanged-access-token".to_owned()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_traffic_keeps_its_authorization() {
+        let (url, seen) = recording_upstream().await;
+        let (_registry, forwarder) = forwarder_with_route(&url);
+        let mut anonymous = presenting(&["Bearer presented"]);
+        anonymous
+            .extensions_mut()
+            .insert(toolkit_security::SecurityContext::anonymous());
+
+        forwarder.forward(presenting(&["Bearer presented"])).await;
+        forwarder.forward(anonymous).await;
+
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                vec!["Bearer presented".to_owned()],
+                vec!["Bearer presented".to_owned()]
+            ]
+        );
+    }
+
+    /// A bearer the receiving hop would not parse back unchanged is refused before anything
+    /// is sent.
+    #[tokio::test]
+    async fn an_unforwardable_bearer_fails_closed() {
+        let (url, seen) = recording_upstream().await;
+        let (_registry, forwarder) = forwarder_with_route(&url);
+        for bearer in [
+            "bad\nbearer",
+            "",
+            " ",
+            " leading",
+            "trailing ",
+            "  both  ",
+            "embedded space",
+            "embedded\ttab",
+            "n\u{f6}n-ascii",
+        ] {
+            let mut req = presenting(&["Bearer presented"]);
+            req.extensions_mut().insert(authenticated_with(bearer));
+
+            let response = forwarder.forward(req).await;
+
+            assert_eq!(
+                response.status(),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "case {:?}",
+                bearer.len()
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty(), "nothing is forwarded");
+    }
+
     #[tokio::test]
     async fn start_request_supports_standard_methods_and_rejects_others() {
         let client = HttpClient::new().expect("client builds");
@@ -363,6 +563,7 @@ mod tests {
         assert!(strip_from_request(
             &"x-forwarded-host".parse().expect("name")
         ));
+        assert!(strip_from_request(&"x-real-ip".parse().expect("name")));
         // A regular application header is preserved.
         assert!(!strip_from_request(&"authorization".parse().expect("name")));
         assert!(!strip_from_request(&"content-type".parse().expect("name")));
@@ -407,6 +608,39 @@ mod tests {
             .expect("request builds");
         let response = forwarder.forward(req).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn wrong_method_is_405_only_while_the_directory_route_is_live() {
+        use crate::{DirectoryRoute, GearInstance};
+        use std::time::{Duration, Instant};
+
+        let (endpoint, received) = recording_upstream().await;
+        let (registry, forwarder) = forwarder_with_route(&endpoint);
+        let set_cutoff = |cutoff| {
+            registry.update_directory_routes(vec![DirectoryRoute {
+                instance: GearInstance::new(GearName::from("p"), "p-1"),
+                endpoint: Endpoint::parse(&endpoint).unwrap(),
+                valid_until: Some(cutoff),
+            }]);
+        };
+        let request = || {
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/p/v1/x")
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        set_cutoff(Instant::now() + Duration::from_secs(30));
+        let response = forwarder.forward(request()).await;
+        assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(response.headers()[http::header::ALLOW], "GET, HEAD, POST");
+
+        set_cutoff(Instant::now());
+        let response = forwarder.forward(request()).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(received.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -47,7 +47,8 @@ pub const CONVERSION_REQUEST_RESOURCE_TYPE: &str = gts_id!("cf.core.am.conversio
 /// `gears/system/account-management/docs/schemas/user.v1.schema.json`
 /// and produced by [`crate::IdpUser`]. Surfaces as the `resource_type`
 /// on user-scoped canonical errors raised by the user-operations
-/// feature (`feature-idp-user-operations-contract`).
+/// feature (`feature-idp-user-operations-contract`) and on users' Resource Group
+/// memberships.
 pub const USER_RESOURCE_TYPE: &str = gts_id!("cf.core.am.user.v1~");
 
 /// AM **service account** resource — the tenant-scoped machine
@@ -69,18 +70,7 @@ pub const USER_RESOURCE_TYPE: &str = gts_id!("cf.core.am.user.v1~");
 /// classified, so neither can stand in for the other.
 pub const SERVICE_ACCOUNT_RESOURCE_TYPE: &str = gts_id!("cf.core.am.service_account.v1~");
 
-// ---------------------------------------------------------------------------
-// IdpUser-groups feature -- two flavours of identifiers
-// ---------------------------------------------------------------------------
-//
-// Two related identifier forms:
-// - AM resource-type names (for PEP / canonical envelopes).
-// - RG-prefixed type codes (required by RG's `validate_type_code`).
-//
-// Both are exported as crate constants so sibling crates import them by
-// name instead of hard-coding strings.
-
-/// RG type-registry code for the AM user-group **container** type.
+/// Registry-owned RG type identifier for the AM user-group **container** type.
 ///
 /// Used by:
 ///
@@ -88,35 +78,20 @@ pub const SERVICE_ACCOUNT_RESOURCE_TYPE: &str = gts_id!("cf.core.am.service_acco
 ///   list user-groups (optionally combined with `tenant_id eq <t>`).
 /// * `ResourceGroupClient::create_group({code: <this>, ...})` -- to
 ///   create a new user-group instance.
-/// * AM's `register_user_group_types` at gear init.
+/// * AM's `UserGroupTypeV1` GTS declaration, published with AM's
+///   types-registry manifest.
 ///
-/// The string lives in RG's type-registry namespace
-/// (`gts.cf.core.rg.type.v1~` prefix) as required by RG's
-/// `validate_type_code`.
-pub const USER_GROUP_RG_TYPE_CODE: &str = gts_id!("cf.core.rg.type.v1~cf.core.am.user_group.v1~");
-
-/// RG type-registry code for the AM user **member-handle** type.
-///
-/// Used by:
-///
-/// * `ResourceGroupClient::add_membership(group_id, <this>, user_uuid)`
-///   -- to add an AM user as a member of a user-group.
-/// * `ResourceGroupClient::remove_membership(group_id, <this>, user_uuid)`
-///   -- to remove a user from a group.
-/// * `ResourceGroupClient::list_memberships($filter=resource_type eq <this>)`
-///   -- to enumerate user→group links (e.g. "what groups is user X in").
-///
-/// This is a type-registry-only entry; AM users themselves live in
-/// AM's tables + `IdP`, never as RG groups. Wraps
-/// [`USER_RESOURCE_TYPE`] in the RG type-registry namespace.
-pub const USER_RG_TYPE_CODE: &str = gts_id!("cf.core.rg.type.v1~cf.core.am.user.v1~");
+/// The string lives in RG's type namespace (`gts.cf.core.rg.group.v2~`
+/// prefix), which Resource Group requires of every group type.
+pub const USER_GROUP_RG_TYPE_CODE: &str = gts_id!("cf.core.rg.group.v2~cf.core.am.user_group.v1~");
 
 // ---------------------------------------------------------------------------
 // AM base envelope schema registration
 // ---------------------------------------------------------------------------
 //
-// Registered AM-owned base envelopes (boot-time, via the link-time
-// `toolkit_gts` inventory the `#[gts_type_schema]` macro populates):
+// Registered AM-owned base envelopes (published by AM from this crate's
+// collector, which `toolkit_gts::local::gts_type_schema` populates alongside
+// the process-wide inventory):
 //
 //   * `gts.cf.core.am.tenant_metadata.v1~` and
 //     `gts.cf.core.am.tenant_type.v1~` -- the abstract trait-carrier
@@ -125,18 +100,14 @@ pub const USER_RG_TYPE_CODE: &str = gts_id!("cf.core.rg.type.v1~cf.core.am.user.
 //     They use the gts-rust 0.10.0 `traits_schema` + `gts_abstract` macro
 //     params to emit `x-gts-traits-schema` / `x-gts-abstract` from Rust
 //     trait structs (no more hand-authored inline JSON).
-//   * `gts.cf.core.am.user.v1~` -- registered via [`UserV1`] below.
-//     `domain::gts_validation::validate_new_user_payload_via_gts` is
-//     fail-closed and returns `ServiceUnavailable` if this envelope is
-//     absent at boot.
+//   * `gts.cf.core.am.user.v1~` -- resource metadata published via UserV1.
+//     Fixed user commands validate locally through the SDK DTO methods.
 //
-// Registered for RBAC authorizability (PEP target types), id-only bodies:
-//   * `tenant.v1~` -- registered via [`TenantV1`] below so RBAC can name it
-//     in a role `target_type`. Body is `id`-only (empty for authorization
-//     purposes), so `domain::gts_validation::validate_tenant_name_via_gts`
-//     stays effectively fail-open (no name constraints in this schema; the
-//     DB-level `CHECK (length(name) BETWEEN ...)` remains the backstop).
-//   * `conversion_request.v1~` -- registered via [`ConversionRequestV1`] below.
+// Registered for RBAC authorizability (PEP target types):
+//   * `tenant.v1~` -- registered via [`TenantV1`] with the existing id/name
+//     resource shape. Fixed tenant commands validate through SDK DTO methods.
+//   * `conversion_request.v1~` -- registered via [`ConversionRequestV1`] below,
+//     with an id-only body.
 //
 // Not on the registration list (no vendor-derived extensions planned):
 //   * `user_group.v1~` -- no consumer (the SDK constant was removed in
@@ -148,7 +119,8 @@ pub const USER_RG_TYPE_CODE: &str = gts_id!("cf.core.rg.type.v1~cf.core.am.user.
 
 use schemars::JsonSchema;
 use toolkit::gts::PluginV1;
-use toolkit_gts::{GtsTraitsSchema, gts_id, gts_type_schema};
+use toolkit_gts::local::gts_type_schema;
+use toolkit_gts::{GtsTraitsSchema, gts_id};
 
 /// GTS Type Schema mirror for the AM `IdpUser` resource type
 /// (`gts.cf.core.am.user.v1~`).
@@ -158,16 +130,14 @@ use toolkit_gts::{GtsTraitsSchema, gts_id, gts_type_schema};
 /// `types-registry` boot path picks it up via
 /// `all_inventory_type_schemas()`.
 ///
-/// The envelope is consumed by
-/// [`account-management::domain::gts_validation::validate_new_user_payload_via_gts`]
-/// on every `create_user`, which is **fail-closed**: without this
-/// schema in the Types Registry the validator returns
-/// `ServiceUnavailable` and `create_user` is unavailable until the
-/// catalog is seeded.
+/// The catalogue entry supports the User resource type and its platform references.
+/// Fixed create/patch commands use [`crate::IdpNewUser::validate`] and
+/// [`crate::IdpUserPatch::validate`]; they do not validate partial User resources.
+/// Username/profile length bounds below share the DTO constants. The existing
+/// input-only email cap does not narrow the published User v1 resource schema.
 ///
-/// Field shape mirrors `docs/schemas/user.v1.schema.json` for
-/// `username` / `email` / `display_name` — the fields AM actually
-/// validates on the create-user payload. The `id` field is typed
+/// Field shape mirrors `docs/schemas/user.v1.schema.json` for the profile
+/// projection; command presence/clear semantics belong to the SDK DTOs. The `id` field is typed
 /// [`gts::GtsInstanceId`] only because `gts-macros` requires base
 /// structs to declare an `id: GtsInstanceId` (or a `gts_type:
 /// GtsTypeId`) field; the real `IdpUser.id` is the IdP-issued UUID
@@ -195,19 +165,31 @@ pub struct UserV1 {
     /// the IdP-issued UUID carried by [`crate::IdpUser`].
     pub id: gts::GtsInstanceId,
     /// Login identifier.
-    #[schemars(length(min = 1, max = 255))]
+    #[schemars(length(
+        min = crate::user_validation::USER_TEXT_MIN_CHARS,
+        max = crate::user_validation::USER_TEXT_MAX_CHARS
+    ))]
     pub username: String,
     /// Optional contact email.
     #[schemars(extend("format" = "email"))]
     pub email: Option<String>,
     /// Optional display name.
-    #[schemars(length(min = 1, max = 255))]
+    #[schemars(length(
+        min = crate::user_validation::USER_TEXT_MIN_CHARS,
+        max = crate::user_validation::USER_TEXT_MAX_CHARS
+    ))]
     pub display_name: Option<String>,
     /// Optional given name (Keycloak `firstName`, OIDC `given_name`).
-    #[schemars(length(min = 1, max = 255))]
+    #[schemars(length(
+        min = crate::user_validation::USER_TEXT_MIN_CHARS,
+        max = crate::user_validation::USER_TEXT_MAX_CHARS
+    ))]
     pub first_name: Option<String>,
     /// Optional family name (Keycloak `lastName`, OIDC `family_name`).
-    #[schemars(length(min = 1, max = 255))]
+    #[schemars(length(
+        min = crate::user_validation::USER_TEXT_MIN_CHARS,
+        max = crate::user_validation::USER_TEXT_MAX_CHARS
+    ))]
     pub last_name: Option<String>,
 }
 
@@ -225,7 +207,7 @@ pub struct UserV1 {
 /// Mirrors the established `AuthNResolverPluginSpecV1` pattern from
 /// `cf-gears-authn-resolver-sdk::gts` so plugin discovery is
 /// uniform across the Gears plugin contracts (`IdpPluginClient`,
-/// `AuthNResolverPluginClient`, `TenantResolverPluginClient`, …).
+/// `AuthNResolverPluginBackend`, `TenantResolverPluginClient`, …).
 ///
 /// # Instance ID Format
 ///
@@ -266,6 +248,64 @@ pub struct UserV1 {
 pub struct IdpPluginSpecV1;
 
 // ---------------------------------------------------------------------------
+// Principal-lifecycle hook plugin spec
+// ---------------------------------------------------------------------------
+
+/// GTS type definition for principal-lifecycle hook instances.
+///
+/// A gear that wants AM to tell it about user deletions and tenant name
+/// erasures registers an instance of this type and a scoped
+/// [`crate::PrincipalLifecycleHookV1`] client under the same instance id.
+/// Unlike [`IdpPluginSpecV1`], which AM narrows to one plugin by vendor and
+/// priority, every registered instance receives every event; `vendor` and
+/// `priority` are recorded but play no part in delivery. See
+/// [`crate::principal_lifecycle`] for the full contract.
+///
+/// # Instance ID Format
+///
+/// ```text
+/// gts.cf.toolkit.plugins.plugin.v1~cf.core.am.principal_lifecycle_hook.v1~<vendor>.<package>.<namespace>.<type>.v<MAJOR>
+/// ```
+#[derive(Default)]
+#[gts_type_schema(
+    dir_path = "schemas",
+    base = PluginV1,
+    type_id = gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.am.principal_lifecycle_hook.v1~"),
+    description = "Account Management principal-lifecycle hook specification",
+    properties = "",
+)]
+pub struct PrincipalLifecycleHookSpecV1;
+
+// ---------------------------------------------------------------------------
+// Tenant-lifecycle hook spec
+// ---------------------------------------------------------------------------
+
+/// GTS type definition for tenant-lifecycle hook instances.
+///
+/// A gear that owns something on a tenant's behalf registers an instance of
+/// this type and a scoped [`crate::TenantLifecycleHookV1`] client under the
+/// same instance id. Like [`PrincipalLifecycleHookSpecV1`], and unlike
+/// [`IdpPluginSpecV1`], every registered instance is called: `vendor` and
+/// `priority` are recorded but play no part in the calls. See
+/// [`crate::tenant_lifecycle`] for the contract and why it carries no caller
+/// identity.
+///
+/// # Instance ID Format
+///
+/// ```text
+/// gts.cf.toolkit.plugins.plugin.v1~cf.core.am.tenant_lifecycle_hook.v1~<vendor>.<package>.<namespace>.<type>.v<MAJOR>
+/// ```
+#[derive(Default)]
+#[gts_type_schema(
+    dir_path = "schemas",
+    base = PluginV1,
+    type_id = gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.am.tenant_lifecycle_hook.v1~"),
+    description = "Account Management tenant-lifecycle hook specification",
+    properties = "",
+)]
+pub struct TenantLifecycleHookSpecV1;
+
+// ---------------------------------------------------------------------------
 // PEP resource-type registrations (RBAC target_type authorizability)
 // ---------------------------------------------------------------------------
 
@@ -278,13 +318,9 @@ pub struct IdpPluginSpecV1;
 /// the type. The authorization tenant-scope binding comes from the impl
 /// crate's `ResourceType` (`OWNER_TENANT_ID`), not from this schema body.
 ///
-/// Declares `name` (beyond the contract-required `id`) because
-/// [`account-management::domain::gts_validation::validate_tenant_name_via_gts`]
-/// validates the tenant `name` against this schema's `properties.name` on
-/// every `create_tenant` — it is fail-closed, so a missing `name` property
-/// surfaces as Internal/500. Bounds mirror `docs/schemas/tenant.v1.schema.json`
-/// (and the DB `CHECK (length(name) BETWEEN 1 AND 255)`); guarded by
-/// `tenant_schema_constraints_tests`.
+/// The published resource retains its name bounds. Fixed command fields use
+/// SDK DTO validation independently of registry projections; shared constants
+/// keep the existing resource bounds aligned without rebuilding JSON Schema.
 #[gts_type_schema(
     dir_path = "schemas",
     type_id = gts_id!("cf.core.am.tenant.v1~"),
@@ -296,9 +332,11 @@ pub struct TenantV1 {
     /// Required by the `gts-macros` base-struct contract; inert for
     /// authorization (RBAC only needs the type id known to the registry).
     pub id: gts::GtsInstanceId,
-    /// Tenant display name. Validated by AM's fail-closed
-    /// `validate_tenant_name_via_gts` on `create_tenant`.
-    #[schemars(length(min = 1, max = 255))]
+    /// Tenant display name; the same fixed bounds apply to command DTOs.
+    #[schemars(length(
+        min = crate::tenant_validation::TENANT_NAME_MIN_CHARS,
+        max = crate::tenant_validation::TENANT_NAME_MAX_CHARS
+    ))]
     pub name: String,
 }
 
@@ -362,7 +400,6 @@ pub struct ConversionRequestV1 {
 // we want here.
 // `transparent` so the schema is just the inner string + the extension
 // (no wrapper title) and the value serialises as a bare string.
-#[allow(dead_code)]
 #[derive(serde::Serialize, JsonSchema)]
 #[serde(transparent)]
 #[schemars(transparent, extend("x-gts-type-ref" = gts_id!("cf.core.am.tenant_type.v1~")))]
@@ -371,13 +408,100 @@ pub struct TenantTypeRef(pub String);
 #[allow(clippy::doc_markdown)]
 #[derive(JsonSchema, serde::Serialize, GtsTraitsSchema)]
 #[serde(deny_unknown_fields)]
-pub struct TenantTypeTraits {
+pub struct TenantTypeTraitsV1 {
     /// GTS type identifiers of tenant types allowed as parent. Empty array means no parent tenant type is allowed, so a tenant of this type cannot be created under any parent; it does not restrict which types may list this type as their parent. The root tenant type has allowed_parent_types: [] by convention.
     #[serde(default)]
-    pub allowed_parent_types: Vec<TenantTypeRef>,
+    allowed_parent_types: Vec<TenantTypeRef>,
     /// Whether tenants of this type typically require dedicated IdP-side resources. Account Management still calls IdpPluginClient::provision_tenant and deprovision_tenant; provider implementations may use this trait to decide whether to create resources or complete as a no-op.
     #[serde(default)]
-    pub idp_provisioning: bool,
+    idp_provisioning: bool,
+}
+
+impl TenantTypeTraitsV1 {
+    /// Start a builder requiring explicit parent types and provisioning policy.
+    ///
+    /// Both setters may be called in either order. Empty parents and `false` are
+    /// valid explicit choices; schema defaults for JSON-authored declarations
+    /// remain unchanged. All trait values are serialized, including defaults.
+    ///
+    /// Incomplete policy declarations cannot be built:
+    ///
+    /// ```compile_fail
+    /// use account_management_sdk::gts::TenantTypeTraitsV1;
+    /// let _ = TenantTypeTraitsV1::builder().build();
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use account_management_sdk::gts::TenantTypeTraitsV1;
+    /// let _ = TenantTypeTraitsV1::builder()
+    ///     .with_allowed_parent_types(Vec::<String>::new())
+    ///     .build();
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use account_management_sdk::gts::TenantTypeTraitsV1;
+    /// let _ = TenantTypeTraitsV1::builder()
+    ///     .with_idp_provisioning(false)
+    ///     .build();
+    /// ```
+    #[must_use]
+    pub const fn builder() -> TenantTypeTraitsV1Builder {
+        TenantTypeTraitsV1Builder {
+            allowed_parent_types: (),
+            idp_provisioning: (),
+        }
+    }
+}
+
+/// Builds [`TenantTypeTraitsV1`] after both policy setters have been called.
+///
+/// Each type parameter holds its value or `()` while the choice is missing.
+pub struct TenantTypeTraitsV1Builder<P = (), I = ()> {
+    allowed_parent_types: P,
+    idp_provisioning: I,
+}
+
+impl<P, I> TenantTypeTraitsV1Builder<P, I> {
+    /// Set allowed parent type IDs (required); an empty list allows no parents.
+    ///
+    /// Values are preserved verbatim. Registry admission validates their GTS
+    /// identifiers and tenant-type ancestry.
+    #[must_use]
+    pub fn with_allowed_parent_types(
+        self,
+        types: impl IntoIterator<Item = impl Into<String>>,
+    ) -> TenantTypeTraitsV1Builder<Vec<TenantTypeRef>, I> {
+        TenantTypeTraitsV1Builder {
+            allowed_parent_types: types
+                .into_iter()
+                .map(|id| TenantTypeRef(id.into()))
+                .collect(),
+            idp_provisioning: self.idp_provisioning,
+        }
+    }
+
+    /// Set the provisioning policy explicitly, including when it is `false`.
+    #[must_use]
+    pub fn with_idp_provisioning(
+        self,
+        idp_provisioning: bool,
+    ) -> TenantTypeTraitsV1Builder<P, bool> {
+        TenantTypeTraitsV1Builder {
+            allowed_parent_types: self.allowed_parent_types,
+            idp_provisioning,
+        }
+    }
+}
+
+impl TenantTypeTraitsV1Builder<Vec<TenantTypeRef>, bool> {
+    /// Build the traits once both policy choices have been supplied.
+    #[must_use]
+    pub fn build(self) -> TenantTypeTraitsV1 {
+        TenantTypeTraitsV1 {
+            allowed_parent_types: self.allowed_parent_types,
+            idp_provisioning: self.idp_provisioning,
+        }
+    }
 }
 
 /// Base tenant-type envelope (abstract): closed root, open `payload` container
@@ -393,22 +517,25 @@ pub struct TenantTypeTraits {
     type_id = gts_id!("cf.core.am.tenant_type.v1~"),
     description = "Base tenant type schema for Account Management. Derived tenant type schemas resolve behavioral traits via x-gts-traits. Traits configure system behavior for processing tenants of each type - they are not part of the tenant instance data model.",
     properties = "id,payload",
-    traits_schema = inline(TenantTypeTraits),
+    traits_schema = inline(TenantTypeTraitsV1),
     // Inline-only `x-gts-traits` defaults (not in docs/schemas). gts's
     // OP#13 `validate_entity_traits` rejects an `x-gts-traits-schema` with
     // no values in the chain — even for abstract types — so the abstract
     // base MUST carry defaults or types-registry ready-commit fails and the
     // server cannot boot. Mirrors the trait-schema `default`s; guarded by
     // `sync_tests::tenant_type_envelope_trait_contract_matches_docs`.
-    traits = serde_json::json!({ "allowed_parent_types": [], "idp_provisioning": false }),
+    traits = TenantTypeTraitsV1::builder()
+        .with_allowed_parent_types(Vec::<String>::new())
+        .with_idp_provisioning(false)
+        .build(),
     gts_abstract = true
 )]
 #[schemars(extend("required" = ["payload"]))]
-pub struct TenantTypeEnvelopeV1<P> {
+pub struct TenantTypeV1<P> {
     /// Inert: present only to satisfy the gts-macros base-struct contract. Not required.
     pub id: gts::GtsInstanceId,
     /// The open container (§4.4.1). Generic like `BaseEventV1<P>` in
-    /// `gts-macros-cli`: a derived Rust struct declared `base = TenantTypeEnvelopeV1`
+    /// `gts-macros-cli`: a derived Rust struct declared `base = TenantTypeV1`
     /// is substituted here and the chain type-checks end to end. The emitted schema
     /// is `{"type": "object"}` whatever `P` is, so JSON-authored derived types
     /// compose against it too.
@@ -438,7 +565,7 @@ pub enum MetadataInheritancePolicy {
 
 // Behavioural traits for `gts.cf.core.am.tenant_metadata.v1~` — emitted
 // as the envelope's `x-gts-traits-schema` (plain `//`; see
-// `TenantTypeTraits`).
+// `TenantTypeTraitsV1`).
 #[allow(clippy::doc_markdown)]
 #[derive(JsonSchema, serde::Serialize, GtsTraitsSchema)]
 #[serde(deny_unknown_fields)]
@@ -449,7 +576,7 @@ pub struct TenantMetadataTraits {
 }
 
 /// Base tenant-metadata envelope (abstract): same shape as
-/// [`TenantTypeEnvelopeV1`], and unlike it this one has validated instances — a
+/// [`TenantTypeV1`], and unlike it this one has validated instances — a
 /// stored metadata value is checked against its derived schema.
 /// `MetadataSchemaRegistry::validate_value` composes the envelope around AM's
 /// stored payload, so the REST contract is unchanged.
@@ -460,7 +587,7 @@ pub struct TenantMetadataTraits {
     description = "Base tenant metadata schema for Account Management. Derived metadata schemas resolve behavioral traits via x-gts-traits. Traits configure how MetadataService treats entries of each schema - they are not part of the metadata payload.",
     properties = "id,payload",
     traits_schema = inline(TenantMetadataTraits),
-    // Inline-only `x-gts-traits` default — see `TenantTypeEnvelopeV1` for
+    // Inline-only `x-gts-traits` default — see `TenantTypeV1` for
     // the OP#13 rationale. Guarded by
     // `sync_tests::tenant_metadata_envelope_trait_contract_matches_docs`.
     traits = serde_json::json!({ "inheritance_policy": "override_only" }),
@@ -521,9 +648,7 @@ mod resource_type_tests {
 #[cfg(test)]
 mod user_schema_constraints_tests {
     //! Drift guard: the macro-generated `UserV1` schema — the one that
-    //! reaches the Types Registry at boot and that
-    //! `account-management::domain::gts_validation::validate_new_user_payload_via_gts`
-    //! enforces fail-closed — MUST carry the `minLength` / `maxLength` /
+    //! reaches the Types Registry at boot — MUST carry the `minLength` / `maxLength` /
     //! `format` constraints documented in `docs/schemas/user.v1.schema.json`.
     //! Until <https://github.com/GlobalTypeSystem/gts-rust/issues/86> was
     //! understood these were silently dropped; schemars field helpers on
@@ -625,13 +750,8 @@ mod user_schema_constraints_tests {
 
 #[cfg(test)]
 mod tenant_schema_constraints_tests {
-    //! Drift guard: the macro-generated `TenantV1` schema (registered as
-    //! `gts.cf.core.am.tenant.v1~`) is the type
-    //! `account-management::domain::gts_validation::validate_tenant_name_via_gts`
-    //! validates the tenant `name` against. It MUST declare `name` with the
-    //! `minLength`/`maxLength` bounds from `docs/schemas/tenant.v1.schema.json`.
-    //! If `name` is absent, the fail-closed validator returns Internal/500 on
-    //! every `create_tenant` ("schema does not declare property `name`").
+    //! Drift guard: the published Tenant v1 resource keeps its existing name
+    //! bounds, shared with fixed command validation through SDK constants.
 
     use serde_json::Value;
 
@@ -679,7 +799,7 @@ mod sync_tests {
     use gts::{GtsSchema, X_GTS_TYPE_REF};
     use serde_json::Value;
 
-    use super::{TenantMetadataEnvelopeV1, TenantTypeEnvelopeV1};
+    use super::{TenantMetadataEnvelopeV1, TenantTypeV1};
 
     fn read_disk_schema(file_name: &str) -> Value {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -756,15 +876,15 @@ mod sync_tests {
     fn tenant_type_envelope_trait_contract_matches_docs() {
         // `()` is the empty container: this asserts the *envelope's* contract, which
         // is the same whatever a derived type puts in the slot.
-        let generated = TenantTypeEnvelopeV1::<()>::gts_schema_with_refs();
+        let generated = TenantTypeV1::<()>::gts_schema_with_refs();
         let disk = read_disk_schema("tenant_type.v1.schema.json");
         assert_trait_contract(
             &generated,
             &disk,
-            TenantTypeEnvelopeV1::<()>::TYPE_ID,
+            TenantTypeV1::<()>::TYPE_ID,
             &serde_json::json!({ "allowed_parent_types": [], "idp_provisioning": false }),
         );
-        assert_data_shape(&generated, &disk, TenantTypeEnvelopeV1::<()>::TYPE_ID);
+        assert_data_shape(&generated, &disk, TenantTypeV1::<()>::TYPE_ID);
         // `type_id` and the `allowed_parent_types` `x-gts-type-ref` are separate
         // attribute literals (Rust attributes can't reference a const), so
         // guard that they agree: the ref must equal this envelope's TYPE_ID
@@ -774,7 +894,7 @@ mod sync_tests {
         ));
         assert_eq!(
             xref.and_then(Value::as_str),
-            Some(TenantTypeEnvelopeV1::<()>::TYPE_ID),
+            Some(TenantTypeV1::<()>::TYPE_ID),
             "allowed_parent_types x-gts-type-ref literal must match the envelope's type_id literal",
         );
     }
@@ -790,5 +910,44 @@ mod sync_tests {
             &serde_json::json!({ "inheritance_policy": "override_only" }),
         );
         assert_data_shape(&generated, &disk, TenantMetadataEnvelopeV1::<()>::TYPE_ID);
+    }
+}
+
+#[cfg(test)]
+mod tenant_type_traits_tests {
+    //! The builder requires explicit policy choices and preserves the wire contract.
+
+    use super::TenantTypeTraitsV1;
+    use toolkit_gts::gts_id;
+
+    #[test]
+    fn explicit_root_policy_serializes_empty_parents_and_false() {
+        let traits = TenantTypeTraitsV1::builder()
+            .with_allowed_parent_types(Vec::<String>::new())
+            .with_idp_provisioning(false)
+            .build();
+        assert_eq!(
+            serde_json::to_value(traits).expect("traits"),
+            serde_json::json!({"allowed_parent_types": [], "idp_provisioning": false})
+        );
+    }
+
+    #[test]
+    fn both_setter_orders_preserve_parent_ids_and_provisioning_policy() {
+        let parent = gts_id!("cf.core.am.tenant_type.v1~example.core.am.parent.v1~");
+        let parents_first = TenantTypeTraitsV1::builder()
+            .with_allowed_parent_types([parent])
+            .with_idp_provisioning(true)
+            .build();
+        let provisioning_first = TenantTypeTraitsV1::builder()
+            .with_idp_provisioning(true)
+            .with_allowed_parent_types(vec![parent.to_owned()])
+            .build();
+        for traits in [parents_first, provisioning_first] {
+            assert_eq!(
+                serde_json::to_value(traits).expect("traits"),
+                serde_json::json!({"allowed_parent_types": [parent], "idp_provisioning": true})
+            );
+        }
     }
 }

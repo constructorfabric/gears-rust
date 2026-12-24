@@ -9,13 +9,14 @@ fn runtime_chain_contains_coord_pricing_and_toolkit_delivery() {
     let chain = BssPricingGear::default().migrations();
     assert_eq!(
         chain.len(),
-        27,
-        "the schema guard, coordination, twenty-three pricing migrations (000013, D-427; 000014, \
+        29,
+        "the schema guard, coordination, twenty-four pricing migrations (000013, D-427; 000014, \
          D-438; 000015, the book's description; 000016, the unit's note, D-445; 000017, the \
          scheduled revision, D-446; 000018, entry policies, D-502; 000019, commercial receipts, D-505; \
          000020, the plan summary, D-484; 000021, the policy references the SKU revision, D-514; \
-         000022, cancel and end, D-520; 000023, the book's archive, D-522) \
-         and two toolkit migrations"
+         000022, cancel and end, D-520; 000023, the book's archive, D-522; 000024, the settings \
+         table dropped, D-559) \
+         and three toolkit migrations"
     );
     assert_eq!(
         chain[0].name(),
@@ -41,21 +42,29 @@ async fn pricing_alone_initializes_serves_authoring_routes_and_stops() {
         http::{Request, StatusCode},
         routing::get,
     };
-    use std::sync::{Arc, atomic::Ordering};
+    use std::sync::Arc;
     use toolkit::lifecycle::Runnable;
     use tower::ServiceExt as _;
 
     let harness = rest_support::Harness::new().await.unwrap();
-    assert_eq!(
-        harness.registry.calls.load(Ordering::SeqCst),
-        1,
-        "real init must register schemas"
-    );
+    let published: Vec<&serde_json::Value> = harness
+        .manifest
+        .documents()
+        .iter()
+        .map(|(_, doc)| doc)
+        .collect();
+    for schema in bss_pricing::authz::authz_label_type_schemas() {
+        assert!(
+            published.contains(&&schema),
+            "the publication must carry every authz label schema: {schema}"
+        );
+    }
     let (empty, openapi) = harness.router(Router::new()).unwrap();
     assert!(empty.has_routes());
-    // 61: run 9.7's batch checks read, run 9.8b's plans counts, cancel and end, the book's
-    // archive and unarchive (D-522), and the currency table (D-537).
-    assert_eq!(openapi.operation_specs.len(), 61);
+    // 59: run 9.7's batch checks read, run 9.8b's plans counts, cancel and end, the book's
+    // archive and unarchive (D-522), and the currency table (D-537); the tenant settings have
+    // a temporary read and no write (D-573).
+    assert_eq!(openapi.operation_specs.len(), 60);
     let (router, _) = harness
         .router(Router::new().route("/host", get(|| async { "host" })))
         .unwrap();

@@ -247,9 +247,10 @@ async fn public_route_without_auth_passes_through() {
 }
 
 #[tokio::test]
-async fn public_route_revalidates_present_token() {
+async fn public_route_ignores_a_presented_token() {
+    // As on the gateway: an anonymous operation answers the same whoever asks.
     let (status, _) = send(app(true), Some("Bearer forged-token")).await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(status, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -762,17 +763,13 @@ async fn a_lone_credential_of_the_other_plane_is_dropped_unvalidated() {
         let result = call(app, Method::GET, path, None, Some("forged")).await;
         assert_reason(&result, "MISSING_BEARER", path);
         assert_eq!(calls.get(), (0, 0), "{path}");
-        // Without a tenant plane the handler runs, without the token or a platform context.
+        // Without a tenant plane the route is refused; the handler never runs.
         let (app, calls) = counted_route_app(false, true);
-        let (status, _, body) = call(app, Method::GET, path, None, Some(SA_GOOD)).await;
-        assert_eq!(
-            (status, body.as_str()),
-            (StatusCode::OK, "platform=false token_header=false"),
-            "{path}"
-        );
+        let result = call(app, Method::GET, path, None, Some(SA_GOOD)).await;
+        assert_reason(&result, "TENANT_AUTH_NOT_CONFIGURED", path);
         assert_eq!(calls.get(), (0, 0), "{path}");
     }
-    // Anonymous routes keep validating a lone credential of either plane.
+    // Anonymous routes keep validating a lone internal token (the bearer is ignored there).
     let (app, calls) = counted_route_app(true, true);
     let result = call(app, Method::GET, "/anon", None, Some("forged")).await;
     assert_401(&result, "forged token on an anonymous route");
@@ -887,18 +884,213 @@ async fn anonymous_routes_get_a_security_context_with_or_without_a_tenant_plane(
     .await;
     assert_eq!(
         (status, body.as_str()),
-        (StatusCode::OK, "subject"),
-        "a validated bearer replaces the anonymous context"
+        (StatusCode::OK, "anonymous"),
+        "a valid bearer is ignored: the context stays anonymous"
     );
-    let result = call(
-        platform_route_app(true, true),
+    let (app, calls) = counted_route_app(true, true);
+    let (status, _, body) = call(app, Method::GET, "/anon", Some(BEARER_FORGED), None).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "anonymous"),
+        "a forged bearer is ignored, not validated"
+    );
+    assert_eq!(
+        calls.get(),
+        (0, 0),
+        "the bearer is never sent to the authenticator"
+    );
+}
+
+/// [`TenantPlane::Absent`]: tenant and unlisted routes are refused, the others keep their plane.
+#[tokio::test]
+async fn without_a_tenant_plane_tenant_routes_are_refused() {
+    for path in ["/auth", "/unlisted"] {
+        for bearer in [None, Some(BEARER_TENANT)] {
+            let result = call(
+                platform_route_app(false, true),
+                Method::GET,
+                path,
+                bearer,
+                None,
+            )
+            .await;
+            assert_reason(
+                &result,
+                "TENANT_AUTH_NOT_CONFIGURED",
+                &format!("{path} {bearer:?}"),
+            );
+        }
+    }
+    let (status, _, body) = call(
+        platform_route_app(false, true),
         Method::GET,
         "/anon",
-        Some(BEARER_FORGED),
+        None,
         None,
     )
     .await;
-    assert_401(&result, "a presented bearer is still validated");
+    assert_eq!((status, body.as_str()), (StatusCode::OK, "anonymous"));
+    let (status, _, _) = call(
+        platform_route_app(false, true),
+        Method::GET,
+        "/p",
+        None,
+        Some(SA_GOOD),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a platform route keeps its own plane"
+    );
+}
+
+/// [`TenantPlane::Absent`] guards only what a handler serves: a method or a path nothing
+/// serves keeps its `405` or `404`, while the served tenant and unlisted routes are refused.
+#[tokio::test]
+async fn without_a_tenant_plane_an_unserved_request_keeps_its_status() {
+    for (method, path, expected) in [
+        (Method::DELETE, "/auth", StatusCode::METHOD_NOT_ALLOWED),
+        (Method::POST, "/anon", StatusCode::METHOD_NOT_ALLOWED),
+        (Method::DELETE, "/p", StatusCode::METHOD_NOT_ALLOWED),
+        (Method::GET, "/nowhere", StatusCode::NOT_FOUND),
+        (Method::GET, "/auth", StatusCode::UNAUTHORIZED),
+        (Method::GET, "/unlisted", StatusCode::UNAUTHORIZED),
+    ] {
+        let (status, _, body) = call(
+            platform_route_app(false, false),
+            method.clone(),
+            path,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, expected, "{method} {path}: {body}");
+    }
+    let response = platform_route_app(false, false)
+        .oneshot(
+            HttpRequest::builder()
+                .method(Method::DELETE)
+                .uri("/auth")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        response
+            .headers()
+            .get(header::ALLOW)
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"GET, HEAD"[..]),
+        "the 405 names the declared methods"
+    );
+
+    // A listener with no routes at all has nothing to guard and still answers.
+    let empty = layer_route_auth_with(
+        Router::new(),
+        RouteAuthPolicy::default(),
+        TenantPlane::Absent,
+        None,
+    );
+    let (status, _, _) = call(empty, Method::GET, "/anything", None, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// [`TenantPlane::Absent`] never runs a router's fallback: it is an unlisted handler nothing
+/// could check, so an unmatched request is `404` with or without routes beside it.
+#[tokio::test]
+async fn without_a_tenant_plane_the_fallback_never_runs() {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let fallback = {
+        let ran = Arc::clone(&ran);
+        move || {
+            ran.fetch_add(1, Ordering::SeqCst);
+            async { "fallback" }
+        }
+    };
+    let policy: RouteAuthPolicy = [(Method::GET, "/anon".to_owned(), RouteAuth::Anonymous)]
+        .into_iter()
+        .collect();
+    let routers = [
+        ("with routes", Router::new().route("/anon", get(anon_echo))),
+        ("fallback only", Router::new()),
+    ];
+    for (case, router) in routers {
+        let app = layer_route_auth_with(
+            router.fallback(fallback.clone()),
+            policy.clone(),
+            TenantPlane::Absent,
+            None,
+        );
+        for bearer in [None, Some(BEARER_TENANT)] {
+            let (status, _, body) = call(app.clone(), Method::GET, "/nowhere", bearer, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{case} {bearer:?}: {body}");
+        }
+    }
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the fallback never ran");
+}
+
+/// Echo of the tenant context: `subject_id tenant_id`.
+async fn ids_echo(Extension(ctx): Extension<SecurityContext>) -> String {
+    format!("{} {}", ctx.subject_id(), ctx.subject_tenant_id())
+}
+
+/// [`TenantPlane::Disabled`] (development): the default tenant context on non-platform
+/// routes, anonymous ones included and whatever bearer is presented, never on a platform one.
+#[tokio::test]
+async fn a_disabled_tenant_plane_runs_with_the_default_context() {
+    let policy: RouteAuthPolicy = [
+        (Method::GET, "/p".to_owned(), RouteAuth::Platform),
+        (Method::GET, "/anon".to_owned(), RouteAuth::Anonymous),
+        (Method::GET, "/auth".to_owned(), RouteAuth::Authenticated),
+    ]
+    .into_iter()
+    .collect();
+    let app = || {
+        layer_route_auth_with(
+            Router::new()
+                .route("/p", get(platform_echo))
+                .route("/anon", get(ids_echo))
+                .route("/auth", get(ids_echo))
+                .route("/unlisted", get(ids_echo)),
+            policy.clone(),
+            TenantPlane::Disabled,
+            None,
+        )
+    };
+    let default_ids = format!(
+        "{} {}",
+        toolkit_security::constants::DEFAULT_SUBJECT_ID,
+        toolkit_security::constants::DEFAULT_TENANT_ID
+    );
+    for path in ["/anon", "/auth", "/unlisted"] {
+        for bearer in [None, Some(BEARER_TENANT), Some(BEARER_FORGED)] {
+            let (status, _, body) = call(app(), Method::GET, path, bearer, None).await;
+            assert_eq!(
+                (status, body.as_str()),
+                (StatusCode::OK, default_ids.as_str()),
+                "{path} {bearer:?}"
+            );
+        }
+    }
+    let result = call(app(), Method::GET, "/p", Some(BEARER_TENANT), None).await;
+    assert_reason(
+        &result,
+        "MISSING_INTERNAL_TOKEN",
+        "a synthetic tenant context admits nothing",
+    );
+    // Admitted by a validated internal token, the platform handler still sees no tenant
+    // context: `Disabled` never synthesises one on a platform route.
+    let with_internal = layer_route_auth_with(
+        Router::new().route("/p", get(platform_echo)),
+        policy.clone(),
+        TenantPlane::Disabled,
+        Some(DynInternalAuthenticator::new(StubInternalAuthenticator)),
+    );
+    let (status, _, body) = call(with_internal, Method::GET, "/p", None, Some(SA_GOOD)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(!body.ends_with("+tenant"), "no tenant context: {body}");
 }
 
 #[tokio::test]
@@ -946,4 +1138,242 @@ fn head_resolves_as_get_unless_it_has_its_own_entry() {
         None,
         "exact templates only"
     );
+}
+
+/// Status, `WWW-Authenticate` values, `Retry-After` and body of a request.
+async fn challenge_of(
+    router: Router,
+    path: &str,
+    bearer: Option<&str>,
+    token: Option<&str>,
+) -> (StatusCode, Vec<String>, Option<String>, String) {
+    let mut builder = HttpRequest::builder().uri(path);
+    if let Some(value) = bearer {
+        builder = builder.header(header::AUTHORIZATION, value);
+    }
+    if let Some(value) = token {
+        builder = builder.header(INTERNAL_HEADER, value);
+    }
+    let response = router
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let challenges = response
+        .headers()
+        .get_all(header::WWW_AUTHENTICATE)
+        .iter()
+        .map(|v| v.to_str().unwrap().to_owned())
+        .collect();
+    let retry_after = response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .map(|v| v.to_str().unwrap().to_owned());
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        challenges,
+        retry_after,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+/// The `OoP` listener answers tenant bearer refusals with the gateway's RFC 6750
+/// challenges, on declared and unlisted tenant routes alike.
+#[tokio::test]
+async fn tenant_bearer_refusals_carry_the_gateway_challenge() {
+    for path in ["/auth", "/unlisted"] {
+        for (bearer, reason, challenge) in [
+            (None, "MISSING_BEARER", r#"Bearer realm="api""#),
+            (
+                Some("Basic dXNlcjpwYXNz"),
+                "INVALID_BEARER",
+                r#"Bearer error="invalid_token""#,
+            ),
+            (
+                Some("Bearer "),
+                "INVALID_BEARER",
+                r#"Bearer error="invalid_token""#,
+            ),
+            (
+                Some(BEARER_FORGED),
+                "AUTHN_FAILED",
+                r#"Bearer error="invalid_token""#,
+            ),
+        ] {
+            let (status, challenges, _, body) =
+                challenge_of(platform_route_app(true, true), path, bearer, None).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "{path} {bearer:?}: {body}"
+            );
+            assert!(body.contains(reason), "{path} {bearer:?}: {body}");
+            assert_eq!(challenges, [challenge], "{path} {bearer:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn backend_failures_keep_status_and_retry_without_a_challenge() {
+    let (status, challenges, retry_after, _) =
+        challenge_of(app(false), "/", Some("Bearer unavailable-token"), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(challenges.is_empty(), "{challenges:?}");
+    assert_eq!(retry_after.as_deref(), Some("5"));
+
+    let (status, challenges, _, body) =
+        challenge_of(app(false), "/", Some("Bearer internal-failure-token"), None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(challenges.is_empty(), "{challenges:?}");
+    assert!(
+        !body.contains("boom"),
+        "diagnostics stay off the wire: {body}"
+    );
+}
+
+/// Refusals that are not about the tenant bearer send no `Bearer` challenge: a
+/// new bearer would not change them.
+#[tokio::test]
+async fn plane_and_configuration_refusals_carry_no_challenge() {
+    for (app, path, bearer, token, reason) in [
+        (
+            platform_route_app(true, true),
+            "/p",
+            None,
+            None,
+            "MISSING_INTERNAL_TOKEN",
+        ),
+        (
+            platform_route_app(true, true),
+            "/p",
+            None,
+            Some("bad-sa-token"),
+            "INTERNAL_AUTH_FAILED",
+        ),
+        (
+            platform_route_app(true, true),
+            "/auth",
+            Some(BEARER_TENANT),
+            Some(SA_GOOD),
+            "MIXED_CREDENTIALS",
+        ),
+        (
+            platform_route_app(false, true),
+            "/auth",
+            Some(BEARER_TENANT),
+            None,
+            "TENANT_AUTH_NOT_CONFIGURED",
+        ),
+    ] {
+        let (status, challenges, _, body) = challenge_of(app, path, bearer, token).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{reason}: {body}");
+        assert!(body.contains(reason), "{reason}: {body}");
+        assert!(challenges.is_empty(), "{reason}: {challenges:?}");
+    }
+}
+
+/// Every refusal's wire answer, rendered directly: status, challenge,
+/// `Retry-After` and body reason.
+#[tokio::test]
+async fn every_tenant_bearer_refusal_renders_its_wire_answer() {
+    use TenantBearerRefusal as R;
+    let no_credentials = r#"Bearer realm="api""#;
+    let invalid_token = r#"Bearer error="invalid_token""#;
+    for (refusal, status, challenge, retry_after, reason) in [
+        (
+            R::MissingBearer,
+            StatusCode::UNAUTHORIZED,
+            Some(no_credentials),
+            None,
+            Some("MISSING_BEARER"),
+        ),
+        (
+            R::InvalidBearer,
+            StatusCode::UNAUTHORIZED,
+            Some(invalid_token),
+            None,
+            Some("INVALID_BEARER"),
+        ),
+        (
+            R::Rejected,
+            StatusCode::UNAUTHORIZED,
+            Some(invalid_token),
+            None,
+            Some("AUTHN_FAILED"),
+        ),
+        (
+            R::Unavailable,
+            StatusCode::SERVICE_UNAVAILABLE,
+            None,
+            Some("5"),
+            None,
+        ),
+        (
+            R::Failed,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            None,
+            None,
+            None,
+        ),
+    ] {
+        let response = refusal.into_response();
+        assert_eq!(response.status(), status, "{refusal:?}");
+        let challenges: Vec<_> = response
+            .headers()
+            .get_all(header::WWW_AUTHENTICATE)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(challenges, Vec::from_iter(challenge), "{refusal:?}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .map(|v| v.to_str().unwrap()),
+            retry_after,
+            "{refusal:?}"
+        );
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        if let Some(reason) = reason {
+            assert!(body.contains(reason), "{refusal:?}: {body}");
+        }
+    }
+}
+
+fn platform_request(identity: PlatformIdentity) -> Request {
+    let mut request = HttpRequest::builder()
+        .uri("/p")
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(PlatformSecurityContext::new(identity));
+    request
+}
+
+#[test]
+fn platform_admission_marks_the_request_and_a_tenant_route_drops_the_mark() {
+    let mut request = platform_request(PlatformIdentity::Shared {
+        name: "flight-control".to_owned(),
+    });
+    assert_eq!(admit_platform_request(&mut request), Ok(()));
+    assert!(request.extensions().get::<PlatformAdmitted>().is_some());
+
+    assert_eq!(
+        retain_route_plane(RouteAuth::Authenticated, &mut request),
+        Ok(())
+    );
+    assert!(
+        request.extensions().get::<PlatformAdmitted>().is_none(),
+        "a tenant route never keeps a platform admission"
+    );
+
+    let mut outbound = platform_request(PlatformIdentity::OutboundMarker);
+    assert_eq!(
+        admit_platform_request(&mut outbound),
+        Err(PlatformRefusal::MissingInternalToken)
+    );
+    assert!(outbound.extensions().get::<PlatformAdmitted>().is_none());
 }

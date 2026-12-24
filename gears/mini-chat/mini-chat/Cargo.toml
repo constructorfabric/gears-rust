@@ -1,7 +1,7 @@
 [package]
 name = "cf-gears-mini-chat"
 description = "mini-chat gear: multi-tenant AI chat"
-version = "0.4.5"
+version = "0.7.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -27,7 +27,7 @@ k8s = ["dep:kube", "dep:k8s-openapi"]
 mini-chat-sdk = { workspace = true }
 
 # AuthN resolver for S2S client credentials exchange
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.3.37", path = "../../system/authn-resolver/authn-resolver-sdk" }
+authn-resolver-sdk = { workspace = true, features = ["rest-client"] }
 
 # AuthZ resolver for authorization (PEP flow)
 authz-resolver-sdk = { workspace = true }
@@ -35,10 +35,9 @@ authz-resolver-sdk = { workspace = true }
 # OAGW SDK — proxy calls, SSE stream, gateway errors
 oagw-sdk = { workspace = true }
 
-# Types registry for plugin discovery
-types-registry-sdk = { workspace = true }
-types-registry = { workspace = true }
-authn-resolver = { workspace = true }
+# Types registry: plugin discovery reads through its SDK on the platform
+# plane, and the gears publish their declarations through it.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 authz-resolver = { workspace = true }
 oagw = { workspace = true }
 
@@ -109,8 +108,19 @@ kube = { workspace = true, features = ["client", "rustls-tls", "aws-lc-rs"], opt
 k8s-openapi = { workspace = true, features = ["latest"], optional = true }
 
 [dev-dependencies]
+# The SDK mock stands in for the AuthN resolver in the provisioning-credential tests.
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
 chrono = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 temp-env = { workspace = true }
+# `start_paused` for the usage-handler timeout test.
+tokio = { workspace = true, features = ["test-util"] }
+# The platform-plane mock registry for plugin discovery tests.
+types-registry-sdk = { workspace = true, features = ["test-util"] }
+# tests/gts_publication.rs admits the manifests through the real registry.
+types-registry = { workspace = true, features = ["test-util"] }
+# `GearCtx::with_gts_publication_manifest_for_test` for the plugin init tests.
+toolkit = { workspace = true, features = ["test-support"] }
 
 

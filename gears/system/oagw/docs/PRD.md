@@ -104,7 +104,7 @@ OAGW solves these problems by providing a single outbound proxy layer with plugg
 | Data Plane | Internal service that orchestrates proxy requests: resolves configuration, executes plugin chains, and forwards HTTP calls to external services |
 | Control Plane | Internal service that manages configuration data (upstreams, routes, plugins) with repository access |
 | Alias | Short identifier used in proxy URLs to reference an upstream. Auto-derived from hostname for hostname-based endpoints (user-provided alias rejected); explicit alias required for IP-based or non-derivable endpoints. Normalized to ASCII lowercase; resolution is case-insensitive |
-| Sharing Mode | Configuration visibility setting for hierarchical tenancy: `private` (owner only), `inherit` (descendants can override), `enforce` (descendants cannot override) |
+| Sharing Mode | Configuration visibility setting for hierarchical tenancy: `private` (owner only: never applied to or returned for a descendant's request, also when the descendant has no upstream of its own), `inherit` (descendants can override), `enforce` (no descendant down the chain can override) |
 | GTS | Global Type System — the platform's schema and instance registration system used for plugin type identification |
 
 ## 2. Actors
@@ -202,11 +202,23 @@ The system **MUST** provide CRUD operations for upstream configurations. Each up
 - **Rationale**: Upstreams are the fundamental configuration unit — every proxy request targets an upstream.
 - **Actors**: `cpt-cf-oagw-actor-platform-operator`, `cpt-cf-oagw-actor-tenant-admin`
 
+#### Explicit Credential Selection
+
+- [ ] `p1` - **ID**: `cpt-cf-oagw-fr-upstream-credentials`
+
+**Proposed.** A tenant **MUST** be able to use one of several named API keys for the same upstream and route. The consumer chooses the account and owns usage accounting, spend and retries. OAGW checks that the caller can use the key and applies its optional request limit alongside the destination limits. If OAGW cannot use the requested key, it returns an error. If the caller omits the selector, OAGW uses the upstream's existing auth configuration. See [ADR-0021](ADR/0021-upstream-credentials.md).
+
+#### Per-Request Secret References
+
+- [ ] `p1` - **ID**: `cpt-cf-oagw-fr-request-secret-refs`
+
+**Proposed.** When an upstream opts in, a caller **MUST** be able to pass a CredStore secret reference with a proxy request. OAGW reads the secret under the caller's context, injects it with the upstream's auth header and prefix, and never returns the value. OAGW rejects a secret owned above the tenant whose auth config is in effect, or of a type the upstream does not allow, and returns an error instead of using another key. Upstreams that do not opt in keep their configured secret. See [ADR-0022](ADR/0022-request-secret-refs.md).
+
 #### Route Management
 
 - [ ] `p1` - **ID**: `cpt-cf-oagw-fr-route-mgmt`
 
-The system **MUST** provide CRUD operations for routes. Routes define matching rules (HTTP method, path pattern, query parameter allowlist) that map inbound proxy requests to specific upstreams.
+The system **MUST** provide CRUD operations for routes. Routes define matching rules (HTTP method, path pattern, query parameter allowlist) that map inbound proxy requests to specific upstreams. A route lists its methods explicitly, from `GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD` and `OPTIONS`; `GET` does not imply `HEAD`.
 
 - **Rationale**: Routes control which requests reach which upstream endpoints and with what transformations.
 - **Actors**: `cpt-cf-oagw-actor-platform-operator`, `cpt-cf-oagw-actor-tenant-admin`
@@ -235,7 +247,7 @@ The system **MUST** persist upstreams and routes created through the Management 
 
 - [ ] `p1` - **ID**: `cpt-cf-oagw-fr-request-proxy`
 
-The system **MUST** proxy requests via `{METHOD} /api/oagw/v1/proxy/{alias}[/{path}][?{query}]`. It **MUST** resolve the upstream by alias, match the route by method/path, merge configurations (upstream < route < tenant), execute the plugin chain, and forward the request to the external service. The gateway performs no automatic full client-request retries—i.e., it will not re-issue the original client request as a whole—but connector-level endpoint/connection failover or connection-retry attempts (endpoint-level retries) performed by the upstream connector are permitted.
+The system **MUST** proxy requests via `{METHOD} /api/oagw/v1/proxy/{alias}[/{path}][?{query}]`. It **MUST** resolve the upstream by alias, match the route by method/path, merge configurations (upstream < route < tenant), execute the plugin chain, and forward the request to the external service. The query **MUST** reach the external service as the client sent it, unless a transform plugin changed it, splitting it on `;` as well as `&` yields a parameter name the route's allowlist does not admit, or a transform is bound and the query has a literal `;` (then it is form-encoded, so an upstream that splits on `;` sees only the parameters the allowlist checked and the values transforms read). The gateway performs no automatic full client-request retries—i.e., it will not re-issue the original client request as a whole—but connector-level endpoint/connection failover or connection-retry attempts (endpoint-level retries) performed by the upstream connector are permitted.
 
 - **Rationale**: Core value proposition — unified proxy endpoint that handles credential injection, transformation, and forwarding transparently.
 - **Actors**: `cpt-cf-oagw-actor-app-developer`
@@ -291,6 +303,8 @@ The system **MUST** include the following built-in plugins:
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.apikey.v1` — API key injection (header/query)
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred.v1` — OAuth2 client credentials flow
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred_basic.v1` — OAuth2 with Basic auth
+- `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.aws_sigv4.v1` — AWS Signature Version 4 request signing with IAM access keys (Bedrock, S3, other AWS APIs); signs the final outbound request ([ADR-0023](./ADR/0023-request-signing.md))
+- `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.oauth2_client_cred_private_key_jwt.v1` — OAuth2 with `private_key_jwt` client authentication (RFC 7523): a JWT signed by a key from `cred_store` (`ES256`, `RS256`, `PS256`) instead of a client secret
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.basic.v1` — HTTP Basic authentication; catalog identifier only, no backing `AuthPlugin` implementation
 - `gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.bearer.v1` — Bearer token injection; catalog identifier only, no backing `AuthPlugin` implementation
 
@@ -337,14 +351,14 @@ The system **MUST** support hierarchical configuration override across tenant hi
 
 | Mode | Behavior |
 |------|----------|
-| `private` | Not visible to descendants (default) |
+| `private` | Not visible to descendants (default): never applied to or returned for a descendant's request, also when the alias resolves to the owner's upstream |
 | `inherit` | Visible; descendant can override if specified |
-| `enforce` | Visible; descendant cannot override |
+| `enforce` | Visible; no descendant down the chain can override, whatever the levels in between set |
 
 Override rules:
 - **Auth**: With `sharing: inherit`, descendant with permission can use own credentials
 - **Rate limits**: Descendant can only be stricter: `effective = min(ancestor.enforced, descendant)`
-- **Plugins**: Descendant's plugins append; enforced plugins cannot be removed
+- **Plugins**: Descendant's plugins append; enforced plugins cannot be removed or replaced, by a descendant or a route
 
 Tags do not have a sharing mode — they always use add-only union semantics:
 `effective_tags = union(ancestor_tags..., descendant_tags)`. Descendants can add tags but cannot remove inherited tags.
@@ -441,6 +455,8 @@ Sub:  alias "api.openai.com" (shadows root)
 Effective for sub: min(root.enforced:10000, sub:500) = 500
 ```
 
+The same holds for routes: when a descendant's route matches a request that an ancestor's route on the shadowed upstream would also match, the ancestor route's enforced plugins still apply, ahead of anything the descendant sets: a descendant that enforces the same plugin on its own upstream does not replace the ancestor route's config. The ancestor route's enforced rate limit is checked on that route's own bucket, as if the request had matched it.
+
 - **Rationale**: Provides human-readable proxy URLs while supporting multi-tenant isolation and override semantics.
 - **Actors**: `cpt-cf-oagw-actor-app-developer`, `cpt-cf-oagw-actor-platform-operator`
 
@@ -459,10 +475,13 @@ The system **MUST** return the following error codes for proxy and management op
 | 404  | RouteNotFound        | No        |
 | 413  | PayloadTooLarge      | No        |
 | 429  | RateLimitExceeded    | Yes       |
-| 500  | SecretNotFound       | No        |
+| 401  | SecretNotFound (reason `AUTH_CREDENTIAL_NOT_FOUND`) | No |
+| 500  | Internal (including auth plugin misconfiguration) | No |
 | 502  | DownstreamError      | Depends   |
-| 503  | CircuitBreakerOpen   | Yes       |
+| 503  | CircuitBreakerOpen, UpstreamDisabled, CredentialStoreUnavailable, IdpUnavailable | Yes |
 | 504  | Timeout              | Yes       |
+
+A gateway 502, 503 or 504 from the upstream exchange **MUST** carry a `reason` that says whether the request may have reached the upstream (`REQUEST_NOT_SENT` or `REQUEST_MAY_HAVE_BEEN_SENT`), so a client can tell whether retrying a non-idempotent request is safe. A disabled upstream's 503 carries `UPSTREAM_DISABLED`.
 
 - **Rationale**: Consistent, well-defined error codes enable clients to implement correct retry and fallback behavior.
 - **Actors**: `cpt-cf-oagw-actor-app-developer`
@@ -492,6 +511,7 @@ The system **MUST** add less than 10ms overhead at p95 for proxy requests. Plugi
 The system **MUST** maintain 99.9% availability. Circuit breakers **MUST** prevent cascade failures from unhealthy upstreams.
 
 - **Threshold**: 99.9% uptime; circuit breaker trips within 5 failed requests in 30s window
+- **Implementation note**: Upstream circuit breakers trip after `failure_threshold` (default 5) consecutive failures, with no time window, and are kept per replica in memory: each replica trips on the failures it sees. A breaker is shared by every tenant on the upstream and counts only failures the upstream caused (`502`/`503`/`504`, connect, TLS and DNS failures, timeouts it had its full budget for); per-tenant isolation comes from rate limits. Fallback behaviour is planned.
 - **Rationale**: OAGW is a critical path component — if it's down, no outbound API calls succeed.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation for how this is realized
 
@@ -762,7 +782,7 @@ None. All project-default NFRs apply to this gear.
 
 | Risk | Impact | Mitigation |
 |------|--------|------------|
-| Upstream service outage cascading to OAGW callers | High — all consumers of that upstream blocked | Circuit breaker pattern; configurable timeout and fallback behavior |
+| Upstream service outage cascading to OAGW callers | High — all consumers of that upstream blocked | Per-upstream circuit breaker with configurable thresholds and timeout (fail fast with `503` + `Retry-After`); fallback behavior planned |
 | Credential store unavailability | High — proxy requests fail if credentials cannot be retrieved | Cache last-known-good credentials with short TTL; alert on cred_store health |
 | Rate limit state loss on restart | Medium — brief window of unlimited requests | Persist rate limit counters; accept brief burst on cold start |
 | Configuration loss on restart without a database | Medium — upstreams and routes created through the Management API disappear | Configure a database for production deployments; log a warning at startup when running with in-memory storage |

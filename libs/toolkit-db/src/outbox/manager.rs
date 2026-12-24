@@ -3,12 +3,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dashmap::DashMap;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::builder::QueueBuilder;
 use super::core::Outbox;
+#[cfg(feature = "otel")]
+use super::metrics::GaugeSampler;
+use super::metrics::Worker;
 use super::prioritizer::SharedPrioritizer;
+use super::start_latch::StartLatch;
 use super::stats::{StatsListener, StatsRegistry, StatsReporter};
 use super::tables::OutboxTables;
 use super::types::{
@@ -18,9 +22,15 @@ use super::workers::sequencer::{Sequencer, SequencerReport};
 use super::workers::vacuum::{CollectableTraces, VacuumReport, VacuumTask};
 use crate::Db;
 use toolkit_taskward::{
-    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, PanicPolicy, TaskSet,
+    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, ErrorPolicy, PanicPolicy, TaskSet,
     TracingListener, WorkerBuilder, poker,
 };
+
+/// How often the gauges are sampled unless the builder says otherwise.
+const DEFAULT_GAUGE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The shortest gauge interval: a shorter one is raised to it.
+const MIN_GAUGE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Deferred queue declaration — factory, resolved at `start()`.
 pub struct QueueDeclaration {
@@ -48,7 +58,9 @@ struct StartContext<'a> {
     db: &'a Db,
     cancel: &'a CancellationToken,
     task_set: &'a mut toolkit_taskward::TaskSet,
-    start_notify: &'a Arc<Notify>,
+    /// Each worker takes its own subscription, so none can miss its startup
+    /// wake.
+    start: &'a mut StartLatch,
     stats_registry: &'a Option<Arc<std::sync::Mutex<super::stats::StatsRegistry>>>,
 }
 
@@ -122,6 +134,15 @@ pub struct OutboxBuilder {
     vacuum_tuning: Option<WorkerTuning>,
     reconciler_tuning: Option<WorkerTuning>,
     tables: OutboxTables,
+    /// Where the metrics go; the global meter provider when unset.
+    #[cfg(feature = "otel")]
+    meter_provider: Option<Arc<dyn opentelemetry::metrics::MeterProvider + Send + Sync>>,
+    /// How often the gauges are sampled; `None` turns the sampler off.
+    #[cfg_attr(
+        not(feature = "otel"),
+        allow(dead_code, reason = "without metrics there are no gauges to sample")
+    )]
+    gauge_interval: Option<Duration>,
     /// Queues declared on this builder, registered when the outbox starts.
     pub(crate) queue_declarations: Vec<QueueDeclaration>,
 }
@@ -143,6 +164,9 @@ impl OutboxBuilder {
             vacuum_tuning: None,
             reconciler_tuning: None,
             tables: OutboxTables::default(),
+            #[cfg(feature = "otel")]
+            meter_provider: None,
+            gauge_interval: Some(DEFAULT_GAUGE_INTERVAL),
             queue_declarations: Vec::new(),
         }
     }
@@ -279,6 +303,45 @@ impl OutboxBuilder {
         self
     }
 
+    /// Record the outbox's metrics with `provider` (feature `otel`).
+    ///
+    /// By default they go to the global meter provider installed when
+    /// [`start()`](Self::start) runs, under the instrumentation scope
+    /// [`SCOPE`](super::metrics::SCOPE); a gear's telemetry setup installs
+    /// one before its gears start, so a gear needs no call here. A provider
+    /// installed after `start()` is not seen. See the outbox README for the
+    /// metrics. Reuse the same provider `Arc` for all outboxes and restarts:
+    /// its identity owns one shared set of gauge callbacks.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub fn meter_provider(
+        mut self,
+        provider: Arc<dyn opentelemetry::metrics::MeterProvider + Send + Sync>,
+    ) -> Self {
+        self.meter_provider = Some(provider);
+        self
+    }
+
+    /// How often the gauges (pending messages, dead letters, retrying
+    /// partitions and their ages) are sampled. Default: 30s; an interval
+    /// under 1s is raised to 1s.
+    ///
+    /// A sample runs eight bounded, indexed queries per queue, and only when
+    /// a metrics collection has read the gauges since the last sample: with no
+    /// meter provider, or a no-op one, the sampler queries nothing. A sample
+    /// expires after three times the longer of this interval and the observed
+    /// time between sampling passes. The first sample expires after the longer
+    /// of three configured intervals and ten minutes, even if never collected.
+    /// `Duration::ZERO` turns sampling off: no gauge
+    /// queries and no gauge series. Counters and
+    /// histograms are always recorded. Without the `otel` feature there is no
+    /// sampler and this does nothing.
+    #[must_use]
+    pub fn gauge_interval(mut self, d: Duration) -> Self {
+        self.gauge_interval = (!d.is_zero()).then(|| d.max(MIN_GAUGE_INTERVAL));
+        self
+    }
+
     /// Begin building a queue registration.
     pub fn queue(self, name: &str, partitions: Partitions) -> QueueBuilder {
         QueueBuilder::new(self, name.to_owned(), partitions)
@@ -344,7 +407,7 @@ impl OutboxBuilder {
                 .stop_grace(tuning.stop_grace)
                 .pacing(tuning)
                 .notifier(prioritizer.notifier())
-                .notifier(Arc::clone(ctx.start_notify))
+                .notifier(ctx.start.subscribe())
                 .bulkhead(Bulkhead::new(
                     &name,
                     BulkheadConfig {
@@ -357,6 +420,7 @@ impl OutboxBuilder {
                 ))
                 .listener(TracingListener)
                 .on_panic(PanicPolicy::CatchAndRetry);
+            builder = outbox.metrics().listen(builder, Worker::Sequencer);
 
             builder = register_stats(
                 builder,
@@ -402,7 +466,7 @@ impl OutboxBuilder {
                 .stop_grace(tuning.stop_grace)
                 .pacing(tuning)
                 .notifier(poker_notify)
-                .notifier(Arc::clone(ctx.start_notify))
+                .notifier(ctx.start.subscribe())
                 .bulkhead(Bulkhead::new(
                     &name,
                     BulkheadConfig {
@@ -415,7 +479,9 @@ impl OutboxBuilder {
                     },
                 ))
                 .listener(TracingListener)
-                .on_panic(PanicPolicy::CatchAndRetry);
+                .on_panic(PanicPolicy::CatchAndRetry)
+                .on_error(ErrorPolicy::Retry);
+            builder = outbox.metrics().listen_vacuum(builder);
 
             builder = register_stats(
                 builder,
@@ -430,6 +496,18 @@ impl OutboxBuilder {
             let worker = builder.build(vacuum);
             ctx.task_set.spawn(&name, worker.run());
         }
+    }
+
+    /// A failed pass holds the worker back about 100 ms, doubling up to 30 s,
+    /// until a pass succeeds; `ErrorPolicy::Retry` then runs it again.
+    fn retrying_bulkhead(name: &str) -> Bulkhead {
+        Bulkhead::new(
+            name,
+            BulkheadConfig {
+                semaphore: ConcurrencyLimit::Unlimited,
+                backoff: BackoffConfig::default(),
+            },
+        )
     }
 
     /// Spawn the trace sweeper, on its own clock and nudged by the vacuum.
@@ -452,9 +530,12 @@ impl OutboxBuilder {
             .pacing(tuning)
             .notifier(collectable_traces.wakeup())
             .notifier(poker_notify)
-            .notifier(Arc::clone(ctx.start_notify))
+            .notifier(ctx.start.subscribe())
             .listener(TracingListener)
-            .on_panic(PanicPolicy::CatchAndRetry);
+            .bulkhead(Self::retrying_bulkhead(name))
+            .on_panic(PanicPolicy::CatchAndRetry)
+            .on_error(ErrorPolicy::Retry);
+        let builder = outbox.metrics().listen(builder, Worker::TraceSweeper);
         let builder = register_stats(builder, ctx.stats_registry.as_ref(), name, count_payload());
         ctx.task_set.spawn(name, builder.build(sweeper).run());
     }
@@ -480,9 +561,12 @@ impl OutboxBuilder {
             // sleeps on this wakeup when nobody is - a subscription being
             // taken is the only event that gives it a reason to look.
             .notifier(outbox.trace_mailbox().registry().arrivals())
-            .notifier(Arc::clone(ctx.start_notify))
+            .notifier(ctx.start.subscribe())
             .listener(TracingListener)
-            .on_panic(PanicPolicy::CatchAndRetry);
+            .bulkhead(Self::retrying_bulkhead(name))
+            .on_panic(PanicPolicy::CatchAndRetry)
+            .on_error(ErrorPolicy::Retry);
+        let builder = outbox.metrics().listen(builder, Worker::Notifier);
         let builder = register_stats(builder, ctx.stats_registry.as_ref(), name, count_payload());
         ctx.task_set.spawn(name, builder.build(notifier).run());
     }
@@ -509,9 +593,10 @@ impl OutboxBuilder {
             .stop_grace(tuning.stop_grace)
             .pacing(tuning)
             .notifier(poker_notify)
-            .notifier(Arc::clone(ctx.start_notify))
+            .notifier(ctx.start.subscribe())
             .listener(TracingListener)
             .on_panic(PanicPolicy::CatchAndRetry);
+        let builder = outbox.metrics().listen(builder, Worker::RetryReporter);
         let builder = register_stats(builder, ctx.stats_registry.as_ref(), name, count_payload());
         ctx.task_set.spawn(name, builder.build(reporter).run());
     }
@@ -522,22 +607,51 @@ impl OutboxBuilder {
         outbox: &Arc<Outbox>,
         prioritizer: &Arc<SharedPrioritizer>,
         tuning: &WorkerTuning,
-    ) {
+    ) -> watch::Receiver<u64> {
+        let (passes, pass_count) = watch::channel(0);
         let reconciler = super::workers::reconciler::ColdReconciler {
             outbox: Arc::clone(outbox),
             db: ctx.db.clone(),
             prioritizer: Arc::clone(prioritizer),
+            passes,
         };
         let name = "cold-reconciler";
         let (poker_notify, _poker_handle) = poker(tuning.idle_interval, ctx.cancel.clone());
-        let worker = WorkerBuilder::new(name, ctx.cancel.clone())
+        let builder = WorkerBuilder::new(name, ctx.cancel.clone())
             .stop_grace(tuning.stop_grace)
             .pacing(tuning)
             .notifier(poker_notify)
-            .notifier(Arc::clone(ctx.start_notify))
+            .notifier(ctx.start.subscribe())
             .listener(TracingListener)
-            .on_panic(PanicPolicy::CatchAndRetry)
+            .on_panic(PanicPolicy::CatchAndRetry);
+        let worker = outbox
+            .metrics()
+            .listen(builder, Worker::Reconciler)
             .build(reconciler);
+        ctx.task_set.spawn(name, worker.run());
+        pass_count
+    }
+
+    /// Spawn the gauge sampler: it wakes when the outbox starts, then every
+    /// `interval` after a first delay of up to a tenth of it, and samples when
+    /// a collection has read the gauges since its last sample.
+    ///
+    /// Not behind a maintenance permit: a backlog that keeps the sequencers
+    /// busy is when the gauges matter, so they must not wait for one. A sample
+    /// holds one pooled connection for its few queries.
+    #[cfg(feature = "otel")]
+    fn spawn_gauge_sampler(ctx: &mut StartContext<'_>, outbox: &Arc<Outbox>, interval: Duration) {
+        let sampler = GaugeSampler::new(Arc::clone(outbox), ctx.db.clone(), interval);
+        let name = "gauge-sampler";
+        let builder = WorkerBuilder::new(name, ctx.cancel.clone())
+            .notifier(GaugeSampler::poker(interval, ctx.cancel.clone()))
+            .notifier(ctx.start.subscribe())
+            .listener(TracingListener)
+            .on_panic(PanicPolicy::CatchAndRetry);
+        let worker = outbox
+            .metrics()
+            .listen(builder, Worker::Sampler)
+            .build(sampler);
         ctx.task_set.spawn(name, worker.run());
     }
 
@@ -596,10 +710,16 @@ impl OutboxBuilder {
             },
         };
         let backend = self.db.sea_internal().get_database_backend();
+        #[cfg(feature = "otel")]
+        let outbox = Arc::new(match self.meter_provider.take() {
+            Some(provider) => Outbox::new_with_provider(config, backend, &provider),
+            None => Outbox::new_with_backend(config, backend),
+        });
+        #[cfg(not(feature = "otel"))]
         let outbox = Arc::new(Outbox::new_with_backend(config, backend));
         let cancel = CancellationToken::new();
         let mut task_set = TaskSet::new(cancel.clone());
-        let start_notify = Arc::new(Notify::new());
+        let mut start_latch = StartLatch::default();
         let partition_notify: DashMap<i64, Arc<Notify>> = DashMap::new();
 
         // Global processor semaphore — caps total concurrent partition processors
@@ -631,7 +751,7 @@ impl OutboxBuilder {
                     cancel: cancel.clone(),
                     partition_notify: notify,
                     processor_sem: Arc::clone(&processor_sem),
-                    start_notify: Arc::clone(&start_notify),
+                    start_notify: start_latch.subscribe(),
                     outbox: Arc::clone(&outbox),
                     stats_registry: stats_registry_shared.clone(),
                     tuning: tuning.processor.clone(),
@@ -670,7 +790,7 @@ impl OutboxBuilder {
             db: &self.db,
             cancel: &cancel,
             task_set: &mut task_set,
-            start_notify: &start_notify,
+            start: &mut start_latch,
             stats_registry: &stats_registry_shared,
         };
 
@@ -687,7 +807,8 @@ impl OutboxBuilder {
         );
 
         // 8. Spawn cold reconciler
-        Self::spawn_cold_reconciler(&mut ctx, &outbox, &shared_prioritizer, &tuning.reconciler);
+        let reconciled =
+            Self::spawn_cold_reconciler(&mut ctx, &outbox, &shared_prioritizer, &tuning.reconciler);
 
         // 8b. Collect completion mail this instance owns
         Self::spawn_notifier(&mut ctx, &outbox, &tuning.notifier);
@@ -720,12 +841,20 @@ impl OutboxBuilder {
             Self::spawn_stats_reporter(&mut ctx, stats_registry_shared.clone(), interval);
         }
 
-        // 11. Signal all workers to start
-        start_notify.notify_waiters();
+        // 10b. Spawn the gauge sampler (if enabled)
+        #[cfg(feature = "otel")]
+        if let Some(interval) = self.gauge_interval {
+            Self::spawn_gauge_sampler(&mut ctx, &outbox, interval);
+        }
+
+        // 11. Give every worker its startup wake. A worker that the runtime
+        //     has not polled yet keeps its permit and starts when it is polled.
+        start_latch.open();
 
         Ok(OutboxHandle {
             outbox,
             tasks: Some(task_set),
+            reconciled,
         })
     }
 }
@@ -745,13 +874,41 @@ impl OutboxBuilder {
 pub struct OutboxHandle {
     outbox: Arc<Outbox>,
     tasks: Option<TaskSet>,
+    /// How many passes the cold reconciler has finished.
+    reconciled: watch::Receiver<u64>,
 }
 
 impl OutboxHandle {
+    #[cfg(all(
+        test,
+        feature = "otel",
+        any(
+            feature = "sqlite",
+            all(feature = "integration", any(feature = "pg", feature = "mysql"))
+        )
+    ))]
+    pub(super) fn task_count(&self) -> usize {
+        self.tasks.as_ref().map_or(0, TaskSet::len)
+    }
+
     /// Returns the outbox for enqueue operations.
     #[must_use]
     pub fn outbox(&self) -> &Arc<Outbox> {
         &self.outbox
+    }
+
+    /// Waits until the cold reconciler has finished the pass the start gives it.
+    ///
+    /// After that pass a row that no wake was sent for moves only when the
+    /// reconciler's idle period (a minute by default) runs out. A test that
+    /// asserts such a row stays put waits for this first, instead of sleeping
+    /// for a time it hopes is long enough. Returns at once if the workers have
+    /// stopped.
+    pub async fn first_reconcile_pass(&self) {
+        let mut reconciled = self.reconciled.clone();
+        // Either outcome ends the wait: `Ok` is the pass, an error means the
+        // reconciler is gone and no pass will come.
+        drop(reconciled.wait_for(|passes| *passes > 0).await);
     }
 
     /// Cancel background tasks and join all handles. Consumes self.

@@ -397,7 +397,7 @@ The following sections keep the runtime procedures of these namespaces — their
                 INSERT bss_rating__child_window wk1|fact|w.start|agg_key(m)
                   (provisional) ON CONFLICT DO NOTHING
                 bump input_generation of the child and of its window group;
-                wake += Outbox.enqueue(rating.child_work, child_id)   -- same tx; fired after COMMIT
+                wake += Outbox.enqueue(rating.child_work, child_id)   -- same tx; in a toolkit transaction the commit fires the wake
     unknown → counters only; rating_usage_without_fact gauge; fact recovery (DESIGN Flow C step 6)
               (no child until the fact arrives, [14 §4.2](../DESIGN.md#contract-14-4-2))
   ```

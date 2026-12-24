@@ -3,13 +3,17 @@
 //! Resource Group SDK
 //!
 //! This crate provides the public API for the `resource-group` gear:
-//! - `ResourceGroupClient` / `ResourceGroupReadHierarchy` /
-//!   `ResourceGroupTypeBootstrap` traits (boundary returns
-//!   [`toolkit_canonical_errors::CanonicalError`] per [ADR 0005][adr]).
-//!   `ResourceGroupTypeBootstrap` is a narrow, un-gated surface for
-//!   deployment-time type-registry bootstrap from another gear's `init` —
-//!   see its own doc comment for why it bypasses `PolicyEnforcer`.
-//! - Model types for GTS types, groups, memberships
+//! - [`ResourceGroupApi`] (tenant plane, formerly `ResourceGroupClient`, still
+//!   available under that name) and [`PlatformResourceGroupReadApi`] (platform
+//!   plane, formerly `ResourceGroupReadHierarchy`) contracts; the boundary
+//!   returns [`toolkit_canonical_errors::CanonicalError`] per [ADR 0005][adr].
+//! - Their REST projections ([`rest`]): generated clients behind the
+//!   `rest-client` feature, generated route registration behind `rest-server`.
+//! - [`ResourceGroupTenantOwnership`] and [`ResourceGroupTenantCleanup`]:
+//!   in-process traits for tenant-lifecycle callers.
+//! - The RG base type `gts.cf.core.rg.group.v2~` and its placement traits
+//!   ([`gts`]); RG type definitions live only in the types registry.
+//! - Model types for groups and memberships
 //! - [`ResourceGroupError`] — opt-in `From<CanonicalError>` projection
 //!   (see [`error`]) plus its co-located wire vocabulary ([`field`],
 //!   [`precondition`], [`reason`], [`gts`])
@@ -20,26 +24,44 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+toolkit_gts::declare_gts_inventory!();
+
 pub mod api;
 pub mod error;
 pub mod field;
 pub mod gts;
+pub mod membership_guard;
 pub mod models;
 pub mod precondition;
 pub mod reason;
+pub mod rest;
 
 // OData filter field definitions (feature-gated)
 #[cfg(feature = "odata")]
 pub mod odata;
 
 // Re-export main types at crate root for convenience
-pub use api::{ResourceGroupClient, ResourceGroupReadHierarchy, ResourceGroupTypeBootstrap};
+pub use api::{
+    PlatformResourceGroupReadApi, ResourceGroupApi, ResourceGroupClient,
+    ResourceGroupTenantCleanup, ResourceGroupTenantOwnership, platform_resource_group_read_api_ir,
+    resource_group_api_ir,
+};
 pub use error::ResourceGroupError;
 pub use gts::{
-    GROUP_MEMBERSHIP_RESOURCE_TYPE, GROUP_RESOURCE_TYPE, TENANT_RG_TYPE_PATH, TYPE_RESOURCE_TYPE,
+    GROUP_MEMBERSHIP_TYPE_ID, GROUP_TYPE_ID, MembershipGuardSpecV1, TENANT_GROUP_TYPE_ID,
 };
+pub use membership_guard::{MembershipChange, MembershipGuardError, MembershipGuardV1};
 pub use models::{
-    CreateGroupRequest, CreateTypeRequest, GroupHierarchy, GroupHierarchyWithDepth, GtsTypePath,
-    ResourceGroup, ResourceGroupMembership, ResourceGroupType, ResourceGroupWithDepth,
-    UpdateGroupRequest, UpdateTypeRequest,
+    CreateGroupRequest, GroupHierarchy, GroupHierarchyWithDepth, GtsTypePath,
+    MAX_MEMBERSHIP_RESOURCE_ID_BYTES, ResourceGroup, ResourceGroupMembership,
+    ResourceGroupWithDepth, UpdateGroupRequest,
+};
+pub use rest::{
+    PlatformResourceGroupReadApiRest, ResourceGroupApiRest,
+    platform_resource_group_read_api_rest_http_binding, resource_group_api_rest_http_binding,
+};
+#[cfg(feature = "rest-client")]
+pub use rest::{
+    PlatformResourceGroupReadApiRestClient, PlatformResourceGroupReadApiRestResolvingClient,
+    ResourceGroupApiRestClient, ResourceGroupApiRestResolvingClient,
 };

@@ -1,4 +1,5 @@
-//! Books, entries, prices, approvals, plans, dimension keys and settings REST doors.
+//! Books, entries, prices, approvals, plans and dimension keys REST doors, and the temporary read
+//! of the tenant settings.
 mod approvals;
 mod book_list;
 mod books;
@@ -29,10 +30,12 @@ use caps::Capped;
 use dto::{
     PriceBookCreate, PriceBookDto, PriceBookExport, PriceBookPatch, PricingCurrencyTable,
     PricingDimensionKeyPatch, PricingDimensionRegistry, PricingDimensions, PricingPriceBookReadDto,
-    PricingSettingsDto, PricingSettingsPut,
+    PricingSettingsDto,
 };
 use std::sync::Arc;
-use support::{authz_failure, etag, header, require_authenticated, response, transaction};
+use support::{
+    authz_failure, etag, header, require_authenticated, response, transaction, transaction_read,
+};
 
 /// The approve and submit grants behind `caller_can_approve` (D-471). The two PDP questions are
 /// independent, so they are asked together: a unit list or card waits for one PDP round trip,
@@ -76,19 +79,26 @@ pub struct AuthoringState {
     /// The names of the actors a read shows (D-519), through Account Management when the hub
     /// holds it.
     actor_names: bss_rest::actor_names::ActorNames,
-    /// The currencies a book and the settings may name, with their scales: the ISO 4217 table
+    /// The currencies a book may name, with their scales: the ISO 4217 table
     /// unless the deployment adds non-ISO codes.
     currency_scales: Arc<crate::domain::currency::CurrencyScales>,
+    /// Where the tenant settings every pricing decision reads come from (D-557).
+    tenant_settings: Arc<dyn crate::domain::tenant_settings::TenantSettingsSource>,
     pipeline: tokio::sync::Mutex<Option<Pipeline>>,
 }
 /// The running outbox processor: the broker SDK's producer, or the holding one.
 enum Pipeline {
-    Broker(Box<event_broker_sdk::ProducerOutboxHandle>),
+    Broker(Box<event_broker_sdk::OutboxProducerHandle>),
     Interim(toolkit_db::outbox::OutboxHandle),
 }
 impl AuthoringState {
+    /// The day the plan reads are evaluated on: the date of this state's clock, the one the REST
+    /// list reads `selling` and the revision in effect on.
+    pub(crate) fn today(&self) -> time::Date {
+        self.clock.now().date()
+    }
     /// Attach the durable event queue to the runtime database. With an `EventBrokerApi` in
-    /// the hub its processor is the broker SDK's `DbProducer`; without one it holds every
+    /// the hub its processor is the broker SDK's `OutboxSetup` producer; without one it holds every
     /// envelope and reports nothing delivered.
     /// # Errors
     /// Fails initialization if a present broker refuses the producer or the queue cannot start.
@@ -130,6 +140,9 @@ impl AuthoringState {
             )
         };
         let actor_names = bss_rest::actor_names::ActorNames::from_hub(hub.clone(), &SYSTEM_ACTORS);
+        let tenant_settings = Arc::new(crate::infra::tenant_settings::SettingsServiceSource::new(
+            hub.clone(),
+        ));
         Ok(Self {
             db,
             hub,
@@ -137,6 +150,7 @@ impl AuthoringState {
             clock: Arc::new(crate::infra::reference_work::WallClock),
             actor_names,
             currency_scales: Arc::default(),
+            tenant_settings,
             pipeline: tokio::sync::Mutex::new(Some(pipeline)),
         })
     }
@@ -166,10 +180,48 @@ impl AuthoringState {
             ..self
         }
     }
+    /// The effective pricing settings of `tenant`, read from the Settings Service now. Never
+    /// called inside a database transaction: the Settings Service's reader cannot answer there.
+    /// # Errors
+    /// 503 `SETTINGS_UNAVAILABLE` when they cannot be told for certain; the cause reaches the log.
+    pub async fn tenant_settings(
+        &self,
+        tenant: Uuid,
+    ) -> Result<crate::domain::tenant_settings::TenantSettings, CanonicalError> {
+        self.read_tenant_settings(tenant)
+            .await
+            .map_err(|error| support::settings_unavailable(tenant, &error))
+    }
+    /// [`Self::tenant_settings`] with the failure kept as it is, for a door that refuses for
+    /// other reasons first and reports this one only where it needs the settings.
+    async fn read_tenant_settings(
+        &self,
+        tenant: Uuid,
+    ) -> Result<
+        crate::domain::tenant_settings::TenantSettings,
+        crate::domain::tenant_settings::SettingsUnavailable,
+    > {
+        self.tenant_settings.effective(tenant).await
+    }
     /// The currencies this gear prices in, and the scale of each.
     #[must_use]
     pub fn currency_scales(&self) -> &crate::domain::currency::CurrencyScales {
         &self.currency_scales
+    }
+    /// Waits until the outbox's cold reconciler has finished the pass the start gives it. A test
+    /// that asserts a row nobody woke for stays put waits for this first.
+    ///
+    /// Test scaffolding, compiled only with `test-support`: kept out of coverage, since the
+    /// suites start the broker pipeline only and the other arms would read as untested product
+    /// code.
+    #[cfg(feature = "test-support")]
+    #[cfg_attr(coverage_nightly, coverage(off))]
+    pub async fn first_reconcile_pass(&self) {
+        match &*self.pipeline.lock().await {
+            Some(Pipeline::Broker(handle)) => handle.first_reconcile_pass().await,
+            Some(Pipeline::Interim(handle)) => handle.first_reconcile_pass().await,
+            None => {}
+        }
     }
     pub(crate) async fn stop(&self) {
         match self.pipeline.lock().await.take() {
@@ -205,11 +257,15 @@ pub fn router(state: Arc<AuthoringState>, openapi: &dyn OpenApiRegistry) -> Rout
              Idempotency-Key replays the first answer. The currency must be one the currency \
              table resolves: an ISO 4217 code with a scale, or a non-ISO code the deployment's \
              currency_scales adds (D-529); else 400 BOOK_CURRENCY_INVALID. It must also be one \
-             the tenant settings offer, when they offer any (D-438). The code is at most 64 \
+             the tenant offers, when it offers any: the Settings Service setting \
+             offered_currencies, whose empty list offers every currency (D-438, D-557). The list is \
+             read once, before the book's transaction. The code is at most 64 \
              characters and the name 200 (D-457). Refusals: 400 BOOK_CODE_REQUIRED, BOOK_NAME_REQUIRED, \
              BOOK_CURRENCY_INVALID, BOOK_VALIDITY_INVALID, BOOK_DESCRIPTION_TOO_LONG, or \
              FIELD_TOO_LONG on a code or a name over its cap; 409 CURRENCY_NOT_OFFERED, \
-             BOOK_CODE_TAKEN or IDEMPOTENCY_CONFLICT.",
+             BOOK_CODE_TAKEN or IDEMPOTENCY_CONFLICT; 503 SETTINGS_UNAVAILABLE when the tenant \
+             pricing settings cannot be read (the offered currencies are read with the others, \
+             in one read), judged after a replay and the 400s, and no book is created.",
         )
         .tag("Pricing")
         .authenticated()
@@ -309,56 +365,24 @@ pub fn router(state: Arc<AuthoringState>, openapi: &dyn OpenApiRegistry) -> Rout
         .register(router, openapi);
     let router = OperationBuilder::get("/bss-pricing/v1/settings")
         .operation_id("bss_pricing.get_settings")
-        .summary("Read the tenant settings")
+        .summary("Read the tenant settings (temporary)")
         .description(
-            "Returns the tenant's billing defaults (timing, GL code, tax category), \
-             invoice-line templates by SKU type and the currencies a new book may take (empty: \
-             any), with who wrote them last and when, and its version as the ETag; the defaults \
-             apply, with no writer, until the settings are first written. An If-None-Match that \
-             matches that ETag by weak comparison is 304 with an empty body and the same ETag; \
-             both answers carry Cache-Control private, no-cache (D-518).",
+            "Temporary, read-only: it is removed when the console reads the Settings Service \
+             itself, so a new client reads the settings there (D-573). Returns the tenant's \
+             billing defaults (timing, GL code, tax category), invoice-line templates by SKU type \
+             and the currencies a new book may take (empty: any), as the Settings Service answers \
+             them now; a setting nobody set answers its declared default. The caller needs config \
+             read here and no grant in the Settings Service. version is always 0, and updated_at, \
+             updated_by and updated_by_name are always null: who changed a setting, and when, is \
+             in the Settings Service. There is no write here: a setting is changed through the \
+             Settings Service (D-558). Refusals: 403 without config read; 503 \
+             SETTINGS_UNAVAILABLE when the settings cannot be read.",
         )
         .tag("Pricing")
         .authenticated()
         .no_license_required()
-        .param(support::if_none_match_version())
         .handler(get_settings)
         .json_response_with_schema::<PricingSettingsDto>(openapi, StatusCode::OK, "Response")
-        .response_header(etag())
-        .response_header(support::revalidate_header())
-        .no_content_response(
-            StatusCode::NOT_MODIFIED,
-            "The If-None-Match tag matches the settings version",
-        )
-        .response_header(etag())
-        .response_header(support::revalidate_header())
-        .standard_errors(openapi)
-        .error_503(openapi)
-        .register(router, openapi);
-    let router = OperationBuilder::put("/bss-pricing/v1/settings")
-        .operation_id("bss_pricing.put_settings")
-        .summary("Write the tenant settings")
-        .description(
-            "Replaces the tenant settings at the version the caller read (If-Match), currencies \
-             included (required; [] offers any currency, D-438), and records the caller and the \
-             time. Each offered currency is one the currency table resolves, listed once; else 400 \
-             CURRENCY_INVALID naming the code and the reason (D-529), or with a fixed message that \
-             does not repeat a value that is not three uppercase letters. A GL code or a tax \
-             category other than the stored one is at most 64 characters, and a line template \
-             other than the one stored for its SKU type 2000; a stored text sent back unchanged \
-             passes whatever its length (D-457). Refusals: 400 TIMING_INVALID, SKU_TYPE_INVALID, \
-             CURRENCY_INVALID, an invalid line template (LINE_TEMPLATE_EMPTY, \
-             LINE_TEMPLATE_INVALID), or FIELD_TOO_LONG on a changed default_gl, \
-             default_tax_category or invoice_line_templates over its cap; 409 STALE_REVISION.",
-        )
-        .tag("Pricing")
-        .authenticated()
-        .no_license_required()
-        .json_request::<PricingSettingsPut>(openapi, "Request")
-        .param(header("If-Match"))
-        .handler(put_settings)
-        .json_response_with_schema::<PricingSettingsDto>(openapi, StatusCode::OK, "Response")
-        .response_header(etag())
         .standard_errors(openapi)
         .error_503(openapi)
         .register(router, openapi);
@@ -369,9 +393,10 @@ pub fn router(state: Arc<AuthoringState>, openapi: &dyn OpenApiRegistry) -> Rout
             "Returns every currency a price book can use, with the number of decimal places a \
              new price in that currency uses: the active ISO 4217 codes, and the codes the \
              deployment's currency_scales config adds (iso false). The list is sorted by code and \
-             is the same for every tenant; the settings' currencies limit only which currency a \
-             new book can use (D-438, D-529, D-537). A saved price keeps the scale it was saved \
-             with (D-531). A caller without config read gets 403.",
+             is the same for every tenant; the tenant's offered_currencies setting limits only \
+             which currency a new book can use (D-438, D-529, D-537, D-557). A saved price keeps the scale it was saved \
+             with (D-531). Any authenticated caller reads the table: it holds no tenant data, so no \
+             permission is asked.",
         )
         .tag("Pricing")
         .authenticated()
@@ -457,7 +482,8 @@ pub fn router(state: Arc<AuthoringState>, openapi: &dyn OpenApiRegistry) -> Rout
              `actual_quantity_full_thresholds` (D-513). An unknown value is still refused. \
              Refusals: \
              400 MISSING_RATING_POLICY, UNEXPECTED_RATING_POLICY, METER_POLICY_MISMATCH, \
-             MODEL_INVALID, MODEL_KIND_CHARGEKIND_MISMATCH \
+             MODEL_INVALID, MODEL_KIND_CHARGEKIND_MISMATCH and MODEL_NEEDS_SKU_UNIT, which is \
+             per_unit on a recurring or one-time SKU without a unit (D-565) \
              (judged at the door and again after the reservation), ENTRY_PERIOD_INVALID, \
              DIM_NOT_DECLARED, or FIELD_TOO_LONG on an override over its cap; 409 ENTRY_KEY_TAKEN \
              (the SKU, charge kind, normalized period, model and policy digest are taken in the book), SKU_DRAFT, \
@@ -809,7 +835,8 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              receipt's revision says when it was submitted and approved (D-461) and, while it is \
              pending, its vote progress (D-462). Refusals: 400 NOTE_TOO_LONG for a note over 2000 \
              characters, judged before anything is read, and BODY_UNEXPECTED for any other key; \
-             400 REVISION_CHECKS_RED with the red checks; 409 REVISION_NOT_DRAFT or \
+             400 REVISION_CHECKS_RED with the red checks, ITEM_SKU_UNIT_MISSING (D-565) among \
+             them; 409 REVISION_NOT_DRAFT or \
              ROW_LOCKED_PENDING; 503 REGISTRY_UNAVAILABLE when Products cannot answer the checks' \
              SKU reads.",
         )
@@ -1393,7 +1420,7 @@ async fn list_publish_changes(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let scope = scope.clone();
         Box::pin(async move { approvals::publish_list(tx, &scope, tenant, id).await })
     })
@@ -1489,9 +1516,10 @@ async fn list_approval_units(
         impact: query.impact.unwrap_or(true),
         approve_scope,
         submit_scope,
+        backend: state.db.db().backend(),
     };
     let caller = ctx.clone();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx, request) = (scope.clone(), caller.clone(), request.clone());
         Box::pin(async move { approvals::read_unit_page(tx, &scope, &ctx, &request).await })
     })
@@ -1523,6 +1551,7 @@ fn unit_narrowing(
         state,
         kind,
         ref_id: reference,
+        text: None,
     })
 }
 /// The one field the unit list's `$orderby` takes (D-470): `submitted_at`, ascending or descending.
@@ -1666,7 +1695,14 @@ async fn count_approval_units(
     // doors' serializable transaction, whose read locks over the scanned units would push
     // concurrent submits and votes into serialization failures (the phase 9 review's R32).
     let conn = state.db.conn().map_err(support::DoorError::from)?;
-    Ok(approvals::count_units(&conn, &scope, ctx.subject_tenant_id(), &filter).await?)
+    Ok(approvals::count_units(
+        &conn,
+        state.db.db().backend(),
+        &scope,
+        ctx.subject_tenant_id(),
+        &filter,
+    )
+    .await?)
 }
 async fn get_approval_unit(
     Extension(state): Extension<Arc<AuthoringState>>,
@@ -1694,7 +1730,7 @@ async fn get_approval_unit(
         approval_flag_scopes(&enforcer, &ctx),
     )?;
     let caller = ctx.clone();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), caller.clone());
         let (approve_scope, submit_scope) = (approve_scope.clone(), submit_scope.clone());
         Box::pin(async move {
@@ -1856,7 +1892,7 @@ async fn get_effective_policy(
         .await
         .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    transaction(&state.db.db(), move |tx| {
+    transaction_read(&state.db.db(), move |tx| {
         Box::pin(async move { approvals::effective_quorum(tx, tenant, kind).await })
     })
     .await
@@ -1877,7 +1913,7 @@ async fn get_approval_policy(
     )
     .await
     .map_err(authz_failure)?;
-    transaction(&state.db.db(), move |tx| {
+    transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), ctx.clone());
         Box::pin(async move { approvals::get_policy(tx, &scope, ctx.subject_tenant_id()).await })
     })
@@ -2070,6 +2106,7 @@ async fn create_price(
         digest,
         input,
         state.currency_scales.clone(),
+        state.clock.clone(),
     )
     .await
 }
@@ -2106,6 +2143,7 @@ async fn patch_price(
         version,
         input,
         state.currency_scales.clone(),
+        state.clock.clone(),
     )
     .await
 }
@@ -2162,12 +2200,32 @@ async fn create_book(
     let body: PriceBookCreate = preconditions::parse_body(&body)?;
     body.caps()?;
     let scales = Arc::clone(&state.currency_scales);
+    // D-557: read before the transaction, which the Settings Service's reader cannot answer in.
+    // A failed read is carried in: the door refuses with it only where it needs the list, after
+    // a replay and the body's own refusals.
+    let offered = Arc::new(
+        state
+            .read_tenant_settings(ctx.subject_tenant_id())
+            .await
+            .map(|settings| settings.offered_currencies),
+    );
     transaction(&state.db.db(), move |tx| {
         let (scope, ctx, body) = (scope.clone(), ctx.clone(), body.clone());
         let (key, digest) = (key.clone(), digest.clone());
-        let scales = Arc::clone(&scales);
+        let (scales, offered) = (Arc::clone(&scales), Arc::clone(&offered));
         Box::pin(async move {
-            books::create(tx, &scope, &ctx, correlation, &key, &digest, body, &scales).await
+            books::create(
+                tx,
+                &scope,
+                &ctx,
+                correlation,
+                &key,
+                &digest,
+                body,
+                &scales,
+                &offered,
+            )
+            .await
         })
     })
     .await
@@ -2192,7 +2250,7 @@ async fn get_book(
     let backend = state.db.db().backend();
     let today = time::OffsetDateTime::now_utc().date();
     let tx_ctx = ctx.clone();
-    let read = transaction(&state.db.db(), move |tx| {
+    let read = transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), tx_ctx.clone());
         Box::pin(async move {
             let tenant = ctx.subject_tenant_id();
@@ -2478,7 +2536,7 @@ async fn unarchive_book(
     let tenant = ctx.subject_tenant_id();
     // The unarchive has committed: a failed read of the entries still released does not make it an
     // error. The answer says it does not know them (null) rather than invent a list.
-    let released_entries = match transaction(&state.db.db(), move |tx| {
+    let released_entries = match transaction_read(&state.db.db(), move |tx| {
         Box::pin(async move { books::released_entries(tx, tenant, id).await })
     })
     .await
@@ -2519,98 +2577,46 @@ async fn export_book(
     .await
     .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let scope = scope.clone();
         Box::pin(async move { books::export(tx, &scope, tenant, id).await })
     })
     .await?;
     names::named(&state, &ctx, body, None).await
 }
+/// D-573: temporary, until the console reads the Settings Service itself. No `ETag`: the settings
+/// have no common version, and a constant tag would confirm a stale copy for ever.
 async fn get_settings(
     Extension(state): Extension<Arc<AuthoringState>>,
     Extension(enforcer): Extension<PolicyEnforcer>,
     ctx: Option<Extension<SecurityContext>>,
-    headers: HeaderMap,
 ) -> Result<Response, CanonicalError> {
     let ctx = require_authenticated(ctx)?;
-    let scope = authz::access_scope(
-        &enforcer,
-        &ctx,
-        &resource_types::CONFIG,
-        actions::READ,
-        None,
-        None,
-    )
-    .await
-    .map_err(authz_failure)?;
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction(&state.db.db(), move |tx| {
-        let scope = scope.clone();
-        Box::pin(async move {
-            let body = configuration::settings(tx, &scope, tenant).await?;
-            let version = preconditions::RowVersion::from_stored(body.version)
-                .map_err(CanonicalError::from)?
-                .get();
-            Ok((body, version))
-        })
-    })
-    .await?;
-    // D-519: the writer's name, after the transaction.
-    let answer = names::named(&state, &ctx, body, Some(version)).await?;
-    // D-518: the strong version tag stays; a matching If-None-Match is 304.
-    Ok(support::revalidate_version(&headers, answer))
-}
-async fn put_settings(
-    Extension(state): Extension<Arc<AuthoringState>>,
-    Extension(enforcer): Extension<PolicyEnforcer>,
-    ctx: Option<Extension<SecurityContext>>,
-    corr: Option<Extension<correlation::CorrelationId>>,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Result<Response, CanonicalError> {
-    let ctx = require_authenticated(ctx)?;
-    let scope = authz::access_scope(
-        &enforcer,
-        &ctx,
-        &resource_types::CONFIG,
-        actions::SETTINGS,
-        Some(OwnerTenant(ctx.subject_tenant_id())),
-        None,
-    )
-    .await
-    .map_err(authz_failure)?;
-    let correlation = correlation::require_correlation(corr)?;
-    let version = preconditions::if_match(&headers)?.get();
-    // D-457: the caps are judged against the stored settings (`configuration::put_settings`).
-    let body: PricingSettingsPut = preconditions::parse_body(&body)?;
-    let scales = Arc::clone(&state.currency_scales);
-    transaction(&state.db.db(), move |tx| {
-        let (scope, ctx, body) = (scope.clone(), ctx.clone(), body.clone());
-        let scales = Arc::clone(&scales);
-        Box::pin(async move {
-            configuration::put_settings(tx, &scope, &ctx, correlation, version, body, &scales).await
-        })
-    })
-    .await
-}
-async fn list_currencies(
-    Extension(state): Extension<Arc<AuthoringState>>,
-    Extension(enforcer): Extension<PolicyEnforcer>,
-    ctx: Option<Extension<SecurityContext>>,
-) -> Result<Response, CanonicalError> {
-    let ctx = require_authenticated(ctx)?;
-    // D-537: the table belongs to the deployment, not to a tenant, so only the permission is
-    // checked.
+    // The values are read as pricing's system actor, which could read any tenant's, and no storage
+    // read narrows by the caller's scope: the scope itself must hold the caller's tenant.
     authz::access_scope(
         &enforcer,
         &ctx,
         &resource_types::CONFIG,
         actions::READ,
-        None,
+        Some(OwnerTenant(tenant)),
         None,
     )
     .await
     .map_err(authz_failure)?;
+    let settings = state.tenant_settings(tenant).await?;
+    let body = configuration::settings_answer(settings).map_err(support::DoorError::from)?;
+    response(StatusCode::OK, &body, None)
+}
+async fn list_currencies(
+    Extension(state): Extension<Arc<AuthoringState>>,
+    ctx: Option<Extension<SecurityContext>>,
+) -> Result<Response, CanonicalError> {
+    // D-537: the table belongs to the deployment and holds no tenant data (the ISO 4217 codes
+    // and the deployment's config), so an authenticated caller reads it without a permission:
+    // the PDP is not asked, and a price author without config read still learns a scale.
+    require_authenticated(ctx)?;
     let items = state.currency_scales.known().iter().map(Into::into);
     let body = PricingCurrencyTable {
         items: items.collect(),
@@ -2633,7 +2639,7 @@ async fn get_dimensions(
     )
     .await
     .map_err(authz_failure)?;
-    transaction(&state.db.db(), move |tx| {
+    transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), ctx.clone());
         Box::pin(async move {
             let tenant = ctx.subject_tenant_id();
@@ -2729,7 +2735,7 @@ async fn list_sku_entries(
     let books = money_scope(&enforcer, &ctx).await?;
     let today = time::OffsetDateTime::now_utc().date();
     let tenant = ctx.subject_tenant_id();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let (scope, books, query) = (scope.clone(), books.clone(), query.clone());
         Box::pin(async move {
             match &query {
@@ -2805,7 +2811,7 @@ async fn get_entry(
     let books = money_scope(&enforcer, &ctx).await?;
     let today = time::OffsetDateTime::now_utc().date();
     let tenant = ctx.subject_tenant_id();
-    let (body, version) = transaction(&state.db.db(), move |tx| {
+    let (body, version) = transaction_read(&state.db.db(), move |tx| {
         let (scope, books) = (scope.clone(), books.clone());
         Box::pin(async move {
             let m = price_book_entries::find(tx, &scope, tenant, id).await?;
@@ -2897,7 +2903,7 @@ async fn list_entry_prices(
     let wanted = wanted_statuses(&uri)?;
     let today = time::OffsetDateTime::now_utc().date();
     let tenant = ctx.subject_tenant_id();
-    let body = transaction(&state.db.db(), move |tx| {
+    let body = transaction_read(&state.db.db(), move |tx| {
         let (scope, books, wanted) = (scope.clone(), books.clone(), wanted.clone());
         Box::pin(async move {
             price_book_entries::prices(
@@ -3001,7 +3007,7 @@ async fn list_reference_ops(
     if !(1..=1000).contains(&limit) {
         return Err(support::invalid("limit", "LIMIT_INVALID"));
     }
-    transaction(&state.db.db(), move |tx| {
+    transaction_read(&state.db.db(), move |tx| {
         let (scope, ctx) = (scope.clone(), ctx.clone());
         Box::pin(async move {
             let mut items = crate::infra::storage::repo::reference_op_repo::page(

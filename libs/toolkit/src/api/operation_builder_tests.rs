@@ -884,3 +884,336 @@ fn an_enum_query_param_carries_its_values_and_leaves_the_others_alone() {
     assert_eq!(cursor.param_type, "string");
     assert!(cursor.enum_values.is_empty());
 }
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum ServedOpsField {
+    Label,
+    Code,
+    Amount,
+}
+
+impl toolkit_odata::filter::FilterField for ServedOpsField {
+    const FIELDS: &'static [Self] = &[Self::Label, Self::Code, Self::Amount];
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Label => "label",
+            Self::Code => "code",
+            Self::Amount => "amount",
+        }
+    }
+
+    fn kind(&self) -> toolkit_odata::filter::FieldKind {
+        match self {
+            Self::Label | Self::Code => toolkit_odata::filter::FieldKind::String,
+            Self::Amount => toolkit_odata::filter::FieldKind::I64,
+        }
+    }
+
+    fn published_ops(&self) -> Option<&'static [toolkit_odata::filter::FilterOp]> {
+        use toolkit_odata::filter::FilterOp;
+
+        match self {
+            Self::Code => Some(&[FilterOp::In, FilterOp::Eq]),
+            Self::Label | Self::Amount => None,
+        }
+    }
+}
+
+fn split_ops(joined: &str) -> Vec<String> {
+    joined.split('|').map(ToOwned::to_owned).collect()
+}
+
+#[test]
+fn a_field_names_the_operators_its_endpoint_serves() {
+    let registry = MockRegistry::new();
+    let _router = OperationBuilder::<Missing, Missing, ()>::get("/tests/v1/items")
+        .with_odata_filter::<ServedOpsField>()
+        .anonymous()
+        .handler(test_handler)
+        .json_response(http::StatusCode::OK, "Success")
+        .register(Router::new(), &registry);
+
+    let ops = registry.operations.lock().unwrap();
+    let spec = &ops[0];
+    let description = spec
+        .params
+        .iter()
+        .find(|param| param.name == "$filter")
+        .unwrap()
+        .description
+        .as_deref()
+        .unwrap();
+
+    // A string with no override publishes the parser table. `code` names
+    // in and eq, in that order: the reverse of the parser table, so a
+    // contract filtered from the table would read `eq|in` and fail here.
+    let plain = "eq|ne|contains|startswith|endswith|in";
+    let narrowed = "in|eq";
+    let description_expected = format!(
+        "OData v4 filter expression\n- label: {plain}\n- code: {narrowed}\n- amount: eq|ne|gt|ge|lt|le|in"
+    );
+    assert_eq!(description, description_expected);
+
+    let allowed = &spec
+        .vendor_extensions
+        .x_odata_filter
+        .as_ref()
+        .unwrap()
+        .allowed_fields;
+    assert_eq!(allowed.get("label").unwrap(), &split_ops(plain));
+    assert_eq!(allowed.get("code").unwrap(), &split_ops(narrowed));
+    // An integer with no override keeps the parser table for that kind.
+    assert_eq!(
+        allowed.get("amount").unwrap(),
+        &split_ops("eq|ne|gt|ge|lt|le|in")
+    );
+}
+
+/// One field whose `published_ops` breaks its contract one way per `CASE`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct BadOpsField<const CASE: u8>;
+
+const EMPTY_OPS: u8 = 0;
+const WIDENED_OPS: u8 = 1;
+const REPEATED_OPS: u8 = 2;
+
+impl<const CASE: u8> toolkit_odata::filter::FilterField for BadOpsField<CASE> {
+    const FIELDS: &'static [Self] = &[Self];
+
+    fn name(&self) -> &'static str {
+        "code"
+    }
+
+    fn kind(&self) -> toolkit_odata::filter::FieldKind {
+        toolkit_odata::filter::FieldKind::String
+    }
+
+    fn published_ops(&self) -> Option<&'static [toolkit_odata::filter::FilterOp]> {
+        use toolkit_odata::filter::FilterOp;
+
+        match CASE {
+            EMPTY_OPS => Some(&[]),
+            WIDENED_OPS => Some(&[FilterOp::Eq, FilterOp::Gt]),
+            REPEATED_OPS => Some(&[FilterOp::Eq, FilterOp::Eq]),
+            _ => None,
+        }
+    }
+}
+
+fn register_filter<F: toolkit_odata::filter::FilterField>() {
+    let registry = MockRegistry::new();
+    let _router = OperationBuilder::<Missing, Missing, ()>::get("/tests/v1/items")
+        .with_odata_filter::<F>()
+        .anonymous()
+        .handler(test_handler)
+        .json_response(http::StatusCode::OK, "Success")
+        .register(Router::new(), &registry);
+}
+
+#[test]
+#[should_panic(
+    expected = "/tests/v1/items declares an invalid published_ops: field `code` publishes no \
+                operators"
+)]
+fn an_empty_published_ops_is_refused_at_registration() {
+    register_filter::<BadOpsField<EMPTY_OPS>>();
+}
+
+#[test]
+#[should_panic(
+    expected = "/tests/v1/items declares an invalid published_ops: field `code` publishes `gt`, \
+                which its kind String does not allow"
+)]
+fn a_published_op_the_kind_refuses_is_refused_at_registration() {
+    register_filter::<BadOpsField<WIDENED_OPS>>();
+}
+
+#[test]
+#[should_panic(
+    expected = "/tests/v1/items declares an invalid published_ops: field `code` publishes `eq` \
+                twice"
+)]
+fn a_repeated_published_op_is_refused_at_registration() {
+    register_filter::<BadOpsField<REPEATED_OPS>>();
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum SortableField {
+    Name,
+    Region,
+    CreatedAt,
+}
+
+impl toolkit_odata::filter::FilterField for SortableField {
+    const FIELDS: &'static [Self] = &[Self::Name, Self::Region, Self::CreatedAt];
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Name => "name",
+            Self::Region => "region",
+            Self::CreatedAt => "created_at",
+        }
+    }
+
+    fn kind(&self) -> toolkit_odata::filter::FieldKind {
+        match self {
+            Self::Name | Self::Region => toolkit_odata::filter::FieldKind::String,
+            Self::CreatedAt => toolkit_odata::filter::FieldKind::DateTimeUtc,
+        }
+    }
+
+    fn orderable(&self) -> bool {
+        !matches!(self, Self::Region)
+    }
+}
+
+#[test]
+fn a_filter_only_field_is_left_out_of_the_orderby_contract() {
+    let registry = MockRegistry::new();
+    let _router = OperationBuilder::<Missing, Missing, ()>::get("/tests/v1/items")
+        .with_odata_filter::<SortableField>()
+        .with_odata_orderby::<SortableField>()
+        .anonymous()
+        .handler(test_handler)
+        .json_response(http::StatusCode::OK, "Success")
+        .register(Router::new(), &registry);
+
+    let ops = registry.operations.lock().unwrap();
+    let spec = &ops[0];
+    let description = spec
+        .params
+        .iter()
+        .find(|param| param.name == "$orderby")
+        .unwrap()
+        .description
+        .as_deref()
+        .unwrap();
+    assert_eq!(
+        description,
+        "OData v4 orderby expression\n- name asc\n- name desc\n- created_at asc\n- created_at desc"
+    );
+
+    let allowed = &spec
+        .vendor_extensions
+        .x_odata_orderby
+        .as_ref()
+        .unwrap()
+        .allowed_fields;
+    assert_eq!(
+        allowed,
+        &["name asc", "name desc", "created_at asc", "created_at desc"]
+    );
+
+    // Still filterable: the flag narrows `$orderby` only.
+    assert!(
+        spec.vendor_extensions
+            .x_odata_filter
+            .as_ref()
+            .unwrap()
+            .allowed_fields
+            .contains_key("region")
+    );
+}
+
+#[test]
+fn rest_route_options_name_body_limits_by_operation_and_report_unknown_ones() {
+    let options = RestRouteOptions::default()
+        .body_limit("evaluate_batch", 1024)
+        .body_limit("evaluate_bacth", 2048);
+    assert_eq!(options.body_limit_for("evaluate_batch"), Some(1024));
+    assert_eq!(options.body_limit_for("evaluate"), None);
+    assert_eq!(
+        options.check_operations(&["evaluate", "evaluate_batch"]),
+        Err(UnknownOperations(vec!["evaluate_bacth".to_owned()]))
+    );
+    RestRouteOptions::default()
+        .body_limit("evaluate_batch", 1024)
+        .check_operations(&["evaluate", "evaluate_batch"])
+        .unwrap();
+}
+
+#[test]
+fn rest_route_options_name_problem_statuses_by_operation() {
+    let options = RestRouteOptions::default()
+        .problem_status("exchange", http::StatusCode::NOT_IMPLEMENTED)
+        .problem_status("exchange", http::StatusCode::SERVICE_UNAVAILABLE)
+        .problem_status("exchange", http::StatusCode::NOT_IMPLEMENTED)
+        .problem_status("authenticate", http::StatusCode::UNPROCESSABLE_ENTITY);
+
+    assert_eq!(
+        options.problem_statuses_for("exchange").collect::<Vec<_>>(),
+        vec![
+            http::StatusCode::NOT_IMPLEMENTED,
+            http::StatusCode::SERVICE_UNAVAILABLE
+        ],
+        "deduplicated, ascending"
+    );
+    assert_eq!(options.problem_statuses_for("other").count(), 0);
+}
+
+#[test]
+fn check_operations_also_covers_operations_named_only_for_problem_statuses() {
+    let options = RestRouteOptions::default()
+        .body_limit("authenticate", 64)
+        .problem_status("exchnage", http::StatusCode::NOT_IMPLEMENTED)
+        .problem_status("authenticate", http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    assert_eq!(
+        options.check_operations(&["authenticate", "exchange"]),
+        Err(UnknownOperations(vec!["exchnage".to_owned()]))
+    );
+}
+
+#[test]
+fn route_options_document_problem_statuses_and_the_body_limit_on_that_operation_only() {
+    let registry = MockRegistry::new();
+    let options = RestRouteOptions::default()
+        .body_limit("authenticate", 64)
+        .problem_status("authenticate", http::StatusCode::UNSUPPORTED_MEDIA_TYPE)
+        .problem_status("authenticate", http::StatusCode::SERVICE_UNAVAILABLE)
+        .problem_status("exchange", http::StatusCode::NOT_IMPLEMENTED);
+
+    let builder = OperationBuilder::<Missing, Missing, ()>::post("/tests/v1/authenticate")
+        .anonymous()
+        .handler(test_handler)
+        .json_response(http::StatusCode::OK, "OK")
+        .standard_errors(&registry)
+        .route_options("authenticate", &options, &registry);
+
+    let problem_statuses: Vec<(u16, &str, &str)> = builder
+        .spec
+        .responses
+        .iter()
+        .filter(|r| r.content_type == problem::APPLICATION_PROBLEM_JSON)
+        .map(|r| (r.status, r.content_type, r.description.as_str()))
+        .collect();
+    for expected in [
+        (413, "Payload Too Large"),
+        (415, "Unsupported Media Type"),
+        (503, "Service Unavailable"),
+        // standard errors stay
+        (400, "Bad Request"),
+        (500, "Internal Server Error"),
+    ] {
+        assert!(
+            problem_statuses
+                .iter()
+                .any(|(s, _, d)| (*s, *d) == expected),
+            "{expected:?} in {problem_statuses:?}"
+        );
+    }
+    assert!(
+        !problem_statuses.iter().any(|(s, _, _)| *s == 501),
+        "a status configured for another operation stays off this one"
+    );
+    for r in &builder.spec.responses {
+        if r.status >= 400 {
+            assert!(
+                matches!(&r.schema, Some(ResponseSchema::Ref { schema_name }) if schema_name == "Problem"),
+                "{} references the Problem schema",
+                r.status
+            );
+        }
+    }
+}

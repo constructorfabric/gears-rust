@@ -20,6 +20,7 @@ use time::OffsetDateTime;
 const GRANULARITY_MONTH: &str = "MONTH";
 
 /// Outcome of one period-open pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeriodOpenReport {
     /// Number of `fiscal_period` rows newly created across all calendars.
     pub periods_created: u64,

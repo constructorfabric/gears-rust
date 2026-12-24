@@ -29,7 +29,9 @@ use super::handler::{
 use super::prioritizer::SharedPrioritizer;
 use super::record::{Record, Records};
 use super::store::OutboxStore;
-use super::strategy::{LeasedStrategy, ProcessContext, ProcessingStrategy, TransactionalStrategy};
+use super::strategy::{
+    LeasedStrategy, PassOutcome, ProcessContext, ProcessingStrategy, TransactionalStrategy,
+};
 use super::subscription::TraceMailbox;
 use super::tables::OutboxTables;
 use super::trace::TraceState;
@@ -84,6 +86,12 @@ struct DeadLetterSnapshot {
 // ======================================================================
 // Layer A — Infrastructure (create resources)
 // ======================================================================
+
+/// Metrics for a strategy driven without an outbox: no-op instruments from the
+/// global meter provider, which these tests never install.
+fn detached_metrics(partition_id: i64) -> super::metrics::QueueMetrics {
+    super::metrics::OutboxMetrics::new("toolkit_outbox").partition_or_unregistered(partition_id)
+}
 
 async fn setup_db(name: &str) -> Db {
     setup_db_with_migrations(name, super::outbox_migrations()).await
@@ -766,7 +774,14 @@ async fn enqueue_tx_rollback_leaves_no_rows() {
 
     // Use sea_orm transaction directly to simulate rollback
     let conn = db.sea_internal();
-    let txn = sea_orm::TransactionTrait::begin(&conn).await.unwrap();
+    let txn = crate::tx_begin::begin(
+        &conn,
+        None,
+        None,
+        crate::tx_begin::SqliteBeginMode::Deferred,
+    )
+    .await
+    .unwrap();
     txn.execute_raw(Statement::from_sql_and_values(
         DbBackend::Sqlite,
         "INSERT INTO toolkit_outbox_body (payload, payload_type) VALUES ($1, $2)",
@@ -882,6 +897,28 @@ async fn enqueue_batch_flush_marks_each_partition_once() {
     );
 }
 
+/// An untraced batch with no entities asks for nothing, so it gets nothing:
+/// no lookup, no statement and an empty wake, even for a queue this outbox
+/// never registered.
+#[tokio::test]
+async fn an_empty_untraced_batch_is_a_no_op_even_for_an_unknown_queue() {
+    let db = setup_db("ch2_batch_empty_unknown").await;
+    let t = make_default_test_outbox().await;
+
+    let batch = Records::to("never-registered")
+        .payload_type("text/plain")
+        .build()
+        .unwrap();
+    let conn = db.conn().unwrap();
+    let wake = t.outbox.enqueue_batch(&conn, batch).await.unwrap();
+
+    assert!(wake.ids().is_empty());
+    assert!(wake.partitions().is_empty());
+    wake.fire();
+    assert_eq!(count_rows(&db, "toolkit_outbox_body").await, 0);
+    assert_eq!(count_rows(&db, "toolkit_outbox_incoming").await, 0);
+}
+
 #[tokio::test]
 async fn in_transaction_flushes_on_commit_and_not_on_rollback() {
     let db = setup_db("ch2_in_tx").await;
@@ -889,8 +926,8 @@ async fn in_transaction_flushes_on_commit_and_not_on_rollback() {
     t.outbox.register_queue(&db, "q", 1).await.unwrap();
     let outbox = Arc::clone(&t.outbox);
 
-    // Commit path: the helper flushes the handle after the commit, so the
-    // partition becomes claimable.
+    // Commit path: the transaction fires the wakes of its enqueues after the
+    // commit, so the partition becomes claimable.
     let pid: i64 = crate::outbox::in_transaction(&db, |tx| {
         let outbox = Arc::clone(&outbox);
         Box::pin(async move {
@@ -2133,7 +2170,7 @@ async fn enqueue_transaction_helper_auto_flushes() {
     t.outbox.register_queue(&db, "q", 1).await.unwrap();
 
     // Set up a notified() listener before the transaction.
-    // flush() now goes through the prioritizer, so listen on its notifier.
+    // The commit hook fires through the prioritizer, so listen on its notifier.
     let notified = t.prioritizer.notifier();
     let notified = notified.notified();
 
@@ -2662,9 +2699,9 @@ async fn enqueue_defers_dirty_signal_until_flush() {
     // transaction, so it must NOT mark the partition dirty. If it did, a
     // sequencer could claim the partition, find no committed rows, and clear
     // the dirty flag before the commit landed - leaving the rows for the cold
-    // reconciler. Only Wake::flush (called after commit) announces the
-    // work. Here we prove enqueue alone leaves the partition clean and flush is
-    // what makes it claimable.
+    // reconciler. Only a wake fired after the commit announces the work. Here
+    // we prove enqueue alone leaves the partition clean and the post-commit
+    // fire is what makes it claimable.
     let db = setup_db("enqueue_defers_dirty").await;
     let t = make_default_test_outbox().await;
     t.outbox.register_queue(&db, "q", 1).await.unwrap();
@@ -2689,7 +2726,7 @@ async fn enqueue_defers_dirty_signal_until_flush() {
         "enqueue must not mark the partition dirty before flush"
     );
 
-    // The post-commit flush is what marks it dirty and wakes the sequencers.
+    // The post-commit fire is what marks it dirty and wakes the sequencers.
     handle.fire();
     let guard = t
         .prioritizer
@@ -2731,7 +2768,7 @@ async fn run_transactional(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = TransactionalStrategy::new(Box::new(handler));
+    let mut strategy = TransactionalStrategy::new(Box::new(handler));
     let tables = OutboxTables::default();
     let statements = super::statements::OutboxStatements::new(backend, &tables);
     let trace_mailbox = TraceMailbox::new(
@@ -2745,8 +2782,12 @@ async fn run_transactional(
         trace_mailbox: &trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 #[tokio::test]
@@ -2858,7 +2899,7 @@ async fn run_leased(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = LeasedStrategy::new(
+    let mut strategy = LeasedStrategy::new(
         Arc::new(handler),
         "test-AAAAAA".to_owned(),
         LeaseConfig {
@@ -2879,8 +2920,12 @@ async fn run_leased(
         trace_mailbox: &trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 /// Like `run_leased`, but drives the ack against a caller-supplied trace mailbox so a
@@ -2898,7 +2943,7 @@ async fn run_leased_sharing_trace_mailbox(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = LeasedStrategy::new(
+    let mut strategy = LeasedStrategy::new(
         Arc::new(handler),
         "test-AAAAAA".to_owned(),
         LeaseConfig {
@@ -2915,8 +2960,12 @@ async fn run_leased_sharing_trace_mailbox(
         trace_mailbox,
         cancel: &CancellationToken::new(),
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 /// Like `run_leased`, but under a caller-supplied cancellation token, so a test
@@ -2932,7 +2981,7 @@ async fn run_leased_under(
     let backend = conn.get_database_backend();
     drop(conn);
 
-    let strategy = LeasedStrategy::new(
+    let mut strategy = LeasedStrategy::new(
         Arc::new(handler),
         "test-AAAAAA".to_owned(),
         LeaseConfig {
@@ -2953,8 +3002,12 @@ async fn run_leased_under(
         trace_mailbox: &trace_mailbox,
         cancel,
         stop_grace: Duration::from_secs(1),
+        metrics: &detached_metrics(partition_id),
     };
-    strategy.process(&ctx, msg_batch_size).await.unwrap()
+    match strategy.process(&ctx, msg_batch_size).await.unwrap() {
+        PassOutcome::Processed(result) => Some(result),
+        PassOutcome::NothingToDo | PassOutcome::OwnLeaseHeld(_) => None,
+    }
 }
 
 /// Steals the partition lease while the handler runs, so the ack that follows
@@ -3064,6 +3117,91 @@ async fn a_lost_lease_before_ack_delivers_no_completion() {
             .await
             .is_err(),
         "a rolled-back ack must leave the subscriber waiting"
+    );
+}
+
+/// Answers `Success` without acking a message, after taking the partition's
+/// lease away when `steal` is set: an ack with no progress, which releases the
+/// lease instead of moving the cursor.
+struct NoProgressHandler {
+    db: Db,
+    partition_id: i64,
+    steal: bool,
+}
+
+#[async_trait::async_trait]
+impl LeasedHandler for NoProgressHandler {
+    async fn handle(&self, _batch: &mut Batch<'_>) -> HandlerResult {
+        if self.steal {
+            self.db
+                .sea_internal()
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    format!(
+                        "UPDATE {} SET locked_by = 'thief' WHERE partition_id = $1",
+                        OutboxTables::default().processor()
+                    ),
+                    [self.partition_id.into()],
+                ))
+                .await
+                .expect("steal lease");
+        }
+        HandlerResult::Success
+    }
+}
+
+/// An ack with no progress releases the lease only if this processor still
+/// holds it. The owner's release succeeds; after a takeover the release
+/// matches no row, so the ack is a lost lease (it rolls back and is counted
+/// as one) and the new owner's lease stays.
+#[tokio::test]
+async fn a_release_with_no_progress_after_a_takeover_is_a_lost_lease() {
+    let db = setup_db("ch5_release_after_takeover").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+    enqueue_and_sequence(&t, &db, "q", 0, &["a"]).await;
+
+    let owned = run_leased(
+        &db,
+        pid,
+        NoProgressHandler {
+            db: db.clone(),
+            partition_id: pid,
+            steal: false,
+        },
+        Duration::from_secs(30),
+        10,
+    )
+    .await
+    .expect("the owner's release commits");
+    assert!(matches!(owned.handler_result, HandlerResult::Success));
+    let state = read_processor_state(&db, pid).await;
+    assert_eq!(state.processed_seq, 0, "no progress, no cursor move");
+    assert_eq!(state.locked_by, None, "the owner released its lease");
+
+    let stolen = run_leased(
+        &db,
+        pid,
+        NoProgressHandler {
+            db: db.clone(),
+            partition_id: pid,
+            steal: true,
+        },
+        Duration::from_secs(30),
+        10,
+    )
+    .await;
+    assert!(
+        stolen.is_none(),
+        "a release that finds another holder is a lost lease"
+    );
+    let state = read_processor_state(&db, pid).await;
+    assert_eq!(state.processed_seq, 0);
+    assert_eq!(
+        state.locked_by.as_deref(),
+        Some("thief"),
+        "the new owner keeps its lease"
     );
 }
 
@@ -4086,6 +4224,97 @@ async fn dead_letter_cleanup_only_terminal() {
         .await
         .unwrap();
     assert_eq!(remaining, 1);
+}
+
+/// On a database with `transaction_mode=immediate`, dead-letter replay and discard begin
+/// `IMMEDIATE`. While another connection holds the write lock, each one waits in its `BEGIN`
+/// without reading anything, and gives up when `busy_timeout` runs out. Once the lock is
+/// released, each one completes. A deferred begin would read the dead letters at once and then
+/// fail its `UPDATE` with `SQLITE_BUSY`.
+///
+/// The lock stays held for the whole first attempt, so the outcome does not depend on timing:
+/// `SQLite` reports no point at which a connection starts to wait.
+#[tokio::test]
+async fn dead_letter_replay_and_discard_begin_immediate_on_an_immediate_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db.sqlite3");
+    // The dead-letter statements that run, as SeaORM reports them once each has run.
+    let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = Arc::clone(&statements);
+    let db = crate::connect_db_with_metric_callback(
+        &format!(
+            "sqlite://{}?mode=rwc&transaction_mode=immediate&busy_timeout=500",
+            path.display()
+        ),
+        ConnectOpts::default(),
+        move |info: &sea_orm::metric::Info<'_>| {
+            if info.statement.sql.contains("dead_letters") {
+                recorded.lock().unwrap().push(info.statement.sql.clone());
+            }
+        },
+    )
+    .await
+    .unwrap();
+    run_migrations_for_testing(&db, super::outbox_migrations())
+        .await
+        .unwrap();
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    create_dead_letters(&t, &db, "q", 0, &["a", "b"]).await;
+    let holder = connect_db(
+        &format!("sqlite://{}?mode=rwc", path.display()),
+        ConnectOpts::default(),
+    )
+    .await
+    .unwrap();
+    let hold_write_lock = || async {
+        crate::tx_begin::begin(
+            &holder.sea_internal(),
+            None,
+            None,
+            crate::tx_begin::SqliteBeginMode::Immediate,
+        )
+        .await
+        .unwrap()
+    };
+    let replay_one = || async {
+        t.outbox
+            .dead_letter_replay(
+                &db.conn().unwrap(),
+                &DeadLetterScope::default().limit(1),
+                Duration::from_mins(1),
+            )
+            .await
+    };
+    let discard_pending = || async {
+        t.outbox
+            .dead_letter_discard(&db.conn().unwrap(), &DeadLetterScope::default())
+            .await
+    };
+
+    let held = hold_write_lock().await;
+    statements.lock().unwrap().clear();
+    let behind_writer = replay_one().await;
+    assert_eq!(
+        *statements.lock().unwrap(),
+        Vec::<String>::new(),
+        "replay read the dead letters while another connection held the write lock"
+    );
+    assert!(behind_writer.is_err(), "{behind_writer:?}");
+    held.rollback().await.unwrap();
+    assert_eq!(replay_one().await.unwrap().len(), 1);
+
+    let held = hold_write_lock().await;
+    statements.lock().unwrap().clear();
+    let behind_writer = discard_pending().await;
+    assert_eq!(
+        *statements.lock().unwrap(),
+        Vec::<String>::new(),
+        "discard read the dead letters while another connection held the write lock"
+    );
+    assert!(behind_writer.is_err(), "{behind_writer:?}");
+    held.rollback().await.unwrap();
+    assert_eq!(discard_pending().await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -5763,6 +5992,28 @@ async fn startup_reconciliation_finds_preexisting_incoming() {
     assert_eq!(read_outgoing(&db, pid).await.len(), 3);
 }
 
+/// `first_reconcile_pass` returns once the cold reconciler has run the pass the start gives it,
+/// long before its idle period (a minute here) would give it another.
+#[tokio::test]
+async fn the_handle_reports_the_first_cold_reconcile_pass() {
+    let db = setup_db("ch13_first_reconcile_pass").await;
+    let handle = Outbox::builder(db.clone())
+        .reconciler_tuning(WorkerTuning::reconciler().idle_interval(Duration::from_mins(1)))
+        .queue("q", Partitions::of(1))
+        .leased(AckAllHandler)
+        .start()
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), handle.first_reconcile_pass())
+        .await
+        .expect("the start gives the cold reconciler its first pass");
+    // Once passed, it answers at once.
+    tokio::time::timeout(Duration::from_millis(100), handle.first_reconcile_pass())
+        .await
+        .expect("the pass already ran");
+    handle.stop().await;
+}
+
 #[tokio::test]
 async fn max_inner_iterations_cap_yields_after_limit() {
     let db = setup_db("ch13_max_iter").await;
@@ -6663,4 +6914,1082 @@ async fn batch_transactional_respects_configured_batch_size() {
 
     drop(db);
     handle.stop().await;
+}
+
+// ======================================================================
+// Chapter 23: Start Signal
+// ======================================================================
+//
+// `start()` spawns every worker and then gives each one startup wake. A worker
+// that the runtime has not polled yet when the wake goes out must still get it.
+
+/// Waits up to `limit` for `done`, checking it every 10 ms. Never cancels a
+/// check half-way, so a database query in `done` always runs to the end, and
+/// accepts a check only when it ended before the deadline.
+async fn within<F, Fut>(limit: Duration, done: F) -> bool
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let complete = done().await;
+        // A check that ends past the deadline proves nothing: what it saw may
+        // be the work of a later wake.
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        if complete {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Rows that an earlier instance processed but did not collect are collected
+/// soon after a restart, not on the vacuum's idle poke.
+///
+/// `start()` spawns the maintenance workers after its last await, so on a
+/// current-thread runtime none of them has been polled when `start()` gives
+/// the start signal. A busy multi-thread runtime can leave any worker in the
+/// same state. The vacuum shows whether such a worker still gets the signal:
+/// nothing else wakes it before its idle poke (one hour by default, 30 s here),
+/// and the rows it collects are visible.
+#[tokio::test(flavor = "current_thread")]
+async fn a_worker_not_yet_polled_when_start_returns_still_makes_its_first_pass() {
+    let db = setup_db("ch23_unpolled_worker").await;
+
+    // The earlier instance: it processed two messages, then stopped before its
+    // vacuum collected them.
+    let earlier = make_default_test_outbox().await;
+    earlier.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = earlier.outbox.all_partition_ids()[0];
+    enqueue_and_sequence(&earlier, &db, "q", 0, &["a", "b"]).await;
+    let processed = Arc::new(AtomicU32::new(0));
+    run_leased(
+        &db,
+        pid,
+        CountingSuccessHandler {
+            count: Arc::clone(&processed),
+        },
+        Duration::from_secs(30),
+        10,
+    )
+    .await;
+    drop(earlier);
+    assert_eq!(processed.load(Ordering::Relaxed), 2);
+    assert!(read_vacuum_counter(&db, pid).await > 0);
+    assert_eq!(count_rows(&db, "toolkit_outbox_outgoing").await, 2);
+
+    let handle = Outbox::builder(db.clone())
+        .vacuum_tuning(WorkerTuning::vacuum().idle_interval(Duration::from_secs(30)))
+        .queue("q", Partitions::of(1))
+        .leased(CountingMessageHandler {
+            count: Arc::new(AtomicU32::new(0)),
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let collected = within(Duration::from_secs(2), || async {
+        count_rows(&db, "toolkit_outbox_outgoing").await == 0
+    })
+    .await;
+    let left = count_rows(&db, "toolkit_outbox_outgoing").await;
+    handle.stop().await;
+
+    assert!(
+        collected,
+        "{left} processed rows were not collected within 2 s: the vacuum missed the \
+         start signal and waits for its 30 s idle poke"
+    );
+}
+
+/// Rows that an earlier instance sequenced but did not process are delivered
+/// soon after a restart, not on the processor's idle poke.
+///
+/// Nothing new is enqueued after the restart, so no sequencer wakes the
+/// processor: only the start signal makes it look at its backlog before the
+/// idle poke (30 s here). On this current-thread runtime the processor is
+/// polled during `start()`'s own database awaits, before the signal goes out,
+/// so this test does not depend on how the signal is delivered; it holds the
+/// processor to having a start signal at all. The unpolled case is the test
+/// above.
+#[tokio::test(flavor = "current_thread")]
+async fn rows_sequenced_before_a_restart_are_delivered_without_the_idle_poke() {
+    let db = setup_db("ch23_restart_backlog").await;
+
+    // The earlier instance: it enqueued and sequenced two messages, then
+    // stopped before a processor took them.
+    let earlier = make_default_test_outbox().await;
+    earlier.outbox.register_queue(&db, "q", 1).await.unwrap();
+    enqueue_and_sequence(&earlier, &db, "q", 0, &["a", "b"]).await;
+    drop(earlier);
+    assert_eq!(count_rows(&db, "toolkit_outbox_incoming").await, 0);
+    assert_eq!(count_rows(&db, "toolkit_outbox_outgoing").await, 2);
+
+    let delivered = Arc::new(AtomicU32::new(0));
+    let handle = Outbox::builder(db.clone())
+        .processor_tuning(WorkerTuning::processor_default().idle_interval(Duration::from_secs(30)))
+        .sequencer_tuning(WorkerTuning::sequencer_default().idle_interval(Duration::from_secs(30)))
+        .queue("q", Partitions::of(1))
+        .leased(CountingMessageHandler {
+            count: Arc::clone(&delivered),
+        })
+        .start()
+        .await
+        .unwrap();
+
+    let in_time = within(Duration::from_secs(2), || {
+        let delivered = delivered.load(Ordering::Relaxed);
+        async move { delivered >= 2 }
+    })
+    .await;
+    handle.stop().await;
+
+    assert!(
+        in_time,
+        "the backlog was not delivered within 2 s (delivered {} of 2): the processor \
+         missed the start signal and waits for its 30 s idle poke",
+        delivered.load(Ordering::Relaxed)
+    );
+}
+
+// ======================================================================
+// Chapter 24: the transaction fires its enqueues' wakes at commit
+// ======================================================================
+//
+// A toolkit transaction owns its enqueues' wakes: it fires them after its
+// commit and discards them on every other exit. Enqueues that do not run on
+// the collector's own transaction (a connection, a legacy `SecureTx`, an outer
+// transaction) still return a live wake, fired by hand as before.
+
+/// One of the six `Db` transaction entry points. The per-exit matrix drives the
+/// same enqueue, commit and rollback through each so no exit keeps a private
+/// fire or discard path.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum TxExit {
+    TransactionRef,
+    TransactionRefMapped,
+    TransactionRefMappedWithConfig,
+    Transaction,
+    InTransaction,
+    TransactionWithConfig,
+}
+
+pub(super) const TX_EXITS: [TxExit; 6] = [
+    TxExit::TransactionRef,
+    TxExit::TransactionRefMapped,
+    TxExit::TransactionRefMappedWithConfig,
+    TxExit::Transaction,
+    TxExit::InTransaction,
+    TxExit::TransactionWithConfig,
+];
+
+fn commit_wake_record(partition: u32) -> Record<'static> {
+    Record::to("q", partition)
+        .payload(b"commit-wake".to_vec(), "text/plain")
+        .build()
+        .expect("record builds")
+}
+
+async fn setup_db_pool2(name: &str) -> Db {
+    let db = setup_empty_db_with_pool(name, 2).await;
+    run_migrations_for_testing(&db, super::outbox_migrations())
+        .await
+        .expect("migrations");
+    db
+}
+
+/// The body the per-exit matrix runs in each transaction: enqueue on `tx`, then
+/// commit or fail the closure as asked.
+async fn tx_exit_body(
+    tx: &crate::secure::DbTx<'_>,
+    outbox: Arc<Outbox>,
+    partition: u32,
+    commit: bool,
+) -> Result<crate::outbox::Wake, anyhow::Error> {
+    let handle = outbox
+        .enqueue(tx, commit_wake_record(partition))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if commit {
+        Ok(handle)
+    } else {
+        Err(anyhow::anyhow!("forced rollback"))
+    }
+}
+
+/// Like [`tx_exit_body`], but the closure also inserts a row that violates the
+/// deferred foreign key, so the engine refuses the COMMIT itself while the
+/// closure returns `Ok`.
+async fn tx_exit_commit_fail_body(
+    tx: &crate::secure::DbTx<'_>,
+    outbox: Arc<Outbox>,
+) -> Result<crate::outbox::Wake, anyhow::Error> {
+    let handle = outbox
+        .enqueue(tx, commit_wake_record(0))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    tx.tx
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO tx_commit_fk_child (parent_id) VALUES ($1)",
+            [999i64.into()],
+        ))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(handle)
+}
+
+/// Drive one transaction through `exit` with [`tx_exit_body`].
+pub(super) async fn run_tx_exit(
+    db: &Db,
+    exit: TxExit,
+    outbox: &Arc<Outbox>,
+    partition: u32,
+    commit: bool,
+) -> Result<crate::outbox::Wake, anyhow::Error> {
+    match exit {
+        TxExit::TransactionRef => {
+            let result = db
+                .transaction_ref(|tx| {
+                    let outbox = Arc::clone(outbox);
+                    Box::pin(async move {
+                        tx_exit_body(tx, outbox, partition, commit)
+                            .await
+                            .map_err(crate::DbError::from)
+                    })
+                })
+                .await;
+            result.map_err(anyhow::Error::from)
+        }
+        TxExit::TransactionRefMapped => {
+            db.transaction_ref_mapped(|tx| {
+                let outbox = Arc::clone(outbox);
+                Box::pin(async move { tx_exit_body(tx, outbox, partition, commit).await })
+            })
+            .await
+        }
+        TxExit::TransactionRefMappedWithConfig => {
+            db.transaction_ref_mapped_with_config(crate::secure::TxConfig::default(), |tx| {
+                let outbox = Arc::clone(outbox);
+                Box::pin(async move { tx_exit_body(tx, outbox, partition, commit).await })
+            })
+            .await
+        }
+        TxExit::Transaction => {
+            let outbox = Arc::clone(outbox);
+            let (_db, result) = db
+                .clone()
+                .transaction(move |tx| {
+                    Box::pin(async move { tx_exit_body(tx, outbox, partition, commit).await })
+                })
+                .await;
+            result
+        }
+        TxExit::InTransaction => {
+            let outbox = Arc::clone(outbox);
+            let (_db, result) = db
+                .clone()
+                .in_transaction::<crate::outbox::Wake, anyhow::Error, _>(move |tx| {
+                    Box::pin(async move { tx_exit_body(tx, outbox, partition, commit).await })
+                })
+                .await;
+            result.map_err(|tx_err| match tx_err {
+                crate::secure::TxError::Domain(e) => e,
+                crate::secure::TxError::Infra(infra) => anyhow::anyhow!("{infra}"),
+            })
+        }
+        TxExit::TransactionWithConfig => {
+            let outbox = Arc::clone(outbox);
+            let (_db, result) = db
+                .clone()
+                .transaction_with_config(crate::secure::TxConfig::default(), move |tx| {
+                    Box::pin(async move { tx_exit_body(tx, outbox, partition, commit).await })
+                })
+                .await;
+            result
+        }
+    }
+}
+
+/// Drive one transaction through `exit` with [`tx_exit_commit_fail_body`].
+pub(super) async fn run_tx_exit_commit_fail(
+    db: &Db,
+    exit: TxExit,
+    outbox: &Arc<Outbox>,
+) -> Result<crate::outbox::Wake, anyhow::Error> {
+    match exit {
+        TxExit::TransactionRef => {
+            let result = db
+                .transaction_ref(|tx| {
+                    let outbox = Arc::clone(outbox);
+                    Box::pin(async move {
+                        tx_exit_commit_fail_body(tx, outbox)
+                            .await
+                            .map_err(crate::DbError::from)
+                    })
+                })
+                .await;
+            result.map_err(anyhow::Error::from)
+        }
+        TxExit::TransactionRefMapped => {
+            db.transaction_ref_mapped(|tx| {
+                let outbox = Arc::clone(outbox);
+                Box::pin(async move { tx_exit_commit_fail_body(tx, outbox).await })
+            })
+            .await
+        }
+        TxExit::TransactionRefMappedWithConfig => {
+            db.transaction_ref_mapped_with_config(crate::secure::TxConfig::default(), |tx| {
+                let outbox = Arc::clone(outbox);
+                Box::pin(async move { tx_exit_commit_fail_body(tx, outbox).await })
+            })
+            .await
+        }
+        TxExit::Transaction => {
+            let outbox = Arc::clone(outbox);
+            let (_db, result) = db
+                .clone()
+                .transaction(move |tx| {
+                    Box::pin(async move { tx_exit_commit_fail_body(tx, outbox).await })
+                })
+                .await;
+            result
+        }
+        TxExit::InTransaction => {
+            let outbox = Arc::clone(outbox);
+            let (_db, result) = db
+                .clone()
+                .in_transaction::<crate::outbox::Wake, anyhow::Error, _>(move |tx| {
+                    Box::pin(async move { tx_exit_commit_fail_body(tx, outbox).await })
+                })
+                .await;
+            result.map_err(|tx_err| match tx_err {
+                crate::secure::TxError::Domain(e) => e,
+                crate::secure::TxError::Infra(infra) => anyhow::anyhow!("{infra}"),
+            })
+        }
+        TxExit::TransactionWithConfig => {
+            let outbox = Arc::clone(outbox);
+            let (_db, result) = db
+                .clone()
+                .transaction_with_config(crate::secure::TxConfig::default(), move |tx| {
+                    Box::pin(async move { tx_exit_commit_fail_body(tx, outbox).await })
+                })
+                .await;
+            result
+        }
+    }
+}
+
+/// Tables whose deferred foreign key only fails at COMMIT, so a commit-fail
+/// branch can be reached deterministically on `SQLite` (every connection runs
+/// with `PRAGMA foreign_keys = ON`).
+pub(super) fn fk_probe_migrations() -> Vec<Box<dyn MigrationTrait>> {
+    struct CreateFkProbe;
+    impl sea_orm_migration::prelude::MigrationName for CreateFkProbe {
+        fn name(&self) -> &'static str {
+            "m999_create_tx_commit_fk_probe"
+        }
+    }
+    #[async_trait::async_trait]
+    impl MigrationTrait for CreateFkProbe {
+        async fn up(
+            &self,
+            manager: &sea_orm_migration::SchemaManager,
+        ) -> Result<(), sea_orm_migration::prelude::DbErr> {
+            manager
+                .get_connection()
+                .execute_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "CREATE TABLE tx_commit_fk_parent (id INTEGER PRIMARY KEY)",
+                ))
+                .await?;
+            manager
+                .get_connection()
+                .execute_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "CREATE TABLE tx_commit_fk_child (\
+                         id INTEGER PRIMARY KEY, \
+                         parent_id INTEGER NOT NULL \
+                             REFERENCES tx_commit_fk_parent (id) \
+                             DEFERRABLE INITIALLY DEFERRED\
+                     )",
+                ))
+                .await?;
+            Ok(())
+        }
+    }
+    let mut migrations = super::outbox_migrations();
+    migrations.push(Box::new(CreateFkProbe));
+    migrations
+}
+
+/// No `fire()` anywhere: the transaction's own commit drives the sequencer to
+/// the row, and the returned handle still reports what it wrote.
+#[tokio::test]
+async fn an_enqueue_in_a_committed_transaction_wakes_the_sequencer_with_no_fire_call() {
+    let db = setup_db("ch24_commit_wakes").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+
+    let outbox = Arc::clone(&t.outbox);
+    let (_db, result) = db
+        .clone()
+        .transaction(move |tx| {
+            let outbox = Arc::clone(&outbox);
+            Box::pin(async move {
+                outbox
+                    .enqueue(tx, commit_wake_record(0))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .await;
+    let handle = result.expect("the transaction commits");
+
+    // The handle still reports the write, exact values.
+    assert_eq!(
+        handle.partitions(),
+        &[pid],
+        "the handle reports its partition"
+    );
+    let [message_id] = handle.ids() else {
+        panic!("one enqueued message, got {:?}", handle.ids());
+    };
+    assert!(message_id.0 > 0, "the handle reports the incoming row id");
+
+    // The commit woke the sequencer: it claims the row without any fire call.
+    let mut seq = make_sequencer(&t, SequencerConfig::default(), &db);
+    let cancel = CancellationToken::new();
+    let result = seq.execute(&cancel).await.expect("sequencer runs");
+    assert!(matches!(result, Directive::Proceed(_)));
+    assert_eq!(
+        result.payload().rows_claimed,
+        1,
+        "the commit-time wake drove the sequencer to the row"
+    );
+    let outgoing = read_outgoing(&db, pid).await;
+    assert_eq!(outgoing.len(), 1, "the row is sequenced");
+}
+
+/// One `enqueue_batch` inside a committed transaction touches two partitions:
+/// the commit fires the batch's wake for both of them, with no `fire()` call
+/// anywhere, and the returned handle still reports the whole write.
+#[tokio::test]
+async fn an_enqueue_batch_inside_a_transaction_wakes_both_partitions_at_the_commit() {
+    let db = setup_db("ch24_batch_commit_wakes").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 2).await.unwrap();
+    let pids = t.outbox.all_partition_ids();
+
+    let outbox = Arc::clone(&t.outbox);
+    let prioritizer = Arc::clone(&t.prioritizer);
+    let (_db, result) = db
+        .transaction(move |tx| {
+            let (outbox, prioritizer) = (Arc::clone(&outbox), Arc::clone(&prioritizer));
+            Box::pin(async move {
+                let batch = Records::to("q")
+                    .payload_type("text/plain")
+                    .push(0, b"a".to_vec())
+                    .push(1, b"b".to_vec())
+                    .push(0, b"c".to_vec())
+                    .build()
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let handle = outbox
+                    .enqueue_batch(tx, batch)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                assert!(
+                    prioritizer.take().is_none(),
+                    "enqueue_batch fires nothing before the transaction commits"
+                );
+                Ok(handle)
+            })
+        })
+        .await;
+    let handle = result.expect("the transaction commits");
+
+    // The handle reports the write, exact values: one id per message, the two
+    // distinct partitions deduped and sorted.
+    assert_eq!(handle.ids().len(), 3, "the batch wrote three incoming rows");
+    assert_eq!(
+        handle.partitions(),
+        &[pids[0], pids[1]],
+        "the handle reports the batch's distinct partitions, sorted"
+    );
+
+    // The commit fired the batch's wake: both partitions are claimable with no
+    // fire call anywhere.
+    let mut dirtied = Vec::new();
+    while let Some(guard) = t.prioritizer.take() {
+        dirtied.push(guard.partition_id());
+        guard.processed();
+    }
+    assert_eq!(
+        dirtied,
+        vec![pids[0], pids[1]],
+        "the commit wakes both of the batch's partitions"
+    );
+}
+
+/// The per-exit matrix: each of the six `Db` transaction entry points fires its
+/// enqueues' wake after its commit.
+#[tokio::test]
+async fn a_commit_on_every_transaction_exit_fires_the_enqueues_wake() {
+    for exit in TX_EXITS {
+        let db = setup_db(&format!("ch24_fire_{exit:?}")).await;
+        let t = make_default_test_outbox().await;
+        t.outbox.register_queue(&db, "q", 1).await.unwrap();
+        let pid = t.outbox.all_partition_ids()[0];
+
+        let handle = run_tx_exit(&db, exit, &t.outbox, 0, true)
+            .await
+            .expect("the transaction commits");
+
+        let mut dirtied = Vec::new();
+        while let Some(guard) = t.prioritizer.take() {
+            dirtied.push(guard.partition_id());
+            guard.processed();
+        }
+        assert_eq!(
+            dirtied,
+            vec![pid],
+            "{exit:?}: the commit fires the enqueue's wake"
+        );
+        assert_eq!(
+            handle.partitions(),
+            &[pid],
+            "{exit:?}: the handle reports its partition"
+        );
+    }
+}
+
+/// A rolled-back closure wakes nothing: its rows are gone and the sequencer
+/// never sees the partition.
+#[tokio::test]
+async fn an_enqueue_in_a_rolled_back_transaction_wakes_nothing() {
+    let db = setup_db("ch24_rollback_wakes_nothing").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+
+    let err = run_tx_exit(&db, TxExit::Transaction, &t.outbox, 0, false)
+        .await
+        .expect_err("the closure fails");
+    assert!(
+        err.to_string().contains("forced rollback"),
+        "the closure's own error surfaces, got {err:?}"
+    );
+
+    assert!(t.prioritizer.take().is_none(), "a rollback wakes nothing");
+    assert_eq!(
+        count_rows(&db, "toolkit_outbox_incoming").await,
+        0,
+        "the rollback removed the rows"
+    );
+    assert!(
+        read_outgoing(&db, pid).await.is_empty(),
+        "nothing was sequenced"
+    );
+}
+
+/// The per-exit matrix: each of the six entry points discards its enqueues'
+/// wake when the closure fails.
+#[tokio::test]
+async fn a_rollback_on_every_transaction_exit_discards_the_enqueues_wake() {
+    for exit in TX_EXITS {
+        let db = setup_db(&format!("ch24_discard_{exit:?}")).await;
+        let t = make_default_test_outbox().await;
+        t.outbox.register_queue(&db, "q", 1).await.unwrap();
+
+        let err = run_tx_exit(&db, exit, &t.outbox, 0, false)
+            .await
+            .expect_err("the closure fails");
+        assert!(
+            err.to_string().contains("forced rollback"),
+            "{exit:?}: the closure's own error surfaces, got {err:?}"
+        );
+        assert!(
+            t.prioritizer.take().is_none(),
+            "{exit:?}: a rollback wakes nothing"
+        );
+    }
+}
+
+/// A deferred foreign key the closure violates is only checked at COMMIT, so
+/// the commit itself fails after the closure returned `Ok`: the exit must
+/// discard the wake it would have fired (the row's fate is the engine's, and
+/// the cold reconciler delivers if the engine kept it).
+#[tokio::test]
+async fn a_failed_commit_wakes_nothing() {
+    for exit in TX_EXITS {
+        let db =
+            setup_db_with_migrations(&format!("ch24_commit_fail_{exit:?}"), fk_probe_migrations())
+                .await;
+        let t = make_default_test_outbox().await;
+        t.outbox.register_queue(&db, "q", 1).await.unwrap();
+        let pid = t.outbox.all_partition_ids()[0];
+
+        let err = run_tx_exit_commit_fail(&db, exit, &t.outbox)
+            .await
+            .expect_err("the commit fails on the deferred foreign key");
+        assert!(
+            err.to_string().contains("FOREIGN KEY"),
+            "{exit:?}: the commit fails on the foreign key, got {err:?}"
+        );
+        assert!(
+            t.prioritizer.take().is_none(),
+            "{exit:?}: a failed commit wakes nothing"
+        );
+        assert!(
+            read_outgoing(&db, pid).await.is_empty(),
+            "{exit:?}: nothing was sequenced"
+        );
+    }
+}
+
+/// Dropping the transaction future after its enqueue drops the wake with it:
+/// the rows were never committed and nothing may wake a sequencer for them.
+#[tokio::test]
+async fn a_transaction_future_dropped_before_it_completes_wakes_nothing() {
+    let db = setup_db("ch24_dropped_future").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+
+    let outbox = Arc::clone(&t.outbox);
+    let (sent, sent_rx) = tokio::sync::oneshot::channel::<crate::outbox::Wake>();
+    let (_gate, gate_rx) = tokio::sync::oneshot::channel::<()>();
+    let fut = db.clone().transaction(move |tx| {
+        let outbox = Arc::clone(&outbox);
+        Box::pin(async move {
+            let handle = outbox
+                .enqueue(tx, commit_wake_record(0))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            sent.send(handle)
+                .expect("the test reads the handle before aborting");
+            // Park here so the future is dropped mid-transaction, deterministically
+            // after the enqueue and before the commit. The gate is never opened;
+            // the task stays parked until the test aborts it.
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the gate is never opened; the task parks here until the test aborts it"
+            )]
+            let _ = gate_rx.await;
+            Ok(())
+        })
+    });
+    let task = tokio::spawn(fut);
+    let handle = sent_rx
+        .await
+        .expect("the enqueue ran inside the transaction");
+
+    task.abort();
+    // The aborted task is awaited and its join error checked before the wake
+    // asserts: a not-yet-cancelled transaction could otherwise still commit
+    // underneath them.
+    let joined = task.await;
+    assert!(
+        matches!(&joined, Err(error) if error.is_cancelled()),
+        "the aborted task ends as a cancellation, got {joined:?}"
+    );
+    assert_eq!(handle.ids().len(), 1, "the enqueue wrote one row");
+    assert!(
+        t.prioritizer.take().is_none(),
+        "a dropped transaction future wakes nothing"
+    );
+    assert!(
+        read_outgoing(&db, pid).await.is_empty(),
+        "nothing was sequenced"
+    );
+}
+
+/// `discard()` on one handle cancels that wake's fire at commit and leaves the
+/// other wakes of the same transaction to fire.
+#[tokio::test]
+async fn a_discarded_handle_cancels_its_wake_and_leaves_the_others_of_the_same_transaction_to_fire()
+{
+    let db = setup_db("ch24_discard_cancels").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 2).await.unwrap();
+    let pids = t.outbox.all_partition_ids();
+
+    let outbox = Arc::clone(&t.outbox);
+    let (_db, result) = db
+        .transaction(move |tx| {
+            let outbox = Arc::clone(&outbox);
+            Box::pin(async move {
+                let first = outbox
+                    .enqueue(tx, commit_wake_record(0))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                first.discard();
+                let second = outbox
+                    .enqueue(tx, commit_wake_record(1))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok(second)
+            })
+        })
+        .await;
+    let second = result.expect("the transaction commits");
+
+    let mut dirtied = Vec::new();
+    while let Some(guard) = t.prioritizer.take() {
+        dirtied.push(guard.partition_id());
+        guard.processed();
+    }
+    assert_eq!(
+        dirtied,
+        vec![pids[1]],
+        "only the kept handle's partition fires at commit"
+    );
+    assert_eq!(second.partitions(), &[pids[1]]);
+}
+
+/// A connection taken before the transaction and used inside it autocommits,
+/// so its wake stays live: nothing wakes until the test calls `fire()`.
+///
+/// The connection is the owning `SecureConn` wrapper over the same pool: a
+/// transaction closure's future must own what it carries, and a `DbConn`
+/// borrows its `Db`. The connection's enqueue is the closure's only write: on
+/// `SQLite` a second writer inside the same transaction would collide with the
+/// write lock the transaction holds once `tx` writes.
+#[tokio::test]
+async fn an_enqueue_on_a_connection_taken_before_the_transaction_returns_a_live_wake() {
+    let db = setup_db_pool2("ch24_conn_live").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+
+    let conn = crate::secure::SecureConn {
+        conn: db.sea_internal(),
+    };
+    let outbox = Arc::clone(&t.outbox);
+    let (_db, result) = db
+        .transaction(move |_tx| {
+            let outbox = Arc::clone(&outbox);
+            Box::pin(async move {
+                outbox
+                    .enqueue(&conn, commit_wake_record(0))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))
+            })
+        })
+        .await;
+    let handle = result.expect("the transaction commits");
+
+    assert!(
+        t.prioritizer.take().is_none(),
+        "the transaction's commit does not fire a connection enqueue's wake"
+    );
+    handle.fire();
+    let guard = t
+        .prioritizer
+        .take()
+        .expect("the connection's live wake fires by hand");
+    assert_eq!(guard.partition_id(), pid);
+    guard.processed();
+}
+
+/// A legacy `SecureTx` transaction opened inside a toolkit transaction's
+/// closure does not run through the toolkit guard, so its enqueue's wake stays
+/// live and `fire()` wakes.
+#[tokio::test]
+async fn an_enqueue_on_a_legacy_secure_tx_stays_live_inside_a_toolkit_transaction_closure() {
+    let db = setup_db_pool2("ch24_secure_tx_live").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+
+    let secure_conn = crate::secure::SecureConn {
+        conn: db.sea_internal(),
+    };
+    let outbox = Arc::clone(&t.outbox);
+    let (_db, result) = db
+        .transaction(move |_tx| {
+            let outbox = Arc::clone(&outbox);
+            Box::pin(async move {
+                let (_conn, secure) = secure_conn
+                    .transaction_with(|stx| {
+                        let outbox = Arc::clone(&outbox);
+                        Box::pin(async move {
+                            outbox
+                                .enqueue(stx, commit_wake_record(0))
+                                .await
+                                .map_err(|e| anyhow::anyhow!("{e}"))
+                        })
+                    })
+                    .await;
+                secure
+            })
+        })
+        .await;
+    let handle = result.expect("both transactions commit");
+
+    assert!(
+        t.prioritizer.take().is_none(),
+        "the toolkit commit does not fire a SecureTx enqueue's wake"
+    );
+    handle.fire();
+    let guard = t.prioritizer.take().expect("the SecureTx wake is live");
+    assert_eq!(guard.partition_id(), pid);
+    guard.processed();
+}
+
+/// An enqueue on a transaction other than the inner collector's own: its wake
+/// stays live and the inner commit does not fire it.
+///
+/// The outer transaction is begun inside the inner closure (a closure's future
+/// must own what it carries, so a transaction begun outside cannot be carried
+/// in) and rolled back after the enqueue.
+#[tokio::test]
+async fn an_enqueue_on_an_outer_transaction_stays_live_and_an_inner_commit_does_not_fire_it() {
+    let db = setup_db_pool2("ch24_outer_tx_live").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+
+    let other_db = db.clone();
+    let outbox = Arc::clone(&t.outbox);
+    let (_db, result) = db
+        .transaction(move |_inner_tx| {
+            let outbox = Arc::clone(&outbox);
+            Box::pin(async move {
+                let outer_txn = other_db.begin_tx().await.expect("outer transaction");
+                let outer_tx = crate::secure::DbTx { tx: &outer_txn };
+                let handle = outbox
+                    .enqueue(&outer_tx, commit_wake_record(0))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                drop(outer_txn);
+                Ok(handle)
+            })
+        })
+        .await;
+    let handle = result.expect("the inner transaction commits");
+
+    assert!(
+        t.prioritizer.take().is_none(),
+        "the inner commit does not fire another transaction's wake"
+    );
+    handle.fire();
+    let guard = t.prioritizer.take().expect("the outer wake is live");
+    assert_eq!(guard.partition_id(), pid);
+    guard.processed();
+}
+
+/// The retry test's domain error: `Retryable` carries a constructed `SQLite`
+/// BUSY `DbErr` that `is_retryable_contention` recognises, as
+/// `tests/retry_helper_sqlite.rs` builds it.
+#[derive(Debug)]
+enum RetryError {
+    Retryable(sea_orm::DbErr),
+    #[expect(
+        dead_code,
+        reason = "constructed for the error path through `From<crate::DbError>`, but the \
+                  retry test only matches `Retryable`"
+    )]
+    Db(crate::DbError),
+}
+
+impl From<crate::DbError> for RetryError {
+    fn from(e: crate::DbError) -> Self {
+        RetryError::Db(e)
+    }
+}
+
+/// Under `transaction_with_retry`, only the wakes of the attempt that commits
+/// fire: attempt 1 enqueues into one partition and fails with a constructed
+/// `SQLite` BUSY error, attempt 2 enqueues into another and commits.
+#[tokio::test]
+async fn a_retried_attempt_fires_only_the_wakes_of_the_attempt_that_commits() {
+    let db = setup_db("ch24_retry_own_wakes").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 2).await.unwrap();
+    let pids = t.outbox.all_partition_ids();
+
+    let attempts = Arc::new(AtomicU32::new(0));
+    let attempts_body = Arc::clone(&attempts);
+    let outbox = Arc::clone(&t.outbox);
+    let result: Result<crate::outbox::Wake, RetryError> = db
+        .transaction_with_retry(
+            crate::secure::TxConfig::default(),
+            |e| match e {
+                RetryError::Retryable(err) => Some(err),
+                RetryError::Db(_) => None,
+            },
+            move |tx| {
+                let outbox = Arc::clone(&outbox);
+                let attempts = Arc::clone(&attempts_body);
+                Box::pin(async move {
+                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                    let partition = match attempt {
+                        0 => 0,
+                        _ => 1,
+                    };
+                    let attempt_wake = outbox
+                        .enqueue(tx, commit_wake_record(partition))
+                        .await
+                        .map_err(|e| {
+                            RetryError::Db(crate::DbError::Other(anyhow::anyhow!("{e}")))
+                        })?;
+                    if attempt == 0 {
+                        // Attempt 1's wake is dropped with its collector when the
+                        // attempt fails and is retried.
+                        drop(attempt_wake);
+                        Err(RetryError::Retryable(sea_orm::DbErr::Exec(
+                            sea_orm::RuntimeErr::Internal(
+                                "Execution Error: error returned from database: \
+                                 (code: 5) database is locked"
+                                    .to_owned(),
+                            ),
+                        )))
+                    } else {
+                        Ok(attempt_wake)
+                    }
+                })
+            },
+        )
+        .await;
+    let committed_wake = result.expect("attempt 2 commits");
+    assert_eq!(
+        committed_wake.partitions(),
+        &[pids[1]],
+        "the committing attempt's handle reports its partition"
+    );
+
+    let mut dirtied = Vec::new();
+    while let Some(guard) = t.prioritizer.take() {
+        dirtied.push(guard.partition_id());
+        guard.processed();
+    }
+    assert_eq!(
+        dirtied,
+        vec![pids[1]],
+        "only the committing attempt's partition is woken"
+    );
+    assert_eq!(
+        count_rows(&db, "toolkit_outbox_incoming").await,
+        1,
+        "attempt 1's rows rolled back with its attempt"
+    );
+}
+
+/// Two outboxes in one transaction: each enqueue defers to its own outbox's
+/// collector part, and the commit wakes each outbox's own sequencer.
+#[tokio::test]
+async fn two_outboxes_in_one_transaction_each_wake_their_own_sequencers() {
+    let mut migrations = super::outbox_migrations();
+    migrations.extend(super::outbox_migrations_with_prefix("b_outbox").expect("prefix builds"));
+    let db = setup_db_with_migrations("ch24_two_outboxes", migrations).await;
+
+    let a = make_default_test_outbox().await;
+    a.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let b = TestOutbox {
+        outbox: Arc::new(Outbox::new(OutboxConfig {
+            tables: OutboxTables::new("b_outbox").expect("prefix builds"),
+            ..OutboxConfig::default()
+        })),
+        prioritizer: Arc::new(SharedPrioritizer::new()),
+    };
+    b.outbox.prioritizer.set(Arc::clone(&b.prioritizer)).ok();
+    b.outbox.register_queue(&db, "q", 1).await.unwrap();
+
+    let (a_outbox, b_outbox) = (Arc::clone(&a.outbox), Arc::clone(&b.outbox));
+    let (_db, result) = db
+        .transaction(move |tx| {
+            let (a_outbox, b_outbox) = (Arc::clone(&a_outbox), Arc::clone(&b_outbox));
+            Box::pin(async move {
+                let a_handle = a_outbox
+                    .enqueue(tx, commit_wake_record(0))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                let b_handle = b_outbox
+                    .enqueue(tx, commit_wake_record(0))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                Ok((a_handle, b_handle))
+            })
+        })
+        .await;
+    let (a_handle, b_handle) = result.expect("the transaction commits");
+
+    let a_guard = a.prioritizer.take().expect("outbox a's sequencer wakes");
+    assert_eq!(a_guard.partition_id(), a.outbox.all_partition_ids()[0]);
+    a_guard.processed();
+    let b_guard = b.prioritizer.take().expect("outbox b's sequencer wakes");
+    assert_eq!(b_guard.partition_id(), b.outbox.all_partition_ids()[0]);
+    b_guard.processed();
+
+    assert!(
+        a.prioritizer.take().is_none() && b.prioritizer.take().is_none(),
+        "each outbox woke only its own sequencer"
+    );
+    assert_eq!(a_handle.partitions(), &[a.outbox.all_partition_ids()[0]]);
+    assert_eq!(b_handle.partitions(), &[b.outbox.all_partition_ids()[0]]);
+}
+
+/// A transaction opened inside another's closure is independent: its commit
+/// fires its own wakes, and the outer transaction's later rollback fires
+/// nothing.
+#[tokio::test]
+async fn a_transaction_opened_inside_another_fires_its_own_wakes_at_its_own_commit() {
+    let db = setup_db_pool2("ch24_nested_own_commit").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+
+    let inner_db = db.clone();
+    let outbox = Arc::clone(&t.outbox);
+    let prioritizer = Arc::clone(&t.prioritizer);
+    let (_db, outer) = db
+        .transaction(move |_outer_tx| {
+            let (outbox, prioritizer) = (Arc::clone(&outbox), Arc::clone(&prioritizer));
+            Box::pin(async move {
+                let (_inner_db, inner) = inner_db
+                    .transaction(move |inner_tx| {
+                        let outbox = Arc::clone(&outbox);
+                        Box::pin(async move {
+                            outbox
+                                .enqueue(inner_tx, commit_wake_record(0))
+                                .await
+                                .map_err(|e| anyhow::anyhow!("{e}"))
+                        })
+                    })
+                    .await;
+                let inner_handle = inner.expect("the inner transaction commits");
+                assert_eq!(
+                    inner_handle.partitions(),
+                    &[pid],
+                    "the inner handle still reports its partition"
+                );
+
+                // The inner commit already fired its own wake, before the outer
+                // transaction's outcome was decided.
+                let guard = prioritizer
+                    .take()
+                    .expect("the inner commit fires its own wake");
+                assert_eq!(guard.partition_id(), pid);
+                guard.processed();
+
+                Err::<(), _>(anyhow::anyhow!("roll the outer transaction back"))
+            })
+        })
+        .await;
+    let outer_err = outer.expect_err("the outer transaction rolls back");
+    assert_eq!(
+        outer_err.to_string(),
+        "roll the outer transaction back",
+        "the outer error is the deliberate rollback, not an inner failure"
+    );
+    assert!(
+        t.prioritizer.take().is_none(),
+        "the outer rollback fires nothing of its own"
+    );
 }

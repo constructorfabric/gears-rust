@@ -35,6 +35,8 @@ pub(super) fn authorization(error: AuthzError) -> CanonicalError {
                 .with_detail("AuthZResolverApi: authorization unavailable")
                 .create()
         }
+        // Logged where it was classified; the detail stays off the wire.
+        AuthzError::Internal(detail) => CanonicalError::internal(detail).create(),
     }
 }
 
@@ -51,6 +53,24 @@ pub(super) fn storage(error: RepoError) -> CanonicalError {
             tracing::warn!(%error, "commercial storage unavailable");
             CanonicalError::service_unavailable()
                 .with_detail("PricingStorage: receipt storage unavailable")
+                .create()
+        }
+    }
+}
+
+/// A purchase assessment's failure to read the stored catalog (D-568): it reads no receipt, so
+/// its faults name the catalog. Exhausted contention is the plan read's retryable conflict.
+pub(super) fn catalog_storage(error: RepoError) -> CanonicalError {
+    match error {
+        RepoError::Conflict { code } => crate::infra::pricing_reads::plan_conflict(code),
+        RepoError::CorruptRow(reason) => {
+            tracing::error!(%reason, "invalid stored catalog row read by a purchase assessment");
+            CanonicalError::internal("invalid stored catalog row").create()
+        }
+        error => {
+            tracing::warn!(%error, "pricing catalog storage unavailable to a purchase assessment");
+            CanonicalError::service_unavailable()
+                .with_detail("PricingStorage: catalog storage unavailable")
                 .create()
         }
     }

@@ -43,6 +43,7 @@ const ERROR_STATE_TTL: Duration = Duration::from_mins(5);
 // ---------------------------------------------------------------------------
 
 /// Result of [`PartitionScheduler::ack_processed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AckResult {
     /// Partition consumed. No further action needed.
     Consumed,
@@ -143,6 +144,13 @@ impl PartitionScheduler {
         self.pending
             .first()
             .is_some_and(|&(dirty_since, _)| dirty_since <= now)
+    }
+
+    /// The earliest pending entry with the time left before it is eligible;
+    /// zero once it is. `None` when nothing is pending.
+    fn next_deferred(&self, now: Instant) -> Option<(i64, Duration)> {
+        let &(dirty_since, pid) = self.pending.first()?;
+        Some((pid, dirty_since.saturating_duration_since(now)))
     }
 
     /// Ack: partition processed successfully. Removes from `claimed`, clears
@@ -328,7 +336,8 @@ impl SharedPrioritizer {
         Arc::clone(&self.notify)
     }
 
-    /// Fire-and-forget sequencer wakeup. Used by `Outbox::flush()`.
+    /// Fire-and-forget sequencer wakeup. Used by `Wake::fire`, the transaction
+    /// commit collector, and the reconciler.
     pub(crate) fn wake_sequencers(&self) {
         self.notify.notify_one();
     }
@@ -417,6 +426,30 @@ impl SharedPrioritizer {
             prioritizer: Arc::clone(self),
             acked: false,
         })
+    }
+
+    /// The earliest pending partition, with the time left before it is
+    /// eligible.
+    ///
+    /// A sequencer calls this when a pass would otherwise idle: after
+    /// [`take()`](Self::take) returns `None`, or after a pass that claimed no
+    /// rows or was skipped. An entry still cooling down gives its remaining
+    /// cooldown; sleeping for it retries that partition when the cooldown
+    /// ends, with no further wake.
+    ///
+    /// An entry that is already eligible gives a wait of zero and the caller
+    /// runs its next pass at once: for example a partition requeued by
+    /// [`PartitionGuard::skipped`], one re-dirtied while it was claimed, or a
+    /// cooldown that ended after `take`'s clock read. `None` means nothing is
+    /// pending at all. Entries still in the inbox are not read here; the push
+    /// that put them there notified the sequencers.
+    #[must_use]
+    pub fn next_deferred(&self) -> Option<(i64, Duration)> {
+        let sched = self
+            .scheduler
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        sched.next_deferred(Instant::now())
     }
 }
 
@@ -624,7 +657,7 @@ mod tests {
         sched.absorb([(42, now)].into_iter());
         sched.pop(now);
         sched.absorb([(42, now)].into_iter()); // redirtied
-        assert!(matches!(sched.ack_processed(42), AckResult::Redirtied));
+        assert_eq!(sched.ack_processed(42), AckResult::Redirtied);
         // Should be back in pending
         assert!(sched.pop(Instant::now()).is_some());
     }
@@ -1121,6 +1154,74 @@ mod tests {
         let g = sp.take().unwrap();
         assert_eq!(g.partition_id(), 10);
         g.processed();
+    }
+
+    // --- next_deferred ---
+
+    #[test]
+    fn next_deferred_reports_the_earliest_cooldown_remaining() {
+        let sp = make_shared();
+        sp.push_dirty(42);
+        let guard = sp.take().expect("a guard");
+        assert_eq!(guard.partition_id(), 42);
+        guard.error();
+
+        // A later partition must not displace the earlier one.
+        sp.push_dirty_at(43, Instant::now() + Duration::from_secs(5));
+        assert!(sp.take().is_none(), "both entries are deferred");
+
+        let (pid, wait) = sp
+            .next_deferred()
+            .expect("the errored partition is deferred");
+        assert_eq!(pid, 42, "the earliest deferred entry");
+        assert!(
+            wait <= Duration::from_millis(200),
+            "the earlier cooldown's remainder"
+        );
+
+        // An entry whose deadline has passed is still reported, with a zero
+        // wait, so a sequencer whose `take` missed it retries at once.
+        {
+            let mut sched = sp.scheduler.lock().unwrap();
+            let entry = *sched
+                .pending
+                .iter()
+                .find(|(_, pid)| *pid == 42)
+                .expect("the deferred entry");
+            sched.pending.remove(&entry);
+            sched.pending.insert((
+                Instant::now()
+                    .checked_sub(Duration::from_millis(1))
+                    .unwrap(),
+                42,
+            ));
+        }
+        assert_eq!(
+            sp.next_deferred().map(|(pid, wait)| (pid, wait.is_zero())),
+            Some((42, true)),
+        );
+
+        // The passed entry gone, the 5 s entry reports its full remainder: a
+        // zero wait here would retry a live cooldown at once.
+        {
+            let mut sched = sp.scheduler.lock().unwrap();
+            let entry = *sched
+                .pending
+                .iter()
+                .find(|(_, pid)| *pid == 42)
+                .expect("the passed entry");
+            sched.pending.remove(&entry);
+        }
+        let (pid, wait) = sp.next_deferred().expect("the later entry is deferred");
+        assert_eq!(pid, 43, "the only deferred entry");
+        assert!(wait > Duration::from_secs(4), "the 5 s seed's remainder");
+        assert!(
+            wait <= Duration::from_secs(5),
+            "the 5 s seed has not passed"
+        );
+
+        let fresh = make_shared();
+        assert_eq!(fresh.next_deferred(), None);
     }
 
     #[test]

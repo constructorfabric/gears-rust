@@ -1,21 +1,20 @@
-//! Atomic platform policy version transitions. This adapter remains unpublished
-//! until the full storage plugin contract is implemented.
+//! Atomic platform policy version transitions.
 use super::cursor;
 use super::entity::{policy, policy_operation_log, policy_version};
 use super::repo::policy_repo as repo;
-use crate::infra::outbox::{EnqueueError, NotificationEnqueuer};
+use crate::infra::outbox::{AttemptWakes, EnqueueError, NotificationOutbox, settling};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use quota_enforcement_sdk::{
-    NotificationEvent, PageRequest, PageResult, PolicyDraft, PolicyId, PolicyScope, PolicyUpdate,
-    PolicyVersion, PolicyVersionMeta, PolicyVersionState, StorageError, TransitionOutcome,
+    Actor, NotificationEvent, PageRequest, PageResult, PolicyDraft, PolicyId, PolicyScope,
+    PolicyUpdate, PolicyVersion, PolicyVersionMeta, PolicyVersionState, StorageError,
+    TransitionOutcome,
 };
 use sea_orm::Set;
 use std::sync::Arc;
 use time::OffsetDateTime;
 use toolkit_db::secure::{DBRunner, ScopeError};
 use toolkit_db::{Db, DbError};
-use toolkit_security::SecurityContext;
 
 const LOG_TARGET: &str = "qe.storage";
 
@@ -23,7 +22,7 @@ const LOG_TARGET: &str = "qe.storage";
 #[derive(Clone)]
 pub struct SqlPolicyStore {
     db: Db,
-    enqueuer: Arc<dyn NotificationEnqueuer>,
+    enqueuer: Arc<dyn NotificationOutbox>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -228,7 +227,7 @@ fn decode_cursor(cursor: &str) -> Result<u32, StorageError> {
 impl SqlPolicyStore {
     /// Bind the database and same-transaction event enqueuer.
     #[must_use]
-    pub fn new(db: Db, enqueuer: Arc<dyn NotificationEnqueuer>) -> Self {
+    pub fn new(db: Db, enqueuer: Arc<dyn NotificationOutbox>) -> Self {
         Self { db, enqueuer }
     }
 
@@ -238,15 +237,17 @@ impl SqlPolicyStore {
     // @cpt-flow:cpt-cf-quota-enforcement-flow-policy-write:p1
     pub async fn create_policy(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         draft: PolicyDraft,
         events: &[NotificationEvent],
     ) -> Result<PolicyVersion, StorageError> {
-        let actor = ctx.subject_id().to_string();
-        let enqueuer = self.enqueuer.clone();
+        let actor = actor.to_string();
+        let wakes = AttemptWakes::begin(&self.enqueuer);
+        let enqueuer = wakes.enqueuer();
         let events = events.to_vec();
-        self.db
-            .transaction_ref_mapped(move |tx| {
+        settling(
+            wakes,
+            self.db.transaction_ref_mapped(move |tx| {
                 Box::pin(async move {
                     let id = if matches!(draft.scope, PolicyScope::Global) {
                         PolicyId::global()
@@ -299,9 +300,10 @@ impl SqlPolicyStore {
                         .await?;
                     Ok(value)
                 })
-            })
-            .await
-            .map_err(|error| lift("create policy", error))
+            }),
+        )
+        .await
+        .map_err(|error| lift("create policy", error))
     }
 
     /// Create a version above the high-water mark after locking the header.
@@ -310,16 +312,18 @@ impl SqlPolicyStore {
     // @cpt-state:cpt-cf-quota-enforcement-state-policy-version:p1
     pub async fn update_policy(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         id: PolicyId,
         update: PolicyUpdate,
         events: &[NotificationEvent],
     ) -> Result<PolicyVersion, StorageError> {
-        let actor = ctx.subject_id().to_string();
-        let enqueuer = self.enqueuer.clone();
+        let actor = actor.to_string();
+        let wakes = AttemptWakes::begin(&self.enqueuer);
+        let enqueuer = wakes.enqueuer();
         let events = events.to_vec();
-        self.db
-            .transaction_ref_mapped(move |tx| {
+        settling(
+            wakes,
+            self.db.transaction_ref_mapped(move |tx| {
                 Box::pin(async move {
                     let header = repo::header(tx, id.as_str(), true).await?.ok_or_else(|| {
                         StorageError::PolicyNotFound {
@@ -372,9 +376,10 @@ impl SqlPolicyStore {
                     enqueuer.enqueue_all(tx, &events).await?;
                     Ok(value)
                 })
-            })
-            .await
-            .map_err(|error| lift("update policy", error))
+            }),
+        )
+        .await
+        .map_err(|error| lift("update policy", error))
     }
 
     /// Roll back to a retained non-terminal version.
@@ -387,17 +392,19 @@ impl SqlPolicyStore {
     // @cpt-flow:cpt-cf-quota-enforcement-flow-policy-rollback:p1
     pub async fn rollback_policy(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         id: PolicyId,
         target: u32,
         comment: Option<String>,
         events: &[NotificationEvent],
     ) -> Result<TransitionOutcome<PolicyVersion>, StorageError> {
-        let actor = ctx.subject_id().to_string();
-        let enqueuer = self.enqueuer.clone();
+        let actor = actor.to_string();
+        let wakes = AttemptWakes::begin(&self.enqueuer);
+        let enqueuer = wakes.enqueuer();
         let events = events.to_vec();
-        self.db
-            .transaction_ref_mapped(move |tx| {
+        settling(
+            wakes,
+            self.db.transaction_ref_mapped(move |tx| {
                 Box::pin(async move {
                     let header = repo::header(tx, id.as_str(), true).await?.ok_or_else(|| {
                         StorageError::PolicyNotFound {
@@ -457,9 +464,10 @@ impl SqlPolicyStore {
                     // @cpt-end:cpt-cf-quota-enforcement-flow-policy-rollback:p1:inst-prd-rollback-apply
                     Ok(TransitionOutcome::Applied(value))
                 })
-            })
-            .await
-            .map_err(|error| lift("roll back policy", error))
+            }),
+        )
+        .await
+        .map_err(|error| lift("roll back policy", error))
     }
 
     /// Soft-delete a metric policy.
@@ -472,7 +480,7 @@ impl SqlPolicyStore {
     // @cpt-flow:cpt-cf-quota-enforcement-flow-policy-delete:p1
     pub async fn delete_policy(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         id: PolicyId,
         comment: Option<String>,
         events: &[NotificationEvent],
@@ -484,11 +492,13 @@ impl SqlPolicyStore {
             // @cpt-end:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-global
         }
         // @cpt-end:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-global-if
-        let actor = ctx.subject_id().to_string();
-        let enqueuer = self.enqueuer.clone();
+        let actor = actor.to_string();
+        let wakes = AttemptWakes::begin(&self.enqueuer);
+        let enqueuer = wakes.enqueuer();
         let events = events.to_vec();
-        self.db
-            .transaction_ref_mapped(move |tx| {
+        settling(
+            wakes,
+            self.db.transaction_ref_mapped(move |tx| {
                 Box::pin(async move {
                     let header = repo::header(tx, id.as_str(), true).await?.ok_or_else(|| {
                         StorageError::PolicyNotFound {
@@ -513,9 +523,10 @@ impl SqlPolicyStore {
                     // @cpt-end:cpt-cf-quota-enforcement-flow-policy-delete:p1:inst-prd-delete-apply
                     Ok(TransitionOutcome::Applied(()))
                 })
-            })
-            .await
-            .map_err(|error| lift("delete policy", error))
+            }),
+        )
+        .await
+        .map_err(|error| lift("delete policy", error))
     }
 
     /// Read one retained version.
@@ -584,7 +595,7 @@ impl SqlPolicyStore {
 
     /// Every active policy, for the bootstrap catalogue and engine
     /// compatibility scan. Caller-less by contract: this is an internal
-    /// platform read, not a public list API, so no `SecurityContext` narrows it.
+    /// platform read, not a public list API, so no `AccessScope` narrows it.
     ///
     /// # Errors
     /// Backend unavailability, or a corrupt payload.
@@ -695,42 +706,42 @@ impl SqlPolicyStore {
 impl crate::domain::ports::PolicyStore for SqlPolicyStore {
     async fn create_policy(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         draft: PolicyDraft,
         events: &[NotificationEvent],
     ) -> Result<PolicyVersion, StorageError> {
-        Self::create_policy(self, ctx, draft, events).await
+        Self::create_policy(self, actor, draft, events).await
     }
 
     async fn update_policy(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         policy_id: PolicyId,
         update: PolicyUpdate,
         events: &[NotificationEvent],
     ) -> Result<PolicyVersion, StorageError> {
-        Self::update_policy(self, ctx, policy_id, update, events).await
+        Self::update_policy(self, actor, policy_id, update, events).await
     }
 
     async fn rollback_policy(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         policy_id: PolicyId,
         target_version: u32,
         comment: Option<String>,
         events: &[NotificationEvent],
     ) -> Result<TransitionOutcome<PolicyVersion>, StorageError> {
-        Self::rollback_policy(self, ctx, policy_id, target_version, comment, events).await
+        Self::rollback_policy(self, actor, policy_id, target_version, comment, events).await
     }
 
     async fn delete_policy(
         &self,
-        ctx: &SecurityContext,
+        actor: &Actor,
         policy_id: PolicyId,
         comment: Option<String>,
         events: &[NotificationEvent],
     ) -> Result<TransitionOutcome<()>, StorageError> {
-        Self::delete_policy(self, ctx, policy_id, comment, events).await
+        Self::delete_policy(self, actor, policy_id, comment, events).await
     }
 
     async fn read_policy(

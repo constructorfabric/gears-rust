@@ -361,8 +361,11 @@ contract, are:
   signal ([ADR-0005](0005-cpt-cf-adr-eventual-readiness.md)), not a second health system (it is *not* the same
   enum as ADR-0005's readiness-probe `state`). Mapping to ADR-0005:
   `Ready`/`Healthy` correspond to ADR-0005 `Ready`/`Degraded` (serving / `200`); `Registered` to `Starting`
-  (registered, deps not yet resolved); `Quarantined` to a failing readiness probe (`Unhealthy`->`Starting`); and
-  `Draining` to `Draining`. `Unknown` is the **safe default** for a state that could not be determined: the proto
+  (registered, deps not yet resolved); and `Draining` to `Draining`.
+  **Amended by [ADR-0011](0011-cpt-cf-adr-directory-persistence-and-replication.md):** state is now derived from the
+  instance's **lease** plus the state it reports, not written by a background task. `Quarantined` now means **the
+  lease expired** (missed heartbeats), not a failing readiness probe; a failing readiness check is reported as
+  `Starting` (ADR-0005 forces `Starting` on `Unhealthy`) and therefore reads as `Registered`. `Unknown` is the **safe default** for a state that could not be determined: the proto
   `UNSPECIFIED` discriminant and any unrecognised (forward-compat) wire value decode to `Unknown` rather than
   silently reading as `Registered`. It is **non-serving** and carries no ADR-0005 mapping; it exists only so an
   undeterminable state can never be mistaken for a known one. **`resolve_by_labels`**, by contrast, does **not** filter on health: it returns
@@ -379,6 +382,9 @@ contract, are:
     registered under the name exposes the requested endpoint at all - never merely because every instance is
     not-ready. Both transports share this fallback: `resolve_rest_service` and `resolve_grpc_service` prefer
     serving instances and fall back to the not-ready set, returning `None` only on an empty candidate set.
+    A lookup that excludes failed addresses (`resolve_rest_service_excluding` / `resolve_grpc_service_excluding`)
+    keeps the same name scope but has no fallback: it returns a serving instance at another address or not found,
+    or unavailable when the directory cannot evaluate the lookup.
   * **`resolve_by_labels(name, selector)`** returns the **full** matching set **regardless of health**, each
     entry carrying its `state` (`InstanceState`) so the caller can filter; a matched-but-unhealthy instance is
     still returned (`Ok(non-empty)`, distinct from `Ok(empty)` and from a backend error), and applying the
@@ -650,6 +656,32 @@ For the implementing change (reconcile against the landed edge directory rework 
     `openapi_spec` **hash**, not the document: the edge detects a spec change from the hash and fetches the
     document out-of-band via `GetOpenApiSpec`, keeping the polled payload bounded. Labels stay on the paths that
     consume them (`list_instances` / `resolve_by_labels`), so this omission loses no capability.
+  * **Amended by [ADR-0011](0011-cpt-cf-adr-directory-persistence-and-replication.md):** the directory no longer
+    stores OpenAPI documents and `GetOpenApiSpec` is removed (`RegisterInstanceRequest.openapi_spec` / field 6 too).
+    Every enumeration path still carries only the `openapi_spec_hash`; the edge and other consumers now fetch each
+    gear's document from the instance's `/.well-known/openapi.json` and verify it against that hash, rather than
+    calling `GetOpenApiSpec`.
+
+> **Amendment (2026-11-23; endpoint-less listing):** The service-discovery-owned
+> implementation preserves endpoint-less records (`endpoint = None`) in per-gear
+> `list_instances` and `resolve_by_labels` results, leaving fallback to the caller.
+> The cross-gear `ListAllInstances` snapshot includes all routable records,
+> including REST-only instances, and omits records with neither a gRPC nor REST
+> endpoint.
+
+## Extension for Contracts 1.0
+
+The accepted rules above describe ordinary services and targeted lookup
+within a known gear. For a plugin ID whose publisher is unknown, the
+[scoped binding proposal](../../toolkit-contract-binding/ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#scopes-and-transport)
+adds an explicit cross-gear selector. Named lookup and the edge
+snapshot are unchanged. Only a host-declared scoped gRPC service may have
+multiple authorized gear publishers. The Directory rejects unqualified
+lookups of such a service because they could reach a different plugin.
+See [Directory semantics and rollout](../DESIGN.md#cross-gear-discovery-for-scoped-contracts).
+The Directory part is implemented
+([#6844](https://github.com/constructorfabric/gears-rust/issues/6844)).
+The consumer binding still awaits approval and implementation.
 
 ## Traceability
 

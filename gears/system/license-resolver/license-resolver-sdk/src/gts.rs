@@ -18,7 +18,8 @@
 //! which Subject contract types it may be checked against.
 
 use schemars::JsonSchema;
-use toolkit_gts::{GtsTraitsSchema, PluginV1, gts_id, gts_type_schema};
+use toolkit_gts::local::gts_type_schema;
+use toolkit_gts::{GtsTraitsSchema, PluginV1, gts_id};
 
 /// GTS type definition for license resolver plugin instances.
 ///
@@ -139,6 +140,22 @@ pub struct LicenseResourceV1<M: gts::GtsSchema> {
     /// adding any licensing property at the top level.
     pub metadata: M,
 }
+
+/// Well-known **tenant** Subject contract type —
+/// `gts.cf.core.lic.subj.v1~cf.core.lic.tenant.v1~`.
+///
+/// The subject of a check that licenses a whole tenant: `id` is the tenant UUID.
+/// A Resource contract admits it like any other Subject type, through
+/// `admitted_subjects`. No metadata.
+#[derive(Default)]
+#[gts_type_schema(
+    dir_path = "schemas",
+    base = LicenseSubjectV1,
+    type_id = gts_id!("cf.core.lic.subj.v1~cf.core.lic.tenant.v1~"),
+    description = "Tenant Subject licensing contract. `id` is the tenant UUID. No metadata.",
+    properties = ""
+)]
+pub struct LicenseTenantSubjectV1;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

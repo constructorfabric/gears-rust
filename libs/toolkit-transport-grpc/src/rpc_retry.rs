@@ -53,7 +53,7 @@ use tracing::Instrument;
 ///
 /// This struct extracts retry-related settings from [`crate::client::GrpcClientConfig`]
 /// for use with [`call_with_retry`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub struct RpcRetryConfig {
     /// Maximum number of retry attempts (not including the initial call).
@@ -250,10 +250,15 @@ mod tests {
     #[test]
     fn test_default_retry_config() {
         let cfg = RpcRetryConfig::default();
-        assert_eq!(cfg.max_retries, 3);
-        assert_eq!(cfg.backoff_base_ms, 2);
-        assert_eq!(cfg.backoff_factor, 50);
-        assert_eq!(cfg.max_backoff, Duration::from_secs(5));
+        assert_eq!(
+            cfg,
+            RpcRetryConfig {
+                max_retries: 3,
+                backoff_base_ms: 2,
+                backoff_factor: 50,
+                max_backoff: Duration::from_secs(5),
+            }
+        );
     }
 
     #[test]
@@ -262,10 +267,15 @@ mod tests {
         let retry_cfg = RpcRetryConfig::from(&grpc_cfg);
 
         // The two configs share one vocabulary, so `From` copies every field 1:1.
-        assert_eq!(retry_cfg.max_retries, 5);
-        assert_eq!(retry_cfg.backoff_base_ms, grpc_cfg.backoff_base_ms);
-        assert_eq!(retry_cfg.backoff_factor, grpc_cfg.backoff_factor);
-        assert_eq!(retry_cfg.max_backoff, grpc_cfg.max_backoff);
+        assert_eq!(
+            retry_cfg,
+            RpcRetryConfig {
+                max_retries: 5,
+                backoff_base_ms: grpc_cfg.backoff_base_ms,
+                backoff_factor: grpc_cfg.backoff_factor,
+                max_backoff: grpc_cfg.max_backoff,
+            }
+        );
     }
 
     #[test]
@@ -275,10 +285,15 @@ mod tests {
             .with_backoff_factor(1)
             .with_max_backoff(Duration::from_secs(10));
 
-        assert_eq!(cfg.max_retries, 10);
-        assert_eq!(cfg.backoff_base_ms, 200);
-        assert_eq!(cfg.backoff_factor, 1);
-        assert_eq!(cfg.max_backoff, Duration::from_secs(10));
+        assert_eq!(
+            cfg,
+            RpcRetryConfig {
+                max_retries: 10,
+                backoff_base_ms: 200,
+                backoff_factor: 1,
+                max_backoff: Duration::from_secs(10),
+            }
+        );
     }
 
     #[tokio::test]

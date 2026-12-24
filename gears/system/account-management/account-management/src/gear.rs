@@ -2,15 +2,26 @@
 //! and tenant relations.
 //!
 //! Lifecycle:
-//! - `init`: validates config and constructs services; idempotent.
-//! - `serve`: runs the bootstrap saga, then retention/reaper/integrity/conversion
-//!   ticks under one shared cancel-token. A panic in any tick cancels the rest
-//!   so the runtime sees an abort, not a clean shutdown.
+//! - publication (`gts_publication(...)`, run by the runtime before any application `init`):
+//!   AM's and its SDK's declarations, the configured root type and the optional
+//!   TR-plugin instance, admitted with the rest of the process's manifests.
+//! - `init`: validates config and the local root binding,
+//!   constructs every service over both registry APIs (wired before the
+//!   application group, local or remote) and binds the enabled TR plugin to its
+//!   admitted instance; idempotent.
+//! - `serve`: runs the bootstrap saga (with its `idp_wait_timeout` and `strict`
+//!   policy), then retention/reaper/integrity/conversion ticks under one shared
+//!   cancel-token, and reports ready. A panic in any tick cancels the rest so the
+//!   runtime sees an abort, not a clean shutdown.
 //!
 //! Hard dep on tenant-resolver: the in-crate `tr_plugin` publishes the TR
 //! contract from AM's local DB to avoid a cross-gear read fan-out. Trade-off:
 //! AM-internal `Provisioning` rows are filtered server-side before crossing the
 //! TR boundary.
+//!
+//! The host links a database-backed types-registry, or wires both of its APIs from a
+//! remote one (`gts_publication(...)` consumes the platform API, `#[toolkit::consumes]` the
+//! request API); either way both are in the hub before `init`.
 
 use std::sync::{Arc, OnceLock};
 
@@ -39,11 +50,12 @@ use crate::domain::metadata::registry::MetadataSchemaRegistry;
 use crate::domain::metadata::repo::MetadataRepo;
 use crate::domain::metadata::service::MetadataService;
 use crate::domain::metrics::install_facade_bridge;
+use crate::domain::principal_lifecycle::PrincipalLifecycleNotifier;
 use crate::domain::root_type::validate_root_binding;
 use crate::domain::service_account::service::ServiceAccountService;
 use crate::domain::tenant::TenantRepo;
 use crate::domain::tenant::hooks::TenantHardDeleteHook;
-use crate::domain::tenant::resource_checker::ResourceOwnershipChecker;
+use crate::domain::tenant::resource_checker::{AllOwnershipCheckers, ResourceOwnershipChecker};
 use crate::domain::tenant::service::TenantService;
 use crate::domain::tenant_type::TenantTypeChecker;
 use crate::domain::user::service::UserService;
@@ -55,31 +67,34 @@ use crate::infra::storage::migrations::Migrator;
 use crate::infra::storage::repo_impl::{
     AmDbProvider, ConversionRepoImpl, MetadataRepoImpl, TenantHierarchyReadAdapter, TenantRepoImpl,
 };
-use crate::infra::types_registry::{
-    GtsMetadataSchemaRegistry, GtsTenantTypeChecker, register_root_type,
-};
+use crate::infra::tenant_lifecycle::TenantLifecycleDispatcher;
+use crate::infra::types_registry::root_type::desired_root_schema;
+use crate::infra::types_registry::{GtsMetadataSchemaRegistry, GtsTenantTypeChecker};
 use crate::tr_plugin::PluginImpl as TrPluginImpl;
 use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
-use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
-use types_registry_sdk::RegisterResult;
+use toolkit::gts_publication::GtsPublicationInputs;
+use types_registry_sdk::GtsId;
 
 type ConcreteService = TenantService<TenantRepoImpl>;
 
 const ROOT_BINDING_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Bootstrap dependencies captured in `init()` and consumed by
-/// `serve()`. Separating validation (fast, in `init`) from execution
-/// (slow, cancellable, in `serve`) keeps `init()` fail-fast and lets
-/// the orchestrator mark the pod as live before the `IdP` wait begins.
+/// Bootstrap dependencies captured in `init()` and consumed by `serve`.
+/// Separating validation (fast, in `init`) from execution (slow,
+/// cancellable) keeps `init()` fail-fast and lets the orchestrator mark the
+/// pod as live before the `IdP` wait begins.
 struct BootstrapParams {
     config: crate::domain::bootstrap::BootstrapConfig,
     root_type: crate::domain::root_type::RootTypeConfig,
     idp_required: bool,
     repo: Arc<TenantRepoImpl>,
     idp: Arc<dyn IdpPluginClient>,
-    types_registry: Arc<dyn types_registry_sdk::TypesRegistryClient>,
+    types_registry: Arc<dyn types_registry_sdk::PlatformTypesRegistryApi>,
 }
+
+/// The GTS segment of AM's co-located tenant-resolver plugin instance.
+const TR_PLUGIN_SEGMENT: &str = "cf.builtin.account_management_tenant_resolver.plugin.v1";
 
 // Conversion lifecycle knobs (`approval_ttl`, `resolved_retention`,
 // `cleanup_interval`, batch sizes) live on `cfg.conversion` per
@@ -88,11 +103,16 @@ struct BootstrapParams {
 // the conversion service is wired and `serve` spawns the cleanup
 // tick.
 
+#[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "account-management",
-    deps = [authz_resolver, types_registry, resource_group, tenant_resolver],
+    deps = [authz_resolver, resource_group, tenant_resolver],
     capabilities = [db, rest, stateful],
-    lifecycle(entry = "serve", stop_timeout = "30s", await_ready)
+    lifecycle(entry = "serve", stop_timeout = "30s", await_ready),
+    gts_publication(
+        crates = [crate, account_management_sdk],
+        entities = Self::configured_entities,
+    ),
 )]
 pub struct AccountManagementGear {
     service: OnceLock<Arc<ConcreteService>>,
@@ -120,7 +140,7 @@ pub struct AccountManagementGear {
     /// [`Self::service`] so SDK consumers and the REST surface for
     /// `/tenants/{id}/metadata` can drive the list / get / put /
     /// delete / resolve flows without re-discovering the resolved
-    /// `TypesRegistryClient`. Wired during [`Gear::init`]; remains
+    /// `TypesRegistryApi`. Wired during [`Gear::init`]; remains
     /// unset until init runs.
     metadata_service: OnceLock<Arc<MetadataService>>,
     /// Hooks registered before [`Gear::init`] has set up the service.
@@ -129,9 +149,6 @@ pub struct AccountManagementGear {
     /// regardless of init ordering between gears. Always locked
     /// briefly; never held across `await`.
     pending_hard_delete_hooks: Mutex<Vec<TenantHardDeleteHook>>,
-    /// Bootstrap saga parameters validated in `init()`, consumed by
-    /// `serve()`. `None` when bootstrap is not configured, config is
-    /// invalid (non-strict), or after `serve()` has taken the params.
     bootstrap_params: Mutex<Option<BootstrapParams>>,
     /// Concrete [`TenantRepoImpl`] handle, published in `init()` so
     /// `serve()` can construct the
@@ -620,71 +637,40 @@ impl Gear for AccountManagementGear {
 
         let repo = Arc::new(TenantRepoImpl::new(Arc::clone(&db)));
 
-        // Resolve the IdP provider plugin from ClientHub. The single
-        // plugin instance now carries both tenant lifecycle (provision /
-        // deprovision tenant) and user lifecycle (provision / deprovision
-        // / list users) per the combined `IdpPluginClient`
-        // contract. The resolution policy is config-gated by
-        // `idp.required`:
-        //   * `idp.required = true`  → fail-closed at init when the
-        //                              plugin is missing (production
-        //                              posture for deployments that
-        //                              integrate with an external IdP).
-        //   * `idp.required = false` → fall back to `NoopIdpProvider`
-        //                              (dev / test, or AM-only
-        //                              deployments without external
-        //                              user store). Both `create_tenant`
-        //                              and user-ops then return
-        //                              `UnsupportedOperation` at
-        //                              runtime if the saga reaches the
-        //                              IdP step.
-        //
-        // The user-ops REST surface is deferred until
-        // `gears-rust#1813`; gating it with a separate
-        // `idp.user_operations_required` knob can land alongside the
-        // REST surface if deployments need to opt in independently.
-        // FEATURE 2.3 (tenant-type-enforcement) — hard-resolve the
-        // GTS Types Registry client. types-registry is declared in
-        // `deps` so the runtime guarantees init ordering, and AM
-        // genuinely cannot function without it: every Tenant DTO
-        // returned to API consumers carries a `tenant_type` field
-        // sourced from the registry, tenant-type enforcement
-        // (parent/child pairing admission) is the registry's
-        // dedicated job, AND the IdP plugin is now selected via
-        // `choose_plugin_instance` over types-registry-published
-        // `PluginV1<IdpPluginSpecV1>` instances (the vendor-based
-        // resolve below — symmetric with AuthN Resolver). A missing
-        // client would degrade these into null `tenant_type` fields
-        // and admit-everything pairings, which is contract-broken
-        // rather than degraded — so we fail closed at init instead
-        // of binding an inert fallback in production. (Tests construct
-        // the service directly with `inert_tenant_type_checker()`
-        // and bypass this init path.)
-        //
-        // The resolved client is reused for three purposes:
-        //   * the type-compatibility barrier
-        //     ([`GtsTenantTypeChecker`])
-        //   * the `tenant_type_uuid` → chained-id lookup that lowers
-        //     `TenantModel` into the public
-        //     [`account_management_sdk::Tenant`] shape on every
-        //     service-layer CRUD return value.
-        //   * the `IdpPluginSpecV1` instance enumeration used by the
-        //     vendor-based plugin selection block immediately below.
-        let types_registry: Arc<dyn types_registry_sdk::TypesRegistryClient> = ctx
+        // Both registry APIs, in the hub before any application `init`: the
+        // registry's own local clients where it runs here, its resolving REST
+        // clients otherwise (`gts_publication(...)` and `#[toolkit::consumes]` wire both
+        // with the infrastructure). Request reads use `request_registry` with
+        // each caller's context (types-registry SPEC §8.4). Bootstrap, retention and the reaper use
+        // `platform_registry`. Process-wide IdP selection, principal-lifecycle
+        // hook discovery and TR hierarchy reads are named platform exceptions;
+        // see `tr_plugin::plugin_impl` and `infra::principal_lifecycle`.
+        let request_registry = ctx
             .client_hub()
-            .get::<dyn types_registry_sdk::TypesRegistryClient>()
-            .map_err(|e| anyhow::anyhow!("failed to get TypesRegistryClient: {e}"))?;
+            .get::<dyn types_registry_sdk::TypesRegistryApi>()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "account-management: the types-registry tenant API is not wired: {e}"
+                )
+            })?;
+        let platform_registry = ctx
+            .client_hub()
+            .get::<dyn types_registry_sdk::PlatformTypesRegistryApi>()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "account-management: the types-registry platform API is not wired: {e}"
+                )
+            })?;
 
-        // The root-type contract is registered independently from the optional
-        // bootstrap saga and its `strict` policy. At this point Types Registry
-        // is still in configuration mode: registration stages the AM-owned
-        // document, and its system `post_init` validates the complete catalogue
-        // before stateful gears (including AM bootstrap) start.
+        // The root-type contract is published by the `startup` task with AM's
+        // declarations, independently from the optional bootstrap saga and its
+        // `strict` policy, and admitted before bootstrap reads it. Its stored
+        // binding is local and validated here, before any registry write.
         if let Some(root_cfg) = root_type.as_ref() {
             // `tenant_type_uuid` is the durable create-once binding between an
             // existing root row and its configured GTS contract. Reject drift
-            // before mutating the process-local catalogue and before non-strict
-            // bootstrap policy can suppress it.
+            // before any registry write and before non-strict bootstrap policy
+            // can suppress it.
             let root_scope = toolkit_db::secure::AccessScope::allow_all();
             let existing_root = tokio::select! {
                 () = ctx.cancellation_token().cancelled() => {
@@ -713,38 +699,21 @@ impl Gear for AccountManagementGear {
                     root_cfg,
                 )?;
             }
-
-            register_root_type(types_registry.as_ref(), root_cfg)
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!(
-                        "account-management root tenant type registration failed: {error}"
-                    )
-                })?;
-
-            info!(
-                target: "am.root_tenant_type",
-                root_tenant_type = %root_cfg.gts_id,
-                "root tenant type registered for Types Registry startup validation"
-            );
         }
 
         info!("types-registry client resolved from client hub; enabling GTS tenant-type checker");
         let tenant_type_checker: Arc<dyn TenantTypeChecker + Send + Sync> =
-            Arc::new(GtsTenantTypeChecker::new(types_registry.clone()));
+            Arc::new(GtsTenantTypeChecker::new(Arc::clone(&request_registry)));
 
         // IdP provider plugin — lazy vendor-based selection.
         //
-        // AM `Gear::init` runs in toolkit's *config* phase, where
-        // the types-registry catalogue is still in its private
-        // staging buffer and `list_instances` would return 0 for
-        // runtime-registered plugin instances even if the plugin
-        // published earlier in the same init pass. The catalogue
-        // only flips to ready in types-registry's `post_init`
-        // hook, strictly after every gear's init returns. So
-        // resolution MUST happen later — symmetric with how
-        // `authn-resolver` uses `GtsPluginSelector::get_or_init`
-        // (lazy on first API call).
+        // Every IdP plugin instance is admitted to the managed
+        // registry before any application `init` (the GTS barrier),
+        // but each plugin binds its scoped client in its own `init`,
+        // which may run after AM's: there is no `deps` edge to the
+        // selected plugin. So resolution happens later, on first need
+        // (the bootstrap saga or an API call) — symmetric with how
+        // `authn-resolver` uses `GtsPluginSelector::get_or_init`.
         //
         // We hold `Arc<LazyIdpProvider>` instead of the resolved
         // `Arc<dyn IdpPluginClient>` directly. The wrapper
@@ -783,12 +752,13 @@ impl Gear for AccountManagementGear {
         // catalogue cannot be probed at init time — see the
         // `LazyIdpProvider` gear docs for the full rationale.
         // @cpt-begin:cpt-cf-account-management-algo-idp-user-operations-contract-idp-contract-invocation:p1:inst-algo-ici-resolve-plugin
-        let idp: Arc<dyn IdpPluginClient> = Arc::new(LazyIdpProvider::new(
+        let lazy_idp = Arc::new(LazyIdpProvider::new(
             ctx.client_hub(),
-            Arc::clone(&types_registry),
+            Arc::clone(&platform_registry),
             cfg.idp.vendor.clone(),
             cfg.idp.required,
         ));
+        let idp: Arc<dyn IdpPluginClient> = lazy_idp;
         info!(
             configured_vendor = %cfg.idp.vendor,
             required = cfg.idp.required,
@@ -796,23 +766,45 @@ impl Gear for AccountManagementGear {
         );
         // @cpt-end:cpt-cf-account-management-algo-idp-user-operations-contract-idp-contract-invocation:p1:inst-algo-ici-resolve-plugin
 
-        // FEATURE 2.3 follow-up — hard-resolve the Resource Group
-        // client for the soft-delete `tenant_has_resources` probe.
+        // The PEP-gated RG client backs user-membership cleanup on
+        // `delete_user`, which runs under the caller's context.
         // resource-group is declared in `deps` so the runtime guarantees
-        // init ordering, and the probe is load-bearing for soft-delete
-        // safety (DESIGN §3.5): a missing client would silently admit
-        // soft-delete on tenants that still own RG rows, which is
-        // contract-broken rather than degraded — so we fail closed at
-        // init instead of binding an inert fallback in production.
-        // (Tests construct the service directly with
-        // `InertResourceOwnershipChecker` and bypass this init path.)
+        // init ordering; a missing client is fatal.
         let rg_client: Arc<dyn resource_group_sdk::ResourceGroupClient + Send + Sync> = ctx
             .client_hub()
             .get::<dyn resource_group_sdk::ResourceGroupClient>()
             .map_err(|e| anyhow::anyhow!("failed to get ResourceGroupClient: {e}"))?;
-        info!("resource-group client resolved from client hub; enabling RG ownership checker");
+
+        // Soft-delete ownership precondition (DESIGN §3.5). The answer
+        // must not depend on the deleting caller, so no source carries the
+        // caller's context. Both sources are always asked, groups first:
+        //   * the built-in check over the tenant's RG groups, through RG's
+        //     un-gated tenant-ownership read: a group blocks unless its type's
+        //     publisher declares it cleans those groups up at hard delete (the
+        //     `blocks_tenant_deletion` type trait);
+        //   * every registered tenant-lifecycle hook, resolved on each call
+        //     (a hook's gear may init after AM); their cleanup joins the
+        //     hard-delete hooks below. An unreachable hook fails closed
+        //     (503 / deferred cleanup).
+        // A missing RG ownership client would silently admit soft-delete of
+        // tenants that still own groups, so it is fatal at init rather
+        // than replaced by an inert fallback. (Tests construct the service
+        // directly with `InertResourceOwnershipChecker`.)
+        let rg_ownership: Arc<dyn resource_group_sdk::ResourceGroupTenantOwnership + Send + Sync> =
+            ctx.client_hub()
+                .get::<dyn resource_group_sdk::ResourceGroupTenantOwnership>()
+                .map_err(|e| anyhow::anyhow!("failed to get ResourceGroupTenantOwnership: {e}"))?;
+        let rg_checker: Arc<dyn ResourceOwnershipChecker> =
+            Arc::new(RgResourceOwnershipChecker::new(rg_ownership));
+        let tenant_lifecycle = Arc::new(TenantLifecycleDispatcher::new(
+            ctx.client_hub(),
+            Arc::clone(&platform_registry),
+        ));
         let resource_checker: Arc<dyn ResourceOwnershipChecker> =
-            Arc::new(RgResourceOwnershipChecker::new(Arc::clone(&rg_client)));
+            Arc::new(AllOwnershipCheckers::new(vec![
+                rg_checker,
+                Arc::clone(&tenant_lifecycle) as Arc<dyn ResourceOwnershipChecker>,
+            ]));
 
         // PEP boundary (DESIGN §4.2). Hard-fail when no `AuthZResolverApi`
         // is registered: DESIGN §4.3 mandates fail-closed for protected
@@ -835,72 +827,48 @@ impl Gear for AccountManagementGear {
             PolicyEnforcer::new(authz).with_capabilities(vec![Capability::TenantHierarchy]);
         info!("authz-resolver client resolved from client hub; PolicyEnforcer wired");
 
-        // FEATURE 2.6 — idempotent user-group RG type registration.
-        // Must complete before the gear signals ready so the type
-        // is guaranteed to exist for any consumer that resolves AM's
-        // `Running` state. Failure aborts init.
-        // @cpt-begin:cpt-cf-account-management-flow-user-groups-rg-type-registration:p1:inst-flow-rgreg-invoke-algo
-        {
-            use crate::domain::user_groups::registration::RegistrationError;
-            // Resolve the narrow, un-gated bootstrap client instead of the
-            // full `ResourceGroupClient`: at this point in `init` the
-            // platform's `AuthZ` machinery is structurally unreachable (see
-            // `resource_group_sdk::ResourceGroupTypeBootstrap`'s doc
-            // comment for the full rationale). TEMPORARY: this bootstrap
-            // split only exists because the GTS type registry lives inside
-            // the resource-group gear — revisit when it becomes its own
-            // gear (see that trait's "Temporary" doc section).
-            let rg_type_bootstrap: Arc<
-                dyn resource_group_sdk::ResourceGroupTypeBootstrap + Send + Sync,
-            > = ctx
-                .client_hub()
-                .get::<dyn resource_group_sdk::ResourceGroupTypeBootstrap>()
-                .map_err(|e| anyhow::anyhow!("failed to get ResourceGroupTypeBootstrap: {e}"))?;
-            // System-actor context: stable subject UUID across processes
-            // so a future RG-side authz tightening that rejects anonymous
-            // does not regress gear init into permanent fail-closed.
-            let sys_ctx = crate::domain::system_actor::for_gear_init();
-            match crate::domain::user_groups::register_user_group_types(
-                &rg_type_bootstrap,
-                &sys_ctx,
-            )
-            .await
-            {
-                Ok(outcome) => {
-                    info!(
-                        target: "am.user_groups",
-                        ?outcome,
-                        "user-groups RG type registrations completed (member handle + container)"
-                    );
-                }
-                Err(RegistrationError::ServiceUnavailable(detail)) => {
-                    return Err(anyhow::anyhow!(
-                        "user-groups RG type registration failed (service_unavailable): {detail}"
-                    ));
-                }
-                Err(RegistrationError::DivergentSchema(detail)) => {
-                    return Err(anyhow::anyhow!(
-                        "user-groups RG type registration failed (divergent_schema): {detail}"
-                    ));
-                }
-            }
-        }
-        // @cpt-end:cpt-cf-account-management-flow-user-groups-rg-type-registration:p1:inst-flow-rgreg-invoke-algo
+        // FEATURE 2.6 — AM publishes its group and membership schemas
+        // (`crate::gts::rg_types`) before init. RG reads them from Types Registry.
 
         // FEATURE 2.6 — register the cascade cleanup hook so
         // tenant hard-delete removes the tenant's user-group subtree
         // via RG before the `tenants` row is deleted.
         // @cpt-begin:cpt-cf-account-management-flow-user-groups-cascade-cleanup-trigger:p1:inst-flow-cascade-entry
+        let rg_tenant_cleanup: Arc<
+            dyn resource_group_sdk::ResourceGroupTenantCleanup + Send + Sync,
+        > = ctx
+            .client_hub()
+            .get::<dyn resource_group_sdk::ResourceGroupTenantCleanup>()
+            .map_err(|e| anyhow::anyhow!("failed to get ResourceGroupTenantCleanup: {e}"))?;
         self.register_hard_delete_hook(crate::domain::user_groups::build_cascade_cleanup_hook(
-            Arc::clone(&rg_client),
+            rg_tenant_cleanup,
         ));
         // @cpt-end:cpt-cf-account-management-flow-user-groups-cascade-cleanup-trigger:p1:inst-flow-cascade-entry
 
+        // Every tenant-lifecycle hook's cleanup, registered after AM's own
+        // user-group cleanup, so it runs after it, before the IdP deprovision
+        // and row delete. It runs even when the user-group cleanup failed:
+        // hooks do not stop one another (see `domain::tenant::hooks`).
+        self.register_hard_delete_hook(tenant_lifecycle.cleanup_hook());
+
+        // Principal-lifecycle hooks: other gears register a hook to hear
+        // about user deletions and tenant erasures. One dispatcher serves the
+        // `delete_user` path (wired into `UserService` below) and the tenant
+        // erasure (wired into `TenantService` below), which also delivers
+        // `TenantErased` again from the hard-delete pipeline before the
+        // cleanup hooks above run. The dispatcher resolves hooks on every
+        // delivery, so it is safe to build before the registry has committed
+        // the hooks' instances.
+        let principal_lifecycle: Arc<dyn PrincipalLifecycleNotifier> =
+            Arc::new(crate::infra::principal_lifecycle::HookDispatcher::new(
+                ctx.client_hub(),
+                Arc::clone(&platform_registry),
+            ));
+
         // Validate bootstrap config (fast, fail-fast) and store
-        // params for serve(). The saga itself runs in serve() where
-        // the runtime's CancellationToken is available, so IdP-wait
-        // sleeps are interruptible on SIGTERM and the pod's liveness
-        // probe can respond while init() is not blocked.
+        // params for `serve`. The saga itself runs there, under the
+        // lifecycle's cancellation, so IdP-wait sleeps are interruptible
+        // on SIGTERM and the pod's liveness probe can respond meanwhile.
         if let Some(boot_cfg) = cfg.bootstrap.clone() {
             if let Err(err) = boot_cfg.validate() {
                 if boot_cfg.strict {
@@ -922,7 +890,7 @@ impl Gear for AccountManagementGear {
                     idp_required: cfg.idp.required,
                     repo: Arc::clone(&repo),
                     idp: Arc::clone(&idp),
-                    types_registry: Arc::clone(&types_registry),
+                    types_registry: Arc::clone(&platform_registry),
                 });
             }
         }
@@ -932,11 +900,8 @@ impl Gear for AccountManagementGear {
         // constructed afterwards and needs the same validated values.
         let conversion_cfg = cfg.conversion.clone();
         // `cfg` is moved into `TenantService::new` below. Capture the
-        // tr_plugin knobs here so the registration block at the bottom
-        // of `init` can still read them — `enabled`/`priority` are
-        // `Copy`, `vendor` is cloned out as an owned `String`.
+        // tr_plugin knobs the block at the bottom of `init` reads.
         let tr_plugin_enabled = cfg.tr_plugin.enabled;
-        let tr_plugin_vendor = cfg.tr_plugin.vendor.clone();
         let tr_plugin_priority = cfg.tr_plugin.priority;
 
         // Clone the enforcer for the user + metadata + conversion
@@ -961,56 +926,21 @@ impl Gear for AccountManagementGear {
             enforcer,
             cfg,
         );
-        service = service.with_types_registry(Arc::clone(&types_registry));
+        service = service
+            .with_types_registry(
+                Arc::clone(&request_registry),
+                Arc::clone(&platform_registry),
+            )
+            .with_principal_lifecycle(Arc::clone(&principal_lifecycle));
 
-        // Tenant Resolver Plugin (in-process, AM-co-located).
+        // The TR plugin is opt-in (`cfg.tr_plugin.enabled`, default false), so an
+        // incidental AM dependency cannot become the sole resolver candidate.
+        // It shares AM's DB and platform registry client (DESIGN §1.1).
         //
-        // **Opt-in**: gated by `cfg.tr_plugin.enabled`. While the
-        // plugin is still in build-out the default is `false` so a
-        // deploy that incidentally pulls AM into its binary does NOT
-        // register the plugin in either types-registry or
-        // `ClientHub` — without that gate, an AM-only binary would
-        // be the sole candidate under the configured vendor and the
-        // gateway's `choose_plugin_instance` would pick AM regardless
-        // of `priority`.
-        //
-        // Runs BEFORE `self.service.set(...)` below: TR-plugin GTS
-        // registration involves a network round-trip to
-        // types-registry and is fallible (serialization, registry
-        // contract violation, transient unavailability). Publishing
-        // AM's `service` to its `OnceLock` first would leave the
-        // gear half-initialized and non-retriable on TR-plugin
-        // failure (the `OnceLock` would already be taken). Doing TR
-        // registration first preserves the "init() either fully
-        // succeeds or fully fails" contract.
-        //
-        // The plugin owns no state of its own; it borrows AM's `Db`
-        // and the already-resolved `TypesRegistryClient`.
-        // Registration order (when enabled):
-        //   1. Build `PluginImpl` from the shared deps.
-        //   2. Register a `PluginV1<TenantResolverPluginSpecV1>`
-        //      instance in types-registry (with idempotent
-        //      `AlreadyExists` spec verification).
-        //   3. **Only after** types-registry succeeds, bind the
-        //      plugin under a scoped `ClientHub` entry keyed by its
-        //      GTS instance id, matching the pattern in
-        //      `static-tr-plugin` and `rg-tr-plugin`.
-        // Step 3 follows step 2 so a registry failure cannot leave
-        // a stale `ClientHub` entry behind on a fail-closed init.
-        // The discovery race that could occur in the gap (gateway
-        // observes the registered instance but the bound client is
-        // not yet in the hub) is not reachable at init time —
-        // toolkit's init phase is sequential and the TR gateway
-        // resolves plugins lazily on the first user request, after
-        // every dep has finished initializing.
-        //
-        // Co-location rationale (DESIGN §1.1): the plugin's
-        // correctness depends on AM-writer invariants beyond the
-        // two-table schema (transactional `(tenants, tenant_closure)`
-        // maintenance, barrier materialization over
-        // `(ancestor, descendant]`, provisioning lifecycle), which a
-        // standalone crate could not validate at runtime.
-        if tr_plugin_enabled {
+        // Its instance is published with AM's manifest (`configured_entities`)
+        // and admitted before this `init`; its scoped client is bound to the
+        // admitted instance below.
+        let tr_publication = if tr_plugin_enabled {
             // `tr_plugin` is enabled — emit a startup audit warning to
             // make the in-process Tenant Resolver plugin visible in
             // logs and pin the deviation from DESIGN §3.5: the plugin
@@ -1030,80 +960,22 @@ impl Gear for AccountManagementGear {
             let hierarchy_read_adapter = Arc::new(TenantHierarchyReadAdapter::new(Arc::clone(&db)));
             let tr_plugin = Arc::new(TrPluginImpl::new(
                 hierarchy_read_adapter,
-                Arc::clone(&types_registry),
+                Arc::clone(&platform_registry),
             ));
-            let tr_instance_id = TenantResolverPluginSpecV1::gts_make_instance_id(
-                "cf.builtin.account_management_tenant_resolver.plugin.v1",
-            );
-            // `vendor` and `priority` are both config-driven. `vendor`
-            // defaults to `"constructorfabric"` to match the default in
-            // `TenantResolverConfig::default()` — deploys that
-            // override `tenant-resolver.vendor` MUST also override
-            // `account-management.tr_plugin.vendor` to the same
-            // string, otherwise AM's instance is registered but
-            // never selectable by the gateway. `priority` defaults
-            // well above every in-tree alternative (`rg-tr-plugin`
-            // = 50, `static-tr-plugin` = 100) so even with
-            // `enabled = true` AM does NOT win selection when
-            // those plugins coexist. Full rationale lives on
-            // `config::TrPluginConfig`.
-            let tr_instance = PluginV1::<TenantResolverPluginSpecV1> {
-                id: tr_instance_id.clone(),
-                vendor: tr_plugin_vendor,
-                priority: tr_plugin_priority,
-                properties: TenantResolverPluginSpecV1,
-            };
-            let tr_instance_json = serde_json::to_value(&tr_instance)
-                .map_err(|e| anyhow::anyhow!("tr-plugin: serialize instance failed: {e}"))?;
-            let tr_results = types_registry
-                .register(vec![tr_instance_json.clone()])
-                .await?;
-            // Idempotent restart: treat `AlreadyExists` as success only
-            // when the stored spec matches our current serialized
-            // instance; fail otherwise so a stale registration under
-            // the same ID surfaces immediately.
-            for result in &tr_results {
-                if let RegisterResult::Err { error, .. } = result {
-                    if matches!(
-                        error,
-                        toolkit_canonical_errors::CanonicalError::AlreadyExists { .. }
-                    ) {
-                        let existing = types_registry
-                            .get_instance(tr_instance_id.as_ref())
-                            .await
-                            .map_err(|e| {
-                            anyhow::anyhow!("tr-plugin: verify existing instance: {e}")
-                        })?;
-                        if existing.object != tr_instance_json {
-                            return Err(anyhow::anyhow!(
-                                "tr-plugin: instance already registered with a different spec"
-                            ));
-                        }
-                    } else {
-                        return Err(anyhow::anyhow!("tr-plugin: registration failed: {error}"));
-                    }
-                }
-            }
-            // Only after types-registry has accepted the instance
-            // (or confirmed an idempotent restart) do we publish the
-            // scoped client to the hub. A failure above returns Err
-            // before we reach this point, leaving `ClientHub`
-            // untouched.
-            let tr_api: Arc<dyn TenantResolverPluginClient> = tr_plugin;
-            ctx.client_hub()
-                .register_scoped::<dyn TenantResolverPluginClient>(
-                    ClientScope::gts_id(&tr_instance_id),
-                    tr_api,
-                );
-            info!(
-                tr_plugin_instance_id = %tr_instance_id,
-                "tenant-resolver plugin registered (in-process, AM-co-located)"
-            );
+            Some(tr_plugin as Arc<dyn TenantResolverPluginClient>)
         } else {
             info!(
                 "tenant-resolver plugin (AM-co-located) is disabled by config; \
                  set `account-management.tr_plugin.enabled = true` to opt in"
             );
+            None
+        };
+        if let Some(tr_plugin) = tr_publication {
+            toolkit::plugins::bind_plugin_instances::<TenantResolverPluginSpecV1, _>(
+                &ctx.client_hub(),
+                ctx.gts_publication_manifest()?.documents(),
+                &tr_plugin,
+            )?;
         }
 
         // Build the conversion-request domain service alongside the
@@ -1142,23 +1014,35 @@ impl Gear for AccountManagementGear {
         // `IdpPluginClient` plugin came in via `ClientHub`
         // earlier in this `init`. Per
         // `cpt-cf-account-management-constraint-no-user-storage` the
-        // service holds NO storage handles -- every read and write
-        // is a live pass-through to the IdP.
+        // service stores no user data -- every read and write of a user
+        // is a live pass-through to the IdP. Its one storage handle is
+        // the record of unfinished deletions (two ids, kept only while a
+        // deletion is in flight), an operation marker rather than user
+        // data.
         let user_service = Arc::new(
             UserService::new(
                 Arc::clone(&repo) as Arc<dyn TenantRepo>,
                 Arc::clone(&idp),
-                Arc::clone(&types_registry),
+                Arc::clone(&request_registry),
                 user_enforcer,
             )
             // Wire RG-membership cleanup so `delete_user` removes
             // dangling rows from RG's `resource_group_membership` table
             // referencing the deleted AM user. Without this, hard-
             // deleted users leave orphaned `(group_id,
-            // gts.cf.core.rg.type.v1~cf.core.am.user.v1~, user_uuid)`
+            // gts.cf.core.am.user.v1~, user_uuid)`
             // rows that surface in group-member listings until the
             // RG-side cleanup pipeline catches up.
             .with_rg_membership_cleanup(Arc::clone(&rg_client))
+            // Tell other gears' principal-lifecycle hooks the user is
+            // gone, so their state keyed by the user goes with it.
+            .with_principal_lifecycle(Arc::clone(&principal_lifecycle))
+            // Record each deletion before the IdP call, so a retry can
+            // finish one the IdP has already carried out and a DELETE
+            // for a user the tenant does not have stays a no-op.
+            .with_pending_deprovisions(Arc::new(
+                crate::infra::storage::repo_impl::PendingDeprovisionRepoImpl::new(Arc::clone(&db)),
+            ))
             // Plumb the per-deployment `listing.max_top` so the user
             // listing surface honors the operator knob uniformly with
             // tenant / conversion / metadata listings.
@@ -1166,7 +1050,7 @@ impl Gear for AccountManagementGear {
         );
 
         // Build the service-account domain service. Shares the same
-        // `TenantRepoImpl` + `TypesRegistryClient` the user service uses
+        // `TenantRepoImpl` + request registry client the user service uses
         // for the tenant guard, and the same resolved `IdpPluginClient`
         // — machine identities are a separate PEP resource type, not a
         // separate provider. Holds no storage handles: like the user
@@ -1175,35 +1059,17 @@ impl Gear for AccountManagementGear {
         let service_account_service = Arc::new(ServiceAccountService::new(
             Arc::clone(&repo) as Arc<dyn TenantRepo>,
             Arc::clone(&idp),
-            Arc::clone(&types_registry),
+            Arc::clone(&request_registry),
             service_account_enforcer,
         ));
 
-        // Build the tenant-metadata domain service.
-        //
-        // Three dependencies (per
-        // `domain::metadata::service::MetadataService::new`):
-        // * `Arc<dyn MetadataRepo>` — production `MetadataRepoImpl`
-        //   over the shared `AmDbProvider`.
-        // * `Arc<dyn TenantRepo>` — the same `TenantRepoImpl` already
-        //   built earlier in `init`; the resolve walk-up consults it
-        //   on every ancestor hop.
-        // * `Arc<dyn MetadataSchemaRegistry>` — the new
-        //   `GtsMetadataSchemaRegistry` adapter wrapping the resolved
-        //   `TypesRegistryClient`. Reads `inheritance_policy` from
-        //   `effective_traits()["inheritance_policy"]`; missing /
-        //   non-`"inherit"` values collapse to the documented
-        //   `override_only` default per FEATURE §3.1.
-        //
-        // The `idp.required` policy DOES NOT apply here: the metadata
-        // subsystem depends on `TypesRegistryClient` (already
-        // hard-required up-stream when `types-registry` was resolved),
-        // so the service is always built. There is no fall-back stub
-        // in production — tests construct `MetadataService::new`
-        // directly with a `StubMetadataSchemaRegistry`.
+        // Metadata always uses the request registry, independently of `idp.required`.
+        // The production adapter reads effective `inheritance_policy` for each caller;
+        // only "inherit" overrides the default "override_only" (FEATURE §3.1).
         let metadata_repo: Arc<dyn MetadataRepo> = Arc::new(MetadataRepoImpl::new(Arc::clone(&db)));
-        let schema_registry: Arc<dyn MetadataSchemaRegistry> =
-            Arc::new(GtsMetadataSchemaRegistry::new(Arc::clone(&types_registry)));
+        let schema_registry: Arc<dyn MetadataSchemaRegistry> = Arc::new(
+            GtsMetadataSchemaRegistry::new(Arc::clone(&request_registry)),
+        );
         let metadata_service = Arc::new(
             MetadataService::new(
                 metadata_repo,
@@ -1315,6 +1181,56 @@ impl Gear for AccountManagementGear {
             .register::<dyn account_management_sdk::AccountManagementClient>(am_client);
 
         Ok(())
+    }
+}
+
+/// AM's co-located tenant-resolver plugin instance, as `(GTS id, document)`.
+fn tr_plugin_registration(
+    vendor: &str,
+    priority: i16,
+) -> anyhow::Result<(GtsId, serde_json::Value)> {
+    let id = TenantResolverPluginSpecV1::gts_make_instance_id(TR_PLUGIN_SEGMENT);
+    // `vendor` and `priority` are both config-driven. `vendor` defaults to
+    // `"constructorfabric"` to match `TenantResolverConfig::default()` — deploys
+    // that override `tenant-resolver.vendor` MUST also override
+    // `account-management.tr_plugin.vendor`, otherwise AM's instance is
+    // registered but never selectable. `priority` defaults well above every
+    // in-tree alternative (`rg-tr-plugin` = 50, `static-tr-plugin` = 100) so AM
+    // does NOT win selection when those plugins coexist. Full rationale lives on
+    // `config::TrPluginConfig`.
+    let instance = PluginV1::<TenantResolverPluginSpecV1> {
+        id: id.clone(),
+        vendor: vendor.to_owned(),
+        priority,
+        properties: TenantResolverPluginSpecV1,
+    };
+    let document = serde_json::to_value(&instance)
+        .map_err(|e| anyhow::anyhow!("tr-plugin: serialize instance failed: {e}"))?;
+    Ok((GtsId::try_new(id.as_ref())?, document))
+}
+
+impl AccountManagementGear {
+    /// The publication's config-only documents: the configured root type and,
+    /// when enabled, the TR-plugin instance.
+    fn configured_entities(
+        inputs: &GtsPublicationInputs<'_>,
+    ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
+        let cfg: AccountManagementConfig = inputs.config_or_default()?;
+        let mut entities = Vec::new();
+        if let Some(root_cfg) = cfg
+            .resolved_root_type()
+            .map_err(|err| anyhow::anyhow!("account-management root-type config invalid: {err}"))?
+        {
+            let id = root_cfg.validated_id().map_err(anyhow::Error::msg)?;
+            entities.push((GtsId::try_new(id)?, desired_root_schema(&root_cfg)?));
+        }
+        if cfg.tr_plugin.enabled {
+            entities.push(tr_plugin_registration(
+                &cfg.tr_plugin.vendor,
+                cfg.tr_plugin.priority,
+            )?);
+        }
+        Ok(entities)
     }
 }
 

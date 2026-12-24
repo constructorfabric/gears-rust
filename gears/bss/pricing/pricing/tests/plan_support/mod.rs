@@ -42,6 +42,8 @@ struct SkuResource;
 
 /// Who a registry call was made as: subject id, subject type, and the tenant it asked for.
 pub type Caller = (Uuid, Option<String>, Uuid);
+/// Products' `sku:service_read` grants: each a principal and the tenant it is granted at.
+pub type ServiceGrants = std::collections::BTreeSet<(Uuid, Uuid)>;
 /// One SKU as the catalog answers it.
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -59,6 +61,8 @@ pub struct Entry {
 pub struct Catalog {
     pub skus: Mutex<BTreeMap<Uuid, Entry>>,
     pub down: AtomicBool,
+    /// Fail only a selected dated read, so a basket can observe a later outage.
+    pub unavailable_version: Mutex<Option<Uuid>>,
     pub contended: AtomicBool,
     /// Every `sku_for_write` call, answered or not.
     pub reads: AtomicUsize,
@@ -88,6 +92,30 @@ pub struct Catalog {
     /// Opt-in: a `release` waits this many milliseconds before it answers (a slow Products).
     /// Zero (the default) answers at once.
     pub stall_releases_ms: AtomicU64,
+    /// Opt-in: Products' `sku:service_read` grants, each a principal and the tenant it is
+    /// granted at (products P-D-283). When set, a SKU read applies Products' owner check: a
+    /// caller of another tenant than the one named is 403 `REFERENCE_OWNER_MISMATCH`, except a
+    /// platform service subject on a SKU-head read, which reads when it holds the grant at the
+    /// named tenant and is Products' 403 when it does not. Unset (the default) checks no tenant.
+    pub service_readers: Mutex<Option<ServiceGrants>>,
+    /// Who each `sku_for_write` call was made as: subject id, subject type and the tenant asked
+    /// for, in call order.
+    pub sku_readers: Mutex<Vec<Caller>>,
+    /// Opt-in: SKUs whose head Products no longer serves (`sku_for_write` is Products' 404) while
+    /// their dated versions still read. Empty (the default) serves every declared SKU's head.
+    pub absent_heads: Mutex<std::collections::BTreeSet<Uuid>>,
+    /// Opt-in: SKUs whose head read fails as Products not answering (503), while every other
+    /// read answers. Empty (the default) fails none.
+    pub unavailable_heads: Mutex<std::collections::BTreeSet<Uuid>>,
+    /// A malformed head fails both the batch containing it and its individual read.
+    pub corrupt_head: Mutex<Option<Uuid>>,
+    /// Every `skus_for_write` (batch) call, answered or not. Each id it reads is also counted in
+    /// `reads`, as the trait's default reads them one by one.
+    pub batch_reads: AtomicUsize,
+    /// Opt-in: SKUs Products answers as retiring (`retire_pending`). Empty by default.
+    pub retiring: Mutex<std::collections::BTreeSet<Uuid>>,
+    /// Opt-in: SKUs Products answers as not sellable. Empty by default.
+    pub unsellable: Mutex<std::collections::BTreeSet<Uuid>>,
 }
 impl Catalog {
     /// Arm the dated reads (see `versions`) and add one published version of a declared SKU.
@@ -146,6 +174,11 @@ impl Catalog {
     pub fn readers(&self, principals: impl IntoIterator<Item = Uuid>) {
         *self.readers.lock().unwrap() = Some(principals.into_iter().collect());
     }
+    /// Products grants `sku:service_read` to these principals at these tenants from now on, and
+    /// checks the tenant of every SKU read (see `service_readers`).
+    pub fn service_readers(&self, grants: impl IntoIterator<Item = (Uuid, Uuid)>) {
+        *self.service_readers.lock().unwrap() = Some(grants.into_iter().collect());
+    }
     /// Only these principals may reserve, confirm or release from now on (products `reference`).
     pub fn referencers(&self, principals: impl IntoIterator<Item = Uuid>) {
         *self.referencers.lock().unwrap() = Some(principals.into_iter().collect());
@@ -172,9 +205,48 @@ impl Catalog {
                 .create())
         })
     }
-    /// Products' 403 for a caller without products `read`, when the opt-in set is armed.
-    fn read_denied(&self, ctx: &SecurityContext) -> Result<(), CanonicalError> {
+    /// Products' owner check of a SKU read, when `service_readers` is armed (products P-D-283):
+    /// `None` for a caller of the named tenant, whose grants decide. A platform service subject
+    /// of another tenant on a SKU-head read (`head`) is judged on `sku:service_read` at the named
+    /// tenant; any other caller of another tenant is `REFERENCE_OWNER_MISMATCH`.
+    fn owner_check(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        head: bool,
+    ) -> Option<Result<(), CanonicalError>> {
+        let grants = self.service_readers.lock().unwrap();
+        let grants = grants.as_ref()?;
+        if tenant == ctx.subject_tenant_id() {
+            return None;
+        }
+        let service = ctx
+            .subject_type()
+            .is_some_and(|t| bss_pricing::authz::SERVICE_SUBJECT_TYPES.contains(&t));
+        Some(if !(head && service) {
+            Err(SkuResource::permission_denied()
+                .with_reason("REFERENCE_OWNER_MISMATCH")
+                .create())
+        } else if grants.contains(&(ctx.subject_id(), tenant)) {
+            Ok(())
+        } else {
+            Err(SkuResource::permission_denied()
+                .with_reason("SKU_SERVICE_READ_DENIED")
+                .create())
+        })
+    }
+    /// Products' 403 for a caller without products `read`, when the opt-in set is armed, after
+    /// its system-subject rule and its owner check (`owner_check`, `head` as there).
+    fn read_denied(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        head: bool,
+    ) -> Result<(), CanonicalError> {
         if let Some(verdict) = self.system_subject(ctx) {
+            return verdict;
+        }
+        if let Some(verdict) = self.owner_check(ctx, tenant, head) {
             return verdict;
         }
         let readers = self.readers.lock().unwrap();
@@ -213,7 +285,13 @@ impl Catalog {
                 r#type,
                 lifecycle,
                 meter: meter.map(str::to_owned),
-                unit: (r#type == SkuType::Usage).then(|| "VM\u{b7}hour".into()),
+                // The plan fixtures price every SKU per unit, so a recurring or one-time one has
+                // the unit such an entry needs (D-565).
+                unit: match r#type {
+                    SkuType::Usage => Some("VM\u{b7}hour".into()),
+                    SkuType::Recurring | SkuType::OneTime => Some("seat".into()),
+                    SkuType::Bundle => None,
+                },
                 name: format!("sku-{}", &id.to_string()[..8]),
                 gl_code: None,
             },
@@ -222,6 +300,10 @@ impl Catalog {
     /// Change a declared SKU's GL code, as a published `sku_change` would.
     pub fn describe(&self, id: Uuid, gl_code: &str) {
         self.skus.lock().unwrap().get_mut(&id).unwrap().gl_code = Some(gl_code.to_owned());
+    }
+    /// Give a declared SKU another unit, or none, as a build before products P-D-286 served it.
+    pub fn unit(&self, id: Uuid, unit: Option<&str>) {
+        self.skus.lock().unwrap().get_mut(&id).unwrap().unit = unit.map(str::to_owned);
     }
     /// A new published SKU of a type.
     pub fn sku(&self, r#type: SkuType) -> Uuid {
@@ -353,9 +435,23 @@ impl ReferenceRegistryV1 for Catalog {
         }
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.calls.fetch_add(1, Ordering::SeqCst);
-        self.read_denied(ctx)?;
-        if self.down.load(Ordering::SeqCst) {
+        self.sku_readers.lock().unwrap().push((
+            ctx.subject_id(),
+            ctx.subject_type().map(str::to_owned),
+            tenant,
+        ));
+        self.read_denied(ctx, tenant, true)?;
+        if self.down.load(Ordering::SeqCst) || self.unavailable_heads.lock().unwrap().contains(&id)
+        {
             return Err(Self::unavailable());
+        }
+        if *self.corrupt_head.lock().unwrap() == Some(id) {
+            return Err(CanonicalError::internal("invalid SKU head").create());
+        }
+        if self.absent_heads.lock().unwrap().contains(&id) {
+            return Err(SkuResource::not_found("SKU not found")
+                .with_resource("sku")
+                .create());
         }
         let Some(entry) = self.skus.lock().unwrap().get(&id).cloned() else {
             return Err(SkuResource::not_found("SKU not found")
@@ -370,7 +466,7 @@ impl ReferenceRegistryV1 for Catalog {
             r#type: entry.r#type,
             category_id: Some(Uuid::nil()),
             description: String::new(),
-            sellable: true,
+            sellable: !self.unsellable.lock().unwrap().contains(&id),
             lifecycle: entry.lifecycle,
             revision: 1,
             published_version: 1,
@@ -381,7 +477,7 @@ impl ReferenceRegistryV1 for Catalog {
             usage_type_ref: entry.meter,
             unit: entry.unit,
             type_change_pending: false,
-            retire_pending: false,
+            retire_pending: self.retiring.lock().unwrap().contains(&id),
             lifecycle_next: None,
             pending_unit_id: None,
             approved_by_unit_id: None,
@@ -391,6 +487,28 @@ impl ReferenceRegistryV1 for Catalog {
             archived_at: None,
             archived_by: None,
         })
+    }
+    async fn skus_for_write(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        ids: &[Uuid],
+    ) -> Result<Vec<Sku>, CanonicalError> {
+        self.batch_reads.fetch_add(1, Ordering::SeqCst);
+        // The trait's default: each distinct id once, a 404 left out, any other error the call's.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut found = Vec::new();
+        for id in ids {
+            if !seen.insert(*id) {
+                continue;
+            }
+            match self.sku_for_write(ctx, tenant, *id).await {
+                Ok(sku) => found.push(sku),
+                Err(error) if error.status_code() == 404 => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(found)
     }
     async fn sku_version_as_of(
         &self,
@@ -405,8 +523,9 @@ impl ReferenceRegistryV1 for Catalog {
             ctx.subject_type().map(str::to_owned),
             tenant,
         ));
-        self.read_denied(ctx)?;
-        if self.down.load(Ordering::SeqCst) {
+        self.read_denied(ctx, tenant, false)?;
+        if self.down.load(Ordering::SeqCst) || *self.unavailable_version.lock().unwrap() == Some(id)
+        {
             return Err(Self::unavailable());
         }
         let versions = self.versions.lock().unwrap();

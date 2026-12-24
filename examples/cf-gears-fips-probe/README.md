@@ -62,17 +62,20 @@ TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
 TLS_EMPTY_RENEGOTIATION_INFO_SCSV   # standard marker, not a real cipher
 ```
 
-Expected `given_named_groups`:
+Expected `given_named_groups` and `post_quantum_key_agreement` depend on the
+platform; see the platform table in
+[ADR 0006](../../docs/security/fips/adrs/0006-post-quantum-scope.md).
+Today, Linux also offers `X25519MLKEM768` (last) and should report
+`"post_quantum_key_agreement": true`; macOS and Windows offer only:
 
 ```
 secp256r1
 secp384r1
 ```
 
-Expected JSON flags:
+and report `"post_quantum_key_agreement": false`. Always:
 
 ```
-"post_quantum_key_agreement": false
 "unknown_cipher_suite_supported": false
 ```
 
@@ -82,9 +85,9 @@ The probe also prints:
 ✓ No ChaCha20 in ClientHello cipher_suites
 ```
 
-**If you see ChaCha20-Poly1305, x25519, or X25519MLKEM768 in this list, the
-FIPS build is broken** — the provider is offering non-FIPS algorithms on
-the wire.
+**If you see ChaCha20-Poly1305 or plain `x25519` in this list, the FIPS
+build is broken** — the provider is offering non-FIPS algorithms on the wire.
+Hybrid ML-KEM groups (such as `X25519MLKEM768`) are allowed; see ADR 0006.
 
 ### Non-FIPS baseline (for contrast)
 

@@ -1,11 +1,12 @@
 //! GTS schema for FX rate-provider *source* plugins.
 //!
-//! Each source plugin (ECB, http-json, …) registers a `PluginV1` instance of this
-//! type with the types-registry; the core `bss-rate-provider` gear discovers them
-//! by querying instances of this type and orders them by `priority` (lower =
-//! tried first) to build the fallback composite.
+//! The core `bss-rate-provider` gear owns and publishes this type. Each source
+//! plugin (ECB, http-json, …) publishes a `PluginV1` instance of it; the core
+//! gear discovers them by listing instances of this type and orders them by
+//! `priority` (lower = tried first) to build the fallback composite.
 
-use toolkit_gts::{PluginV1, gts_type_schema};
+use toolkit_gts::PluginV1;
+use toolkit_gts::local::gts_type_schema;
 
 /// GTS type for a rate-provider source-plugin instance.
 ///

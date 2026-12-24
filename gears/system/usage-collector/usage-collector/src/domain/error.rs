@@ -55,7 +55,7 @@ pub enum DomainError {
     },
 
     /// PDP-supplied deny on the requested operation. Surfaces both an explicit
-    /// `EnforcerError::Denied` and the fail-closed `EnforcerError::CompileFailed`
+    /// `EnforcerError::AccessDenied` and the fail-closed `EnforcerError::CompileFailed`
     /// branch; both collapse to the same deterministic platform authorization
     /// deny envelope and never derive a permissive fallback.
     #[error("authorization denied{}", reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default())]
@@ -118,20 +118,10 @@ pub enum DomainError {
     Internal(String),
 }
 
-// NOTE(DE1302): `DomainError::Internal` / `TypesRegistryUnavailable` only carry
-// a String, so these From impls intentionally stringify the source error.
-//
-// A `TypesRegistryClient::list_instances` failure is a registry-availability
-// failure on the lazy storage-plugin resolution path, so it maps to
-// `TypesRegistryUnavailable` (not `Internal`): the selector cache stays empty
-// and the next dispatch retries the resolve, per the Plugin Host binding algo.
-#[allow(unknown_lints, de1302_error_from_to_string)]
-impl From<types_registry_sdk::TypesRegistryError> for DomainError {
-    fn from(e: types_registry_sdk::TypesRegistryError) -> Self {
-        Self::TypesRegistryUnavailable(e.to_string())
-    }
-}
-
+// NOTE(DE1302): `DomainError::Internal` only carries a String, so these From
+// impls intentionally stringify the source error. Registry read failures on
+// the lazy storage-plugin resolution path are classified in
+// `Service::resolve_plugin` (`registry_failure`), not here.
 #[allow(unknown_lints, de1302_error_from_to_string)]
 impl From<toolkit::client_hub::ClientHubError> for DomainError {
     fn from(e: toolkit::client_hub::ClientHubError) -> Self {
@@ -169,7 +159,7 @@ impl From<toolkit::plugins::ChoosePluginError> for DomainError {
 #[allow(unknown_lints, de1302_error_from_to_string)]
 impl From<authz_resolver_sdk::EnforcerError> for DomainError {
     fn from(e: authz_resolver_sdk::EnforcerError) -> Self {
-        use authz_resolver_sdk::EnforcerError;
+        use authz_resolver_sdk::{AccessDenial, EnforcerError};
         match e {
             // @cpt-begin:cpt-cf-usage-collector-flow-foundation-pdp-authorize:p1:inst-pdp-deny
             // @cpt-begin:cpt-cf-usage-collector-algo-foundation-pdp-authorize:p2:inst-algo-pdp-deny
@@ -177,11 +167,17 @@ impl From<authz_resolver_sdk::EnforcerError> for DomainError {
             // `DenyReason` field addition cannot leak struct internals into
             // operator logs. The wire envelope drops the reason; this string
             // only feeds the `tracing` Display path.
-            EnforcerError::Denied { deny_reason } => Self::AuthorizationDenied {
-                reason: deny_reason.map(|r| match r.details {
-                    Some(details) => format!("{}: {details}", r.error_code),
-                    None => r.error_code,
-                }),
+            EnforcerError::AccessDenied(AccessDenial::Pdp { reason }) => {
+                Self::AuthorizationDenied {
+                    reason: reason.map(|r| match r.details {
+                        Some(details) => format!("{}: {details}", r.error_code),
+                        None => r.error_code,
+                    }),
+                }
+            }
+            // PEP-local refusal; it carries no PDP reason.
+            EnforcerError::AccessDenied(local) => Self::AuthorizationDenied {
+                reason: Some(local.to_string()),
             },
             EnforcerError::CompileFailed(err) => Self::AuthorizationDenied {
                 reason: Some(err.to_string()),
@@ -197,6 +193,11 @@ impl From<authz_resolver_sdk::EnforcerError> for DomainError {
             // @cpt-end:cpt-cf-usage-collector-algo-foundation-pdp-authorize:p2:inst-algo-pdp-catch
             // @cpt-end:cpt-cf-usage-collector-flow-foundation-pdp-authorize:p1:inst-pdp-fail-closed
             // @cpt-end:cpt-cf-usage-collector-flow-foundation-pdp-authorize:p1:inst-pdp-resolver-catch
+            // An unknown outcome class is an internal failure, never a denial.
+            unknown => {
+                tracing::error!(error = %unknown, "authz failed with an unknown outcome");
+                Self::Internal("authorization failed with an unknown outcome".to_owned())
+            }
         }
     }
 }

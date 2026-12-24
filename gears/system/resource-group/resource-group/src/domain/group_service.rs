@@ -26,22 +26,22 @@
 
 use std::sync::Arc;
 
-use authz_resolver_sdk::pep::{PolicyEnforcer, ResourceType};
+use authz_resolver_sdk::pep::{AccessRequest, PolicyEnforcer, ResourceType};
 use resource_group_sdk::models::{
     CreateGroupRequest, GroupHierarchy, ResourceGroup, ResourceGroupWithDepth, UpdateGroupRequest,
 };
-use resource_group_sdk::{GROUP_RESOURCE_TYPE, TENANT_RG_TYPE_PATH};
+use resource_group_sdk::{GROUP_TYPE_ID, TENANT_GROUP_TYPE_ID};
 use toolkit_db::secure::{DBRunner, Db, TxConfig};
 use toolkit_odata::{ODataQuery, Page};
-use toolkit_security::{SecurityContext, pep_properties};
+use toolkit_security::{AccessScope, SecurityContext, pep_properties};
 use tracing::debug;
 use uuid::Uuid;
 
 use crate::domain::DbProvider;
 use crate::domain::error::DomainError;
 use crate::domain::metrics::{NoopMetrics, Operation, Outcome, RgMetricsPort};
-use crate::domain::repo::{GroupRepositoryTrait, TypeRepositoryTrait};
-use crate::domain::validation;
+use crate::domain::repo::{GroupRecord, GroupRepositoryTrait};
+use crate::domain::type_catalog::{RgType, RgTypeCatalog, TypeUse};
 
 /// `AuthZ` resource type descriptor for resource groups.
 ///
@@ -52,7 +52,7 @@ use crate::domain::validation;
 /// production RG wiring also advertises no group capabilities. A PDP must
 /// expand group scopes to explicit `in` predicates on `id`, or deny.
 pub const RG_GROUP_RESOURCE: ResourceType = ResourceType::from_static(
-    GROUP_RESOURCE_TYPE,
+    GROUP_TYPE_ID,
     &[pep_properties::OWNER_TENANT_ID, pep_properties::RESOURCE_ID],
 );
 
@@ -75,6 +75,48 @@ impl Default for QueryProfile {
     }
 }
 
+/// GTS type-path prefixes that classify a resource-group type as a tenant
+/// type.
+///
+/// A type whose code starts with **any** of these prefixes opens a new tenant
+/// scope (`tenant_id = group.id`) and takes part in the tenant-root
+/// uniqueness invariant. Defaults to [`TENANT_GROUP_TYPE_ID`]; a deployment
+/// overrides the list through the gear config (`tenant_type_paths`).
+#[allow(unknown_lints, de0309_must_have_domain_model)]
+#[derive(Debug, Clone)]
+pub struct TenantTypes {
+    prefixes: Arc<[String]>,
+}
+
+impl TenantTypes {
+    /// Build from an explicit prefix list. The caller is responsible for
+    /// rejecting an empty list (see `ResourceGroupConfig::validate`).
+    #[must_use]
+    pub fn new(prefixes: Vec<String>) -> Self {
+        Self {
+            prefixes: prefixes.into(),
+        }
+    }
+
+    /// Whether `code` belongs to a tenant type.
+    #[must_use]
+    pub fn is_tenant(&self, code: &str) -> bool {
+        self.prefixes.iter().any(|p| code.starts_with(p.as_str()))
+    }
+
+    /// The configured prefixes.
+    #[must_use]
+    pub fn prefixes(&self) -> &[String] {
+        &self.prefixes
+    }
+}
+
+impl Default for TenantTypes {
+    fn default() -> Self {
+        Self::new(vec![TENANT_GROUP_TYPE_ID.to_owned()])
+    }
+}
+
 // @cpt-dod:cpt-cf-resource-group-dod-entity-hier-entity-service:p1
 // @cpt-dod:cpt-cf-resource-group-dod-integration-auth-tenant-scope:p1
 // @cpt-dod:cpt-cf-resource-group-dod-integration-auth-jwt:p1
@@ -82,18 +124,30 @@ impl Default for QueryProfile {
 /// Service for resource group entity lifecycle management.
 #[allow(unknown_lints, de0309_must_have_domain_model)]
 #[derive(Clone)]
-pub struct GroupService<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> {
+pub struct GroupService<GR: GroupRepositoryTrait> {
     db: Arc<DbProvider>,
     profile: QueryProfile,
     enforcer: PolicyEnforcer,
     group_repo: Arc<GR>,
-    type_repo: Arc<TR>,
-    types_registry: Arc<dyn types_registry_sdk::TypesRegistryClient>,
+    /// RG type definitions, read from the types registry before a write's
+    /// transaction opens; never consulted by reads or deletes.
+    types: Arc<dyn RgTypeCatalog>,
     /// Defaults to `NoopMetrics`; the composition root installs the real
     /// recorder through `with_metrics`, whose doc carries the rationale for
     /// keeping it out of the constructor. An uninstrumented run -- including
     /// every test here -- records nothing and pays nothing.
     metrics: Arc<dyn RgMetricsPort>,
+    /// Defaults to [`TenantTypes::default`]; overridden from the gear config
+    /// through `with_tenant_types`.
+    tenant_types: TenantTypes,
+}
+
+/// An operation's access to one existing group (`GroupService::point_access`).
+struct PointAccess {
+    /// The PDP scope the operation runs under.
+    scope: AccessScope,
+    /// The group, as read under `scope`.
+    group: GroupRecord,
 }
 
 /// The isolation level one `update_group` attempt opens its transaction at.
@@ -149,7 +203,7 @@ enum UpdateGroupOutcome {
 }
 
 /// Enough of a new-parent row for `move_group_internal_impl`'s checks: the
-/// GTS type id, which it resolves itself for the allowed-parent-type check,
+/// GTS type identifier, for the allowed-parent-type check,
 /// and the tenant, which it does nothing with except hand back so the
 /// caller can run its own cross-tenant check against the same read (see
 /// `MoveOutcome`).
@@ -162,7 +216,8 @@ enum UpdateGroupOutcome {
 #[allow(unknown_lints, de0309_must_have_domain_model)]
 pub(crate) struct ParentSnapshot {
     pub tenant_id: Uuid,
-    pub gts_type_id: i16,
+    /// The parent's GTS type identifier.
+    pub code: String,
 }
 
 /// What a subtree move hands back to its caller: enough to assemble the
@@ -173,7 +228,7 @@ pub(crate) struct MoveOutcome {
     pub closure_rows: u64,
 }
 
-impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
+impl<GR: GroupRepositoryTrait> GroupService<GR> {
     /// Create a new `GroupService` with the given database provider, query profile,
     /// and `PolicyEnforcer` for AuthZ-scoped queries.
     #[must_use]
@@ -182,17 +237,16 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         profile: QueryProfile,
         enforcer: PolicyEnforcer,
         group_repo: Arc<GR>,
-        type_repo: Arc<TR>,
-        types_registry: Arc<dyn types_registry_sdk::TypesRegistryClient>,
+        types: Arc<dyn RgTypeCatalog>,
     ) -> Self {
         Self {
             db,
             profile,
             enforcer,
             group_repo,
-            type_repo,
-            types_registry,
+            types,
             metrics: Arc::new(NoopMetrics),
+            tenant_types: TenantTypes::default(),
         }
     }
 
@@ -232,6 +286,14 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         self
     }
 
+    /// Install the tenant-type prefixes. Kept out of `new` for the same
+    /// reason as `with_metrics`: only the composition root reads the config.
+    #[must_use]
+    pub fn with_tenant_types(mut self, tenant_types: TenantTypes) -> Self {
+        self.tenant_types = tenant_types;
+        self
+    }
+
     // @cpt-flow:cpt-cf-resource-group-flow-entity-hier-create-group:p1
     /// Create a new resource group.
     ///
@@ -246,33 +308,29 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         let started = std::time::Instant::now();
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-1
         // Pre-validation (stateless, outside transaction)
-        validation::validate_type_code(&req.code)?;
         Self::validate_name(&req.name)?;
 
-        // Metadata validation belongs here rather than inside the transaction:
-        // it resolves the chained GTS schema through `TypesRegistryClient` --
-        // a network round-trip -- and then compiles it. Held open, that time
-        // is snapshot lifetime and SSI read-set age, and every retry paid for
-        // the lookup and the compile again. It reads no database state, so
-        // nothing about the transaction makes its answer more correct.
+        // Fetch and compile the active type before starting the transaction to
+        // keep registry latency and compilation out of its snapshot and retries.
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-5b
         let validation_started = std::time::Instant::now();
-        let validated = validation::validate_metadata_via_gts(
-            req.metadata.as_ref(),
-            &req.code,
-            &*self.types_registry,
-        )
-        .await;
+        let validated = self.types.get_type(ctx, &req.code, TypeUse::NewLink).await;
         self.metrics.metadata_validation_duration(
             Operation::Create,
             validation_started.elapsed().as_secs_f64(),
         );
-        validated?;
+        let rg_type = validated?;
+        // The bound membership schema must be Active and compile before the
+        // group can be created with it.
+        self.types
+            .get_membership_schema(ctx, rg_type.membership_type()?)
+            .await?;
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-5b
 
         // Derive `is_tenant` for AuthZ properties from the code prefix: any type
-        // whose path starts with `TENANT_RG_TYPE_PATH` opens a new tenant scope.
-        let is_tenant = req.code.starts_with(TENANT_RG_TYPE_PATH);
+        // whose path starts with a configured tenant-type prefix opens a new
+        // tenant scope.
+        let is_tenant = self.tenant_types.is_tenant(&req.code);
 
         // Reject a caller-supplied `tenant_id` on tenant-typed groups: the
         // effective tenant is always the group's own (generated) id.
@@ -341,9 +399,9 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         }
 
         let profile = self.profile.clone();
+        let tenant_types = self.tenant_types.clone();
         let db = self.db.db();
         let group_repo = self.group_repo.clone();
-        let type_repo = self.type_repo.clone();
 
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-2
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-10
@@ -353,16 +411,18 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             .transaction_with_retry(TxConfig::serializable(), DomainError::db_err, |tx| {
                 let req = req.clone();
                 let profile = profile.clone();
+                let tenant_types = tenant_types.clone();
                 let group_repo = group_repo.clone();
-                let type_repo = type_repo.clone();
+                let rg_type = rg_type.clone();
                 Box::pin(async move {
                     Self::create_group_inner(
                         &*group_repo,
-                        &*type_repo,
+                        &rg_type,
                         tx,
                         &req,
                         target_tenant_id,
                         &profile,
+                        &tenant_types,
                     )
                     .await
                 })
@@ -376,22 +436,130 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-2
     }
 
+    /// Access to one existing group for `action`: the PDP scope, and the
+    /// group as read under it.
+    ///
+    /// Prefetches the group's tenant and sends it as `owner_tenant_id`: RG
+    /// has no tenant closure, so a PDP needs the owner to decide on a single
+    /// resource (S09-S11 and rules R1-R4 in
+    /// `docs/arch/authorization/AUTHZ_USAGE_SCENARIOS.md`). Callers still run
+    /// the operation under the returned scope.
+    ///
+    /// Every denial (PDP deny, a scope that matches nothing or excludes the
+    /// group, an unadvertised predicate) answers 404 when the caller may not
+    /// `get` the group, so a group it cannot see looks like an unknown id, and
+    /// 403 when it may see the group but not perform `action` (feature 0005,
+    /// JWT request flow).
+    async fn point_access(
+        &self,
+        ctx: &SecurityContext,
+        action: &str,
+        group_id: Uuid,
+    ) -> Result<PointAccess, DomainError> {
+        // The prefetch only fills the PDP request; it never decides access.
+        let owner_tenant_id = {
+            let conn = self.db.conn()?;
+            self.group_repo
+                .find_tenant_id(&conn, group_id)
+                .await?
+                .ok_or_else(|| DomainError::group_not_found(group_id))?
+        };
+        let reason = match self
+            .owner_scope(ctx, action, group_id, owner_tenant_id)
+            .await
+        {
+            Ok(scope) => match self.read_under(&scope, group_id).await? {
+                Some(group) => return Ok(PointAccess { scope, group }),
+                None => "the permitted scope excludes the group".to_owned(),
+            },
+            Err(DomainError::AccessDenied { message }) => message,
+            Err(e) => return Err(e),
+        };
+        let visible = action != "get" && self.can_get(ctx, group_id, owner_tenant_id).await?;
+        debug!(
+            group_id = %group_id,
+            action,
+            owner_tenant_id = %owner_tenant_id,
+            subject_id = %ctx.subject_id(),
+            subject_tenant_id = %ctx.subject_tenant_id(),
+            visible,
+            reason = %reason,
+            "resource-group point access denied"
+        );
+        if visible {
+            Err(DomainError::AccessDenied { message: reason })
+        } else {
+            Err(DomainError::group_not_found(group_id))
+        }
+    }
+
+    /// The PDP scope for `action` on the group owned by `owner_tenant_id`.
+    async fn owner_scope(
+        &self,
+        ctx: &SecurityContext,
+        action: &str,
+        group_id: Uuid,
+        owner_tenant_id: Uuid,
+    ) -> Result<AccessScope, DomainError> {
+        self.enforcer
+            .access_scope_with(
+                ctx,
+                &RG_GROUP_RESOURCE,
+                action,
+                Some(group_id),
+                &AccessRequest::new()
+                    .resource_property(pep_properties::OWNER_TENANT_ID, owner_tenant_id),
+            )
+            .await
+            .map_err(DomainError::from)
+    }
+
+    /// The group, if `scope` lets the caller see it.
+    async fn read_under(
+        &self,
+        scope: &AccessScope,
+        group_id: Uuid,
+    ) -> Result<Option<GroupRecord>, DomainError> {
+        let conn = self.db.conn()?;
+        self.group_repo
+            .find_model_by_id_scoped(&conn, scope, group_id)
+            .await
+    }
+
+    /// Whether `get_group` would return the group to the caller.
+    async fn can_get(
+        &self,
+        ctx: &SecurityContext,
+        group_id: Uuid,
+        owner_tenant_id: Uuid,
+    ) -> Result<bool, DomainError> {
+        match self
+            .owner_scope(ctx, "get", group_id, owner_tenant_id)
+            .await
+        {
+            Ok(scope) => Ok(self.read_under(&scope, group_id).await?.is_some()),
+            Err(DomainError::AccessDenied { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Get a resource group by ID (AuthZ-scoped).
     pub async fn get_group(
         &self,
         ctx: &SecurityContext,
         group_id: Uuid,
     ) -> Result<ResourceGroup, DomainError> {
-        let scope = self
-            .enforcer
-            .access_scope(ctx, &RG_GROUP_RESOURCE, "get", Some(group_id))
-            .await
-            .map_err(DomainError::from)?;
-        let conn = self.db.conn()?;
-        self.group_repo
-            .find_by_id(&conn, &scope, group_id)
-            .await?
-            .ok_or_else(|| DomainError::group_not_found(group_id))
+        let PointAccess { group, .. } = self.point_access(ctx, "get", group_id).await?;
+        Ok(ResourceGroup {
+            id: group.id,
+            code: group.code,
+            name: group.name,
+            hierarchy: GroupHierarchy {
+                parent_id: group.parent_id,
+                tenant_id: group.tenant_id,
+            },
+            metadata: group.metadata,
+        })
     }
 
     // @cpt-algo:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1
@@ -403,16 +571,21 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
     ) -> Result<Page<ResourceGroup>, DomainError> {
         // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3
         // IF request has JWT bearer token — the SecurityContext arrives here
-        // already authenticated by the API Gateway / AuthNResolverClient.
+        // already authenticated by the API Gateway / AuthNResolverApi.
         // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3a
-        // Authenticate via AuthNResolverClient → SecurityContext (performed
+        // Authenticate via AuthNResolverApi → SecurityContext (performed
         // upstream by the API Gateway; `ctx` carries the resulting subject).
         // @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3a
         // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3b
-        // Run PolicyEnforcer.access_scope() → AccessScope
         let scope = self
             .enforcer
-            .access_scope(ctx, &RG_GROUP_RESOURCE, "list", None)
+            .access_scope_with(
+                ctx,
+                &RG_GROUP_RESOURCE,
+                "list",
+                None,
+                &AccessRequest::new().allow_empty_scope(true),
+            )
             .await
             .map_err(DomainError::from)?;
         // @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3b
@@ -451,11 +624,15 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-1
         // Actor sends PUT /api/resource-group/v1/groups/{group_id}
         // AuthZ gate: verify the caller can update this group (tenant check).
-        let scope = self
-            .enforcer
-            .access_scope(ctx, &RG_GROUP_RESOURCE, "update", Some(group_id))
-            .await
-            .map_err(DomainError::from)?;
+        // Also the pre-transaction read under the caller's scope, before any
+        // registry lookup, so a foreign id yields the same 404 as a missing
+        // group. The group's type is immutable; the transaction rechecks it
+        // in case the id was reused. Its current `parent_id` decides the
+        // transaction's isolation level below.
+        let PointAccess {
+            scope,
+            group: existing,
+        } = self.point_access(ctx, "update", group_id).await?;
 
         // Pre-validation (stateless, outside transaction).
         // Type is immutable on update — `UpdateGroupRequest` deliberately
@@ -465,58 +642,26 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-1
 
         let profile = self.profile.clone();
+        let tenant_types = self.tenant_types.clone();
         let db = self.db.db();
         let group_repo = self.group_repo.clone();
-        let type_repo = self.type_repo.clone();
 
-        // One pre-transaction read, serving two purposes.
-        //
-        // Metadata validation goes over the network and compiles a schema, so
-        // it must not run with the transaction open -- see `create_group`.
-        // Unlike create, the type is not in the request; it has to be read,
-        // and it cannot go stale, because a group's type is immutable (which
-        // is why `UpdateGroupRequest` has no `code` field).
-        //
-        // The same row also carries the current `parent_id`, which decides
-        // the transaction's isolation level below. `conn` is scoped to this
-        // block so the pooled connection is back before the transaction asks
-        // for its own.
-        let existing = {
-            let conn = db
-                .conn()
-                .map_err(|e| DomainError::database(e.to_string()))?;
-            // Scoped read first, before anything whose *shape* the caller can
-            // observe. `find_model_by_id` builds `system_scope()`, so on its
-            // own it answers for a group in any tenant -- and the metadata
-            // validation right below returns a schema-shaped 400, which a
-            // cross-tenant id must not be able to tell apart from the 404 an
-            // unknown id gets. Same rule the delete path states: a foreign id
-            // and a non-existent one look identical from outside.
-            group_repo
-                .find_by_id(&conn, &scope, group_id)
-                .await?
-                .ok_or_else(|| DomainError::group_not_found(group_id))?;
-            let existing = group_repo
-                .find_model_by_id(&conn, group_id)
-                .await?
-                .ok_or_else(|| DomainError::group_not_found(group_id))?;
-            if req.metadata.is_some() {
-                let type_path =
-                    Self::resolve_type_path_from_id(&conn, existing.gts_type_id).await?;
-                let validation_started = std::time::Instant::now();
-                let validated = validation::validate_metadata_via_gts(
-                    req.metadata.as_ref(),
-                    &type_path,
-                    &*self.types_registry,
-                )
-                .await;
-                self.metrics.metadata_validation_duration(
-                    Operation::Update,
-                    validation_started.elapsed().as_secs_f64(),
-                );
-                validated?;
-            }
-            existing
+        // Replacing or removing metadata needs the definition, including when
+        // the replacement is absent: a derived schema may require metadata.
+        // A rename with metadata absent before and after needs no registry.
+        let rg_type = if req.metadata.is_some()
+            || existing.metadata.is_some()
+            || existing.parent_id != req.parent_id
+        {
+            let validation_started = std::time::Instant::now();
+            let definition = self.existing_group_type(ctx, &existing).await;
+            self.metrics.metadata_validation_duration(
+                Operation::Update,
+                validation_started.elapsed().as_secs_f64(),
+            );
+            Some(definition?)
+        } else {
+            None
         };
 
         // Take the least-strict level that stays correct for this update.
@@ -546,11 +691,12 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         let first = Self::attempt_update_group(
             &db,
             &group_repo,
-            &type_repo,
+            rg_type.as_ref(),
             &scope,
             group_id,
             &req,
             &profile,
+            &tenant_types,
             hinted_isolation,
         )
         .await?;
@@ -559,14 +705,21 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             UpdateGroupOutcome::Done(group) => Ok(group),
             UpdateGroupOutcome::NeedsSerializable => {
                 self.metrics.isolation_escalation(Operation::Update);
+                // A parent change the hint missed needs the definition too,
+                // read here between the attempts, never under a transaction.
+                let rg_type = match rg_type {
+                    Some(t) => t,
+                    None => self.existing_group_type(ctx, &existing).await?,
+                };
                 match Self::attempt_update_group(
                     &db,
                     &group_repo,
-                    &type_repo,
+                    Some(&rg_type),
                     &scope,
                     group_id,
                     &req,
                     &profile,
+                    &tenant_types,
                     WriteIsolation::Serializable,
                 )
                 .await?
@@ -593,28 +746,31 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
     async fn attempt_update_group(
         db: &Db,
         group_repo: &Arc<GR>,
-        type_repo: &Arc<TR>,
+        rg_type: Option<&RgType>,
         scope: &toolkit_security::AccessScope,
         group_id: Uuid,
         req: &UpdateGroupRequest,
         profile: &QueryProfile,
+        tenant_types: &TenantTypes,
         isolation: WriteIsolation,
     ) -> Result<UpdateGroupOutcome, DomainError> {
         db.transaction_with_retry(isolation.tx_config(), DomainError::db_err, |tx| {
             let req = req.clone();
             let scope = scope.clone();
             let profile = profile.clone();
+            let tenant_types = tenant_types.clone();
             let group_repo = group_repo.clone();
-            let type_repo = type_repo.clone();
+            let rg_type = rg_type.cloned();
             Box::pin(async move {
                 Self::update_group_inner(
                     &*group_repo,
-                    &*type_repo,
+                    rg_type.as_ref(),
                     tx,
                     &scope,
                     group_id,
                     &req,
                     &profile,
+                    &tenant_types,
                     isolation,
                 )
                 .await
@@ -630,17 +786,33 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
     /// to ensure cycle detection, invariant checks, and closure table rebuild are atomic.
     pub async fn move_group(
         &self,
+        ctx: &SecurityContext,
         group_id: Uuid,
         new_parent_id: Option<Uuid>,
     ) -> Result<ResourceGroup, DomainError> {
         let started = std::time::Instant::now();
+        // The group's type definition, read before the transaction (see
+        // `update_group`); the transaction rechecks the group's type.
+        let scope = self
+            .enforcer
+            .access_scope(ctx, &RG_GROUP_RESOURCE, "update", Some(group_id))
+            .await
+            .map_err(DomainError::from)?;
+        let existing = {
+            let conn = self.db.conn()?;
+            self.group_repo
+                .find_model_by_id_scoped(&conn, &scope, group_id)
+                .await?
+                .ok_or_else(|| DomainError::group_not_found(group_id))?
+        };
+        let rg_type = self.existing_group_type(ctx, &existing).await?;
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-1
         // Actor sends PUT /api/resource-group/v1/groups/{group_id} with new hierarchy.parent_id
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-1
         let profile = self.profile.clone();
+        let tenant_types = self.tenant_types.clone();
         let db = self.db.db();
         let group_repo = self.group_repo.clone();
-        let type_repo = self.type_repo.clone();
 
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-2
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-12
@@ -649,16 +821,23 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         let result = db
             .transaction_with_retry(TxConfig::serializable(), DomainError::db_err, |tx| {
                 let profile = profile.clone();
+                let tenant_types = tenant_types.clone();
                 let group_repo = group_repo.clone();
-                let type_repo = type_repo.clone();
+                let rg_type = rg_type.clone();
+                let scope = scope.clone();
                 Box::pin(async move {
+                    let existing = group_repo
+                        .find_model_by_id_scoped(tx, &scope, group_id)
+                        .await?
+                        .ok_or_else(|| DomainError::group_not_found(group_id))?;
                     Self::move_group_inner(
                         &*group_repo,
-                        &*type_repo,
+                        &rg_type,
                         tx,
-                        group_id,
+                        existing,
                         new_parent_id,
                         &profile,
+                        &tenant_types,
                     )
                     .await
                 })
@@ -698,11 +877,7 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         // Actor sends DELETE /api/resource-group/v1/groups/{group_id}?force={true|false}
         // AuthZ gate: verify the caller can delete this group (tenant check).
         // Runs outside the transaction since AuthZ is idempotent.
-        let scope = self
-            .enforcer
-            .access_scope(ctx, &RG_GROUP_RESOURCE, "delete", Some(group_id))
-            .await
-            .map_err(DomainError::from)?;
+        let scope = self.point_access(ctx, "delete", group_id).await?.scope;
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-1
 
         let db = self.db.db();
@@ -770,20 +945,11 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, DomainError> {
-        let scope = self
-            .enforcer
-            .access_scope(ctx, &RG_GROUP_RESOURCE, "list", Some(group_id))
-            .await
-            .map_err(DomainError::from)?;
+        // `point_access` reads the group under the scope, so a cross-tenant
+        // id answers 404 like a non-existent one rather than 200 with an
+        // empty page, which would leak the existence of cross-tenant roots.
+        let scope = self.point_access(ctx, "list", group_id).await?.scope;
         let conn = self.db.conn()?;
-        // Scope-aware preflight: a cross-tenant id must look the same as a
-        // non-existent id from the caller's viewpoint, otherwise we leak the
-        // existence of cross-tenant roots (random id → 404, foreign id → 200
-        // with empty page).
-        self.group_repo
-            .find_by_id(&conn, &scope, group_id)
-            .await?
-            .ok_or_else(|| DomainError::group_not_found(group_id))?;
         self.group_repo
             .get_descendants(&conn, &scope, group_id, query)
             .await
@@ -796,17 +962,9 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, DomainError> {
-        let scope = self
-            .enforcer
-            .access_scope(ctx, &RG_GROUP_RESOURCE, "list", Some(group_id))
-            .await
-            .map_err(DomainError::from)?;
+        // Scope-aware: see the comment in `get_group_descendants`.
+        let scope = self.point_access(ctx, "list", group_id).await?.scope;
         let conn = self.db.conn()?;
-        // Scope-aware preflight: see comment in `get_group_descendants`.
-        self.group_repo
-            .find_by_id(&conn, &scope, group_id)
-            .await?
-            .ok_or_else(|| DomainError::group_not_found(group_id))?;
         self.group_repo
             .get_ancestors(&conn, &scope, group_id, query)
             .await
@@ -814,16 +972,19 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
 
     // -- Unscoped reads (for integration read service, bypasses AuthZ) --
     //
-    // These methods are exposed via `ResourceGroupReadHierarchy` trait
-    // (registered in ClientHub as `dyn ResourceGroupReadHierarchy`).
+    // These methods are exposed via `PlatformResourceGroupReadApi` trait
+    // (registered in ClientHub as `dyn PlatformResourceGroupReadApi`).
     // They use `AccessScope::allow_all()` — no tenant WHERE clause.
     //
     // This is by design (DESIGN §3.6): the AuthZ plugin is the primary
     // consumer of these reads. It cannot evaluate itself (circular dep),
     // so the in-process ClientHub path skips AuthZ entirely.
     //
-    // SECURITY: do NOT expose these methods via REST handlers.
-    // REST uses the scoped variants (`get_group_descendants` / `get_group_ancestors`).
+    // SECURITY: never reach these from a tenant-plane REST handler; the
+    // tenant routes use the scoped variants (`get_group_descendants` /
+    // `get_group_ancestors`). The only REST path to them is
+    // `/resource-group/v1/platform/...` through `RgReadService`, whose routes
+    // are `platform_authenticated` (internal credential, never a tenant bearer).
 
     /// Get descendants without `AuthZ` enforcement (private API, no tenant scoping).
     pub async fn get_group_descendants_unscoped(
@@ -840,7 +1001,7 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
 
     /// Get ancestors without `AuthZ` enforcement (private API, no tenant scoping).
     ///
-    /// Used by `ResourceGroupReadHierarchy` consumers (e.g., tenant-resolver plugin)
+    /// Used by `PlatformResourceGroupReadApi` consumers (e.g., tenant-resolver plugin)
     /// that need full ancestor visibility regardless of the caller's tenant scope.
     pub async fn get_group_ancestors_unscoped(
         &self,
@@ -856,7 +1017,7 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
 
     /// List groups without `AuthZ` enforcement (private API, no tenant scoping).
     ///
-    /// Used by `ResourceGroupReadHierarchy::list_groups` consumers (e.g.,
+    /// Used by `PlatformResourceGroupReadApi::list_groups` consumers (e.g.,
     /// the tenant-resolver RG plugin's batch `get_tenants` path) which need
     /// to resolve groups by id/type predicates regardless of the caller's
     /// tenant scope. Mirrors the pattern of `get_group_*_unscoped`.
@@ -871,10 +1032,10 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
 
     /// Get a single group by id without `AuthZ` enforcement.
     ///
-    /// **Internal API** — never expose this through a REST handler. Used by
-    /// the seeding path (which runs at gear init, before any caller
-    /// security context exists) to check whether a seeded group is already
-    /// present. Mirrors the pattern of the other `*_unscoped` methods.
+    /// **Internal API** — reachable only through
+    /// `PlatformResourceGroupReadApi::get_group` (platform plane); never call it
+    /// from a tenant-plane REST handler. Mirrors the pattern of the other
+    /// `*_unscoped` methods.
     pub async fn get_group_unscoped(&self, group_id: Uuid) -> Result<ResourceGroup, DomainError> {
         let conn = self.db.conn()?;
         let scope = toolkit_security::AccessScope::allow_all();
@@ -884,96 +1045,158 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             .ok_or_else(|| DomainError::group_not_found(group_id))
     }
 
-    /// Create a group without `AuthZ` enforcement.
+    /// Delete every group of type `type_code` owned by `tenant_id` without
+    /// `AuthZ` enforcement, returning the number of group rows removed.
     ///
-    /// **Internal API** — never expose this through a REST handler. Used by
-    /// the seeding path to provision required groups at gear init, before
-    /// any caller security context exists. Domain invariants (type
-    /// validation, parent compatibility, tenant scoping, closure table
-    /// maintenance) still run because this method calls the same
-    /// `create_group_inner` as the public path; only the `PolicyEnforcer`
-    /// gate is skipped.
-    pub async fn create_group_unscoped(
+    /// **Internal API** — never expose this through a REST handler. Backs
+    /// `ResourceGroupTenantCleanup::delete_tenant_groups`, whose callers run
+    /// tenant hard-delete cleanup for a tenant that is already soft-deleted,
+    /// which must not depend on how a deployment's PDP treats a deleted tenant
+    /// (see that trait's docs).
+    ///
+    /// The type is matched through RG's local `gts_type` dictionary, not the
+    /// types registry: the dictionary holds every type a stored group has ever
+    /// referenced, so cleanup works for a type the registry has since deleted,
+    /// and a type no group ever used matches nothing.
+    ///
+    /// Only the roots of the matching set are addressed — a matching group
+    /// whose parent is absent or not itself in the set. Each root is removed
+    /// with the same force cascade `delete_group(force = true)` uses (its
+    /// subtree, memberships and closure rows) in its own SERIALIZABLE
+    /// transaction, so a failure part-way leaves the already-removed roots
+    /// gone and a retry picks up the rest. A root that vanished concurrently
+    /// counts as already gone. The returned count covers every row removed,
+    /// descendants included.
+    ///
+    /// # Errors
+    ///
+    /// A database error when listing or deleting fails.
+    pub(crate) async fn delete_tenant_groups_unscoped(
         &self,
-        req: CreateGroupRequest,
         tenant_id: Uuid,
-    ) -> Result<ResourceGroup, DomainError> {
-        validation::validate_type_code(&req.code)?;
-        Self::validate_name(&req.name)?;
+        type_code: &str,
+    ) -> Result<u64, DomainError> {
+        let started = std::time::Instant::now();
+        let conn = self.db.conn()?;
 
-        let is_tenant = req.code.starts_with(TENANT_RG_TYPE_PATH);
-        Self::reject_tenant_id_on_tenant_type(is_tenant, req.tenant_id)?;
+        // The whole matching set is read in one query: it is bounded by one
+        // tenant's groups of one type, and the root narrowing below needs
+        // every member's id at once.
+        let groups = self
+            .group_repo
+            .list_tenant_groups_of_type(&conn, tenant_id, type_code)
+            .await?;
 
-        if let Some(req_tenant_id) = req.tenant_id
-            && req_tenant_id != tenant_id
-        {
-            return Err(DomainError::validation(format!(
-                "create_group_unscoped: req.tenant_id ({req_tenant_id}) disagrees with the \
-                 trusted tenant_id argument ({tenant_id}); this indicates a caller bug, not a \
-                 policy decision to make silently"
-            )));
-        }
+        // A member whose parent is also a member goes with that parent's
+        // cascade; deleting it separately would only find it gone.
+        let member_ids: std::collections::HashSet<Uuid> =
+            groups.iter().map(|(id, _)| *id).collect();
+        let roots: Vec<Uuid> = groups
+            .iter()
+            .filter(|(_, parent)| parent.is_none_or(|p| !member_ids.contains(&p)))
+            .map(|(id, _)| *id)
+            .collect();
 
-        // Before `BEGIN`, for the reason spelled out in `create_group`.
-        validation::validate_metadata_via_gts(
-            req.metadata.as_ref(),
-            &req.code,
-            &*self.types_registry,
-        )
-        .await?;
-
-        let profile = self.profile.clone();
         let db = self.db.db();
-        let group_repo = self.group_repo.clone();
-        let type_repo = self.type_repo.clone();
+        let mut removed: u64 = 0;
+        for root_id in roots {
+            let group_repo = self.group_repo.clone();
+            let result = db
+                .transaction_with_retry(TxConfig::serializable(), DomainError::db_err, |tx| {
+                    let group_repo = group_repo.clone();
+                    Box::pin(async move {
+                        Self::delete_group_inner(
+                            &*group_repo,
+                            tx,
+                            &AccessScope::allow_all(),
+                            root_id,
+                            true,
+                        )
+                        .await
+                    })
+                })
+                .await;
+            match result {
+                Ok(subtree_count) => {
+                    let subtree_count = subtree_count.unwrap_or(0);
+                    self.metrics
+                        .subtree_nodes(Operation::ForceDelete, subtree_count);
+                    removed = removed.saturating_add(subtree_count);
+                }
+                // Removed concurrently (another cleanup run, or a manual force
+                // delete) between the listing and this transaction.
+                Err(DomainError::GroupNotFound { .. }) => {}
+                Err(e) => {
+                    let failed = Err(e);
+                    self.record_op(Operation::ForceDelete, started, &failed);
+                    return failed;
+                }
+            }
+        }
+        debug!(%tenant_id, type_code, removed, "tenant groups deleted (unscoped)");
+        let done = Ok(removed);
+        self.record_op(Operation::ForceDelete, started, &done);
+        done
+    }
 
-        db.transaction_with_retry(TxConfig::serializable(), DomainError::db_err, |tx| {
-            let req = req.clone();
-            let profile = profile.clone();
-            let group_repo = group_repo.clone();
-            let type_repo = type_repo.clone();
-            Box::pin(async move {
-                Self::create_group_inner(&*group_repo, &*type_repo, tx, &req, tenant_id, &profile)
-                    .await
-            })
-        })
-        .await
+    /// The GTS type identifiers of every group `tenant_id` owns, each once,
+    /// without `AuthZ` enforcement.
+    ///
+    /// **Internal API** — never expose this through a REST handler. Backs
+    /// `ResourceGroupTenantOwnership::has_blocking_groups`, whose answer must
+    /// not depend on any caller (see that trait's docs).
+    ///
+    /// Read through RG's local `gts_type` dictionary, so a type the registry
+    /// has since deleted is still named; the caller decides what it means.
+    ///
+    /// # Errors
+    ///
+    /// A database error when the read fails.
+    pub(crate) async fn tenant_group_types_unscoped(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<Vec<String>, DomainError> {
+        let conn = self.db.conn()?;
+        self.group_repo
+            .list_tenant_group_types(&conn, tenant_id)
+            .await
     }
 
     // -- Transaction-inner implementations --
 
     /// Inner logic for `create_group`, runs inside a SERIALIZABLE transaction.
     ///
-    /// Takes no `TypesRegistryClient`, and that is the point: metadata
-    /// validation resolves a schema over the network and compiles it, which
-    /// must not happen with a transaction open. Both callers do it before
-    /// `BEGIN`. Without the parameter the call cannot drift back in here.
+    /// Accepts a precompiled type definition to keep registry I/O and schema
+    /// compilation outside the transaction.
     #[allow(clippy::cognitive_complexity)]
     async fn create_group_inner(
         group_repo: &GR,
-        type_repo: &TR,
+        rg_type: &RgType,
         tx: &impl DBRunner,
         req: &CreateGroupRequest,
         tenant_id: Uuid,
         profile: &QueryProfile,
+        tenant_types: &TenantTypes,
     ) -> Result<ResourceGroup, DomainError> {
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-3
-        // One lookup for both the surrogate id and the type itself. Asking
-        // for them separately cost two `gts_type` SELECTs per create for the
-        // same row (RG-11).
-        let (type_model, rg_type) = type_repo
-            .find_by_code_with_model(tx, &req.code)
-            .await?
-            .ok_or_else(|| DomainError::type_not_found(&req.code))?;
-        let type_id = type_model.id;
+        // Registry admission precedes this transaction. The insert uses the
+        // corresponding local dictionary key.
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-3
 
         // Determine effective tenant_id by code-prefix rule:
-        // - code starts with TENANT_RG_TYPE_PATH → tenant_id = group.id (new scope)
-        // - otherwise                           → tenant_id from caller / parent
+        // - code starts with a tenant-type prefix → tenant_id = group.id (new scope)
+        // - otherwise                            → tenant_id from caller / parent
         let group_id = req.id.unwrap_or_else(Uuid::now_v7);
-        let is_tenant_type = req.code.starts_with(TENANT_RG_TYPE_PATH);
+        let is_tenant_type = tenant_types.is_tenant(&req.code);
         let effective_tenant_id = if is_tenant_type { group_id } else { tenant_id };
+
+        // Reject an existing caller-supplied ID before allocating a dictionary
+        // key. PostgreSQL identity values survive rollback. The primary key
+        // handles races, and both paths return the same conflict. Generated
+        // IDs skip this check.
+        if req.id.is_some() && group_repo.find_model_by_id(tx, group_id).await?.is_some() {
+            return Err(DomainError::group_already_exists(group_id));
+        }
 
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4
         if let Some(parent_id) = req.parent_id {
@@ -985,18 +1208,6 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
                 .ok_or_else(|| DomainError::group_not_found(parent_id))?;
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4b
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4a
-
-            // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4c
-            // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4d
-            let parent_type_path = Self::resolve_type_path_from_id(tx, parent.gts_type_id).await?;
-            if !rg_type.allowed_parent_types.contains(&parent_type_path) {
-                return Err(DomainError::invalid_parent_type(format!(
-                    "Type '{}' does not allow parent type '{}'",
-                    req.code, parent_type_path
-                )));
-            }
-            // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4d
-            // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4c
 
             // @cpt-algo:cpt-cf-resource-group-algo-integration-auth-tenant-scope-enforcement:p1
             // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-tenant-scope-enforcement:p1:inst-tenant-enforce-1
@@ -1027,6 +1238,11 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-tenant-scope-enforcement:p1:inst-tenant-enforce-6
             // RETURN pass (tenant enforcement passed)
             // @cpt-end:cpt-cf-resource-group-algo-integration-auth-tenant-scope-enforcement:p1:inst-tenant-enforce-6
+            // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4c
+            // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4d
+            rg_type.validate_group(Some(&parent.code), req.metadata.as_ref())?;
+            // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4d
+            // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4c
 
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4e
             // Check query profile: depth limit
@@ -1057,13 +1273,15 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-4
 
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-6
-            // Insert group
-            let model = group_repo
+            // Allocate the type key after validation. The row rolls back with
+            // the group, but PostgreSQL does not reclaim the identity value.
+            let type_key = group_repo.ensure_type_key(tx, &rg_type.code).await?;
+            group_repo
                 .insert(
                     tx,
                     group_id,
                     Some(parent_id),
-                    type_id,
+                    type_key,
                     &req.name,
                     req.metadata.as_ref(),
                     effective_tenant_id,
@@ -1085,29 +1303,21 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-8a
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-8
 
-            // The row the insert returned, not a re-read of it. Its type path
-            // is the code this request named -- `type_id` was resolved from
-            // it above -- so nothing here needs the database again (RG-08).
+            // The values just written, not a re-read of the row (RG-08).
             Ok(ResourceGroup {
-                id: model.id,
-                code: req.code.clone(),
-                name: model.name,
+                id: group_id,
+                code: rg_type.code.clone(),
+                name: req.name.clone(),
                 hierarchy: GroupHierarchy {
-                    parent_id: model.parent_id,
-                    tenant_id: model.tenant_id,
+                    parent_id: Some(parent_id),
+                    tenant_id: effective_tenant_id,
                 },
-                metadata: model.metadata,
+                metadata: req.metadata.clone(),
             })
         } else {
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-5
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-5a
-            // Root group: validate can_be_root
-            if !rg_type.can_be_root {
-                return Err(DomainError::invalid_parent_type(format!(
-                    "Type '{}' cannot be a root group (can_be_root=false)",
-                    req.code
-                )));
-            }
+            rg_type.validate_group(None, req.metadata.as_ref())?;
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-5a
 
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-5c
@@ -1115,7 +1325,7 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             // forest root. `cpt-cf-resource-group-fr-enforce-tenant-root-uniqueness`.
             if is_tenant_type
                 && let Some(existing_root_id) = group_repo
-                    .find_root_id_with_type_prefix(tx, TENANT_RG_TYPE_PATH)
+                    .find_root_id_with_type_prefixes(tx, tenant_types.prefixes())
                     .await?
             {
                 return Err(DomainError::tenant_root_already_exists(
@@ -1129,13 +1339,14 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-5c
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-create-group:p1:inst-create-group-5
 
-            // Insert group
-            let model = group_repo
+            // Insert group; the type key is taken last, as in the child branch.
+            let type_key = group_repo.ensure_type_key(tx, &rg_type.code).await?;
+            group_repo
                 .insert(
                     tx,
                     group_id,
                     None,
-                    type_id,
+                    type_key,
                     &req.name,
                     req.metadata.as_ref(),
                     effective_tenant_id,
@@ -1145,16 +1356,16 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             // Insert closure: self-row only
             group_repo.insert_closure_self_row(tx, group_id).await?;
 
-            // As in the child branch: the inserted row, not a read of it.
+            // As in the child branch: the values written, not a read of them.
             Ok(ResourceGroup {
-                id: model.id,
-                code: req.code.clone(),
-                name: model.name,
+                id: group_id,
+                code: rg_type.code.clone(),
+                name: req.name.clone(),
                 hierarchy: GroupHierarchy {
-                    parent_id: model.parent_id,
-                    tenant_id: model.tenant_id,
+                    parent_id: None,
+                    tenant_id: effective_tenant_id,
                 },
-                metadata: model.metadata,
+                metadata: req.metadata.clone(),
             })
         }
     }
@@ -1168,8 +1379,8 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
     /// `WriteIsolation::Serializable`.
     ///
     /// **Type immutability.** A group's GTS type is fixed at creation —
-    /// `UpdateGroupRequest` does not carry a `code` field. The existing
-    /// `gts_type_id` is reused unchanged for the persisted update, so all
+    /// `UpdateGroupRequest` does not carry a `code` field. The stored type is
+    /// left unchanged by the persisted update, so all
     /// type-driven validation (allowed parents/children, tenant-root rule,
     /// metadata schema lookup) is anchored on the existing type, not on a
     /// caller-supplied one.
@@ -1184,12 +1395,13 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
     #[allow(clippy::too_many_arguments)]
     async fn update_group_inner(
         group_repo: &GR,
-        type_repo: &TR,
+        rg_type: Option<&RgType>,
         tx: &impl DBRunner,
         scope: &toolkit_security::AccessScope,
         group_id: Uuid,
         req: &UpdateGroupRequest,
         profile: &QueryProfile,
+        tenant_types: &TenantTypes,
         isolation: WriteIsolation,
     ) -> Result<UpdateGroupOutcome, DomainError> {
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-2
@@ -1222,31 +1434,35 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
 
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-4
         // IF type is changed — `UpdateGroupRequest` deliberately does not carry
-        // a `code` field, so `gts_type_id` is reused unchanged below. The
+        // a `code` field, so the stored type is left unchanged below. The
         // structural-change validation that would run on a type change is
         // therefore enforced via the parent-change branch (move semantics)
         // and the closure-table compatibility checks performed by
         // `move_group_internal_impl`. The 4a/4b/4c/4d sub-steps are realized
         // by that helper and the metadata validation block right below.
-        // Type is immutable on update — reuse the existing `gts_type_id`.
+        // Type is immutable on update — the update never writes it.
         //
-        // Only the path is resolved unconditionally here: the response's
-        // `code` field needs it (see the final `Ok` below) regardless of
-        // whether the parent changes, and it is a single row read by primary
-        // key. The full type -- `rg_type`, which `find_by_code` builds by
-        // also reading `gts_type_allowed_parent` and
-        // `gts_type_allowed_membership` -- is loaded further down, inside
-        // the `parent_changed` branch (see `inst-update-group-4a` there): it
-        // feeds nothing but `move_group_internal_impl`'s parent-compatibility
-        // check, so a plain rename or metadata edit has no use for it and no
-        // longer pays for those two junction-table reads.
-        let existing_type_path = Self::resolve_type_path_from_id(tx, existing.gts_type_id).await?;
+        // Reject a type mismatch if the group ID was reused after the
+        // pre-transaction schema lookup.
+        if rg_type.is_some_and(|definition| definition.code != existing.code) {
+            return Err(DomainError::conflict(format!(
+                "Group {group_id} changed while it was being updated"
+            )));
+        }
+        let existing_type_path = existing.code.clone();
+
+        // A concurrent update may have added metadata after the pre-read.
+        // Check the locked row and require a retry with the schema before
+        // clearing it.
+        if rg_type.is_none() && existing.metadata.is_some() {
+            return Err(DomainError::conflict(format!(
+                "Group {group_id} metadata changed while it was being updated; retry the update"
+            )));
+        }
 
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-4e
-        // Already validated against this same type before `BEGIN` -- the type
-        // is immutable, so the path resolved here and the one resolved there
-        // are the same string. See the caller for why it does not run under
-        // an open transaction.
+        // The schema was compiled before `BEGIN`. The validator uses the
+        // actual parent and replacement metadata below.
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-4e
 
         // Cross-tenant parent change is forbidden. `tenant_id` is established
@@ -1260,14 +1476,15 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         // Also the one read of the new parent this whole update makes: kept
         // as a `ParentSnapshot` and handed to `move_group_internal_impl`
         // below instead of letting it read the same row again.
+        let parent_changed = existing.parent_id != req.parent_id;
         let new_parent_snapshot = if let Some(new_parent_id) = req.parent_id
-            && new_parent_id != existing.parent_id.unwrap_or_default()
+            && (parent_changed || rg_type.is_some())
         {
             let new_parent = group_repo
                 .find_model_by_id(tx, new_parent_id)
                 .await?
                 .ok_or_else(|| DomainError::group_not_found(new_parent_id))?;
-            if new_parent.tenant_id != existing.tenant_id {
+            if parent_changed && new_parent.tenant_id != existing.tenant_id {
                 // Generic message: do not interpolate tenant ids — the caller
                 // can't act on them legitimately, and disclosing the foreign
                 // tenant_id would leak ownership of `new_parent_id` across the
@@ -1279,28 +1496,22 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             }
             Some(ParentSnapshot {
                 tenant_id: new_parent.tenant_id,
-                gts_type_id: new_parent.gts_type_id,
+                code: new_parent.code,
             })
         } else {
             None
         };
 
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-4b
-        // DB: SELECT gts_type_id FROM resource_group WHERE parent_id = {group_id}
+        // DB: SELECT the children's types (WHERE parent_id = {group_id})
         // — load children types (performed inside `move_group_internal_impl`'s
         // closure-table queries when a parent change occurs; type itself is
         // immutable here so a type-driven children rescan is unnecessary).
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-4c
-        // FOR EACH child: verify child's type includes new type in
-        // allowed_parents (no-op for immutable-type updates; the move helper
-        // runs the equivalent allowed_parent_types check against the new
-        // parent on a parent change).
+        // The group's type stays fixed. The validator checks the actual parent
+        // from the transaction snapshot.
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-4d
-        // IF any child would become invalid → RETURN InvalidParentType with
-        // child details (returned by `move_group_internal_impl` as
-        // `DomainError::invalid_parent_type` when the parent's type is not in
-        // the moved subtree's `allowed_parent_types`).
-        let parent_changed = existing.parent_id != req.parent_id;
+        // Placement violations found by the validator return a validation error.
         // The fresh read is the authoritative one. If it says this request
         // moves the group but the transaction was opened below SERIALIZABLE
         // on a stale hint, stop here -- before the move branch and before the
@@ -1309,29 +1520,26 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         if parent_changed && !isolation.is_serializable() {
             return Ok(UpdateGroupOutcome::NeedsSerializable);
         }
+        if let Some(t) = rg_type {
+            t.validate_group(
+                new_parent_snapshot
+                    .as_ref()
+                    .map(|parent| parent.code.as_str()),
+                req.metadata.as_ref(),
+            )?;
+        }
         if parent_changed {
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-4a
-            // Validate new type's allowed_parents permits current parent's type
-            // (or the new type allows root if no parent). For the immutable-type
-            // case this collapses into `move_group_internal_impl` running the
-            // `rg_type.allowed_parent_types` check on a parent change.
-            //
-            // Loaded here rather than unconditionally above: `rg_type` is
-            // read only to hand to `move_group_internal_impl` a few lines
-            // down, and `find_by_code` loads it by also reading the
-            // `gts_type_allowed_parent` and `gts_type_allowed_membership`
-            // junction tables. A rename or metadata edit never reaches this
-            // branch, so it no longer pays for either.
-            let rg_type = type_repo
-                .find_by_code(tx, &existing_type_path)
-                .await?
-                .ok_or_else(|| DomainError::type_not_found(&existing_type_path))?;
+            // The caller read the definition before `BEGIN` whenever it
+            // expected a parent change; a change it did not expect is first
+            // escalated (`NeedsSerializable` above) and rerun with one.
+            let Some(rg_type) = rg_type else {
+                return Ok(UpdateGroupOutcome::NeedsSerializable);
+            };
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-4a
 
             // Delegate to move logic (cycle detection + closure rebuild).
-            // Type stays the same, so use the resolved `rg_type` for parent
-            // compatibility checks inside the move helper. Its
-            // `MoveOutcome::parent_tenant_id` is not read here: the
+            // The `MoveOutcome::parent_tenant_id` is not used here: the
             // cross-tenant check already ran above, against the exact row
             // `new_parent_snapshot` came from.
             Self::move_group_internal_impl(
@@ -1340,8 +1548,9 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
                 group_id,
                 req.parent_id,
                 new_parent_snapshot,
-                &rg_type,
+                rg_type,
                 profile,
+                tenant_types,
             )
             .await?;
         }
@@ -1351,14 +1560,13 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-4
 
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-update-group:p1:inst-update-group-5
-        // Persist name/parent/metadata. `gts_type_id` is reused from the
-        // existing row — type is immutable on update.
+        // Persist name/parent/metadata. The stored type is not written --
+        // type is immutable on update.
         let rows = group_repo
             .update(
                 tx,
                 group_id,
                 req.parent_id,
-                existing.gts_type_id,
                 &req.name,
                 req.metadata.as_ref(),
             )
@@ -1395,24 +1603,24 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
     /// Returns the moved group and the number of closure rows written.
     async fn move_group_inner(
         group_repo: &GR,
-        type_repo: &TR,
+        rg_type: &RgType,
         tx: &impl DBRunner,
-        group_id: Uuid,
+        existing: GroupRecord,
         new_parent_id: Option<Uuid>,
         profile: &QueryProfile,
+        tenant_types: &TenantTypes,
     ) -> Result<(ResourceGroup, u64), DomainError> {
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-3
-        // Load group and new parent in transaction
-        let existing = group_repo
-            .find_model_by_id(tx, group_id)
-            .await?
-            .ok_or_else(|| DomainError::group_not_found(group_id))?;
+        let group_id = existing.id;
 
-        let type_path = Self::resolve_type_path_from_id(tx, existing.gts_type_id).await?;
-        let rg_type = type_repo
-            .find_by_code(tx, &type_path)
-            .await?
-            .ok_or_else(|| DomainError::type_not_found(&type_path))?;
+        // The definition was read before `BEGIN` for the type the caller saw;
+        // this in-transaction row decides.
+        if rg_type.code != existing.code {
+            return Err(DomainError::conflict(format!(
+                "Group {group_id} changed while it was being moved"
+            )));
+        }
+        let type_path = existing.code.clone();
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-3
 
         // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-4
@@ -1432,11 +1640,18 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
                     .ok_or_else(|| DomainError::group_not_found(new_pid))?;
                 Some(ParentSnapshot {
                     tenant_id: parent.tenant_id,
-                    gts_type_id: parent.gts_type_id,
+                    code: parent.code,
                 })
             }
             None => None,
         };
+
+        rg_type.validate_group(
+            new_parent_snapshot
+                .as_ref()
+                .map(|parent| parent.code.as_str()),
+            existing.metadata.as_ref(),
+        )?;
 
         // Cycle detect, type compat, profile enforce, closure rebuild
         let outcome = Self::move_group_internal_impl(
@@ -1445,8 +1660,9 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             group_id,
             new_parent_id,
             new_parent_snapshot,
-            &rg_type,
+            rg_type,
             profile,
+            tenant_types,
         )
         .await?;
         // @cpt-end:cpt-cf-resource-group-flow-entity-hier-move-group:p1:inst-move-group-9
@@ -1481,7 +1697,6 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
                 tx,
                 group_id,
                 new_parent_id,
-                existing.gts_type_id,
                 &existing.name,
                 existing.metadata.as_ref(),
             )
@@ -1579,16 +1794,15 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
                 .ok_or_else(|| DomainError::group_not_found(group_id))?;
 
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-4a
-            let children = Self::get_direct_children(tx, group_id).await?;
+            let children = group_repo.count_children(tx, group_id).await?;
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-4a
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-4b
             let has_memberships = group_repo.has_memberships(tx, group_id).await?;
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-4b
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-4c
-            if !children.is_empty() {
+            if children > 0 {
                 return Err(DomainError::conflict_active_references(format!(
-                    "Cannot delete group '{group_id}': has {} child group(s). Use force=true to cascade.",
-                    children.len()
+                    "Cannot delete group '{group_id}': has {children} child group(s). Use force=true to cascade."
                 )));
             }
 
@@ -1631,15 +1845,16 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
     /// when `new_parent_id` is; a caller passing `Some(new_parent_id)` with
     /// no snapshot behind it (which should not happen given the two callers
     /// above) is treated the same as the read this replaces finding nothing.
-    #[allow(clippy::cognitive_complexity)]
+    #[allow(clippy::cognitive_complexity, clippy::too_many_arguments)]
     async fn move_group_internal_impl(
         group_repo: &GR,
         conn: &impl DBRunner,
         group_id: Uuid,
         new_parent_id: Option<Uuid>,
         parent: Option<ParentSnapshot>,
-        rg_type: &resource_group_sdk::ResourceGroupType,
+        rg_type: &RgType,
         profile: &QueryProfile,
+        tenant_types: &TenantTypes,
     ) -> Result<MoveOutcome, DomainError> {
         let mut parent_tenant_id: Option<Uuid> = None;
         if let Some(new_pid) = new_parent_id {
@@ -1664,15 +1879,6 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             // `find_model_by_id` used to.
             let parent = parent.ok_or_else(|| DomainError::group_not_found(new_pid))?;
             parent_tenant_id = Some(parent.tenant_id);
-
-            let parent_type_path =
-                Self::resolve_type_path_from_id(conn, parent.gts_type_id).await?;
-            if !rg_type.allowed_parent_types.contains(&parent_type_path) {
-                return Err(DomainError::invalid_parent_type(format!(
-                    "Type '{}' does not allow parent type '{}'",
-                    rg_type.code, parent_type_path
-                )));
-            }
 
             // @cpt-begin:cpt-cf-resource-group-algo-entity-hier-cycle-detect:p1:inst-cycle-4
             // Cycle detection passed
@@ -1729,34 +1935,23 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
             // @cpt-begin:cpt-cf-resource-group-algo-entity-hier-enforce-query-profile:p1:inst-profile-4
             // Profile checks passed
             // @cpt-end:cpt-cf-resource-group-algo-entity-hier-enforce-query-profile:p1:inst-profile-4
-        } else {
-            // Moving to root: validate can_be_root + tenant-root uniqueness.
-            if !rg_type.can_be_root {
-                return Err(DomainError::invalid_parent_type(format!(
-                    "Type '{}' cannot be a root group (can_be_root=false)",
+        }
+        // Allow one tenant-type forest root, as in `create_group_inner`
+        // (`cpt-cf-resource-group-fr-enforce-tenant-root-uniqueness`).
+        // Exclude this group so a no-op move to root succeeds.
+        else if tenant_types.is_tenant(&rg_type.code)
+            && let Some(existing_root_id) = group_repo
+                .find_root_id_with_type_prefixes(conn, tenant_types.prefixes())
+                .await?
+            && existing_root_id != group_id
+        {
+            return Err(DomainError::tenant_root_already_exists(
+                existing_root_id,
+                format!(
+                    "Cannot move tenant-type group '{}' ({group_id}) to root: tenant root already exists",
                     rg_type.code
-                )));
-            }
-
-            // Tenant-root uniqueness: at most one tenant-type group may be a
-            // forest root. Mirrors the guard in `create_group_inner` —
-            // `cpt-cf-resource-group-fr-enforce-tenant-root-uniqueness`. We
-            // exclude the moved group itself so a no-op move (already root)
-            // does not falsely fire.
-            if rg_type.code.starts_with(TENANT_RG_TYPE_PATH)
-                && let Some(existing_root_id) = group_repo
-                    .find_root_id_with_type_prefix(conn, TENANT_RG_TYPE_PATH)
-                    .await?
-                && existing_root_id != group_id
-            {
-                return Err(DomainError::tenant_root_already_exists(
-                    existing_root_id,
-                    format!(
-                        "Cannot move tenant-type group '{}' ({group_id}) to root: tenant root already exists",
-                        rg_type.code
-                    ),
-                ));
-            }
+                ),
+            ));
         }
 
         // Rebuild closure table for the subtree
@@ -1810,42 +2005,16 @@ impl<GR: GroupRepositoryTrait, TR: TypeRepositoryTrait> GroupService<GR, TR> {
         Ok(subtree_count)
     }
 
-    /// Get direct children of a group.
-    async fn get_direct_children(
-        conn: &impl DBRunner,
-        parent_id: Uuid,
-    ) -> Result<Vec<crate::infra::storage::entity::resource_group::Model>, DomainError> {
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-        use toolkit_db::secure::SecureEntityExt;
-
-        let scope = toolkit_security::AccessScope::allow_all();
-        crate::infra::storage::entity::resource_group::Entity::find()
-            .filter(crate::infra::storage::entity::resource_group::Column::ParentId.eq(parent_id))
-            .secure()
-            .scope_with(&scope)
-            .all(conn)
+    /// The definition of an existing group's type: its exact registry entry,
+    /// deleted included (the registry retains a deleted type's content).
+    async fn existing_group_type(
+        &self,
+        ctx: &SecurityContext,
+        existing: &GroupRecord,
+    ) -> Result<RgType, DomainError> {
+        self.types
+            .get_type(ctx, &existing.code, TypeUse::ExistingGroup)
             .await
-            .map_err(|e| DomainError::database(e.to_string()))
-    }
-
-    /// Resolve a type ID to its GTS path.
-    async fn resolve_type_path_from_id(
-        conn: &impl DBRunner,
-        type_id: i16,
-    ) -> Result<String, DomainError> {
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-        use toolkit_db::secure::SecureEntityExt;
-
-        let scope = toolkit_security::AccessScope::allow_all();
-        let model = crate::infra::storage::entity::gts_type::Entity::find()
-            .filter(crate::infra::storage::entity::gts_type::Column::Id.eq(type_id))
-            .secure()
-            .scope_with(&scope)
-            .one(conn)
-            .await
-            .map_err(|e| DomainError::database(e.to_string()))?
-            .ok_or_else(|| DomainError::database(format!("Type ID {type_id} not found")))?;
-        Ok(model.schema_id)
     }
 
     fn validate_name(name: &str) -> Result<(), DomainError> {

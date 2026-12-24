@@ -3,8 +3,10 @@
 // @cpt-begin:cpt-cf-resource-group-dod-entity-hier-hierarchy-engine:p1:inst-full
 //! Persistence layer for resource group entity management.
 //!
-//! All surrogate SMALLINT ID resolution happens here. The domain and API layers
-//! work exclusively with string GTS type paths and UUIDs.
+//! Groups store the `SMALLINT` key of their GTS type in RG's local identity
+//! dictionary (`gts_type`, see `gts_type_dict`). Keys are resolved to and from
+//! GTS type identifiers here, batched per page; the domain and API layers work
+//! with string GTS type identifiers and UUIDs only.
 
 use async_trait::async_trait;
 use resource_group_sdk::models::{
@@ -15,20 +17,21 @@ use sea_orm::sea_query::{Alias, Expr, Query};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, Set};
 use toolkit_db::odata::{LimitCfg, paginate_odata};
 use toolkit_db::secure::{DBRunner, ScopeError, SecureDeleteExt, SecureEntityExt, SecureUpdateExt};
+use toolkit_odata::filter::{FilterField as _, FilterNode, FilterOp, ODataValue};
 use toolkit_odata::{CursorV1, ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use super::odata_filter::prepare_filter;
+use super::odata_filter::{prepare_filter, type_path, validate_filter};
 use crate::domain::error::DomainError;
-use crate::domain::repo::GroupRepositoryTrait;
+use crate::domain::repo::{GroupRecord, GroupRepositoryTrait, GtsTypeKey};
 use crate::infra::storage::FK_RESOURCE_GROUP_PARENT;
 use crate::infra::storage::entity::{
-    gts_type::{self, Entity as GtsTypeEntity},
     resource_group::{self as rg_entity, Entity as ResourceGroupEntity},
     resource_group_closure::{self as closure_entity, Entity as ClosureEntity},
     resource_group_membership::{self as membership_entity, Entity as MembershipEntity},
 };
+use crate::infra::storage::gts_type_dict;
 use crate::infra::storage::odata_mapper::GroupODataMapper;
 
 /// Default `OData` pagination limits for groups.
@@ -42,6 +45,16 @@ fn system_scope() -> AccessScope {
     AccessScope::allow_all()
 }
 
+/// Map a secure-query failure onto [`DomainError`], keeping a driver error
+/// typed so `DomainError::db_err` can still classify it (for example a
+/// serialization failure as retryable contention).
+fn typed_scope_error(e: ScopeError) -> DomainError {
+    match e {
+        ScopeError::Db(db) => DomainError::Database(db),
+        other => DomainError::database(other.to_string()),
+    }
+}
+
 // @cpt-dod:cpt-cf-resource-group-dod-entity-hier-hierarchy-engine:p1
 /// Repository for resource group persistence operations.
 pub struct GroupRepository;
@@ -49,31 +62,48 @@ pub struct GroupRepository;
 impl GroupRepository {
     // -- Private helper functions --
 
-    /// Resolve a SMALLINT type ID to its GTS type path string.
-    async fn resolve_type_path(db: &impl DBRunner, type_id: i16) -> Result<String, DomainError> {
-        let scope = system_scope();
-        let model = GtsTypeEntity::find()
-            .filter(gts_type::Column::Id.eq(type_id))
-            .secure()
-            .scope_with(&scope)
-            .one(db)
-            .await
-            .map_err(|e| DomainError::database(e.to_string()))?
-            .ok_or_else(|| DomainError::database(format!("Type ID {type_id} not found")))?;
-        Ok(model.schema_id)
-    }
-
-    /// Convert a database model to the SDK `ResourceGroup` type.
-    fn model_to_resource_group(model: rg_entity::Model, type_path: String) -> ResourceGroup {
+    /// Map a stored row to the SDK model with its resolved type identifier.
+    fn model_to_resource_group(model: rg_entity::Model, code: String) -> ResourceGroup {
         ResourceGroup {
             id: model.id,
-            code: type_path,
+            code,
             name: model.name,
             hierarchy: GroupHierarchy {
                 parent_id: model.parent_id,
                 tenant_id: model.tenant_id,
             },
             metadata: model.metadata,
+        }
+    }
+
+    /// Map a stored row to the domain record with its resolved type identifier.
+    async fn model_to_record(
+        db: &impl DBRunner,
+        model: Option<rg_entity::Model>,
+    ) -> Result<Option<GroupRecord>, DomainError> {
+        Ok(Self::with_code(db, model)
+            .await?
+            .map(|(model, code)| GroupRecord {
+                id: model.id,
+                parent_id: model.parent_id,
+                code,
+                name: model.name,
+                metadata: model.metadata,
+                tenant_id: model.tenant_id,
+            }))
+    }
+
+    /// Resolve one optional row's type key (one dictionary read).
+    async fn with_code(
+        db: &impl DBRunner,
+        model: Option<rg_entity::Model>,
+    ) -> Result<Option<(rg_entity::Model, String)>, DomainError> {
+        match model {
+            Some(m) => {
+                let code = gts_type_dict::find_path(db, GtsTypeKey(m.gts_type_id)).await?;
+                Ok(Some((m, code)))
+            }
+            None => Ok(None),
         }
     }
 
@@ -101,10 +131,9 @@ impl GroupRepository {
         db: &impl DBRunner,
         scope: &AccessScope,
         query: &ODataQuery,
+        filter: &HierarchyFilter,
         group_depths: Vec<(Uuid, i32)>,
     ) -> Result<Page<ResourceGroupWithDepth>, DomainError> {
-        let (depth_filter, type_filter) = Self::parse_hierarchy_filter(query);
-
         let group_ids: Vec<Uuid> = group_depths.iter().map(|(id, _)| *id).collect();
         if group_ids.is_empty() {
             return Ok(Page {
@@ -142,30 +171,23 @@ impl GroupRepository {
                 .map_err(|e| DomainError::database(e.to_string()))?;
             group_map.extend(groups.into_iter().map(|g| (g.id, g)));
         }
-
-        let all_type_ids: Vec<i16> = group_map.values().map(|g| g.gts_type_id).collect();
-        let type_path_map = self.resolve_type_paths_batch(db, &all_type_ids).await?;
+        let type_paths =
+            gts_type_dict::find_paths(db, group_map.values().map(|g| GtsTypeKey(g.gts_type_id)))
+                .await?;
 
         let mut results: Vec<ResourceGroupWithDepth> = Vec::new();
         for (gid, depth) in &group_depths {
-            if let Some(ref df) = depth_filter
-                && !df.matches(*depth)
-            {
+            if !filter.matches_depth(*depth) {
                 continue;
             }
             if let Some(model) = group_map.get(gid) {
-                let type_path = type_path_map
-                    .get(&model.gts_type_id)
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(ref tf) = type_filter
-                    && !tf.matches(&type_path)
-                {
+                let code = type_paths.code(GtsTypeKey(model.gts_type_id))?;
+                if !filter.matches_type(&code) {
                     continue;
                 }
                 results.push(ResourceGroupWithDepth {
                     id: model.id,
-                    code: type_path,
+                    code,
                     name: model.name.clone(),
                     hierarchy: GroupHierarchyWithDepth {
                         parent_id: model.parent_id,
@@ -216,105 +238,6 @@ impl GroupRepository {
             },
         })
     }
-
-    /// Parse and extract hierarchy filters from an `OData` query.
-    fn parse_hierarchy_filter(query: &ODataQuery) -> (Option<DepthFilter>, Option<TypeFilter>) {
-        let Some(filter_expr) = query.filter() else {
-            return (None, None);
-        };
-
-        let filter_node = match toolkit_odata::filter::convert_expr_to_filter_node::<
-            HierarchyFilterField,
-        >(filter_expr)
-        {
-            Ok(node) => node,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "hierarchy $filter could not be typed (e.g. Or/Ne/In on hierarchy fields); falling back to superset + in-memory filter"
-                );
-                return (None, None);
-            }
-        };
-
-        let depth = Self::extract_depth_from_node(&filter_node);
-        let type_f = Self::extract_type_from_hierarchy_node(&filter_node);
-        (depth, type_f)
-    }
-
-    fn extract_depth_from_node(
-        node: &toolkit_odata::filter::FilterNode<HierarchyFilterField>,
-    ) -> Option<DepthFilter> {
-        use toolkit_odata::filter::{FilterNode, FilterOp};
-
-        match node {
-            FilterNode::Binary {
-                field: HierarchyFilterField::HierarchyDepth,
-                op,
-                value,
-            } => {
-                let v = match value {
-                    toolkit_odata::filter::ODataValue::Number(n) => {
-                        // BigDecimal to i32
-                        n.to_string().parse::<i32>().ok()?
-                    }
-                    _ => return None,
-                };
-                Some(DepthFilter::Single(*op, v))
-            }
-            FilterNode::Composite {
-                op: FilterOp::And,
-                children,
-            } => {
-                let mut filters = Vec::new();
-                for child in children {
-                    if let Some(f) = Self::extract_depth_from_node(child) {
-                        filters.push(f);
-                    }
-                }
-                if filters.is_empty() {
-                    None
-                } else if filters.len() == 1 {
-                    Some(filters.remove(0))
-                } else {
-                    Some(DepthFilter::And(filters))
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn extract_type_from_hierarchy_node(
-        node: &toolkit_odata::filter::FilterNode<HierarchyFilterField>,
-    ) -> Option<TypeFilter> {
-        use toolkit_odata::filter::{FilterNode, FilterOp};
-
-        match node {
-            FilterNode::Binary {
-                field: HierarchyFilterField::Type,
-                op: FilterOp::Eq,
-                value,
-            } => {
-                if let toolkit_odata::filter::ODataValue::String(s) = value {
-                    Some(TypeFilter::Eq(s.clone()))
-                } else {
-                    None
-                }
-            }
-            FilterNode::Composite {
-                op: FilterOp::And,
-                children,
-            } => {
-                for child in children {
-                    if let Some(f) = Self::extract_type_from_hierarchy_node(child) {
-                        return Some(f);
-                    }
-                }
-                None
-            }
-            _ => None,
-        }
-    }
 }
 
 #[async_trait]
@@ -338,75 +261,189 @@ impl GroupRepositoryTrait for GroupRepository {
             .await
             .map_err(|e| DomainError::database(e.to_string()))?;
 
-        match model {
-            Some(m) => {
-                let type_path = Self::resolve_type_path(db, m.gts_type_id).await?;
-                Ok(Some(Self::model_to_resource_group(m, type_path)))
-            }
-            None => Ok(None),
-        }
+        Ok(Self::with_code(db, model)
+            .await?
+            .map(|(m, code)| Self::model_to_resource_group(m, code)))
     }
 
-    /// Find the raw entity model by ID.
+    /// Find the stored group by ID.
     async fn find_model_by_id<C: DBRunner>(
         &self,
         db: &C,
         id: Uuid,
-    ) -> Result<Option<rg_entity::Model>, DomainError> {
+    ) -> Result<Option<GroupRecord>, DomainError> {
+        self.find_model_by_id_scoped(db, &system_scope(), id).await
+    }
+
+    /// Find the stored group by ID, visible under `scope`.
+    async fn find_model_by_id_scoped<C: DBRunner>(
+        &self,
+        db: &C,
+        scope: &AccessScope,
+        id: Uuid,
+    ) -> Result<Option<GroupRecord>, DomainError> {
+        let model = ResourceGroupEntity::find()
+            .filter(rg_entity::Column::Id.eq(id))
+            .secure()
+            .scope_with(scope)
+            .one(db)
+            .await
+            .map_err(|e| DomainError::database(e.to_string()))?;
+        Self::model_to_record(db, model).await
+    }
+
+    async fn find_tenant_id<C: DBRunner>(
+        &self,
+        db: &C,
+        id: Uuid,
+    ) -> Result<Option<Uuid>, DomainError> {
+        use sea_orm::{FromQueryResult, QuerySelect};
+
+        #[derive(FromQueryResult)]
+        struct Owner {
+            tenant_id: Uuid,
+        }
+
         let scope = system_scope();
-        ResourceGroupEntity::find()
+        let rows: Vec<Owner> = ResourceGroupEntity::find()
             .filter(rg_entity::Column::Id.eq(id))
             .secure()
             .scope_with(&scope)
-            .one(db)
+            .project_all(db, |q| {
+                q.select_only()
+                    .column(rg_entity::Column::TenantId)
+                    .into_model::<Owner>()
+            })
             .await
-            .map_err(|e| DomainError::database(e.to_string()))
+            .map_err(|e| DomainError::database(e.to_string()))?;
+        Ok(rows.into_iter().next().map(|r| r.tenant_id))
+    }
+
+    async fn list_tenant_groups_of_type<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+        type_code: &str,
+    ) -> Result<Vec<(Uuid, Option<Uuid>)>, DomainError> {
+        use sea_orm::{FromQueryResult, QuerySelect};
+
+        use crate::infra::storage::entity::gts_type;
+
+        /// Only what the caller needs to find the roots of the set.
+        #[derive(FromQueryResult)]
+        struct Node {
+            id: Uuid,
+            parent_id: Option<Uuid>,
+        }
+
+        // Dictionary key of `type_code`, as a subquery so an unknown code
+        // simply selects no group.
+        let type_keys = Query::select()
+            .column(gts_type::Column::Id)
+            .from(gts_type::Entity)
+            .and_where(gts_type::Column::SchemaId.eq(type_code))
+            .to_owned();
+        let scope = system_scope();
+        let rows: Vec<Node> = ResourceGroupEntity::find()
+            .filter(rg_entity::Column::TenantId.eq(tenant_id))
+            .filter(rg_entity::Column::GtsTypeId.in_subquery(type_keys))
+            .secure()
+            .scope_with(&scope)
+            .project_all(db, |q| {
+                q.select_only()
+                    .column(rg_entity::Column::Id)
+                    .column(rg_entity::Column::ParentId)
+                    .into_model::<Node>()
+            })
+            .await
+            .map_err(typed_scope_error)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| (row.id, row.parent_id))
+            .collect())
+    }
+
+    async fn list_tenant_group_types<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+    ) -> Result<Vec<String>, DomainError> {
+        use sea_orm::{FromQueryResult, QueryOrder, QuerySelect};
+
+        use crate::infra::storage::entity::gts_type;
+
+        #[derive(FromQueryResult)]
+        struct TypeId {
+            schema_id: String,
+        }
+
+        // Dictionary keys of the tenant's groups, as a subquery: one row per
+        // type however many groups use it.
+        let used_keys = Query::select()
+            .distinct()
+            .column(rg_entity::Column::GtsTypeId)
+            .from(ResourceGroupEntity)
+            .and_where(rg_entity::Column::TenantId.eq(tenant_id))
+            .to_owned();
+        let scope = system_scope();
+        let rows: Vec<TypeId> = gts_type::Entity::find()
+            .filter(gts_type::Column::Id.in_subquery(used_keys))
+            .order_by_asc(gts_type::Column::SchemaId)
+            .secure()
+            .scope_with(&scope)
+            .project_all(db, |q| {
+                q.select_only()
+                    .column(gts_type::Column::SchemaId)
+                    .into_model::<TypeId>()
+            })
+            .await
+            .map_err(typed_scope_error)?;
+        Ok(rows.into_iter().map(|row| row.schema_id).collect())
     }
 
     async fn find_model_by_id_for_update<C: DBRunner>(
         &self,
         db: &C,
         id: Uuid,
-    ) -> Result<Option<rg_entity::Model>, DomainError> {
+    ) -> Result<Option<GroupRecord>, DomainError> {
         use sea_orm::QuerySelect;
         let scope = system_scope();
-        ResourceGroupEntity::find()
+        let model = ResourceGroupEntity::find()
             .filter(rg_entity::Column::Id.eq(id))
             .lock(sea_orm::sea_query::LockType::Update)
             .secure()
             .scope_with(&scope)
             .one(db)
             .await
-            .map_err(|e| DomainError::database(e.to_string()))
+            .map_err(|e| DomainError::database(e.to_string()))?;
+        Self::model_to_record(db, model).await
     }
 
     /// Return the id of any existing root group (`parent_id IS NULL`) whose
-    /// `gts_type.schema_id` starts with the given prefix, or `None` when no
-    /// such root exists. Used to enforce tenant-root uniqueness.
+    /// GTS type identifier starts with any of the given prefixes, or `None`
+    /// when no such root exists. Used to enforce tenant-root uniqueness.
     ///
     /// Bypasses `SecureORM` because this check is a system invariant that
     /// must see every tenant — the caller's `AccessScope` is irrelevant for
     /// correctness here.
-    async fn find_root_id_with_type_prefix<C: DBRunner>(
+    async fn find_root_id_with_type_prefixes<C: DBRunner>(
         &self,
         db: &C,
-        type_prefix: &str,
+        type_prefixes: &[String],
     ) -> Result<Option<Uuid>, DomainError> {
-        use sea_orm::{JoinType, QuerySelect};
+        if type_prefixes.is_empty() {
+            return Ok(None);
+        }
+        // Prefix-matched through the dictionary in the same statement.
+        let prefix_match = rg_entity::Column::GtsTypeId
+            .in_subquery(gts_type_dict::keys_with_prefixes_subquery(type_prefixes));
 
         // Bypass SecureORM: tenant-root uniqueness is a system invariant that
         // must see every tenant, not only the caller's scope.
         let scope = system_scope();
         let model: Option<rg_entity::Model> = ResourceGroupEntity::find()
-            .join(
-                JoinType::InnerJoin,
-                rg_entity::Entity::belongs_to(GtsTypeEntity)
-                    .from(rg_entity::Column::GtsTypeId)
-                    .to(gts_type::Column::Id)
-                    .into(),
-            )
             .filter(rg_entity::Column::ParentId.is_null())
-            .filter(gts_type::Column::SchemaId.starts_with(type_prefix))
+            .filter(prefix_match)
             .secure()
             .scope_with(&scope)
             .one(db)
@@ -417,11 +454,9 @@ impl GroupRepositoryTrait for GroupRepository {
 
     /// List groups with `OData` filtering and pagination.
     ///
-    /// The `type` filter field accepts GTS type path strings from the API
-    /// (e.g. `$filter=type eq 'gts.cf.core.rg.type.v1~x.test.org.v1~'`).
-    /// Before passing to `SeaORM`, string values for the `type` field are
-    /// resolved to SMALLINT surrogate IDs at the persistence boundary.
-    /// List groups with `OData` filtering and pagination.
+    /// The `type` filter field takes GTS type identifiers
+    /// (e.g. `$filter=type eq 'gts.cf.core.rg.group.v2~x.test.org.v1~'`) and is
+    /// matched through the dictionary in SQL; no type registry is consulted.
     ///
     /// Uses the provided `AccessScope` for tenant-level filtering (`SecureORM`).
     async fn list_groups<C: DBRunner>(
@@ -431,14 +466,12 @@ impl GroupRepositoryTrait for GroupRepository {
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroup>, DomainError> {
         let base_query = ResourceGroupEntity::find().secure().scope_with(scope);
-        let (base_query, query_no_filter) =
-            prepare_filter::<GroupFilterField, GroupODataMapper, _>(
-                db,
-                base_query,
-                query,
-                GroupFilterField::Type,
-            )
-            .await?;
+        let (base_query, query_no_filter) = prepare_filter::<GroupFilterField, GroupODataMapper, _>(
+            base_query,
+            query,
+            GroupFilterField::Type,
+            toolkit_db::secure::max_bind_params_for(db),
+        )?;
 
         let page = paginate_odata::<GroupFilterField, GroupODataMapper, _, _, _, _>(
             base_query,
@@ -451,21 +484,17 @@ impl GroupRepositoryTrait for GroupRepository {
         .await
         .map_err(DomainError::from)?;
 
-        // Batch-resolve type paths for all groups in the page (single query)
-        let type_ids: Vec<i16> = page.items.iter().map(|m| m.gts_type_id).collect();
-        let type_map = self.resolve_type_paths_batch(db, &type_ids).await?;
-
+        let type_paths =
+            gts_type_dict::find_paths(db, page.items.iter().map(|m| GtsTypeKey(m.gts_type_id)))
+                .await?;
         let groups = page
             .items
             .into_iter()
             .map(|model| {
-                let type_path = type_map
-                    .get(&model.gts_type_id)
-                    .cloned()
-                    .unwrap_or_default();
-                Self::model_to_resource_group(model, type_path)
+                let code = type_paths.code(GtsTypeKey(model.gts_type_id))?;
+                Ok(Self::model_to_resource_group(model, code))
             })
-            .collect();
+            .collect::<Result<_, DomainError>>()?;
 
         Ok(Page {
             items: groups,
@@ -483,14 +512,12 @@ impl GroupRepositoryTrait for GroupRepository {
         group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, DomainError> {
-        let (depth_filter, _) = Self::parse_hierarchy_filter(query);
+        let filter = HierarchyFilter::parse(query)?;
         let sys = system_scope();
 
         let mut desc_query =
             ClosureEntity::find().filter(closure_entity::Column::AncestorId.eq(group_id));
-        if let Some(max_desc) = depth_filter
-            .as_ref()
-            .and_then(DepthFilter::max_descendant_depth)
+        if let Some(max_desc) = filter.max_descendant_depth()
             && max_desc >= 0
         {
             desc_query = desc_query.filter(closure_entity::Column::Depth.lte(max_desc));
@@ -505,7 +532,7 @@ impl GroupRepositoryTrait for GroupRepository {
         let group_depths: Vec<(Uuid, i32)> =
             rows.iter().map(|r| (r.descendant_id, r.depth)).collect();
 
-        self.build_hierarchy_page(db, scope, query, group_depths)
+        self.build_hierarchy_page(db, scope, query, &filter, group_depths)
             .await
     }
 
@@ -516,7 +543,7 @@ impl GroupRepositoryTrait for GroupRepository {
         group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, DomainError> {
-        let (depth_filter, _) = Self::parse_hierarchy_filter(query);
+        let filter = HierarchyFilter::parse(query)?;
         let sys = system_scope();
 
         // Self-row (depth=0)
@@ -536,9 +563,7 @@ impl GroupRepositoryTrait for GroupRepository {
         let mut anc_query = ClosureEntity::find()
             .filter(closure_entity::Column::DescendantId.eq(group_id))
             .filter(closure_entity::Column::Depth.ne(0));
-        if let Some(max_anc) = depth_filter
-            .as_ref()
-            .and_then(DepthFilter::max_ancestor_depth)
+        if let Some(max_anc) = filter.max_ancestor_depth()
             && max_anc > 0
         {
             anc_query = anc_query.filter(closure_entity::Column::Depth.lte(max_anc));
@@ -553,11 +578,19 @@ impl GroupRepositoryTrait for GroupRepository {
             group_depths.push((row.ancestor_id, -row.depth));
         }
 
-        self.build_hierarchy_page(db, scope, query, group_depths)
+        self.build_hierarchy_page(db, scope, query, &filter, group_depths)
             .await
     }
 
     // -- Write operations --
+
+    async fn ensure_type_key<C: DBRunner>(
+        &self,
+        db: &C,
+        code: &str,
+    ) -> Result<GtsTypeKey, DomainError> {
+        gts_type_dict::ensure_key(db, code).await
+    }
 
     /// Insert a new resource group entity.
     async fn insert<C: DBRunner>(
@@ -565,17 +598,17 @@ impl GroupRepositoryTrait for GroupRepository {
         db: &C,
         id: Uuid,
         parent_id: Option<Uuid>,
-        gts_type_id: i16,
+        type_key: GtsTypeKey,
         name: &str,
         metadata: Option<&serde_json::Value>,
         tenant_id: Uuid,
-    ) -> Result<rg_entity::Model, DomainError> {
+    ) -> Result<(), DomainError> {
         let scope = system_scope();
 
         let model = rg_entity::ActiveModel {
             id: Set(id),
             parent_id: Set(parent_id),
-            gts_type_id: Set(gts_type_id),
+            gts_type_id: Set(type_key.0),
             name: Set(name.to_owned()),
             metadata: Set(metadata.cloned()),
             tenant_id: Set(tenant_id),
@@ -588,6 +621,7 @@ impl GroupRepositoryTrait for GroupRepository {
         // data already in hand (RG-08).
         toolkit_db::secure::secure_insert::<ResourceGroupEntity>(model, &scope, db)
             .await
+            .map(|_| ())
             .map_err(|e| map_insert_error(&e, id, parent_id))
     }
 
@@ -606,7 +640,6 @@ impl GroupRepositoryTrait for GroupRepository {
         db: &C,
         id: Uuid,
         parent_id: Option<Uuid>,
-        gts_type_id: i16,
         name: &str,
         metadata: Option<&serde_json::Value>,
     ) -> Result<u64, DomainError> {
@@ -626,7 +659,6 @@ impl GroupRepositoryTrait for GroupRepository {
             .filter(rg_entity::Column::Id.eq(id))
             .secure()
             .col_expr(rg_entity::Column::ParentId, Expr::value(parent_val))
-            .col_expr(rg_entity::Column::GtsTypeId, Expr::value(gts_type_id))
             .col_expr(rg_entity::Column::Name, Expr::value(name.to_owned()))
             .col_expr(rg_entity::Column::Metadata, Expr::value(metadata_val))
             .col_expr(
@@ -919,7 +951,7 @@ impl GroupRepositoryTrait for GroupRepository {
             .scope_with(&scope)
             .count(db)
             .await
-            .map_err(|e| DomainError::database(e.to_string()))?;
+            .map_err(typed_scope_error)?;
         Ok(count)
     }
 
@@ -1212,41 +1244,6 @@ impl GroupRepositoryTrait for GroupRepository {
             .map_err(|e| DomainError::database(e.to_string()))?;
         Ok(first.is_some())
     }
-
-    /// Delete all memberships for a group.
-    /// Batch-resolve SMALLINT type IDs to GTS type path strings.
-    ///
-    /// Issues a single `SELECT ... WHERE id IN (...)` query for all distinct type IDs,
-    /// returning a `HashMap` for O(1) lookup. Eliminates N+1 queries in list operations.
-    async fn resolve_type_paths_batch<C: DBRunner>(
-        &self,
-        db: &C,
-        type_ids: &[i16],
-    ) -> Result<std::collections::HashMap<i16, String>, DomainError> {
-        use std::collections::HashMap;
-
-        if type_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
-
-        let unique_ids: Vec<i16> = {
-            let mut ids: Vec<i16> = type_ids.to_vec();
-            ids.sort_unstable();
-            ids.dedup();
-            ids
-        };
-
-        let scope = system_scope();
-        let models = GtsTypeEntity::find()
-            .filter(gts_type::Column::Id.is_in(unique_ids))
-            .secure()
-            .scope_with(&scope)
-            .all(db)
-            .await
-            .map_err(|e| DomainError::database(e.to_string()))?;
-
-        Ok(models.into_iter().map(|m| (m.id, m.schema_id)).collect())
-    }
 }
 
 /// Map a `secure_insert::<ResourceGroupEntity>` failure to the `DomainError`
@@ -1273,12 +1270,10 @@ fn map_insert_error(e: &ScopeError, id: Uuid, parent_id: Option<Uuid>) -> Domain
         // no second serializable party to detect against and the
         // foreign key answers instead. Unmapped it was a 500.
         //
-        // Which foreign key, though: this table has two, and
-        // `fk_rg_gts_type` fails when a concurrent `delete_type`
-        // removes the type between this transaction resolving it
-        // and inserting. Answering *that* with "group not found,
-        // id = parent" would name the wrong resource and the wrong
-        // cause, so only the parent constraint maps. PostgreSQL
+        // Only the parent constraint maps; anything else is not a
+        // "parent gone" answer. (`fk_rg_gts_type` cannot fire: the key
+        // comes from `ensure_type_key` in the same transaction and
+        // dictionary rows are never deleted.) PostgreSQL
         // puts the constraint name in the message; SQLite says
         // only "FOREIGN KEY constraint failed", so there the
         // answer stays a database error -- unhelpful, but not a
@@ -1297,70 +1292,191 @@ fn map_insert_error(e: &ScopeError, id: Uuid, parent_id: Option<Uuid>) -> Domain
     }
 }
 
-/// Depth filter for hierarchy queries.
-enum DepthFilter {
-    Single(toolkit_odata::filter::FilterOp, i32),
-    And(Vec<DepthFilter>),
+/// `$filter` of a hierarchy read: a conjunction of `hierarchy/depth` and `type`
+/// predicates, applied in memory because depth is relative to the reference
+/// group.
+///
+/// Every predicate of the request is kept or the request is refused: a dropped
+/// predicate would return rows the caller excluded.
+#[derive(Debug, Default)]
+struct HierarchyFilter {
+    depths: Vec<DepthPredicate>,
+    types: Vec<TypePredicate>,
 }
 
-impl DepthFilter {
-    fn matches(&self, depth: i32) -> bool {
-        use toolkit_odata::filter::FilterOp;
-        match self {
-            Self::Single(op, v) => match op {
-                FilterOp::Eq => depth == *v,
-                FilterOp::Ne => depth != *v,
-                FilterOp::Gt => depth > *v,
-                FilterOp::Ge => depth >= *v,
-                FilterOp::Lt => depth < *v,
-                FilterOp::Le => depth <= *v,
-                _ => true, // Unsupported ops pass through
-            },
-            Self::And(filters) => filters.iter().all(|f| f.matches(depth)),
+#[derive(Debug)]
+enum DepthPredicate {
+    Eq(i32),
+    Ne(i32),
+    Gt(i32),
+    Ge(i32),
+    Lt(i32),
+    Le(i32),
+}
+
+#[derive(Debug)]
+enum TypePredicate {
+    Ne(String),
+    /// `type eq` is a list of one.
+    In(Vec<String>),
+}
+
+impl HierarchyFilter {
+    /// # Errors
+    ///
+    /// [`DomainError::Validation`] when the filter is not a conjunction of
+    /// predicates the hierarchy fields serve
+    /// ([`FilterField::published_ops`](toolkit_odata::filter::FilterField::published_ops)).
+    fn parse(query: &ODataQuery) -> Result<Self, DomainError> {
+        let mut filter = Self::default();
+        if let Some(ast) = query.filter() {
+            filter.add(validate_filter::<HierarchyFilterField>(ast)?)?;
+        }
+        Ok(filter)
+    }
+
+    fn add(&mut self, node: FilterNode<HierarchyFilterField>) -> Result<(), DomainError> {
+        // A chain of `and` is as deep as it is long, so it is read in a loop.
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if let FilterNode::Composite {
+                op: FilterOp::And,
+                children,
+            } = node
+            {
+                pending.extend(children.into_iter().rev());
+            } else {
+                self.add_predicate(node)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn add_predicate(&mut self, node: FilterNode<HierarchyFilterField>) -> Result<(), DomainError> {
+        match node {
+            FilterNode::Binary {
+                field: HierarchyFilterField::HierarchyDepth,
+                op,
+                value,
+            } => {
+                self.depths.push(DepthPredicate::new(op, &value)?);
+                Ok(())
+            }
+            FilterNode::Binary {
+                field: HierarchyFilterField::Type,
+                op,
+                value,
+            } => {
+                let code = type_path(&value, HierarchyFilterField::Type.name())?.to_owned();
+                self.types.push(match op {
+                    FilterOp::Eq => TypePredicate::In(vec![code]),
+                    FilterOp::Ne => TypePredicate::Ne(code),
+                    _ => return Err(unsupported_hierarchy_filter(&format!("`{op}` on `type`"))),
+                });
+                Ok(())
+            }
+            FilterNode::InList {
+                field: HierarchyFilterField::Type,
+                values,
+            } => {
+                let codes = values
+                    .iter()
+                    .map(|v| type_path(v, HierarchyFilterField::Type.name()).map(str::to_owned))
+                    .collect::<Result<_, _>>()?;
+                self.types.push(TypePredicate::In(codes));
+                Ok(())
+            }
+            FilterNode::InList {
+                field: HierarchyFilterField::HierarchyDepth,
+                ..
+            } => Err(unsupported_hierarchy_filter("`in` on `hierarchy/depth`")),
+            FilterNode::Composite { op, .. } => {
+                Err(unsupported_hierarchy_filter(&format!("`{op}`")))
+            }
+            FilterNode::Not(_) => Err(unsupported_hierarchy_filter("`not`")),
         }
     }
 
-    /// Derive the maximum descendant depth (positive) implied by this filter.
-    /// Returns `None` if no upper bound can be derived.
+    fn matches_depth(&self, depth: i32) -> bool {
+        self.depths.iter().all(|p| p.matches(depth))
+    }
+
+    fn matches_type(&self, code: &str) -> bool {
+        self.types.iter().all(|p| match p {
+            TypePredicate::Ne(excluded) => code != excluded,
+            TypePredicate::In(codes) => codes.iter().any(|c| c == code),
+        })
+    }
+
+    /// The maximum descendant depth (positive) implied by this filter, `None`
+    /// when it sets no upper bound.
     fn max_descendant_depth(&self) -> Option<i32> {
-        use toolkit_odata::filter::FilterOp;
-        match self {
-            Self::Single(op, v) => match op {
-                FilterOp::Eq | FilterOp::Le => Some(*v),
-                FilterOp::Lt => Some(*v - 1),
+        self.depths
+            .iter()
+            .filter_map(|p| match p {
+                DepthPredicate::Eq(v) | DepthPredicate::Le(v) => Some(*v),
+                DepthPredicate::Lt(v) => Some(v.saturating_sub(1)),
                 _ => None,
-            },
-            Self::And(filters) => filters.iter().filter_map(Self::max_descendant_depth).min(),
-        }
+            })
+            .min()
     }
 
-    /// Derive the maximum ancestor depth (positive closure depth) implied by this filter.
-    /// Since ancestors have negative relative depth, `depth ge -3` means closure depth <= 3.
-    /// Returns `None` if no lower bound can be derived.
+    /// The maximum ancestor depth (positive closure depth) implied by this
+    /// filter, `None` when it sets no lower bound. Ancestors have negative
+    /// relative depth, so `depth ge -3` means closure depth <= 3.
     fn max_ancestor_depth(&self) -> Option<i32> {
-        use toolkit_odata::filter::FilterOp;
-        match self {
-            Self::Single(op, v) => match op {
-                FilterOp::Eq | FilterOp::Ge => Some(v.abs()),
-                FilterOp::Gt => Some((v - 1).abs()),
+        self.depths
+            .iter()
+            .filter_map(|p| match p {
+                DepthPredicate::Eq(v) | DepthPredicate::Ge(v) => Some(v.saturating_abs()),
+                DepthPredicate::Gt(v) => Some(v.saturating_sub(1).saturating_abs()),
                 _ => None,
-            },
-            Self::And(filters) => filters.iter().filter_map(Self::max_ancestor_depth).min(),
-        }
+            })
+            .min()
     }
 }
 
-/// Type filter for hierarchy queries.
-enum TypeFilter {
-    Eq(String),
-}
+impl DepthPredicate {
+    fn new(op: FilterOp, value: &ODataValue) -> Result<Self, DomainError> {
+        let depth = match value {
+            ODataValue::Number(n) => n.to_string().parse::<i32>().ok(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            DomainError::validation(
+                "invalid $filter: field hierarchy/depth expects a 32-bit integer",
+            )
+        })?;
+        match op {
+            FilterOp::Eq => Ok(Self::Eq(depth)),
+            FilterOp::Ne => Ok(Self::Ne(depth)),
+            FilterOp::Gt => Ok(Self::Gt(depth)),
+            FilterOp::Ge => Ok(Self::Ge(depth)),
+            FilterOp::Lt => Ok(Self::Lt(depth)),
+            FilterOp::Le => Ok(Self::Le(depth)),
+            _ => Err(unsupported_hierarchy_filter(&format!(
+                "`{op}` on `hierarchy/depth`"
+            ))),
+        }
+    }
 
-impl TypeFilter {
-    fn matches(&self, type_path: &str) -> bool {
+    fn matches(&self, depth: i32) -> bool {
         match self {
-            Self::Eq(s) => type_path == s,
+            Self::Eq(v) => depth == *v,
+            Self::Ne(v) => depth != *v,
+            Self::Gt(v) => depth > *v,
+            Self::Ge(v) => depth >= *v,
+            Self::Lt(v) => depth < *v,
+            Self::Le(v) => depth <= *v,
         }
     }
+}
+
+fn unsupported_hierarchy_filter(what: &str) -> DomainError {
+    DomainError::validation(format!(
+        "invalid $filter: {what} is not supported in a hierarchy read; combine \
+         `hierarchy/depth` and `type` predicates with `and`"
+    ))
 }
 // @cpt-end:cpt-cf-resource-group-dod-entity-hier-hierarchy-engine:p1:inst-full
 

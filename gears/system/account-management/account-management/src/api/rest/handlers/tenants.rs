@@ -37,7 +37,7 @@ pub(crate) type ConcreteTenantService = TenantService<TenantRepoImpl>;
 ///
 /// Surfaces a canonical `Problem` envelope. Notable codes:
 /// `validation` (400 — parent not active, invalid `tenant_type` chain,
-/// GTS-schema rejection on the name), `failed_precondition` (400 —
+/// empty/whitespace-only or oversized name), `failed_precondition` (400 —
 /// incompatible parent/child `tenant_type` pairing
 /// [`type_not_allowed`], hierarchy depth strict-limit exceeded
 /// [`tenant_depth_exceeded`]), `cross_tenant_denied` (403), parent
@@ -216,6 +216,40 @@ pub async fn unsuspend_tenant(
     Path(tenant_id): Path<Uuid>,
 ) -> ApiResult<Json<TenantDto>> {
     let tenant = svc.unsuspend_tenant(&ctx, tenant_id).await?;
+    Ok(Json(TenantDto::from_sdk_tenant(tenant)))
+}
+
+/// `POST /account-management/v1/tenants/{tenant_id}/erase`
+///
+/// Erase a soft-deleted tenant's name: AM replaces it with the tenant
+/// id and delivers `TenantErased` to the principal-lifecycle hooks of
+/// other gears. Returns HTTP 200 with the post-erasure projection.
+/// Idempotent: a retry writes nothing and delivers the event again.
+///
+/// # Errors
+///
+/// Surfaces a canonical `Problem` envelope. Notable codes:
+/// `failed_precondition` (400 — target tenant is not `deleted`),
+/// `cross_tenant_denied` (403), `not_found` (404 — tenant missing or
+/// AM-internal `provisioning`), `aborted` (409 — serialization-
+/// conflict retry budget exhausted), `internal` (500 — a hook failed
+/// terminally after the write, or an unexpected failure that may have
+/// come before it), `service_unavailable` (503 — the PDP or the DB was
+/// unavailable before the write, so the name may not be erased yet, or
+/// a hook failed retryably after the write, so it is). Only a hook
+/// failure guarantees the name is already erased; either way the same
+/// call is safe to retry and erases the name or delivers the event
+/// again.
+#[tracing::instrument(
+    skip(svc, ctx),
+    fields(tenant_id = %tenant_id, request_id = Empty)
+)]
+pub async fn erase_tenant(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(svc): Extension<Arc<ConcreteTenantService>>,
+    Path(tenant_id): Path<Uuid>,
+) -> ApiResult<Json<TenantDto>> {
+    let tenant = svc.erase_tenant(&ctx, tenant_id).await?;
     Ok(Json(TenantDto::from_sdk_tenant(tenant)))
 }
 

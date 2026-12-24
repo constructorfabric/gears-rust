@@ -5,7 +5,7 @@
 //! Hierarchy `$filter` fields: `hierarchy/depth` (eq, ne, gt, ge, lt, le),
 //! `type` (eq, ne, in).
 
-use toolkit_odata::filter::{FieldKind, FilterField};
+use toolkit_odata::filter::{FieldKind, FilterField, FilterOp};
 
 /// Filter field enum for group hierarchy queries.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -30,9 +30,26 @@ impl FilterField for HierarchyFilterField {
         match self {
             Self::HierarchyDepth => FieldKind::I64,
             // Type is a GTS type path string in the public API; the persistence
-            // layer resolves string paths to SMALLINT IDs after OData validation.
+            // layer matches it against the stored `SMALLINT` key through RG's
+            // identity dictionary in SQL (an unknown path matches no row).
             Self::Type => FieldKind::String,
         }
+    }
+
+    // Hierarchy reads filter in memory and serve exactly these operators,
+    // joined with `and`.
+    fn published_ops(&self) -> Option<&'static [FilterOp]> {
+        Some(match self {
+            Self::HierarchyDepth => &[
+                FilterOp::Eq,
+                FilterOp::Ne,
+                FilterOp::Gt,
+                FilterOp::Ge,
+                FilterOp::Lt,
+                FilterOp::Le,
+            ],
+            Self::Type => &[FilterOp::Eq, FilterOp::Ne, FilterOp::In],
+        })
     }
 }
 

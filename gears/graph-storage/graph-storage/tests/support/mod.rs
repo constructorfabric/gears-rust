@@ -70,6 +70,14 @@ impl AuthZResolverApi for AllowInOwnTenant {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// A PDP that answers the way a tenant subtree does: the caller's tenant and
@@ -105,6 +113,14 @@ impl AuthZResolverApi for WithChildren {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// A PDP that grants `read` in the caller's own tenant and refuses every
@@ -130,6 +146,14 @@ impl AuthZResolverApi for ReadOnly {
         }
         AllowInOwnTenant.evaluate(ctx, request).await
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// A PDP that denies. The gear must answer `permission_denied` from the
@@ -150,6 +174,14 @@ impl AuthZResolverApi for DenyEverything {
                 deny_reason: None,
             },
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -184,6 +216,14 @@ impl AuthZResolverApi for CountingPdp {
         // with no constraints would compile to a different scope and make this
         // case fail for a reason that has nothing to do with deadlines.
         AllowInOwnTenant.evaluate(ctx, request).await
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -246,7 +286,13 @@ impl GraphEngineV1 for HopOverStore {
                 let admitted = req
                     .edge_types
                     .as_ref()
-                    .is_none_or(|set| set.contains(&entry.edge_type_id));
+                    .is_none_or(|set| set.contains(&entry.edge_type_id))
+                    && req.discriminators.as_ref().is_none_or(|wanted| {
+                        entry
+                            .discriminator
+                            .as_ref()
+                            .is_some_and(|value| wanted.contains(value))
+                    });
                 if !wanted || !admitted {
                     continue;
                 }
@@ -260,6 +306,8 @@ impl GraphEngineV1 for HopOverStore {
                     edge_type_id: entry.edge_type_id,
                     src,
                     dst,
+                    discriminator: entry.discriminator,
+                    payload: None,
                 });
                 neighbours.push(entry.neighbor_key);
             }
@@ -356,6 +404,77 @@ impl Harness {
         }
     }
 
+    /// Over a store the case keeps, with the tenant directory offboarding
+    /// asks whether a tenant is deleted.
+    pub fn offboarding(
+        store: Arc<FakeGraphStore>,
+        authz: Arc<dyn AuthZResolverApi>,
+        tenants: Arc<dyn graph_storage::domain::offboarding::TenantDirectory>,
+    ) -> Self {
+        Self::offboarding_replica(
+            store,
+            authz,
+            tenants,
+            Arc::new(graph_storage::domain::offboarding::FencedTenants::default()),
+        )
+    }
+
+    /// The same, as one replica of several over one store: its fenced
+    /// tenants are its own, read again as `fenced` says.
+    pub fn offboarding_replica(
+        store: Arc<FakeGraphStore>,
+        authz: Arc<dyn AuthZResolverApi>,
+        tenants: Arc<dyn graph_storage::domain::offboarding::TenantDirectory>,
+        fenced: Arc<graph_storage::domain::offboarding::FencedTenants>,
+    ) -> Self {
+        Self::offboarding_enforced(store, PolicyEnforcer::new(authz), tenants, fenced)
+    }
+
+    /// The same, with a policy enforcer that accepts tenant subtrees, which
+    /// the gear cannot narrow in memory: the store is asked which deletions
+    /// under way a read reaches.
+    pub fn offboarding_with_subtrees(
+        store: Arc<FakeGraphStore>,
+        authz: Arc<dyn AuthZResolverApi>,
+        tenants: Arc<dyn graph_storage::domain::offboarding::TenantDirectory>,
+    ) -> Self {
+        Self::offboarding_enforced(
+            store,
+            PolicyEnforcer::new(authz).with_capabilities(vec![
+                authz_resolver_sdk::models::Capability::TenantHierarchy,
+            ]),
+            tenants,
+            Arc::new(graph_storage::domain::offboarding::FencedTenants::default()),
+        )
+    }
+
+    fn offboarding_enforced(
+        store: Arc<FakeGraphStore>,
+        enforcer: PolicyEnforcer,
+        tenants: Arc<dyn graph_storage::domain::offboarding::TenantDirectory>,
+        fenced: Arc<graph_storage::domain::offboarding::FencedTenants>,
+    ) -> Self {
+        let engine = Arc::new(HopOverStore {
+            store: Arc::clone(&store),
+        });
+        Self {
+            services: Arc::new(
+                GraphServices::new(
+                    GraphStorageConfig::default()
+                        .validated()
+                        .expect("the default configuration is valid"),
+                    store,
+                    engine,
+                    enforcer,
+                    conformance::coordinator(),
+                )
+                .with_tenant_directory(tenants)
+                .with_fenced_tenants(fenced),
+            ),
+            tenant: Uuid::now_v7(),
+        }
+    }
+
     pub fn configured(authz: Arc<dyn AuthZResolverApi>, config: GraphStorageConfig) -> Self {
         Self::configured_over(Arc::new(FakeGraphStore::new()), authz, config)
     }
@@ -402,6 +521,35 @@ impl Harness {
                 PolicyEnforcer::new(authz),
                 conformance::coordinator(),
             )),
+            tenant: Uuid::now_v7(),
+        }
+    }
+
+    /// The same, reading the fenced tenants again on every request, as if
+    /// each one came after the refresh: a fence made in the store, as on
+    /// another replica, is seen by the next request.
+    pub fn over_store_seeing_every_fence(
+        store: Arc<dyn GraphStoreV1>,
+        fake: Arc<FakeGraphStore>,
+        authz: Arc<dyn AuthZResolverApi>,
+        config: GraphStorageConfig,
+    ) -> Self {
+        let engine = Arc::new(HopOverStore { store: fake });
+        Self {
+            services: Arc::new(
+                GraphServices::new(
+                    ValidatedConfig::unchecked(config),
+                    store,
+                    engine,
+                    PolicyEnforcer::new(authz),
+                    conformance::coordinator(),
+                )
+                .with_fenced_tenants(Arc::new(
+                    graph_storage::domain::offboarding::FencedTenants::refreshed_every(
+                        std::time::Duration::ZERO,
+                    ),
+                )),
+            ),
             tenant: Uuid::now_v7(),
         }
     }
@@ -474,7 +622,13 @@ pub mod without_node_types {
     #[async_trait]
     impl GraphStoreV1 for StoreWithoutNodeTypes {
         fn capabilities(&self) -> StoreCapabilities {
-            self.0.capabilities()
+            // The optional methods keep their defaults, offboarding's among
+            // them, so the store does not declare it: a store that declared it
+            // and kept the defaults would refuse every call.
+            StoreCapabilities {
+                offboarding: false,
+                ..self.0.capabilities()
+            }
         }
 
         async fn register_types_with(
@@ -601,6 +755,15 @@ pub mod without_node_types {
             req: ProjectionRequest,
         ) -> Result<toolkit_odata::Page<NodeRow>, GraphStoreError> {
             self.0.project_table(ctx, req).await
+        }
+
+        async fn count_table(
+            &self,
+            ctx: &StoreCtx<'_>,
+            req: ProjectionRequest,
+            max: u64,
+        ) -> Result<NodeCount, GraphStoreError> {
+            self.0.count_table(ctx, req, max).await
         }
 
         async fn load_topology(

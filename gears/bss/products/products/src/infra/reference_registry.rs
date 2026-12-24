@@ -3,8 +3,9 @@ use crate::api::rest::{
     self, ApiState, TxError, closed_sets::ProductsReferenceState, governance as g,
     references as service,
 };
-use crate::authz::{actions, resource_types};
+use crate::authz::{self, actions, resource_types};
 use crate::domain::{error::DomainError, references::RefKind};
+use crate::infra::sku_service_read;
 use crate::infra::storage::{RepoError, RepoRefusal, repo};
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
@@ -61,6 +62,9 @@ impl LocalReferenceRegistry {
     /// principal (the static-authn default, third-party OIDC tokens): it goes through the PDP
     /// like any other. Only the system branch interprets the subject type, and it checks it
     /// itself.
+    ///
+    /// The one caller of another tenant this registry serves is the service read of the SKU heads
+    /// ([`Self::sku_read_scope`], P-D-283); every other call names the caller's own tenant.
     async fn scope(
         &self,
         ctx: &SecurityContext,
@@ -68,12 +72,7 @@ impl LocalReferenceRegistry {
         action: &str,
     ) -> Result<(AccessScope, bool), CanonicalError> {
         if tenant != ctx.subject_tenant_id() || tenant.is_nil() || ctx.subject_id().is_nil() {
-            return Err(service::forbidden(
-                ctx.subject_id(),
-                ctx.subject_tenant_id(),
-                "the call names another tenant than the caller's",
-            )
-            .into());
+            return Err(Self::another_tenant(ctx));
         }
         if ctx.subject_type().is_some_and(|s| s.ends_with(".system")) {
             if self.owner != "pricing"
@@ -93,6 +92,36 @@ impl LocalReferenceRegistry {
             g::scope(&self.enforcer, ctx, &resource_types::SKU, action).await?,
             false,
         ))
+    }
+    /// The 403 `REFERENCE_OWNER_MISMATCH` of a call that names another tenant than the caller's.
+    fn another_tenant(ctx: &SecurityContext) -> CanonicalError {
+        service::forbidden(
+            ctx.subject_id(),
+            ctx.subject_tenant_id(),
+            "the call names another tenant than the caller's",
+        )
+        .into()
+    }
+    /// The scope of a read of SKU heads, [`ReferenceRegistryV1::sku_for_write`] and
+    /// [`ReferenceRegistryV1::skus_for_write`], the reads pricing's fulfilment check makes.
+    ///
+    /// **The service read (P-D-283).** A platform service subject of another tenant
+    /// ([`authz::takes_service_read`]) passes the owner check and is judged by the PDP, once, on
+    /// `sku × service_read` in `tenant` ([`sku_service_read::scope`], the gate the typed
+    /// declaration read shares, P-D-287). The scope must hold `tenant`, else 403 on `sku`; the read
+    /// then filters by that scope and `tenant`, as every read does. Every other caller goes
+    /// through [`Self::scope`] on `read`: another tenant's, and a nil tenant, subject or subject
+    /// tenant, is 403 `REFERENCE_OWNER_MISMATCH` before the PDP, and pricing's system actor keeps
+    /// its trust in its own tenant.
+    async fn sku_read_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+    ) -> Result<AccessScope, CanonicalError> {
+        if authz::takes_service_read(ctx, tenant) {
+            return sku_service_read::scope(&self.enforcer, ctx, tenant).await;
+        }
+        Ok(self.scope(ctx, tenant, actions::READ).await?.0)
     }
     async fn change(
         &self,
@@ -258,7 +287,7 @@ impl ReferenceRegistryV1 for LocalReferenceRegistry {
         tenant: Uuid,
         id: Uuid,
     ) -> Result<Sku, CanonicalError> {
-        let (scope, _) = self.scope(ctx, tenant, actions::READ).await?;
+        let scope = self.sku_read_scope(ctx, tenant).await?;
         let db = self.state.db.db();
         let conn = db.conn().map_err(|e| rest::tx_to_canonical(e.into()))?;
         g::find(&conn, &scope, tenant, id)
@@ -271,7 +300,7 @@ impl ReferenceRegistryV1 for LocalReferenceRegistry {
         tenant: Uuid,
         sku_ids: &[Uuid],
     ) -> Result<Vec<Sku>, CanonicalError> {
-        let (scope, _) = self.scope(ctx, tenant, actions::READ).await?;
+        let scope = self.sku_read_scope(ctx, tenant).await?;
         let mut seen = std::collections::BTreeSet::new();
         let mut ordered = Vec::new();
         for id in sku_ids {

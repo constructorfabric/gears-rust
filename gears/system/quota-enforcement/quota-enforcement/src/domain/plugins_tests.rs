@@ -36,6 +36,79 @@ async fn resolves_the_lowest_priority_instance_of_the_configured_vendor() {
 }
 
 #[tokio::test]
+async fn a_better_ranked_instance_without_a_local_client_is_skipped() {
+    // In a shared registry another host's instance can outrank this host's own.
+    // It has no client here, so selection must rank only the bound instances.
+    let foreign = storage_instance("cf.core._.qe_foreign.v1", "acme", 1);
+    let local = storage_instance("cf.core._.qe_local.v1", "acme", 50);
+    let hub = hub_with(&[&foreign, &local]);
+    let storage = Arc::new(InMemoryStorage::new());
+    register_storage(&hub, &local, storage.clone());
+
+    let resolved = binding(hub)
+        .resolve_storage()
+        .await
+        .expect("the locally bound instance is selected");
+    resolved
+        .bootstrap(&quota_enforcement_sdk::BootstrapBundle::foundation())
+        .await
+        .expect("the resolved handle is the local instance");
+    assert_eq!(
+        storage.bootstrap_calls(),
+        1,
+        "the local instance was chosen"
+    );
+}
+
+#[tokio::test]
+async fn a_malformed_instance_from_another_host_does_not_hide_a_missing_binding() {
+    // Neither is bound here. The diagnostic must name this vendor's valid
+    // instance, not fail on another host's malformed one.
+    let foreign = PluginFixture::malformed_storage("cf.core._.qe_a_foreign.v1");
+    let ours = storage_instance("cf.core._.qe_db_storage.v1", "acme", 100);
+    let hub = hub_with(&[&foreign, &ours]);
+    let err = binding(hub)
+        .resolve_storage()
+        .await
+        .err()
+        .expect("no instance is bound");
+    assert_eq!(
+        err,
+        DomainError::PluginClientNotRegistered {
+            kind: PluginKind::Storage,
+            gts_id: ours.instance_id.clone(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_foreign_instance_whose_document_names_another_id_does_not_hide_a_missing_binding() {
+    // Listed under one id, its document names another: invalid, and not this
+    // host's to report. Neither instance is bound here.
+    let ours = storage_instance("cf.core._.qe_db_storage.v1", "acme", 100);
+    let other = storage_instance("cf.core._.qe_other.v1", "acme", 1);
+    let foreign_id = storage_instance("cf.core._.qe_a_foreign.v1", "acme", 1).instance_id;
+    let registry = crate::test_support::platform_registry();
+    registry.seed(&foreign_id, other.document.clone());
+    registry.seed(&ours.instance_id, ours.document.clone());
+    let hub = Arc::new(ClientHub::new());
+    registry.install(&hub);
+
+    let err = binding(hub)
+        .resolve_storage()
+        .await
+        .err()
+        .expect("no instance is bound");
+    assert_eq!(
+        err,
+        DomainError::PluginClientNotRegistered {
+            kind: PluginKind::Storage,
+            gts_id: ours.instance_id.clone(),
+        }
+    );
+}
+
+#[tokio::test]
 async fn a_vendor_without_instances_is_plugin_not_found() {
     let other_vendor = storage_instance("cf.core._.qe_other.v1", "globex", 1);
     let hub = hub_with(&[&other_vendor]);
@@ -73,8 +146,10 @@ async fn an_instance_without_a_scoped_client_is_reported_as_unregistered() {
 
 #[tokio::test]
 async fn a_malformed_instance_is_reported_with_its_id() {
+    // Bound here, so it is a candidate and its content is checked.
     let broken = PluginFixture::malformed_storage("cf.core._.qe_broken.v1");
     let hub = hub_with(&[&broken]);
+    register_storage(&hub, &broken, Arc::new(InMemoryStorage::new()));
     let err = binding(hub)
         .resolve_storage()
         .await

@@ -1,12 +1,12 @@
 [package]
 name = "cf-gears-toolkit-http-middleware"
-version = "0.3.2"
+version = "0.3.11"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "ToolKit server-side HTTP middleware (two-plane auth) and request extractors"
+description = "ToolKit server-side HTTP middleware: two-plane auth, request id, access log, metrics, throttling and request validation"
 readme = "README.md"
 keywords = ["constructorfabric", "cf-gears", "cf-gears-toolkit"]
 categories = ["web-programming"]
@@ -26,14 +26,32 @@ toolkit-security = { workspace = true }
 # Canonical (AIP-193 / RFC 9457) error rendering for middleware rejections.
 # `axum` feature provides `IntoResponse for CanonicalError` (problem+json).
 toolkit-canonical-errors = { workspace = true, features = ["axum"] }
+# Inbound `x-request-id` parsing and the task-local carrier that outbound
+# `toolkit-http` calls read. A leaf crate: no dependency back on `toolkit`.
+toolkit-trace-context = { workspace = true }
+# `gts_id!` for the license feature ids, under the configured GTS prefix.
+toolkit-gts = { workspace = true }
 
 axum = { workspace = true }
+bytes = { workspace = true }
+dashmap = { workspace = true }
+glob = { workspace = true }
+governor = { workspace = true }
 http = { workspace = true }
+http-body = { workspace = true }
+humantime-serde = { workspace = true }
+nanoid = { workspace = true }
+opentelemetry = { workspace = true }
 secrecy = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tower-http = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+serde_json = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 uuid = { workspace = true }

@@ -9,9 +9,13 @@ import json
 import httpx
 import pytest
 import websockets
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 
 from .helpers import APIKEY_AUTH_PLUGIN_ID, create_route, create_upstream, unique_alias
+from .private_server import private_oagw
+
+# The private server's WebSocket idle timeout in 14.4.
+WS_IDLE_TIMEOUT_SECS = 1
 
 
 async def _ws_uri(base, headers, mock_url, cleanup, prefix, paths=("/ws/echo",), **upstream_kwargs):
@@ -69,15 +73,13 @@ async def test_websocket_echo_binary(
 async def test_websocket_upgrade_rejected_by_upstream(
     oagw_base_url, oagw_headers, mock_upstream_url, mock_upstream, cleanup,
 ):
-    """An upgrade the upstream refuses is a gateway 502, not a 101.
-
-    This pins today's behaviour. STR-06 will pass the upstream's own answer
-    through as an upstream error, and this test changes with it (see
-    `test_websocket_upgrade_refusal_status_passed_through`).
+    """An upgrade the upstream answers without switching protocols reaches the
+    client as the upstream's own answer, not as a 101 or a gateway 502.
 
     The control connect to `/ws/echo` on the same alias proves the alias,
-    route and token are fine, so the rejection can only come from the
-    upstream refusing `/v1/models` (a plain HTTP endpoint).
+    route and token are fine, so the refusal can only come from the
+    upstream answering `/v1/models` (a plain HTTP endpoint) with a regular
+    response.
     """
     _ = mock_upstream
     base = await _ws_uri(
@@ -92,18 +94,12 @@ async def test_websocket_upgrade_rejected_by_upstream(
         async with websockets.connect(f"{base}/v1/models", additional_headers=oagw_headers):
             pass
     resp = exc_info.value.response
-    assert resp.status_code == 502
-    assert resp.headers.get("x-oagw-error-source") == "gateway"
-    assert resp.headers.get("content-type", "").startswith("application/problem+json")
+    assert resp.status_code == 200
+    assert resp.headers.get("x-oagw-error-source") == "upstream"
+    assert not resp.headers.get("content-type", "").startswith("application/problem+json")
 
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="STR-06: every refused upgrade becomes the same gateway 502; the "
-           "upstream's own status is lost",
-)
 async def test_websocket_upgrade_refusal_status_passed_through(
     oagw_base_url, oagw_headers, mock_upstream_url, mock_upstream, cleanup,
 ):
@@ -119,6 +115,78 @@ async def test_websocket_upgrade_refusal_status_passed_through(
     resp = exc_info.value.response
     assert resp.status_code == 403
     assert resp.headers.get("x-oagw-error-source") == "upstream"
+
+
+async def _refused_upgrade(uri, headers):
+    """The response to an upgrade the upstream refuses; fails if it is a 101."""
+    with pytest.raises(InvalidStatus) as exc_info:
+        async with websockets.connect(uri, additional_headers=headers):
+            pass
+    return exc_info.value.response
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "status", "retry_after", "body"),
+    [
+        pytest.param("/throttled", 429, "30", {"error": "rate_limited"}, id="429"),
+        pytest.param("/busy", 503, "120", {"error": "busy"}, id="503"),
+    ],
+)
+async def test_websocket_upgrade_refusal_keeps_retry_after_and_body(
+    path, status, retry_after, body,
+    oagw_base_url, oagw_headers, mock_upstream_url, mock_upstream, cleanup,
+):
+    """An upstream that refuses an upgrade with a retryable status keeps its
+    status, `Retry-After` and JSON body; the gateway does not substitute its
+    own problem or mark the body as cut."""
+    _ = mock_upstream
+    base = await _ws_uri(
+        oagw_base_url, oagw_headers, mock_upstream_url, cleanup,
+        f"ws-refuse-{status}", paths=(path,),
+    )
+    resp = await _refused_upgrade(f"{base}{path}", oagw_headers)
+    assert resp.status_code == status
+    assert resp.headers.get("x-oagw-error-source") == "upstream"
+    assert resp.headers.get("retry-after") == retry_after
+    assert resp.headers.get("content-type", "").startswith("application/json")
+    assert resp.headers.get("x-oagw-body-truncated") is None
+    assert int(resp.headers["content-length"]) == len(resp.body)
+    assert json.loads(resp.body) == body
+
+
+# Default `websocket_rejection_body_limit_bytes`.
+WS_REJECTION_BODY_LIMIT = 64 * 1024
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("size", "truncated"),
+    [
+        pytest.param(WS_REJECTION_BODY_LIMIT, False, id="at-limit"),
+        pytest.param(WS_REJECTION_BODY_LIMIT + 1, True, id="over-limit"),
+    ],
+)
+async def test_websocket_upgrade_refusal_body_bounded(
+    size, truncated,
+    oagw_base_url, oagw_headers, mock_upstream_url, mock_upstream, cleanup,
+):
+    """A refusal body up to the default 64 KiB limit is relayed whole and
+    unmarked; one byte more is cut at the limit and marked with
+    `X-OAGW-Body-Truncated: true`."""
+    _ = mock_upstream
+    base = await _ws_uri(
+        oagw_base_url, oagw_headers, mock_upstream_url, cleanup,
+        "ws-refuse-blob", paths=("/blob",),
+    )
+    resp = await _refused_upgrade(f"{base}/blob/{size}", oagw_headers)
+    assert resp.status_code == 400
+    assert resp.headers.get("x-oagw-error-source") == "upstream"
+    assert resp.headers.get("x-oagw-body-truncated") == ("true" if truncated else None)
+    assert int(resp.headers["content-length"]) == WS_REJECTION_BODY_LIMIT
+    # The mock's byte i is i % 251: the relayed bytes are the upstream's
+    # first ones, in order.
+    assert resp.body == bytes(i % 251 for i in range(WS_REJECTION_BODY_LIMIT))
 
 
 @pytest.mark.scenario("positive-14.1-websocket-upgrade-proxied")
@@ -372,3 +440,44 @@ async def test_websocket_handshake_auth_injected(
     async with websockets.connect(f"{base}/ws/handshake", additional_headers=oagw_headers) as ws:
         handshake = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
         assert handshake["headers"].get("authorization") == "Bearer sk-test-e2e-fake-key"
+
+
+@pytest.fixture
+def short_ws_idle_oagw():
+    """A private server whose WebSocket idle timeout is WS_IDLE_TIMEOUT_SECS."""
+    with private_oagw(
+        {"websocket_idle_timeout_secs": WS_IDLE_TIMEOUT_SECS}, log_suffix="oagw-ws-idle",
+    ) as server:
+        yield server
+
+
+@pytest.mark.scenario("negative-14.4-ws-connection-idle-timeout-enforced")
+@pytest.mark.timeout(60, func_only=True)
+@pytest.mark.asyncio
+async def test_websocket_idle_timeout_sends_close_1001(
+    short_ws_idle_oagw, oagw_headers, mock_upstream_url, mock_upstream,
+):
+    """Scenario 14.4: an idle relay ends with Close 1001 "Going Away"; a bare EOF fails."""
+    _ = mock_upstream
+    _, base_url = short_ws_idle_oagw
+    alias = unique_alias("ws-idle")
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        # No cleanup: the private server keeps them in memory.
+        upstream = await create_upstream(
+            client, base_url, oagw_headers, mock_upstream_url, alias=alias,
+        )
+        await create_route(client, base_url, oagw_headers, upstream["id"], ["GET"], "/ws/echo")
+    ws_url = base_url.replace("http://", "ws://") + f"/oagw/v1/proxy/{alias}/ws/echo"
+
+    # No client pings: they would keep the relay from going idle.
+    async with websockets.connect(
+        ws_url, additional_headers=oagw_headers, ping_interval=None,
+    ) as ws:
+        await ws.send("alive")
+        assert await ws.recv() == "alive"
+        with pytest.raises(ConnectionClosed) as exc_info:
+            await asyncio.wait_for(ws.recv(), timeout=WS_IDLE_TIMEOUT_SECS + 5)
+
+    close = exc_info.value.rcvd
+    assert close is not None, "the connection ended without a Close frame"
+    assert (close.code, close.reason) == (1001, "Going Away")

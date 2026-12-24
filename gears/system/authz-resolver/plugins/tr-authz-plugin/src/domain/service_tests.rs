@@ -203,7 +203,7 @@ async fn tenant_subtree_resolved_to_in_predicate() {
     let t2 = Uuid::now_v7();
     let mock = MockTenantResolver::with_tenants(t1, vec![t2]);
     let svc = Service::new(Arc::new(mock));
-    let resp = svc.evaluate(&make_request(t1)).await;
+    let resp = svc.evaluate(&make_request(t1)).await.unwrap();
 
     assert!(resp.decision);
     assert_eq!(resp.context.constraints.len(), 1);
@@ -232,7 +232,7 @@ async fn barrier_handled_by_tr_only_visible_returned() {
     // Mock: TR already filtered out t_barrier + t_behind
     let mock = MockTenantResolver::with_tenants(t1, vec![t_normal]);
     let svc = Service::new(Arc::new(mock));
-    let resp = svc.evaluate(&make_request(t1)).await;
+    let resp = svc.evaluate(&make_request(t1)).await.unwrap();
 
     assert!(resp.decision);
     let preds = &resp.context.constraints[0].predicates;
@@ -260,7 +260,7 @@ async fn barrier_handled_by_tr_only_visible_returned() {
 async fn no_tenant_in_request_denies() {
     let mock = MockTenantResolver::empty();
     let svc = Service::new(Arc::new(mock));
-    let resp = svc.evaluate(&make_request_no_tenant()).await;
+    let resp = svc.evaluate(&make_request_no_tenant()).await.unwrap();
     assert!(!resp.decision, "no tenant -> deny");
 }
 
@@ -268,7 +268,7 @@ async fn no_tenant_in_request_denies() {
 async fn nil_tenant_denies() {
     let mock = MockTenantResolver::empty();
     let svc = Service::new(Arc::new(mock));
-    let resp = svc.evaluate(&make_request(Uuid::default())).await;
+    let resp = svc.evaluate(&make_request(Uuid::default())).await.unwrap();
     assert!(!resp.decision, "nil tenant -> deny");
 }
 
@@ -276,12 +276,12 @@ async fn nil_tenant_denies() {
 async fn tenant_not_found_denies() {
     let mock = MockTenantResolver::empty();
     let svc = Service::new(Arc::new(mock));
-    let resp = svc.evaluate(&make_request(Uuid::now_v7())).await;
+    let resp = svc.evaluate(&make_request(Uuid::now_v7())).await.unwrap();
     assert!(!resp.decision, "tenant not found -> deny (fail-closed)");
 }
 
 #[tokio::test]
-async fn tr_error_denies() {
+async fn tr_error_fails_the_evaluation() {
     struct FailingTr;
 
     #[async_trait]
@@ -340,8 +340,14 @@ async fn tr_error_denies() {
     }
 
     let svc = Service::new(Arc::new(FailingTr));
-    let resp = svc.evaluate(&make_request(Uuid::now_v7())).await;
-    assert!(!resp.decision, "TR error -> deny (fail-closed)");
+    let err = svc
+        .evaluate(&make_request(Uuid::now_v7()))
+        .await
+        .expect_err("a TR error fails the evaluation (fail-closed, never a decision)");
+    assert!(
+        matches!(err, authz_resolver_sdk::AuthZResolverError::Internal(_)),
+        "{err:?}"
+    );
 }
 
 #[tokio::test]
@@ -366,7 +372,7 @@ async fn group_predicates_from_request_properties() {
         serde_json::json!([g1.to_string()]),
     );
 
-    let resp = svc.evaluate(&req).await;
+    let resp = svc.evaluate(&req).await.unwrap();
     assert!(resp.decision);
 
     let preds = &resp.context.constraints[0].predicates;
@@ -393,7 +399,7 @@ async fn empty_group_selector_is_denied_instead_of_widened() {
             .properties
             .insert(property.to_owned(), serde_json::json!([]));
 
-        let response = svc.evaluate(&request).await;
+        let response = svc.evaluate(&request).await.unwrap();
         assert!(
             !response.decision,
             "an empty {property} selector must match nothing, not tenant-wide scope"
@@ -412,7 +418,7 @@ async fn unadvertised_group_predicate_is_denied() {
         serde_json::json!([Uuid::now_v7().to_string()]),
     );
 
-    let response = svc.evaluate(&request).await;
+    let response = svc.evaluate(&request).await.unwrap();
 
     assert!(
         !response.decision,
@@ -441,9 +447,9 @@ async fn unadvertised_group_predicate_is_denied() {
 // skeletons. The configurable mock now lives in
 // `crate::domain::test_support::MockTr` and is instantiated via the constructors
 // `with_hierarchy` / `failing_descendants` / `empty`.
-use crate::domain::test_support::{MockTr, setup_svc};
+use crate::domain::test_support::{MockTr, setup_svc, setup_svc_with};
 
-/// Wrapper around `svc.evaluate(&build_r_request(...)).await` to collapse the
+/// Wrapper around `svc.evaluate(&build_r_request(...)).await.unwrap()` to collapse the
 /// 8-line call into a single line per test. Same arguments as `build_r_request`.
 async fn evaluate_r(
     svc: &Service,
@@ -463,6 +469,7 @@ async fn evaluate_r(
         mode,
     ))
     .await
+    .unwrap()
 }
 
 /// Generic request builder for R-rule tests.
@@ -748,12 +755,132 @@ async fn r8_partner_lists_own_subtree() {
     assert_allow_in(&resp, &[t1, t2, t3, t4]);
 }
 
+// ── Deleted subject tenant ─────────────────────────────────────────────
+
+fn deny_code(resp: &EvaluationResponse) -> Option<&str> {
+    resp.context
+        .deny_reason
+        .as_ref()
+        .map(|reason| reason.error_code.as_str())
+}
+
 #[tokio::test]
-async fn r8_deny_on_tr_error() {
-    // Dedicated R8 fail-path: `get_descendants(subject)` TR failure → deny.
-    let svc = Service::new(Arc::new(MockTr::failing_descendants()));
-    let resp = evaluate_r(&svc, Uuid::now_v7(), "list", None, None, None, None).await;
-    assert!(!resp.decision, "R8: TR error on get_descendants -> deny");
+async fn a_deleted_subject_tenant_is_denied_even_in_its_own_tenant() {
+    // `all` is `[r, t1, t2, t3, t4]`: t3 is deleted.
+    let (svc, [_r, t1, _t2, t3, _t4]) = setup_svc_with(|mock| {
+        mock.statuses.insert(mock.all[3], TenantStatus::Deleted);
+    });
+    let root_only = Some(authz_resolver_sdk::TenantMode::RootOnly);
+    // R7 and R3 allow the own tenant without asking TR; R5 reflexively.
+    for resp in [
+        evaluate_r(&svc, t3, "list", None, None, None, root_only.clone()).await,
+        evaluate_r(
+            &svc,
+            t3,
+            "get",
+            Some(Uuid::now_v7()),
+            Some(t3),
+            None,
+            root_only.clone(),
+        )
+        .await,
+        evaluate_r(&svc, t3, "create", None, None, Some(t3), root_only.clone()).await,
+    ] {
+        assert!(!resp.decision);
+        assert_eq!(
+            deny_code(&resp),
+            Some(authz_resolver_sdk::DenyReason::INSUFFICIENT_PERMISSIONS)
+        );
+    }
+    // Only the subject's own tenant counts: an active ancestor still reaches it.
+    let resp = evaluate_r(&svc, t1, "list", None, None, Some(t3), root_only).await;
+    assert_allow_in(&resp, &[t3]);
+}
+
+#[tokio::test]
+async fn a_suspended_subject_tenant_is_not_denied() {
+    let (svc, [_r, _t1, _t2, t3, _t4]) = setup_svc_with(|mock| {
+        mock.statuses.insert(mock.all[3], TenantStatus::Suspended);
+    });
+    let resp = evaluate_r(
+        &svc,
+        t3,
+        "list",
+        None,
+        None,
+        None,
+        Some(authz_resolver_sdk::TenantMode::RootOnly),
+    )
+    .await;
+    assert_allow_in(&resp, &[t3]);
+}
+
+/// A subject whose tenant TR does not know (hard-deleted after retention, or
+/// never registered) is denied even in its own tenant, which the rules would
+/// otherwise allow without a tree walk.
+#[tokio::test]
+async fn an_unknown_subject_tenant_is_denied_even_in_its_own_tenant() {
+    let (svc, [_r, _t1, _t2, t3, _t4]) = setup_svc();
+    let unknown = Uuid::now_v7();
+    let root_only = Some(authz_resolver_sdk::TenantMode::RootOnly);
+    let own = evaluate_r(&svc, unknown, "list", None, None, None, root_only.clone()).await;
+    assert_eq!(
+        deny_code(&own),
+        Some(authz_resolver_sdk::DenyReason::INSUFFICIENT_PERMISSIONS)
+    );
+    let other = evaluate_r(&svc, unknown, "list", None, None, Some(t3), root_only).await;
+    assert_eq!(
+        deny_code(&other),
+        Some(authz_resolver_sdk::DenyReason::INSUFFICIENT_PERMISSIONS)
+    );
+}
+
+#[tokio::test]
+async fn a_tr_outage_on_the_subject_tenant_fails_the_evaluation() {
+    let (svc, [_r, _t1, _t2, t3, _t4]) = setup_svc_with(|mock| mock.tenant_unavailable = true);
+    let err = svc
+        .evaluate(&build_r_request(
+            t3,
+            "list",
+            None,
+            None,
+            None,
+            Some(authz_resolver_sdk::TenantMode::RootOnly),
+        ))
+        .await
+        .expect_err("a TR outage is not a decision");
+    assert!(
+        matches!(
+            err,
+            authz_resolver_sdk::AuthZResolverError::ServiceUnavailable(_)
+        ),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn r8_tr_error_fails_the_evaluation() {
+    // Dedicated R8 fail-path: a `get_descendants(subject)` TR failure is a
+    // technical failure, not a decision: the evaluation fails (never allows).
+    let subject_tenant = Uuid::now_v7();
+    let svc = Service::new(Arc::new(
+        MockTr::failing_descendants().knowing(subject_tenant),
+    ));
+    let err = svc
+        .evaluate(&build_r_request(
+            subject_tenant,
+            "list",
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, authz_resolver_sdk::AuthZResolverError::Internal(_)),
+        "{err:?}"
+    );
 }
 
 // ── Fail-closed: single-resource missing owner_tenant_id ───────────────
@@ -771,4 +898,223 @@ async fn single_resource_missing_owner_tenant_id_denies() {
     )
     .await;
     assert!(!resp.decision);
+}
+
+#[tokio::test]
+async fn unscoped_capability_check_does_not_emit_unsupported_owner_predicates() {
+    let tenant = Uuid::now_v7();
+    let svc = Service::new(Arc::new(MockTenantResolver::with_tenants(tenant, vec![])));
+    let mut request = make_request(tenant);
+    request.action.name = "create".to_owned();
+    request.context.require_constraints = false;
+    request.context.supported_properties.clear();
+    let result = svc.evaluate(&request).await.unwrap();
+    assert!(result.decision);
+    assert!(result.context.constraints.is_empty());
+
+    request.action.name = "list".to_owned();
+    let list = svc.evaluate(&request).await.unwrap();
+    assert!(list.decision);
+    assert!(
+        !list.context.constraints.is_empty(),
+        "a list with the same flags keeps its row fence"
+    );
+
+    request.action.name = "create".to_owned();
+    request.context.supported_properties = vec!["owner_tenant_id".to_owned()];
+    let scoped = svc.evaluate(&request).await.unwrap();
+    assert!(scoped.decision);
+    assert!(
+        !scoped.context.constraints.is_empty(),
+        "tenant scope must remain constrained"
+    );
+}
+
+#[tokio::test]
+async fn a_single_resource_request_keeps_its_constraints_on_an_unconstrained_check() {
+    let tenant = Uuid::now_v7();
+    let svc = Service::new(Arc::new(MockTenantResolver::with_tenants(tenant, vec![])));
+    let mut request = make_request(tenant);
+    request.action.name = "get".to_owned();
+    request.resource.id = Some(Uuid::now_v7());
+    request.resource.properties.insert(
+        "owner_tenant_id".to_owned(),
+        serde_json::Value::String(tenant.to_string()),
+    );
+    request.context.require_constraints = false;
+    request.context.supported_properties.clear();
+
+    let response = svc.evaluate(&request).await.unwrap();
+    assert!(response.decision);
+    assert!(
+        !response.context.constraints.is_empty(),
+        "a single-resource request keeps its owner predicate"
+    );
+}
+
+#[tokio::test]
+async fn a_group_selector_keeps_its_constraints_on_an_unconstrained_check() {
+    let tenant = Uuid::now_v7();
+    let svc = Service::new(Arc::new(MockTenantResolver::with_tenants(tenant, vec![])));
+    let in_group: fn(&Predicate) -> bool = |p| matches!(p, Predicate::InGroup(_));
+    let in_subtree: fn(&Predicate) -> bool = |p| matches!(p, Predicate::InGroupSubtree(_));
+    for (property, is_expected) in [("group_ids", in_group), ("ancestor_group_ids", in_subtree)] {
+        let mut request = make_request(tenant);
+        request.action.name = "create".to_owned();
+        request.context.require_constraints = false;
+        request.context.supported_properties.clear();
+        request.context.capabilities = vec![
+            authz_resolver_sdk::Capability::GroupMembership,
+            authz_resolver_sdk::Capability::GroupHierarchy,
+        ];
+        request.resource.properties.insert(
+            property.to_owned(),
+            serde_json::json!([Uuid::now_v7().to_string()]),
+        );
+
+        let response = svc.evaluate(&request).await.unwrap();
+        assert!(response.decision, "{property}: allowed");
+        let predicates = &response
+            .context
+            .constraints
+            .first()
+            .unwrap_or_else(|| panic!("{property}: the group constraint survives"))
+            .predicates;
+        assert!(
+            predicates.iter().any(is_expected),
+            "{property}: its group predicate survives"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unscoped_capability_check_still_denies_missing_tenant() {
+    let svc = Service::new(Arc::new(MockTenantResolver::empty()));
+    let mut request = make_request_no_tenant();
+    request.context.require_constraints = false;
+    assert!(!svc.evaluate(&request).await.unwrap().decision);
+}
+
+#[tokio::test]
+async fn r1_denies_a_subject_that_is_not_an_ancestor_of_the_root() {
+    let (svc, [_, _, t2, t3, _]) = setup_svc();
+    let resp = evaluate_r(
+        &svc,
+        t3,
+        "get",
+        Some(Uuid::now_v7()),
+        Some(t2),
+        Some(t2),
+        Some(authz_resolver_sdk::TenantMode::RootOnly),
+    )
+    .await;
+    assert!(!resp.decision);
+    assert_eq!(
+        resp.context.deny_reason.unwrap().error_code,
+        authz_resolver_sdk::DenyReason::INSUFFICIENT_PERMISSIONS
+    );
+}
+
+#[tokio::test]
+async fn r2_denies_a_subject_that_is_not_an_ancestor_of_the_root() {
+    let (svc, [_, _, t2, t3, t4]) = setup_svc();
+    let resp = evaluate_r(
+        &svc,
+        t4,
+        "get",
+        Some(Uuid::now_v7()),
+        Some(t3),
+        Some(t2),
+        Some(authz_resolver_sdk::TenantMode::Subtree),
+    )
+    .await;
+    assert!(!resp.decision);
+    assert_eq!(
+        resp.context.deny_reason.unwrap().error_code,
+        authz_resolver_sdk::DenyReason::INSUFFICIENT_PERMISSIONS
+    );
+}
+
+/// The empty hierarchy, except that `is_ancestor` reports the Tenant Resolver
+/// unavailable.
+struct AncestryUnavailable(MockTr);
+
+#[async_trait]
+impl TenantResolverClient for AncestryUnavailable {
+    async fn get_tenant(
+        &self,
+        ctx: &SecurityContext,
+        id: TenantId,
+    ) -> Result<TenantInfo, TenantResolverError> {
+        self.0.get_tenant(ctx, id).await
+    }
+
+    async fn get_root_tenant(
+        &self,
+        ctx: &SecurityContext,
+    ) -> Result<TenantInfo, TenantResolverError> {
+        self.0.get_root_tenant(ctx).await
+    }
+
+    async fn get_tenants(
+        &self,
+        ctx: &SecurityContext,
+        ids: &[TenantId],
+        options: &GetTenantsOptions,
+    ) -> Result<Vec<TenantInfo>, TenantResolverError> {
+        self.0.get_tenants(ctx, ids, options).await
+    }
+
+    async fn get_ancestors(
+        &self,
+        ctx: &SecurityContext,
+        id: TenantId,
+        options: &GetAncestorsOptions,
+    ) -> Result<GetAncestorsResponse, TenantResolverError> {
+        self.0.get_ancestors(ctx, id, options).await
+    }
+
+    async fn get_descendants(
+        &self,
+        ctx: &SecurityContext,
+        id: TenantId,
+        options: &GetDescendantsOptions,
+    ) -> Result<GetDescendantsResponse, TenantResolverError> {
+        self.0.get_descendants(ctx, id, options).await
+    }
+
+    async fn is_ancestor(
+        &self,
+        _ctx: &SecurityContext,
+        _ancestor: TenantId,
+        _descendant: TenantId,
+        _options: &IsAncestorOptions,
+    ) -> Result<bool, TenantResolverError> {
+        Err(TenantResolverError::ServiceUnavailable(
+            "tenant resolver down".to_owned(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn an_unavailable_tenant_resolver_is_service_unavailable_not_a_denial() {
+    let (subject, root) = (Uuid::now_v7(), Uuid::now_v7());
+    let svc = Service::new(Arc::new(AncestryUnavailable(
+        MockTr::empty().knowing(subject),
+    )));
+    let err = svc
+        .evaluate(&build_r_request(
+            subject,
+            "get",
+            Some(Uuid::now_v7()),
+            Some(root),
+            Some(root),
+            Some(authz_resolver_sdk::TenantMode::RootOnly),
+        ))
+        .await
+        .expect_err("a technical failure is never a decision");
+    assert!(
+        matches!(&err, authz_resolver_sdk::AuthZResolverError::ServiceUnavailable(msg) if msg.contains("is_ancestor")),
+        "{err:?}"
+    );
 }

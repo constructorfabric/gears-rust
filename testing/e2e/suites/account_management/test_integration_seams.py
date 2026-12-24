@@ -1,7 +1,7 @@
 # Created: 2026-05-16 by Constructor Tech
 """E2E integration seam tests for the account-management gear.
 
-12 tests. One file. Targets cross-process seams ONLY -- points where
+13 tests. One file. Targets cross-process seams ONLY -- points where
 two independently correct components break when connected. Pure
 status-code / OData / envelope-shape coverage lives in the Rust
 in-process REST tests; those seams are NOT repeated here.
@@ -12,9 +12,14 @@ Seams pinned (one per test):
         mounted (not 404/405) for the families not exercised by S2-S12.
 * S2  -- tenant_crud_round_trip_via_gateway: POST/GET/PATCH/DELETE
         traversal through the gateway -> AM gear path.
+* S2b -- tenant_erasure_replaces_the_name_of_a_deleted_tenant_via_gateway:
+        POST /erase refuses a live tenant and replaces a deleted one's
+        name with its id.
 * S3  -- create_tenant_validates_tenant_type_via_types_registry: the
         cross-gear ``tenant_type`` lookup rejects a missing catalog
         entry with a 400 envelope.
+* S4  -- the registry rejects an incompatible revision of the membership
+        trait on AM's published user-group type.
 * S5  -- metadata_lifecycle_via_real_schema_registry: register schema
         in types-registry, then PUT/GET/RESOLVE walk-up against AM.
 * S6  -- metadata_distinct_404_codes_propagate_through_envelope: both
@@ -42,6 +47,7 @@ import uuid
 import httpx
 import pytest
 
+from ..types_registry.helpers import PLATFORM_API, get_entity, outcome, register_and_assert
 from .conftest import (
     DEFAULT_METADATA_SCHEMA_ID,
     DEFAULT_TENANT_TYPE,
@@ -258,6 +264,45 @@ async def test_tenant_crud_round_trip_via_gateway(
         )
 
 
+# ── S2b: erasure of a deleted tenant via the gateway ───────────────────
+
+
+async def test_tenant_erasure_replaces_the_name_of_a_deleted_tenant_via_gateway(
+    am_base_url, am_headers, create_tenant,
+):
+    """Seam: Gateway -> AM erase handler -> DB, on a soft-deleted tenant.
+
+    Only a deleted tenant can be erased; the erasure replaces its name with
+    its id, keeps it deleted, and is idempotent.
+    """
+    created = await create_tenant("s2erase")
+    tenant_id = created["id"]
+    erase_url = f"{_tenant(am_base_url, tenant_id)}/erase"
+
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as c:
+        r = await c.post(erase_url, headers=am_headers)
+        assert r.status_code == 400, (
+            f"erasing an active tenant must fail: {r.status_code} {r.text}"
+        )
+
+        r = await c.delete(_tenant(am_base_url, tenant_id), headers=am_headers)
+        assert r.status_code == 204, f"DELETE tenant: {r.status_code} {r.text}"
+
+        for attempt in ("first", "repeated"):
+            r = await c.post(erase_url, headers=am_headers)
+            assert r.status_code == 200, (
+                f"{attempt} erase: {r.status_code} {r.text}"
+            )
+            erased = r.json()
+            assert erased["name"] == tenant_id
+            assert erased["status"] == "deleted"
+            assert erased.get("deleted_at") is not None
+
+        r = await c.get(_tenant(am_base_url, tenant_id), headers=am_headers)
+        assert r.status_code == 200, f"GET erased tenant: {r.status_code} {r.text}"
+        assert r.json()["name"] == tenant_id, "later reads carry the id as name"
+
+
 # ── S3: tenant_type validated against the real types-registry ──────────
 
 
@@ -271,7 +316,7 @@ async def test_create_tenant_validates_tenant_type_via_types_registry(
     Unit tests stub the registry client -- only this seam exercises
     the real SDK -> registry crossing.
     """
-    bogus_type = "gts.cf.core.rg.type.v1~x.e2etest.does_not_exist_zz.v1~"
+    bogus_type = "gts.cf.core.rg.group.v2~x.e2etest.does_not_exist_zz.v1~"
 
     async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as c:
         r = await c.post(
@@ -292,6 +337,43 @@ async def test_create_tenant_validates_tenant_type_via_types_registry(
         body = r.json()
         assert "code" in body or "title" in body, (
             f"Expected typed envelope, got: {body}"
+        )
+
+
+async def test_published_user_group_membership_trait_rejects_rebinding(am_base_url, platform_headers):
+    group = "gts.cf.core.rg.group.v2~cf.core.am.user_group.v1~"
+    member = "gts.cf.core.rg.group_membership.v1~cf.core.am.user_group_member.v1~"
+    async with httpx.AsyncClient(
+        base_url=am_base_url.rstrip("/") + "/", headers=platform_headers, timeout=REQUEST_TIMEOUT,
+    ) as registry:
+        published = await get_entity(registry, PLATFORM_API, group, select="content,origin")
+        assert published.status_code == 200, published.text
+        entity = published.json()
+        content = entity["content"]
+        trait = content["x-gts-traits-schema"]["properties"]["membership_type"]
+        assert trait["const"] == content["x-gts-traits"]["membership_type"] == member
+
+        # Supply a valid alternative in the dry run so only compatibility with
+        # AM's published traits schema prevents this revision.
+        alternate = member + "cf.e2etest._.alternate.v1~"
+        alternate_schema = {
+            "gts_id": alternate,
+            "content": {
+                "$id": f"gts://{alternate}", "$schema": content["$schema"], "type": "object",
+                "allOf": [{"$ref": f"gts://{member}"}],
+            },
+        }
+        trait["const"] = alternate
+        content["x-gts-traits"]["membership_type"] = alternate
+        revision = {
+            "gts_id": group, "content": content,
+            "expected_resource_version": entity["origin"]["resource_version"],
+        }
+        await register_and_assert(
+            registry, PLATFORM_API, [alternate_schema, revision],
+            outcome(alternate_schema, "succeeded", None),
+            outcome(revision, "failed", None, "incompatible_with_baseline"),
+            dry_run=True,
         )
 
 
@@ -349,6 +431,84 @@ async def test_metadata_lifecycle_via_real_schema_registry(
             f"Expected resolved=true via inheritance, got: {resolved}"
         )
         assert resolved["value"] == payload
+
+
+# ── S5b: a database-registered schema constrains metadata values ────────
+
+
+async def test_metadata_value_validated_by_a_database_registered_schema(
+    am_base_url, am_headers, create_tenant, create_metadata_schema,
+):
+    """Seam: registry database API -> AM validation, UUID hydration, policy.
+
+    The schema exists only in the registry's database (registered here
+    through its REST API), constrains the payload, and AM consumes it:
+    a malformed value is refused, a conforming one is stored and listed
+    back under the chained id hydrated from its schema UUID, and a
+    changed inheritance policy converges on rerun.
+    """
+    type_id = "gts.cf.core.am.tenant_metadata.v1~x.e2etest.am.tier.v1~"
+    await create_metadata_schema(
+        type_id,
+        inheritance_policy="override_only",
+        payload_schema={
+            "type": "object",
+            "required": ["tier"],
+            "properties": {"tier": {"type": "string", "enum": ["gold", "silver"]}},
+        },
+    )
+    parent = await create_tenant("s5bparent")
+    child = await create_tenant("s5bchild", parent_id=parent["id"])
+
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as c:
+        for malformed in ({"tier": "bronze"}, {"tier": 3}, {}):
+            r = await c.put(
+                _metadata_entry(am_base_url, parent["id"], type_id),
+                headers=am_headers,
+                json=malformed,
+            )
+            assert r.status_code == 400, (
+                f"malformed {malformed}: {r.status_code} {r.text}"
+            )
+
+        r = await c.put(
+            _metadata_entry(am_base_url, parent["id"], type_id),
+            headers=am_headers,
+            json={"tier": "gold"},
+        )
+        assert r.status_code == 200, f"PUT metadata: {r.status_code} {r.text}"
+
+        r = await c.get(_metadata(am_base_url, parent["id"]), headers=am_headers)
+        assert r.status_code == 200, f"list metadata: {r.status_code} {r.text}"
+        listed = {item["type_id"]: item["value"] for item in r.json()["items"]}
+        assert listed.get(type_id) == {"tier": "gold"}, r.json()
+
+        # override_only: the child does not inherit the parent's value.
+        r = await c.get(
+            _metadata_resolved(am_base_url, child["id"], type_id),
+            headers=am_headers,
+        )
+        assert r.status_code == 200, f"resolve: {r.status_code} {r.text}"
+        assert r.json()["resolved"] is False, r.json()
+
+    # The rerun updates the stored schema rather than keeping the old policy.
+    await create_metadata_schema(
+        type_id,
+        inheritance_policy="inherit",
+        payload_schema={
+            "type": "object",
+            "required": ["tier"],
+            "properties": {"tier": {"type": "string", "enum": ["gold", "silver"]}},
+        },
+    )
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as c:
+        r = await c.get(
+            _metadata_resolved(am_base_url, child["id"], type_id),
+            headers=am_headers,
+        )
+        assert r.status_code == 200, f"resolve: {r.status_code} {r.text}"
+        resolved = r.json()
+        assert resolved["resolved"] is True and resolved["value"] == {"tier": "gold"}, resolved
 
 
 # ── S6: distinct 404 codes preserved through serialisation ─────────────

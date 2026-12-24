@@ -170,7 +170,7 @@ upstream PRD/DESIGN definition, with no broken references.
   - Creation of the initial Platform Administrator user identity — the Platform Admin is pre-provisioned in the IdP during infrastructure setup; AM does not create this user (covered by the `idp-user-operations-contract` feature for all other user operations).
   - Validation of IdP binding sufficiency or identifier equality between AM's tenant UUID and the IdP's internal identifiers — that is the IdP provider's responsibility.
   - Creation of any non-root tenant — child tenant creation belongs to `tenant-hierarchy-management`.
-  - Registration of GTS-backed types/schemas (tenant types, metadata schemas, user-group RG type) — those are performed by the respective functional features (`tenant-type-enforcement`, `tenant-metadata`, `user-groups`) during their own initialization paths; bootstrap's IdP wait does not gate them.
+  - Publication of GTS-backed types/schemas — AM’s declared types, including the user-group and membership schemas, are admitted with its manifest before application `init`; runtime tenant and metadata types use the Types Registry publication contract. Bootstrap’s IdP wait does not gate publication.
   - Error taxonomy and metrics definitions themselves — provided by the `errors-observability` foundation feature.
 
 - **Requirements Covered**:
@@ -225,6 +225,7 @@ upstream PRD/DESIGN definition, with no broken references.
   - Update mutable tenant fields only (`name` and `active ↔ suspended` status transitions); immutable hierarchy-defining fields (`id`, `parent_id`, `tenant_type`, `self_managed`, `depth`) are rejected with `CanonicalError::InvalidArgument` (HTTP 400); `status=deleted` is rejected with `CanonicalError::FailedPrecondition` (HTTP 400) — soft-delete goes through the dedicated DELETE endpoint.
   - Tenant status change: administrator transitions between `active` and `suspended` without cascading to children; transition to `deleted` is not permitted via status change.
   - Soft-delete: non-root-only, requires zero non-deleted children and no remaining tenant-owned Resource Group associations; schedules hard-deletion after retention period; hard-delete runs leaf-first (`depth DESC`) and invokes IdP tenant-deprovisioning.
+  - Tenant erasure: an explicit operation on a soft-deleted tenant, under its own `erase` action, replaces the tenant's name with its id and delivers the principal-lifecycle `TenantErased` event; neither soft nor hard delete erases.
   - Configurable advisory hierarchy-depth threshold (default 10) with operator-visible warning signal (metric + structured log) when exceeded, plus an opt-in strict mode that rejects creation above the threshold with `tenant_depth_exceeded`.
   - Tenant closure ownership: AM owns the `tenant_closure` table with shape `(ancestor_id, descendant_id, barrier, descendant_status)`; closure rows exist only for SDK-visible statuses (`active`, `suspended`, `deleted`), never for transient `provisioning`; self-rows carry `barrier = 0`; all closure writes are transactional with the owning `tenants` write (activation, status change, hard-delete).
   - IdP tenant-side lifecycle hooks: `fr-idp-tenant-provision` invoked during tenant creation, `fr-idp-tenant-provision-failure` handling on provider errors, `fr-idp-tenant-deprovision` invoked during hard-delete — all through `IdpPluginClient`; providers MUST NOT silently no-op on mutating operations.
@@ -236,7 +237,7 @@ upstream PRD/DESIGN definition, with no broken references.
   - Managed vs self-managed mode selection, barrier semantics, and `ConversionRequest` dual-consent state machine — owned by `managed-self-managed-modes`; this feature only maintains the `barrier` column in `tenant_closure` as a transactional consequence of mode writes performed by that feature.
   - User-level IdP operations (provision/deprovision/query of users) — owned by `idp-user-operations-contract`. Tenant-side IdP operations (provision/deprovision of tenants) remain in this feature as hierarchy-op side-effects.
   - Tenant metadata CRUD, schemas, and inheritance resolution — owned by `tenant-metadata`; metadata is removed through the tenant-metadata feature's cascade-delete contract when a tenant row is removed, while the schema and resolution logic live in that feature.
-  - User-group Resource Group type registration and lifecycle — owned by `user-groups`.
+  - User-group Resource Group type publication and lifecycle — owned by `user-groups`.
   - Read-only plugin query facade (`get_tenant`, `get_ancestors`, `get_descendants`, barrier-mode reductions) — owned by `tenant-resolver-plugin`, which reads AM-owned `tenants` and `tenant_closure` directly via a dedicated SecureConn read-only pool. The REST `recursive=true` children listing is not that facade — it is this feature's own paginated read over `tenants` + `tenant_closure`.
   - Cross-cutting error taxonomy, audit pipeline, reliability/SLA policy, data-classification policy — owned by `errors-observability`.
 
@@ -246,6 +247,7 @@ upstream PRD/DESIGN definition, with no broken references.
   - [ ] `p1` - `cpt-cf-account-management-fr-hierarchy-depth-limit`
   - [ ] `p1` - `cpt-cf-account-management-fr-tenant-status-change`
   - [ ] `p1` - `cpt-cf-account-management-fr-tenant-soft-delete`
+  - [ ] `p1` - `cpt-cf-account-management-fr-tenant-erasure`
   - [ ] `p1` - `cpt-cf-account-management-fr-children-query`
   - [ ] `p1` - `cpt-cf-account-management-fr-tenant-read`
   - [ ] `p1` - `cpt-cf-account-management-fr-tenant-update`
@@ -282,6 +284,7 @@ upstream PRD/DESIGN definition, with no broken references.
   - `GET /api/account-management/v1/tenants/{tenant_id}` (`getTenant`)
   - `PATCH /api/account-management/v1/tenants/{tenant_id}` (`updateTenant`)
   - `DELETE /api/account-management/v1/tenants/{tenant_id}` (`deleteTenant`)
+  - `POST /api/account-management/v1/tenants/{tenant_id}/erase` (`eraseTenant`)
   - `GET /api/account-management/v1/tenants/{tenant_id}/children` (`listChildren`)
 
 - **Sequences**:
@@ -499,12 +502,12 @@ upstream PRD/DESIGN definition, with no broken references.
 
 - [ ] `p1` - **ID**: `cpt-cf-account-management-feature-user-groups`
 
-- **Purpose**: Orchestrate user groups entirely through delegation to the Resource Group gear. Account Management registers the chained user-group type schema `gts.cf.core.rg.type.v1~cf.core.am.user_group.v1~` during gear initialization, triggers cascade cleanup of user groups during tenant hard-deletion, and exposes AM's user-query surface so callers can combine user existence checks with Resource Group's membership operations. Account Management deliberately does not proxy CRUD or membership calls and owns no user-group tables — all group hierarchy, membership storage, cycle detection, and tenant-scoped isolation are performed by Resource Group.
+- **Purpose**: AM publishes `gts.cf.core.rg.group.v2~cf.core.am.user_group.v1~`, triggers RG cleanup at tenant hard-deletion and exposes user lookups for membership callers. Resource Group owns group and membership APIs, storage and tenant isolation.
 
 - **Depends On**: `cpt-cf-account-management-feature-tenant-hierarchy-management`, `cpt-cf-account-management-feature-idp-user-operations-contract`, `cpt-cf-account-management-feature-errors-observability`
 
 - **Scope**:
-  - Chained RG type-schema registration during AM gear init for `gts.cf.core.rg.type.v1~cf.core.am.user_group.v1~`, with `allowed_memberships = [gts.cf.core.am.user.v1~]` and `allowed_parents` permitting self-nesting for nested user groups.
+  - AM-owned GTS declarations published with AM's types-registry manifest. The user-group schema permits roots and nesting under the exact AM user-group type. Its bound membership schema admits `gts.cf.core.am.user.v1~` and its derived types.
   - Account-Management-side cascade cleanup trigger during tenant hard-deletion so Resource Group can remove the tenant's user-group subtree before the tenant row is deleted.
   - Exposure of AM's tenant-scoped user-query capability (from feature 5) as the valid user set that callers combine with Resource Group membership operations.
   - Documented delegation contract: consumers call `ResourceGroupClient` directly for group and membership operations; AM does not proxy.
@@ -534,7 +537,7 @@ upstream PRD/DESIGN definition, with no broken references.
 - **Domain Model Entities**:
   - `UserGroup` (delegated view/adapter — delegated to Resource Group; not owned here)
   - `UserGroupMembership` (delegated adapter — delegated to Resource Group; not owned here)
-  - Chained type-schema reference `gts://gts.cf.core.rg.type.v1~cf.core.am.user_group.v1~` (registered by AM, schema body published for RG-side validation; AM stores no instance rows)
+  - Chained type-schema reference `gts://gts.cf.core.rg.group.v2~cf.core.am.user_group.v1~` (declared by AM and published through Types Registry for RG-side validation; AM stores no instance rows)
 
 - **Design Components**:
 

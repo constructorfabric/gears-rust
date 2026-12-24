@@ -34,13 +34,13 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: full
-  # .github/actions/sccache sets RUSTC_WRAPPER in each job. sccache puts every
+  # .github/actions/ci-cache sets RUSTC_WRAPPER on the self-hosted runners. sccache puts every
   # CARGO_* variable in its cache keys, so changing one rebuilds everything.
   # Usually better determinism and smaller cache churn in CI.
   CARGO_INCREMENTAL: "0"
   CI_PREINSTALLED_TOOLS: nextest
   # The one cargo-gears pin for CI; gears.mk reads it from the environment too.
-  CARGO_GEARS_VERSION: 0.0.8
+  CARGO_GEARS_VERSION: 0.0.10
   # Pinned nightly toolchain used by the coverage job. Independent of the pin in
   # shear-nightly.yml — they happen to match today but need not.
   RUSTUP_TOOLCHAIN_NIGHTLY: nightly-2026-08-21
@@ -52,13 +52,14 @@ jobs:
   # On workflow_dispatch every filter defaults to true (run everything).
   changes:
     name: Detect changes
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small' }}
     permissions:
       contents: read
       pull-requests: read
     outputs:
       rust:   ${{ steps.filter.outputs.rust }}
       fips:   ${{ steps.filter.outputs.fips }}
+      fips_consumers: ${{ steps.filter.outputs.fips_consumers }}
       magika: ${{ steps.filter.outputs.magika }}
       onnx_embedding: ${{ steps.filter.outputs.onnx_embedding }}
       graph_storage: ${{ steps.filter.outputs.graph_storage }}
@@ -74,6 +75,9 @@ jobs:
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
+          # git diff instead of the PR-files REST API: that call spends the shared
+          # GITHUB_TOKEN budget (1,000/h per repo) in the job-start burst.
+          token: ''
           filters: |
             rust:
               - '**/*.rs'
@@ -84,6 +88,9 @@ jobs:
               - 'gears-rust.mk'
               - 'rust-toolchain.toml'
               - '.cargo/**'
+              - 'tools/scripts/check_crypto_facade.py'
+              - 'tools/scripts/tests/test_crypto_facade.py'
+              - 'tools/scripts/tests/test_ci_filters.py'
               # Input to `make check-release-config` in the repo-checks job: a config-only
               # edit must still get the release configuration validated.
               - 'release-plz.toml'
@@ -93,15 +100,48 @@ jobs:
               - 'deploy/components.yaml'
               - 'tools/scripts/resolve_release.py'
               - 'tools/scripts/tests/test_resolve_release.py'
+              - 'tools/scripts/release_retry.py'
+              - 'tools/scripts/tests/test_release_retry.py'
               # Input to `e2e_sidecar_pins_the_same_timescaledb_image` in
               # libs/test-containers: a Python-only edit to the E2E sidecar must
               # still get the cross-lane TimescaleDB pin checked, or the guard
               # silently never runs on exactly the diff it exists to catch.
               - 'testing/e2e/lib/sidecars.py'
             fips:
+              - 'libs/toolkit-security/**'
+              - 'libs/toolkit-auth/**'
               - 'libs/toolkit/**'
               - 'libs/toolkit-http/**'
+              - 'libs/toolkit-http-proxy/**'
+              - 'libs/toolkit-contract/**'
+              - 'libs/toolkit-contract-macros/**'
+              # Parses every #[provides]/#[consumes] the contract macros expand.
+              - 'libs/toolkit-macro-model/**'
               - 'libs/rustls-*/**'
+              # Native FIPS consumers the job builds and tests ("Check FIPS
+              # sidecar configuration", "Test native FIPS consumers"): without
+              # them a change here plus Cargo.lock loses the macOS lane, and a
+              # source-only change skips FIPS entirely. signed_url/ and
+              # content/hash.rs and content/hash_mode.rs (with hash_tests.rs and
+              # hash_mode_tests.rs) use the native crypto provider; their tests
+              # run via `--lib`. Other file-storage sources are `fips_consumers`.
+              - 'gears/file-storage/file-storage/Cargo.toml'
+              - 'gears/file-storage/file-storage/src/bin/**'
+              - 'gears/file-storage/file-storage/src/infra/signed_url/**'
+              - 'gears/file-storage/file-storage/src/infra/content/hash.rs'
+              - 'gears/file-storage/file-storage/src/infra/content/hash_mode.rs'
+              - 'gears/file-storage/file-storage/src/infra/content/hash_tests.rs'
+              - 'gears/file-storage/file-storage/src/infra/content/hash_mode_tests.rs'
+              - 'gears/credstore/credstore/Cargo.toml'
+              - 'gears/credstore/credstore/src/domain/secret/fence.rs'
+            # Any file-storage source: test-fips runs the crate's whole `--lib`
+            # under `toolkit/fips`, and SHA-256 / signed-URL callers sit all over
+            # the crate (domain/, infra/backend/, bin/). Matched alone, it runs
+            # only the Linux leg and only the file-storage commands: no macOS
+            # runner (scarce), no `make test-fips`. The nightly macOS FIPS run of
+            # file-storage is tracked separately.
+            fips_consumers:
+              - 'gears/file-storage/file-storage/src/**/*.rs'
             magika:
               - 'gears/file-parser/**'
             onnx_embedding:
@@ -116,6 +156,8 @@ jobs:
               - 'gears/graph-storage/**'
             github_mirror:
               - 'gears/github-mirror/**'
+              - 'libs/**'
+              - 'gears-rust.mk'
             dylint:
               - 'tools/dylint_lints/**'
             deps:
@@ -140,17 +182,18 @@ jobs:
       || needs.changes.outputs.rust == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    # sccache S3 keys: read-write on main, read-only elsewhere. See .github/actions/sccache.
-    # No environment until the S3_BUCKET variable is set, so the job runs without one.
-    # Reused below as `*sccache-env`.
-    environment: &sccache-env
-      name: ${{ vars.S3_BUCKET != '' && (github.ref == 'refs/heads/main' && 'ci-cache-write' || 'ci-cache-read') || '' }}
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    # Only a push to main enters the environment, whose read-write key for the
+    # shared build cache GitHub releases to main alone; every other run reads.
+    # Reused below as `*ci-cache-env`.
+    environment: &ci-cache-env
+      name: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'ci-trusted' || '' }}
       deployment: false
     env:
       RUSTFLAGS: "-C debuginfo=0"
     steps:
       - name: Free disk space
+        if: runner.environment == 'github-hosted'
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: false
@@ -164,13 +207,44 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install protoc
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: protoc@3.34.1
 
-      - name: Install Go (required for aws-lc-fips-sys FIPS build)
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      # Own App budget, separate from the shared GITHUB_TOKEN pool (GitHub App per workflow family)
+      - name: Mint gears-rust-ci app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          vars.GEARS_CI_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
+          client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
+          permission-contents: read
+      - name: Report API token source
+        shell: bash
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-ci; echo "::notice::GitHub API token: gears-rust-ci app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-ci app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-ci app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
+      - name: Install Go (required for aws-lc-fips-sys FIPS build)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          token: ${{ steps.app.outputs.token || github.token }}
           go-version: '1.21.x'  # pinned - see docs/security/fips/TOOLCHAIN.md
           cache: false
 
@@ -180,11 +254,30 @@ jobs:
           rustup show
 
       - name: Install cargo-hack
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-hack
 
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        # Reused below as `*ci-cache-inputs`.
+        with: &ci-cache-inputs
+          rw-key-id: ${{ secrets.CI_CACHE_RW_KEY_ID }}
+          rw-secret: ${{ secrets.CI_CACHE_RW_SECRET }}
+          trusted: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          rust: true
+          downloads: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          downloads-key: cargo-${{ hashFiles('**/Cargo.lock') }}
+          downloads-restore-keys: cargo-
+
+      # GitHub-hosted runs (fork pull requests, the kill switch) keep the
+      # registry cache; on the self-hosted runners ci-cache covers it.
       - name: Cache Cargo/target
+        if: ${{ steps.cache.outputs.mode == 'none' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -192,20 +285,8 @@ jobs:
           shared-key: pr-clippy-${{ hashFiles('rust-toolchain.toml') }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      # Only main writes to the cache. See .github/actions/sccache.
-      - name: Set up sccache
-        id: sccache
-        uses: ./.github/actions/sccache
-        # Reused below as `*sccache-inputs`.
-        with: &sccache-inputs
-          s3-endpoint: ${{ vars.S3_ENDPOINT }}
-          s3-region: ${{ vars.S3_REGION }}
-          s3-bucket: ${{ vars.S3_BUCKET }}
-          s3-access-key-id: ${{ secrets.S3_ACCESS_KEY_ID }}
-          s3-secret-access-key: ${{ secrets.S3_SECRET_ACCESS_KEY }}
-
-      # Database image tags are pinned in libs/test-containers (docs/TESTING.md
-      # 4.4). A fixture that constructs a container any other way re-introduces
+      # Database image tags are pinned in libs/test-containers
+      # (docs/toolkit_unified_system/15_testing_and_ci.md 4.4). A fixture that constructs a container any other way re-introduces
       # the transitive pin through Cargo.lock that issue #4616 removed: a
       # dependency bump then moves the database under every test with nothing in
       # the diff to show it.
@@ -218,15 +299,23 @@ jobs:
       - name: No unpinned database container images
         run: cargo xtask check-test-container-pins
 
+      - name: Application crypto stays behind the facade
+        run: |
+          python3 tools/scripts/check_crypto_facade.py
+          python3 -m unittest discover -s tools/scripts/tests -p test_crypto_facade.py
+
       # The wrapper turns compiler/lint errors into annotations titled by
       # their code (E0308, DE0904, clippy::...) when the command fails.
       - name: cargo clippy
         run: tools/scripts/with_rust_annotations.sh make clippy
 
-      - name: Save compilation metrics
-        if: always() && runner.os == 'Linux' && steps.sccache.outputs.enabled == 'true'
-        continue-on-error: true
-        uses: ./.github/actions/sccache-stats
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: Clippy
+          hook: pre-push
+          reproduce: make clippy
 
   # Python checks of repo files. They need no Rust toolchain, so they run in
   # their own short job.
@@ -239,7 +328,7 @@ jobs:
       || needs.changes.outputs.rust == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small-vm' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -275,10 +364,11 @@ jobs:
     # macOS and Windows run once a day in macos-windows-tests.yml.
     uses: ./.github/workflows/test-suite.yml
     with:
-      os: ubuntu-latest
-    secrets:
-      S3_ACCESS_KEY_ID: ${{ secrets.S3_ACCESS_KEY_ID }}
-      S3_SECRET_ACCESS_KEY: ${{ secrets.S3_SECRET_ACCESS_KEY }}
+      os: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    # The nextest job enters `ci-trusted` itself on a push to main; its read-write
+    # cache key is an environment secret, which only `inherit` carries into a
+    # called workflow.
+    secrets: inherit
 
   integration:
     name: Integration tests
@@ -289,8 +379,8 @@ jobs:
       || needs.changes.outputs.rust == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    environment: *sccache-env
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    environment: *ci-cache-env
     env:
       RUSTFLAGS: "-C debuginfo=0"
       # See the `test` job: per-suite JUnit reports land in JUNIT_DIR.
@@ -298,6 +388,7 @@ jobs:
       JUNIT_DIR: test-results
     steps:
       - name: Free disk space
+        if: runner.environment == 'github-hosted'
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: false
@@ -311,13 +402,43 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install protoc
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: protoc@3.34.1
 
-      - name: Install Go (required for aws-lc-fips-sys FIPS build)
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - name: Mint gears-rust-ci app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          vars.GEARS_CI_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
+          client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
+          permission-contents: read
+      - name: Report API token source
+        shell: bash
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-ci; echo "::notice::GitHub API token: gears-rust-ci app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-ci app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-ci app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
+      - name: Install Go (required for aws-lc-fips-sys FIPS build)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          token: ${{ steps.app.outputs.token || github.token }}
           go-version: '1.21.x'  # pinned - see docs/security/fips/TOOLCHAIN.md
           cache: false
 
@@ -327,11 +448,20 @@ jobs:
           rustup show
 
       - name: Install nextest
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
 
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with: *ci-cache-inputs
+
+      # GitHub-hosted runs (fork pull requests, the kill switch) keep the
+      # registry cache; on the self-hosted runners ci-cache covers it.
       - name: Cache Cargo/target
+        if: ${{ steps.cache.outputs.mode == 'none' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -339,45 +469,64 @@ jobs:
           shared-key: pr-${{ runner.os }}-integration-${{ hashFiles('rust-toolchain.toml') }}
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      # Only main writes to the cache. See .github/actions/sccache.
-      - name: Set up sccache
-        id: setup
-        uses: ./.github/actions/sccache
-        with: *sccache-inputs
-
       # Every test step below runs even when an earlier one failed
       # (`!cancelled()`), so one broken suite no longer hides the results of the
-      # rest; the job still fails if any of them did. Gated on `setup` so a
+      # rest; the job still fails if any of them did. Gated on `cache` so a
       # broken toolchain does not cascade into a wall of identical failures.
       - name: UI tests for toolkit macros libraries
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-macros
 
       - name: Test users_info with Postgres (integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=users-info-pg
 
       - name: Test timescaledb usage-collector plugin (pg integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=usage-collector-pg
 
       - name: Test clickhouse usage-collector plugin (ch integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=usage-collector-ch
 
       - name: Test postgres-cluster-plugin (pg integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=cluster-pg
 
-      - name: Test k8s-cluster-plugin (k3s L2+L3 integration)
+      - name: Test postgres-event-broker-plugin (pg integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-eb-pg
+
+      - name: Test event-broker gear database (SQLite, PostgreSQL, MySQL integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        # The lane sets EB_TEST_REQUIRE_DOCKER=1 itself, so an unreachable
+        # Docker fails the step instead of skipping the suite green.
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=eb-gear-db
+
+      - name: Test event-broker SDK offset store (SQLite, PostgreSQL integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        # The lane sets EB_TEST_REQUIRE_DOCKER=1 itself, so an unreachable
+        # Docker fails the step instead of skipping the suite green.
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=eb-sdk-db
+
+      - name: Test quota-enforcement storage plugin (pg integration)
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=quota-enforcement-pg
+
+      - name: Test k8s-cluster-plugin (k3s L2+L3 integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         # k3s runs in a **privileged** container (testcontainers-modules sets it);
-        # GitHub-hosted ubuntu runners permit that. The target uses `cargo test`, not
-        # nextest, so one k3s container is shared per test binary -- see gears-rust.mk.
+        # GitHub-hosted ubuntu runners and gears-large permit that. The target
+        # uses `cargo test`, not nextest, so one k3s container is shared per
+        # test binary -- see gears-rust.mk.
         run: tools/scripts/with_rust_annotations.sh make test-cluster-k8s
 
+      - name: Test service-discovery shared storage (k3s)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-service-discovery-k8s
+
       - name: Test resource-group (pg smoke, integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         # Fail if Docker is unreachable instead of letting the suite skip itself
         # into a green step that asserted nothing.
         env:
@@ -385,25 +534,64 @@ jobs:
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=rg-pg
 
       - name: Test settings-service (pg migrations, integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         # Same shape as resource-group above: Docker is on this runner, so a
         # skip here would be a broken daemon passing green.
         env:
           SETTINGS_SERVICE_PG_REQUIRE_DOCKER: "1"
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=settings-service-pg
 
-      - name: Test github-mirror (PostgreSQL and MariaDB, integration)
-        run: make test-github-mirror-db
+      - name: Test credstore v2 (pg migrations, integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        # Same shape as settings-service above: Docker is on this runner, so a
+        # skip here would be a broken daemon passing green.
+        env:
+          CREDSTORE_PG_REQUIRE_DOCKER: "1"
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=credstore-pg
 
-      - name: Test github-mirror (110k-entity interrupt and resume)
-        run: make test-github-mirror-scale
+      - name: Test credstore v2 Vault plugin (Docker, integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        # Same shape as credstore above: Docker is on this runner, so a
+        # skip here would be a broken daemon passing green.
+        env:
+          VAULT_CREDSTORE_REQUIRE_DOCKER: "1"
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=credstore-vault
+
+      - name: Test construct (pg erasure storage, integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        # Same shape as credstore above: Docker is on this runner, so a skip
+        # here would be a broken daemon passing green.
+        env:
+          CONSTRUCT_PG_REQUIRE_DOCKER: "1"
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=construct-pg
+
+      - name: Test model-registry (pg, integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        # Same shape as credstore above: Docker is on this runner, so a
+        # fallback to SQLite here would be a broken daemon passing green.
+        env:
+          MODEL_REGISTRY_PG_REQUIRE_DOCKER: "1"
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=model-registry-pg
+
+      - name: Test license-enforcement (pg, integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=license-enforcement-pg
+
+      - name: Test github-mirror (PostgreSQL and MariaDB, integration)
+        if: >-
+          needs.changes.result != 'success'
+          || needs.changes.outputs.github_mirror == 'true'
+          || needs.changes.outputs.deps == 'true'
+          || needs.changes.outputs.ci == 'true'
+          || github.event_name == 'workflow_dispatch'
+        run: make test-github-mirror-db
 
       # bss-pricing's Postgres tests are `#[ignore]`d behind Docker and ran in
       # no job until 2026-08-11 — every concurrency and trigger proof the crate
       # owns lives in them. This job already has Docker. The lane passes
       # `--no-fail-fast`; see gears-rust.mk for what the default cost on 2026-08-18.
       - name: Test bss-pricing with Postgres (integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=pricing-pg
 
       # coord's `m0001_…` writes two independent SQL literals and only the
@@ -411,7 +599,7 @@ jobs:
       # that stops the `bss-pricing`-beside-`bss-ledger` boot crash, and the
       # `in_schema("bss")` form both gears actually pass, ran in no job.
       - name: Test coord with Postgres (integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=coord-pg
 
       # bss-products' Postgres tier, added 2026-08-30. It carries the gear's
@@ -422,46 +610,67 @@ jobs:
       # here and runs nowhere, which is the state the pricing comment above
       # records as having cost that gear nine hidden failures.
       - name: Test bss-products with Postgres (integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=products-pg
 
       # bss-ledger's Postgres tier: every posting, chain, payment and REST-over-Postgres
       # proof the gear owns. Without this step the tier compiles here and runs nowhere.
       - name: Test bss-ledger with Postgres (integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=ledger-pg
 
+      # bss-orders' Postgres tier: the engine, sealed audit, idempotency, claims, role-isolation
+      # and gear-boot proofs all run against a real PostgreSQL. Without this step the tier
+      # compiles here and runs nowhere.
+      - name: Test bss-orders with Postgres (integration)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=orders-pg
+
       - name: Test redis-cluster-plugin (redis integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=cluster-redis
 
+      - name: Test service-discovery shared storage (PostgreSQL, Redis)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=service-discovery-storage
+
       - name: Test durable-execution (PostgreSQL and subprocess recovery)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-durable-execution-pg
 
       - name: Test toolkit-db (sqlite integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=toolkit-db-sqlite
 
+      # The other toolkit-db lanes turn `otel` on, so only this one runs the build
+      # without the outbox metrics.
+      - name: Test toolkit-db (sqlite integration, without otel)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=toolkit-db-sqlite-no-otel
+
       - name: Test toolkit-db (pg integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=toolkit-db-pg
 
       - name: Test toolkit-db (pgq)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=toolkit-db-pgq
 
       - name: Test toolkit-db (mysql integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=toolkit-db-mysql
 
       - name: Test types-registry (db integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=types-registry-db
 
       - name: Test oagw (pg/mysql conformance + migrations, integration)
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=oagw-db
+
+      - name: Test oagw (cluster feature)
+        if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-integration LANE=oagw-cluster
 
       # Published as GitHub Checks by test-report.yml (workflow_run), which has
       # the `checks: write` this job lacks on fork PRs. `!cancelled()` so a
@@ -476,11 +685,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Save compilation metrics
-        if: always() && runner.os == 'Linux' && steps.setup.outputs.enabled == 'true'
-        continue-on-error: true
-        uses: ./.github/actions/sccache-stats
-
   test-fips:
     name: FIPS verification (${{ matrix.os }})
     needs: changes
@@ -488,20 +692,50 @@ jobs:
       !cancelled()
       && (needs.changes.result != 'success'
       || needs.changes.outputs.fips == 'true'
+      || needs.changes.outputs.fips_consumers == 'true'
       || needs.changes.outputs.deps == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    runs-on: ${{ matrix.os }}
-    environment: *sccache-env
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && ((vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large') || matrix.os }}
+    environment: *ci-cache-env
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest, windows-latest ]
+        # macOS lane on PRs only when FIPS code changed (filter `fips`): hosted
+        # macOS runners are scarce and the lane found no macOS-only failure in
+        # PRs where only `deps`/`ci` matched (gears-rust#6540). Push to main,
+        # workflow_dispatch and a failed `changes` job keep all three OSes.
+        # Only `fips_consumers` matched (a PR or a push): the Linux leg alone.
+        os: >-
+          ${{ fromJSON(
+                (needs.changes.result != 'success'
+                 || github.event_name == 'workflow_dispatch'
+                 || needs.changes.outputs.fips == 'true'
+                 || (github.event_name != 'pull_request'
+                     && (needs.changes.outputs.deps == 'true'
+                         || needs.changes.outputs.ci == 'true')))
+                && '["ubuntu-latest","macos-latest","windows-latest"]'
+                || (needs.changes.outputs.deps == 'true'
+                    || needs.changes.outputs.ci == 'true')
+                && '["ubuntu-latest","windows-latest"]'
+                || '["ubuntu-latest"]') }}
     env:
+      # `consumers`: only `fips_consumers` matched. Then the job runs just the
+      # file-storage commands; everything else keeps the full set.
+      FIPS_SCOPE: >-
+        ${{ (needs.changes.result != 'success'
+             || github.event_name == 'workflow_dispatch'
+             || needs.changes.outputs.fips == 'true'
+             || needs.changes.outputs.deps == 'true'
+             || needs.changes.outputs.ci == 'true')
+            && 'full' || 'consumers' }}
       RUSTFLAGS: "-C debuginfo=0"
+      # macos-latest is macOS 26, which has no corecrypto FIPS certificate yet
+      # and is not in SUPPORTED_OE_MACOS_MAJOR. Remove when it is (#5676).
+      CF_GEARS_FIPS_OE_OVERRIDE: ${{ matrix.os == 'macos-latest' && '1' || '' }}
     steps:
       - name: Free disk space
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && runner.environment == 'github-hosted'
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: false
@@ -522,15 +756,45 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install protoc
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: protoc@3.34.1
 
       # Go is only required for the aws-lc-fips-sys build on the Linux lane.
+      - name: Mint gears-rust-ci app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          vars.GEARS_CI_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
+          permission-contents: read
+      - name: Report API token source
+        shell: bash
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-ci; echo "::notice::GitHub API token: gears-rust-ci app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-ci app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-ci app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
       - name: Install Go (required for aws-lc-fips-sys FIPS build)
         if: runner.os == 'Linux'
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
+          token: ${{ steps.app.outputs.token || github.token }}
           go-version: '1.21.x'  # pinned - see docs/security/fips/TOOLCHAIN.md
           cache: false
 
@@ -540,13 +804,24 @@ jobs:
           rustup show
 
       - name: Install nextest
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: nextest
 
+      # Linux only: the macOS and Windows legs run on GitHub-hosted runners.
+      - name: Set up the shared build cache
+        if: runner.os == 'Linux'
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with: *ci-cache-inputs
+
       # `-fips` only splits the registry cache. Sharing sccache is safe: its keys
       # include features and rustc args, and it never caches the FIPS C code.
+      # GitHub-hosted runs (fork pull requests, the kill switch) keep the
+      # registry cache; on the self-hosted runners ci-cache covers it.
       - name: Cache Cargo/target
+        if: ${{ runner.os != 'Linux' || steps.cache.outputs.mode == 'none' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -554,16 +829,10 @@ jobs:
           shared-key: pr-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-fips
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      # Only main writes to the cache. See .github/actions/sccache.
-      - name: Set up sccache
-        id: sccache
-        uses: ./.github/actions/sccache
-        with: *sccache-inputs
-
       # Linux: aws-lc-fips path via the existing make target
       # (cf-gears-toolkit + cf-gears-toolkit-http, bootstrap + fips).
       - name: FIPS tests (Linux / aws-lc-fips)
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && env.FIPS_SCOPE == 'full'
         shell: bash
         run: make test-fips
 
@@ -572,20 +841,36 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          cargo test -p cf-gears-toolkit-security --features fips,jwt,internal-auth-cache --lib --test jwt_no_backend_fallback
+          cargo test -p cf-gears-toolkit-auth --features toolkit-security/fips --lib providers::jwks
           cargo test -p cf-gears-rustls-corecrypto-provider --features fips
           cargo test -p cf-gears-toolkit-http --features fips
+          cargo test -p cf-gears-toolkit-contract --features fips,rest-client,rest-server,grpc-client,otel,canonical-errors
+          cargo test -p cf-gears-toolkit-http-proxy --features fips --no-run
 
-      # Windows: build-verify the CNG provider path. Compile-only is sufficient —
-      # runtime FIPS execution depends on host FIPS-mode policy (see ADR 0003).
-      - name: FIPS build check (Windows / CNG)
+      # Windows: execute native CNG operations through internal test injection.
+      # This does not establish a FIPS witness on the hosted runner (ADR 0003).
+      - name: CNG operations and FIPS build check (Windows)
         if: runner.os == 'Windows'
         shell: bash
-        run: cargo check --target x86_64-pc-windows-msvc -p cf-gears-toolkit-http --features fips
+        run: |
+          cargo test --locked -p cf-gears-toolkit-security --features fips,jwt --lib crypto::windows_tests::native_cng_operations
+          cargo check --target x86_64-pc-windows-msvc -p cf-gears-toolkit-security --all-targets --features fips,jwt,internal-auth-cache
+          cargo check --target x86_64-pc-windows-msvc -p cf-gears-toolkit-http --features fips
+          cargo check --target x86_64-pc-windows-msvc -p cf-gears-toolkit-http-proxy --features fips
 
-      - name: Save compilation metrics
-        if: always() && runner.os == 'Linux' && steps.sccache.outputs.enabled == 'true'
-        continue-on-error: true
-        uses: ./.github/actions/sccache-stats
+      - name: Check FIPS sidecar configuration
+        shell: bash
+        run: cargo check --locked -p cf-gears-file-storage --bin sidecar --features toolkit/fips
+
+      - name: Test native FIPS consumers
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          cargo test --locked -p cf-gears-file-storage --features toolkit/fips --lib --bin sidecar
+          if [ "$FIPS_SCOPE" = full ]; then
+            cargo test --locked -p cf-gears-credstore --features toolkit-security/fips --lib domain::secret::fence
+          fi
 
   # The gear's whole suite against a real PostgreSQL with pgvector, and its
   # own coverage floor, in one pass.
@@ -608,7 +893,8 @@ jobs:
       || needs.changes.outputs.deps == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    environment: *ci-cache-env
     # The Codecov upload below asks for OIDC off pull requests, and an OIDC
     # token needs `id-token: write` — the workflow default is `contents: read`
     # alone, so without this the token request is denied. That upload also sets
@@ -624,12 +910,42 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Mint gears-rust-ci app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          vars.GEARS_CI_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
+          permission-contents: read
+      - name: Report API token source
+        shell: bash
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-ci; echo "::notice::GitHub API token: gears-rust-ci app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-ci app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-ci app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
       - name: Install protoc
+        if: runner.environment == 'github-hosted'
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          repo-token: ${{ steps.app.outputs.token || github.token }}
 
       - name: Install Rust toolchain (with llvm-tools)
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2 # nightly
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN_NIGHTLY }}
@@ -638,7 +954,15 @@ jobs:
       - name: Pin nightly for all cargo commands
         run: echo "RUSTUP_TOOLCHAIN=${{ env.RUSTUP_TOOLCHAIN_NIGHTLY }}" >> "$GITHUB_ENV"
 
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with: *ci-cache-inputs
+
+      # GitHub-hosted runs (fork pull requests, the kill switch) keep the
+      # registry cache; on the self-hosted runners ci-cache covers it.
       - name: Cache Cargo/target
+        if: ${{ steps.cache.outputs.mode == 'none' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -650,7 +974,8 @@ jobs:
       # cargo-llvm-cov 0.8.5, which on nightly-2026-08-21 ran every test and
       # then found no object files to report on.
       - name: Install cargo-llvm-cov and nextest
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-llvm-cov, nextest
 
@@ -726,7 +1051,8 @@ jobs:
       || needs.changes.outputs.deps == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    environment: *ci-cache-env
     permissions:
       contents: read
       id-token: write
@@ -736,12 +1062,42 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Mint gears-rust-ci app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          vars.GEARS_CI_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
+          permission-contents: read
+      - name: Report API token source
+        shell: bash
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-ci; echo "::notice::GitHub API token: gears-rust-ci app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-ci app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-ci app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
       - name: Install protoc
+        if: runner.environment == 'github-hosted'
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          repo-token: ${{ steps.app.outputs.token || github.token }}
 
       - name: Install Rust toolchain (with llvm-tools)
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2 # nightly
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN_NIGHTLY }}
@@ -750,7 +1106,15 @@ jobs:
       - name: Pin nightly for all cargo commands
         run: echo "RUSTUP_TOOLCHAIN=${{ env.RUSTUP_TOOLCHAIN_NIGHTLY }}" >> "$GITHUB_ENV"
 
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with: *ci-cache-inputs
+
+      # GitHub-hosted runs (fork pull requests, the kill switch) keep the
+      # registry cache; on the self-hosted runners ci-cache covers it.
       - name: Cache Cargo/target
+        if: ${{ steps.cache.outputs.mode == 'none' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -759,7 +1123,8 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-llvm-cov and nextest
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-llvm-cov, nextest
 
@@ -799,10 +1164,11 @@ jobs:
       || needs.changes.outputs.deps == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    environment: *ci-cache-env
     env:
       ONNXRUNTIME_VERSION: "1.29.0"
-      ONNXRUNTIME_SHA256: "c3fddc4f139a045b0c4902c57410f0694f1c2fdf9b6939fbe38b1aeae7cd14ba"
+      ONNXRUNTIME_SHA256: "4557021fec4da3924e2e12ff44b1cc50b176de0d2c5c7daa89ab11c208b3a454"
       # sentence-transformers/all-MiniLM-L6-v2: the MiniLM-class model
       # ADR-0005 names, 384 dimensions, mean-pooled and L2-normalized.
       MODEL_URL: "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/onnx/model.onnx"
@@ -815,17 +1181,54 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Mint gears-rust-ci app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          vars.GEARS_CI_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
+          permission-contents: read
+      - name: Report API token source
+        shell: bash
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-ci; echo "::notice::GitHub API token: gears-rust-ci app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-ci app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-ci app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
       - name: Install protoc
+        if: runner.environment == 'github-hosted'
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          repo-token: ${{ steps.app.outputs.token || github.token }}
 
       - name: Install Rust toolchain from rust-toolchain.toml
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup show
 
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with: *ci-cache-inputs
+
+      # GitHub-hosted runs (fork pull requests, the kill switch) keep the
+      # registry cache; on the self-hosted runners ci-cache covers it.
       - name: Cache Cargo/target
+        if: ${{ steps.cache.outputs.mode == 'none' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -837,11 +1240,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          curl -sL --fail -o /tmp/onnxruntime.tgz \
-            "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}.tgz"
-          echo "${ONNXRUNTIME_SHA256}  /tmp/onnxruntime.tgz" | sha256sum --check
-          tar xzf /tmp/onnxruntime.tgz -C /tmp
-          echo "ORT_DYLIB_PATH=/tmp/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
+          # The NuGet package, not the GitHub release tarball: github.com/microsoft/onnxruntime
+          # returned 404 on 2026-11-26. Microsoft also ships the runtime as a signed .nupkg (a zip).
+          curl -sL --fail -o /tmp/onnxruntime.nupkg \
+            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNXRUNTIME_VERSION}/microsoft.ml.onnxruntime.${ONNXRUNTIME_VERSION}.nupkg"
+          echo "${ONNXRUNTIME_SHA256}  /tmp/onnxruntime.nupkg" | sha256sum --check
+          dir="/tmp/onnxruntime-${ONNXRUNTIME_VERSION}"
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], sys.argv[3])' \
+            /tmp/onnxruntime.nupkg runtimes/linux-x64/native/libonnxruntime.so "$dir"
+          echo "ORT_DYLIB_PATH=$dir/runtimes/linux-x64/native/libonnxruntime.so" >> "$GITHUB_ENV"
 
       - name: Fetch the model and tokenizer
         shell: bash
@@ -899,33 +1306,70 @@ jobs:
       || needs.changes.outputs.deps == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    environment: *sccache-env
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    environment: *ci-cache-env
     env:
       # api-24 (see workspace Cargo.toml `ort` entry) requires an ONNX
       # Runtime with minor version >= 24; older builds fail `ort`'s version
       # check on load. Bump alongside `ort`'s pinned version.
       ONNXRUNTIME_VERSION: "1.29.0"
-      # sha256 of onnxruntime-linux-x64-1.29.0.tgz. Recompute and bump
-      # alongside ONNXRUNTIME_VERSION.
-      ONNXRUNTIME_SHA256: "c3fddc4f139a045b0c4902c57410f0694f1c2fdf9b6939fbe38b1aeae7cd14ba"
+      # sha256 of microsoft.ml.onnxruntime.1.29.0.nupkg (NuGet). Recompute and
+      # bump alongside ONNXRUNTIME_VERSION.
+      ONNXRUNTIME_SHA256: "4557021fec4da3924e2e12ff44b1cc50b176de0d2c5c7daa89ab11c208b3a454"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Mint gears-rust-ci app token
+        id: app
+        # Unset variable, or a fork/Dependabot run without secrets: skip and fall back to GITHUB_TOKEN.
+        if: >-
+          vars.GEARS_CI_APP_CLIENT_ID != '' &&
+          github.actor != 'dependabot[bot]' &&
+          !github.event.pull_request.head.repo.fork
+        continue-on-error: true  # a bad key or missing install must never fail the job
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
+          permission-contents: read
+      - name: Report API token source
+        shell: bash
+        env:
+          APP_TOKEN_SET: ${{ steps.app.outputs.token != '' }}
+          MINT_OUTCOME: ${{ steps.app.outcome }}
+          API_TOKEN: ${{ steps.app.outputs.token || github.token }}
+        run: |
+          if [ "$APP_TOKEN_SET" = true ]; then src=gears-rust-ci; echo "::notice::GitHub API token: gears-rust-ci app"
+          elif [ "$MINT_OUTCOME" = failure ]; then src=github-token; echo "::warning::gears-rust-ci app token mint failed; using GITHUB_TOKEN"
+          else src=github-token; echo "::notice::GitHub API token: GITHUB_TOKEN (gears-rust-ci app not configured or fork run)"; fi
+          # GET /rate_limit is free; one sample per job gives a per-token time series (see the API limits plan).
+          core=$(curl -fsS -m 10 -H "Authorization: Bearer $API_TOKEN" -H "Accept: application/vnd.github+json" \
+            https://api.github.com/rate_limit 2>/dev/null | tr -d ' \n' | sed -n 's/.*"core":{\([^}]*\)}.*/\1/p' | tr -d '"' | tr ',' ' ' | sed 's/:/=/g') || true
+          echo "RATE-APP ts=$(date -u +%Y-%m-%dT%H:%M:%SZ) token=$src workflow=$GITHUB_WORKFLOW job=$GITHUB_JOB ${core:-unavailable}"
+
       - name: Install protoc
+        if: runner.environment == 'github-hosted'
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0
         with:
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
+          repo-token: ${{ steps.app.outputs.token || github.token }}
 
       - name: Install Rust toolchain from rust-toolchain.toml
         run: |
           rustup show active-toolchain || rustup toolchain install
           rustup show
 
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with: *ci-cache-inputs
+
+      # GitHub-hosted runs (fork pull requests, the kill switch) keep the
+      # registry cache; on the self-hosted runners ci-cache covers it.
       - name: Cache Cargo/target
+        if: ${{ steps.cache.outputs.mode == 'none' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -933,35 +1377,31 @@ jobs:
           shared-key: pr-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-magika
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
-      # Only main writes to the cache. See .github/actions/sccache.
-      - name: Set up sccache
-        id: sccache
-        uses: ./.github/actions/sccache
-        with: *sccache-inputs
-
       - name: Fetch ONNX Runtime shared library
         shell: bash
         run: |
           set -euo pipefail
-          curl -sL --fail -o /tmp/onnxruntime.tgz \
-            "https://github.com/microsoft/onnxruntime/releases/download/v${ONNXRUNTIME_VERSION}/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}.tgz"
-          echo "${ONNXRUNTIME_SHA256}  /tmp/onnxruntime.tgz" | sha256sum --check
-          tar xzf /tmp/onnxruntime.tgz -C /tmp
-          echo "ORT_DYLIB_PATH=/tmp/onnxruntime-linux-x64-${ONNXRUNTIME_VERSION}/lib/libonnxruntime.so" >> "$GITHUB_ENV"
+          # The NuGet package, not the GitHub release tarball: github.com/microsoft/onnxruntime
+          # returned 404 on 2026-11-26. Microsoft also ships the runtime as a signed .nupkg (a zip).
+          curl -sL --fail -o /tmp/onnxruntime.nupkg \
+            "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/${ONNXRUNTIME_VERSION}/microsoft.ml.onnxruntime.${ONNXRUNTIME_VERSION}.nupkg"
+          echo "${ONNXRUNTIME_SHA256}  /tmp/onnxruntime.nupkg" | sha256sum --check
+          dir="/tmp/onnxruntime-${ONNXRUNTIME_VERSION}"
+          python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], sys.argv[3])' \
+            /tmp/onnxruntime.nupkg runtimes/linux-x64/native/libonnxruntime.so "$dir"
+          echo "ORT_DYLIB_PATH=$dir/runtimes/linux-x64/native/libonnxruntime.so" >> "$GITHUB_ENV"
 
       - name: cargo test (file-parser, magika feature)
         shell: bash
         timeout-minutes: 10
         run: cargo test -p cf-gears-file-parser --features magika
 
-      - name: Save compilation metrics
-        if: always() && runner.os == 'Linux' && steps.sccache.outputs.enabled == 'true'
-        continue-on-error: true
-        uses: ./.github/actions/sccache-stats
-
   cfs:
     name: CFS
     uses: ./.github/workflows/cfs.yml
+    # Only the CI App key, not `inherit`: CFS runs PR code and needs nothing else.
+    secrets:
+      GEARS_CI_APP_PRIVATE_KEY: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
 
   security:
     name: Security (cargo-deny on Ubuntu)
@@ -972,7 +1412,7 @@ jobs:
       || needs.changes.outputs.deps == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small-vm' }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -984,7 +1424,8 @@ jobs:
 
       # Install tools via prebuilt binaries for speed.
       - name: Install cargo-deny
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-deny@0.20.2
 
@@ -1001,12 +1442,14 @@ jobs:
       || needs.changes.outputs.rust == 'true'
       || needs.changes.outputs.ci == 'true'
       || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    environment: *ci-cache-env
     permissions:
       contents: read
       id-token: write
     steps:
       - name: Free disk space
+        if: runner.environment == 'github-hosted'
         uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
         with:
           tool-cache: false
@@ -1016,15 +1459,28 @@ jobs:
           large-packages: true
           swap-storage: true
 
+      # The instrumented test binaries of the whole workspace outgrow what the
+      # step above frees: the runner died with "No space left on device" three
+      # times in a row. Drop what the build does not use and show the room left.
+      - name: Free more disk space
+        if: runner.environment == 'github-hosted'
+        run: |
+          df -h /
+          sudo rm -rf /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /opt/microsoft /usr/local/.ghcup
+          sudo docker image prune --all --force || true
+          df -h /
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install protoc
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: protoc@3.34.1
 
       - name: Install Rust toolchain (with llvm-tools)
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2 # nightly
         with:
           toolchain: ${{ env.RUSTUP_TOOLCHAIN_NIGHTLY }}
@@ -1035,7 +1491,15 @@ jobs:
       - name: Pin nightly for all cargo commands
         run: echo "RUSTUP_TOOLCHAIN=${{ env.RUSTUP_TOOLCHAIN_NIGHTLY }}" >> "$GITHUB_ENV"
 
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with: *ci-cache-inputs
+
+      # GitHub-hosted runs (fork pull requests, the kill switch) keep the
+      # registry cache; on the self-hosted runners ci-cache covers it.
       - name: Cache Cargo/target
+        if: ${{ steps.cache.outputs.mode == 'none' }}
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -1044,7 +1508,8 @@ jobs:
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-llvm-cov, nextest
 
@@ -1065,6 +1530,15 @@ jobs:
       #   5. The toolkit-durable-execution PostgreSQL suites behind the integration
       #      feature, including subprocess recovery. A single test binary
       #      shares the workspace-pinned PostgreSQL container.
+      #   6. OAGW with its `cluster` feature, which pass 1 lacks: the proxy
+      #      cache's change log, publisher and watcher. Keep in sync with
+      #      the `oagw-cluster` lane of `make test-integration`.
+      #   7. The quota-enforcement storage plugin's PostgreSQL suites. These
+      #      live behind `#![cfg(feature = "postgres")]`. Keep in sync with
+      #      the `quota-enforcement-pg` lane of `make test-integration`.
+      #   8. The service-discovery shared-storage and recovery suites.
+      #   9. The service-discovery unit suite in an isolated build with no
+      #      storage features, so it covers the featureless image's startup.
       #
       # The per-binary k3s loop (one container per binary, cleaned between —
       # nextest's process-per-test would start ~70 of them) lives in the
@@ -1087,26 +1561,74 @@ jobs:
           # each pass means a report found after a failure is the failing
           # pass's own, never an earlier pass's.
           fresh_report() { rm -f target/nextest/ci/junit.xml llvm-cov-target/nextest/ci/junit.xml; }
+          # Fold the raw profiles into one file. cargo-llvm-cov points
+          # LLVM_PROFILE_FILE at `...-%p-%10m.profraw` and ignores an override
+          # from the environment, so every test process (nextest runs one per
+          # test) leaves its own file: ~32k files, ~17 GiB after pass 1, which
+          # together with the instrumented build exhausted the runner's disk
+          # ("No space left on device") before the last pass. Merged and
+          # sparse they take tens of MiB, and `report` reads the merged file
+          # like any other profile. Originals are removed only when the merge
+          # succeeded.
+          compact_profraw() {
+            local pd list out=llvm-cov-target/merged.profraw.tmp
+            pd="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin/llvm-profdata"
+            list="$RUNNER_TEMP/profraw.list"
+            find llvm-cov-target llvm-cov-build -name '*.profraw' 2>/dev/null > "$list" || true
+            [ -s "$list" ] || return 0
+            if "$pd" merge -sparse -f "$list" -o "$out"; then
+              xargs -d '\n' rm -f < "$list"
+              mv "$out" llvm-cov-target/merged.profraw
+            else
+              echo "::warning::profraw merge failed; keeping the unmerged files"
+              rm -f "$out"
+            fi
+          }
           "$W" cargo llvm-cov clean --workspace
           # Pass 1: whole workspace, default features. Accumulate, don't report.
           fresh_report
           "$W" cargo llvm-cov nextest --workspace --no-report
           # Pass 2: redis-cluster-plugin integration suites (real Redis via
           # testcontainers).
+          compact_profraw
           fresh_report
           "$W" cargo llvm-cov nextest --no-report -p cf-redis-cluster-plugin --features integration --retries 1
           # Pass 3: postgres-cluster-plugin integration suites (real Postgres
           # via testcontainers).
+          compact_profraw
           fresh_report
           "$W" cargo llvm-cov nextest --no-report -p cf-postgres-cluster-plugin --features integration --retries 1
           # Pass 4: k8s-cluster-plugin k3s suites (cargo test: no JUnit).
+          compact_profraw
           fresh_report
           "$W" make coverage-cluster-k8s
           # Pass 5: durable-execution PostgreSQL and subprocess recovery suites
           # (cargo test: no JUnit).
+          compact_profraw
           fresh_report
           "$W" make coverage-durable-execution-pg
+          # Pass 6: OAGW with the `cluster` feature.
+          compact_profraw
+          fresh_report
+          "$W" cargo llvm-cov nextest --no-report -p cf-gears-oagw --features cluster
+          # Pass 7: quota-enforcement storage plugin PostgreSQL suites (real
+          # Postgres via testcontainers).
+          compact_profraw
+          fresh_report
+          "$W" cargo llvm-cov nextest --no-report -p cf-gears-quota-enforcement-storage-plugin --features postgres
+          # Pass 8: service-discovery shared-storage and recovery suites.
+          compact_profraw
+          fresh_report
+          "$W" cargo llvm-cov nextest --no-report -p cf-gears-service-discovery --features integration \
+            -E 'test(/postgres_shared_directory$|redis_shared_directory$|redis_directory_|real_postgres_gears_recover_after_a_change_feed_disconnect$/)'
+          # Pass 9: service-discovery with the same storage features as the
+          # standard Flight Control image. Workspace feature unification can
+          # enable shared backends and compile out the featureless stub.
+          compact_profraw
+          fresh_report
+          "$W" cargo llvm-cov nextest --no-report -p cf-gears-service-discovery --no-default-features --lib
           # Merge into the single report that gets uploaded.
+          compact_profraw
           cargo llvm-cov report --lcov --output-path lcov.info
 
       # The passes stop at the first failing one and each starts without a
@@ -1158,7 +1680,8 @@ jobs:
 
   lint:
     name: Architecture Lints (cargo gears lint)
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    environment: *ci-cache-env
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1166,7 +1689,8 @@ jobs:
           persist-credentials: false
 
       - name: Install protoc
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # v2.87.30
+        if: runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: protoc@3.34.1
 
@@ -1175,10 +1699,23 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Set up the shared build cache
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with: *ci-cache-inputs
+
       - name: Install cargo-gears
         uses: ./.github/actions/cargo-gears
         with:
           version: ${{ env.CARGO_GEARS_VERSION }}
 
       - name: Run architecture lints
-        run: tools/scripts/with_rust_annotations.sh cargo gears lint --dylint
+        run: tools/scripts/with_rust_annotations.sh make dylint
+
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: Architecture lints (dylint)
+          hook: pre-push
+          reproduce: make dylint

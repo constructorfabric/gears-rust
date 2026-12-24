@@ -42,7 +42,7 @@
 //! ```
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     future::Future,
     pin::Pin,
     sync::{
@@ -52,10 +52,12 @@ use std::{
     time::Duration,
 };
 
-use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait};
+use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
+use super::runner::SeaOrmRunner;
 use super::tx_config::{TxConfig, TxIsolationLevel};
 use super::tx_error::TxError;
+use crate::outbox::OnCommit;
 use crate::{DbError, DbHandle};
 
 /// Default attempt budget for [`Db::transaction_with_retry`].
@@ -206,6 +208,47 @@ tokio::task_local! {
     static IN_TX: Cell<bool>;
     static TX_ID: Cell<u64>;
     static TX_ISOLATION: Cell<Option<TxIsolationLevel>>;
+    /// The wakes this transaction's enqueues deferred to its commit. Scoped
+    /// fresh by [`with_tx_guard`] per transaction attempt; `defer_to_commit`
+    /// adds to it, the transaction exits fire or discard it.
+    static TX_ON_COMMIT: RefCell<OnCommit>;
+}
+
+/// The identity of a transaction: the address of its `DatabaseTransaction`,
+/// stable for as long as the transaction lives. An enqueue defers to a
+/// transaction's collector only when both sides name the same address.
+fn tx_addr(tx: &DatabaseTransaction) -> usize {
+    std::ptr::from_ref(tx) as usize
+}
+
+/// Hand `wake` over to the enclosing toolkit transaction's commit collector
+/// when `runner` is that transaction, and leave it unchanged otherwise.
+///
+/// A deferred wake stops being the caller's to fire: the transaction fires it
+/// after its own commit and discards it on every other exit, and the handle
+/// keeps only the reporting fields plus a cancel flag (`discard()` cancels that
+/// wake's fire at commit). A wake from any other runner - a connection, a
+/// legacy `SecureTx`, a transaction other than the collector's - stays live:
+/// its rows are not this transaction's to announce.
+pub fn defer_to_commit(
+    runner: &SeaOrmRunner<'_>,
+    wake: crate::outbox::Wake,
+) -> crate::outbox::Wake {
+    let SeaOrmRunner::Tx(tx) = runner else {
+        return wake;
+    };
+    let mut wake = wake;
+    // `defer` takes the wake, or leaves it live because the enqueue ran on
+    // another transaction. With no collector in scope the wake also stays
+    // live. `wake` carries the right handle in every case.
+    if TX_ON_COMMIT
+        .try_with(|collector| collector.borrow_mut().defer(tx_addr(tx), &mut wake))
+        .is_err()
+    {
+        // No collector scopes this task: the enqueue is not in a toolkit
+        // transaction.
+    }
+    wake
 }
 
 /// Source of the ids `with_tx_guard` hands each transaction. Process-wide and
@@ -298,11 +341,18 @@ fn sql_err_kind(err: Option<&sea_orm::SqlErr>) -> &'static str {
 /// `Db::conn()` within it fails rather than silently opening a second
 /// connection outside the transaction.
 ///
-/// It also assigns the transaction a process-unique id and records the
-/// isolation level it was asked to open at, both scoped to the same closure.
-/// Those two are read only by the query recorder under `test-support`, though
-/// the counter and the task-locals are compiled into every transaction.
-async fn with_tx_guard<F, T>(isolation: Option<TxIsolationLevel>, f: F) -> T
+/// It also assigns the transaction a process-unique id, records the isolation
+/// level it was asked to open at, and scopes a fresh commit collector that
+/// carries the transaction's own identity - those three are scoped to the same
+/// closure. The id and isolation are read only by the query recorder under
+/// `test-support`, though the counter and the task-locals are compiled into
+/// every transaction. The collector comes back with the closure's output so the
+/// caller can fire it after the commit.
+async fn with_tx_guard<F, T>(
+    tx: &DatabaseTransaction,
+    isolation: Option<TxIsolationLevel>,
+    f: F,
+) -> (T, OnCommit)
 where
     F: Future<Output = T>,
 {
@@ -310,7 +360,17 @@ where
     IN_TX
         .scope(
             Cell::new(true),
-            TX_ID.scope(Cell::new(id), TX_ISOLATION.scope(Cell::new(isolation), f)),
+            TX_ID.scope(
+                Cell::new(id),
+                TX_ISOLATION.scope(
+                    Cell::new(isolation),
+                    TX_ON_COMMIT.scope(RefCell::new(OnCommit::new(tx_addr(tx))), async move {
+                        let output = f.await;
+                        let on_commit = TX_ON_COMMIT.try_with(RefCell::take).unwrap_or_default();
+                        (output, on_commit)
+                    }),
+                ),
+            ),
         )
         .await
 }
@@ -414,6 +474,7 @@ impl Db {
         }
         Ok(DbConn {
             conn: self.handle.sea_internal_ref(),
+            sqlite_begin: self.handle.sqlite_begin_mode(),
         })
     }
 
@@ -424,6 +485,53 @@ impl Db {
     #[must_use]
     pub fn backend(&self) -> sea_orm::DbBackend {
         self.handle.sea_internal_ref().get_database_backend()
+    }
+
+    /// Begin a transaction that may write, at the database's default isolation
+    /// ([`Self::begin_tx_with_config`] with [`TxConfig::default`]).
+    pub(crate) async fn begin_tx(&self) -> Result<DatabaseTransaction, sea_orm::DbErr> {
+        self.begin_tx_with_config(TxConfig::default()).await
+    }
+
+    /// Begin a transaction with `config`'s isolation and access mode. On a `SQLite`
+    /// database with `transaction_mode=immediate`, one that may write begins
+    /// `IMMEDIATE` (see `tx_begin`). The outbox workers begin theirs here too.
+    pub(crate) async fn begin_tx_with_config(
+        &self,
+        config: TxConfig,
+    ) -> Result<DatabaseTransaction, sea_orm::DbErr> {
+        crate::tx_begin::begin(
+            self.handle.sea_internal_ref(),
+            config.isolation.map(Into::into),
+            config.access_mode.map(Into::into),
+            self.handle.sqlite_begin_mode(),
+        )
+        .await
+    }
+
+    /// **Test support**: close the pool and wait until each of its connections has closed.
+    ///
+    /// Dropping the last `Db` closes the pool too, but in the background: a
+    /// `SQLite` connection can still hold the file (finishing its WAL checkpoint)
+    /// when the next connection opens it, and that open fails with `database is
+    /// locked`. A test that reopens a file database calls this first.
+    ///
+    /// It closes the pool every clone of this `Db` shares (a manager-cached `Db`
+    /// included), so it is not for service code; and it waits for checked-out
+    /// connections, so calling it while this task holds a transaction or
+    /// `DbConn` on the pool never returns. It does not close the dedicated
+    /// advisory-lock session that `PostgreSQL` and `MySQL` keep beside the pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the driver fails to close the pool.
+    #[cfg(feature = "test-support")]
+    pub async fn close(&self) -> Result<(), DbError> {
+        self.handle
+            .sea_internal_ref()
+            .close_by_ref()
+            .await
+            .map_err(DbError::from)
     }
 
     // --- Advisory locks (forwarded, no `DbHandle` exposure) ---
@@ -491,19 +599,21 @@ impl Db {
             + Send,
         T: Send + 'static,
     {
-        let txn = self.handle.sea_internal_ref().begin().await?;
+        let txn = self.begin_tx().await?;
         let tx = DbTx { tx: &txn };
 
         // Run the closure with the transaction guard set
-        let res = with_tx_guard(None, f(&tx)).await;
+        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
 
         match res {
             Ok(v) => {
                 txn.commit().await?;
+                on_commit.fire();
                 Ok(v)
             }
             Err(e) => {
                 _ = txn.rollback().await;
+                on_commit.discard();
                 Err(e)
             }
         }
@@ -535,24 +645,24 @@ impl Db {
         T: Send + 'static,
     {
         let txn = self
-            .handle
-            .sea_internal_ref()
-            .begin()
+            .begin_tx()
             .await
             .map_err(DbError::from)
             .map_err(E::from)?;
         let tx = DbTx { tx: &txn };
 
         // Run the closure with the transaction guard set
-        let res = with_tx_guard(None, f(&tx)).await;
+        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
 
         match res {
             Ok(v) => {
                 txn.commit().await.map_err(DbError::from).map_err(E::from)?;
+                on_commit.fire();
                 Ok(v)
             }
             Err(e) => {
                 _ = txn.rollback().await;
+                on_commit.discard();
                 Err(e)
             }
         }
@@ -611,15 +721,8 @@ impl Db {
             + Send,
         T: Send + 'static,
     {
-        use sea_orm::{AccessMode, IsolationLevel};
-
-        let isolation: Option<IsolationLevel> = tx_config.isolation.map(Into::into);
-        let access_mode: Option<AccessMode> = tx_config.access_mode.map(Into::into);
-
         let txn = self
-            .handle
-            .sea_internal_ref()
-            .begin_with_config(isolation, access_mode)
+            .begin_tx_with_config(tx_config.clone())
             .await
             .map_err(DbError::from)
             .map_err(E::from)
@@ -627,15 +730,22 @@ impl Db {
         let tx = DbTx { tx: &txn };
 
         // Run the closure with the transaction guard set
-        let res = with_tx_guard(tx_config.isolation, f(&tx)).await;
+        let (res, on_commit) = with_tx_guard(&txn, tx_config.isolation, f(&tx)).await;
 
         match res {
             Ok(v) => match txn.commit().await {
-                Ok(()) => Ok(v),
-                Err(commit_err) => Err((E::from(DbError::from(commit_err)), TxPhase::Commit)),
+                Ok(()) => {
+                    on_commit.fire();
+                    Ok(v)
+                }
+                Err(commit_err) => {
+                    on_commit.discard();
+                    Err((E::from(DbError::from(commit_err)), TxPhase::Commit))
+                }
             },
             Err(e) => {
                 _ = txn.rollback().await;
+                on_commit.discard();
                 Err((e, TxPhase::Body))
             }
         }
@@ -926,22 +1036,29 @@ impl Db {
             + Send,
         T: Send + 'static,
     {
-        let txn = match self.handle.sea_internal_ref().begin().await {
+        let txn = match self.begin_tx().await {
             Ok(t) => t,
             Err(e) => return (self, Err(e.into())),
         };
         let tx = DbTx { tx: &txn };
 
         // Run the closure with the transaction guard set
-        let res = with_tx_guard(None, f(&tx)).await;
+        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
 
         match res {
             Ok(v) => match txn.commit().await {
-                Ok(()) => (self, Ok(v)),
-                Err(e) => (self, Err(e.into())),
+                Ok(()) => {
+                    on_commit.fire();
+                    (self, Ok(v))
+                }
+                Err(e) => {
+                    on_commit.discard();
+                    (self, Err(e.into()))
+                }
             },
             Err(e) => {
                 _ = txn.rollback().await;
+                on_commit.discard();
                 (self, Err(e))
             }
         }
@@ -976,7 +1093,7 @@ impl Db {
     {
         use super::tx_error::InfraError;
 
-        let txn = match self.handle.sea_internal_ref().begin().await {
+        let txn = match self.begin_tx().await {
             Ok(txn) => txn,
             Err(e) => return (self, Err(TxError::Infra(InfraError::new(e.to_string())))),
         };
@@ -984,15 +1101,22 @@ impl Db {
         let tx = DbTx { tx: &txn };
 
         // Run the closure with the transaction guard set
-        let res = with_tx_guard(None, f(&tx)).await;
+        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
 
         match res {
             Ok(v) => match txn.commit().await {
-                Ok(()) => (self, Ok(v)),
-                Err(e) => (self, Err(TxError::Infra(InfraError::new(e.to_string())))),
+                Ok(()) => {
+                    on_commit.fire();
+                    (self, Ok(v))
+                }
+                Err(e) => {
+                    on_commit.discard();
+                    (self, Err(TxError::Infra(InfraError::new(e.to_string()))))
+                }
             },
             Err(e) => {
                 _ = txn.rollback().await;
+                on_commit.discard();
                 (self, Err(TxError::Domain(e)))
             }
         }
@@ -1030,32 +1154,29 @@ impl Db {
                 -> Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>
             + Send,
     {
-        use sea_orm::{AccessMode, IsolationLevel};
-
-        let isolation: Option<IsolationLevel> = config.isolation.map(Into::into);
-        let access_mode: Option<AccessMode> = config.access_mode.map(Into::into);
-
-        let txn = match self
-            .handle
-            .sea_internal_ref()
-            .begin_with_config(isolation, access_mode)
-            .await
-        {
+        let txn = match self.begin_tx_with_config(config.clone()).await {
             Ok(t) => t,
             Err(e) => return (self, Err(e.into())),
         };
         let tx = DbTx { tx: &txn };
 
         // Run the closure with the transaction guard set
-        let res = with_tx_guard(config.isolation, f(&tx)).await;
+        let (res, on_commit) = with_tx_guard(&txn, config.isolation, f(&tx)).await;
 
         match res {
             Ok(v) => match txn.commit().await {
-                Ok(()) => (self, Ok(v)),
-                Err(e) => (self, Err(e.into())),
+                Ok(()) => {
+                    on_commit.fire();
+                    (self, Ok(v))
+                }
+                Err(e) => {
+                    on_commit.discard();
+                    (self, Err(e.into()))
+                }
             },
             Err(e) => {
                 _ = txn.rollback().await;
+                on_commit.discard();
                 (self, Err(e))
             }
         }
@@ -1100,6 +1221,9 @@ impl Db {
 pub struct DbConn<'a> {
     /// Underlying connection borrowed for the lifetime of this handle.
     pub(crate) conn: &'a DatabaseConnection,
+    /// How a top-level transaction on `conn` begins on `SQLite`: the database's
+    /// `transaction_mode`.
+    pub(crate) sqlite_begin: crate::tx_begin::SqliteBeginMode,
 }
 
 impl std::fmt::Debug for DbConn<'_> {

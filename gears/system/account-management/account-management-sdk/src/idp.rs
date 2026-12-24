@@ -430,8 +430,7 @@ impl core::error::Error for IdpDeprovisionFailure {}
 /// provisioning reaper, hard-delete retention) AM forwards a stable
 /// AM-internal system context minted by one of the per-site
 /// factories in `cf-gears-account-management::domain::system_actor`
-/// (`for_bootstrap` / `for_provisioning_reaper` / `for_retention_sweep`
-/// / `for_user_cleanup` / `for_user_groups_cascade` / `for_gear_init`);
+/// (`for_bootstrap` / `for_provisioning_reaper` / `for_retention_sweep`);
 /// the plugin sees `subject_type = "am.system"` and a fixed,
 /// hand-picked `subject_id` stable across processes, which it MAY use
 /// to switch
@@ -518,6 +517,11 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     ///   pretend a timed-out request succeeded.
     /// * MUST own retry / backoff / rate-limiting policy (see trait-
     ///   level doc). AM issues exactly one call per saga attempt.
+    /// * The returned metadata MUST NOT carry the tenant's name: AM keeps
+    ///   it until the hard delete, and an erasure does not rewrite it. A
+    ///   plugin that keeps the name elsewhere (a realm's display name, say)
+    ///   MUST register a principal-lifecycle hook that replaces it on
+    ///   [`crate::PrincipalLifecycleEvent::TenantErased`].
     async fn provision_tenant(
         &self,
         ctx: &SecurityContext,
@@ -795,7 +799,9 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     /// [`IdpListServiceAccountsRequest`]. Each entry carries the
     /// caller-supplied `name`, which implementors MUST report verbatim:
     /// it is what lets a caller correlate an `Ambiguous` provision with
-    /// the account it may have produced.
+    /// the account it may have produced. Each entry also carries the
+    /// account's subject id, under the rules of
+    /// [`IdpServiceAccountSummary::subject_id`].
     ///
     /// Default impl returns
     /// [`IdpServiceAccountFailure::UnsupportedOperation`].

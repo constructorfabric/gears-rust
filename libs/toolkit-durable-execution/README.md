@@ -2,7 +2,7 @@
 
 Typed durable workflows that a ToolKit gear embeds.
 A workflow survives process restarts: sequential steps, fixed parallel branches, runtime fan-out, retries and saga compensation.
-Checkpoints live in the gear's own database; work is delivered through a PostgreSQL queue (Apalis) and the transactional ToolKit Outbox.
+Checkpoints live in the gear's own database; work is delivered through a PostgreSQL or SQLite queue (Apalis) and the transactional ToolKit Outbox.
 
 **Stability:** experimental. The API, the stored format and the error codes may change in any release.
 
@@ -50,8 +50,13 @@ Use `Engine::shutdown_timeout` as the gear's stop timeout and `Engine::readiness
 | `Worker(QueueConfig)` | yes | yes | yes |
 
 Until `Engine::prepare` starts delivery, `Dispatcher` and `Worker` engines reject scheduling with retryable `Unavailable`.
-`QueueConfig::new(dsn, queue)` takes the PostgreSQL DSN as a `SecretString` and the default queue name; the library never reads environment variables.
-Queues live in the shared `apalis` schema, so every engine on a database needs its own queue names; name them after the gear.
+`QueueConfig::new(dsn, queue)` takes the queue DSN as a `SecretString` and the default queue name; the library never reads environment variables.
+The DSN scheme selects the queue backend:
+
+- `postgres:` or `postgresql:`. Queues live in the shared `apalis` schema, so every engine on a database needs its own queue names; name them after the gear.
+- `sqlite:`. The queue is a SQLite file for a single-process deployment, for example `sqlite:///var/lib/orders/durable-queue.db`.
+  Give the queue a file of its own, beside the journal's file: `Engine::prepare` rejects the journal's file and in-memory databases.
+  Only one process may run an engine on that file; several engines on one journal need PostgreSQL.
 A delivery for a run the engine cannot see is logged at `warn` and left to its owner's recovery.
 
 ### Authorization
@@ -84,15 +89,20 @@ impl OrdersAuthorizer {
         let resource = ResourceType::from_static(resource.name(), resource.properties());
         let request = AccessRequest::new().require_constraints(constraints == ConstraintPolicy::Required);
         self.enforcer.access_scope_with(ctx, &resource, action, None, &request).await.map_err(|e| match e {
-            EnforcerError::Denied { .. } => AuthorizationError::denied(),
-            other => AuthorizationError::unavailable().with_source(other),
+            EnforcerError::AccessDenied(_) => AuthorizationError::denied(),
+            other @ (EnforcerError::EvaluationFailed(_) | EnforcerError::CompileFailed(_)) => {
+                AuthorizationError::unavailable().with_source(other)
+            }
+            // An unknown outcome class (`EnforcerError` is non-exhaustive) is an
+            // internal failure: never a denial, never `unavailable`.
+            other => AuthorizationError::internal().with_source(other),
         })
     }
 }
 ```
 
 The engine keeps the policy-independent checks: it rejects callers without a subject or tenant, rejects an unconstrained scope for actions whose `constraints()` are `Required`, limits owner operations to the calling subject, hides other owners' runs and bounds every call with `EngineBuilder::authorization_timeout`.
-Rejections are logged with the action, resource and reason (`denied`, `unavailable`, `timeout`, `unconstrained_scope`, `missing_identity`) and, for callers, the subject and tenant ids; never with the authorizer's error text.
+Rejections are logged with the action, resource and reason (`denied`, `unavailable`, `timeout`, `unconstrained_scope`, `missing_identity`, `internal`) and, for callers, the subject and tenant ids; never with the authorizer's error text.
 Both `Authorizer` futures may be dropped when the timeout expires, so they must be cancel-safe.
 
 ## Authoring
@@ -176,7 +186,8 @@ There is no reader for formats of the former durable-execution gear.
 ## Testing
 
 Enable the `test-util` feature in `dev-dependencies` to run workflows in memory with `testing::TestRuntime`.
-It runs handlers, retries, fan-out and saga compensation without PostgreSQL.
+It runs handlers, retries, fan-out and saga compensation without a database.
+The default suite also covers the SQLite queue, including a process restart.
 Recovery, concurrency and control commands need the PostgreSQL suites:
 
 ```sh

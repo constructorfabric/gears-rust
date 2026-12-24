@@ -11,17 +11,12 @@ use crate::domain::access::{AccessRepository, Restriction, RestrictionDraft, Ten
 use crate::domain::error::DomainError;
 use crate::domain::precondition;
 use crate::infra::storage::clock::stamp_after;
+use crate::infra::storage::db_error::db_error;
 use crate::infra::storage::entity::tenant_permission::{self, Entity as PermissionEntity};
 
 /// The repository. Stateless: every operation takes its connection.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AccessRepo;
-
-fn db_error(err: impl std::fmt::Display) -> DomainError {
-    DomainError::Internal {
-        diagnostic: err.to_string(),
-    }
-}
 
 fn to_domain(model: tenant_permission::Model) -> Result<Restriction, DomainError> {
     let access = TenantAccess::parse(&model.access).ok_or_else(|| DomainError::Internal {
@@ -36,6 +31,7 @@ fn to_domain(model: tenant_permission::Model) -> Result<Restriction, DomainError
         tenant_id: model.tenant_id,
         access,
         set_by: model.set_by,
+        set_by_tenant: model.set_by_tenant,
         created_at: model.created_at,
         updated_at: model.updated_at,
     })
@@ -114,6 +110,7 @@ impl AccessRepository for AccessRepo {
                 tenant_id: Set(draft.tenant_id),
                 access: Set(draft.access.as_str().to_owned()),
                 set_by: Set(draft.set_by),
+                set_by_tenant: Set(draft.set_by_tenant),
                 created_at: Set(at),
                 updated_at: Set(at),
             };
@@ -137,6 +134,10 @@ impl AccessRepository for AccessRepo {
                 Expr::value(draft.access.as_str().to_owned()),
             )
             .col_expr(tenant_permission::Column::SetBy, Expr::value(draft.set_by))
+            .col_expr(
+                tenant_permission::Column::SetByTenant,
+                Expr::value(draft.set_by_tenant),
+            )
             .col_expr(tenant_permission::Column::UpdatedAt, Expr::value(at))
             .filter(tenant_permission::Column::DeclarationId.eq(draft.declaration_id))
             .filter(tenant_permission::Column::TenantId.eq(draft.tenant_id))

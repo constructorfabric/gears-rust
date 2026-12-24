@@ -23,7 +23,7 @@ permissions:
 jobs:
   forbidden-words:
     name: Check forbidden words
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-small' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -60,3 +60,11 @@ jobs:
           .github/scripts/check-forbidden-words.sh \
             "${{ steps.shas.outputs.base }}" \
             "${{ steps.shas.outputs.head }}"
+
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: Forbidden words
+          hook: pre-commit
+          reproduce: .github/scripts/check-forbidden-words.sh origin/main HEAD

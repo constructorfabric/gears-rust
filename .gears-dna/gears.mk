@@ -1,6 +1,6 @@
 # gears.mk: shared make rules for projects built on the gears framework.
 #
-# Version: 1.1.0
+# Version: 1.1.1
 # Source:  https://github.com/constructorfabric/gears-rust/blob/main/.gears-dna/gears.mk
 #
 # Do not edit a copy of this file. To update it, replace it with a newer version
@@ -16,7 +16,7 @@
 # for the targets and their parameters. Guide: .gears-dna/docs/GEARS_MK.md in the source.
 
 ifndef GEARS_MK_VERSION
-GEARS_MK_VERSION := 1.1.0
+GEARS_MK_VERSION := 1.1.1
 # This file, as make found it (help reads it first).
 GEARS_MK_FILE := $(lastword $(MAKEFILE_LIST))
 
@@ -30,7 +30,7 @@ PYTHON_BOOTSTRAP ?= $(shell command -v python3 2>/dev/null || command -v python 
 # Minimum tool versions — checked via `cargo gears tools check-version`.
 DENY_MIN_VERSION ?= 0.20.0
 NEXTEST_MIN_VERSION ?= 0.9.143
-CARGO_GEARS_VERSION ?= 0.0.8
+CARGO_GEARS_VERSION ?= 0.0.10
 # Tools the CI runner already installed, e.g. `nextest`. When set,
 # `install-tools` only checks that cargo-<tool> exists for each and installs nothing.
 CI_PREINSTALLED_TOOLS ?=
@@ -64,8 +64,9 @@ CLIPPY_HACK_EXCLUDE ?=
 # `fips-policy` only when this file exists.
 DENY_FIPS_CONFIG ?= deny-fips.toml
 
-# Constructor Studio CLI.
-CFS ?= cfs
+# Constructor Studio CLI. Resolved to a full path when used, because make 3.81
+# (macOS) looks up simple commands on its startup PATH, not the exported one.
+CFS ?= $(or $(shell PATH='$(PATH)' command -v cfs 2>/dev/null),cfs)
 CFS_PIPX_SPEC ?= git+https://github.com/constructorfabric/studio.git
 
 # cargo-fuzz directory (the one holding the fuzz Cargo.toml).
@@ -103,8 +104,13 @@ GEAR_PKG_DIRS ?= gears,libs
 #          <prefix>-<gear>, <prefix>-<gear>-sdk (e.g. bss-ledger).
 # Override with GEAR_NAME_REGEXP= for non-standard naming.
 GEAR_NAME_REGEXP ?= ^(?:(?:cf-gears-)?(?:[a-z]+-)?)?$(GEAR)(?:-sdk)?$$
+# Resolved on first use, then cached (the eval replaces GEAR_PKGS with its value),
+# so fmt and clippy share one lookup. Tests also need reverse dependencies.
+# A missing cargo-gears or an empty match stops make: falling back to no -p
+# flags would silently check the whole workspace instead of the gear.
 ifdef GEAR
-  GEAR_PKGS := $(shell cargo gears ls packages --dirs $(GEAR_PKG_DIRS) --filter '$(GEAR_NAME_REGEXP)' -f cargo-flags)
+  _GEAR_PKGS_RESOLVE = $(if $(shell command -v cargo-gears 2>/dev/null),$(or $(shell cargo gears ls packages --dirs $(GEAR_PKG_DIRS) --filter '$(GEAR_NAME_REGEXP)' -f cargo-flags),$(error GEAR=$(GEAR): no package under $(GEAR_PKG_DIRS) matches GEAR_NAME_REGEXP)),$(error GEAR=$(GEAR) needs cargo-gears to find the gear's packages. Run: cargo install --locked cargo-gears@$(CARGO_GEARS_VERSION)))
+  GEAR_PKGS = $(eval GEAR_PKGS := $(_GEAR_PKGS_RESOLVE))$(GEAR_PKGS)
 endif
 
 # --- Derived variables ---
@@ -724,7 +730,7 @@ endif
 # Run architecture lints via cargo-gears (see Gears.toml for configuration).
 dylint:
 	$(call print_target_banner)
-	$(call check_tool,cargo-gears)
+	$(call check_tool_version,cargo-gears,>=$(CARGO_GEARS_VERSION))
 	cargo gears lint --dylint
 
 # Check for unused dependencies with cargo-shear.
@@ -849,6 +855,10 @@ ifeq ($(GEAR),)
 	cargo nextest run --workspace $(GEAR_FEATURE_ARGS) $(GEAR_TEST_ARGS)
 else
 	@GEAR_SCOPE=$$(cargo gears ls packages --dirs $(GEAR_PKG_DIRS) --filter '$(GEAR_NAME_REGEXP)' --include-rdeps -f cargo-flags) || exit 1; \
+	if [ -z "$$GEAR_SCOPE" ]; then \
+		echo "ERROR: GEAR=$(GEAR): no package under $(GEAR_PKG_DIRS) matches GEAR_NAME_REGEXP" >&2; \
+		exit 1; \
+	fi; \
 	echo "cargo nextest run $$GEAR_SCOPE $(GEAR_FEATURE_ARGS) $(GEAR_TEST_ARGS) $(GEAR_NO_TESTS_FLAG)"; \
 	cargo nextest run $$GEAR_SCOPE $(GEAR_FEATURE_ARGS) $(GEAR_TEST_ARGS) $(GEAR_NO_TESTS_FLAG)
 endif

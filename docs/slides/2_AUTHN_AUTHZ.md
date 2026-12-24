@@ -127,23 +127,26 @@ The plugin owns: token validation, claim extraction & enrichment, scope detectio
 A vendor plugin implements **one small trait** — that's the entire integration surface:
 
 ```rust
-#[async_trait]
-pub trait AuthNResolverPluginClient: Send + Sync {
-    /// Validate a bearer token → identity.
+#[toolkit::contract(gear = "authn-resolver", version = "v1")]
+pub trait AuthNResolverPluginBackend: Send + Sync {
+    /// Validate a bearer token → Authenticated(identity) or Rejected(reason).
     async fn authenticate(
         &self,
-        bearer_token: &str,
-    ) -> Result<AuthenticationResult, AuthNResolverError>;
+        ctx: PlatformSecurityContext,
+        req: AuthenticationRequest,
+    ) -> Result<AuthenticationOutcome, CanonicalError>;
 
-    /// Service-to-service: OAuth2 client-credentials → identity.
+    /// Service-to-service: OAuth2 client credentials → Issued(identity + token) or Rejected.
     async fn exchange_client_credentials(
         &self,
-        request: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError>;
+        ctx: PlatformSecurityContext,
+        req: ClientCredentialsRequest,
+    ) -> Result<ClientCredentialsOutcome, CanonicalError>;
 }
 ```
 
-> `AuthenticationResult` carries the `SecurityContext`. Any IdP, any token format —
+> A success carries the identity and how long it may be reused; a rejection is an outcome, not an error. Any IdP,
+> any token format —
 > JWT, opaque + introspection, PASETO — lives behind these two methods.
 
 ---
@@ -299,9 +302,9 @@ The PDP replies with a decision plus optional **`context.constraints`** — type
 ```json
 { "decision": true,
   "context": { "constraints": [ { "predicates": [
-    { "type": "eq", "resource_property": "owner_tenant_id",
+    { "op": "eq", "property": "owner_tenant_id",
       "value": "tenant-uuid" },
-    { "type": "eq", "resource_property": "owner_id",
+    { "op": "eq", "property": "owner_id",
       "value": "user-uuid" }
   ] } ] } }
 ```
@@ -340,7 +343,7 @@ The PEP declares which it supports; the PDP returns only those.
 | `in_group_subtree` | group + descendants | join group closure + membership |
 
 > Predicates name **properties**, not columns. Unknown type → **fail-closed**.
-> **Extensible** — vendors can register custom predicate types.
+> **Closed set** — `Predicate` is a fixed enum in the SDK; vendors cannot register custom predicate types.
 
 ---
 

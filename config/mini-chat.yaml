@@ -30,10 +30,17 @@ logging:
     console_level: debug
     file: "logs/sql.log"
     file_level: debug
+  # Keys are log target prefixes: `<key>` and every `<key>::…` below it. A
+  # hyphen also matches an underscore, so `api-gateway` selects the
+  # `api_gateway` crate. The shared server-side HTTP layers log as
+  # `toolkit_http_middleware`; that section has no file of its own, so its
+  # file output follows `default`.
   api-gateway:
     console_level: debug
     file: "logs/api.log"
     file_level: debug
+  toolkit_http_middleware:
+    console_level: debug
   mini_chat:
     console_level: debug
     file: "logs/mini-chat.log"
@@ -97,11 +104,18 @@ gears:
       s2s_credentials:
         - client_id: "mini-chat"
           client_secret: "mini-chat-dev-secret"
+          bearer_token: "mini-chat-dev-s2s-token"
 
   static-authz-plugin:
     config:
       vendor: "constructorfabric"
       priority: 100
+
+  types-registry:
+    # The tenant-resolver plugins publish through the database-backed registry API.
+    database:
+      server: "sqlite_mini_chat"
+      file: "types_registry.db"
 
   tenant-resolver:
     config:

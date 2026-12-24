@@ -15,15 +15,16 @@ use toolkit_db::secure::DBRunner;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use crate::api::authz::{self, resource};
+use crate::api::authz::{Permission, PermissionEnforcer};
 use crate::api::rest::dto::CategoryDto;
 use crate::api::rest::if_match;
 use crate::api::rest::page_dto::PageDto;
 use crate::audit::AuditSink;
-use crate::domain::category::service::Actor;
+use crate::domain::category::service::{Actor, refusal_with_count};
 use crate::domain::category::{CategoryRepository, CategoryService};
 use crate::domain::declaration::CategoryTally;
 use crate::domain::error::DomainError;
+use crate::domain::ports::SecurityMetrics;
 use crate::gear::ConcreteResolver;
 
 /// The concrete service the routes carry.
@@ -31,12 +32,6 @@ pub type ConcreteCategoryService = CategoryService<
     crate::infra::storage::category_repo::CategoryRepo,
     crate::infra::storage::audit_store::AuditStore,
 >;
-
-/// The action names authorization decisions are made against.
-const READ: &str = "read";
-const CREATE: &str = "create";
-const UPDATE: &str = "update";
-const DELETE: &str = "delete";
 
 // @cpt-dod:cpt-cf-settings-service-dod-category-management-counts:p1
 /// How many settings each of `category_ids` holds for the caller, or nothing
@@ -56,7 +51,7 @@ const DELETE: &str = "delete";
 /// [`DomainError`] when the caller's chain or the tallies cannot be read; a
 /// denied or unobtainable decision is not an error here but an absent count.
 async fn category_tallies<C: DBRunner>(
-    enforcer: &authz_resolver_sdk::PolicyEnforcer,
+    enforcer: &PermissionEnforcer,
     ctx: &SecurityContext,
     resolver: &ConcreteResolver,
     conn: &C,
@@ -64,7 +59,8 @@ async fn category_tallies<C: DBRunner>(
 ) -> Result<Option<HashMap<Uuid, CategoryTally>>, DomainError> {
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-list:p1:inst-cat-list-10
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-get:p1:inst-cat-get-9
-    let Ok(scope) = authz::access_scope(enforcer, ctx, &resource::VALUE, READ, None).await else {
+    // A known refusal is an absent count; any other failure is an error.
+    let Some(scope) = enforcer.optional_scope(ctx, Permission::ValueRead).await? else {
         return Ok(None);
     };
     let caller_chain = resolver.chain_of(ctx.subject_tenant_id()).await?;
@@ -100,12 +96,15 @@ pub async fn get_category<R: CategoryRepository + 'static, S: AuditSink + 'stati
     Extension(svc): Extension<Arc<CategoryService<R, S>>>,
     Extension(resolver): Extension<Arc<ConcreteResolver>>,
     Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
 ) -> ApiResult<impl IntoResponse> {
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-get:p1:inst-cat-get-2
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-get:p1:inst-cat-get-3
-    let scope = authz::access_scope(&enforcer, &ctx, &resource::CATEGORY, READ, Some(id)).await?;
+    let scope = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::CategoryRead, Some(id))
+        .await?;
     // @cpt-end:cpt-cf-settings-service-flow-category-management-get:p1:inst-cat-get-3
     // @cpt-end:cpt-cf-settings-service-flow-category-management-get:p1:inst-cat-get-2
 
@@ -149,12 +148,15 @@ pub async fn list_categories<R: CategoryRepository + 'static, S: AuditSink + 'st
     Extension(svc): Extension<Arc<CategoryService<R, S>>>,
     Extension(resolver): Extension<Arc<ConcreteResolver>>,
     Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     OData(query): OData,
 ) -> ApiResult<impl IntoResponse> {
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-list:p1:inst-cat-list-2
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-list:p1:inst-cat-list-3
-    let scope = authz::access_scope(&enforcer, &ctx, &resource::CATEGORY, READ, None).await?;
+    let scope = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::CategoryRead, None)
+        .await?;
     // @cpt-end:cpt-cf-settings-service-flow-category-management-list:p1:inst-cat-list-3
     // @cpt-end:cpt-cf-settings-service-flow-category-management-list:p1:inst-cat-list-2
 
@@ -191,7 +193,8 @@ pub async fn create_category<R: CategoryRepository + 'static, S: AuditSink + 'st
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<CategoryService<R, S>>>,
     Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     headers: axum::http::HeaderMap,
     Json(body): Json<crate::api::rest::dto::CreateCategoryRequest>,
 ) -> ApiResult<impl IntoResponse> {
@@ -199,7 +202,9 @@ pub async fn create_category<R: CategoryRepository + 'static, S: AuditSink + 'st
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-create:p1:inst-cat-create-3
     // A denial and an unobtainable decision are one branch: `access_scope`
     // fails closed, so neither can reach the write below.
-    let scope = authz::access_scope(&enforcer, &ctx, &resource::CATEGORY, CREATE, None).await?;
+    let scope = enforcer
+        .access_scope(security.as_ref(), &ctx, Permission::CategoryCreate, None)
+        .await?;
     // @cpt-end:cpt-cf-settings-service-flow-category-management-create:p1:inst-cat-create-3
     // @cpt-end:cpt-cf-settings-service-flow-category-management-create:p1:inst-cat-create-2
 
@@ -249,18 +254,30 @@ pub async fn create_category<R: CategoryRepository + 'static, S: AuditSink + 'st
 /// `400` on a malformed key, `403` when not entitled, `404` when not visible,
 /// `409` on a key or name collision, `412` on a stale `If-Match`, `428` when
 /// the header is absent.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one extractor per extension the handler reads"
+)]
 pub async fn update_category<R: CategoryRepository + 'static, S: AuditSink + 'static>(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<CategoryService<R, S>>>,
     Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
     headers: axum::http::HeaderMap,
     Json(body): Json<crate::api::rest::dto::UpdateCategoryRequest>,
 ) -> ApiResult<impl IntoResponse> {
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-update:p1:inst-cat-update-2
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-update:p1:inst-cat-update-3
-    let scope = authz::access_scope(&enforcer, &ctx, &resource::CATEGORY, UPDATE, Some(id)).await?;
+    let scope = enforcer
+        .access_scope(
+            security.as_ref(),
+            &ctx,
+            Permission::CategoryUpdate,
+            Some(id),
+        )
+        .await?;
     // @cpt-end:cpt-cf-settings-service-flow-category-management-update:p1:inst-cat-update-3
     // @cpt-end:cpt-cf-settings-service-flow-category-management-update:p1:inst-cat-update-2
     let patch = body.into_patch()?;
@@ -305,37 +322,91 @@ pub async fn delete_category<R: CategoryRepository + 'static, S: AuditSink + 'st
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<CategoryService<R, S>>>,
     Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
-    Extension(enforcer): Extension<Arc<authz_resolver_sdk::PolicyEnforcer>>,
+    Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
+    Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
     headers: axum::http::HeaderMap,
 ) -> ApiResult<impl IntoResponse> {
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-delete:p1:inst-cat-delete-2
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-delete:p1:inst-cat-delete-3
-    let scope = authz::access_scope(&enforcer, &ctx, &resource::CATEGORY, DELETE, Some(id)).await?;
+    let scope = enforcer
+        .access_scope(
+            security.as_ref(),
+            &ctx,
+            Permission::CategoryDelete,
+            Some(id),
+        )
+        .await?;
     // @cpt-end:cpt-cf-settings-service-flow-category-management-delete:p1:inst-cat-delete-3
     // @cpt-end:cpt-cf-settings-service-flow-category-management-delete:p1:inst-cat-delete-2
 
     let request_id = super::audit_request_id(&headers);
     let if_match = if_match(&headers).map(str::to_owned);
-    db.db()
-        .transaction_ref_mapped::<_, _, DomainError>(move |tx| {
-            Box::pin(async move {
-                svc.delete(
-                    tx,
-                    &scope,
-                    id,
-                    if_match.as_deref(),
-                    Actor {
-                        ctx: &ctx,
-                        request_id: &request_id,
-                    },
-                )
-                .await
-            })
-        })
-        .await?;
+    delete_reporting_count(
+        &db,
+        &svc,
+        &scope,
+        id,
+        if_match.as_deref(),
+        &request_id,
+        &ctx,
+    )
+    .await?;
 
     // @cpt-begin:cpt-cf-settings-service-flow-category-management-delete:p1:inst-cat-delete-13
     Ok(StatusCode::NO_CONTENT)
     // @cpt-end:cpt-cf-settings-service-flow-category-management-delete:p1:inst-cat-delete-13
+}
+
+/// Run the delete in a transaction; when the foreign key refuses it, count the
+/// blocking declarations again **after** the rollback, on a fresh connection.
+///
+/// A failed statement leaves a `PostgreSQL` transaction unusable, so the count
+/// cannot ride on the refused one. The count is best effort: the refusal keeps
+/// its plain `409` when the count cannot answer.
+///
+/// # Errors
+/// As [`CategoryService::delete`].
+pub async fn delete_reporting_count<R: CategoryRepository + 'static, S: AuditSink + 'static>(
+    db: &toolkit_db::DBProvider<toolkit_db::DbError>,
+    svc: &Arc<CategoryService<R, S>>,
+    scope: &toolkit_security::AccessScope,
+    id: Uuid,
+    if_match: Option<&str>,
+    request_id: &str,
+    ctx: &SecurityContext,
+) -> Result<(), DomainError> {
+    let (tx_svc, scope, if_match) = (Arc::clone(svc), scope.clone(), if_match.map(str::to_owned));
+    let (ctx, request_id) = (ctx.clone(), request_id.to_owned());
+    let outcome = db
+        .db()
+        .transaction_ref_mapped::<_, _, DomainError>(move |tx| {
+            Box::pin(async move {
+                tx_svc
+                    .delete(
+                        tx,
+                        &scope,
+                        id,
+                        if_match.as_deref(),
+                        Actor {
+                            ctx: &ctx,
+                            request_id: &request_id,
+                        },
+                    )
+                    .await
+            })
+        })
+        .await;
+    // @cpt-begin:cpt-cf-settings-service-flow-category-management-delete:p1:inst-cat-delete-11
+    match outcome {
+        Err(refusal @ DomainError::Conflict { .. }) => {
+            let count = match db.conn() {
+                Ok(conn) => svc.blocking_declarations(&conn, id).await.ok(),
+                Err(_) => None,
+            };
+            Err(refusal_with_count(refusal, count))
+        }
+        other => other,
+    }
+    // @cpt-end:cpt-cf-settings-service-flow-category-management-delete:p1:inst-cat-delete-11
 }

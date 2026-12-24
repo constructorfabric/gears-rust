@@ -35,6 +35,9 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+// AM publishes this crate's GTS declarations itself; see `gts`.
+toolkit_gts::declare_gts_inventory!();
+
 pub mod client;
 pub mod error;
 pub mod field;
@@ -44,15 +47,27 @@ pub mod idp_service_account;
 pub mod idp_user;
 pub mod metadata;
 pub mod precondition;
+pub mod principal_lifecycle;
 pub mod quota;
 pub mod reason;
 pub mod tenant;
+pub mod tenant_lifecycle;
+mod tenant_validation;
+pub use tenant_validation::{TenantInputValidationError, validate_tenant_name};
+#[cfg(test)]
+mod tenant_validation_tests;
+mod user_validation;
+pub use user_validation::UserInputValidationError;
+
+#[cfg(test)]
+mod user_validation_tests;
 
 pub use client::AccountManagementClient;
 pub use error::AccountManagementError;
 pub use gts::{
-    CONVERSION_REQUEST_RESOURCE_TYPE, IdpPluginSpecV1, SERVICE_ACCOUNT_RESOURCE_TYPE,
-    TENANT_METADATA_RESOURCE_TYPE, TENANT_RESOURCE_TYPE, USER_RESOURCE_TYPE,
+    CONVERSION_REQUEST_RESOURCE_TYPE, IdpPluginSpecV1, PrincipalLifecycleHookSpecV1,
+    SERVICE_ACCOUNT_RESOURCE_TYPE, TENANT_METADATA_RESOURCE_TYPE, TENANT_RESOURCE_TYPE,
+    TenantLifecycleHookSpecV1, USER_RESOURCE_TYPE,
 };
 pub use idp::{
     IdpDeprovisionFailure, IdpDeprovisionTenantRequest, IdpPluginClient, IdpProvisionFailure,
@@ -72,7 +87,13 @@ pub use idp_user::{
 pub use metadata::{
     MetadataEntry, MetadataEntryFilterField, MetadataEntryQuery, UpsertMetadataRequest,
 };
+pub use principal_lifecycle::{
+    PrincipalLifecycleEvent, PrincipalLifecycleHookError, PrincipalLifecycleHookV1,
+};
 pub use tenant::{
     CreateTenantRequest, Tenant, TenantAncestor, TenantId, TenantInfoFilterField, TenantInfoQuery,
     TenantNode, TenantStatus, UpdateTenantRequest,
+};
+pub use tenant_lifecycle::{
+    TenantDeletionBlocker, TenantLifecycleHookError, TenantLifecycleHookV1,
 };

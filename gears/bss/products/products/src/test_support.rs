@@ -23,7 +23,9 @@
 //! test database, and standing up a permissive PDP. A seed, a harness or a
 //! request builder stays with its own suite, because those encode what a
 //! particular door is being asked and moving them would hide the thing a
-//! reader of that suite most needs to see.
+//! reader of that suite most needs to see. The one exception is the derived
+//! store's fixture at the end: two readers of that one store assert against
+//! the same rows, so its seed is theirs together (P-D-287).
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -77,6 +79,14 @@ impl AuthZResolverApi for FlatInResolver {
                 deny_reason: None,
             },
         })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -150,6 +160,14 @@ impl AuthZResolverApi for CountingFlatIn {
         self.asked
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.inner.evaluate(ctx, req).await
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
     }
 }
 
@@ -318,6 +336,27 @@ pub async fn enqueued_event_envelope(dsn: &str, payload_type: &str) -> serde_jso
     .expect("the enqueued row carries a payload");
     serde_json::from_str::<serde_json::Value>(&payload).expect("the door enqueues a JSON envelope")
         ["data"]
+        .clone()
+}
+
+/// The `subject_type` of the newest SDK envelope carrying this event type.
+///
+/// # Panics
+///
+/// Panics if no row of `payload_type` is enqueued or its payload is not JSON.
+pub async fn enqueued_event_subject_type(dsn: &str, payload_type: &str) -> serde_json::Value {
+    let body_table = format!("{}_body", events::OUTBOX_TABLE_PREFIX);
+    let payload = raw_string_opt(
+        dsn,
+        &format!(
+            "SELECT CAST(payload AS TEXT) AS v FROM {body_table} \
+             WHERE json_extract(CAST(payload AS TEXT), '$.type') = '{payload_type}' ORDER BY id DESC LIMIT 1"
+        ),
+    )
+    .await
+    .expect("the enqueued row carries a payload");
+    serde_json::from_str::<serde_json::Value>(&payload).expect("the door enqueues a JSON envelope")
+        ["subject_type"]
         .clone()
 }
 
@@ -1030,6 +1069,14 @@ impl AuthZResolverApi for DenyingResolver {
             },
         })
     }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
 }
 
 /// A [`PolicyEnforcer`] over a PDP that refuses everything.
@@ -1055,8 +1102,9 @@ impl TestDsn {
     pub fn new(prefix: &str) -> Self {
         let dir = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
         let dsn = format!(
-            "sqlite://{}?mode=rwc",
-            dir.path().join("db.sqlite3").display()
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&dir.path().join("db.sqlite3"))
+                .expect("SQLite test path is UTF-8")
         );
         Self {
             dsn,
@@ -1073,6 +1121,18 @@ impl std::ops::Deref for TestDsn {
 impl std::fmt::Display for TestDsn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.dsn)
+    }
+}
+/// `dsn` as the gear's pool opens it: a `SQLite` one with `transaction_mode=immediate`, as the
+/// gear's database config sets it, so its writers wait for the write lock instead of failing at
+/// once. Raw connections keep the plain DSN, since sqlx refuses toolkit-db's option.
+#[must_use]
+pub fn toolkit_dsn(dsn: &str) -> String {
+    if dsn.starts_with("sqlite:") {
+        let separator = if dsn.contains('?') { '&' } else { '?' };
+        format!("{dsn}{separator}transaction_mode=immediate")
+    } else {
+        dsn.to_owned()
     }
 }
 /// `Database::connect(&dsn)` takes anything that is `Into<String>`.
@@ -1112,7 +1172,7 @@ pub async fn test_db_with(
     use sea_orm_migration::MigratorTrait;
     let dsn = TestDsn::new("products-repos-");
     let db = toolkit_db::connect_db(
-        &dsn,
+        &toolkit_dsn(&dsn),
         toolkit_db::ConnectOpts {
             max_conns: Some(max_conns),
             min_conns: Some(1),
@@ -1291,7 +1351,7 @@ pub async fn repo_connection(
     toolkit_db::secure::AccessScope,
 ) {
     let db = toolkit_db::connect_db(
-        dsn,
+        &toolkit_dsn(dsn),
         toolkit_db::ConnectOpts {
             max_conns: Some(1),
             min_conns: Some(1),
@@ -1479,3 +1539,144 @@ pub fn violation_for(body: &serde_json::Value, subject: &str) -> Option<String> 
 // Reuse Pricing's explicit contract provider in the real cross-gear authoring test.
 #[path = "../../../pricing/pricing/tests/policy_support/mod.rs"]
 pub(crate) mod pricing_policy_support;
+
+// The derived store's fixture. Two suites read one store, the meter-semantics provider's
+// (P-D-233) and the typed declaration read's (P-D-287), and assert against the same rows: the
+// cloudlet, its seed and a stored digest are written once here, so a repair lands in both.
+
+/// The RAM usage type the cloudlet reads.
+pub const RAM_REF: &str = "gts.cf.core.uc.usage_record.v1~cf.test.usage.ram_mb.v1";
+/// The CPU usage type the cloudlet reads.
+pub const CPU_REF: &str = "gts.cf.core.uc.usage_record.v1~cf.test.usage.cpu_mhz.v1";
+
+/// A stored digest that no declaration hashes to: an answer that recomputed the digest would
+/// differ from it.
+#[must_use]
+pub fn stored_digest(fill: char) -> String {
+    std::iter::repeat_n(fill, 64).collect()
+}
+
+/// The cloudlet of P-D-229's decision 1 on the wire, selling `unit`.
+#[must_use]
+pub fn cloudlet(unit: &str) -> serde_json::Value {
+    use serde_json::json;
+    let share = |name: &str, divisor: &str| json!({"op":"ceil","arg":{"op":"div_const","arg":{"op":"input","name":name},"divisor":divisor}});
+    json!({
+        "output_unit": unit,
+        "granularity": "hour",
+        "inputs": [
+            {"name":"ram_mb","usage_type_ref":RAM_REF,"granule_fold":"peak","unit":"MB"},
+            {"name":"cpu_mhz","usage_type_ref":CPU_REF,"granule_fold":"peak","unit":"MHz"}
+        ],
+        "formula": {"op":"max","args":[share("ram_mb","128"), share("cpu_mhz","400")]},
+        "output_scale": 0,
+        "output_round": "half_even"
+    })
+}
+
+/// Seed derived usage type `code` of `tenant` through the repository, one version per
+/// `(declaration, stored digest)`.
+///
+/// # Panics
+/// Panics if fixture setup fails.
+pub async fn seed_derived(
+    dsn: &str,
+    tenant: Uuid,
+    code: &str,
+    versions: &[(serde_json::Value, String)],
+) {
+    use crate::domain::derived::{NewDerivedType, NewDerivedVersion};
+    use crate::infra::storage::repo::derived_usage_type_repo as store;
+    let (db, _) = repo_connection(dsn, tenant).await;
+    let conn = db.conn().unwrap();
+    let scope = toolkit_db::secure::AccessScope::for_tenant(tenant);
+    let now = OffsetDateTime::now_utc();
+    let t = store::create_type(
+        &conn,
+        &scope,
+        tenant,
+        NewDerivedType {
+            code: code.to_owned(),
+            name: format!("{code} name"),
+        },
+        Uuid::from_u128(7),
+        now,
+    )
+    .await
+    .unwrap();
+    for (n, (declaration, digest)) in (1..).zip(versions) {
+        store::insert_version(
+            &conn,
+            &scope,
+            tenant,
+            NewDerivedVersion {
+                type_id: t.id,
+                version: n,
+                declaration_json: declaration.clone(),
+                digest: digest.clone(),
+                created_by: Uuid::from_u128(7),
+                created_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    }
+}
+
+/// A PDP that cannot be reached: every decision is 503.
+pub struct UnreachablePdp;
+
+#[async_trait]
+impl AuthZResolverApi for UnreachablePdp {
+    async fn evaluate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        _req: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        Err(CanonicalError::service_unavailable().create())
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+/// A configuration with no section for any gear: the gear runs on its defaults.
+pub struct NoConfig;
+
+impl toolkit::config::ConfigProvider for NoConfig {
+    fn get_gear_config(&self, _gear: &str) -> Option<&serde_json::Value> {
+        None
+    }
+}
+
+/// A new database file named `prefix…` holding the gear's own migrations, as the runtime hands
+/// it to the gear's `init`. Hold the [`TestDsn`] for the test's whole life.
+///
+/// # Panics
+/// Panics if the database cannot be opened or migrated.
+pub async fn migrated_gear_db(prefix: &str) -> (TestDsn, toolkit_db::Db) {
+    use toolkit::contracts::DatabaseCapability;
+    let dsn = TestDsn::new(prefix);
+    let db = toolkit_db::connect_db(
+        &dsn,
+        toolkit_db::ConnectOpts {
+            max_conns: Some(4),
+            min_conns: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    toolkit_db::migration_runner::run_migrations_for_testing(
+        &db,
+        crate::gear::BssProductsGear::default().migrations(),
+    )
+    .await
+    .unwrap();
+    (dsn, db)
+}

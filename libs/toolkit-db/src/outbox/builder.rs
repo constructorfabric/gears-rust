@@ -11,6 +11,7 @@ use super::handler::{
     LeasedHandler, PerMessageAdapter, TransactionalHandler, TransactionalMessageHandler,
 };
 use super::manager::{OutboxBuilder, QueueDeclaration};
+use super::metrics::Worker;
 use super::stats::StatsRegistry;
 use super::strategy::{LeasedStrategy, TransactionalStrategy, generate_worker_id};
 use super::types::LeaseConfig;
@@ -18,8 +19,8 @@ use super::types::{Partitions, WorkerTuning};
 use super::workers::processor::{PartitionProcessor, ProcessorReport};
 use crate::Db;
 use toolkit_taskward::{
-    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, PanicPolicy, TracingListener,
-    WorkerBuilder,
+    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, ErrorPolicy, PanicPolicy,
+    TracingListener, WorkerBuilder,
 };
 
 /// All runtime context needed to spawn a processor worker.
@@ -30,6 +31,8 @@ pub struct SpawnContext {
     pub cancel: CancellationToken,
     pub partition_notify: Arc<Notify>,
     pub processor_sem: Arc<Semaphore>,
+    /// This worker's own subscription to the start latch: it holds a permit
+    /// once `start()` has wired every worker. Never shared between workers.
     pub start_notify: Arc<Notify>,
     #[allow(dead_code)]
     pub outbox: Arc<Outbox>,
@@ -76,7 +79,9 @@ fn build_processor_worker<S: super::strategy::ProcessingStrategy + 'static>(
             },
         ))
         .listener(TracingListener)
-        .on_panic(PanicPolicy::CatchAndRetry);
+        .on_panic(PanicPolicy::CatchAndRetry)
+        .on_error(ErrorPolicy::Retry);
+    builder = ctx.outbox.metrics().listen(builder, Worker::Processor);
 
     builder = super::manager::register_stats(
         builder,

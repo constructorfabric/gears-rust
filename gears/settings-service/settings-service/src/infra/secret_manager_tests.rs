@@ -400,7 +400,7 @@ fn the_store_context_names_the_gear_principal_the_value_s_tenant_and_the_first_p
     // problem: the store's own answer is not this test's to assert.
     let (_store, manager) = manager();
     let tenant = Uuid::new_v4();
-    let ctx = manager.context(tenant).expect("context");
+    let ctx = CredStoreSecretManager::context(tenant).expect("context");
 
     assert_eq!(ctx.subject_id(), manager.principal());
     assert_eq!(ctx.subject_tenant_id(), tenant);
@@ -443,4 +443,67 @@ async fn a_down_store_answers_unavailable_without_the_stores_own_text() {
         "nor through the wire message: {}",
         err.wire_message()
     );
+}
+
+// ---- The per-setting gate counts its refusal as an authorization denial.
+
+#[tokio::test]
+async fn a_gate_refusal_counts_one_authz_denial_under_read_and_a_permit_counts_none() {
+    use crate::domain::ports::SecretResolveGate;
+    use crate::test_support::{
+        RecordingSecurityMetrics, allowing_enforcer, context_for, denying_enforcer,
+    };
+
+    let metrics = Arc::new(RecordingSecurityMetrics::default());
+    let caller = context_for(Uuid::new_v4());
+
+    let permit = super::PepSecretGate::new(
+        Arc::new(allowing_enforcer()),
+        Arc::clone(&metrics) as Arc<dyn crate::domain::ports::SecurityMetrics>,
+    );
+    permit
+        .may_resolve(&caller, Uuid::new_v4())
+        .await
+        .expect("permitted");
+    assert!(metrics.denials().is_empty());
+
+    let refuse = super::PepSecretGate::new(
+        Arc::new(denying_enforcer()),
+        Arc::clone(&metrics) as Arc<dyn crate::domain::ports::SecurityMetrics>,
+    );
+    let err = refuse
+        .may_resolve(&caller, Uuid::new_v4())
+        .await
+        .expect_err("refused");
+    assert!(matches!(err, DomainError::Unauthorized { .. }), "{err:?}");
+    assert_eq!(metrics.denials(), vec![("read", "denied")]);
+}
+
+#[tokio::test]
+async fn the_gate_asks_read_on_the_value_resource_naming_the_declaration() {
+    // What a policy is matched against when the machine path resolves a
+    // secret: one question, `read` on the value resource type, naming the
+    // declaration whose secret is resolved.
+    use crate::domain::ports::SecretResolveGate;
+    use crate::test_support::{RecordingPdp, context_for, enforcer_over};
+
+    let pdp = Arc::new(RecordingPdp::default());
+    let gate = super::PepSecretGate::new(
+        Arc::new(enforcer_over(&pdp)),
+        Arc::new(crate::domain::ports::NoMetrics),
+    );
+    let declaration_id = Uuid::from_u128(0xdec1);
+    gate.may_resolve(&context_for(Uuid::new_v4()), declaration_id)
+        .await
+        .expect("permitted");
+
+    let asked = pdp.take();
+    assert_eq!(asked.len(), 1, "one question");
+    let request = &asked[0];
+    assert_eq!(
+        request.resource.resource_type,
+        settings_service_sdk::gts::VALUE_SCHEMA
+    );
+    assert_eq!(request.action.name, "read");
+    assert_eq!(request.resource.id, Some(declaration_id));
 }

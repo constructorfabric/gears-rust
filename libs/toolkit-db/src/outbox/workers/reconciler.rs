@@ -6,6 +6,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 use super::super::core::Outbox;
+use super::super::metrics::Worker;
 use super::super::prioritizer::SharedPrioritizer;
 use super::super::store::OutboxStore;
 use crate::Db;
@@ -35,6 +36,7 @@ pub async fn reconcile_dirty(outbox: &Outbox, db: &Db, prioritizer: &SharedPrior
         Ok(rows) => rows,
         Err(e) => {
             warn!(error = %e, "cold reconciler: failed to discover dirty partitions");
+            outbox.metrics().worker_error(Worker::Reconciler);
             return;
         }
     };
@@ -58,6 +60,8 @@ pub struct ColdReconciler {
     pub outbox: Arc<Outbox>,
     pub db: Db,
     pub prioritizer: Arc<SharedPrioritizer>,
+    /// Counts the finished passes, for `OutboxHandle::first_reconcile_pass`.
+    pub passes: tokio::sync::watch::Sender<u64>,
 }
 
 impl WorkerAction for ColdReconciler {
@@ -71,13 +75,13 @@ impl WorkerAction for ColdReconciler {
     /// this process. Delaying its retry delays discovery of work nothing else
     /// will find.
     ///
-    /// And escalating would buy nothing measurable anyway - its `retry_max` is
-    /// one minute and its `idle_interval` is one minute, so the backoff caps at
-    /// the pace it already keeps. The failure reaches the log either way.
+    /// A failed pass still reaches the log.
     type Error = Infallible;
 
     async fn execute(&mut self, _cancel: &CancellationToken) -> Result<Directive, Self::Error> {
         reconcile_dirty(&self.outbox, &self.db, &self.prioritizer).await;
+        self.passes
+            .send_modify(|passes| *passes = passes.saturating_add(1));
         Ok(Directive::idle())
     }
 }

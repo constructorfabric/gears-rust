@@ -54,7 +54,7 @@
 | P-D-219 | M | The submitter's note travels with the approval unit (twin of pricing D-445) | DECIDED 2026-09-28 · Owner, 2026-09-28; phase 7 plan rev 2; amends P-D-213; its Pricing bullet amended by pricing D-464 |
 | P-D-220 | M | A retired category is never the default; retiring the default clears it | DECIDED 2026-09-28 · Owner, 2026-09-28; amends P-D-218 |
 | P-D-221 | M | The outbox wakes its sequencer after the commit (twin of pricing D-455) | DECIDED 2026-09-29 · Main sync of 2026-09-29 (toolkit-db 2bfc76aec); pricing phase 8 plan rev 2 (run 8.2b) |
-| P-D-222 | H | The registry trusts pricing's system actor in-process only; no REST door serves that actor | DECIDED 2026-09-29 · Owner, 2026-09-29 (dispositions O1, "ok"); whole-branch review RS-02 (fix run W1b); second review of W1b M1 (fix run W1c); keeps pricing D-424; amended by P-D-245 |
+| P-D-222 | H | The registry trusts pricing's system actor in-process only; no REST door serves that actor | DECIDED 2026-09-29 · Owner, 2026-09-29 (dispositions O1, "ok"); whole-branch review RS-02 (fix run W1b); second review of W1b M1 (fix run W1c); keeps pricing D-424; amended by P-D-245, P-D-283 |
 | P-D-223 | M | A refusal keeps its class and names its resource | DECIDED 2026-09-29 · Whole-branch review RS-06, RS-07, RS-09, RS-25, RS-32 and W1a's `UnitNotFound` note (fix run W1b) |
 | P-D-224 | M | The approval-unit list pages and reads its page set-based (twin of pricing D-458) | DECIDED 2026-09-29 · Owner, 2026-09-29 (dispositions O2, "ok"); whole-branch review RS-03 (fix run W1b); amended by P-D-227, P-D-228; extended by P-D-262 |
 | P-D-225 | M | Every text a request writes has an explicit length cap (twin of pricing D-457) | DECIDED 2026-09-29 · Whole-branch review RS-10, RS-11, RS-37, RS-38 (fix run W1b); the dispositions' "Length caps" |
@@ -63,7 +63,7 @@
 | P-D-228 | M | A unit says whether its reader may approve it (twin of pricing D-471) | DECIDED 2026-09-30 · Owner, 2026-09-30 (validation 3 item 4, "ok"); pricing phase 9 plan rev 2 (decision 11; W2; plan review H1, M2); amends P-D-224; amended by the phase 9 review (E, fix run 9.5d-1) |
 | P-D-229 | H | A derived usage meter is a catalog declaration that Rating evaluates | DECIDED 2026-10-01 · Owner, 2026-10-01 (who computes a cloudlet from RAM and CPU); supersedes the PriceBook spec §3 item 11 disposition for derived meters; rating T-D-39 |
 | P-D-230 | H | A derived usage type is versioned data with one evaluator, in the SDK | DECIDED 2026-10-01 · Derived usage types plan rev 3 (design decisions 1–4, run 1); implements P-D-229 and its amendment; amended by P-D-251 |
-| P-D-231 | H | Derived usage types are stored append-only and served by five doors | DECIDED 2026-10-01 · Owner, 2026-10-01 (O-1, O-2, O-3); derived usage types plan rev 3 (design decisions 4, 8, 9, run 2); implements P-D-229 and P-D-230; amended by P-D-257; extended by P-D-262 |
+| P-D-231 | H | Derived usage types are stored append-only and served by five doors | DECIDED 2026-10-01 · Owner, 2026-10-01 (O-1, O-2, O-3); derived usage types plan rev 3 (design decisions 4, 8, 9, run 2); implements P-D-229 and P-D-230; amended by P-D-257; extended by P-D-262, P-D-287 (the typed read, for a service principal of another tenant too) |
 | P-D-232 | H | A usage SKU pins a derived usage type at its first publish | DECIDED 2026-10-01 · Owner, 2026-10-01 (M1, O-2); derived usage types plan rev 3 (design decision 7, run 3); implements P-D-229's pin; amends P-D-184, P-D-207, P-D-231; amended by P-D-251, P-D-258 |
 | P-D-233 | H | Products answers pricing's meter semantics for its derived usage types (E1b) | DECIDED 2026-10-01 · Derived usage types plan rev 3 (design decisions 5 and 6, run 4); implements P-D-229's pricing reference; amends P-D-229, P-D-230, P-D-231, P-D-232; pricing D-503 and D-510 amended |
 | P-D-245 | M | The reference registry reads many SKUs in one call | DECIDED 2026-10-01 · phase 9 plan rev 4 (run 9.7); amends P-D-222 |
@@ -71,20 +71,23 @@
 | P-D-247 | L | A usage-type picker page may be kept privately for a minute | DECIDED 2026-10-01 · Owner, 2026-10-01 (asks v4, 56); phase 9 plan rev 4 (run 9.8); extends P-D-207; extended by P-D-261 |
 | P-D-248 | H | A retire under review keeps the SKU's lifecycle; `retire_pending` is the fence | DECIDED 2026-10-01 · Owner, 2026-10-01; phase 9 plan rev 4 run 9.8d; amends P-D-189, P-D-208, P-D-211, P-D-213 |
 | P-D-249 | H | A lifecycle change honours its date | DECIDED 2026-10-01 · Owner, 2026-10-01; phase 9 plan rev 4 run 9.8d; amends P-D-191; amended by P-D-264 |
-| P-D-250 | M | The approval units answer the approvals inbox through this gear's own doors (twin of pricing D-490) | DECIDED 2026-10-01 · Owner, 2026-10-01 (option A, "yes, A, agreed", then "write the plan"; Run 2 started before 9.5d-2); approvals inbox plan rev 2 (Run 2; design 1 and 3; plan review H1, H3, H4, M1, M2, M5, L1); amends P-D-227; amended by P-D-252 |
+| P-D-250 | M | The approval units answer the approvals inbox through this gear's own doors (twin of pricing D-490) | DECIDED 2026-10-01 · Owner, 2026-10-01 (option A, "yes, A, agreed", then "write the plan"; Run 2 started before 9.5d-2); approvals inbox plan rev 2 (Run 2; design 1 and 3; plan review H1, H3, H4, M1, M2, M5, L1); amends P-D-227; amended by P-D-252; extended by approvals AP-D-12 |
 | P-D-251 | H | A derived usage type may wrap one raw meter, and a usage SKU may move onto that wrapper | DECIDED 2026-10-02 · Owner, 2026-10-02 ("let's convert the ones we have into derived form"); amends P-D-230, P-D-232; amended by P-D-258 |
 | P-D-252 | M | The inbox source judges `state` before a foreign empty page | DECIDED 2026-10-02 · phase 9 review; amends P-D-250 |
 | P-D-253 | M | A products vote body is a closed set, and withdraw digests the body sent | DECIDED 2026-10-02 · phase 9 review |
 | P-D-254 | M | `GET /approval-units` refuses a query key it does not declare | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 62) |
 | P-D-255 | M | A unit says whether its reader may reject or withdraw it, and approve includes the grant | DECIDED 2026-10-02 · Owner, 2026-10-02 (ask 63); amends P-D-228 |
 | P-D-257 | M | The derived type list carries each type's latest version | DECIDED 2026-10-02 · Owner, 2026-10-02; run 9.12; amends P-D-231 |
-| P-D-258 | H | A published usage SKU keeps its metering | DECIDED 2026-10-02 · Owner, 2026-10-02; run 9.13; amends P-D-232, P-D-251 |
-| P-D-259 | H | A usage SKU sells a derived usage type, and its unit is that type's | DECIDED 2026-10-02 · Owner, 2026-10-02; run 9.13; amends P-D-207, P-D-229, P-D-232, P-D-251 |
+| P-D-258 | H | A published usage SKU keeps its metering | DECIDED 2026-10-02 · Owner, 2026-10-02; run 9.13; amends P-D-232, P-D-251; extended by P-D-286 |
+| P-D-259 | H | A usage SKU sells a derived usage type, and its unit is that type's | DECIDED 2026-10-02 · Owner, 2026-10-02; run 9.13; amends P-D-207, P-D-229, P-D-232, P-D-251; amended by P-D-286 |
 | P-D-261 | M | The SKU, derived-type and category lists answer 304 | DECIDED 2026-10-03 · Owner, 2026-10-03 (asks 56, 57); extends P-D-247; amended 2026-10-04 (the derived-type list revalidates; `no-cache`, not `no-store`) |
 | P-D-262 | M | Every actor id a read shows carries its current name (twin of pricing D-519) | DECIDED 2026-10-03 · Owner, 2026-10-02 (ask 32: names on the server, through AM); extends P-D-213, P-D-224, P-D-231; amended 2026-10-03 (one lookup per inbox card); amended 2026-10-04 (a resolved name is reused for five minutes per caller) |
 | P-D-263 | M | A retired SKU or category can be archived, and its list hides it by default (twin of pricing D-522) | DECIDED 2026-10-03 · Owner, 2026-10-03 ("archived"; ask 58b); extends P-D-208, P-D-210, P-D-211, P-D-215; amended 2026-10-03 (branch review) |
 | P-D-264 | M | A text function on `lifecycle` filters by the lifecycles it matches | DECIDED 2026-10-03 · Owner, 2026-10-03 ("yes, add it"); amends P-D-249 |
-| P-D-265 | M | The PEP gate asks the PDP for the caller's tenant only (twin of pricing D-523) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant) |
+| P-D-265 | M | The PEP gate asks the PDP for the caller's tenant only (twin of pricing D-523) | DECIDED 2026-10-04 · Owner, 2026-10-04 (the approval lists under a root tenant); amended by P-D-283, P-D-287 |
+| P-D-283 | M | A service principal reads SKU heads in another tenant through the in-process registry (`service_read`) | DECIDED 2026-12-03 · Owner, 2026-12-03 (service credentials: pricing's fulfilment check reads the SKUs as its caller); amends P-D-222, P-D-265; extended by P-D-287 |
+| P-D-286 | H | A recurring or one-time SKU may have a unit, and every read serves it | DECIDED 2026-12-13 · Owner, 2026-12-13; twin of pricing D-565; amends P-D-259; extends P-D-258 |
+| P-D-287 | M | A service principal reads a derived usage declaration in another tenant through the in-process `DerivedUsageTypeReadV1` (`sku` `service_read`) | DECIDED 2026-12-17 · Rating, 2026-12-17 (a typed declaration read for one root-homed principal); extends P-D-283; amends P-D-265 for this read; twin of pricing D-567 |
 
 ## Entries
 
@@ -456,11 +459,12 @@ no lock and claims no key; a draft save asks too, and only a definite unresolved
 
 **Source:** Carried from P-D-121 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27.
 
-#### P-D-204 [L] Authz label schemas are registered at boot
+#### P-D-204 [L] Authz label schemas are published before boot
 
-`Gear::init` registers a stub type-schema for every authz label (`authz_label_type_schemas`) with the
-types-registry, so RBAC role definitions can target the gear's labels. A `TypesRegistryClient` missing from
-the `ClientHub`, or any refused registration, fails the boot.
+The gear's GTS publication carries a stub type-schema for every authz label (`authz_label_type_schemas`),
+next to its permission catalog, so RBAC role definitions can target the gear's labels. The runtime admits
+the publication before any application `init`; a refused document fails the boot, and `init` refuses to
+run without the admitted manifest.
 
 **Source:** Carried from P-D-134 (backup `3a38f0b28`); decisions cleanup, owner 2026-09-27.
 
@@ -1031,6 +1035,9 @@ reconciler, a minute at the default profile.
   transaction (the toolkit's `outbox::in_transaction` and main's gears). The engine's `apply` returns nothing,
   so the subjects would need a second mechanism. An error after an enqueue would also drop an unfired `Wake`,
   which the toolkit logs as a leak.
+- **The commit hook.** In a toolkit transaction an enqueue's wake fires at the transaction's
+  commit; the handle a subject or `TxOutbox` holds settles after the commit and is a spent
+  no-op on those enqueues, so the connection path is where the manual fire remains.
 
 **Source:** Main sync of 2026-09-29 (sync report, port 3; toolkit-db `2bfc76aec`); pricing phase 8 plan rev 2
 (run 8.2b).
@@ -1087,8 +1094,10 @@ review asked whether a caller could assert it (RS-02). The owner kept the trust 
 
 P-D-245 amends this entry: `skus_for_write` judges the caller once for the whole call. A 403 or a 503 fails the call. An id the tenant does not hold, or the caller's scope does not admit, is left out, which is that id's 404, and does not fail the others.
 
+P-D-283 amends this entry: on the two SKU-head reads, `sku_for_write` and `skus_for_write`, a platform service subject of another tenant is not refused as an owner mismatch. The PDP judges it on `sku × service_read` in the tenant the call names. Nothing new is trusted in-process, and pricing's system actor keeps its trust in its own tenant.
+
 **Source:** Owner, 2026-09-29 (the dispositions' O1, answered "ok"); whole-branch review RS-02 (fix run W1b); the second review of
-W1b, M1 (fix run W1c). Keeps pricing D-424. Amended by P-D-245.
+W1b, M1 (fix run W1c). Keeps pricing D-424. Amended by P-D-245, P-D-283.
 
 #### P-D-223 [M] A refusal keeps its class and names its resource
 
@@ -2036,6 +2045,8 @@ A legacy raw draft may be patched onto a derived ref, and that patch drops its u
 
 **Source:** Owner, 2026-10-02 ("я склоняюсь к тому что бы не копировать", "нам нужно создание sku с сырыми типами?" … "да"). Run 9.13. Amends P-D-207, P-D-229, P-D-232 and P-D-251.
 
+**Amended by P-D-286 (2026-12-13).** A recurring or one-time SKU serves its own stored unit. Null for a non-usage SKU now holds for a bundle only.
+
 #### P-D-261 [M] The SKU, derived-type and category lists answer 304
 
 **Status:** DECIDED 2026-10-03.
@@ -2195,3 +2206,68 @@ P-D-215. Amended by the branch review, 2026-10-03.
 - **The tests.** `authz_tests::every_request_asks_for_the_callers_tenant_only`: a read and a write each ask for `RootOnly`.
 
 **Source:** Owner, 2026-10-04, after the approval lists measured 1.5–4 s under a root tenant. Twin of pricing D-523.
+
+#### P-D-283 [M] A service principal reads SKU heads in another tenant through the in-process registry (`service_read`)
+
+**Status:** DECIDED 2026-12-03.
+
+- **The gap.** Pricing's fulfilment check (pricing D-555) reads the live SKU heads of a receipt in the seller's catalog tenant, as its caller. That caller can be a platform service principal homed at the platform root. The in-process registry refused every caller whose tenant is not the one the call names (P-D-222), so the check could pass only if Pricing read the SKUs as its own system actor: an in-process identity that Products trusts without the PDP. The owner ruled that a gear acts as a service principal whose rights come only from role assignments that the PDP judges, never as an in-process identity that another gear trusts.
+- **The path.** On the two SKU-head reads, `ReferenceRegistryV1::sku_for_write` and `skus_for_write`, a caller whose subject type is a platform service subject (`gts.cf.core.security.subject_service.v1~`, or its pre-rename spelling `…subject_service_principal.v1~`, the two types pricing D-555 accepts) and whose tenant is not the named tenant passes the owner check. The PDP then judges it once per call, on `sku × service_read`, with the named tenant as the decision's context tenant and as its single target (`OWNER_TENANT_ID`), under `RootOnly` (`authz::access_scope_in`). The returned scope must hold the named tenant, else 403. The read then filters by that scope and the named tenant, as every read does, so a row constraint still leaves a SKU out (P-D-245). A nil subject, subject tenant or named tenant is 403 `REFERENCE_OWNER_MISMATCH` before the PDP is asked.
+- **Nothing trusted in-process.** The subject type only chooses which question the PDP is asked; it grants nothing. A service subject without the grant in the named tenant is refused, and a PDP that cannot answer is 503, as on every read.
+- **A permission of its own.** `service_read` is registered as `cf.bss.products.sku_service_read.v1`, so a deployment grants it to a service principal deliberately. A role that names only `read` does not reach it. A role that names only `service_read` does not reach `read`: a service subject of the named tenant asks `read` there, as before.
+- **Granted at each seller's tenant.** As pricing D-555 found for its own service read, the PDP materializes a `RootOnly` scope at the tenant of the matching role assignment. So a deployment assigns the role at each seller's tenant; an assignment at the platform root answers `EQ(root)` and is refused.
+- **Unchanged.** Every other caller of another tenant keeps 403 `REFERENCE_OWNER_MISMATCH` before the PDP: a user, another gear's system subject, and a service subject on the four reference methods (`reserve`, `confirm`, `release`, `states`) and on the dated version read `sku_version_as_of`. Pricing's system actor keeps its in-process trust in its own tenant (P-D-222); pricing's resolve and its recovery ticker still use it (pricing D-424). A caller of the named tenant keeps the `read` or `reference` gate there.
+- **The REST doors.** No REST door takes this path. The registry is reached only through the `ClientHub`, and every Products door, `GET /skus` and `GET /skus/{id}` included, keeps its gate in the caller's own tenant (P-D-265). Pricing's doors hand the registry their caller's context with their caller's own tenant, so their calls never take the path. If one did, the path still asks the PDP: it adds no trust that a token's subject type could claim (compare the relay in P-D-222).
+- **The tests.** `infra/reference_registry_tests.rs`: `a_service_principal_of_another_tenant_reads_the_skus_on_one_service_read_decision` (both reads and both subject types, one decision `(sku, service_read, context = seller, RootOnly, target seller)` per call), `a_service_path_scope_without_the_named_tenant_is_refused` (a root assignment's `In([root])` is 403), `a_caller_of_another_tenant_that_is_not_a_service_subject_is_an_owner_mismatch` (a user and another gear's system subject, and no PDP call), `a_service_principal_of_another_tenant_keeps_the_owner_check_on_every_other_method`, `a_nil_subject_or_tenant_on_the_service_path_is_refused_before_the_pdp` and `the_system_actor_and_an_own_tenant_service_subject_keep_their_paths`. `authz_tests`: `a_read_in_a_named_tenant_asks_that_tenant_and_must_hold_it` and `eighteen_permissions_cover_exactly_the_declared_pairs_and_inventory`.
+
+**Source:** Owner, 2026-12-03 (the platform moves to service credentials; pricing's fulfilment check reads the SKUs as its caller). Answers the SKU read of pricing D-555. Amends P-D-222, P-D-265.
+
+#### P-D-286 [H] A recurring or one-time SKU may have a unit, and every read serves it
+
+**Status:** DECIDED 2026-12-13.
+
+A price per unit counts something: a seat, a piece, a licence. The SKU says what. P-D-259 served `unit` as null for every SKU that is not a usage SKU, so a recurring SKU created with `unit: "seat"` read back as a SKU without one, and its first publish lost the unit. Pricing accepts a `per_unit` price on such a SKU and refuses the sale, because the line has no unit (pricing D-504).
+
+- **What has a unit.** A recurring or one-time SKU may name the unit it counts. It is optional: a flat price needs none. A usage SKU sells its usage type's unit, stored on the type, and a bundle has none (`BUNDLE_HAS_NO_METER`). Neither changes.
+- **Every read serves it.** The card, the list, `GET /skus/{id}/versions`, the version as of a date, the receipt of a write, the unit under review, and the in-process registry that pricing reads (`sku_for_write`, `skus_for_write`, `sku_version_as_of`) serve the stored unit of a recurring or one-time SKU. The history and the events name a changed SKU and carry no content, so neither changes.
+- **The one read that does not.** Pricing's browse contract (`CatalogSku.metering_unit`) says that a SKU with that field is metered, and it has no other flag. The catalog provider serves it for a usage SKU only, as before: a seat there would make the SKU look metered.
+- **The head and its newest version agree.** Pricing judges the head when a price is authored, and the sale reads the version in force on its date. Both are written in one transaction from one content, at a publish and at every applied change, and a version's date is never before the latest one. So the newest version holds the head's unit. A change dated in the future is the one difference a reader can see: the head has the unit at once, and the version in force has it from that date.
+- **No migration.** An earlier build dropped the unit from the content it read before it wrote that content back, so a publish stored null on the head and in the version alike, and a change that named the unit stored it on both. No published head holds a unit that its newest version lacks, so a migration would match no row. The proof is a test that reads the two rows themselves after a publish and after each kind of change, on both backends: a write that gives the head a unit and not the version, or the reverse, fails it. A draft kept the unit it was given, and now it serves it and publishes it. A published SKU that lost its unit takes it again through the change door.
+- **A published SKU without a unit takes one** through `POST /skus/{id}/changes`. The new version holds it.
+- **A published unit stays.** A change that renames or removes the unit of a published or deprecated recurring or one-time SKU is refused: a seat that becomes a pack would change what every price of the SKU means. The code is `SKU_UNIT_IMMUTABLE` on `unit`: 400 at the change door, before any catalog is asked, 400 at submit, and 409 at apply, judged on the head as it is then. One predicate, `unit_moves`, is that judgement in all three places. It is the twin of `metering_moves` (P-D-258). Sell another unit through a new SKU.
+- **A type change keeps its own rules.** It needs a SKU with no live reference (`SKU_TYPE_FROZEN`), so no price counts in the old unit. Between recurring and one-time the unit stays, and a change that also renames it is `SKU_UNIT_IMMUTABLE`. A change to a bundle or to a usage SKU drops the unit, and the request need not clear it. A draft that leaves usage drops the meter's unit in the same way.
+- **A blank unit is no unit**, on a SKU of any type, as P-D-232 says for a usage SKU. It is stored as null, and on a published SKU that has a unit it is a removal.
+- **A leftover meter.** A recurring or one-time SKU may still name a derived usage type, for example after a draft changed its type. Its row cannot store a unit beside that ref (P-D-259). Naming a unit on it is 400 `DERIVED_UNIT_MISMATCH` on `unit`, the usage type's own unit included: at a draft's create and PATCH, whichever of the type, the ref and the unit the PATCH moves, and now at the change door as well, where the unit was dropped without a word. Clear `usage_type_ref`, in the same request or before it.
+- **A pending unit.** A change or a publish submitted before this build, on a SKU whose draft held a unit, shows its reviewer a new generation once: the content now includes the unit, so the first approve is 400 `UNIT_STALE`. A pending change that an earlier build let name a second unit, or a unit beside a derived ref, is refused at apply with its code, 409, and stays pending.
+- **The tests.** `api/rest/sku_unit_tests.rs`: the reads, the rows behind them after a publish, a change and a type change, the change door, the refusals at the three places, the approvals that were pending before, the type changes, the drafts and the blank unit. On Postgres: `tests/postgres_sku_unit.rs`. With pricing: `tests/derived_meter_e2e.rs`, `a_seat_sells_per_unit_through_pricing_on_the_unit_products_serves`.
+
+**Source:** Owner, 2026-12-13. Twin of pricing D-565. Amends P-D-259. Extends P-D-258.
+
+#### P-D-287 [M] A service principal reads a derived usage declaration in another tenant through the in-process `DerivedUsageTypeReadV1` (`sku` `service_read`)
+
+**Status:** DECIDED 2026-12-17.
+
+- **The gap.** Rating evaluates each usage SKU's derived meter (`products.derived/<code>@<n>`, P-D-259), so it needs the stored declaration the meter names: its inputs, folds and formula, and its stored digest. Products served it only over REST, `GET /derived-usage-types/{code}/versions/{n}`, in the caller's own tenant (P-D-265). `UsageMeterSemanticsV1` (P-D-233) carries no inputs and no formula. A consumer acting as one platform service principal homed at the platform root had no read at all.
+- **The read.** `bss_products_sdk::derived_read::DerivedUsageTypeReadV1::declaration(ctx, tenant, &MeterId)` answers `Option<DerivedDeclarationVersion>`. It is registered in the `ClientHub` as `dyn DerivedUsageTypeReadV1`. The answer is the stored version the meter names, by its exact code and version, never another version: the meter as asked, the declaration as the SDK reads it, and the digest stored at the write (decision 3), never recomputed. `None` when the tenant holds no such code or version. The trait has a module of its own, so `derived.rs` stays the declaration and its evaluator.
+- **The gate.** A caller of `tenant` asks `sku:read` there, as every read of a derived usage type does (O-3). A platform service subject (the two types of P-D-283) of another tenant is judged once, on `sku × service_read`, with `tenant` as the decision's context tenant and its single target (`authz::access_scope_in`), under `RootOnly`. The scope must hold `tenant`, else 403. Who takes this path is one question, `authz::takes_service_read`, and the path is one gate, `infra::sku_service_read::scope`, which the reference registry's SKU-head read (P-D-283) asks too: every read of a tenant's SKUs that offers the path chooses it and refuses on it alike. Derived usage types take the SKU's reads, so the SKU's service permission covers them and no permission is added: a principal granted `sku:service_read` reads SKU heads (P-D-283) and declarations, and `derived_usage_type` keeps its one permission, `author`. Any other caller of another tenant, a user or another gear's system subject, is 403 before the PDP is asked, and so is a nil `tenant`. A nil subject or subject tenant is 401, as Pricing's reads answer it: one consumer calls both with one context.
+- **The tenant pin.** `tenant` is the store's key, beside `tenant_only()` of the decided scope (P-D-231). A SKU `resource_id` does not filter a derived row, and a grant that spans several tenants never answers another tenant's declaration. So a `sku:service_read` grant the decision point narrows to some SKUs still reads every derived declaration of the tenant, on the service path as on the own read (P-D-231): a declaration belongs to no one SKU (several SKUs' meters may name it), and it is catalog data, its inputs and formula, with no price and no customer.
+- **The refusals.**
+  - 403 on `sku` when the PDP refuses: a refused own-tenant `sku:read`, as the REST read refuses it, and a refused `sku × service_read` or a scope without `tenant`, as the reference registry's service read refuses it (P-D-283). A consumer sees one resource type for a read the PDP refused.
+  - 403 on `sku` on every read of a tenant's SKUs that takes the service path, whichever resource it reads: the shared gate answers it.
+  - 403 on `derived_usage_type` when the read is refused before the PDP is asked: a caller of another tenant that is not a platform service subject, or a nil `tenant`. It is logged (`bss_products.authz.deny`) with the caller, its tenant, the named tenant and the meter, as the PDP's refusals are logged.
+  - 401 for a nil subject or subject tenant.
+  - 503 when the PDP or the store cannot answer, on either path.
+  - A stored declaration that does not read is P-D-233's data-loss 500, its cause logged and not on the wire. A store failure and a corrupt row are logged with the named tenant and the meter. The schema's CHECK keeps every stored digest 64 lowercase hex digits.
+- **The REST door stays.** `GET /derived-usage-types/{code}/versions/{n}` names no tenant: it answers the caller's own (P-D-265) and, like every REST door under P-D-283, takes no service path. A consumer in the same binary uses the typed read.
+- **Where the grant is assigned.** As P-D-283: Products asks only `service_read` in the named tenant, and the scope must hold it. One assignment at the platform root reaches the sellers only where the decision point answers each tenant below the root; one that answers a root assignment with the root alone is refused (`a_service_read_without_the_grant_at_the_seller_is_refused`), and such a deployment assigns the role at each seller's tenant.
+- **The tests.** `infra/derived_read_tests.rs`, over the derived store's fixture it shares with `meter_semantics_tests.rs` (`test_support`):
+  - `a_caller_of_the_tenant_reads_the_stored_version_on_sku_read`.
+  - `a_service_principal_of_another_tenant_reads_on_one_sku_service_read_decision`: both subject types.
+  - `a_service_read_without_the_grant_at_the_seller_is_refused`: a root assignment, and a role that names only `read`; 403 on `sku`.
+  - `other_callers_are_refused_before_the_pdp_or_keep_sku_read`: 403 on `derived_usage_type` before the PDP, on `sku` after it, and 401 for a nil subject or subject tenant.
+  - `the_named_tenant_is_pinned`.
+  - `a_corrupt_row_is_500_and_an_unavailable_store_or_pdp_503`: the PDP unreachable for the tenant's caller and on the service path.
+  - `the_hubs_declaration_read_is_products_after_the_gears_init`.
+  - `api/rest/derived_usage_types_tests.rs` `the_stored_declaration_shape_is_pinned`: a version stores the declaration in the wire shape of `ProductsDerivedDeclaration`, and every read decodes it through that type, so the stored literal must decode and encode back unchanged. A storage model of its own, apart from the wire type, is left to a later change.
+
+**Source:** Rating, 2026-12-17 (rating's `cpt-cf-bss-rating-upreq-products-derived-declaration-read`, read as one platform service principal homed at the platform root). Extends P-D-283. Amends P-D-265 for this read. Twin of pricing D-567.

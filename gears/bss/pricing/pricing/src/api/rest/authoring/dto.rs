@@ -634,41 +634,28 @@ impl From<&crate::domain::currency::KnownCurrency> for PricingCurrency {
 pub struct PricingCurrencyTable {
     pub items: Vec<PricingCurrency>,
 }
-#[toolkit_macros::api_dto(request)]
-#[derive(Clone)]
-#[serde(deny_unknown_fields)]
-pub struct PricingSettingsPut {
-    pub default_timing: String,
-    pub default_gl: Option<String>,
-    pub default_tax_category: Option<String>,
-    pub invoice_line_templates: std::collections::BTreeMap<String, String>,
-    /// Required (D-438): the currencies a NEW book may take, a full replace; `[]` is any.
-    pub currencies: Vec<String>,
-    /// Ignored (D-519): the writer's name that `GET /settings` shows. It is accepted so that a
-    /// read's body without `version`, `updated_at` and `updated_by` stays a PUT body (D-438).
-    #[serde(default)]
-    pub updated_by_name: Option<String>,
-}
+/// The response of the temporary `GET /settings` (D-573): the tenant settings the Settings Service
+/// answers, in the shape the door had while pricing stored them.
 #[toolkit_macros::api_dto(response)]
 pub struct PricingSettingsDto {
     pub default_timing: PricingBillingTiming,
     pub default_gl: Option<String>,
     pub default_tax_category: Option<String>,
-    pub invoice_line_templates: serde_json::Value,
+    /// One template per SKU type; a type without a template is absent.
+    pub invoice_line_templates: std::collections::BTreeMap<String, String>,
     /// The currencies a new book may take; empty means any (D-438).
     pub currencies: Vec<String>,
+    /// Always 0: the settings have no common version, and no write takes one here.
     pub version: i64,
-    /// When the settings were last written; null before the first write (version 0).
+    /// Always null: the Settings Service's own record of a setting says when it was changed. Null
+    /// does not mean that nothing was changed.
     #[serde(with = "time::serde::rfc3339::option")]
     pub updated_at: Option<time::OffsetDateTime>,
-    /// Who wrote them last; null before the first write and on a row written before D-438.
+    /// Always null: the Settings Service's own record of a setting says who changed it.
     pub updated_by: Option<Uuid>,
-    /// The current name of `updated_by` (D-519): its display name, else first and last name, else
-    /// username, from Account Management under the caller's rights; "System" for a system actor.
-    /// Null when `updated_by` is null, when no name is available now, and on a write answer.
+    /// Always null, as `updated_by` is.
     pub updated_by_name: Option<String>,
 }
-
 #[toolkit_macros::api_dto(request)]
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1712,6 +1699,10 @@ pub struct PricingApprovalUnitDto {
     #[serde(with = "time::serde::rfc3339::option")]
     pub decided_at: Option<time::OffsetDateTime>,
     pub decided_note: Option<String>,
+    /// The content the review reads, as stored at submit. Each price of a prices snapshot, in
+    /// `before` and `after`, carries its `currency` and `currency_scale` (D-539), so a review
+    /// renders its money from the unit alone; `book { id, code, name, currency }` is put beside
+    /// each book id at read (D-516).
     pub snapshot: serde_json::Value,
     pub decisions: Vec<PricingDecisionDto>,
     pub impact: Option<serde_json::Value>,

@@ -189,6 +189,7 @@ async fn name_books(
     tenant: Uuid,
     units: &mut [PricingApprovalUnitDto],
 ) -> Result<BTreeMap<Uuid, entity::price_book::Model>, DoorError> {
+    fill_price_specs(tx, tenant, units).await?;
     let mut ids = BTreeSet::new();
     for unit in units.iter() {
         collect_book_ids(&unit.snapshot, &mut ids);
@@ -221,6 +222,93 @@ async fn name_books(
         attach_book_identity(&mut unit.snapshot, &books);
     }
     Ok(found)
+}
+/// The `price_id` a snapshot price or its `before` names, when it is an id.
+fn snapshot_price_id(value: &serde_json::Value) -> Option<Uuid> {
+    value
+        .get("price_id")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+}
+/// The price ids of a prices snapshot whose `before` or `after` lacks its currency spec: a unit
+/// stored before D-539. `after` is the item's price, `before` its predecessor's.
+fn prices_without_spec(snapshot: &serde_json::Value, out: &mut BTreeSet<Uuid>) {
+    let Some(prices) = snapshot.get("prices").and_then(serde_json::Value::as_array) else {
+        return;
+    };
+    let lacks =
+        |value: &serde_json::Value| value.is_object() && value.get("currency_scale").is_none();
+    for price in prices {
+        if price.get("after").is_some_and(lacks)
+            && let Some(id) = snapshot_price_id(price)
+        {
+            out.insert(id);
+        }
+        if let Some(before) = price.get("before")
+            && lacks(before)
+            && let Some(id) = snapshot_price_id(before)
+        {
+            out.insert(id);
+        }
+    }
+}
+/// Put `currency` and `currency_scale` on each snapshot price that lacks them (D-539): a unit
+/// stored before D-539 carries none, and the spec is read from the price's row, where it was
+/// stored with the money (D-531). A unit stored since carries both in its snapshot, and nothing is
+/// read. A row that is gone (a rejected draft deleted since) leaves the price as it is. The stored
+/// snapshot and its fingerprint are unchanged: this is what the review reads.
+/// # Errors
+/// Storage failures.
+async fn fill_price_specs(
+    tx: &impl DBRunner,
+    tenant: Uuid,
+    units: &mut [PricingApprovalUnitDto],
+) -> Result<(), DoorError> {
+    let mut ids = BTreeSet::new();
+    for unit in units.iter() {
+        prices_without_spec(&unit.snapshot, &mut ids);
+    }
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let id_list: Vec<Uuid> = ids.iter().copied().collect();
+    let specs: BTreeMap<Uuid, (String, i16)> =
+        price_repo::find_many(tx, &AccessScope::for_tenant(tenant), tenant, &id_list)
+            .await?
+            .into_iter()
+            .map(|m| (m.id, (m.currency, m.currency_scale)))
+            .collect();
+    let attach = |value: &mut serde_json::Value, id: Uuid| {
+        if let serde_json::Value::Object(map) = value
+            && map.get("currency_scale").is_none()
+            && let Some((currency, scale)) = specs.get(&id)
+        {
+            map.insert("currency".into(), serde_json::json!(currency));
+            map.insert("currency_scale".into(), serde_json::json!(scale));
+        }
+    };
+    for unit in units {
+        let Some(prices) = unit
+            .snapshot
+            .get_mut("prices")
+            .and_then(serde_json::Value::as_array_mut)
+        else {
+            continue;
+        };
+        for price in prices {
+            if let Some(id) = snapshot_price_id(price)
+                && let Some(after) = price.get_mut("after")
+            {
+                attach(after, id);
+            }
+            if let Some(before) = price.get_mut("before")
+                && let Some(id) = snapshot_price_id(before)
+            {
+                attach(before, id);
+            }
+        }
+    }
+    Ok(())
 }
 /// One unit's item authors and decisions, one statement each: what its receipt's flag and, for a
 /// plan revision, its progress are built from.
@@ -323,7 +411,7 @@ async fn decided(
         generation: unit.generation,
         actors,
     };
-    events::enqueue(outbox, tx, &event, now).await?;
+    events::enqueue(outbox, tx, &event, events::APPROVAL_UNIT_SUBJECT_TYPE, now).await?;
     Ok(())
 }
 /// The domain event of an applied unit, by its kind, in the apply transaction. A plan revision
@@ -375,7 +463,7 @@ async fn plan_revision_published(
         unit_id: unit.id,
         actor_ref: cmd.ctx.subject_id(),
     };
-    events::enqueue(outbox, tx, &event, now).await?;
+    events::enqueue(outbox, tx, &event, events::PLAN_SUBJECT_TYPE, now).await?;
     // @cpt-end:cpt-cf-bss-pricing-algo-plans-revision-apply:p1:inst-plans-revision-apply-3
     Ok(())
 }
@@ -436,7 +524,7 @@ async fn prices_published(
         prices,
         actor_ref: cmd.ctx.subject_id(),
     };
-    events::enqueue(outbox, tx, &event, now).await?;
+    events::enqueue(outbox, tx, &event, events::PRICE_BOOK_SUBJECT_TYPE, now).await?;
     Ok(())
 }
 
@@ -1012,6 +1100,9 @@ pub struct UnitListRequest {
     pub impact: bool,
     pub approve_scope: AccessScope,
     pub submit_scope: AccessScope,
+    /// The database the page is read from: it spells the inbox's snapshot search
+    /// ([`approval_repo::UnitListFilter::text`]).
+    pub backend: sea_orm::DbBackend,
 }
 /// `GET /approval-units`: one page in submission order (D-458), oldest or newest first (D-470),
 /// each unit with every generation's decisions, whether the caller `ctx` may approve it (D-471)
@@ -1031,12 +1122,19 @@ pub async fn read_unit_page(
     request: &UnitListRequest,
 ) -> Result<PricingApprovalUnitList, DoorError> {
     let (tenant, reader) = (ctx.subject_tenant_id(), ctx.subject_id());
-    let page = approval_repo::page_units(tx, scope, tenant, &request.filter, &request.page)
-        .await
-        .map_err(|e| match e {
-            approval_repo::UnitListError::Query(e) => DoorError::Api(e.into()),
-            approval_repo::UnitListError::Repo(e) => DoorError::Repo(e),
-        })?;
+    let page = approval_repo::page_units(
+        tx,
+        request.backend,
+        scope,
+        tenant,
+        &request.filter,
+        &request.page,
+    )
+    .await
+    .map_err(|e| match e {
+        approval_repo::UnitListError::Query(e) => DoorError::Api(e.into()),
+        approval_repo::UnitListError::Repo(e) => DoorError::Repo(e),
+    })?;
     let ids: Vec<Uuid> = page.items.iter().map(|u| u.id).collect();
     // The items are read whatever the impact: whether the reader may approve judges their
     // authors (D-471). Without the impact, their authors alone are read (the phase 9 review's
@@ -1112,6 +1210,7 @@ pub async fn read_unit_page(
 /// a corrupt row (500), as on every unit door.
 pub async fn count_units(
     tx: &impl DBRunner,
+    backend: sea_orm::DbBackend,
     scope: &AccessScope,
     tenant: Uuid,
     filter: &approval_repo::UnitListFilter,
@@ -1119,7 +1218,7 @@ pub async fn count_units(
     let mut by_state = PricingApprovalUnitStateCounts::default();
     let mut by_kind = PricingApprovalUnitKindCounts::default();
     let mut total = 0_u64;
-    for row in approval_repo::count_units(tx, scope, tenant, filter).await? {
+    for row in approval_repo::count_units(tx, backend, scope, tenant, filter).await? {
         *match row.state {
             UnitState::Pending => &mut by_state.pending,
             UnitState::Approved => &mut by_state.approved,

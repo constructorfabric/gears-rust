@@ -13,29 +13,43 @@ use uuid::Uuid;
 
 use super::{CreateDeclaration, DeclarationAdmin, FieldClass, classify_field, etag_of};
 use crate::audit::AuditOperation;
+use crate::domain::activation::testing::one;
 use crate::domain::declaration::{
     Declaration, DeclarationDraft, DeclarationRepository, DeclarationStatus,
 };
 use crate::domain::error::DomainError;
+use crate::domain::ports::SecretManager as _;
+use crate::domain::ports::StepUpOperation;
 use crate::domain::stepup::{StepUpRefusal, StepUpVerifier, USER_SUBJECT_TYPE};
 use crate::domain::value::ValueRepository;
 use crate::domain::writes::WriteActor;
+use crate::infra::storage::activation_repo::ActivationRepo;
 use crate::infra::storage::category_repo::CategoryRepo;
 use crate::infra::storage::declaration_repo::DeclarationRepo;
+use crate::infra::storage::pending_secret_repo::PendingSecretRepo;
 use crate::infra::storage::value_repo::ValueRepo;
 use crate::infra::type_validator::GtsTypeValidator;
 use crate::test_support::{
-    BOOL, FixedStepUp, RecordingAudit, RecordingRegistrar, ResolutionHarness, SECRET, TEXT,
-    resolution_catalogue,
+    BOOL, DECLARED_SETTING, FixedStepUp, MODULE_TYPE, RecordingAudit, RecordingRegistrar,
+    RecordingSecrets, RecordingWriteMetrics, ResolutionHarness, SECRET, TEXT, resolution_catalogue,
 };
 
-type Admin = DeclarationAdmin<DeclarationRepo, CategoryRepo, ValueRepo, Arc<RecordingAudit>>;
+type Admin = DeclarationAdmin<
+    DeclarationRepo,
+    CategoryRepo,
+    ValueRepo,
+    Arc<RecordingAudit>,
+    PendingSecretRepo,
+    ActivationRepo,
+>;
 
 struct Harness {
     base: ResolutionHarness,
     admin: Admin,
     audit: Arc<RecordingAudit>,
     registrar: Arc<RecordingRegistrar>,
+    secrets: Arc<RecordingSecrets>,
+    metrics: Arc<RecordingWriteMetrics>,
 }
 
 impl Harness {
@@ -52,24 +66,74 @@ impl Harness {
     }
 
     async fn with_step_up(step_up: Arc<dyn StepUpVerifier>) -> Self {
+        Self::with_validator(
+            step_up,
+            Arc::new(GtsTypeValidator::new(resolution_catalogue())),
+        )
+        .await
+    }
+
+    async fn with_validator(
+        step_up: Arc<dyn StepUpVerifier>,
+        validator: Arc<dyn crate::domain::validation::TypeValidator>,
+    ) -> Self {
+        Self::build(step_up, validator, None).await
+    }
+
+    /// A verified harness whose requests end through the cache broadcast hook.
+    async fn hooked(
+        gateway: &Arc<crate::domain::coherence::testing::RecordingGateway>,
+    ) -> (
+        Self,
+        Arc<crate::domain::coherence::testing::CountingMetrics>,
+    ) {
+        let (hook, metrics) = crate::domain::coherence::testing::publisher(gateway);
+        (
+            Self::build(
+                Arc::new(FixedStepUp::verified()),
+                Arc::new(GtsTypeValidator::new(resolution_catalogue())),
+                Some(hook),
+            )
+            .await,
+            metrics,
+        )
+    }
+
+    async fn build(
+        step_up: Arc<dyn StepUpVerifier>,
+        validator: Arc<dyn crate::domain::validation::TypeValidator>,
+        hook: Option<Arc<crate::domain::coherence::CoherencePublisher>>,
+    ) -> Self {
         let base = ResolutionHarness::new().await;
         let audit = Arc::new(RecordingAudit::default());
         let registrar = Arc::new(RecordingRegistrar::default());
+        let secrets = Arc::new(RecordingSecrets::default());
+        let metrics = Arc::new(RecordingWriteMetrics::default());
         let admin = DeclarationAdmin::new(
             DeclarationRepo,
             CategoryRepo,
             ValueRepo,
-            Arc::new(GtsTypeValidator::new(resolution_catalogue())),
+            validator,
             Arc::clone(&registrar) as Arc<dyn crate::domain::contribution::SettingTypeRegistrar>,
             step_up,
             Arc::clone(&audit),
             Arc::clone(&base.cache),
+            PendingSecretRepo,
+            Arc::clone(&secrets) as Arc<dyn crate::domain::ports::SecretManager>,
+            Arc::clone(&metrics) as Arc<dyn crate::domain::ports::WriteMetrics>,
+            ActivationRepo,
         );
+        let admin = match hook {
+            Some(hook) => admin.with_coherence(hook),
+            None => admin,
+        };
         Self {
             base,
             admin,
             audit,
             registrar,
+            secrets,
+            metrics,
         }
     }
 
@@ -127,6 +191,44 @@ impl Harness {
         self.admin
             .retire(&conn, &AccessScope::allow_all(), id, if_match, actor)
             .await
+    }
+
+    async fn purge(
+        &self,
+        id: Uuid,
+        if_match: Option<&str>,
+        actor: &WriteActor,
+    ) -> Result<super::PurgedDeclaration, DomainError> {
+        let conn = self.base.db.conn().expect("connection");
+        self.admin
+            .purge(&conn, &AccessScope::allow_all(), id, if_match, actor)
+            .await
+    }
+
+    /// An admin-authored declaration, retired; answers its id and current tag.
+    async fn retired(&self, name: &str) -> (Uuid, String) {
+        let created = self
+            .create(self.request(name), &admin_actor())
+            .await
+            .expect("created");
+        let id = created.declaration.id;
+        let tag = etag_of(&created.declaration);
+        self.retire(id, Some(tag.as_str()), &admin_actor())
+            .await
+            .expect("retired");
+        let tag = etag_of(&self.load(id).await);
+        (id, tag.as_str().to_owned())
+    }
+
+    /// How many declarations the setting has had, whatever their status.
+    async fn versions_of(&self, key: &str) -> usize {
+        let conn = self.base.db.conn().expect("connection");
+        let prefix = key.strip_suffix("1~").expect("a v1 key");
+        DeclarationRepo
+            .find_by_key_prefix(&conn, &AccessScope::allow_all(), prefix)
+            .await
+            .expect("lookup")
+            .len()
     }
 
     async fn load(&self, id: Uuid) -> Declaration {
@@ -1327,6 +1429,211 @@ async fn a_secret_placeholder_must_be_an_instance_of_the_type_as_well_as_empty()
         .expect("the empty string is both empty and a string");
 }
 
+// ── A value type that is not one ─────────────────────────────────────────────
+
+fn assert_not_a_value_type(err: DomainError, what: &str) {
+    match err {
+        DomainError::Validation { field, code, .. } => {
+            assert_eq!(field, "value_type_id", "{what}");
+            assert_eq!(code, crate::field::NOT_A_VALUE_TYPE, "{what}");
+        }
+        other => panic!("{what}: expected the value-type refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_value_type_id_that_is_no_type_id_is_refused_as_an_unknown_type() {
+    // Over the registry's own test client, which refuses such an id as an
+    // invalid argument: the create answers for the declaration's mistake,
+    // not as if the registry were down.
+    let h = Harness::with_validator(
+        Arc::new(FixedStepUp::verified()),
+        Arc::new(GtsTypeValidator::new(crate::test_support::registry_client())),
+    )
+    .await;
+    for id in crate::test_support::NOT_TYPE_IDS {
+        let mut request = h.request("retry_policy");
+        request.value_type_id = id.to_owned();
+        match h.create(request, &admin_actor()).await {
+            Err(DomainError::Validation { field, code, .. }) => {
+                assert_eq!(field, "value_type_id", "{id}");
+                assert_eq!(code, crate::field::VALUE_TYPE_UNKNOWN, "{id}");
+            }
+            other => panic!("{id}: expected the refusal, got {other:?}"),
+        }
+    }
+    assert!(h.registrar.registered.lock().expect("lock").is_empty());
+    assert!(h.audit.records().is_empty(), "nothing audited");
+}
+
+#[tokio::test]
+async fn a_value_type_whose_schema_does_not_build_is_refused_before_its_default_is_validated() {
+    use crate::test_support::{REFERRING_TYPE, referring_type_schema};
+    let h = Harness::with_validator(
+        Arc::new(FixedStepUp::verified()),
+        Arc::new(GtsTypeValidator::new(
+            resolution_catalogue().with_type(REFERRING_TYPE, referring_type_schema()),
+        )),
+    )
+    .await;
+    let mut request = h.request("retry_policy");
+    request.value_type_id = REFERRING_TYPE.to_owned();
+    request.default_value = json!({ "inner": 3 });
+    match h.create(request, &admin_actor()).await {
+        Err(DomainError::Validation { field, code, .. }) => {
+            assert_eq!(field, "value_type_id");
+            assert_eq!(code, crate::field::VALUE_TYPE_UNSUPPORTED);
+        }
+        other => panic!("expected the refusal, got {other:?}"),
+    }
+    assert!(h.registrar.registered.lock().expect("lock").is_empty());
+    assert!(h.audit.records().is_empty(), "nothing audited");
+}
+
+/// The ids the registry knows that are not value types, each with a
+/// default the type itself would not turn away.
+fn requests_naming_no_value_type(
+    h: &Harness,
+    name: &str,
+) -> Vec<(&'static str, CreateDeclaration)> {
+    let mut declared = h.request(name);
+    declared.value_type_id = DECLARED_SETTING.to_owned();
+    declared.default_value = json!(true);
+    let mut base = h.request(name);
+    base.value_type_id = settings_service_sdk::gts::SETTING_TYPE_BASE.to_owned();
+    base.default_value = json!({ "payload": true });
+    vec![
+        ("a declared setting", declared),
+        ("the abstract base", base),
+    ]
+}
+
+/// An admin-authored row whose value type is the abstract base, written
+/// straight to the store: what a create admitted before the check existed.
+async fn stored_with_the_base_as_its_type(h: &Harness, name: &str) -> Uuid {
+    let key = SettingKey::compose("acme", "network", name).expect("admin key");
+    let conn = h.base.db.conn().expect("connection");
+    DeclarationRepo
+        .insert(
+            &conn,
+            &AccessScope::allow_all(),
+            DeclarationDraft {
+                key: key.to_string(),
+                leaf_slug: name.to_owned(),
+                value_type_id: settings_service_sdk::gts::SETTING_TYPE_BASE.to_owned(),
+                category_id: h.base.category_id(),
+                default_value: json!({ "payload": true }),
+                scope_class: "cascading".to_owned(),
+                mode: "standard".to_owned(),
+                requires_step_up: true,
+                anonymous_exposable: false,
+                domain_affinity: None,
+                has_secret_trait: false,
+                data_classification: "public".to_owned(),
+                source: "admin_authored".to_owned(),
+                owner_module: None,
+                licence_feature: None,
+                display_name: None,
+                description: Some("a demo setting".to_owned()),
+                created_by: "admin".to_owned(),
+            },
+        )
+        .await
+        .expect("stored")
+        .id
+}
+
+#[tokio::test]
+async fn a_create_naming_a_setting_or_the_abstract_base_as_its_value_type_is_refused() {
+    let h = Harness::verified().await;
+    for (what, request) in requests_naming_no_value_type(&h, "retry_policy") {
+        let err = h.create(request, &admin_actor()).await.expect_err(what);
+        assert_not_a_value_type(err, what);
+    }
+    assert_eq!(
+        h.versions_of(
+            "gts.cf.core.settings.setting_type.v1~acme.settings.network.retry_policy.v1~"
+        )
+        .await,
+        0,
+        "no row"
+    );
+    assert!(
+        h.registrar.registered.lock().expect("lock").is_empty(),
+        "no setting type registered"
+    );
+    assert!(h.audit.records().is_empty(), "nothing audited");
+}
+
+#[tokio::test]
+async fn a_create_with_a_modules_own_value_type_is_accepted() {
+    let h = Harness::verified().await;
+    let mut request = h.request("retry_limit");
+    request.value_type_id = MODULE_TYPE.to_owned();
+    request.default_value = json!(3);
+    let created = h.create(request, &admin_actor()).await.expect("created");
+    assert_eq!(created.declaration.value_type_id, MODULE_TYPE);
+    assert_eq!(created.declaration.status, DeclarationStatus::Active);
+}
+
+#[tokio::test]
+async fn a_revive_of_a_row_stored_with_a_non_value_type_is_refused_and_the_row_stays_retired() {
+    // The request repeats the stored type, so nothing a revive may not change
+    // is changed: the refusal is the type's own.
+    let h = Harness::verified().await;
+    let id = stored_with_the_base_as_its_type(&h, "retry_policy").await;
+    h.base.retire(id).await;
+
+    let (_, request) = requests_naming_no_value_type(&h, "retry_policy").remove(1);
+    let err = h
+        .create(request.clone(), &admin_actor())
+        .await
+        .expect_err("revive");
+    assert_not_a_value_type(err, "revive");
+    assert_eq!(h.load(id).await.status, DeclarationStatus::Retired);
+    assert!(h.registrar.registered.lock().expect("lock").is_empty());
+    assert!(h.audit.records().is_empty(), "nothing audited");
+
+    // The revival report runs the create's checks and answers the same.
+    let conn = h.base.db.conn().expect("connection");
+    let scope = AccessScope::allow_all();
+    let plan = h
+        .admin
+        .plan_revival(&conn, &scope, &request, &OpenGate)
+        .await
+        .expect("a retired declaration sits at the key");
+    let err = h
+        .admin
+        .revival_report(&conn, &scope, plan, &request, 10, || async {
+            Ok(super::Walk {
+                tenants: Vec::new(),
+                truncated: false,
+            })
+        })
+        .await
+        .expect_err("report");
+    assert_not_a_value_type(err, "revival report");
+}
+
+#[tokio::test]
+async fn an_evolution_to_a_non_value_type_is_refused_and_the_active_major_is_untouched() {
+    let h = Harness::verified().await;
+    let v1 = h
+        .create(h.request("retry_policy"), &admin_actor())
+        .await
+        .expect("created")
+        .declaration;
+    let audited = h.audit.records().len();
+
+    for (what, request) in requests_naming_no_value_type(&h, "retry_policy") {
+        let err = h.create(request, &admin_actor()).await.expect_err(what);
+        assert_not_a_value_type(err, what);
+    }
+    assert_eq!(h.load(v1.id).await.status, DeclarationStatus::Active);
+    assert_eq!(h.versions_of(&v1.key).await, 1, "no successor");
+    assert_eq!(h.audit.records().len(), audited, "nothing audited");
+}
+
 // ── Evolve by re-declaring ───────────────────────────────────────────────────
 
 impl Harness {
@@ -1525,7 +1832,11 @@ async fn evolution_needs_step_up_and_may_not_cross_the_secret_boundary() {
         DeclarationStatus::Active,
         "nothing moved"
     );
-    assert!(h.by_key(&v1.key.replace(".v1~", ".v2~")).await.is_none());
+    assert!(
+        h.by_key(&v1.key.replace(".retry_policy.v1~", ".retry_policy.v2~"))
+            .await
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -1632,6 +1943,91 @@ fn a_display_name_of_the_wrong_shape_or_length_is_a_validation_error_naming_it()
         let err = classify_field("display_name", &value, &declaration).expect_err("refused");
         assert!(names_display_name(&err), "{value}: {err:?}");
     }
+}
+
+/// Whether a refusal is the validation error a too-long description gets.
+fn is_description_length(err: &DomainError) -> bool {
+    matches!(
+        err,
+        DomainError::Validation { field, code, .. }
+            if field == "description" && *code == crate::field::DECLARATION_DESCRIPTION_LENGTH
+    )
+}
+
+#[test]
+fn a_description_is_bounded_in_characters_not_bytes() {
+    // The column is `varchar(4096)`, which Postgres counts in characters:
+    // 4096 `ё` are 8192 bytes and fit, 4097 characters of anything do not.
+    use super::check_description;
+    for fits in [String::new(), "x".repeat(4096), "\u{451}".repeat(4096)] {
+        assert!(
+            check_description(&fits).is_ok(),
+            "{} chars",
+            fits.chars().count()
+        );
+    }
+    for too_long in ["x".repeat(4097), "\u{451}".repeat(4097)] {
+        let err = check_description(&too_long).expect_err("refused");
+        assert!(is_description_length(&err), "{err:?}");
+    }
+}
+
+#[test]
+fn a_description_edit_is_bounded_and_null_clears_it() {
+    let declaration = classified_declaration();
+    for value in [
+        json!(null),
+        json!(""),
+        json!("x".repeat(4096)),
+        json!("\u{451}".repeat(4096)),
+    ] {
+        assert_eq!(
+            classify_field("description", &value, &declaration).expect("classified"),
+            FieldClass::Immediate
+        );
+    }
+    for value in [json!("x".repeat(4097)), json!("\u{451}".repeat(4097))] {
+        let err = classify_field("description", &value, &declaration).expect_err("refused");
+        assert!(is_description_length(&err), "{err:?}");
+    }
+    let err = classify_field("description", &json!(7), &declaration).expect_err("refused");
+    assert!(
+        matches!(&err, DomainError::Validation { field, code, .. }
+            if field == "description" && *code == crate::field::VALIDATION),
+        "a wrong shape keeps its own code: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_create_refuses_an_over_long_description_and_stores_one_at_the_bound() {
+    // Refused in the domain, on either backend, before any row is written: the
+    // caller gets a validation error naming the field, not a storage failure.
+    let h = Harness::new().await;
+
+    let mut request = h.request("too_long");
+    request.description = Some("x".repeat(4097));
+    let err = h
+        .create(request, &admin_actor())
+        .await
+        .expect_err("refused");
+    assert!(is_description_length(&err), "{err:?}");
+
+    let mut request = h.request("at_the_bound");
+    request.description = Some("\u{451}".repeat(4096));
+    let created = h.create(request, &admin_actor()).await.expect("created");
+    assert_eq!(
+        created
+            .declaration
+            .description
+            .as_deref()
+            .map(|d| d.chars().count()),
+        Some(4096)
+    );
+
+    let mut request = h.request("absent");
+    request.description = None;
+    let created = h.create(request, &admin_actor()).await.expect("created");
+    assert_eq!(created.declaration.description, None);
 }
 
 #[tokio::test]
@@ -1957,6 +2353,13 @@ struct FailsOnOneValue {
 
 #[async_trait::async_trait]
 impl crate::domain::validation::TypeValidator for FailsOnOneValue {
+    async fn ensure_value_type(
+        &self,
+        value_type_id: &str,
+    ) -> Result<Result<(), crate::domain::validation::ValueTypeRefusal>, DomainError> {
+        self.inner.ensure_value_type(value_type_id).await
+    }
+
     async fn validate_value(
         &self,
         value_type_id: &str,
@@ -2009,6 +2412,10 @@ async fn a_validator_that_goes_down_at_the_row_re_validation_fails_the_report_un
         Arc::new(FixedStepUp::verified()),
         Arc::clone(&h.audit),
         Arc::clone(&h.base.cache),
+        PendingSecretRepo,
+        Arc::clone(&h.secrets) as Arc<dyn crate::domain::ports::SecretManager>,
+        Arc::clone(&h.metrics) as Arc<dyn crate::domain::ports::WriteMetrics>,
+        ActivationRepo,
     );
     let conn = h.base.db.conn().expect("connection");
     let scope = AccessScope::allow_all();
@@ -2091,13 +2498,13 @@ async fn a_refusing_read_gate_answers_nothing_to_revive_like_an_absent_declarati
         .plan_revival(&conn, &scope, &h.request("never_declared"), &OpenGate)
         .await
         .expect_err("absent");
-    assert_eq!(format!("{refused:?}"), format!("{absent:?}"));
-    assert!(matches!(
+    assert_eq!(refused, absent);
+    assert_eq!(
         refused,
         DomainError::NotFound {
             resource: super::NOTHING_TO_REVIVE
         }
-    ));
+    );
     assert!(
         h.admin
             .plan_revival(&conn, &scope, &h.request("retry_policy"), &OpenGate)
@@ -2137,6 +2544,13 @@ struct CountingValidator {
 
 #[async_trait::async_trait]
 impl crate::domain::validation::TypeValidator for CountingValidator {
+    async fn ensure_value_type(
+        &self,
+        value_type_id: &str,
+    ) -> Result<Result<(), crate::domain::validation::ValueTypeRefusal>, DomainError> {
+        self.inner.ensure_value_type(value_type_id).await
+    }
+
     async fn validate_value(
         &self,
         value_type_id: &str,
@@ -2199,6 +2613,10 @@ async fn rows_holding_the_same_value_are_judged_once_and_each_gets_its_own_verdi
         Arc::new(FixedStepUp::verified()),
         Arc::clone(&h.audit),
         Arc::clone(&h.base.cache),
+        PendingSecretRepo,
+        Arc::clone(&h.secrets) as Arc<dyn crate::domain::ports::SecretManager>,
+        Arc::clone(&h.metrics) as Arc<dyn crate::domain::ports::WriteMetrics>,
+        ActivationRepo,
     );
     let conn = h.base.db.conn().expect("connection");
     let scope = AccessScope::allow_all();
@@ -2301,6 +2719,18 @@ impl ValueRepository for BatchRecordingValues {
             .await
     }
 
+    async fn find_many_in_tenants<C: toolkit_db::secure::DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        declaration_ids: &[Uuid],
+        tenant_ids: &[Uuid],
+    ) -> Result<Vec<crate::domain::value::StoredValue>, DomainError> {
+        ValueRepo
+            .find_many_in_tenants(conn, scope, declaration_ids, tenant_ids)
+            .await
+    }
+
     async fn count_in_tenants<C: toolkit_db::secure::DBRunner>(
         &self,
         conn: &C,
@@ -2390,6 +2820,15 @@ impl ValueRepository for BatchRecordingValues {
         ValueRepo.count_flagged(conn, scope, source).await
     }
 
+    async fn count_by_scope_kind<C: toolkit_db::secure::DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        root: Uuid,
+    ) -> Result<std::collections::HashMap<(String, &'static str), u64>, DomainError> {
+        ValueRepo.count_by_scope_kind(conn, scope, root).await
+    }
+
     async fn list_review<C: toolkit_db::secure::DBRunner>(
         &self,
         conn: &C,
@@ -2415,10 +2854,20 @@ impl ValueRepository for BatchRecordingValues {
         value: Option<Value>,
         secret_ref: Option<String>,
         set_by: &str,
+        set_by_tenant: Option<Uuid>,
         expected: time::OffsetDateTime,
     ) -> Result<crate::domain::value::StoredValue, DomainError> {
         ValueRepo
-            .update(conn, scope, id, value, secret_ref, set_by, expected)
+            .update(
+                conn,
+                scope,
+                id,
+                value,
+                secret_ref,
+                set_by,
+                set_by_tenant,
+                expected,
+            )
             .await
     }
 
@@ -2432,6 +2881,25 @@ impl ValueRepository for BatchRecordingValues {
     ) -> Result<(), DomainError> {
         ValueRepo
             .delete(conn, scope, declaration_id, tenant_id, expected)
+            .await
+    }
+
+    async fn secret_refs<C: toolkit_db::secure::DBRunner>(
+        &self,
+        conn: &C,
+        declaration_id: Uuid,
+    ) -> Result<Vec<(Uuid, String)>, DomainError> {
+        ValueRepo.secret_refs(conn, declaration_id).await
+    }
+
+    async fn references_held_by_others<C: toolkit_db::secure::DBRunner>(
+        &self,
+        conn: &C,
+        declaration_id: Uuid,
+        refs: &[String],
+    ) -> Result<std::collections::HashSet<String>, DomainError> {
+        ValueRepo
+            .references_held_by_others(conn, declaration_id, refs)
             .await
     }
 }
@@ -2453,6 +2921,10 @@ async fn report_over(
         Arc::new(FixedStepUp::verified()),
         Arc::clone(&h.audit),
         Arc::clone(&h.base.cache),
+        PendingSecretRepo,
+        Arc::clone(&h.secrets) as Arc<dyn crate::domain::ports::SecretManager>,
+        Arc::clone(&h.metrics) as Arc<dyn crate::domain::ports::WriteMetrics>,
+        ActivationRepo,
     );
     let conn = h.base.db.conn().expect("connection");
     let scope = AccessScope::allow_all();
@@ -2559,4 +3031,1489 @@ async fn the_listing_stops_after_the_first_tenant_batch_that_fills_the_limit() {
     assert!(report.rows.is_empty());
     assert_eq!(report.total, 6);
     assert!(batches.is_empty());
+}
+// ── Purge ────────────────────────────────────────────────────────────────────
+
+fn conflict_detail(err: DomainError) -> String {
+    match err {
+        DomainError::Conflict { detail } => detail,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_purge_refuses_an_active_and_a_contributed_declaration_and_wants_a_current_tag() {
+    let h = Harness::verified().await;
+
+    // Active: refused as not retired, and still there.
+    let created = h
+        .create(h.request("live"), &admin_actor())
+        .await
+        .expect("created");
+    let live = created.declaration.id;
+    let tag = etag_of(&created.declaration);
+    let err = h
+        .purge(live, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect_err("active");
+    assert!(
+        conflict_detail(err).starts_with(super::conflict::NOT_RETIRED),
+        "the status refusal"
+    );
+    assert_eq!(h.load(live).await.status, DeclarationStatus::Active);
+
+    // Contributed, active or retired: the kind is judged before the status.
+    let contributed = h
+        .base
+        .declare(
+            "owned",
+            crate::domain::resolution::scope_class::CASCADING,
+            json!(true),
+        )
+        .await;
+    let tag = etag_of(&h.load(contributed).await);
+    let err = h
+        .purge(contributed, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect_err("contributed");
+    assert!(conflict_detail(err).starts_with(super::conflict::CONTRIBUTED_IMMUTABLE));
+    h.base.retire(contributed).await;
+    let tag = etag_of(&h.load(contributed).await);
+    let err = h
+        .purge(contributed, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect_err("contributed, retired");
+    assert!(conflict_detail(err).starts_with(super::conflict::CONTRIBUTED_IMMUTABLE));
+
+    // Retired: the tag is required, and a stale one is refused.
+    let (id, tag) = h.retired("gone").await;
+    let err = h.purge(id, None, &admin_actor()).await.expect_err("no tag");
+    assert!(
+        matches!(err, DomainError::PreconditionRequired { .. }),
+        "{err:?}"
+    );
+    let err = h
+        .purge(id, Some("\"stale\""), &admin_actor())
+        .await
+        .expect_err("stale tag");
+    assert!(
+        matches!(err, DomainError::PreconditionFailed { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        h.load(id).await.status,
+        DeclarationStatus::Retired,
+        "nothing was removed"
+    );
+
+    // And a current one purges.
+    h.purge(id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("purged");
+}
+
+#[tokio::test]
+async fn a_purge_collects_every_reference_held_at_any_scope_and_subject_and_records_a_remove() {
+    let h = Harness::verified().await;
+    let (id, tag) = h.retired("tokens").await;
+    let key = h.load(id).await.key;
+    let t = &h.base.tree;
+    h.base.set(id, t.root, json!(true)).await;
+    h.base.set_secret(id, t.a, "value-a").await;
+    h.base.set_secret(id, t.b, "value-b").await;
+    h.base.set_subject_secret(id, t.c, "value-subject").await;
+    h.base.stage_secret(id, t.s, "staged-s").await;
+    // The same entry named twice is released once.
+    h.base.stage_secret(id, t.a, "value-a").await;
+
+    let purged = h
+        .purge(id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("purged");
+
+    assert_eq!(purged.key, key);
+    let mut refs: Vec<_> = purged
+        .secrets
+        .iter()
+        .map(|e| (e.tenant, e.secret_ref.as_str()))
+        .collect();
+    refs.sort();
+    let mut expected = vec![
+        (t.a, "value-a"),
+        (t.b, "value-b"),
+        (t.c, "value-subject"),
+        (t.s, "staged-s"),
+    ];
+    expected.sort();
+    assert_eq!(refs, expected);
+    let conn = h.base.db.conn().expect("connection");
+    assert!(
+        ValueRepo
+            .find_all(&conn, &AccessScope::allow_all(), id)
+            .await
+            .expect("rows")
+            .is_empty()
+    );
+    let records = h.audit.records();
+    let last = records.last().expect("a record");
+    assert_eq!(last.operation, AuditOperation::Remove);
+    assert!(last.pre_image.is_some() && last.post_image.is_none());
+    assert_eq!(last.declaration_key, key);
+}
+
+#[tokio::test]
+async fn a_purge_deletes_the_subscriptions_and_states_of_its_key_and_only_of_its_key() {
+    use crate::domain::activation::ActivationRepository as _;
+    use crate::domain::activation::publisher::{StateRow, StateWrite};
+
+    let h = Harness::verified().await;
+    let (id, tag) = h.retired("tokens").await;
+    let key = h.load(id).await.key;
+    let other = "other.key";
+    let conn = h.base.db.conn().expect("connection");
+    let tenants = [h.base.tree.root, h.base.tree.a];
+    // Two subscribers at two tenants hold the purged key, one the other key; a
+    // state is written for each.
+    for key_name in [key.as_str(), other] {
+        for subscriber in ["alpha", "beta"] {
+            for tenant in tenants {
+                let tenant = tenant.to_string();
+                let subscription = ActivationRepo
+                    .register(&conn, &one(subscriber, key_name, &tenant), None)
+                    .await
+                    .expect("registered");
+                ActivationRepo
+                    .write_states(
+                        &conn,
+                        &StateWrite {
+                            key: key_name.to_owned(),
+                            change_ref: Uuid::new_v4(),
+                            rows: vec![StateRow {
+                                subscription_id: subscription.id,
+                                tenant,
+                                expected_value: "true".to_owned(),
+                            }],
+                            superseded: Vec::new(),
+                        },
+                    )
+                    .await
+                    .expect("state written");
+            }
+        }
+    }
+    assert_eq!(
+        ActivationRepo
+            .of_key(&conn, &key)
+            .await
+            .expect("read")
+            .len(),
+        4
+    );
+
+    h.purge(id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("purged");
+
+    assert!(
+        ActivationRepo
+            .of_key(&conn, &key)
+            .await
+            .expect("read")
+            .is_empty()
+    );
+    for subscriber in ["alpha", "beta"] {
+        for tenant in tenants {
+            let tenant = tenant.to_string();
+            assert!(
+                ActivationRepo
+                    .state(&conn, &one(subscriber, key.as_str(), &tenant))
+                    .await
+                    .expect("state")
+                    .is_none()
+            );
+            assert!(
+                ActivationRepo
+                    .state(&conn, &one(subscriber, other, &tenant))
+                    .await
+                    .expect("state")
+                    .is_some()
+            );
+        }
+    }
+    assert_eq!(
+        ActivationRepo
+            .of_key(&conn, other)
+            .await
+            .expect("read")
+            .len(),
+        4
+    );
+}
+
+#[tokio::test]
+async fn every_declaration_action_counts_its_step_up_under_its_own_operation() {
+    let h = Harness::verified().await;
+
+    // update: loosening a gate needs step-up.
+    let created = h
+        .create(h.request("tuned"), &admin_actor())
+        .await
+        .expect("created");
+    let tag = etag_of(&created.declaration);
+    h.update(
+        created.declaration.id,
+        Some(tag.as_str()),
+        json!({"requires_step_up": false}),
+        &admin_actor(),
+    )
+    .await
+    .expect("updated");
+
+    // evolve: a changed default on the active declaration.
+    let mut evolved = h.request("tuned");
+    evolved.default_value = json!(true);
+    let evolved = h.create(evolved, &admin_actor()).await.expect("evolved");
+    assert!(evolved.evolved);
+
+    // retire, reactivate, purge on another one.
+    let (id, _) = h.retired("cycled").await;
+    let revived = h
+        .create(h.request("cycled"), &admin_actor())
+        .await
+        .expect("revived");
+    assert!(revived.reactivated);
+    let tag = etag_of(&revived.declaration);
+    h.retire(id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("retired again");
+    let tag = etag_of(&h.load(id).await);
+    h.purge(id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("purged");
+
+    assert_eq!(
+        h.metrics.step_ups_of(StepUpOperation::Update),
+        vec!["verified"]
+    );
+    assert_eq!(
+        h.metrics.step_ups_of(StepUpOperation::Evolve),
+        vec!["verified"]
+    );
+    assert_eq!(
+        h.metrics.step_ups_of(StepUpOperation::Reactivate),
+        vec!["verified"]
+    );
+    assert_eq!(
+        h.metrics.step_ups_of(StepUpOperation::Retire),
+        vec!["verified"; 2]
+    );
+    assert_eq!(
+        h.metrics.step_ups_of(StepUpOperation::Purge),
+        vec!["verified"]
+    );
+}
+
+#[tokio::test]
+async fn a_refused_step_up_is_counted_by_its_code_and_a_service_principal_as_its_own_result() {
+    let h = Harness::with_step_up(Arc::new(FixedStepUp::refusing(StepUpRefusal::Stale))).await;
+    // Judged before anything is read: no row at this id, still the challenge.
+    let err = h
+        .purge(Uuid::new_v4(), Some("\"any\""), &admin_actor())
+        .await
+        .expect_err("challenge");
+    assert!(matches!(err, DomainError::StepUpRequired { .. }), "{err:?}");
+    assert_eq!(h.metrics.step_ups_of(StepUpOperation::Purge), vec!["stale"]);
+
+    let err = h
+        .purge(Uuid::new_v4(), Some("\"any\""), &service_actor())
+        .await
+        .expect_err("machine");
+    assert!(matches!(err, DomainError::Unauthorized { .. }), "{err:?}");
+    assert_eq!(
+        h.metrics.step_ups_of(StepUpOperation::Purge),
+        vec!["stale", "service_principal"]
+    );
+
+    // An outage of the verifier is counted too, and is no challenge.
+    let down = Harness::with_step_up(Arc::new(FixedStepUp::refusing(StepUpRefusal::Unavailable(
+        "authn down".to_owned(),
+    ))))
+    .await;
+    let err = down
+        .purge(Uuid::new_v4(), Some("\"any\""), &admin_actor())
+        .await
+        .expect_err("unavailable");
+    assert!(matches!(err, DomainError::Unavailable { .. }), "{err:?}");
+    assert_eq!(
+        down.metrics.step_ups_of(StepUpOperation::Purge),
+        vec!["unavailable"]
+    );
+}
+
+// ── The release ──────────────────────────────────────────────────────────────
+
+fn held(n: usize) -> super::PurgedDeclaration {
+    super::PurgedDeclaration {
+        id: Uuid::new_v4(),
+        key: "gts.cf.core.settings.setting_type.v1~acme.settings.network.x.v1~".to_owned(),
+        secrets: (0..n)
+            .map(|i| super::HeldSecret {
+                tenant: Uuid::new_v4(),
+                secret_ref: format!("ref-{i}"),
+            })
+            .collect(),
+        kept_secrets: Vec::new(),
+    }
+}
+
+#[tokio::test]
+async fn the_release_counts_ok_for_every_entry_and_failed_when_the_store_refuses() {
+    let h = Harness::verified().await;
+    let purged = held(3);
+    for entry in &purged.secrets {
+        h.secrets.seed(&entry.secret_ref, "plaintext");
+    }
+
+    let summary = h.admin.release_purged(purged.clone(), "req-1").await;
+
+    assert_eq!((summary.released, summary.failed), (3, 0));
+    assert!(h.secrets.held().is_empty());
+    assert_eq!(
+        *h.metrics.purge_releases.lock().expect("lock"),
+        vec!["ok"; 3]
+    );
+
+    h.secrets.go_down();
+    let summary = h.admin.release_purged(purged, "req-2").await;
+    assert_eq!((summary.released, summary.failed), (0, 3));
+    assert_eq!(
+        h.metrics
+            .purge_releases
+            .lock()
+            .expect("lock")
+            .iter()
+            .filter(|r| **r == "failed")
+            .count(),
+        3
+    );
+}
+
+/// A store that answers every release after a pause and remembers how many
+/// were in flight at once; optionally holds each one at a gate.
+struct SlowStore {
+    in_flight: std::sync::atomic::AtomicUsize,
+    peak: std::sync::atomic::AtomicUsize,
+    started: std::sync::atomic::AtomicUsize,
+    released: std::sync::atomic::AtomicUsize,
+    gate: Option<tokio::sync::Semaphore>,
+}
+
+impl SlowStore {
+    fn new(gated: bool) -> Arc<Self> {
+        Arc::new(Self {
+            in_flight: 0.into(),
+            peak: 0.into(),
+            started: 0.into(),
+            released: 0.into(),
+            gate: gated.then(|| tokio::sync::Semaphore::new(0)),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::domain::ports::SecretManager for SlowStore {
+    fn mint_reference(&self, _key: &str, _tenant: Uuid) -> String {
+        unreachable!("a release mints nothing")
+    }
+    async fn store_secret(
+        &self,
+        _key: &str,
+        _tenant: Uuid,
+        _secret_ref: &str,
+        _plaintext: &Value,
+    ) -> Result<(), DomainError> {
+        unreachable!("a release stores nothing")
+    }
+    async fn resolve_plaintext(
+        &self,
+        _key: &str,
+        _tenant: Uuid,
+        _secret_ref: &str,
+    ) -> Result<SecretString, DomainError> {
+        unreachable!("a release reads nothing")
+    }
+    async fn delete_secret(
+        &self,
+        _key: &str,
+        _tenant: Uuid,
+        _secret_ref: &str,
+    ) -> Result<(), DomainError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.started.fetch_add(1, SeqCst);
+        let now = self.in_flight.fetch_add(1, SeqCst) + 1;
+        self.peak.fetch_max(now, SeqCst);
+        if let Some(gate) = &self.gate {
+            gate.acquire().await.expect("open gate").forget();
+        } else {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.in_flight.fetch_sub(1, SeqCst);
+        self.released.fetch_add(1, SeqCst);
+        Ok(())
+    }
+}
+
+/// The admin of a harness, over a Secret Manager of the test's choosing.
+fn admin_over(h: &Harness, secrets: Arc<dyn crate::domain::ports::SecretManager>) -> Admin {
+    DeclarationAdmin::new(
+        DeclarationRepo,
+        CategoryRepo,
+        ValueRepo,
+        Arc::new(GtsTypeValidator::new(resolution_catalogue())),
+        Arc::clone(&h.registrar) as Arc<dyn crate::domain::contribution::SettingTypeRegistrar>,
+        Arc::new(FixedStepUp::verified()),
+        Arc::clone(&h.audit),
+        Arc::clone(&h.base.cache),
+        PendingSecretRepo,
+        secrets,
+        Arc::clone(&h.metrics) as Arc<dyn crate::domain::ports::WriteMetrics>,
+        ActivationRepo,
+    )
+}
+
+#[tokio::test]
+async fn the_release_runs_at_most_four_at_a_time() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let h = Harness::verified().await;
+    let store = SlowStore::new(false);
+    let admin = admin_over(
+        &h,
+        Arc::clone(&store) as Arc<dyn crate::domain::ports::SecretManager>,
+    );
+
+    let summary = admin.release_purged(held(10), "req").await;
+
+    assert_eq!((summary.released, summary.failed), (10, 0));
+    assert_eq!(store.released.load(SeqCst), 10);
+    let peak = store.peak.load(SeqCst);
+    assert!(peak <= 4, "never more than four in flight: {peak}");
+    assert!(peak > 1, "and the releases do overlap: {peak}");
+}
+
+#[tokio::test]
+async fn the_release_finishes_when_the_caller_that_started_it_is_dropped() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let h = Harness::verified().await;
+    let store = SlowStore::new(true);
+    let admin = admin_over(
+        &h,
+        Arc::clone(&store) as Arc<dyn crate::domain::ports::SecretManager>,
+    );
+
+    {
+        let release = admin.release_purged(held(6), "req");
+        tokio::pin!(release);
+        // Run the caller until the first release has begun, then drop it.
+        let begun = async {
+            while store.started.load(SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            _ = &mut release => panic!("the gate is shut; nothing can have finished"),
+            () = begun => {}
+        }
+    }
+    store.gate.as_ref().expect("gated").add_permits(6);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.released.load(SeqCst) < 6 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("every entry is released although the caller is gone");
+}
+
+// ── What an evolution shares, and what a purge must not take ────────────────
+
+/// The references still named by a value or staged row of `id`.
+async fn refs_held_by(h: &Harness, id: Uuid) -> Vec<String> {
+    let conn = h.base.db.conn().expect("connection");
+    let mut refs: Vec<String> = ValueRepo
+        .secret_refs(&conn, id)
+        .await
+        .expect("refs")
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect();
+    refs.sort();
+    refs
+}
+
+#[tokio::test]
+async fn a_purge_releases_none_of_the_entries_another_declaration_still_holds() {
+    let h = Harness::verified().await;
+    let (id, tag) = h.retired("old").await;
+    let successor = h
+        .base
+        .declare(
+            "new",
+            crate::domain::resolution::scope_class::CASCADING,
+            json!(true),
+        )
+        .await;
+    let t = &h.base.tree;
+    // What an evolution's copy leaves: the successor's row names the same
+    // reference as the retired predecessor's.
+    h.base.set_secret(id, t.a, "shared-value").await;
+    h.base.set_secret(successor, t.a, "shared-value").await;
+    // A reference another declaration holds only as a staged row.
+    h.base.set_secret(id, t.b, "shared-staged").await;
+    h.base.stage_secret(successor, t.b, "shared-staged").await;
+    // And the ones nobody else holds.
+    h.base.set_secret(id, t.c, "own-value").await;
+    h.base.stage_secret(id, t.s, "own-staged").await;
+    for reference in ["shared-value", "shared-staged", "own-value", "own-staged"] {
+        h.secrets.seed(reference, "plaintext");
+    }
+
+    let purged = h
+        .purge(id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("purged");
+
+    let mut released: Vec<_> = purged
+        .secrets
+        .iter()
+        .map(|e| e.secret_ref.as_str())
+        .collect();
+    released.sort_unstable();
+    assert_eq!(released, vec!["own-staged", "own-value"]);
+    assert_eq!(
+        purged.kept_secrets.len(),
+        2,
+        "both shared references are counted"
+    );
+    let summary = h.admin.release_purged(purged, "req").await;
+    assert_eq!((summary.released, summary.failed), (2, 0));
+    assert_eq!(
+        h.secrets.held(),
+        vec!["shared-staged".to_owned(), "shared-value".to_owned()],
+        "the entries the successor still holds are in the store"
+    );
+    assert_eq!(
+        refs_held_by(&h, successor).await,
+        vec!["shared-value".to_owned()],
+        "and its row still names its own"
+    );
+}
+
+#[tokio::test]
+async fn after_an_evolution_of_a_secret_setting_a_purge_of_its_predecessor_keeps_the_successors_entries()
+ {
+    let h = Harness::verified().await;
+    let mut first = h.request("api_token");
+    first.value_type_id = SECRET.to_owned();
+    first.default_value = json!("");
+    let first = h.create(first, &admin_actor()).await.expect("created");
+    let old = first.declaration.id;
+    let t = &h.base.tree;
+    h.base.set_secret(old, t.a, "tenant-a-entry").await;
+    h.base.set_secret(old, t.b, "tenant-b-entry").await;
+    h.secrets.seed("tenant-a-entry", "plaintext-a");
+    h.secrets.seed("tenant-b-entry", "plaintext-b");
+
+    // Evolve: a changed scope class on the active declaration.
+    let mut next = h.request("api_token");
+    next.value_type_id = SECRET.to_owned();
+    next.default_value = json!("");
+    next.scope_class = "local".to_owned();
+    let evolved = h.create(next, &admin_actor()).await.expect("evolved");
+    assert!(evolved.evolved);
+    let successor = evolved.declaration.id;
+    assert_eq!(
+        refs_held_by(&h, successor).await,
+        vec!["tenant-a-entry".to_owned(), "tenant-b-entry".to_owned()],
+        "the evolution copied the references"
+    );
+
+    let tag = etag_of(&h.load(old).await);
+    let purged = h
+        .purge(old, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("purged");
+    assert_eq!(purged.secrets, Vec::<super::HeldSecret>::new());
+    assert_eq!(purged.kept_secrets.len(), 2);
+    let summary = h.admin.release_purged(purged, "req").await;
+
+    assert_eq!((summary.released, summary.failed), (0, 0));
+    assert_eq!(
+        h.secrets.held(),
+        vec!["tenant-a-entry".to_owned(), "tenant-b-entry".to_owned()],
+        "the live successor keeps its secrets"
+    );
+    assert!(h.secrets.deleted.lock().expect("lock").is_empty());
+    let key = h.load(successor).await.key;
+    for (tenant, reference, plaintext) in [
+        (t.a, "tenant-a-entry", "plaintext-a"),
+        (t.b, "tenant-b-entry", "plaintext-b"),
+    ] {
+        let resolved = h
+            .secrets
+            .resolve_plaintext(&key, tenant, reference)
+            .await
+            .expect("the successor's secret still resolves");
+        assert_eq!(secrecy::ExposeSecret::expose_secret(&resolved), plaintext);
+    }
+}
+
+#[tokio::test]
+async fn a_purge_outside_the_callers_administrative_domain_is_not_found_and_removes_nothing() {
+    let h = Harness::verified().await;
+    let mut request = h.request("domained");
+    request.domain_affinity = Some("infra".to_owned());
+    let created = h.create(request, &admin_actor()).await.expect("created");
+    let id = created.declaration.id;
+    let tag = etag_of(&created.declaration);
+    h.retire(id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("retired");
+    let tag = etag_of(&h.load(id).await);
+    h.base
+        .set_secret(id, h.base.tree.a, "inside-the-domain")
+        .await;
+    h.secrets.seed("inside-the-domain", "plaintext");
+    let billing = AccessScope::single(toolkit_security::ScopeConstraint::new(vec![
+        toolkit_security::ScopeFilter::In(toolkit_security::InScopeFilter::new(
+            crate::domain::category::visibility::DOMAIN_PROPERTY,
+            vec!["billing".into()],
+        )),
+    ]));
+    let mut actor = admin_actor();
+    actor.visibility = crate::domain::category::domain_visibility(&billing);
+    let conn = h.base.db.conn().expect("connection");
+
+    let err = h
+        .admin
+        .purge(&conn, &billing, id, Some(tag.as_str()), &actor)
+        .await
+        .expect_err("outside the caller's domain");
+
+    assert_eq!(
+        err,
+        DomainError::NotFound {
+            resource: "declaration"
+        }
+    );
+    assert_eq!(
+        h.load(id).await.status,
+        DeclarationStatus::Retired,
+        "the row stays"
+    );
+    assert_eq!(
+        refs_held_by(&h, id).await,
+        vec!["inside-the-domain".to_owned()]
+    );
+    assert_eq!(h.secrets.held(), vec!["inside-the-domain".to_owned()]);
+    assert!(
+        h.secrets.deleted.lock().expect("lock").is_empty(),
+        "nothing is released"
+    );
+}
+
+/// What a purge keeps for another declaration, checked again after the commit.
+#[tokio::test]
+async fn the_kept_references_of_a_purge_are_released_once_the_other_declaration_is_gone() {
+    let h = Harness::verified().await;
+    let (id, tag) = h.retired("old").await;
+    let other = h
+        .base
+        .declare(
+            "new",
+            crate::domain::resolution::scope_class::CASCADING,
+            json!(true),
+        )
+        .await;
+    let t = &h.base.tree;
+    h.base.set_secret(id, t.a, "shared-value").await;
+    h.base.set_secret(other, t.a, "shared-value").await;
+    h.base.stage_secret(id, t.b, "own-staged").await;
+    h.secrets.seed("shared-value", "plaintext");
+    h.secrets.seed("own-staged", "plaintext");
+    let mut purged = h
+        .purge(id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("purged");
+    assert_eq!(purged.id, id);
+    assert_eq!(purged.kept_secrets.len(), 1);
+    let conn = h.base.db.conn().expect("connection");
+
+    // The other declaration still holds it: nothing moves.
+    h.admin.reclaim_kept(&conn, &mut purged).await;
+    assert_eq!(purged.kept_secrets.len(), 1, "still held, still kept");
+    assert_eq!(purged.secrets.len(), 1);
+
+    // Its own purge commits meanwhile: the rows are gone.
+    let current = h.load(other).await;
+    DeclarationRepo
+        .delete(&conn, &AccessScope::allow_all(), other, current.updated_at)
+        .await
+        .expect("the other declaration is deleted");
+    h.admin.reclaim_kept(&conn, &mut purged).await;
+    assert_eq!(purged.kept_secrets, Vec::<super::HeldSecret>::new());
+    let mut released: Vec<_> = purged
+        .secrets
+        .iter()
+        .map(|e| e.secret_ref.as_str())
+        .collect();
+    released.sort_unstable();
+    assert_eq!(released, vec!["own-staged", "shared-value"]);
+    let summary = h.admin.release_purged(purged, "req").await;
+    assert_eq!((summary.released, summary.failed), (2, 0));
+    assert_eq!(h.secrets.held(), Vec::<String>::new());
+}
+
+/// A declaration outside the caller's administrative domain is not found by a
+/// revive or an evolution either, whatever was read about it before the lock:
+/// both read it again by id under the lock, with the caller's visibility.
+#[tokio::test]
+async fn a_revive_and_an_evolution_outside_the_callers_domain_are_not_found_and_change_nothing() {
+    let h = Harness::verified().await;
+    let billing = AccessScope::single(toolkit_security::ScopeConstraint::new(vec![
+        toolkit_security::ScopeFilter::In(toolkit_security::InScopeFilter::new(
+            crate::domain::category::visibility::DOMAIN_PROPERTY,
+            vec!["billing".into()],
+        )),
+    ]));
+    let mut actor = admin_actor();
+    actor.visibility = crate::domain::category::domain_visibility(&billing);
+    let conn = h.base.db.conn().expect("connection");
+    let not_found = |err: DomainError| {
+        assert_eq!(
+            err,
+            DomainError::NotFound {
+                resource: "declaration"
+            }
+        );
+    };
+    let derived = || super::DerivedClassification {
+        has_secret_trait: false,
+        data_classification: crate::domain::declaration::DataClassification::Public,
+    };
+    let metadata = || crate::domain::declaration::DeclarationMetadata {
+        mode: "standard".to_owned(),
+        display_name: None,
+        description: None,
+        domain_affinity: Some("infra".to_owned()),
+        licence_feature: None,
+        data_classification: "public".to_owned(),
+        requires_step_up: true,
+        anonymous_exposable: false,
+    };
+
+    // An evolution of an active declaration.
+    let mut request = h.request("domained");
+    request.domain_affinity = Some("infra".to_owned());
+    let created = h.create(request, &admin_actor()).await.expect("created");
+    let id = created.declaration.id;
+    let key = SettingKey::parse(&created.declaration.key).expect("a key");
+    let mut evolving = h.request("domained");
+    evolving.scope_class = "local".to_owned();
+    let err = h
+        .admin
+        .evolve(
+            &conn,
+            &billing,
+            &key,
+            h.load(id).await,
+            &[],
+            &evolving,
+            derived(),
+            metadata(),
+            &actor,
+        )
+        .await
+        .expect_err("outside the caller's domain");
+    not_found(err);
+    let after = h.load(id).await;
+    assert_eq!(after.status, DeclarationStatus::Active);
+    assert_eq!(after.scope_class, "cascading");
+    assert_eq!(h.versions_of(&after.key).await, 1, "no successor");
+
+    // A revive of a retired one.
+    let tag = etag_of(&after);
+    h.retire(id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("retired");
+    let err = h
+        .admin
+        .revive(
+            &conn,
+            &billing,
+            &key,
+            h.load(id).await,
+            &h.request("domained"),
+            derived(),
+            metadata(),
+            &actor,
+        )
+        .await
+        .expect_err("outside the caller's domain");
+    not_found(err);
+    assert_eq!(
+        h.load(id).await.status,
+        DeclarationStatus::Retired,
+        "still retired"
+    );
+}
+
+// ── The release's log lines ──────────────────────────────────────────────────
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn the_refused_release_logs_an_error_with_the_key_the_tenant_and_the_error_never_the_secret()
+{
+    let h = Harness::verified().await;
+    let purged = held(2);
+    for entry in &purged.secrets {
+        h.secrets.seed(&entry.secret_ref, "plaintext-of-the-entry");
+    }
+    h.secrets.go_down();
+    let key = purged.key.clone();
+    let tenants: Vec<String> = purged
+        .secrets
+        .iter()
+        .map(|e| e.tenant.to_string())
+        .collect();
+
+    let summary = h.admin.release_purged(purged, "req-error").await;
+    assert_eq!((summary.released, summary.failed), (0, 2));
+
+    logs_assert(|lines: &[&str]| {
+        let errors: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains("a credential store entry was not released"))
+            .collect();
+        if errors.len() != 2 {
+            return Err(format!("one error line per refused entry: {lines:?}"));
+        }
+        for tenant in &tenants {
+            let line = errors
+                .iter()
+                .find(|l| l.contains(tenant.as_str()))
+                .ok_or_else(|| format!("a line carries tenant {tenant}"))?;
+            if !line.contains("ERROR") || !line.contains(&key) {
+                return Err(format!("level and key on the line: {line}"));
+            }
+            if !line.contains("the fake store is down") {
+                return Err(format!("the error's log-safe text on the line: {line}"));
+            }
+        }
+        for line in lines {
+            for secret in ["plaintext-of-the-entry", "ref-0", "ref-1"] {
+                if line.contains(secret) {
+                    return Err(format!("the secret or its reference leaked: {line}"));
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn the_release_logs_one_info_line_when_it_starts_and_one_when_it_ends_with_the_request_id() {
+    let h = Harness::verified().await;
+    let mut purged = held(3);
+    purged.kept_secrets = (0..2)
+        .map(|i| super::HeldSecret {
+            tenant: Uuid::new_v4(),
+            secret_ref: format!("kept-{i}"),
+        })
+        .collect();
+    for entry in &purged.secrets {
+        h.secrets.seed(&entry.secret_ref, "plaintext");
+    }
+
+    let summary = h.admin.release_purged(purged, "req-info-42").await;
+    assert_eq!((summary.released, summary.failed), (3, 0));
+
+    logs_assert(|lines: &[&str]| {
+        let start: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains("declaration purge: releasing credential store entries"))
+            .collect();
+        let end: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains("declaration purge: credential store release finished"))
+            .collect();
+        if start.len() != 1 || end.len() != 1 {
+            return Err(format!("one start and one end line: {lines:?}"));
+        }
+        for line in [start[0], end[0]] {
+            if !line.contains("INFO") || !line.contains("request_id=req-info-42") {
+                return Err(format!("info level and the request id: {line}"));
+            }
+        }
+        if !start[0].contains("entries=3") || !start[0].contains("kept=2") {
+            return Err(format!(
+                "the start line counts entries and kept: {}",
+                start[0]
+            ));
+        }
+        if !end[0].contains("released=3") || !end[0].contains("failed=0") {
+            return Err(format!("the end line counts the outcome: {}", end[0]));
+        }
+        Ok(())
+    });
+}
+
+// ── A release that does not finish ───────────────────────────────────────────
+
+/// A store that panics on its second release.
+struct PanicsOnTheSecond {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::domain::ports::SecretManager for PanicsOnTheSecond {
+    fn mint_reference(&self, _key: &str, _tenant: Uuid) -> String {
+        unreachable!("a release mints nothing")
+    }
+    async fn store_secret(
+        &self,
+        _key: &str,
+        _tenant: Uuid,
+        _secret_ref: &str,
+        _plaintext: &Value,
+    ) -> Result<(), DomainError> {
+        unreachable!("a release stores nothing")
+    }
+    async fn resolve_plaintext(
+        &self,
+        _key: &str,
+        _tenant: Uuid,
+        _secret_ref: &str,
+    ) -> Result<SecretString, DomainError> {
+        unreachable!("a release reads nothing")
+    }
+    async fn delete_secret(
+        &self,
+        _key: &str,
+        _tenant: Uuid,
+        _secret_ref: &str,
+    ) -> Result<(), DomainError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        assert!(call != 2, "the store blew up on its second release");
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_release_task_that_panics_counts_every_entry_it_did_not_report_as_failed() {
+    let h = Harness::verified().await;
+    let admin = admin_over(&h, Arc::new(PanicsOnTheSecond { calls: 0.into() }));
+
+    let summary = admin.release_purged(held(5), "req-panic").await;
+
+    assert_eq!(
+        summary.released + summary.failed,
+        5,
+        "every entry is accounted for: {summary:?}"
+    );
+    assert_eq!(summary.released, 1, "only the first was reported");
+    assert_eq!(summary.failed, 4, "the unreached remainder is failed");
+    let counts = h.metrics.purge_releases.lock().expect("lock").clone();
+    assert_eq!(
+        counts.iter().filter(|r| **r == "ok").count(),
+        1,
+        "{counts:?}"
+    );
+    assert_eq!(
+        counts.iter().filter(|r| **r == "failed").count(),
+        4,
+        "{counts:?}"
+    );
+    logs_assert(|lines: &[&str]| {
+        let errors: Vec<&&str> = lines
+            .iter()
+            .filter(|l| l.contains("the release task did not finish"))
+            .collect();
+        match errors.as_slice() {
+            [line]
+                if line.contains("ERROR")
+                    && line.contains("request_id=req-panic")
+                    && line.contains("entries=5")
+                    && line.contains("key=gts.cf.core.settings.setting_type.v1~acme") =>
+            {
+                Ok(())
+            }
+            other => Err(format!(
+                "one error line with the key, id and count: {other:?}"
+            )),
+        }
+    });
+}
+
+// ---- `settings_step_up_total` on the step-up-gated declaration actions.
+
+/// The re-declaration of `retry_policy` as text: what evolves the active path.
+fn as_text(h: &Harness) -> CreateDeclaration {
+    let mut request = h.request("retry_policy");
+    request.value_type_id = TEXT.to_owned();
+    request.default_value = json!("gentle");
+    request
+}
+
+#[tokio::test]
+async fn a_step_up_gated_update_a_retire_a_reactivate_and_an_evolution_each_count_verified() {
+    let h = Harness::verified().await;
+    let v1 = h
+        .create(h.request("retry_policy"), &admin_actor())
+        .await
+        .expect("created")
+        .declaration;
+    assert!(
+        h.metrics.step_ups().is_empty(),
+        "a fresh create asks no step-up"
+    );
+
+    // Loosening is step-up gated.
+    let tag = etag_of(&v1);
+    h.update(
+        v1.id,
+        Some(tag.as_str()),
+        json!({"requires_step_up": false}),
+        &admin_actor(),
+    )
+    .await
+    .expect("loosened");
+    assert_eq!(h.metrics.step_ups(), vec![("update", "verified")]);
+
+    // An evolution to the next major.
+    h.create(as_text(&h), &admin_actor())
+        .await
+        .expect("evolved");
+    assert_eq!(
+        h.metrics.step_ups(),
+        vec![("update", "verified"), ("evolve", "verified")]
+    );
+
+    // Retire the active major, then re-declare it: a reactivation.
+    let v2 = h
+        .by_key(&v1.key.replace(".retry_policy.v1~", ".retry_policy.v2~"))
+        .await
+        .expect("the evolved declaration");
+    let tag = etag_of(&v2);
+    h.retire(v2.id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect("retired");
+    // The path's composed key is the first major's: a revive keeps its shape.
+    h.create(h.request("retry_policy"), &admin_actor())
+        .await
+        .expect("reactivated");
+    assert_eq!(
+        h.metrics.step_ups(),
+        vec![
+            ("update", "verified"),
+            ("evolve", "verified"),
+            ("retire", "verified"),
+            ("reactivate", "verified"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_declaration_action_without_a_valid_assertion_counts_the_refusal_code() {
+    let h = Harness::with_step_up(Arc::new(FixedStepUp::refusing(StepUpRefusal::Missing))).await;
+    let v1 = h
+        .create(h.request("retry_policy"), &admin_actor())
+        .await
+        .expect("created")
+        .declaration;
+    let tag = etag_of(&v1);
+
+    h.update(
+        v1.id,
+        Some(tag.as_str()),
+        json!({"requires_step_up": false}),
+        &admin_actor(),
+    )
+    .await
+    .expect_err("refused");
+    h.retire(v1.id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect_err("refused");
+    h.create(as_text(&h), &admin_actor())
+        .await
+        .expect_err("refused");
+    // A retired row to revive, seeded the way retirement leaves it.
+    let other = h
+        .create(h.request("other_policy"), &admin_actor())
+        .await
+        .expect("created")
+        .declaration;
+    h.base.retire(other.id).await;
+    h.create(h.request("other_policy"), &admin_actor())
+        .await
+        .expect_err("refused");
+
+    assert_eq!(
+        h.metrics.step_ups(),
+        vec![
+            ("update", "missing"),
+            ("retire", "missing"),
+            ("evolve", "missing"),
+            ("reactivate", "missing"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_verifier_that_cannot_answer_counts_its_own_code_not_a_verdict() {
+    let h = Harness::with_step_up(Arc::new(FixedStepUp::refusing(StepUpRefusal::Unavailable(
+        "authn down".to_owned(),
+    ))))
+    .await;
+    let v1 = h
+        .create(h.request("retry_policy"), &admin_actor())
+        .await
+        .expect("created")
+        .declaration;
+    let tag = etag_of(&v1);
+    let err = h
+        .retire(v1.id, Some(tag.as_str()), &admin_actor())
+        .await
+        .expect_err("outage");
+    assert!(matches!(err, DomainError::Unavailable { .. }), "{err:?}");
+    assert_eq!(h.metrics.step_ups(), vec![("retire", "unavailable")]);
+}
+
+#[tokio::test]
+async fn a_declaration_action_by_a_non_interactive_caller_counts_service_principal() {
+    let h = Harness::verified().await;
+    let v1 = h
+        .create(h.request("retry_policy"), &admin_actor())
+        .await
+        .expect("created")
+        .declaration;
+    let tag = etag_of(&v1);
+    h.update(
+        v1.id,
+        Some(tag.as_str()),
+        json!({"requires_step_up": false}),
+        &service_actor(),
+    )
+    .await
+    .expect_err("a machine cannot re-authenticate");
+    h.retire(v1.id, Some(tag.as_str()), &service_actor())
+        .await
+        .expect_err("a machine cannot re-authenticate");
+    h.create(as_text(&h), &service_actor())
+        .await
+        .expect_err("a machine cannot re-authenticate");
+    let other = h
+        .create(h.request("other_policy"), &admin_actor())
+        .await
+        .expect("created")
+        .declaration;
+    h.base.retire(other.id).await;
+    h.create(h.request("other_policy"), &service_actor())
+        .await
+        .expect_err("a machine cannot re-authenticate");
+
+    assert_eq!(
+        h.metrics.step_ups(),
+        vec![
+            ("update", "service_principal"),
+            ("retire", "service_principal"),
+            ("evolve", "service_principal"),
+            ("reactivate", "service_principal"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_metadata_update_that_needs_no_step_up_counts_nothing() {
+    let h = Harness::verified().await;
+    let v1 = h
+        .create(h.request("retry_policy"), &admin_actor())
+        .await
+        .expect("created")
+        .declaration;
+
+    // Loosening: counted, so the recorder is known to be wired.
+    let tag = etag_of(&v1);
+    h.update(
+        v1.id,
+        Some(tag.as_str()),
+        json!({"requires_step_up": false}),
+        &admin_actor(),
+    )
+    .await
+    .expect("loosened");
+    assert_eq!(h.metrics.step_ups(), vec![("update", "verified")]);
+
+    // Tightening and a descriptive edit are not gated.
+    let tag = etag_of(&h.load(v1.id).await);
+    h.update(
+        v1.id,
+        Some(tag.as_str()),
+        json!({"requires_step_up": true, "description": "retried"}),
+        &admin_actor(),
+    )
+    .await
+    .expect("tightened");
+    assert_eq!(
+        h.metrics.step_ups(),
+        vec![("update", "verified")],
+        "a metadata update that needs no step-up counts nothing"
+    );
+}
+
+// --- the end-of-request cache broadcast ---------------------------------------
+
+mod coherence {
+    use super::*;
+    use crate::domain::coherence::testing::RecordingGateway;
+
+    /// An administrator's request with its own correlation id.
+    fn request() -> (WriteActor, Uuid) {
+        let id = Uuid::new_v4();
+        (
+            WriteActor {
+                request_id: id.to_string(),
+                ..admin_actor()
+            },
+            id,
+        )
+    }
+
+    fn keys(event: &event_broker_sdk::EventV1) -> Vec<String> {
+        event.data().expect("body")["changed_keys"]
+            .as_array()
+            .expect("keys")
+            .iter()
+            .map(|k| k.as_str().expect("key").to_owned())
+            .collect()
+    }
+
+    fn assert_root_broadcast(event: &event_broker_sdk::EventV1, root: Uuid, id: Uuid) {
+        assert_eq!(event.subject_tenant(), root, "under the root tenant");
+        let data = event.data().expect("body");
+        assert_eq!(data["tenant"], json!(root.to_string()));
+        assert_eq!(data["change_set_id"], json!(id.to_string()));
+    }
+
+    /// `PATCH` as the handler runs it: the transaction body, then what follows.
+    async fn patch(h: &Harness, id: Uuid, patch: Value, actor: &WriteActor) {
+        let tag = etag_of(&h.load(id).await);
+        let conn = h.base.db.conn().expect("connection");
+        let map: Map<String, Value> = patch.as_object().expect("an object").clone();
+        let (updated, reclassified) = h
+            .admin
+            .update_change(
+                &conn,
+                &AccessScope::allow_all(),
+                id,
+                Some(tag.as_str()),
+                &map,
+                actor,
+            )
+            .await
+            .expect("patched");
+        h.admin
+            .after_update(&updated.key, reclassified, &actor.request_id)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_retire_publishes_once_under_the_root_tenant_naming_the_key() {
+        let gateway = Arc::new(RecordingGateway::ready(Uuid::new_v4()));
+        let root = gateway.root.expect("root");
+        let (h, metrics) = Harness::hooked(&gateway).await;
+        let created = h
+            .create(h.request("retry_policy"), &admin_actor())
+            .await
+            .expect("created");
+        h.admin.after_create(&created, "req").await;
+        assert!(
+            gateway.events().is_empty(),
+            "a brand-new setting announces nothing"
+        );
+
+        let (actor, id) = request();
+        let tag = etag_of(&created.declaration);
+        let conn = h.base.db.conn().expect("connection");
+        let (retired, changed) = h
+            .admin
+            .retire_change(
+                &conn,
+                &AccessScope::allow_all(),
+                created.declaration.id,
+                Some(tag.as_str()),
+                &actor,
+            )
+            .await
+            .expect("retired");
+        assert!(changed);
+        h.admin
+            .after_retire(&retired.key, changed, &actor.request_id)
+            .await;
+        let events = gateway.events();
+        assert_eq!(events.len(), 1);
+        assert_root_broadcast(&events[0], root, id);
+        assert_eq!(keys(&events[0]), std::slice::from_ref(&retired.key));
+        assert_eq!(metrics.all(), ["sent"]);
+
+        // Retiring what is already retired changes nothing and says nothing.
+        let (again, changed) = h
+            .admin
+            .retire_change(
+                &conn,
+                &AccessScope::allow_all(),
+                created.declaration.id,
+                Some(etag_of(&retired).as_str()),
+                &actor,
+            )
+            .await
+            .expect("idempotent");
+        assert!(!changed);
+        h.admin
+            .after_retire(&again.key, changed, &actor.request_id)
+            .await;
+        assert_eq!(gateway.events().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_reactivation_publishes_once_naming_the_revived_key() {
+        let gateway = Arc::new(RecordingGateway::ready(Uuid::new_v4()));
+        let root = gateway.root.expect("root");
+        let (h, _) = Harness::hooked(&gateway).await;
+        let created = h
+            .create(h.request("retry_policy"), &admin_actor())
+            .await
+            .expect("created");
+        let tag = etag_of(&created.declaration);
+        h.retire(created.declaration.id, Some(tag.as_str()), &admin_actor())
+            .await
+            .expect("retired");
+
+        let (actor, id) = request();
+        let revived = h
+            .create(h.request("retry_policy"), &actor)
+            .await
+            .expect("revived");
+        assert!(revived.reactivated);
+        h.admin.after_create(&revived, &actor.request_id).await;
+        let events = gateway.events();
+        assert_eq!(events.len(), 1);
+        assert_root_broadcast(&events[0], root, id);
+        assert_eq!(
+            keys(&events[0]),
+            std::slice::from_ref(&revived.declaration.key)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_evolve_publishes_once_naming_the_successor_and_the_predecessor() {
+        let gateway = Arc::new(RecordingGateway::ready(Uuid::new_v4()));
+        let root = gateway.root.expect("root");
+        let (h, _) = Harness::hooked(&gateway).await;
+        let v1 = h
+            .create(h.request("retry_policy"), &admin_actor())
+            .await
+            .expect("created")
+            .declaration;
+
+        let (actor, id) = request();
+        let mut retyped = h.request("retry_policy");
+        retyped.value_type_id = TEXT.to_owned();
+        retyped.default_value = json!("gentle");
+        let evolved = h.create(retyped, &actor).await.expect("evolved");
+        assert!(evolved.evolved);
+        h.admin.after_create(&evolved, &actor.request_id).await;
+        let events = gateway.events();
+        assert_eq!(events.len(), 1, "one broadcast for both keys");
+        assert_root_broadcast(&events[0], root, id);
+        assert_eq!(
+            keys(&events[0]),
+            [evolved.declaration.key.clone(), v1.key.clone()]
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_patch_that_changes_classification_or_domain_affinity_publishes() {
+        let gateway = Arc::new(RecordingGateway::ready(Uuid::new_v4()));
+        let root = gateway.root.expect("root");
+        let (h, _) = Harness::hooked(&gateway).await;
+        let created = h
+            .create(h.request("retry_policy"), &admin_actor())
+            .await
+            .expect("created");
+        let key = created.declaration.key.clone();
+        let sid = created.declaration.id;
+
+        let (actor, _) = request();
+        patch(&h, sid, json!({"description": "only words"}), &actor).await;
+        assert!(
+            gateway.events().is_empty(),
+            "a description-only PATCH publishes nothing"
+        );
+        patch(&h, sid, json!({"data_classification": "pii"}), &actor).await;
+        let (actor2, id2) = request();
+        patch(&h, sid, json!({"domain_affinity": "network"}), &actor2).await;
+        let events = gateway.events();
+        assert_eq!(events.len(), 2, "classification, then domain affinity");
+        assert_eq!(keys(&events[0]), std::slice::from_ref(&key));
+        assert_root_broadcast(&events[1], root, id2);
+        // Setting the same classification again changes nothing.
+        patch(&h, sid, json!({"data_classification": "pii"}), &actor).await;
+        assert_eq!(gateway.events().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_a_broker_a_declaration_change_still_succeeds_and_counts_skipped() {
+        let gateway = Arc::new(RecordingGateway::without_broker());
+        let (h, metrics) = Harness::hooked(&gateway).await;
+        let created = h
+            .create(h.request("retry_policy"), &admin_actor())
+            .await
+            .expect("created");
+        let (actor, _) = request();
+        let conn = h.base.db.conn().expect("connection");
+        let (retired, changed) = h
+            .admin
+            .retire_change(
+                &conn,
+                &AccessScope::allow_all(),
+                created.declaration.id,
+                Some(etag_of(&created.declaration).as_str()),
+                &actor,
+            )
+            .await
+            .expect("retired");
+        h.admin
+            .after_retire(&retired.key, changed, &actor.request_id)
+            .await;
+        assert_eq!(metrics.all(), ["skipped"]);
+        assert!(gateway.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_request_id_that_is_not_a_uuid_is_replaced_by_a_minted_correlation_id() {
+        let gateway = Arc::new(RecordingGateway::ready(Uuid::new_v4()));
+        let (h, _) = Harness::hooked(&gateway).await;
+        h.admin
+            .publish_changes(vec!["k".to_owned()], "not-a-uuid")
+            .await;
+        let events = gateway.events();
+        let sent = events[0].data().expect("body")["change_set_id"]
+            .as_str()
+            .expect("an id")
+            .to_owned();
+        assert!(Uuid::parse_str(&sent).is_ok());
+    }
 }

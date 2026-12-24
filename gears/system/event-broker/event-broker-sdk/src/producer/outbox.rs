@@ -4,49 +4,49 @@ use std::sync::{Arc, Mutex};
 use gts::GtsTypeId;
 use toolkit_db::outbox::{LeasedMessageHandler, MessageResult, OutboxMessage};
 
-use crate::api::{IngestOutcome, ProducerMode};
-use crate::error::EventBrokerError;
+use crate::api::{Ack, IngestOutcome, ProducerMode};
+use crate::error::{EventBrokerError, json_error_category};
+use crate::gts::{EventMeta, EventV1};
 use crate::ids::ProducerId;
-use crate::models::{Event, ProducerMeta};
 
-use super::db::{DbProducer, UnknownProducerAction};
+use super::db::DbProducer;
 
-pub const PRODUCER_OUTBOX_ENVELOPE_VERSION: u16 = 1;
-pub const PRODUCER_OUTBOX_PAYLOAD_TYPE: &str =
+/// The `ProducerOutboxEnvelope` shape version written on every producer-outbox
+/// row; the drain rejects an envelope of any other version right after it
+/// decodes, before any broker call.
+pub(crate) const PRODUCER_OUTBOX_ENVELOPE_VERSION: u16 = 1;
+/// The outbox payload type the SDK writes on every producer-outbox row. No
+/// outbox claim filters on it: the processor decodes every row of its queue as
+/// a `ProducerOutboxEnvelope`.
+pub(crate) const PRODUCER_OUTBOX_PAYLOAD_TYPE: &str =
     "application/vnd.constructorfabric.event-broker.producer-outbox+json;version=1";
 
-type ProducerOutboxCursorKey = (ProducerId, String, u32);
+/// A producer's chain is kept per `(producer, topic)` (ADR-0004 "Chain Scope").
+type ProducerOutboxCursorKey = (ProducerId, String);
 type ProducerOutboxCursorMap = HashMap<ProducerOutboxCursorKey, i64>;
 type SharedProducerOutboxCursor = Arc<Mutex<ProducerOutboxCursorMap>>;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ProducerOutboxEnvelope {
+pub(crate) struct ProducerOutboxEnvelope {
     version: u16,
     event_id: uuid::Uuid,
     #[serde(rename = "type")]
     event_type_id: GtsTypeId,
     topic: String,
-    tenant_id: uuid::Uuid,
+    subject_tenant: uuid::Uuid,
     source: String,
     subject: String,
     subject_type: GtsTypeId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    subject_owner: Option<uuid::Uuid>,
     occurred_at: chrono::DateTime<chrono::Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trace_parent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<serde_json::Value>,
-    broker_partition: u32,
-    // `ProducerMode` is a transport-free SDK type (no serde derives), so the
-    // envelope - the outbox row's private wire form - maps it through a local
-    // serde mirror (`producer_mode_wire`) rather than serializing the SDK enum
-    // directly. The field stays the domain type; only the wire mapping lives in
-    // the adapter.
+    // Mapped through `producer_mode_wire`: SDK types carry no serde derives.
     #[serde(with = "producer_mode_wire")]
     producer_mode: ProducerMode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    producer_id: Option<ProducerId>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    generation: Option<i64>,
     diagnostic_metadata: ProducerOutboxDiagnostics,
 }
 
@@ -104,299 +104,163 @@ mod producer_mode_wire {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct ProducerOutboxDiagnostics {
+pub(crate) struct ProducerOutboxDiagnostics {
     sdk_client_agent: String,
 }
 
 impl ProducerOutboxEnvelope {
     /// Wraps `event` with its routing and producer metadata for the outbox.
+    ///
+    /// # Errors
+    ///
+    /// [`EventBrokerError::Internal`] when `event` has no source, a broken internal
+    /// invariant: a prepared event always carries the producer's source.
     pub(crate) fn from_event(
-        event: Event,
+        event: EventV1,
         topic: String,
-        broker_partition: u32,
         producer_mode: ProducerMode,
-        producer_id: Option<ProducerId>,
-        generation: Option<i64>,
         sdk_client_agent: String,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, EventBrokerError> {
+        let Some(source) = event.source().map(str::to_owned) else {
+            return Err(EventBrokerError::Internal(
+                "a prepared event has a source".to_owned(),
+            ));
+        };
+        Ok(Self {
             version: PRODUCER_OUTBOX_ENVELOPE_VERSION,
-            event_id: event.id,
-            event_type_id: event.type_id,
+            event_id: event.id(),
+            event_type_id: event.event_type().clone(),
             topic,
-            tenant_id: event.tenant_id,
-            source: event.source,
-            subject: event.subject,
-            subject_type: event.subject_type,
-            occurred_at: event.occurred_at,
-            trace_parent: event.trace_parent,
-            data: event.data,
-            broker_partition,
+            subject_tenant: event.subject_tenant(),
+            source,
+            subject: event.subject().to_owned(),
+            subject_type: event.subject_type().clone(),
+            subject_owner: event.subject_owner(),
+            occurred_at: event.occurred_at(),
+            trace_parent: event.trace_parent().map(str::to_owned),
+            data: event.into_data(),
             producer_mode,
-            producer_id,
-            generation,
             diagnostic_metadata: ProducerOutboxDiagnostics { sdk_client_agent },
-        }
+        })
     }
 
-    fn to_event(&self, seq: i64, chained_previous: Option<i64>) -> Result<Event, EventBrokerError> {
-        if self.version != PRODUCER_OUTBOX_ENVELOPE_VERSION {
-            return Err(EventBrokerError::Internal(format!(
-                "unsupported producer outbox envelope version {}",
-                self.version
-            )));
-        }
-        let meta = match self.producer_mode {
-            ProducerMode::Stateless => None,
-            ProducerMode::Monotonic => {
-                let producer_id = self.producer_id.ok_or_else(|| {
-                    EventBrokerError::Internal(
-                        "producer outbox envelope is missing producer_id".to_owned(),
-                    )
-                })?;
-                Some(ProducerMeta {
-                    version: 1,
-                    producer_id: Some(producer_id.0),
-                    previous: None,
-                    sequence: Some(seq),
-                    partition_hint: Some(self.broker_partition),
-                })
+    /// The event this envelope publishes as message `seq` under
+    /// `producer_id`, the id of the outbox partition it drains from.
+    /// `chained_previous` is the chain's last accepted sequence, for a chained
+    /// producer only.
+    fn to_event(
+        &self,
+        seq: i64,
+        producer_id: Option<ProducerId>,
+        chained_previous: Option<i64>,
+    ) -> Result<EventV1, EventBrokerError> {
+        let meta = match (self.producer_mode, producer_id) {
+            (ProducerMode::Stateless, _) => None,
+            (_, None) => {
+                return Err(EventBrokerError::Internal(
+                    "producer outbox message of a deduplicating producer has no producer id"
+                        .to_owned(),
+                ));
             }
-            ProducerMode::Chained => {
-                let producer_id = self.producer_id.ok_or_else(|| {
-                    EventBrokerError::Internal(
-                        "producer outbox envelope is missing producer_id".to_owned(),
-                    )
-                })?;
+            (ProducerMode::Monotonic, Some(producer_id)) => Some(EventMeta {
+                version: 1,
+                producer: Some(producer_id.0),
+                previous: None,
+                sequence: Some(seq),
+            }),
+            (ProducerMode::Chained, Some(producer_id)) => {
                 let previous = chained_previous.ok_or_else(|| {
                     EventBrokerError::Internal(
                         "producer outbox chained publish is missing previous sequence".to_owned(),
                     )
                 })?;
-                Some(ProducerMeta {
+                Some(EventMeta {
                     version: 1,
-                    producer_id: Some(producer_id.0),
+                    producer: Some(producer_id.0),
                     previous: Some(previous),
                     sequence: Some(seq),
-                    partition_hint: Some(self.broker_partition),
                 })
             }
         };
-        Ok(Event {
-            id: self.event_id,
-            type_id: self.event_type_id.clone(),
-            tenant_id: self.tenant_id,
-            source: self.source.clone(),
-            subject: self.subject.clone(),
-            subject_type: self.subject_type.clone(),
-            occurred_at: self.occurred_at,
-            trace_parent: self.trace_parent.clone(),
-            data: self.data.clone(),
-            partition: None,
-            sequence: None,
-            sequence_time: None,
-            meta,
-        })
-    }
-}
-
-#[derive(Clone)]
-pub struct ProducerOutbox {
-    producer: DbProducer,
-    outbox: Arc<toolkit_db::outbox::Outbox>,
-    queue: String,
-    partitions: u32,
-}
-
-impl ProducerOutbox {
-    /// Enqueue one typed event within the caller's transaction.
-    ///
-    /// The producer outbox row is written atomically with `runner`'s
-    /// transaction, but the write does **not** wake the sequencer on its own.
-    /// Call [`Wake::fire`](toolkit_db::outbox::Wake::fire) on
-    /// the returned handle once that transaction has committed; on rollback,
-    /// drop the handle instead. Until it is fired the event is durable but
-    /// stays unpublished until the outbox's cold reconciler discovers it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the event fails producer validation, the envelope
-    /// cannot be serialized, or the database rejects the write.
-    pub async fn enqueue<E: crate::typed_event::TypedEvent>(
-        &self,
-        runner: &(impl toolkit_db::secure::DBRunner + Sync + ?Sized),
-        event: E,
-    ) -> Result<toolkit_db::outbox::Wake, EventBrokerError> {
-        let (partition, envelope) = self
-            .producer
-            .outbox_envelope(event, self.partitions)
-            .await?;
-        let payload = serde_json::to_vec(&envelope).map_err(|err| {
-            EventBrokerError::Internal(format!("serialize producer outbox envelope: {err}"))
-        })?;
-        let record = toolkit_db::outbox::Record::to(&self.queue, partition)
-            .payload(payload, PRODUCER_OUTBOX_PAYLOAD_TYPE)
-            .build()
-            .map_err(|err| EventBrokerError::Internal(format!("producer outbox enqueue: {err}")))?;
-        self.outbox
-            .enqueue(runner, record)
-            .await
-            .map_err(|err| EventBrokerError::Internal(format!("producer outbox enqueue: {err}")))
-    }
-
-    /// Enqueue several typed events for this producer in one batch.
-    ///
-    /// The whole batch is written atomically with `runner`'s transaction and,
-    /// like [`enqueue`](Self::enqueue), does not wake the sequencer on its own.
-    /// Call [`Wake::fire`](toolkit_db::outbox::Wake::fire) on
-    /// the returned handle once that transaction has committed; on rollback,
-    /// drop the handle instead.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if any event fails producer validation, an envelope
-    /// cannot be serialized, or the database rejects the write. A batch is
-    /// all-or-nothing: one rejected event writes none.
-    pub async fn enqueue_batch<E: crate::typed_event::TypedEvent>(
-        &self,
-        runner: &(impl toolkit_db::secure::DBRunner + Sync + ?Sized),
-        events: impl IntoIterator<Item = E>,
-    ) -> Result<toolkit_db::outbox::Wake, EventBrokerError> {
-        // Every event in the batch shares the queue and the payload type, so
-        // the batch states them once. No trace is attached: a produced event
-        // is already identified by its own id and `trace_parent`, and giving
-        // each one a trace row would be a record nobody reads.
-        let mut batch =
-            toolkit_db::outbox::Records::to(&self.queue).payload_type(PRODUCER_OUTBOX_PAYLOAD_TYPE);
-        for event in events {
-            let (partition, envelope) = self
-                .producer
-                .outbox_envelope(event, self.partitions)
-                .await?;
-            let payload = serde_json::to_vec(&envelope).map_err(|err| {
-                EventBrokerError::Internal(format!("serialize producer outbox envelope: {err}"))
-            })?;
-            batch = batch.push(partition, payload);
+        let mut builder = match &self.data {
+            Some(data) => EventV1::builder_for(self.event_type_id.clone(), data.clone()),
+            None => EventV1::builder_without_data(self.event_type_id.clone()),
         }
-        let batch = batch.build().map_err(|err| {
-            EventBrokerError::Internal(format!("producer outbox batch enqueue: {err}"))
-        })?;
-        self.outbox
-            .enqueue_batch(runner, batch)
-            .await
-            .map_err(|err| {
-                EventBrokerError::Internal(format!("producer outbox batch enqueue: {err}"))
-            })
+        .id(self.event_id)
+        .subject_tenant(self.subject_tenant)
+        .source(self.source.clone())
+        .subject(self.subject.clone())
+        .subject_type_of(self.subject_type.clone())
+        .occurred_at(self.occurred_at);
+        if let Some(owner) = self.subject_owner {
+            builder = builder.subject_owner(owner);
+        }
+        if let Some(trace_parent) = &self.trace_parent {
+            builder = builder.trace_parent(trace_parent.clone());
+        }
+        let mut event = builder.build()?;
+        if let Some(meta) = meta {
+            event.stamp_meta(meta);
+        }
+        Ok(event)
     }
 }
 
-#[derive(Clone)]
-pub struct ProducerOutboxQueue {
+/// The queue name the `OutboxSetup::process_outbox_payload*_for_test` hooks
+/// drain as.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub const TEST_QUEUE: &str = "event-broker-producer-test";
+
+pub(super) struct ProducerOutboxProcessor {
     producer: DbProducer,
     queue: String,
-    partitions: toolkit_db::outbox::Partitions,
+    cursor_state: SharedProducerOutboxCursor,
 }
 
-impl ProducerOutboxQueue {
-    /// Creates a queue over `producer`; fails on a blank queue name.
-    pub(crate) fn new(
-        producer: DbProducer,
-        queue: String,
-        partitions: toolkit_db::outbox::Partitions,
-    ) -> Result<Self, EventBrokerError> {
-        if queue.trim().is_empty() {
-            return Err(EventBrokerError::InvalidProducerOptions {
-                detail: "producer outbox queue name must not be empty".to_owned(),
-            });
-        }
-        Ok(Self {
+/// How a failed drain step (a broker call, the partition's producer id, the
+/// event build) is answered: a transient failure retries, anything else
+/// rejects the message with its variant name only, never its `Display`,
+/// which can quote payload values.
+pub(super) fn retry_or_reject(err: &EventBrokerError) -> MessageResult {
+    match err {
+        EventBrokerError::Transport(_)
+        | EventBrokerError::RateLimitExceeded { .. }
+        | EventBrokerError::RateLimited { .. } => MessageResult::Retry,
+        err => MessageResult::Reject(format!("producer outbox message rejected: {}", err.kind())),
+    }
+}
+
+impl ProducerOutboxProcessor {
+    /// The processor that drains `queue` through `producer`, with no chain
+    /// cursor read yet.
+    pub(super) fn new(producer: DbProducer, queue: String) -> Self {
+        Self {
             producer,
             queue,
-            partitions,
-        })
-    }
-
-    pub fn register(
-        &self,
-        builder: toolkit_db::outbox::OutboxBuilder,
-    ) -> toolkit_db::outbox::LeasedQueueBuilder {
-        builder
-            .queue(&self.queue, self.partitions)
-            .leased(ProducerOutboxProcessor {
-                producer: self.producer.clone(),
-                cursor_state: Arc::new(Mutex::new(HashMap::new())),
-            })
-    }
-
-    pub fn bind(&self, handle: &toolkit_db::outbox::OutboxHandle) -> ProducerOutbox {
-        ProducerOutbox {
-            producer: self.producer.clone(),
-            outbox: Arc::clone(handle.outbox()),
-            queue: self.queue.clone(),
-            partitions: u32::from(self.partitions.count()),
+            cursor_state: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    pub async fn start(
-        &self,
-        builder: toolkit_db::outbox::OutboxBuilder,
-    ) -> Result<ProducerOutboxHandle, EventBrokerError> {
-        let handle =
-            self.register(builder).start().await.map_err(|err| {
-                EventBrokerError::Internal(format!("start producer outbox: {err}"))
-            })?;
-        let outbox = self.bind(&handle);
-        Ok(ProducerOutboxHandle { handle, outbox })
-    }
-}
-
-pub struct ProducerOutboxHandle {
-    handle: toolkit_db::outbox::OutboxHandle,
-    outbox: ProducerOutbox,
-}
-
-impl ProducerOutboxHandle {
-    pub fn outbox(&self) -> &ProducerOutbox {
-        &self.outbox
-    }
-
-    pub async fn stop(self) {
-        self.handle.stop().await;
-    }
-}
-
-impl DbProducer {
-    #[doc(hidden)]
-    pub async fn process_outbox_payload_for_test(
-        &self,
-        payload: Vec<u8>,
-        seq: i64,
-    ) -> MessageResult {
-        self.process_outbox_payload_with_cursor_for_test(payload, seq, None)
-            .await
-    }
-
-    #[doc(hidden)]
-    pub async fn process_outbox_payload_with_cursor_for_test(
-        &self,
-        payload: Vec<u8>,
-        seq: i64,
-        initial_chained_previous: Option<i64>,
-    ) -> MessageResult {
-        let cursor_state = Arc::new(Mutex::new(HashMap::new()));
-        if let Some(previous) = initial_chained_previous
-            && let Ok(envelope) = serde_json::from_slice::<ProducerOutboxEnvelope>(&payload)
-            && let Ok(key) = cursor_key(&envelope)
+    /// Seeds the chain cursor of `payload`'s topic to `previous` for the
+    /// producer id of partition 0 of [`TEST_QUEUE`], as a drain that starts
+    /// mid-chain. A payload that does not decode, or a partition whose id
+    /// does not resolve, seeds nothing.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn seed_test_cursor(&self, payload: &[u8], previous: i64) {
+        if let Ok(envelope) = serde_json::from_slice::<ProducerOutboxEnvelope>(payload)
+            && let Ok(producer_id) = self.producer.partition_producer(TEST_QUEUE, 0).await
         {
-            cursor_state
+            self.cursor_state
                 .lock()
                 .expect("producer outbox cursor state lock poisoned")
-                .insert(key, previous);
+                .insert((producer_id, envelope.topic), previous);
         }
-        let processor = ProducerOutboxProcessor {
-            producer: self.clone(),
-            cursor_state,
-        };
+    }
+
+    /// Drains `payload` as message `seq` of partition id 0.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(super) async fn handle_test_payload(&self, payload: Vec<u8>, seq: i64) -> MessageResult {
         let msg = OutboxMessage {
             partition_id: 0,
             seq,
@@ -405,32 +269,43 @@ impl DbProducer {
             created_at: chrono::Utc::now(),
             attempts: 0,
         };
-        processor.handle(&msg).await
+        self.handle(&msg).await
     }
-}
 
-struct ProducerOutboxProcessor {
-    producer: DbProducer,
-    cursor_state: SharedProducerOutboxCursor,
-}
+    /// The producer id messages of `partition` publish under, or `None` for a
+    /// stateless producer.
+    async fn producer_for(
+        &self,
+        envelope: &ProducerOutboxEnvelope,
+        partition: i64,
+    ) -> Result<Option<ProducerId>, EventBrokerError> {
+        if envelope.producer_mode == ProducerMode::Stateless {
+            return Ok(None);
+        }
+        self.producer
+            .partition_producer(&self.queue, partition)
+            .await
+            .map(Some)
+    }
 
-impl ProducerOutboxProcessor {
     async fn event_for_message(
         &self,
         envelope: &ProducerOutboxEnvelope,
+        producer_id: Option<ProducerId>,
         seq: i64,
-    ) -> Result<Event, EventBrokerError> {
-        match envelope.producer_mode {
-            ProducerMode::Stateless | ProducerMode::Monotonic => envelope.to_event(seq, None),
-            ProducerMode::Chained => {
-                let previous = self.cursor_for(envelope).await?;
-                envelope.to_event(seq, Some(previous))
+    ) -> Result<EventV1, EventBrokerError> {
+        match (envelope.producer_mode, producer_id) {
+            (ProducerMode::Chained, Some(producer_id)) => {
+                let previous = self
+                    .cursor_for((producer_id, envelope.topic.clone()))
+                    .await?;
+                envelope.to_event(seq, Some(producer_id), Some(previous))
             }
+            _ => envelope.to_event(seq, producer_id, None),
         }
     }
 
-    async fn cursor_for(&self, envelope: &ProducerOutboxEnvelope) -> Result<i64, EventBrokerError> {
-        let key = cursor_key(envelope)?;
+    async fn cursor_for(&self, key: ProducerOutboxCursorKey) -> Result<i64, EventBrokerError> {
         if let Some(previous) = self
             .cursor_state
             .lock()
@@ -444,7 +319,7 @@ impl ProducerOutboxProcessor {
     }
 
     async fn refresh_cursor(&self, key: ProducerOutboxCursorKey) -> Result<i64, EventBrokerError> {
-        let (producer_id, topic, partition) = key.clone();
+        let (producer_id, topic) = key.clone();
         let cursors = self
             .producer
             .broker
@@ -454,8 +329,7 @@ impl ProducerOutboxProcessor {
             .topics
             .into_iter()
             .find(|t| t.topic == topic)
-            .and_then(|t| t.partitions.into_iter().find(|p| p.partition == partition))
-            .map_or(-1, |p| p.last_sequence);
+            .map_or(-1, |t| t.last_sequence);
         self.cursor_state
             .lock()
             .expect("producer outbox cursor state lock poisoned")
@@ -463,84 +337,106 @@ impl ProducerOutboxProcessor {
         Ok(last_sequence)
     }
 
+    /// The broker forgot `producer_id`: the partition gets a new one, and the
+    /// message is retried under it. The broker's chain state for the old id is
+    /// already gone, so nothing is kept by stalling.
+    async fn replace_unknown(&self, partition: i64, producer_id: ProducerId) -> MessageResult {
+        match self
+            .producer
+            .replace_unknown_producer(&self.queue, partition, producer_id)
+            .await
+        {
+            Ok(()) => MessageResult::Retry,
+            Err(err) => retry_or_reject(&err),
+        }
+    }
+
     async fn handle_sequence_violation(
         &self,
         envelope: &ProducerOutboxEnvelope,
+        producer_id: ProducerId,
+        partition: i64,
         seq: i64,
     ) -> MessageResult {
-        let key = match cursor_key(envelope) {
-            Ok(key) => key,
-            Err(err) => return MessageResult::Reject(err.to_string()),
-        };
-        let previous = match self.refresh_cursor(key).await {
+        let previous = match self
+            .refresh_cursor((producer_id, envelope.topic.clone()))
+            .await
+        {
             Ok(previous) => previous,
-            Err(EventBrokerError::Transport(_))
-            | Err(EventBrokerError::RateLimitExceeded { .. })
-            | Err(EventBrokerError::RateLimited { .. }) => return MessageResult::Retry,
-            Err(err) => return MessageResult::Reject(err.to_string()),
+            Err(EventBrokerError::UnknownProducer {
+                producer: producer_id,
+                ..
+            }) => {
+                return self.replace_unknown(partition, producer_id).await;
+            }
+            Err(err) => return retry_or_reject(&err),
         };
         if seq <= previous {
             return MessageResult::Ok;
         }
-        let event = match envelope.to_event(seq, Some(previous)) {
+        let event = match envelope.to_event(seq, Some(producer_id), Some(previous)) {
             Ok(event) => event,
-            Err(err) => return MessageResult::Reject(err.to_string()),
-        };
-        self.publish_event(&envelope.topic, event).await
-    }
-
-    async fn publish_event(&self, topic: &str, event: Event) -> MessageResult {
-        match self
-            .producer
-            .broker
-            .publish(&self.producer.ctx, &event)
-            .await
-        {
-            Ok(IngestOutcome::Accepted | IngestOutcome::Persisted) => {
-                if let Some(meta) = event.meta
-                    && let (Some(producer_id), Some(sequence), Some(partition)) =
-                        (meta.producer_id, meta.sequence, meta.partition_hint)
-                {
-                    self.cursor_state
-                        .lock()
-                        .expect("producer outbox cursor state lock poisoned")
-                        .insert(
-                            (ProducerId(producer_id), topic.to_owned(), partition),
-                            sequence,
-                        );
-                }
-                MessageResult::Ok
+            Err(err) => {
+                return MessageResult::Reject(format!(
+                    "producer outbox message rejected: {}",
+                    err.kind()
+                ));
             }
-            Ok(IngestOutcome::Duplicate) => MessageResult::Ok,
+        };
+        match self.publish(&envelope.topic, &event).await {
             Err(EventBrokerError::SequenceViolation { .. }) => MessageResult::Reject(
                 "producer outbox chained sequence divergence persisted after cursor refresh"
                     .to_owned(),
             ),
-            Err(EventBrokerError::UnknownProducer { producer_id, .. }) => {
-                self.handle_unknown_producer(producer_id).await
-            }
-            Err(EventBrokerError::Transport(_))
-            | Err(EventBrokerError::RateLimitExceeded { .. })
-            | Err(EventBrokerError::RateLimited { .. }) => MessageResult::Retry,
-            Err(err) => MessageResult::Reject(err.to_string()),
+            result => self.answer(result, partition).await,
         }
     }
 
-    async fn handle_unknown_producer(&self, producer_id: ProducerId) -> MessageResult {
-        match self.producer.handle_unknown_producer(producer_id).await {
-            Ok(UnknownProducerAction::Rotated) => MessageResult::Reject(format!(
-                "producer_id {producer_id:?} is unknown; registered replacement for future enqueues"
-            )),
-            Ok(UnknownProducerAction::AlreadyRotated) => MessageResult::Reject(format!(
-                "producer_id {producer_id:?} is unknown; local registration already rotated"
-            )),
-            Ok(UnknownProducerAction::Fail) => {
-                MessageResult::Reject(format!("producer_id {producer_id:?} is unknown"))
-            }
-            Err(EventBrokerError::Transport(_))
-            | Err(EventBrokerError::RateLimitExceeded { .. })
-            | Err(EventBrokerError::RateLimited { .. }) => MessageResult::Retry,
-            Err(err) => MessageResult::Reject(err.to_string()),
+    /// Publishes `event` and records its sequence as the chain's last for
+    /// `topic`. Every outcome means the broker holds the event: a `Duplicate`
+    /// says it holds this sequence or a later one, so the next message chains
+    /// onto it instead of paying a violation and a cursor refresh. The cursor
+    /// only ever moves forward.
+    async fn publish(
+        &self,
+        topic: &str,
+        event: &EventV1,
+    ) -> Result<IngestOutcome, EventBrokerError> {
+        let outcome = self
+            .producer
+            .broker
+            .publish(&self.producer.ctx, event, Ack::Accepted)
+            .await?;
+        // Irrefutable, so a new outcome has to decide whether it advances.
+        let (IngestOutcome::Accepted | IngestOutcome::Persisted | IngestOutcome::Duplicate) =
+            outcome;
+        if let Some(meta) = event.meta()
+            && let (Some(producer_id), Some(sequence)) = (meta.producer, meta.sequence)
+        {
+            let mut cursor_state = self
+                .cursor_state
+                .lock()
+                .expect("producer outbox cursor state lock poisoned");
+            let last = cursor_state
+                .entry((ProducerId(producer_id), topic.to_owned()))
+                .or_insert(sequence);
+            *last = (*last).max(sequence);
+        }
+        Ok(outcome)
+    }
+
+    async fn answer(
+        &self,
+        result: Result<IngestOutcome, EventBrokerError>,
+        partition: i64,
+    ) -> MessageResult {
+        match result {
+            Ok(_) => MessageResult::Ok,
+            Err(EventBrokerError::UnknownProducer {
+                producer: producer_id,
+                ..
+            }) => self.replace_unknown(partition, producer_id).await,
+            Err(err) => retry_or_reject(&err),
         }
     }
 }
@@ -550,71 +446,70 @@ impl LeasedMessageHandler for ProducerOutboxProcessor {
     async fn handle(&self, msg: &OutboxMessage) -> MessageResult {
         let envelope = match serde_json::from_slice::<ProducerOutboxEnvelope>(&msg.payload) {
             Ok(envelope) => envelope,
-            Err(err) => return MessageResult::Reject(format!("decode producer envelope: {err}")),
-        };
-        // Building the event can itself call the broker (a chained producer
-        // refreshes its cursor via `get_producer_cursors`), so the same
-        // recovery the publish arms below apply must apply here: a reaped
-        // registration surfaces as `UnknownProducer` at whichever broker call
-        // observes it first, and a transient failure is still a `Retry`. Only a
-        // genuinely unrecoverable error rejects the message.
-        let event = match self.event_for_message(&envelope, msg.seq).await {
-            Ok(event) => event,
-            Err(EventBrokerError::UnknownProducer { producer_id, .. }) => {
-                return self.handle_unknown_producer(producer_id).await;
+            Err(err) => {
+                // Serde's message quotes the payload, so only its category is
+                // logged and stored.
+                let category = json_error_category(&err);
+                tracing::error!(
+                    queue = self.queue.as_str(),
+                    partition_id = msg.partition_id,
+                    seq = msg.seq,
+                    payload_type = msg.payload_type.as_str(),
+                    reason = "undecodable",
+                    category,
+                    "producer outbox message rejected"
+                );
+                return MessageResult::Reject(format!(
+                    "undecodable producer envelope ({category})"
+                ));
             }
-            Err(EventBrokerError::Transport(_))
-            | Err(EventBrokerError::RateLimitExceeded { .. })
-            | Err(EventBrokerError::RateLimited { .. }) => return MessageResult::Retry,
-            Err(err) => return MessageResult::Reject(err.to_string()),
         };
-        match self
-            .producer
-            .broker
-            .publish(&self.producer.ctx, &event)
+        if envelope.version != PRODUCER_OUTBOX_ENVELOPE_VERSION {
+            tracing::error!(
+                queue = self.queue.as_str(),
+                partition_id = msg.partition_id,
+                seq = msg.seq,
+                payload_type = msg.payload_type.as_str(),
+                reason = "version",
+                version = envelope.version,
+                "producer outbox message rejected"
+            );
+            return MessageResult::Reject(format!(
+                "unsupported producer envelope version {}",
+                envelope.version
+            ));
+        }
+        let partition = msg.partition_id;
+        // Resolving the partition's id and building the event can both call
+        // the broker (registration, a chained cursor refresh), so they get the
+        // same recovery as the publish: a forgotten id surfaces as
+        // `UnknownProducer` at whichever call observes it first.
+        let producer_id = match self.producer_for(&envelope, partition).await {
+            Ok(producer_id) => producer_id,
+            Err(err) => return retry_or_reject(&err),
+        };
+        let event = match self
+            .event_for_message(&envelope, producer_id, msg.seq)
             .await
         {
-            Ok(IngestOutcome::Accepted | IngestOutcome::Persisted) => {
-                if let Some(meta) = event.meta
-                    && let (Some(producer_id), Some(sequence), Some(partition)) =
-                        (meta.producer_id, meta.sequence, meta.partition_hint)
-                {
-                    self.cursor_state
-                        .lock()
-                        .expect("producer outbox cursor state lock poisoned")
-                        .insert(
-                            (ProducerId(producer_id), envelope.topic.clone(), partition),
-                            sequence,
-                        );
-                }
-                MessageResult::Ok
+            Ok(event) => event,
+            Err(EventBrokerError::UnknownProducer {
+                producer: producer_id,
+                ..
+            }) => {
+                return self.replace_unknown(partition, producer_id).await;
             }
-            Ok(IngestOutcome::Duplicate) => MessageResult::Ok,
+            Err(err) => return retry_or_reject(&err),
+        };
+        match self.publish(&envelope.topic, &event).await {
             Err(EventBrokerError::SequenceViolation { .. })
                 if envelope.producer_mode == ProducerMode::Chained =>
             {
-                self.handle_sequence_violation(&envelope, msg.seq).await
+                let producer_id = producer_id.expect("a chained producer has a producer id");
+                self.handle_sequence_violation(&envelope, producer_id, partition, msg.seq)
+                    .await
             }
-            Err(EventBrokerError::UnknownProducer { producer_id, .. }) => {
-                self.handle_unknown_producer(producer_id).await
-            }
-            Err(EventBrokerError::Transport(_))
-            | Err(EventBrokerError::RateLimitExceeded { .. })
-            | Err(EventBrokerError::RateLimited { .. }) => MessageResult::Retry,
-            Err(err) => MessageResult::Reject(err.to_string()),
+            result => self.answer(result, partition).await,
         }
     }
-}
-
-fn cursor_key(
-    envelope: &ProducerOutboxEnvelope,
-) -> Result<ProducerOutboxCursorKey, EventBrokerError> {
-    let producer_id = envelope.producer_id.ok_or_else(|| {
-        EventBrokerError::Internal("producer outbox envelope is missing producer_id".to_owned())
-    })?;
-    Ok((
-        producer_id,
-        envelope.topic.clone(),
-        envelope.broker_partition,
-    ))
 }

@@ -48,6 +48,10 @@ pub(crate) fn audit_request_id(headers: &axum::http::HeaderMap) -> String {
 pub mod access_dto;
 pub mod access_handlers;
 pub mod access_routes;
+pub mod activation_dto;
+pub mod activation_handlers;
+pub mod activation_routes;
+pub mod browse_narrowing;
 pub mod declaration_dto;
 pub mod declaration_handlers;
 pub mod declaration_routes;
@@ -131,6 +135,10 @@ mod if_match_tests;
 mod read_surface_tests;
 
 #[cfg(test)]
+#[path = "browse_narrowing_tests.rs"]
+mod browse_narrowing_tests;
+
+#[cfg(test)]
 #[path = "category_surface_tests.rs"]
 mod category_surface_tests;
 
@@ -147,5 +155,25 @@ mod declaration_surface_tests;
 mod revival_surface_tests;
 
 #[cfg(test)]
+#[path = "declaration_purge_surface_tests.rs"]
+mod declaration_purge_surface_tests;
+
+#[cfg(test)]
 #[path = "value_surface_tests.rs"]
 mod value_surface_tests;
+
+#[cfg(test)]
+#[path = "boundary_surface_tests.rs"]
+mod boundary_surface_tests;
+
+#[cfg(test)]
+#[path = "history_actor_names_tests.rs"]
+mod history_actor_names_tests;
+
+#[cfg(test)]
+#[path = "history_subtree_surface_tests.rs"]
+mod history_subtree_surface_tests;
+
+#[cfg(test)]
+#[path = "activation_surface_tests.rs"]
+mod activation_surface_tests;

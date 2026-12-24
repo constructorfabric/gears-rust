@@ -6,6 +6,10 @@
 //! crate and are re-exported here; exact arithmetic, rounding and allocation live
 //! there too (feature `exact`), the currency-scale registry is gear-internal.
 
+// The rate-provider plugin spec is a local declaration: `bss-ledger` publishes
+// it (`gts_publication(crates = [.., bss_ledger_sdk])`).
+toolkit_gts::declare_gts_inventory!();
+
 pub mod api;
 pub mod bill_run_finished;
 pub mod close;

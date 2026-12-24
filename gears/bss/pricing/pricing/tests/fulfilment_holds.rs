@@ -911,6 +911,7 @@ async fn successor_revision_with_different_window_cannot_replace_accepted_entry(
 }
 
 mod fulfilment_support;
+mod service_grant_support;
 #[tokio::test]
 async fn off_sale_allows_old_descriptors_and_no_meter_or_dated_sku_refresh() {
     let f = fixture().await;
@@ -1062,5 +1063,595 @@ async fn receipt_id_scoped_grant_applies_to_parent_before_child_rows_or_replay()
     assert_eq!(hold_counts(&f).await, (1, 2));
 }
 
+/// D-524: the book must sell on the acceptance day and on the start day. The fixture accepts on
+/// 2026-10-01 at 10:00 UTC. Closing the book before that day refuses a fresh check as
+/// `NotSellable`; opening it only after that day does too; the receipt already written still
+/// reads back and still holds (owner, 2026-10-06: only the new sale is refused). A fresh sale is a
+/// new order version; the accepted order line replays its original receipt.
+#[tokio::test]
+async fn book_outside_its_window_refuses_a_fresh_sale_and_keeps_the_receipt() {
+    for (column, value, key) in [
+        ("valid_until", "2026-10-01", "closed"),
+        ("valid_from", "2026-10-02", "not-yet"),
+    ] {
+        let f = fixture().await;
+        let a = accept(&f).await;
+        f.execute(&format!(
+            "UPDATE pricing_price_book SET {column}='{value}', version=version+1"
+        ))
+        .await;
+        let mut fresh = f.query.clone();
+        fresh.order_version = 2;
+        reason(
+            &f.sellability
+                .check(&f.ctx, fresh, meta(key))
+                .await
+                .unwrap_err(),
+            "NotSellable",
+        );
+        assert_eq!(
+            f.counts().await.0,
+            1,
+            "{key}: the refused check wrote no acceptance"
+        );
+        assert_eq!(
+            f.sellability
+                .check(&f.ctx, f.query.clone(), meta(&format!("replay-{key}")))
+                .await
+                .unwrap(),
+            a,
+            "{key}: the accepted order line replays its receipt"
+        );
+        assert_eq!(
+            f.acceptance
+                .acceptance(&f.ctx, receipt_query(&a))
+                .await
+                .unwrap(),
+            a,
+            "{key}"
+        );
+        let held = hold(&f, &a, &format!("hold-{key}")).await;
+        assert_eq!(held.bindings, a.bindings, "{key}");
+    }
+}
+
+/// D-524: each day is judged alone. The start-day leg accepts on 2026-10-01 at 10:00 a sale that
+/// starts on 2026-10-02 at 09:00: a book closing on 2026-10-02 refuses it, one open to 2026-10-03
+/// sells it. The acceptance-day leg accepts on 2026-09-30 at 23:00 a sale that starts on 2026-10-01
+/// at 10:00: a book opening on 2026-10-01 refuses it, one open from 2026-09-30 sells it.
+#[tokio::test]
+async fn book_window_judges_the_acceptance_day_and_the_start_day_each_alone() {
+    let at = |day: &str, hour: i64| {
+        seam_support::date(day).midnight().assume_utc() + time::Duration::hours(hour)
+    };
+    for (leg, now, start, column, refused, sells) in [
+        (
+            "start-day",
+            at("2026-10-01", 10),
+            at("2026-10-02", 9),
+            "valid_until",
+            "2026-10-02",
+            "2026-10-03",
+        ),
+        (
+            "acceptance-day",
+            at("2026-09-30", 23),
+            at("2026-10-01", 10),
+            "valid_from",
+            "2026-10-01",
+            "2026-09-30",
+        ),
+    ] {
+        let f = fixture().await;
+        *f.clock.0.lock() = now;
+        let mut q = f.query.clone();
+        q.start_at = start;
+        f.execute(&format!(
+            "UPDATE pricing_price_book SET {column}='{refused}', version=version+1"
+        ))
+        .await;
+        reason(
+            &f.sellability
+                .check(&f.ctx, q.clone(), meta(leg))
+                .await
+                .expect_err(leg),
+            "NotSellable",
+        );
+        assert_eq!(
+            f.counts().await.0,
+            0,
+            "{leg}: the refused check wrote no acceptance"
+        );
+        f.execute(&format!(
+            "UPDATE pricing_price_book SET {column}='{sells}', version=version+1"
+        ))
+        .await;
+        let accepted = f
+            .sellability
+            .check(&f.ctx, q, meta(&format!("{leg}-control")))
+            .await
+            .unwrap();
+        assert_eq!(
+            (accepted.accepted_at, accepted.query.start_at),
+            (now, start),
+            "{leg}: the window covering both days sells"
+        );
+    }
+}
+
+/// D-524: the commit judges the window again on its own clock. Observed at 2026-10-01 23:30 for a
+/// sale starting then, the book (closing on 2026-10-02) sells; the meter answer moves the clock past
+/// midnight, so the commit's day is 2026-10-02 and the receipt would be dated on a day the book does
+/// not sell: `NotSellable`, and nothing is written.
+#[tokio::test]
+async fn book_window_is_judged_again_on_the_commit_clock() {
+    let mut f = AcceptanceFixture::new().await;
+    let late = time::Duration::minutes(23 * 60 + 30);
+    f.query.start_at += late;
+    f.clock.advance(late);
+    f.execute("UPDATE pricing_price_book SET valid_until='2026-10-02', version=version+1")
+        .await;
+    f.hook(vec![], Some(time::Duration::hours(1)), false);
+    reason(
+        &f.sellability
+            .check(&f.ctx, f.query.clone(), meta("midnight"))
+            .await
+            .unwrap_err(),
+        "NotSellable",
+    );
+    assert_eq!(
+        f.counts().await.0,
+        0,
+        "the refused commit wrote no acceptance"
+    );
+}
+
+/// D-524: the observation judges the window on its own day. Observed at 2026-10-01 23:30 for a sale
+/// starting on 2026-10-02 at 00:30, a book opening on 2026-10-02 does not sell on the observation
+/// day; the meter answer moves the clock past midnight, so the commit alone would find both days
+/// inside the window. The observation refuses it: `NotSellable`, and nothing is written.
+#[tokio::test]
+async fn book_window_is_judged_on_the_observation_day() {
+    let mut f = AcceptanceFixture::new().await;
+    let late = time::Duration::minutes(23 * 60 + 30);
+    f.query.start_at += late + time::Duration::hours(1);
+    f.clock.advance(late);
+    f.execute("UPDATE pricing_price_book SET valid_from='2026-10-02', version=version+1")
+        .await;
+    f.hook(vec![], Some(time::Duration::hours(1)), false);
+    reason(
+        &f.sellability
+            .check(&f.ctx, f.query.clone(), meta("before-opening"))
+            .await
+            .unwrap_err(),
+        "NotSellable",
+    );
+    assert_eq!(
+        f.counts().await.0,
+        0,
+        "the refused observation wrote no acceptance"
+    );
+}
+
+/// D-525 end to end: a stored minimum fee on the fixture's usage price (its billing-cycle,
+/// subscription-line policy) is sold through the real check and frozen in the receipt's binding.
+#[tokio::test]
+async fn a_minimum_fee_reaches_the_receipt_through_the_real_check() {
+    let f = fixture().await;
+    // Stored as canonical text (D-527): no trailing fractional zero.
+    f.execute("UPDATE pricing_price SET min_fee='0.1', version=version+1")
+        .await;
+    let resolved = f.resolved().await;
+    let mut q = f.query.clone();
+    q.resolved_bindings_digest =
+        bss_pricing_sdk::digest::selected_bindings_digest(&resolved, &q.selections).unwrap();
+    let a = f.sellability.check(&f.ctx, q, meta("floor")).await.unwrap();
+    assert_eq!(
+        a.bindings[0].price.minimum_fee,
+        Some("0.1".parse::<rust_decimal::Decimal>().unwrap())
+    );
+}
+
 #[path = "review_fix/mod.rs"]
 mod review_fix;
+
+/// D-555: the receipt providers on a policy of one [`service_grant_support::ServiceGrant`].
+fn on_grant(
+    f: &AcceptanceFixture,
+    grant: std::sync::Arc<service_grant_support::ServiceGrant>,
+) -> (
+    bss_pricing::api::sellability::SellabilityProvider,
+    bss_pricing::api::pricing_acceptance::PricingAcceptanceProvider,
+) {
+    let service = std::sync::Arc::new(
+        bss_pricing::infra::commercial_terms::CommercialTermsService::new(
+            f.fixture.state.clone(),
+            std::sync::Arc::new(authz_resolver_sdk::PolicyEnforcer::new(grant)),
+            f.clock.clone(),
+            bss_pricing::config::SellerHoldPolicy::default(),
+        ),
+    );
+    (
+        bss_pricing::api::sellability::SellabilityProvider::new(service.clone()),
+        bss_pricing::api::pricing_acceptance::PricingAcceptanceProvider::new(service),
+    )
+}
+/// A platform service subject homed in `tenant`.
+fn service_principal(tenant: Uuid) -> toolkit_security::SecurityContext {
+    toolkit_security::SecurityContext::builder()
+        .subject_id(Uuid::new_v4())
+        .subject_tenant_id(tenant)
+        .subject_type(bss_pricing::authz::SERVICE_SUBJECT_TYPES[0])
+        .build()
+        .unwrap()
+}
+fn decision(
+    resource: &str,
+    action: &str,
+    context_tenant: Option<Uuid>,
+) -> service_grant_support::Decision {
+    (
+        format!("gts.cf.bss.pricing.{resource}.v1~"),
+        action.to_owned(),
+        context_tenant,
+        Some(authz_resolver_sdk::models::TenantMode::RootOnly),
+    )
+}
+/// [`decision`] in full: the owner tenant and the receipt the request named, so a receipt
+/// decision that named no receipt, a scope over every receipt of the seller, would not pass.
+fn asked(
+    resource: &str,
+    action: &str,
+    context_tenant: Option<Uuid>,
+    owner: Uuid,
+    id: Uuid,
+) -> service_grant_support::Asked {
+    let (rt, action, context, mode) = decision(resource, action, context_tenant);
+    (rt, action, context, mode, Some(owner), Some(id))
+}
+
+/// Who Products saw on each SKU read since `from`: subject id, subject type and tenant.
+fn sku_readers_since(f: &AcceptanceFixture, from: usize) -> Vec<plan_support::Caller> {
+    f.catalog.sku_readers.lock().unwrap()[from..].to_vec()
+}
+/// `principal` asking for `tenant`, as Products records a SKU read.
+fn as_caller(principal: &toolkit_security::SecurityContext, tenant: Uuid) -> plan_support::Caller {
+    (
+        principal.subject_id(),
+        principal.subject_type().map(str::to_owned),
+        tenant,
+    )
+}
+
+/// D-555: a service principal homed in another tenant (the platform root) checks a receipt's
+/// fulfilment and reads it on one `acceptance × service_read` decision in the catalog tenant.
+/// It needs no price read: the receipt's prices are read in its catalog tenant. Its SKUs are read
+/// as the caller, in the catalog tenant, and Products admits it on its own `sku × service_read`
+/// grant at the seller (products P-D-283), not as pricing's system actor. A hold stays on its
+/// own gate.
+#[tokio::test]
+async fn a_service_principal_of_another_tenant_checks_and_reads_in_the_catalog_tenant() {
+    let f = fixture().await;
+    let a = accept(&f).await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = service_grant_support::ServiceGrant::new(seller);
+    let (sell, receipts) = on_grant(&f, grant.clone());
+    let principal = service_principal(Uuid::new_v4());
+    f.catalog
+        .service_readers([(principal.subject_id(), seller)]);
+    let from = f.catalog.sku_readers.lock().unwrap().len();
+    let q = AcceptanceFixture::fulfilment_query(&a);
+
+    let eligibility = sell.check_fulfilment(&principal, q.clone()).await.unwrap();
+    assert_eq!(eligibility.acceptance_id, a.acceptance_id);
+    assert_eq!(eligibility.valid_before, a.hold_until);
+    assert_eq!(
+        grant.asked(),
+        vec![asked(
+            "acceptance",
+            "service_read",
+            Some(seller),
+            seller,
+            a.acceptance_id
+        )],
+        "one decision, in the catalog tenant, on the receipt"
+    );
+    let seen = sku_readers_since(&f, from);
+    assert!(!seen.is_empty(), "the check reads the live SKUs");
+    assert!(
+        seen.iter().all(|c| *c == as_caller(&principal, seller)),
+        "Products saw the caller in the catalog tenant: {seen:?}"
+    );
+
+    let read = receipts
+        .acceptance(&principal, receipt_query(&a))
+        .await
+        .unwrap();
+    assert!(
+        read.plan_label.is_some(),
+        "the service read returns the frozen plan label"
+    );
+    assert_eq!(read.plan_label, a.plan_label);
+    assert_eq!(read, a);
+    assert_eq!(
+        grant.asked()[1],
+        asked(
+            "acceptance",
+            "service_read",
+            Some(seller),
+            seller,
+            a.acceptance_id
+        )
+    );
+
+    let refused = receipts
+        .hold(&principal, q, meta("service"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        grant.seen().last().cloned(),
+        Some(decision("acceptance", "hold", None)),
+        "a hold is asked at the caller's own tenant"
+    );
+    assert_eq!(hold_counts(&f).await, (0, 0));
+}
+
+/// D-555: a service-path scope that does not hold the catalog tenant (the role assigned at the
+/// platform root answers `In([root])`) is refused before any receipt, price or SKU is read.
+#[tokio::test]
+async fn a_service_path_scope_without_the_catalog_tenant_is_refused() {
+    let f = fixture().await;
+    let a = accept(&f).await;
+    let seller = f.ctx.subject_tenant_id();
+    let root = Uuid::new_v4();
+    let grant = service_grant_support::ServiceGrant::new(root);
+    let (sell, receipts) = on_grant(&f, grant.clone());
+    let principal = service_principal(root);
+    let reads = f.catalog.reads.load(Ordering::SeqCst);
+
+    let refused = sell
+        .check_fulfilment(&principal, AcceptanceFixture::fulfilment_query(&a))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    let refused = receipts
+        .acceptance(&principal, receipt_query(&a))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+
+    assert_eq!(
+        grant.asked(),
+        vec![
+            asked(
+                "acceptance",
+                "service_read",
+                Some(seller),
+                seller,
+                a.acceptance_id
+            );
+            2
+        ]
+    );
+    assert_eq!(f.catalog.reads.load(Ordering::SeqCst), reads);
+}
+
+/// D-555, D-567: a service principal naming a nil catalog tenant never takes the service read
+/// path (`authz::takes_service_read`): a fresh check and a receipt read each ask the `read` gate
+/// at its own tenant, which refuses it, before any receipt, price or SKU is read.
+#[tokio::test]
+async fn a_service_principal_naming_a_nil_catalog_tenant_keeps_the_read_gate() {
+    let f = fixture().await;
+    let a = accept(&f).await;
+    let grant = service_grant_support::ServiceGrant::new(f.ctx.subject_tenant_id());
+    let (sell, receipts) = on_grant(&f, grant.clone());
+    let principal = service_principal(Uuid::new_v4());
+    let reads = f.catalog.reads.load(Ordering::SeqCst);
+
+    let mut q = AcceptanceFixture::fulfilment_query(&a);
+    q.tenant_axes.seller_tenant_id = Uuid::nil();
+    let refused = sell.check_fulfilment(&principal, q).await.unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    let mut r = receipt_query(&a);
+    r.catalog.tenant_id = Uuid::nil();
+    let refused = receipts.acceptance(&principal, r).await.unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+
+    assert_eq!(
+        grant.asked(),
+        vec![asked("acceptance", "read", None, Uuid::nil(), a.acceptance_id); 2]
+    );
+    assert_eq!(f.catalog.reads.load(Ordering::SeqCst), reads);
+}
+
+/// D-555, products P-D-283: the same principal without Products' `sku × service_read` grant at
+/// the seller (it holds one at its own tenant) passes pricing's gate, and Products refuses its SKU
+/// read: a 403 that `check_fulfilment` returns unchanged, as it returns a Products refusal to a
+/// caller of the catalog's tenant without products `read`. Nothing is written.
+#[tokio::test]
+async fn a_service_principal_without_the_products_grant_is_refused_by_products() {
+    let f = fixture().await;
+    let a = accept(&f).await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = service_grant_support::ServiceGrant::new(seller);
+    let (sell, _) = on_grant(&f, grant.clone());
+    let root = Uuid::new_v4();
+    let principal = service_principal(root);
+    f.catalog.service_readers([(principal.subject_id(), root)]);
+    let from = f.catalog.sku_readers.lock().unwrap().len();
+    let before = f.counts().await;
+
+    let refused = sell
+        .check_fulfilment(&principal, AcceptanceFixture::fulfilment_query(&a))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        bss_pricing::infra::commercial_terms::errors::commercial_reason(&refused).as_deref(),
+        Some("SKU_SERVICE_READ_DENIED"),
+        "Products' refusal, unchanged"
+    );
+    assert_eq!(
+        grant.asked(),
+        vec![asked(
+            "acceptance",
+            "service_read",
+            Some(seller),
+            seller,
+            a.acceptance_id
+        )]
+    );
+    assert_eq!(
+        sku_readers_since(&f, from),
+        vec![as_caller(&principal, seller)],
+        "asked once, as the caller"
+    );
+    assert_eq!(f.counts().await, before);
+    assert_eq!(hold_counts(&f).await, (0, 0));
+}
+
+/// D-555: a caller of the catalog's own tenant keeps the `read` gate of a fresh check (D-506,
+/// D-511): the receipt and each price are decided at its own tenant, with no context tenant. A
+/// service subject of that tenant asks `read` too, so a role that names only `service_read`
+/// does not reach it.
+#[tokio::test]
+async fn an_own_tenant_caller_keeps_the_read_gate_of_a_fresh_check() {
+    let f = fixture().await;
+    let a = accept(&f).await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = service_grant_support::ServiceGrant::new(seller);
+    let (sell, _) = on_grant(&f, grant.clone());
+    let q = AcceptanceFixture::fulfilment_query(&a);
+
+    sell.check_fulfilment(&f.ctx, q.clone()).await.unwrap();
+    assert_eq!(
+        grant.seen(),
+        vec![
+            decision("acceptance", "read", None),
+            decision("price", "read", None),
+        ]
+    );
+
+    let refused = sell
+        .check_fulfilment(&service_principal(seller), q)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        grant.seen().last().cloned(),
+        Some(decision("acceptance", "read", None))
+    );
+}
+
+/// `check` freezes the plan's code, name and `rev_no`. A later rename changes `plan_labels` and
+/// leaves the receipt, including a replay of the same key, on the name it was sold under.
+#[tokio::test]
+async fn check_freezes_the_plan_label_and_a_rename_does_not_change_it() {
+    use bss_pricing_sdk::read::{PlanLabelsQuery, PlanQuery};
+    let f = fixture().await;
+    let catalog = CatalogRef {
+        tenant_id: f.ctx.subject_tenant_id(),
+    };
+    let path = format!("/plans/{}", f.query.plan_id);
+    let (status, plan, tag) = f
+        .fixture
+        .call("GET", &path, serde_json::json!({}), None, None)
+        .await;
+    assert_eq!(status, 200, "{plan}");
+    let code = plan["code"].as_str().unwrap().to_owned();
+    let name = plan["name"].as_str().unwrap().to_owned();
+    let revision = f
+        .read
+        .current_revision(
+            &f.ctx,
+            PlanQuery {
+                catalog: catalog.clone(),
+                plan_id: f.query.plan_id,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(revision.revision_id, f.query.plan_revision_id);
+
+    let issued = accept(&f).await;
+    let label = issued.plan_label.clone().unwrap();
+    assert_eq!(
+        (label.code.as_str(), label.name.as_str(), label.revision_no),
+        (code.as_str(), name.as_str(), revision.revision_no)
+    );
+    assert_eq!(
+        f.acceptance
+            .acceptance(&f.ctx, receipt_query(&issued))
+            .await
+            .unwrap()
+            .plan_label,
+        Some(label.clone())
+    );
+    assert_eq!(accept(&f).await.plan_label, Some(label.clone()));
+
+    let renamed = "Sold under another name";
+    let (status, body, _) = f
+        .fixture
+        .call(
+            "PATCH",
+            &path,
+            serde_json::json!({"name": renamed}),
+            Some(&tag),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["name"], renamed);
+    let labels = f
+        .read
+        .plan_labels(
+            &f.ctx,
+            PlanLabelsQuery {
+                catalog,
+                plan_ids: vec![f.query.plan_id],
+            },
+        )
+        .await
+        .unwrap();
+    let live = labels
+        .items
+        .iter()
+        .find(|item| item.plan_id == f.query.plan_id)
+        .unwrap();
+    assert_eq!(live.name, renamed);
+    assert_eq!(live.code, code);
+    assert_eq!(
+        f.acceptance
+            .acceptance(&f.ctx, receipt_query(&issued))
+            .await
+            .unwrap()
+            .plan_label,
+        Some(label.clone())
+    );
+    assert_eq!(accept(&f).await.plan_label, Some(label));
+}
+
+/// A row written before the label existed replays and reads with no label: the stored document
+/// is this acceptance's own receipt without the member.
+#[tokio::test]
+async fn a_pre_label_row_replays_and_reads_without_a_label() {
+    use bss_pricing::infra::commercial_terms::wire;
+    let f = fixture().await;
+    let issued = accept(&f).await;
+    assert!(issued.plan_label.is_some());
+    let unlabelled = AcceptanceReceipt {
+        plan_label: None,
+        ..issued.clone()
+    };
+    let stored = wire::encode_acceptance(&unlabelled).unwrap();
+    assert!(!stored.contains("plan_label"), "{stored}");
+    store_receipt(&f, &stored).await;
+    assert_eq!(accept(&f).await, unlabelled);
+    let read = f
+        .acceptance
+        .acceptance(&f.ctx, receipt_query(&issued))
+        .await
+        .unwrap();
+    assert_eq!(read, unlabelled);
+}

@@ -149,7 +149,22 @@ pub async fn list_page(
             has_more: page.has_more,
         })
         .collect();
-    let merged = merge::merge(prepared.order, prepared.limit, &prepared.keys, views);
+    let mut merged = merge::merge(
+        prepared.sort,
+        prepared.order,
+        prepared.limit,
+        &prepared.keys,
+        views,
+    );
+    // A forbidden source can become readable again on a continuation. Preserve its
+    // last returned unit so restoring the grant cannot replay an earlier page.
+    for source in &sources {
+        if source.status == SourceHealth::Forbidden
+            && let Some(key) = prepared.keys.get(&source.name)
+        {
+            merged.keys.insert(source.name.clone(), *key);
+        }
+    }
     let unavailable: Vec<String> = sources
         .iter()
         .filter(|row| row.status == SourceHealth::Unavailable)
@@ -157,6 +172,7 @@ pub async fn list_page(
         .collect();
     let next_cursor = if merged.has_more {
         Some(cursor::encode(
+            prepared.sort,
             prepared.order,
             &prepared.hash,
             &merged.keys,
@@ -334,10 +350,6 @@ enum Ask {
     Unavailable,
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "each source answer is logged on the arm that classifies it"
-)]
 async fn ask_page(
     hub: &ClientHub,
     name: &str,
@@ -351,13 +363,14 @@ async fn ask_page(
     };
     let query = SourcePageQuery {
         narrowing: prepared.narrowing.clone(),
+        sort: prepared.sort,
         order: prepared.order,
         limit: prepared.limit,
         after,
         impact: prepared.impact,
     };
     match source.page(ctx, &query).await {
-        Ok(page) => Ok(Ask::Ready(page)),
+        Ok(page) => Ok(checked_page(name, &query, page)),
         Err(err) if is_forbidden(&err) => {
             tracing::warn!(source = %name, error = %err, "bss-approvals: source forbidden");
             Ok(Ask::Forbidden)
@@ -370,16 +383,26 @@ async fn ask_page(
     }
 }
 
+/// Merging a misordered page could skip or repeat units. Treat that source as unavailable.
+fn checked_page(name: &str, query: &SourcePageQuery, page: SourcePage) -> Ask {
+    if merge::in_order(query.sort, query.order, query.after, &page.units) {
+        return Ask::Ready(page);
+    }
+    tracing::warn!(
+        source = %name,
+        sort = ?query.sort,
+        order = ?query.order,
+        "bss-approvals: source page is not in the asked order; treated as unavailable"
+    );
+    Ask::Unavailable
+}
+
 enum AskCount {
     Ready(SourceCounts),
     Forbidden,
     Unavailable,
 }
 
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "each source answer is logged on the arm that classifies it"
-)]
 async fn ask_counts(
     hub: &ClientHub,
     name: &str,

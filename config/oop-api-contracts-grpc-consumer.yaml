@@ -1,0 +1,60 @@
+# Local multi-process: api-contracts-grpc-consumer OoP gear.
+#
+# Run:
+#   TOOLKIT_DIRECTORY_ENDPOINT=http://127.0.0.1:50051 \
+#     cargo run -p cf-api-contracts-grpc-consumer --features oop_module --bin api-contracts-grpc-consumer-oop \
+#       -- --config config/oop-api-contracts-grpc-consumer.yaml
+#
+# Then:
+#   curl -X POST -H 'Authorization: Bearer oop-e2e-token' -H 'Content-Type: application/json' \
+#     -d '{"amount_cents":1000,"currency":"USD","description":"test"}' \
+#     http://127.0.0.1:9094/api-contracts-grpc-consumer/v1/charge
+#
+# The consumer calls the PaymentApi contract of the SEPARATE api-contracts provider
+# process over gRPC: `#[toolkit::consumes(.., transport = grpc)]` resolves the
+# api_contracts.payment.v1.PaymentApi service through the DirectoryService on each
+# call, and /readyz stays 503 until the provider has published it. No
+# clients.consumes.api-contracts.grpc_endpoint here: that would pin the address and
+# skip the directory.
+
+server:
+  home_dir: "~/.cf-gears-api-contracts-grpc-consumer"
+
+logging:
+  default:
+    console_level: info
+    file: "logs/oop-api-contracts-grpc-consumer.log"
+    file_level: info
+
+oop_http:
+  listen_addr: "127.0.0.1:9094"
+  advertise_uri: "http://127.0.0.1:9094"
+  allow_loopback_advertise: true
+  # Platform-plane workload credential (shared with flight-control): the AuthN
+  # plugin instance is published to and read from flight-control's types
+  # registry, found in the directory.
+  internal_auth:
+    provider: shared_secret
+    secret: "oop-e2e-internal-token"
+  # Explicit; these are also the defaults. For one slow route, set the deadline on its operation
+  # (`.request_timeout(..)` or `.no_request_timeout()`); the body cap then stays in force.
+  # `request_limits: {enabled: false}` removes not only the deadline but also the body cap, on every
+  # route that does not declare its own body limit.
+  request_limits:
+    body_limit_bytes: 16777216
+    request_timeout: 30s
+
+gears:
+  api-contracts-grpc-consumer:
+    config: {}
+
+  # Embedded tenant-plane authn stack, over flight-control's types registry.
+  authn-resolver:
+    config:
+      vendor: "constructorfabric"
+
+  static-authn-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 100
+      mode: accept_all

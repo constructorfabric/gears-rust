@@ -1,9 +1,29 @@
 // Created: 2026-04-16 by Constructor Tech
 // @cpt-dod:cpt-cf-resource-group-dod-sdk-foundation-sdk-traits:p1
 //! SDK trait contracts for the resource-group gear.
+//!
+//! [`ResourceGroupApi`] and [`PlatformResourceGroupReadApi`] are
+//! `#[toolkit::contract]`s: the same trait serves in-process
+//! consumption (the gear registers a local implementation in `ClientHub`) and
+//! out-of-process consumption (the REST clients generated from the
+//! [`rest`](crate::rest) projections). A consumer never branches on the binding
+//! mode.
+//!
+//! The context type of each trait is its authentication plane
+//! (`cpt-cf-adr-two-plane-auth`):
+//!
+//! - [`ResourceGroupApi`] takes the caller's tenant [`SecurityContext`]; over
+//!   REST its bearer token is forwarded and RG authorizes the original caller.
+//! - [`PlatformResourceGroupReadApi`] takes a [`PlatformSecurityContext`]; its
+//!   reads bypass authorization, so over REST they accept only a workload's
+//!   internal credential, never a tenant bearer.
+//!
+//! [`ResourceGroupTenantCleanup`] and [`ResourceGroupTenantOwnership`] are plain
+//! traits for tenant-lifecycle callers in RG's process; they have no remote form
+//! yet.
 
 use async_trait::async_trait;
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 
 use toolkit_odata::{ODataQuery, Page};
 use uuid::Uuid;
@@ -11,69 +31,60 @@ use uuid::Uuid;
 use toolkit_canonical_errors::CanonicalError;
 
 use crate::models::{
-    CreateGroupRequest, CreateTypeRequest, ResourceGroup, ResourceGroupMembership,
-    ResourceGroupType, ResourceGroupWithDepth, UpdateGroupRequest, UpdateTypeRequest,
+    CreateGroupRequest, ResourceGroup, ResourceGroupMembership, ResourceGroupWithDepth,
+    UpdateGroupRequest,
 };
 
-/// Client trait for resource-group type management.
+/// Former name of [`ResourceGroupApi`], kept so existing callers compile.
+///
+/// `ClientHub` keys by the trait, so `get::<dyn ResourceGroupClient>()` and
+/// `get::<dyn ResourceGroupApi>()` resolve the same registration.
+pub use self::ResourceGroupApi as ResourceGroupClient;
+
+/// Contract for resource groups and memberships, authorized as the caller.
+///
+/// RG type definitions are not part of this contract: the types registry is
+/// their only catalogue, and owners publish them (`gts_publication`).
 ///
 /// Consumers obtain this from `ClientHub`:
 /// ```ignore
-/// let client = hub.get::<dyn ResourceGroupClient>()?;
-/// let rg_type = client.get_type(&ctx, tenant_resource_group_type).await?;
+/// let client = hub.get::<dyn ResourceGroupApi>()?;
+/// let group = client.get_group(&ctx, group_id).await?;
 /// ```
+///
+/// This is a **tenant-plane** contract: every operation runs under the
+/// caller's `SecurityContext` and RG enforces the PDP's scope for it. Over
+/// REST the generated client forwards the context's bearer token, so a context
+/// without one (a system actor built in code) is rejected as unauthenticated.
+///
+/// # Resource ids over REST
+///
+/// The membership operations carry `resource_id` as a URL path segment. The
+/// generated client refuses an empty id, `.` and `..` with an `Internal` error
+/// before it sends anything: a proxy may collapse such a segment and route the
+/// request elsewhere. The in-process binding does not have this limit, so do
+/// not use these values as resource ids.
 ///
 /// # Error envelope
 ///
 /// Per [ADR 0005][adr] every fallible method returns
 /// `Result<_, CanonicalError>`. The single authoritative AIP-193 ladder
 /// (`From<DomainError> for CanonicalError`) lives in the impl crate's
-/// `api::rest::error`; this trait surfaces that envelope unchanged.
+/// `api::rest::error`; this trait surfaces that envelope unchanged, in process
+/// and over REST alike (the REST route renders it as an RFC 9457 problem and
+/// the generated client restores the same variant).
 /// Consumers may propagate it, or opt into the typed
 /// [`ResourceGroupError`](crate::ResourceGroupError) projection
 /// (`From<CanonicalError>`) for flat dispatch — see its gear docs for
 /// the dispatch table and the three integration patterns.
 ///
 /// [adr]: https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
-#[async_trait]
-pub trait ResourceGroupClient: Send + Sync {
-    // -- Type lifecycle --
-
-    /// Create a new GTS type definition.
-    async fn create_type(
-        &self,
-        ctx: &SecurityContext,
-        request: CreateTypeRequest,
-    ) -> Result<ResourceGroupType, CanonicalError>;
-
-    /// Get a GTS type definition by its code (GTS type path).
-    async fn get_type(
-        &self,
-        ctx: &SecurityContext,
-        code: &str,
-    ) -> Result<ResourceGroupType, CanonicalError>;
-
-    /// List GTS type definitions with `OData` filtering and cursor-based pagination.
-    async fn list_types(
-        &self,
-        ctx: &SecurityContext,
-        query: &ODataQuery,
-    ) -> Result<Page<ResourceGroupType>, CanonicalError>;
-
-    /// Update a GTS type definition (full replacement).
-    async fn update_type(
-        &self,
-        ctx: &SecurityContext,
-        code: &str,
-        request: UpdateTypeRequest,
-    ) -> Result<ResourceGroupType, CanonicalError>;
-
-    /// Delete a GTS type definition. Fails if groups of this type exist.
-    async fn delete_type(&self, ctx: &SecurityContext, code: &str) -> Result<(), CanonicalError>;
-
+#[toolkit::contract(gear = "resource-group", version = "v1")]
+pub trait ResourceGroupApi: Send + Sync {
     // -- Group lifecycle --
 
     /// Create a new resource group.
+    #[idempotency(NonIdempotentWrite)]
     async fn create_group(
         &self,
         ctx: &SecurityContext,
@@ -81,13 +92,15 @@ pub trait ResourceGroupClient: Send + Sync {
     ) -> Result<ResourceGroup, CanonicalError>;
 
     /// Get a resource group by ID.
+    #[idempotency(SafeRead)]
     async fn get_group(
         &self,
         ctx: &SecurityContext,
-        id: Uuid,
+        group_id: Uuid,
     ) -> Result<ResourceGroup, CanonicalError>;
 
     /// List resource groups with `OData` filtering and cursor-based pagination.
+    #[idempotency(SafeRead)]
     async fn list_groups(
         &self,
         ctx: &SecurityContext,
@@ -95,10 +108,11 @@ pub trait ResourceGroupClient: Send + Sync {
     ) -> Result<Page<ResourceGroup>, CanonicalError>;
 
     /// Update a resource group (full replacement).
+    #[idempotency(IdempotentWrite)]
     async fn update_group(
         &self,
         ctx: &SecurityContext,
-        id: Uuid,
+        group_id: Uuid,
         request: UpdateGroupRequest,
     ) -> Result<ResourceGroup, CanonicalError>;
 
@@ -108,7 +122,12 @@ pub trait ResourceGroupClient: Send + Sync {
     /// if the group has child
     /// groups or active memberships. For force-cascade behaviour use
     /// [`Self::delete_group_cascade`].
-    async fn delete_group(&self, ctx: &SecurityContext, id: Uuid) -> Result<(), CanonicalError>;
+    #[idempotency(IdempotentWrite)]
+    async fn delete_group(
+        &self,
+        ctx: &SecurityContext,
+        group_id: Uuid,
+    ) -> Result<(), CanonicalError>;
 
     /// Force-delete a resource group, cascading into the entire subtree:
     /// every descendant group, every membership row for those groups, and
@@ -121,23 +140,19 @@ pub trait ResourceGroupClient: Send + Sync {
     /// consumers want [`Self::delete_group`] (the non-cascade variant)
     /// and surface `FailedPrecondition` (`Subject::ActiveReferences`) to the caller as 409.
     ///
-    /// Default impl delegates to the non-cascade variant so existing
-    /// implementers (production `RgService`, test fakes) compile without
-    /// breakage; implementations that genuinely support cascade SHOULD
-    /// override this to call into their REST-side `force=true` path.
     /// Implementations that cannot cascade (e.g. inert test fakes) are
-    /// expected to return `FailedPrecondition` (`Subject::ActiveReferences`) from the default
-    /// fallback when the group has children / memberships, mirroring the
-    /// non-cascade contract.
+    /// expected to delegate to [`Self::delete_group`], so a group with
+    /// children or memberships still fails with `FailedPrecondition`
+    /// (`Subject::ActiveReferences`), mirroring the non-cascade contract.
+    #[idempotency(IdempotentWrite)]
     async fn delete_group_cascade(
         &self,
         ctx: &SecurityContext,
-        id: Uuid,
-    ) -> Result<(), CanonicalError> {
-        self.delete_group(ctx, id).await
-    }
+        group_id: Uuid,
+    ) -> Result<(), CanonicalError>;
 
     /// Get descendants of a reference group (depth >= 0).
+    #[idempotency(SafeRead)]
     async fn get_group_descendants(
         &self,
         ctx: &SecurityContext,
@@ -146,6 +161,7 @@ pub trait ResourceGroupClient: Send + Sync {
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError>;
 
     /// Get ancestors of a reference group (depth <= 0).
+    #[idempotency(SafeRead)]
     async fn get_group_ancestors(
         &self,
         ctx: &SecurityContext,
@@ -156,6 +172,13 @@ pub trait ResourceGroupClient: Send + Sync {
     // -- Membership lifecycle --
 
     /// Add a membership link between a resource and a group.
+    ///
+    /// A group outside the caller's scope is reported as not found, exactly
+    /// like a missing one.
+    /// The UTF-8 byte length of `resource_id` must not exceed
+    /// [`crate::MAX_MEMBERSHIP_RESOURCE_ID_BYTES`].
+    /// See "Resource ids over REST" on the trait for ids the REST client refuses.
+    #[idempotency(NonIdempotentWrite)]
     async fn add_membership(
         &self,
         ctx: &SecurityContext,
@@ -165,6 +188,15 @@ pub trait ResourceGroupClient: Send + Sync {
     ) -> Result<ResourceGroupMembership, CanonicalError>;
 
     /// Remove a membership link.
+    ///
+    /// The caller's scope for `delete` on the membership resource type is applied
+    /// through the owning group: a membership whose group is outside that scope is
+    /// reported as not found, exactly like a missing one. A caller that treats not
+    /// found as "already removed" must enumerate groups under a scope no wider
+    /// than its membership `delete` scope, otherwise it reports success while the
+    /// row remains.
+    /// See "Resource ids over REST" on the trait for ids the REST client refuses.
+    #[idempotency(IdempotentWrite)]
     async fn remove_membership(
         &self,
         ctx: &SecurityContext,
@@ -173,7 +205,23 @@ pub trait ResourceGroupClient: Send + Sync {
         resource_id: &str,
     ) -> Result<(), CanonicalError>;
 
+    /// Remove links for one resource in one group under the membership delete scope.
+    /// Matches the base GTS type and its descendants. Returns `NotFound` if no visible link matches.
+    /// Implementations without family-aware deletion report `Unimplemented`.
+    /// See "Resource ids over REST" on the trait for ids the REST client refuses.
+    #[idempotency(IdempotentWrite)]
+    async fn remove_resource_memberships(
+        &self,
+        ctx: &SecurityContext,
+        group_id: Uuid,
+        type_family: &str,
+        resource_id: &str,
+    ) -> Result<(), CanonicalError>;
+
     /// List memberships with `OData` filtering and cursor-based pagination.
+    ///
+    /// Only memberships of groups inside the caller's scope are returned.
+    #[idempotency(SafeRead)]
     async fn list_memberships(
         &self,
         ctx: &SecurityContext,
@@ -182,14 +230,16 @@ pub trait ResourceGroupClient: Send + Sync {
 }
 
 // @cpt-dod:cpt-cf-resource-group-dod-integration-auth-read-service:p1
-/// Narrow read-only trait for group data, used by in-process plugin consumers
-/// (`AuthZ` resolver plugin, tenant-resolver RG plugin, and an in-process
-/// `AuthZ` PDP).
+/// Narrow read-only contract for group data, used by consumers that must see
+/// groups regardless of any caller's tenant scope: the `AuthZ` resolver plugin,
+/// the tenant-resolver RG plugin and an `AuthZ` PDP. Formerly
+/// `ResourceGroupReadHierarchy`. Account-management's tenant soft-delete check
+/// uses the narrower [`ResourceGroupTenantOwnership`] instead.
 ///
 /// Scope is deliberately "reads only": hierarchy walks anchored at a reference
 /// group (ancestors / descendants with depth), flat OData-filtered group
 /// listing, single-group existence lookup, and membership listing. Writes
-/// remain the responsibility of the full `ResourceGroupClient`.
+/// remain the responsibility of [`ResourceGroupApi`].
 ///
 /// The listing method (`list_groups`) is what allows consumers to fetch several
 /// groups by id in a single round-trip (`id in (id1, id2, …)`), which is the
@@ -204,40 +254,51 @@ pub trait ResourceGroupClient: Send + Sync {
 /// `AccessScope`); the caller supplies any subject/tenant `OData` filter and
 /// owns tenant scoping.
 ///
+/// Because nothing here is authorized per caller, this is a **platform-plane**
+/// contract (`cpt-cf-adr-two-plane-auth`): `ctx` is a compile-time plane
+/// marker, not an identity. Over REST the generated client attaches the
+/// process's internal (service-identity) credential, sourced below the
+/// contract layer, and the routes refuse a tenant bearer. In process, callers
+/// that hold no real [`PlatformSecurityContext`] pass
+/// [`PlatformSecurityContext::outbound_marker`].
+///
 /// # Error envelope
 ///
-/// Like [`ResourceGroupClient`], every fallible method returns
+/// Like [`ResourceGroupApi`], every fallible method returns
 /// `Result<_, CanonicalError>` per [ADR 0005]; consumers may project it
 /// into the typed [`ResourceGroupError`](crate::ResourceGroupError) view.
 ///
 /// [ADR 0005]: https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
-#[async_trait]
-pub trait ResourceGroupReadHierarchy: Send + Sync {
+#[toolkit::contract(gear = "resource-group", version = "v1")]
+pub trait PlatformResourceGroupReadApi: Send + Sync {
     /// Get descendants of a reference group (depth >= 0).
+    #[idempotency(SafeRead)]
     async fn get_group_descendants(
         &self,
-        ctx: &SecurityContext,
+        ctx: &PlatformSecurityContext,
         group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError>;
 
     /// Get ancestors of a reference group (depth <= 0).
+    #[idempotency(SafeRead)]
     async fn get_group_ancestors(
         &self,
-        ctx: &SecurityContext,
+        ctx: &PlatformSecurityContext,
         group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError>;
 
     /// List resource groups with `OData` filtering and cursor-based pagination.
     ///
-    /// Mirrors [`ResourceGroupClient::list_groups`] — a single implementation
-    /// on the RG service backs both traits. Exposed on the narrow trait so
-    /// plugin consumers can perform batch reads (e.g. `id in (...)` filters)
-    /// without pulling in the full client surface.
+    /// Mirrors [`ResourceGroupApi::list_groups`] without the caller's scope.
+    /// Exposed on the narrow contract so plugin consumers can perform batch
+    /// reads (e.g. `id in (...)` filters) without pulling in the full client
+    /// surface.
+    #[idempotency(SafeRead)]
     async fn list_groups(
         &self,
-        ctx: &SecurityContext,
+        ctx: &PlatformSecurityContext,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroup>, CanonicalError>;
 
@@ -246,10 +307,11 @@ pub trait ResourceGroupReadHierarchy: Send + Sync {
     /// Backs PDP scope validation (`/tenants/{t}/resourceGroups/{rg}`): the
     /// consumer reads the group and compares `tenant_id` itself. Resolved
     /// unscoped — see the trait-level note.
+    #[idempotency(SafeRead)]
     async fn get_group(
         &self,
-        ctx: &SecurityContext,
-        id: Uuid,
+        ctx: &PlatformSecurityContext,
+        group_id: Uuid,
     ) -> Result<ResourceGroup, CanonicalError>;
 
     /// List memberships with `OData` filtering and cursor-based pagination.
@@ -257,83 +319,45 @@ pub trait ResourceGroupReadHierarchy: Send + Sync {
     /// Backs PDP group-membership resolution. The caller MUST supply a
     /// subject-scoped filter (e.g. `resource_id eq '<subject_id>'`); omitting it
     /// returns every membership row. Resolved unscoped — see the trait-level note.
+    #[idempotency(SafeRead)]
     async fn list_memberships(
         &self,
-        ctx: &SecurityContext,
+        ctx: &PlatformSecurityContext,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupMembership>, CanonicalError>;
 }
 
-// @cpt-dod:cpt-cf-resource-group-dod-type-mgmt-service-crud:p1
-/// Narrow, deliberately un-gated trait for GTS type-registry bootstrap,
-/// used by another gear's `Gear::init` to register the RG type schemas it
-/// owns before the platform's `AuthZ` machinery is reachable.
+/// Narrow, deliberately un-gated trait for tenant-lifecycle cleanup: removes
+/// the groups a tenant owns when that tenant is hard-deleted.
 ///
-/// `gts_type` is a platform-global table with no `tenant_id` column (see
-/// the doc block on `RG_TYPE_RESOURCE` in the impl crate's
-/// `domain::type_service`), so a tenant-scoped PDP decision has no row-level
-/// column to filter on in the first place; the only thing a gate on this
-/// surface could ever mean is a bare permission check.
+/// # Why this bypasses the `PolicyEnforcer`
 ///
-/// More importantly, that bare permission check is structurally
-/// unavailable at the point this trait is meant to be called from. This
-/// trait exists for **deployment-time bootstrap**: another gear's
-/// `Gear::init` (see account-management's `register_user_group_types`)
-/// registering the RG types it depends on before it can serve traffic.
-/// `init` is the toolkit's "config phase" — types-registry keeps every
-/// plugin registration in a private staging buffer and only publishes it
-/// in `post_init::switch_to_ready`. A `PolicyEnforcer::access_scope_with`
-/// call made during `init` therefore resolves against a types-registry
-/// view with zero published instances (`list_instances` returns 0 even for
-/// a plugin, such as the static-authz plugin, that registered earlier in
-/// the very same init pass), and a PDP that finds no matching plugin fails
-/// closed with `PluginNotFound`. Deferring the call to `post_init` does not
-/// fix this either: by the time the catalogue is populated, the only actor
-/// available to a gear's init path is `system_actor::for_gear_init()`,
-/// which is platform-scoped — i.e. a nil-UUID tenant — and the static
-/// `AuthZ` plugin rejects nil-tenant callers outright. There is no phase of
-/// gear initialization at which a gated call on this surface can both find
-/// a plugin and be admitted by it.
+/// Its callers are tenant-lifecycle paths that run after the owning tenant
+/// has been soft-deleted: account-management's hard-delete pipeline and the
+/// hooks it drives in other gears. That cleanup must not depend on how a
+/// deployment's PDP treats a deleted tenant. A PDP may leave non-active
+/// tenants out of a subtree grant, or bound how many tenants it expands into
+/// an explicit id list; either would leave the tenant's groups behind without
+/// any access-control decision having been made. The work is addressed by
+/// tenant id and group type, not by any caller's visibility, so there is
+/// nothing for an `AccessScope` to narrow.
 ///
-/// This trait therefore bypasses the `PolicyEnforcer` entirely — the same
-/// posture as [`ResourceGroupReadHierarchy`], for the same reason (an
-/// in-init or in-process caller that cannot be gated without either
-/// recursing or failing closed on a structural technicality, not a
-/// legitimate access-control decision). It MUST NOT be exposed through
-/// REST, under any configuration: the only sanctioned callers are other
-/// gears' `init` paths, resolved from `ClientHub` like any other SDK
-/// trait. On the RG side, each method is a thin pass-through to the
-/// impl crate's own unscoped `TypeService` methods
-/// (`create_type_unscoped` / `get_type_unscoped` / `update_type_unscoped`)
-/// — the very same methods RG's own `seed_types` uses to seed its types at
-/// its own init, for the identical reason.
+/// It MUST NOT be reachable from the tenant plane: no bearer-authenticated
+/// route and nothing the API gateway publishes. Today its only callers are
+/// in-process tenant-lifecycle paths that resolve it from `ClientHub`, so
+/// its callers must run in RG's process. To let them run apart, the cleanup
+/// is planned to become an event: account-management publishes that a tenant
+/// was erased, RG consumes it and removes the tenant's groups itself, and this
+/// trait goes away (<https://github.com/constructorfabric/gears-rust/issues/6534>).
 ///
-/// That restriction is not just a promise on this doc comment. `ClientHub`
-/// has no notion of lifecycle phase, so nothing stops some later handler
-/// or background task from resolving this trait unless the impl closes the
-/// window itself: RG's `RgTypeBootstrapService` seals itself once
-/// `register_rest` runs, which the toolkit runtime only does after every
-/// gear's `init` and `post_init` have completed. Sealing fails every
-/// method closed from then on -- including for a caller that resolved and
-/// held onto an `Arc` from inside the window, which merely removing the
-/// `ClientHub` registration would not reach.
+/// # Platform plane
 ///
-/// `ctx` is threaded through for audit correlation only (log/trace
-/// enrichment on the impl side) and is never used to enforce anything —
-/// exactly the shape [`ResourceGroupReadHierarchy`] uses its `_ctx` for.
-///
-/// # Temporary — revisit when the type registry becomes its own gear
-///
-/// This bootstrap surface only needs to exist because the GTS type
-/// registry currently lives inside the `resource-group` gear, which makes
-/// a dependent gear's type registration a cross-gear `ClientHub` call
-/// during `init` — exactly the phase where `PolicyEnforcer` is
-/// structurally unavailable (see above). If the type registry is ever
-/// split out into its own gear, this trade-off should be revisited: this
-/// bootstrap surface most likely should not survive the split as-is —
-/// either it disappears, or it moves with the registry — and type
-/// registration should become part of that gear's own contract instead of
-/// a carve-out on `resource-group`'s.
+/// Cleanup of a tenant that is already soft-deleted is non-tenant work, so
+/// the trait takes a [`PlatformSecurityContext`] rather than a tenant
+/// `SecurityContext` (`cpt-cf-adr-two-plane-auth`): no tenant-plane caller
+/// exists for a deleted tenant. In-process callers pass
+/// [`PlatformSecurityContext::outbound_marker`]. RG never consults it for an
+/// authorization decision.
 ///
 /// # Error envelope
 ///
@@ -342,29 +366,84 @@ pub trait ResourceGroupReadHierarchy: Send + Sync {
 ///
 /// [ADR 0005]: https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
 #[async_trait]
-pub trait ResourceGroupTypeBootstrap: Send + Sync {
-    /// Get a GTS type definition by its code, without `AuthZ` enforcement.
-    /// Mirrors [`ResourceGroupClient::get_type`].
-    async fn get_type(
+pub trait ResourceGroupTenantCleanup: Send + Sync {
+    /// Delete every group of type `type_code` owned by `tenant_id`, together
+    /// with each group's subtree, memberships and closure rows, without
+    /// `AuthZ` enforcement.
+    ///
+    /// Only groups of the named type are selected, but each goes with its
+    /// whole subtree, whatever the types below it: a group another gear
+    /// nested under a selected group is removed too. A gear that names its
+    /// own type therefore removes its own groups and anything placed beneath
+    /// them, and never another gear's group that is not beneath one of its
+    /// own. Idempotent: a tenant with no remaining groups of that type is a
+    /// successful no-op, and so is a type no stored group has ever used.
+    ///
+    /// Returns the number of groups removed by this call (descendants removed
+    /// through a parent's subtree included).
+    ///
+    /// # Errors
+    ///
+    /// A `CanonicalError` when the storage operation fails. An unknown
+    /// `type_code` is not an error; it selects nothing.
+    async fn delete_tenant_groups(
         &self,
-        ctx: &SecurityContext,
-        code: &str,
-    ) -> Result<ResourceGroupType, CanonicalError>;
+        ctx: &PlatformSecurityContext,
+        tenant_id: Uuid,
+        type_code: &str,
+    ) -> Result<u64, CanonicalError>;
+}
 
-    /// Create a new GTS type definition, without `AuthZ` enforcement.
-    /// Mirrors [`ResourceGroupClient::create_type`].
-    async fn create_type(
+/// Narrow, deliberately un-gated read for tenant-lifecycle checks: whether a
+/// tenant still owns a group that keeps it from being deleted.
+///
+/// A group blocks unless its type sets the
+/// [`blocks_tenant_deletion`](crate::gts::ResourceGroupTypeTraitsV2::blocks_tenant_deletion)
+/// trait to `false` and the types registry resolves that type as a global type.
+/// A type the registry does not resolve (deleted, tenant-owned, unknown) blocks,
+/// so an unreadable answer never lets a tenant go.
+///
+/// # Why this bypasses the `PolicyEnforcer`
+///
+/// The question is asked before a tenant is soft-deleted, and its answer must
+/// be the same whoever deletes the tenant: a check under the deleting caller's
+/// scope would let a caller who cannot see the tenant's groups delete it, and
+/// refuse one who can. The answer is a yes or no and names no group.
+///
+/// It MUST NOT be reachable from the tenant plane: no bearer-authenticated
+/// route and nothing the API gateway publishes. Today its only callers are
+/// in-process tenant-lifecycle paths that resolve it from `ClientHub`. If RG
+/// runs out of process, its remote form is a platform-plane route
+/// (`.platform_authenticated()`) with an SDK client implementing this trait,
+/// resolved through `#[toolkit::consumes]`; it stays a synchronous call,
+/// since the answer can refuse a delete
+/// (<https://github.com/constructorfabric/gears-rust/issues/6534>).
+///
+/// # Platform plane
+///
+/// The answer does not depend on a caller, so the trait takes a
+/// [`PlatformSecurityContext`] (`cpt-cf-adr-two-plane-auth`). In-process
+/// callers pass [`PlatformSecurityContext::outbound_marker`]. RG never
+/// consults it for an authorization decision.
+///
+/// # Error envelope
+///
+/// Like [`ResourceGroupClient`], every fallible method returns
+/// `Result<_, CanonicalError>` per [ADR 0005].
+///
+/// [ADR 0005]: https://github.com/constructorfabric/gears-rust/blob/main/docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
+#[async_trait]
+pub trait ResourceGroupTenantOwnership: Send + Sync {
+    /// Whether `tenant_id` owns at least one group whose type blocks tenant
+    /// deletion, without `AuthZ` enforcement.
+    ///
+    /// # Errors
+    ///
+    /// A `CanonicalError` when the storage read or the types-registry read
+    /// fails; the caller must then refuse the deletion rather than guess.
+    async fn has_blocking_groups(
         &self,
-        ctx: &SecurityContext,
-        request: CreateTypeRequest,
-    ) -> Result<ResourceGroupType, CanonicalError>;
-
-    /// Update a GTS type definition (full replacement), without `AuthZ`
-    /// enforcement. Mirrors [`ResourceGroupClient::update_type`].
-    async fn update_type(
-        &self,
-        ctx: &SecurityContext,
-        code: &str,
-        request: UpdateTypeRequest,
-    ) -> Result<ResourceGroupType, CanonicalError>;
+        ctx: &PlatformSecurityContext,
+        tenant_id: Uuid,
+    ) -> Result<bool, CanonicalError>;
 }

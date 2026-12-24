@@ -5,36 +5,61 @@
 use anyhow::Result;
 use async_trait::async_trait;
 use std::collections::BTreeMap;
+use std::time::{Duration, SystemTime};
+use uuid::Uuid;
 
-/// Represents an endpoint where a service can be reached
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+use crate::exclusions::{DirectoryExclusionsUnsupported, EndpointExclusions};
+
+/// Represents an endpoint where a service can be reached.
+#[derive(Clone, Debug, Default)]
 pub struct ServiceEndpoint {
     pub uri: String,
+    /// Exclusive monotonic cutoff for routing to this endpoint. Registration
+    /// inputs and static endpoints have no Directory cutoff.
+    pub route_valid_until: Option<std::time::Instant>,
+}
+
+impl PartialEq for ServiceEndpoint {
+    fn eq(&self, other: &Self) -> bool {
+        self.uri == other.uri
+    }
+}
+
+impl Eq for ServiceEndpoint {}
+
+impl std::hash::Hash for ServiceEndpoint {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.uri.hash(state);
+    }
 }
 
 impl ServiceEndpoint {
     pub fn new(uri: impl Into<String>) -> Self {
-        Self { uri: uri.into() }
+        Self {
+            uri: uri.into(),
+            route_valid_until: None,
+        }
+    }
+
+    /// Set the exclusive deadline after which this route is no longer valid.
+    #[must_use]
+    pub fn with_route_cutoff(mut self, cutoff: Option<std::time::Instant>) -> Self {
+        self.route_valid_until = cutoff;
+        self
     }
 
     #[must_use]
     pub fn http(host: &str, port: u16) -> Self {
-        Self {
-            uri: format!("{}://{}:{}", "http", host, port),
-        }
+        Self::new(format!("http://{host}:{port}"))
     }
 
     #[must_use]
     pub fn https(host: &str, port: u16) -> Self {
-        Self {
-            uri: format!("https://{host}:{port}"),
-        }
+        Self::new(format!("https://{host}:{port}"))
     }
 
     pub fn uds(path: impl AsRef<std::path::Path>) -> Self {
-        Self {
-            uri: format!("unix://{}", path.as_ref().display()),
-        }
+        Self::new(format!("unix://{}", path.as_ref().display()))
     }
 }
 
@@ -120,6 +145,80 @@ impl InstanceState {
     }
 }
 
+/// What an instance declares about itself in `RegisterInstance` / `Heartbeat`
+/// (`cpt-cf-adr-directory-persistence-and-replication`). The directory derives
+/// the observable [`InstanceState`] from this
+/// plus the instance's lease; this is the only liveness signal an instance
+/// writes. Distinct from [`InstanceState`], which is the *observed* projection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReportedState {
+    /// Not yet serving (starting up, or failing a readiness check).
+    #[default]
+    Starting,
+    /// Serving and heartbeating.
+    Serving,
+    /// Gracefully draining; upstreams should stop routing new work.
+    Draining,
+}
+
+/// Identity of one Directory registration. The caller session identifies
+/// create retries. The Directory nonce distinguishes leases even when a
+/// backend restart resets the generation counter and a create is replayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistrationLease {
+    pub session_id: Uuid,
+    pub generation: u64,
+    pub lease_id: Uuid,
+}
+
+/// The create attempt is older than its allowed replay window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryExpiredRegistrationSession;
+
+impl std::fmt::Display for DirectoryExpiredRegistrationSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("directory: registration session expired")
+    }
+}
+
+impl std::error::Error for DirectoryExpiredRegistrationSession {}
+
+/// Validate the freshness of a `UUIDv7` session before creating an absent
+/// registration. The returned deadline bounds how long the session receipt
+/// must be retained. Active registrations and their retries use the stored
+/// lease instead of checking the age of their session.
+///
+/// # Errors
+/// Returns an error when the UUID is invalid, expired or too far in the future.
+pub fn registration_session_expires_at(session_id: Uuid, now: SystemTime) -> Result<SystemTime> {
+    let invalid = || DirectoryInvalidArgument::new("invalid registration session");
+    if session_id.get_version_num() != 7 {
+        return Err(invalid().into());
+    }
+    let timestamp = session_id.get_timestamp().ok_or_else(invalid)?;
+    let (seconds, nanos) = timestamp.to_unix();
+    let created = SystemTime::UNIX_EPOCH + Duration::new(seconds, nanos);
+    let expired = created + Duration::from_secs(3_600);
+    let skew = Duration::from_secs(5);
+    if created > now + skew {
+        return Err(invalid().into());
+    }
+    if now >= expired {
+        return Err(DirectoryExpiredRegistrationSession.into());
+    }
+    Ok(expired + skew)
+}
+
+/// Acknowledgement returned by a successful registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegisterAck {
+    pub lease: RegistrationLease,
+    /// Lease TTL the directory granted, if it returned one. A new worker
+    /// heartbeats every `lease_ttl / 3`; `None` means the directory returned no
+    /// TTL and the worker falls back to its configured heartbeat interval.
+    pub lease_ttl: Option<std::time::Duration>,
+}
+
 /// Information about a service instance
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
@@ -139,17 +238,20 @@ pub struct ServiceInstanceInfo {
     /// Stable content token for the published `OpenAPI` spec, if any.
     ///
     /// Enumeration is deliberately spec-free: only this hash rides along, never
-    /// the full document (fetched out-of-band via
-    /// [`DirectoryClient::get_openapi_spec`]). The hash lets a consumer detect a
-    /// spec change without inlining N copies of the document.
+    /// the full document (the edge fetches it from the instance's
+    /// `/.well-known/openapi.json` and verifies it against this hash). The hash
+    /// lets a consumer detect a spec change without inlining N copies of the
+    /// document.
     pub openapi_spec_hash: Option<String>,
     /// Published gRPC services as `(service name, endpoint)` pairs.
     ///
     /// Kept as an ordered list rather than a map so it round-trips a repeated
     /// proto field without reordering; service names are unique per instance.
-    /// Carried back by `list_instances` so a subsequent `register_instance`
-    /// (which replaces the entry wholesale) can augment — rather than clobber —
-    /// the previously-registered gRPC services when adding a REST endpoint.
+    /// Returned by `list_instances`, `resolve_by_labels` and
+    /// `resolve_instances` on every transport. Empty when the directory that
+    /// answered predates per-service endpoints. Treat a missing service as
+    /// unavailable: [`endpoint`](Self::endpoint) can belong to another service
+    /// or to REST.
     pub grpc_services: Vec<(String, ServiceEndpoint)>,
     /// Stable addressing labels published by this instance (k8s `matchLabels`
     /// style). Used by [`DirectoryClient::resolve_by_labels`] to select shards
@@ -238,9 +340,14 @@ impl ServiceInstanceInfo {
 }
 
 /// Information for registering a new gear instance
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RegisterInstanceInfo {
+    /// Client-generated identity for a create attempt. Retain it when retrying
+    /// after a lost response. Use a fresh ID after a confirmed lease expiry.
+    pub session_id: Uuid,
+    /// Proof of ownership for an update. A retried create leaves this unset.
+    pub lease: Option<RegistrationLease>,
     /// Gear name
     pub gear: String,
     /// Unique instance identifier
@@ -253,10 +360,18 @@ pub struct RegisterInstanceInfo {
     pub version: Option<String>,
     /// Optional REST endpoint (HTTP base URL) exposed by the gear.
     pub rest_endpoint: Option<ServiceEndpoint>,
-    /// Optional `OpenAPI` spec (JSON) published by the gear.
-    pub openapi_spec: Option<String>,
+    /// Lowercase-hex SHA-256 of the `OpenAPI` document the instance serves, or
+    /// `None` if the gear publishes no document. This is what the directory
+    /// stores and returns in [`ServiceInstanceInfo::openapi_spec_hash`]; the
+    /// edge fetches the document from the instance and verifies it against the
+    /// hash.
+    pub openapi_spec_hash: Option<String>,
     /// Stable addressing labels for this instance (k8s `matchLabels` style).
     pub labels: BTreeMap<String, String>,
+    /// State the registrant declares about itself, or `None` when
+    /// unspecified. On a new record `None` means [`ReportedState::Starting`];
+    /// on a re-registration `None` leaves the stored state unchanged.
+    pub reported_state: Option<ReportedState>,
 }
 
 impl RegisterInstanceInfo {
@@ -265,10 +380,19 @@ impl RegisterInstanceInfo {
     #[must_use]
     pub fn new(gear: impl Into<String>, instance_id: impl Into<String>) -> Self {
         Self {
+            session_id: Uuid::now_v7(),
             gear: gear.into(),
             instance_id: instance_id.into(),
             ..Self::default()
         }
+    }
+
+    /// Update the registration identified by this lease.
+    #[must_use]
+    pub fn with_lease(mut self, lease: RegistrationLease) -> Self {
+        self.session_id = lease.session_id;
+        self.lease = Some(lease);
+        self
     }
 
     /// Set the published gRPC services.
@@ -292,26 +416,34 @@ impl RegisterInstanceInfo {
         self
     }
 
-    /// Set the published `OpenAPI` spec (JSON).
+    /// Set the lowercase-hex SHA-256 of the published `OpenAPI` document.
     #[must_use]
-    pub fn with_openapi_spec(mut self, openapi_spec: impl Into<String>) -> Self {
-        self.openapi_spec = Some(openapi_spec.into());
+    pub fn with_openapi_spec_hash(mut self, openapi_spec_hash: impl Into<String>) -> Self {
+        self.openapi_spec_hash = Some(openapi_spec_hash.into());
         self
     }
 
     /// Set the stable addressing labels.
     ///
-    /// Re-registration replaces the directory entry wholesale, but an **empty**
-    /// label set is treated as "preserve the stored labels", not "clear them"
-    /// (see `GearManager::with_metadata_of`): the periodic self-heal and REST
-    /// augmentation re-register without labels and must not erase a shard's
-    /// identity. A non-empty set replaces the stored one. Clearing labels
+    /// Re-registration replaces the directory entry, but an **empty** label
+    /// set is treated as "preserve the stored labels", not "clear them" (see
+    /// `GearManager::with_metadata_of`, which treats an absent REST endpoint,
+    /// `OpenAPI` spec or gRPC service set the same way): the periodic self-heal
+    /// and REST augmentation re-register without labels and must not erase a
+    /// shard's identity. A non-empty set replaces the stored one. Clearing labels
     /// outright is therefore intentionally not expressible — an instance's
     /// labels are its static shard/peer identity for its lifetime; changing
     /// them means restarting with new configuration.
     #[must_use]
     pub fn with_labels(mut self, labels: BTreeMap<String, String>) -> Self {
         self.labels = labels;
+        self
+    }
+
+    /// Set the state the registrant declares about itself.
+    #[must_use]
+    pub fn with_reported_state(mut self, reported: ReportedState) -> Self {
+        self.reported_state = Some(reported);
         self
     }
 }
@@ -393,7 +525,8 @@ impl std::error::Error for DirectoryInvalidArgument {}
 /// [`DirectoryClient`] boundary (otherwise lost when a `tonic::Status` is
 /// stringified) so the presence loop stops retrying and logs loudly instead of
 /// spinning at `warn!`. Reached when the peer is not authorized for the gear, its
-/// namespace / trust domain is not allowlisted, or a service name is *pinned* to
+/// namespace / trust domain is not allowlisted, the gear is not a configured
+/// publisher of a scoped contract or service, or a service name is *pinned* to
 /// another gear (a non-recoverable [`DirectoryServiceNameConflict`]; a recoverable
 /// one is `FailedPrecondition`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -417,6 +550,19 @@ impl std::fmt::Display for DirectoryPermissionDenied {
 }
 
 impl std::error::Error for DirectoryPermissionDenied {}
+
+/// A different registration owns the requested instance. A caller must
+/// stop mutating the instance rather than retry with a fresh session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryLeaseConflict;
+
+impl std::fmt::Display for DirectoryLeaseConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("directory: registration lease conflict")
+    }
+}
+
+impl std::error::Error for DirectoryLeaseConflict {}
 
 /// Sentinel error signalling "a gRPC service name in this registration is already
 /// owned by a *different* gear" (single-gear ownership is enforced atomically in
@@ -452,6 +598,86 @@ impl std::fmt::Display for DirectoryServiceNameConflict {
 
 impl std::error::Error for DirectoryServiceNameConflict {}
 
+/// Sentinel error: the gRPC service is shared by several gears, one per scope,
+/// so its name alone does not identify a provider. Resolve it by contract and
+/// scope through [`DirectoryClient::resolve_instances`] instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectoryScopeRequired {
+    /// The scoped gRPC service name.
+    pub service_name: String,
+}
+
+impl DirectoryScopeRequired {
+    pub fn new(service_name: impl Into<String>) -> Self {
+        Self {
+            service_name: service_name.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for DirectoryScopeRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "directory: gRPC service '{}' is scoped and cannot be resolved by name alone",
+            self.service_name
+        )
+    }
+}
+
+impl std::error::Error for DirectoryScopeRequired {}
+
+/// Sentinel error: the directory that answered, or this client, does not
+/// support the operation. Never retry it as a wider or unqualified lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryUnsupported {
+    /// The unsupported operation.
+    pub operation: &'static str,
+}
+
+impl DirectoryUnsupported {
+    #[must_use]
+    pub fn new(operation: &'static str) -> Self {
+        Self { operation }
+    }
+}
+
+impl std::fmt::Display for DirectoryUnsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "directory: {} is not supported", self.operation)
+    }
+}
+
+impl std::error::Error for DirectoryUnsupported {}
+
+/// Sentinel error: the directory cannot answer the lookup at the moment, for
+/// example because it cannot trust the clock its leases depend on. It says
+/// nothing about whether a provider exists, so it is never a
+/// [`DirectoryNotFound`]. A later lookup can succeed, but the condition can
+/// also last until an operator restores the directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DirectoryUnavailable {
+    /// Human-readable description of why the lookup has no answer.
+    pub message: String,
+}
+
+impl DirectoryUnavailable {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for DirectoryUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "directory: unavailable: {}", self.message)
+    }
+}
+
+impl std::error::Error for DirectoryUnavailable {}
+
 /// Directory API trait for service discovery and instance management
 ///
 /// This trait defines the contract for interacting with the gear directory.
@@ -460,7 +686,10 @@ impl std::error::Error for DirectoryServiceNameConflict {}
 /// - A gRPC client for out-of-process gears
 #[async_trait]
 pub trait DirectoryClient: Send + Sync {
-    /// Resolve a gRPC service by its logical name to an endpoint
+    /// Resolve a gRPC service by its logical name to an endpoint.
+    ///
+    /// Fails with [`DirectoryScopeRequired`] for a service the directory is
+    /// configured to share between gears: any of them could be returned.
     async fn resolve_grpc_service(&self, service_name: &str) -> Result<ServiceEndpoint>;
 
     /// Resolve a REST endpoint (HTTP base URL) for a gear by its name.
@@ -469,16 +698,53 @@ pub trait DirectoryClient: Send + Sync {
     /// make REST requests to the resolved gear.
     async fn resolve_rest_service(&self, gear_name: &str) -> Result<ServiceEndpoint>;
 
-    /// Retrieve the `OpenAPI` spec (JSON) published by a gear.
-    async fn get_openapi_spec(&self, gear_name: &str) -> Result<String>;
+    /// Resolve a gRPC service to a serving endpoint at an address that is not
+    /// in `excluded`.
+    ///
+    /// `Ok` means the exclusions were applied: the endpoint belongs to a
+    /// [serving](InstanceState::is_serving) instance and is not at an excluded
+    /// address. Unlike [`resolve_grpc_service`](Self::resolve_grpc_service),
+    /// this never falls back to a non-serving instance. The lookup changes
+    /// neither the registry nor the rotation of ordinary lookups.
+    ///
+    /// # Errors
+    /// - [`DirectoryNotFound`] when there is no serving alternative.
+    /// - [`DirectoryUnavailable`] when the directory is unreachable or could
+    ///   not evaluate the lookup. An alternative may exist.
+    /// - [`DirectoryScopeRequired`] for a service shared between gears, as in
+    ///   [`resolve_grpc_service`](Self::resolve_grpc_service).
+    /// - [`DirectoryExclusionsUnsupported`] when the implementation or the
+    ///   remote server does not acknowledge exclusions. The default body
+    ///   returns it, so an implementation without support fails closed.
+    async fn resolve_grpc_service_excluding(
+        &self,
+        _service_name: &str,
+        _excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        Err(DirectoryExclusionsUnsupported.into())
+    }
+
+    /// Resolve a gear's REST endpoint to a serving endpoint at an address that
+    /// is not in `excluded`.
+    ///
+    /// Gives the same guarantees and errors as
+    /// [`resolve_grpc_service_excluding`](Self::resolve_grpc_service_excluding).
+    async fn resolve_rest_service_excluding(
+        &self,
+        _gear_name: &str,
+        _excluded: &EndpointExclusions,
+    ) -> Result<ServiceEndpoint> {
+        Err(DirectoryExclusionsUnsupported.into())
+    }
 
     /// List all service instances for a given gear.
     ///
     /// Entries are **spec-free**: only the `openapi_spec_hash` is carried, never
     /// the full `OpenAPI` document, so a multi-instance response stays
-    /// bounded regardless of spec size. Callers fetch the document out-of-band
-    /// via [`get_openapi_spec`](Self::get_openapi_spec); the hash lets a consumer
-    /// detect a spec change without inlining N copies of the document.
+    /// bounded regardless of spec size. Consumers fetch the document directly
+    /// from the instance's `/.well-known/openapi.json` and verify it against the
+    /// hash; the hash lets a consumer detect a spec change without inlining N
+    /// copies of the document.
     ///
     /// An endpoint-less instance is still returned (`endpoint`/`rest_endpoint` =
     /// `None`, never an empty-URI sentinel): *no-endpoint, not an error*. Only
@@ -506,8 +772,8 @@ pub trait DirectoryClient: Send + Sync {
     ///
     /// Returned entries are **spec-free** on every implementation — the full
     /// `OpenAPI` document is omitted (only its hash is carried), so the
-    /// polled resolve payload stays bounded; the caller fetches documents via
-    /// [`get_openapi_spec`](Self::get_openapi_spec). This holds regardless of
+    /// polled resolve payload stays bounded; the caller fetches documents from
+    /// the instance's `/.well-known/openapi.json`. This holds regardless of
     /// whether the selector is empty. The default body enumerates via
     /// [`list_instances`](Self::list_instances) and filters in-process;
     /// transport-backed clients (e.g. the gRPC client) override it to push the
@@ -536,15 +802,45 @@ pub trait DirectoryClient: Send + Sync {
             .collect())
     }
 
+    /// Resolve instances across **every** gear whose labels satisfy
+    /// `selector`, in one directory request.
+    ///
+    /// Use this when the publishing gear is unknown. The selector must not be
+    /// empty. Matching, health and endpoint rules are those of
+    /// [`resolve_by_labels`](Self::resolve_by_labels): every exact match is
+    /// returned with its live state, per-service gRPC endpoints and route
+    /// cutoff, whether or not it is serving.
+    ///
+    /// Labels are published by the instance and grant no authority. The
+    /// directory verifies only the scoped-contract claim
+    /// ([`SCOPED_CONTRACT_LABEL`](crate::SCOPED_CONTRACT_LABEL) with
+    /// [`SCOPED_SCOPE_LABEL`](crate::SCOPED_SCOPE_LABEL)) against its
+    /// configured publishers. To pick the one serving target of a scoped
+    /// contract, use [`ScopedContract::resolve`](crate::ScopedContract::resolve).
+    ///
+    /// # Errors
+    /// - [`DirectoryInvalidArgument`] for an empty or malformed selector.
+    /// - [`DirectoryUnavailable`] when the directory cannot answer now. An
+    ///   empty list always means that no instance matches.
+    /// - [`DirectoryUnsupported`] when the directory lacks this lookup. The
+    ///   default body returns it because the other lookups cannot express this
+    ///   query: the cross-gear snapshot carries no labels.
+    async fn resolve_instances(
+        &self,
+        selector: &LabelSelector,
+    ) -> Result<Vec<ServiceInstanceInfo>> {
+        crate::scoped::validate_cross_gear_selector(selector)?;
+        Err(DirectoryUnsupported::new("cross-gear instance lookup").into())
+    }
+
     /// List every service instance across all registered gears.
     ///
     /// Used by the edge gateway to discover which gears (and their REST
     /// endpoints) to reverse-proxy. This is a lightweight discovery snapshot.
     /// Like every enumeration path, it is **spec-free**: entries carry only the
-    /// `openapi_spec_hash`, never the full `OpenAPI` document, even when the
-    /// backing store holds a stored specification. The edge fetches a gear's
-    /// document once, on first discovery, via
-    /// [`get_openapi_spec`](Self::get_openapi_spec).
+    /// `openapi_spec_hash`, never the full `OpenAPI` document. The edge fetches
+    /// a gear's document from the instance's `/.well-known/openapi.json` when it
+    /// sees a hash it has not cached, and verifies it against the hash.
     ///
     /// The returned instances also do **not** carry `labels`: every
     /// implementation applies [`ServiceInstanceInfo::without_labels`] so the
@@ -553,14 +849,33 @@ pub trait DirectoryClient: Send + Sync {
     /// this snapshot.
     async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>>;
 
-    /// Register a new gear instance with the directory
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> Result<()>;
+    /// Create a registration, retry a create with the same session, or
+    /// update an existing registration using its lease.
+    async fn register_with_lease(&self, info: RegisterInstanceInfo) -> Result<RegisterAck>;
 
-    /// Deregister a gear instance (for graceful shutdown)
-    async fn deregister_instance(&self, gear: &str, instance_id: &str) -> Result<()>;
+    /// Register and discard the lease, for callers that never renew or remove
+    /// the record. Long-lived registrars keep the acknowledgment.
+    async fn register_instance(&self, info: RegisterInstanceInfo) -> Result<()> {
+        self.register_with_lease(info).await.map(|_| ())
+    }
 
-    /// Send a heartbeat for a gear instance to indicate it's still alive
-    async fn send_heartbeat(&self, gear: &str, instance_id: &str) -> Result<()>;
+    /// Deregister the exact registration identified by the lease.
+    async fn deregister_instance(
+        &self,
+        gear: &str,
+        instance_id: &str,
+        lease: RegistrationLease,
+    ) -> Result<()>;
+
+    /// Renew the registration and optionally update its reported state.
+    /// `None` reports `Serving`. Use `Draining` for graceful shutdown.
+    async fn heartbeat(
+        &self,
+        gear: &str,
+        instance_id: &str,
+        lease: RegistrationLease,
+        reported: Option<ReportedState>,
+    ) -> Result<()>;
 }
 
 #[cfg(test)]
@@ -597,20 +912,23 @@ mod tests {
         assert_eq!(info.instance_id, "instance1");
         assert_eq!(info.grpc_services.len(), 1);
         assert!(info.rest_endpoint.is_none());
-        assert!(info.openapi_spec.is_none());
+        assert!(info.openapi_spec_hash.is_none());
         assert!(info.labels.is_empty());
     }
 
     #[test]
     fn test_register_instance_info_with_rest() {
         let info = RegisterInstanceInfo {
+            session_id: Uuid::now_v7(),
+            lease: None,
             gear: "billing".to_owned(),
             instance_id: "instance1".to_owned(),
             grpc_services: vec![],
             version: Some("2.0.0".to_owned()),
             labels: BTreeMap::new(),
             rest_endpoint: Some(ServiceEndpoint::http("billing", 8080)),
-            openapi_spec: Some("{\"openapi\":\"3.1.0\"}".to_owned()),
+            openapi_spec_hash: Some("a".repeat(64)),
+            reported_state: None,
         };
 
         assert_eq!(info.gear, "billing");
@@ -618,7 +936,7 @@ mod tests {
             info.rest_endpoint.as_ref().unwrap().uri,
             concat!("http", "://billing:8080")
         );
-        assert!(info.openapi_spec.is_some());
+        assert!(info.openapi_spec_hash.is_some());
     }
 
     fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -666,9 +984,6 @@ mod tests {
         async fn resolve_rest_service(&self, gear_name: &str) -> Result<ServiceEndpoint> {
             Err(DirectoryNotFound::new(format!("gear {gear_name}")).into())
         }
-        async fn get_openapi_spec(&self, gear_name: &str) -> Result<String> {
-            Err(DirectoryNotFound::new(format!("spec {gear_name}")).into())
-        }
         async fn list_instances(&self, gear: &str) -> Result<Vec<ServiceInstanceInfo>> {
             Ok(self
                 .instances
@@ -680,13 +995,35 @@ mod tests {
         async fn list_all_instances(&self) -> Result<Vec<ServiceInstanceInfo>> {
             Ok(self.instances.clone())
         }
-        async fn register_instance(&self, _info: RegisterInstanceInfo) -> Result<()> {
+        async fn register_with_lease(
+            &self,
+            info: RegisterInstanceInfo,
+        ) -> Result<super::RegisterAck> {
+            let session_id = info.session_id;
+            Ok(super::RegisterAck {
+                lease: super::RegistrationLease {
+                    session_id,
+                    generation: 1,
+                    lease_id: session_id,
+                },
+                lease_ttl: None,
+            })
+        }
+        async fn deregister_instance(
+            &self,
+            _gear: &str,
+            _instance_id: &str,
+            _lease: super::RegistrationLease,
+        ) -> Result<()> {
             Ok(())
         }
-        async fn deregister_instance(&self, _gear: &str, _instance_id: &str) -> Result<()> {
-            Ok(())
-        }
-        async fn send_heartbeat(&self, _gear: &str, _instance_id: &str) -> Result<()> {
+        async fn heartbeat(
+            &self,
+            _gear: &str,
+            _instance_id: &str,
+            _lease: super::RegistrationLease,
+            _reported: Option<super::ReportedState>,
+        ) -> Result<()> {
             Ok(())
         }
     }
@@ -697,6 +1034,20 @@ mod tests {
             instance_id: id.to_owned(),
             labels: labels(labels_pairs),
             ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn filtered_lookups_are_unsupported_by_default() {
+        let dir = StaticDirectory { instances: vec![] };
+        let excluded = EndpointExclusions::new(["http://failed:8080"]).unwrap();
+        for result in [
+            dir.resolve_grpc_service_excluding("worker.Svc", &excluded)
+                .await,
+            dir.resolve_rest_service_excluding("worker", &excluded)
+                .await,
+        ] {
+            assert!(result.unwrap_err().is::<DirectoryExclusionsUnsupported>());
         }
     }
 
@@ -727,5 +1078,22 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn cross_gear_lookup_fails_closed_without_an_implementation() {
+        let dir = StaticDirectory {
+            instances: vec![instance("a", &[("shard", "7")])],
+        };
+        let unsupported = dir
+            .resolve_instances(&LabelSelector::new().with("shard", "7"))
+            .await
+            .unwrap_err();
+        assert!(unsupported.is::<DirectoryUnsupported>());
+        let empty = dir
+            .resolve_instances(&LabelSelector::new())
+            .await
+            .unwrap_err();
+        assert!(empty.is::<DirectoryInvalidArgument>());
     }
 }

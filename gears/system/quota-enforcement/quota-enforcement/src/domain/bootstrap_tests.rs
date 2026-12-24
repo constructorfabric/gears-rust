@@ -3,56 +3,41 @@
 use std::sync::Arc;
 
 use authz_resolver_sdk::AuthZResolverApi;
-use gts::GtsTypeId;
-use quota_enforcement_sdk::testing::{InMemoryStorage, quota_draft};
+use gts::{GtsSchema as _, GtsTypeId};
+use quota_enforcement_sdk::testing::{InMemoryStorage, RecordingSink, quota_draft};
 use quota_enforcement_sdk::{
     CONTRACT_MAJOR, MetricId, PageRequest, PolicyDraft, PolicyId, PolicySchemaSnapshot,
-    PolicyScope, QuotaEnforcementStoragePluginV1, SCOPE_TENANT, SCOPE_USER, StorageError,
-    SubjectRef, SubjectScope,
+    PolicyScope, QuotaEnforcementStoragePluginV1, StorageError, SubjectRef,
 };
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
 use toolkit_security::AccessScope;
+use types_registry_sdk::testing_platform::MockTypesRegistry;
 
-use super::{Bootstrap, CatalogBinding};
-use crate::domain::catalog::CatalogConfig;
-use crate::domain::error::{Dependency, DomainError};
+use super::Bootstrap;
+use crate::domain::catalog::CatalogEntry;
+use crate::domain::error::{Dependency, DomainError, PluginKind};
 use crate::domain::plugins::PluginBinding;
-use crate::domain::ports::contracts::ContractRegistry;
 use crate::domain::ports::coordination::SingletonScope;
-use crate::domain::ports::metric_registry::MetricRegistry;
-use crate::domain::ports::metrics::EngineLabel;
-use crate::domain::ports::metrics::{ValidationReason, ValidationSurface};
+use crate::domain::ports::metrics::{CatalogReadPhase, EngineLabel, ValidationReason};
 use crate::domain::readiness::{Readiness, ReadinessState};
 use crate::infra::pdp_probe::PdpReachability;
-use crate::infra::types_registry::TypesRegistryContracts;
 use crate::test_support::{
-    DenyAllPdp, FailingPdp, FakeContractRegistry, FakeMetricRegistry, LLM_MODEL_RESOURCE,
-    LLM_TENANT_PROJECTION, LLM_TOKEN_CONSTRAINT, LLM_TOKEN_REQUEST, LLM_USER_PROJECTION,
-    METRIC_OTHER, METRIC_TOKENS, PermitTenantsPdp, RecordingMetrics, StaticCoordinatorBinding, ctx,
-    hub_with, idle_work, in_process_registry, llm_gateway_documents, metric_base_documents,
-    register_storage, storage_instance, tenant,
+    DenyAllPdp, FailingPdp, METRIC_OTHER, METRIC_REQUESTS, METRIC_TOKENS, PermitTenantsPdp,
+    RecordingMetrics, StaticCoordinatorBinding, USER_SUBJECT_TYPE, actor, catalog_over,
+    fail_registry_reads, hub_with, idle_work, metric_type_document, platform_registry,
+    register_sink, register_storage, registry_reads, sink_instance, storage_instance, tenant,
 };
 
-fn type_id(raw: &str) -> GtsTypeId {
-    GtsTypeId::try_new(raw).expect("type id")
-}
-
-fn llm_config() -> CatalogConfig {
-    CatalogConfig {
-        subject_projections: vec![type_id(LLM_USER_PROJECTION), type_id(LLM_TENANT_PROJECTION)],
-        resource_projections: vec![type_id(LLM_MODEL_RESOURCE)],
-    }
-}
+const INVALID_METRIC: &str = "gts.cf.core.quota.metric.v1~cf.qetest.metric.broken.v1~";
 
 struct Harness {
     hub: Arc<ClientHub>,
     storage: Arc<InMemoryStorage>,
     coordinator: Arc<StaticCoordinatorBinding>,
     pdp: Arc<dyn AuthZResolverApi>,
-    registry: Arc<dyn ContractRegistry>,
-    metric_registry: Arc<FakeMetricRegistry>,
-    config: CatalogConfig,
+    registry: Arc<MockTypesRegistry>,
     metrics: Arc<RecordingMetrics>,
     readiness: Arc<Readiness>,
 }
@@ -61,25 +46,10 @@ fn permitting_pdp() -> Arc<PermitTenantsPdp> {
     Arc::new(PermitTenantsPdp::new(vec![tenant().as_uuid()]))
 }
 
-/// A harness over the `llm_gateway` fake registry with both projections configured.
 fn harness(
     storage: Arc<InMemoryStorage>,
     register_client: bool,
     pdp: Arc<dyn AuthZResolverApi>,
-) -> Harness {
-    harness_with_registry(
-        storage,
-        register_client,
-        pdp,
-        Arc::new(FakeContractRegistry::llm_gateway()),
-    )
-}
-
-fn harness_with_registry(
-    storage: Arc<InMemoryStorage>,
-    register_client: bool,
-    pdp: Arc<dyn AuthZResolverApi>,
-    registry: Arc<dyn ContractRegistry>,
 ) -> Harness {
     let storage_fixture = storage_instance("cf.core._.qe_db_storage.v1", "acme", 100);
     let hub = hub_with(&[&storage_fixture]);
@@ -91,9 +61,7 @@ fn harness_with_registry(
         storage,
         coordinator: StaticCoordinatorBinding::ok(),
         pdp,
-        registry,
-        metric_registry: Arc::new(FakeMetricRegistry::classified()),
-        config: llm_config(),
+        registry: platform_registry(),
         metrics: Arc::new(RecordingMetrics::default()),
         readiness: Arc::new(Readiness::new()),
     }
@@ -104,11 +72,7 @@ fn bootstrap(h: &Harness) -> Bootstrap {
         PluginBinding::new(h.hub.clone(), "acme".to_owned()),
         h.coordinator.clone(),
         Arc::new(PdpReachability::new(h.pdp.clone())),
-        CatalogBinding {
-            registry: h.registry.clone(),
-            config: h.config.clone(),
-        },
-        h.metric_registry.clone() as Arc<dyn MetricRegistry>,
+        catalog_over(&h.registry, h.metrics.clone()),
         super::BootstrapReporting {
             metrics: h.metrics.clone(),
             readiness: h.readiness.clone(),
@@ -126,16 +90,29 @@ fn failed_on(h: &Harness, dependency: Dependency) {
     }
 }
 
+fn metric(id: &str) -> MetricId {
+    MetricId::parse(id).expect("metric")
+}
+
+async fn seed_active_quota(storage: &InMemoryStorage, metric_id: &str) {
+    let mut draft = quota_draft(
+        SubjectRef {
+            subject_type: GtsTypeId::new(USER_SUBJECT_TYPE),
+            subject_id: "u-1".to_owned(),
+        },
+        Some(5),
+    );
+    draft.metric = metric(metric_id);
+    storage
+        .create_quota(&actor(), &AccessScope::allow_all(), draft, &[])
+        .await
+        .expect("seeded");
+}
+
 #[tokio::test]
 async fn a_complete_environment_bootstraps_resolves_the_coordinator_and_becomes_ready() {
     let pdp = permitting_pdp();
-    let fake = Arc::new(FakeContractRegistry::llm_gateway());
-    let h = harness_with_registry(
-        Arc::new(InMemoryStorage::new()),
-        true,
-        pdp.clone(),
-        fake.clone(),
-    );
+    let h = harness(Arc::new(InMemoryStorage::new()), true, pdp.clone());
     let bound = bootstrap(&h).run().await.expect("bootstrap succeeds");
 
     assert!(h.readiness.is_ready());
@@ -155,28 +132,12 @@ async fn a_complete_environment_bootstraps_resolves_the_coordinator_and_becomes_
         1,
         "the cluster binding resolved once"
     );
-
-    // The QE-owned definitions were asserted, and the catalogue is published.
-    assert_eq!(fake.ensure_registered_calls(), 1);
-    let registered = fake.last_registered();
-    assert_eq!(registered.len(), 7);
-    assert!(registered.contains(&SCOPE_USER) && registered.contains(&SCOPE_TENANT));
-    let tokens = MetricId::parse(METRIC_TOKENS).expect("metric");
     assert_eq!(
-        bound
-            .catalog
-            .map_subject(&tokens, &SubjectScope::user())
-            .expect("mapped")
-            .as_ref(),
-        LLM_USER_PROJECTION
+        registry_reads(&h.registry),
+        0,
+        "bootstrap reads no metric type"
     );
-    assert_eq!(
-        bound
-            .catalog
-            .request_contract(&tokens)
-            .map(|c| c.type_id.as_ref()),
-        Some(LLM_TOKEN_REQUEST)
-    );
+    assert!(bound.catalog.peek(&metric(METRIC_TOKENS)).is_none());
     assert!(h.metrics.contract_failures().is_empty());
 
     let shutdown = CancellationToken::new();
@@ -278,284 +239,185 @@ async fn a_denying_pdp_is_reachable_and_bootstrap_completes() {
 }
 
 #[tokio::test]
-async fn an_unreachable_registry_fails_bootstrap_on_the_registry_dependency() {
-    let fake = Arc::new(FakeContractRegistry::llm_gateway());
-    fake.fail_all();
-    let h = harness_with_registry(
-        Arc::new(InMemoryStorage::new()),
-        true,
-        permitting_pdp(),
-        fake,
-    );
-    let err = bootstrap(&h).run().await.err().expect("registry down");
-    assert!(
-        matches!(err, DomainError::TypesRegistryUnavailable(_)),
-        "{err:?}"
-    );
-    failed_on(&h, Dependency::TypesRegistry);
-    assert_eq!(h.storage.bootstrap_calls(), 1, "storage came first");
-    assert_eq!(
-        h.coordinator.calls(),
-        0,
-        "the catalogue precedes the cluster resolve"
-    );
-}
-
-#[tokio::test]
-async fn a_conflicting_owned_definition_fails_bootstrap_on_the_catalogue_dependency() {
-    let fake = Arc::new(FakeContractRegistry::llm_gateway());
-    fake.fail_registration_with(DomainError::CatalogInvalid {
-        reason: ValidationReason::DefinitionConflict,
-        subject: "gts.cf.core.qe.scope.v1~".to_owned(),
-    });
-    let h = harness_with_registry(
-        Arc::new(InMemoryStorage::new()),
-        true,
-        permitting_pdp(),
-        fake,
-    );
-    let err = bootstrap(&h).run().await.err().expect("conflict");
-    assert!(
-        matches!(
-            err,
-            DomainError::CatalogInvalid {
-                reason: ValidationReason::DefinitionConflict,
-                ..
-            }
-        ),
-        "{err:?}"
-    );
-    failed_on(&h, Dependency::Catalog);
-    assert!(!h.readiness.is_ready());
-}
-
-#[tokio::test]
-async fn an_inconsistent_catalogue_fails_bootstrap_and_never_marks_ready() {
-    let fake = Arc::new(FakeContractRegistry::llm_gateway());
-    fake.remove_type(LLM_TOKEN_CONSTRAINT);
-    let h = harness_with_registry(
-        Arc::new(InMemoryStorage::new()),
-        true,
-        permitting_pdp(),
-        fake,
-    );
-    let err = bootstrap(&h).run().await.err().expect("inconsistent");
-    assert!(
-        matches!(
-            err,
-            DomainError::CatalogInvalid {
-                reason: ValidationReason::ConstraintInvalid,
-                ..
-            }
-        ),
-        "{err:?}"
-    );
-    failed_on(&h, Dependency::Catalog);
-    assert_eq!(
-        h.metrics.contract_failures(),
-        vec![(
-            ValidationSurface::Bootstrap,
-            ValidationReason::ConstraintInvalid
-        )]
-    );
-    assert_eq!(h.coordinator.calls(), 0);
-}
-
-#[tokio::test]
-async fn an_active_quota_the_catalogue_no_longer_admits_fails_bootstrap() {
+async fn a_wrong_or_unregistered_metric_type_of_active_quotas_and_policies_does_not_fail_bootstrap()
+{
     let storage = Arc::new(InMemoryStorage::new());
-    let mut stranded = quota_draft(
-        SubjectRef {
-            projection_type: type_id(LLM_USER_PROJECTION),
-            subject_id: "u-1".to_owned(),
-        },
-        Some(5),
-    );
-    stranded.metric = MetricId::parse(METRIC_OTHER).expect("metric");
+    seed_active_quota(&storage, INVALID_METRIC).await;
+    seed_active_quota(&storage, METRIC_OTHER).await;
     storage
-        .create_quota(&ctx(), &AccessScope::allow_all(), stranded, &[])
+        .create_policy(
+            &actor(),
+            PolicyDraft {
+                scope: PolicyScope::Metric {
+                    metric: metric(INVALID_METRIC),
+                },
+                ..persisted_policy("most-restrictive-wins", json!({}))
+            },
+            &[],
+        )
         .await
-        .expect("seeded");
+        .expect("persisted");
     let h = harness(storage, true, permitting_pdp());
-    let err = bootstrap(&h).run().await.err().expect("stranded Quota");
-    assert!(
-        matches!(
-            err,
-            DomainError::CatalogInvalid {
-                reason: ValidationReason::IncompatibleState,
-                ..
-            }
-        ),
-        "{err:?}"
-    );
-    failed_on(&h, Dependency::Catalog);
-    assert_eq!(h.coordinator.calls(), 0);
-}
+    let mut broken = metric_type_document(INVALID_METRIC, json!({ "kind": "counter" }), json!({}));
+    broken["x-gts-abstract"] = json!(true);
+    h.registry.seed(INVALID_METRIC, broken);
 
-#[tokio::test]
-async fn a_compatible_active_quota_passes_the_compatibility_check() {
-    let storage = Arc::new(InMemoryStorage::new());
-    let mut bound_quota = quota_draft(
-        SubjectRef {
-            projection_type: type_id(LLM_USER_PROJECTION),
-            subject_id: "u-1".to_owned(),
-        },
-        Some(5),
-    );
-    bound_quota.metric = MetricId::parse(METRIC_TOKENS).expect("metric");
-    storage
-        .create_quota(&ctx(), &AccessScope::allow_all(), bound_quota, &[])
-        .await
-        .expect("seeded");
-    let h = harness(storage, true, permitting_pdp());
-    bootstrap(&h)
+    let bound = bootstrap(&h)
         .run()
         .await
-        .expect("the catalogue admits the binding");
-    assert!(h.readiness.is_ready());
-}
-
-#[tokio::test]
-async fn an_active_quota_on_a_removed_metric_is_flagged_and_bootstrap_completes() {
-    let storage = Arc::new(InMemoryStorage::new());
-    let mut stranded = quota_draft(
-        SubjectRef {
-            projection_type: type_id(LLM_USER_PROJECTION),
-            subject_id: "u-1".to_owned(),
-        },
-        Some(5),
-    );
-    stranded.metric = MetricId::parse(METRIC_TOKENS).expect("metric");
-    storage
-        .create_quota(&ctx(), &AccessScope::allow_all(), stranded, &[])
-        .await
-        .expect("seeded");
-    let h = harness(storage, true, permitting_pdp());
-    h.metric_registry.remove(METRIC_TOKENS);
-    bootstrap(&h)
-        .run()
-        .await
-        .expect("a removed metric is flagged, never fatal");
-    assert!(h.readiness.is_ready());
-    assert_eq!(
-        h.metric_registry.calls(),
-        2,
-        "each distinct metric is looked up once: the one the catalogue admits, \
-         and the removed one an active Quota is still bound to"
-    );
-}
-
-#[tokio::test]
-async fn an_active_quota_on_a_misclassified_metric_is_flagged_and_bootstrap_completes() {
-    let storage = Arc::new(InMemoryStorage::new());
-    let mut stranded = quota_draft(
-        SubjectRef {
-            projection_type: type_id(LLM_USER_PROJECTION),
-            subject_id: "u-1".to_owned(),
-        },
-        Some(5),
-    );
-    stranded.metric = MetricId::parse(METRIC_TOKENS).expect("metric");
-    storage
-        .create_quota(&ctx(), &AccessScope::allow_all(), stranded, &[])
-        .await
-        .expect("seeded");
-    let h = harness(storage, true, permitting_pdp());
-    h.metric_registry.set_invalid(METRIC_TOKENS);
-    bootstrap(&h)
-        .run()
-        .await
-        .expect("a malformed metric is flagged, never a registry outage");
-    assert!(h.readiness.is_ready());
-}
-
-#[tokio::test]
-async fn a_registry_that_does_not_answer_the_metric_scan_fails_on_the_registry_dependency() {
-    let storage = Arc::new(InMemoryStorage::new());
-    let mut bound_quota = quota_draft(
-        SubjectRef {
-            projection_type: type_id(LLM_USER_PROJECTION),
-            subject_id: "u-1".to_owned(),
-        },
-        Some(5),
-    );
-    bound_quota.metric = MetricId::parse(METRIC_TOKENS).expect("metric");
-    storage
-        .create_quota(&ctx(), &AccessScope::allow_all(), bound_quota, &[])
-        .await
-        .expect("seeded");
-    let h = harness(storage, true, permitting_pdp());
-    h.metric_registry.fail_all();
-    let err = bootstrap(&h).run().await.err().expect("registry outage");
+        .expect("a wrong metric type never fails bootstrap");
+    assert_eq!(h.readiness.snapshot(), ReadinessState::Ready);
+    assert_eq!(registry_reads(&h.registry), 1, "one batch read at start");
+    assert!(matches!(
+        bound.catalog.peek(&metric(INVALID_METRIC)),
+        Some(CatalogEntry::Unavailable {
+            reason: ValidationReason::Abstract
+        })
+    ));
+    assert_eq!(h.metrics.catalog_unavailable(), Some(1));
     assert!(
-        matches!(err, DomainError::TypesRegistryUnavailable(_)),
-        "{err:?}"
-    );
-    failed_on(&h, Dependency::TypesRegistry);
-    assert_eq!(
-        h.coordinator.calls(),
-        0,
-        "the cluster resolve never ran after the failed scan"
-    );
-}
-
-/// The mandatory real-registry test: registration, discovery, resolution,
-/// compilation, and an idempotent restart, with nothing mocked between the
-/// gear and `types-registry`.
-#[tokio::test]
-async fn the_real_registry_bootstraps_registers_discovers_compiles_and_restarts_idempotently() {
-    let mut extra = llm_gateway_documents();
-    extra.extend(metric_base_documents());
-    let client = in_process_registry(extra);
-    let registry: Arc<dyn ContractRegistry> = Arc::new(TypesRegistryContracts::new(client.clone()));
-
-    let first = harness_with_registry(
-        Arc::new(InMemoryStorage::new()),
-        true,
-        permitting_pdp(),
-        registry.clone(),
-    );
-    let bound = bootstrap(&first).run().await.expect("first bootstrap");
-    assert!(first.readiness.is_ready());
-    let tokens = MetricId::parse(METRIC_TOKENS).expect("metric");
-    assert_eq!(
         bound
             .catalog
-            .map_subject(&tokens, &SubjectScope::tenant())
-            .expect("discovered and mapped")
-            .as_ref(),
-        LLM_TENANT_PROJECTION
+            .entry(&metric(METRIC_OTHER))
+            .await
+            .expect("remembered")
+            .is_none()
     );
-    let request = bound
-        .catalog
-        .request_contract(&tokens)
-        .expect("discovered from the registry listing");
-    assert_eq!(request.type_id.as_ref(), LLM_TOKEN_REQUEST);
-    request
-        .contract
-        .validate(&serde_json::json!({ "type": LLM_TOKEN_REQUEST, "metadata": { "region": "eu" } }))
-        .expect("compiled from the resolved registry content");
-
-    // A restart against the same registry re-asserts the QE definitions
-    // (byte-identical: a silent success) and publishes an equivalent catalogue.
-    let second = harness_with_registry(
-        Arc::new(InMemoryStorage::new()),
-        true,
-        permitting_pdp(),
-        registry,
-    );
-    let again = bootstrap(&second).run().await.expect("second bootstrap");
-    assert!(second.readiness.is_ready());
     assert_eq!(
-        again
-            .catalog
-            .map_subject(&tokens, &SubjectScope::user())
-            .expect("mapped")
-            .as_ref(),
-        LLM_USER_PROJECTION
+        registry_reads(&h.registry),
+        1,
+        "the unregistered metric is remembered from the read at start"
     );
-    assert!(first.metrics.contract_failures().is_empty());
-    assert!(second.metrics.contract_failures().is_empty());
+}
+
+#[tokio::test]
+async fn the_metric_types_of_active_quotas_and_policies_are_read_at_start() {
+    let storage = Arc::new(InMemoryStorage::new());
+    seed_active_quota(&storage, METRIC_TOKENS).await;
+    storage
+        .create_policy(
+            &actor(),
+            PolicyDraft {
+                scope: PolicyScope::Metric {
+                    metric: metric(METRIC_REQUESTS),
+                },
+                ..persisted_policy("most-restrictive-wins", json!({}))
+            },
+            &[],
+        )
+        .await
+        .expect("persisted");
+    let h = harness(storage, true, permitting_pdp());
+
+    let bound = bootstrap(&h).run().await.expect("bootstrap");
+
+    for held in [METRIC_TOKENS, METRIC_REQUESTS] {
+        assert!(
+            matches!(
+                bound.catalog.peek(&metric(held)),
+                Some(CatalogEntry::Served(_))
+            ),
+            "{held}"
+        );
+    }
+    assert_eq!(registry_reads(&h.registry), 1);
+}
+
+#[tokio::test]
+async fn a_start_while_the_registry_does_not_answer_fails() {
+    let storage = Arc::new(InMemoryStorage::new());
+    seed_active_quota(&storage, METRIC_TOKENS).await;
+    let h = harness(storage, true, permitting_pdp());
+    fail_registry_reads(&h.registry);
+
+    let Err(err) = bootstrap(&h).run().await else {
+        panic!("a replica must not start with an empty catalogue");
+    };
+    assert!(format!("{err:?}").contains("TypesRegistry"), "{err:?}");
+    assert!(!h.readiness.is_ready());
+    assert_eq!(h.metrics.catalog_read_failures(), [CatalogReadPhase::Start]);
+}
+
+#[tokio::test]
+async fn an_active_policy_that_no_longer_fits_its_metric_type_is_not_a_bootstrap_failure() {
+    let storage = Arc::new(InMemoryStorage::new());
+    let snapshot = PolicySchemaSnapshot {
+        schemas: [(
+            METRIC_TOKENS.to_owned(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "metadata": { "type": "object", "properties": { "zone": { "type": "string" } } }
+                }
+            }),
+        )]
+        .into_iter()
+        .collect(),
+        ..PolicySchemaSnapshot::default()
+    };
+    let policy = storage
+        .create_policy(
+            &actor(),
+            PolicyDraft {
+                schema_snapshot: snapshot,
+                ..persisted_policy(
+                    "cel",
+                    json!({ "expr": r#"{"deny": {"reason": request.zone}}"# }),
+                )
+            },
+            &[],
+        )
+        .await
+        .expect("persisted");
+    let h = harness(storage, true, permitting_pdp());
+
+    let bound = bootstrap(&h)
+        .run()
+        .await
+        .expect("the mismatch is found at evaluation");
+    assert!(h.readiness.is_ready());
+    assert!(
+        bound
+            .artifacts
+            .get(&policy.policy_id, policy.version)
+            .is_some(),
+        "rebuilt from the snapshot it was checked against"
+    );
+}
+
+#[test]
+fn qe_registers_no_gts_type_for_subjects_or_metrics() {
+    let ids: Vec<String> = toolkit::gts::all_inventory_type_schemas()
+        .expect("inventory")
+        .into_iter()
+        .chain(toolkit::gts::all_inventory_instances().expect("inventory"))
+        .filter_map(|document| {
+            document["$id"]
+                .as_str()
+                .or_else(|| document["id"].as_str())
+                .map(|id| id.trim_start_matches("gts://").to_owned())
+        })
+        .collect();
+    for retired in [
+        "subj",
+        "scope",
+        "res",
+        "request",
+        "constraint",
+        "metric_type",
+    ] {
+        let prefix = format!("gts.cf.core.qe.{retired}.v1~");
+        assert!(
+            ids.iter().all(|id| !id.starts_with(&prefix)),
+            "{prefix} is defined"
+        );
+    }
+    for kept in [
+        quota_enforcement_sdk::QuotaEnforcementStoragePluginSpecV1::TYPE_ID,
+        quota_enforcement_sdk::QuotaNotificationSinkSpecV1::TYPE_ID,
+    ] {
+        assert!(ids.iter().any(|id| id == kept), "{kept} is defined");
+    }
 }
 
 /// A policy an operator persisted before this deployment was built.
@@ -577,7 +439,8 @@ fn persisted_policy(engine_id: &str, engine_config: serde_json::Value) -> Policy
 #[tokio::test]
 async fn bootstrap_registers_both_engines_seeds_the_global_policy_and_publishes_its_artifact() {
     let h = harness(Arc::new(InMemoryStorage::new()), true, permitting_pdp());
-    let bound = bootstrap(&h).run().await.expect("bootstrap succeeds");
+    let first = bootstrap(&h);
+    let bound = first.run().await.expect("bootstrap succeeds");
     assert_eq!(
         bound.engines.ids().collect::<Vec<_>>(),
         vec!["cel", "most-restrictive-wins"]
@@ -599,11 +462,12 @@ async fn bootstrap_registers_both_engines_seeds_the_global_policy_and_publishes_
     );
     assert!(h.metrics.engine_bootstrap_failures.lock().is_empty());
 
-    // A second bootstrap finds the scope occupied and seeds nothing new.
-    let again = harness(h.storage.clone(), true, permitting_pdp());
+    // A restart's bootstrap finds the scope occupied and seeds nothing new.
+    first.delivery().stop().await;
+    let restarted = Arc::new(h.storage.restarted());
+    let again = harness(restarted.clone(), true, permitting_pdp());
     bootstrap(&again).run().await.expect("repeat");
-    let versions = h
-        .storage
+    let versions = restarted
         .list_policy_versions(&PolicyId::global(), PageRequest::first(10))
         .await
         .expect("history");
@@ -615,7 +479,7 @@ async fn an_active_policy_naming_an_unregistered_engine_fails_readiness_on_engin
     let storage = Arc::new(InMemoryStorage::new());
     storage
         .create_policy(
-            &ctx(),
+            &actor(),
             persisted_policy("starlark", serde_json::json!({})),
             &[],
         )
@@ -649,7 +513,7 @@ async fn an_active_policy_whose_config_no_longer_compiles_fails_readiness_and_is
     let storage = Arc::new(InMemoryStorage::new());
     storage
         .create_policy(
-            &ctx(),
+            &actor(),
             persisted_policy(
                 "most-restrictive-wins",
                 serde_json::json!({ "weights": [1] }),
@@ -668,4 +532,194 @@ async fn an_active_policy_whose_config_no_longer_compiles_fails_readiness_and_is
         h.metrics.engine_bootstrap_failures.lock().as_slice(),
         &[EngineLabel::from_linked_id("most-restrictive-wins")]
     );
+}
+
+/// A harness whose registry also lists `sinks`, each registered as a scoped
+/// client unless it is `None`.
+fn harness_with_sinks(
+    sinks: &[(
+        &crate::test_support::PluginFixture,
+        Option<Arc<RecordingSink>>,
+    )],
+) -> Harness {
+    let mut h = harness(Arc::new(InMemoryStorage::new()), false, permitting_pdp());
+    let storage_fixture = storage_instance("cf.core._.qe_db_storage.v1", "acme", 100);
+    let mut fixtures = vec![&storage_fixture];
+    fixtures.extend(sinks.iter().map(|(fixture, _)| *fixture));
+    h.hub = hub_with(&fixtures);
+    register_storage(&h.hub, &storage_fixture, h.storage.clone());
+    for (fixture, sink) in sinks {
+        if let Some(sink) = sink {
+            register_sink(&h.hub, fixture, sink.clone());
+        }
+    }
+    h
+}
+
+/// Commit one Quota with one `quota-changed` event into the double's outbox.
+async fn commit_one_event(storage: &InMemoryStorage) -> quota_enforcement_sdk::NotificationEvent {
+    let event = crate::domain::quotas::events::quota_changed(
+        crate::test_support::actor(),
+        tenant(),
+        None,
+        None,
+        crate::domain::quotas::events::ChangeKind::Created,
+        time::OffsetDateTime::now_utc(),
+    );
+    storage
+        .create_quota(
+            &actor(),
+            &AccessScope::allow_all(),
+            quota_draft(
+                SubjectRef {
+                    subject_type: GtsTypeId::new(USER_SUBJECT_TYPE),
+                    subject_id: "u-1".to_owned(),
+                },
+                Some(10),
+            ),
+            std::slice::from_ref(&event),
+        )
+        .await
+        .expect("committed");
+    event
+}
+
+#[tokio::test]
+async fn bootstrap_starts_delivery_to_every_sink_of_every_vendor() {
+    let acme = sink_instance("cf.core._.qe_sink_acme.v1", "acme");
+    let globex = sink_instance("cf.core._.qe_sink_globex.v1", "globex");
+    let a = Arc::new(RecordingSink::new("acme-audit"));
+    let g = Arc::new(RecordingSink::new("globex-billing"));
+    let h = harness_with_sinks(&[(&acme, Some(a.clone())), (&globex, Some(g.clone()))]);
+    let bootstrap = bootstrap(&h);
+    bootstrap.run().await.expect("bootstrap succeeds");
+    assert!(bootstrap.delivery().is_running());
+
+    let event = commit_one_event(&h.storage).await;
+    let report = h.storage.drain_notifications().await;
+    assert_eq!(report.delivered, 1);
+    for sink in [&a, &g] {
+        let received = sink.received();
+        assert_eq!(received.len(), 1, "every vendor's sink receives the event");
+        assert_eq!(received[0].event_id, event.event_id);
+        assert_eq!(received[0].actor, event.actor);
+    }
+
+    bootstrap.delivery().stop().await;
+    assert!(!bootstrap.delivery().is_running());
+}
+
+#[tokio::test]
+async fn without_sinks_bootstrap_is_ready_and_events_are_acknowledged() {
+    let h = harness_with_sinks(&[]);
+    let bootstrap = bootstrap(&h);
+    bootstrap
+        .run()
+        .await
+        .expect("zero sinks is a valid deployment");
+    assert_eq!(h.readiness.snapshot(), ReadinessState::Ready);
+    commit_one_event(&h.storage).await;
+    assert_eq!(h.storage.drain_notifications().await.delivered, 1);
+}
+
+#[tokio::test]
+async fn a_still_failing_event_is_delivered_eleven_times_then_dead_lettered() {
+    let fixture = sink_instance("cf.core._.qe_sink_busy.v1", "acme");
+    let busy = Arc::new(RecordingSink::answering(
+        "busy",
+        (0..11)
+            .map(|_| {
+                Err(quota_enforcement_sdk::DispatchError::Transient(
+                    "busy".to_owned(),
+                ))
+            })
+            .collect(),
+    ));
+    let h = harness_with_sinks(&[(&fixture, Some(busy.clone()))]);
+    bootstrap(&h).run().await.expect("bootstrap succeeds");
+    commit_one_event(&h.storage).await;
+
+    for call in 1..=10 {
+        let report = h.storage.drain_notifications().await;
+        assert!(report.retry_pending, "call {call} is retried");
+    }
+    let report = h.storage.drain_notifications().await;
+    assert_eq!((report.rejected, report.retry_pending), (1, false));
+    assert_eq!(busy.received().len(), 11);
+    assert_eq!(h.storage.dead_letters().len(), 1);
+    assert_eq!(h.metrics.outbox_rejections(), 1);
+    assert_eq!(h.metrics.dispatch_failures().len(), 11);
+}
+
+#[tokio::test]
+async fn two_sinks_answering_one_id_fail_readiness_on_the_sinks() {
+    let first = sink_instance("cf.core._.qe_sink_one.v1", "acme");
+    let second = sink_instance("cf.core._.qe_sink_two.v1", "globex");
+    let h = harness_with_sinks(&[
+        (&first, Some(Arc::new(RecordingSink::new("audit")))),
+        (&second, Some(Arc::new(RecordingSink::new("audit")))),
+    ]);
+    let bootstrap = bootstrap(&h);
+    let err = bootstrap.run().await.err().expect("duplicate sink id");
+    assert!(
+        matches!(
+            &err,
+            DomainError::InvalidPluginInstance { kind: PluginKind::NotificationSink, gts_id, reason }
+                if gts_id == &second.instance_id && reason.contains("audit")
+        ),
+        "{err:?}"
+    );
+    failed_on(&h, Dependency::NotificationSinks);
+    assert!(!bootstrap.delivery().is_running());
+}
+
+#[tokio::test]
+async fn a_malformed_sink_instance_fails_readiness_on_the_sinks() {
+    let broken = crate::test_support::PluginFixture::malformed_sink("cf.core._.qe_sink_broken.v1");
+    let h = harness_with_sinks(&[(&broken, None)]);
+    let err = bootstrap(&h).run().await.err().expect("malformed");
+    assert!(
+        matches!(
+            &err,
+            DomainError::InvalidPluginInstance { kind: PluginKind::NotificationSink, gts_id, .. }
+                if gts_id == &broken.instance_id
+        ),
+        "{err:?}"
+    );
+    failed_on(&h, Dependency::NotificationSinks);
+}
+
+#[tokio::test]
+async fn a_sink_instance_without_its_client_fails_readiness_on_the_sinks() {
+    let orphan = sink_instance("cf.core._.qe_sink_orphan.v1", "acme");
+    let h = harness_with_sinks(&[(&orphan, None)]);
+    let err = bootstrap(&h).run().await.err().expect("client missing");
+    assert_eq!(
+        err,
+        DomainError::PluginClientNotRegistered {
+            kind: PluginKind::NotificationSink,
+            gts_id: orphan.instance_id.clone(),
+        }
+    );
+    failed_on(&h, Dependency::NotificationSinks);
+}
+
+#[tokio::test]
+async fn a_storage_that_refuses_delivery_fails_readiness_on_storage() {
+    let h = harness_with_sinks(&[]);
+    // Delivery already runs on this plugin instance: a second start is refused.
+    let _running = h
+        .storage
+        .start_notification_delivery(Arc::new(
+            crate::domain::notifications::NotificationDispatcher::new(
+                Vec::new(),
+                crate::domain::notifications::DispatchLimits::default(),
+                h.metrics.clone(),
+            ),
+        ))
+        .await
+        .expect("first start");
+    let err = bootstrap(&h).run().await.err().expect("second start");
+    assert!(matches!(err, DomainError::Internal(_)), "{err:?}");
+    failed_on(&h, Dependency::Storage);
 }

@@ -13,9 +13,60 @@ fn translate_provision_kc_404_is_clean_failure() {
         body_first_2kb: "missing".into(),
     };
     assert!(matches!(
-        translate_provision_failure(e),
+        translate_provision_failure(e, uuid::Uuid::nil()),
         IdpProvisionFailure::CleanFailure { .. }
     ));
+}
+
+/// A realm-admin secret missing from the Credential Store fails the
+/// provision cleanly, and the WARN's cause names that without the secret
+/// reference or the store's detail.
+#[test]
+fn translate_provision_credstore_read_is_clean_failure_with_a_redacted_cause() {
+    let detail = "secret 'keycloak-idp-realm-admin-partner-acme-secret' not found".to_owned();
+    let e = PluginError::CredStoreRead {
+        detail: detail.clone(),
+    };
+    let cause = provision_failure_cause(&e);
+    assert!(
+        cause.contains("Credential Store") && !cause.contains("partner-acme"),
+        "cause must name the store but withhold the reference: {cause}"
+    );
+    assert!(matches!(
+        translate_provision_failure(e, uuid::Uuid::nil()),
+        IdpProvisionFailure::CleanFailure { detail: d } if d == detail
+    ));
+}
+
+/// The clean-failure WARN's cause for a Keycloak 4xx names the request and
+/// the status, never the response body.
+#[test]
+fn provision_failure_cause_withholds_the_provider_body() {
+    let e = PluginError::KcRest {
+        method: "POST",
+        path_template: "/admin/realms/{realm}/clients".into(),
+        status: KcStatusKind::Http(400),
+        body_first_2kb: "provider-body-with-details".into(),
+    };
+    let cause = provision_failure_cause(&e);
+    assert!(
+        cause.contains("POST /admin/realms/{realm}/clients") && cause.contains("400"),
+        "cause must name the request and status: {cause}"
+    );
+    assert!(
+        !cause.contains("provider-body"),
+        "cause must not carry the body: {cause}"
+    );
+    for e in [
+        PluginError::Config {
+            detail: "health probe answered: provider-body".into(),
+        },
+        PluginError::DeprovisionTerminal {
+            detail: "provider-body".into(),
+        },
+    ] {
+        assert!(!provision_failure_cause(&e).contains("provider-body"));
+    }
 }
 
 #[test]
@@ -27,7 +78,7 @@ fn translate_provision_kc_500_is_ambiguous() {
         body_first_2kb: "boom".into(),
     };
     assert!(matches!(
-        translate_provision_failure(e),
+        translate_provision_failure(e, uuid::Uuid::nil()),
         IdpProvisionFailure::Ambiguous { .. }
     ));
 }
@@ -41,7 +92,7 @@ fn translate_provision_kc_transport_is_ambiguous() {
         body_first_2kb: "connection refused".into(),
     };
     assert!(matches!(
-        translate_provision_failure(e),
+        translate_provision_failure(e, uuid::Uuid::nil()),
         IdpProvisionFailure::Ambiguous { .. }
     ));
 }
@@ -55,7 +106,7 @@ fn translate_provision_kc_timeout_is_ambiguous() {
         body_first_2kb: "deadline exceeded".into(),
     };
     assert!(matches!(
-        translate_provision_failure(e),
+        translate_provision_failure(e, uuid::Uuid::nil()),
         IdpProvisionFailure::Ambiguous { .. }
     ));
 }
@@ -65,7 +116,7 @@ fn translate_provision_bootstrap_perms_missing_is_unsupported() {
     let e = PluginError::BootstrapPermsMissing {
         realm: "partner-acme".into(),
     };
-    let f = translate_provision_failure(e);
+    let f = translate_provision_failure(e, uuid::Uuid::nil());
     assert!(matches!(
         f,
         IdpProvisionFailure::UnsupportedOperation { .. }
@@ -84,7 +135,7 @@ fn translate_provision_ambiguous_created_is_ambiguous_with_prefix() {
         stage: AmbiguousStage::KcRealmCreate,
         detail: "kc:POST /admin/realms -> 500: boom".into(),
     };
-    let f = translate_provision_failure(e);
+    let f = translate_provision_failure(e, uuid::Uuid::nil());
     assert!(matches!(f, IdpProvisionFailure::Ambiguous { .. }));
     assert!(
         f.detail().starts_with("ambig:kc_realm_create:"),
@@ -98,10 +149,36 @@ fn translate_provision_created_realm_exists_is_clean_failure() {
     let e = PluginError::CreatedRealmExists {
         realm: "partner-acme".into(),
     };
-    let f = translate_provision_failure(e);
+    let f = translate_provision_failure(e, uuid::Uuid::nil());
     assert!(matches!(f, IdpProvisionFailure::CleanFailure { .. }));
     assert!(f.detail().contains("partner-acme"));
     assert!(f.detail().contains("already exists"));
+}
+
+#[test]
+fn translate_provision_adopted_realm_refused_is_clean_failure() {
+    let e = PluginError::AdoptedRealmRefused {
+        realm: "partner-acme".into(),
+        reason: "the plugin created it for another tenant".into(),
+    };
+    let f = translate_provision_failure(e, uuid::Uuid::nil());
+    assert!(matches!(f, IdpProvisionFailure::CleanFailure { .. }));
+    assert_eq!(
+        f.detail(),
+        "adopted realm 'partner-acme' refused: the plugin created it for another tenant"
+    );
+}
+
+#[test]
+fn translate_provision_connect_error_is_ambiguous() {
+    let e = PluginError::KcRest {
+        method: "GET",
+        path_template: "/admin/realms/{realm}".into(),
+        status: KcStatusKind::Connect,
+        body_first_2kb: String::new(),
+    };
+    let f = translate_provision_failure(e, uuid::Uuid::nil());
+    assert!(matches!(f, IdpProvisionFailure::Ambiguous { .. }));
 }
 
 #[test]
@@ -110,7 +187,7 @@ fn translate_provision_realm_create_not_retained_is_clean_failure() {
         realm: "partner-acme".into(),
         detail: "ambig:kc_realm_create: kc:POST /admin/realms -> 503: unavailable".into(),
     };
-    let f = translate_provision_failure(e);
+    let f = translate_provision_failure(e, uuid::Uuid::nil());
     assert!(matches!(f, IdpProvisionFailure::CleanFailure { .. }));
     assert!(f.detail().contains("partner-acme"));
     assert!(f.detail().contains("retry is safe"));
@@ -128,7 +205,7 @@ fn translate_provision_realm_create_not_retained_is_clean_failure() {
 #[test]
 fn translate_provision_metadata_decode_is_invalid_input() {
     let e = PluginError::MetadataDecode(DecodeError::MissingVersion);
-    let f = translate_provision_failure(e);
+    let f = translate_provision_failure(e, uuid::Uuid::nil());
     assert!(
         matches!(f, IdpProvisionFailure::InvalidInput { .. }),
         "expected InvalidInput, got {f:?}"
@@ -153,7 +230,7 @@ fn provision_input_rejected_maps_to_invalid_input() {
     let e = PluginError::ProvisionInputRejected {
         detail: "created + explicit realm_name".into(),
     };
-    let f = translate_provision_failure(e);
+    let f = translate_provision_failure(e, uuid::Uuid::nil());
     assert!(
         matches!(f, IdpProvisionFailure::InvalidInput { .. }),
         "expected InvalidInput, got {f:?}"
@@ -178,7 +255,7 @@ fn translate_provision_config_is_clean_failure() {
     let e = PluginError::Config {
         detail: "secret_ref invalid for realm-admin client secret".into(),
     };
-    let f = translate_provision_failure(e);
+    let f = translate_provision_failure(e, uuid::Uuid::nil());
     assert!(
         matches!(f, IdpProvisionFailure::CleanFailure { .. }),
         "expected CleanFailure (Config is too broad to be InvalidInput; see translate_provision_failure docs), got {f:?}"
@@ -199,7 +276,7 @@ fn translate_provision_config_from_health_probe_is_clean_failure() {
     let e = PluginError::Config {
         detail: "pre-saga KC health probe failed: connection refused".into(),
     };
-    let f = translate_provision_failure(e);
+    let f = translate_provision_failure(e, uuid::Uuid::nil());
     assert!(
         matches!(f, IdpProvisionFailure::CleanFailure { .. }),
         "expected CleanFailure, got {f:?}"
@@ -479,13 +556,21 @@ mod deprovision_cascade {
         ))
     }
 
-    /// Missing metadata is a local deprovision fast-path. The SP purge hook
+    /// Missing metadata is a deprovision fast-path: its only Keycloak call
+    /// is the probe for a leaked created-mode realm. The SP purge hook
     /// must not force a live KC/SP realm before the saga classifies it as
     /// success-equivalent `NotFound`.
     #[tokio::test]
     async fn deprovision_tenant_missing_metadata_does_not_purge_service_accounts() {
         let server = MockServer::start().await;
         let tenant = Uuid::new_v4();
+        mount_tokens_and_probe(&server).await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/realm-{tenant}")))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
 
         Mock::given(method("GET"))
             .and(path("/admin/realms/platform/clients"))
@@ -525,6 +610,15 @@ mod deprovision_cascade {
                 "clientId": format!("svc-{tenant}-metrics"),
                 "attributes": { "cf.provisioning.tenant_id": [tenant.to_string()] },
             }])))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        // The page after it, and the search that follows the deletion.
+        Mock::given(method("GET"))
+            .and(path("/admin/realms/platform/clients"))
+            .and(query_param("search", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(2)
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -546,6 +640,57 @@ mod deprovision_cascade {
             .deprovision_tenant(&ctx, &deprovision_req(tenant, group_uuid))
             .await
             .expect("deprovision with SP cascade must succeed");
+    }
+
+    /// A client that is still found after every delete pass is a live
+    /// credential: the tenant must not be torn down, and AM must retry.
+    #[tokio::test]
+    async fn deprovision_tenant_with_a_client_left_is_retryable_and_blocks_teardown() {
+        let server = MockServer::start().await;
+        mount_tokens_and_probe(&server).await;
+        let tenant = Uuid::new_v4();
+        let group_uuid = Uuid::new_v4();
+
+        for (first, page) in [
+            (
+                "0",
+                json!([{
+                    "id": Uuid::new_v4(),
+                    "clientId": format!("svc-{tenant}-metrics"),
+                    "attributes": { "cf.provisioning.tenant_id": [tenant.to_string()] },
+                }]),
+            ),
+            ("1", json!([])),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/admin/realms/platform/clients"))
+                .and(query_param("first", first))
+                .respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("DELETE"))
+            .and(path(format!("/admin/realms/platform/groups/{group_uuid}")))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .mount(&server)
+            .await;
+
+        let err = build_plugin(&server)
+            .deprovision_tenant(
+                &build_system_ctx(Uuid::nil()),
+                &deprovision_req(tenant, group_uuid),
+            )
+            .await
+            .expect_err("a surviving client must fail deprovision");
+        assert!(
+            matches!(err, IdpDeprovisionFailure::Retryable { .. }),
+            "expected Retryable, got {err:?}"
+        );
     }
 
     /// A failed purge blocks teardown and surfaces Retryable so AM's

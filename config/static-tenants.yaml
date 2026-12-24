@@ -19,6 +19,11 @@ database:
         max_conns: 5
 
 gears:
+  # The gateway bypasses AuthN here. If linked, the static plugin accepts no tokens.
+  static-authn-plugin:
+    config:
+      mode: static_tokens
+
   credstore:
     database:
       server: "sqlite_test"
@@ -35,6 +40,10 @@ gears:
       auth_disabled: true  # Uses DEFAULT_TENANT_ID from toolkit-security
 
   types-registry:
+    # The tenant-resolver plugins publish through the database-backed registry API.
+    database:
+      server: "sqlite_test"
+      file: "types_registry.db"
     config: {}
 
   static-tr-plugin:

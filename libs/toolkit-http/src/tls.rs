@@ -3,7 +3,7 @@
 //! This gear provides cached loading of native root certificates to avoid
 //! repeated OS certificate store lookups (which can be slow on some platforms).
 
-use crate::config::{ClientAuthConfig, TlsConfig, TlsVersion};
+use crate::config::{ClientAuthConfig, TlsConfig, TlsRootConfig, TlsVersion};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::sync::{Arc, OnceLock};
 
@@ -97,44 +97,14 @@ pub fn get_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     rustls::crypto::CryptoProvider::get_default()
         .cloned()
         .unwrap_or_else(|| {
-            // Provider selection mirrors `toolkit::bootstrap::init_crypto_provider`:
-            //   - fips + macOS    → Apple corecrypto, TLS 1.3-only (via the
-            //                       corecrypto-provider's own `fips` feature
-            //                       forwarded by toolkit-http's `fips`).
-            //                       `default_provider()` under `feature = "fips"`
-            //                       is aliased to `fips_provider()` semantics by
-            //                       the corecrypto crate itself — same single-
-            //                       entry-point pattern as `rustls-cng-crypto`.
-            //   - fips + Windows  → Windows CNG (FIPS-Approved set).
-            //                       No `fips::enabled()` re-check here: that
-            //                       gate is owned by `init_crypto_provider`
-            //                       and runs once at startup.
-            //   - fips + other    → AWS-LC FIPS.
-            //   - non-fips        → AWS-LC default.
-            #[cfg(all(feature = "fips", target_os = "macos"))]
-            {
-                Arc::new(rustls_corecrypto_provider::default_provider())
-            }
+            let provider = toolkit_security::tls::configured_provider();
             #[cfg(all(feature = "fips", target_os = "windows"))]
-            {
-                let provider = rustls_cng_crypto::fips_provider();
-                assert!(
-                    !provider.cipher_suites.is_empty(),
-                    "Windows is not in FIPS mode (FipsAlgorithmPolicy != 1). \
-                     Enable system-wide FIPS via Group Policy and reboot, \
-                     or call toolkit::bootstrap::init_crypto_provider() first \
-                     for the canonical fail-closed path."
-                );
-                Arc::new(provider)
-            }
-            #[cfg(all(feature = "fips", not(any(target_os = "macos", target_os = "windows"))))]
-            {
-                Arc::new(rustls::crypto::default_fips_provider())
-            }
-            #[cfg(not(feature = "fips"))]
-            {
-                Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-            }
+            assert!(
+                !provider.cipher_suites.is_empty(),
+                "Windows is not in FIPS mode (FipsAlgorithmPolicy != 1). \
+                 Enable system-wide FIPS via Group Policy and reboot."
+            );
+            Arc::new(provider)
         })
 }
 
@@ -198,12 +168,7 @@ mod fips_test_provider {
         // `install_default()` returns `Err` if a provider is already installed
         // (benign here); drop the result. `drop` rather than `let _ =`
         // satisfies clippy::let_underscore_must_use.
-        #[cfg(target_os = "macos")]
-        drop(rustls_corecrypto_provider::default_provider().install_default());
-        #[cfg(target_os = "windows")]
-        drop(rustls_cng_crypto::fips_provider().install_default());
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-        drop(rustls::crypto::default_fips_provider().install_default());
+        drop(toolkit_security::tls::configured_provider().install_default());
     });
 }
 
@@ -384,8 +349,16 @@ fn apply_fips_hardening(cfg: &mut rustls::ClientConfig) -> Result<(), TlsConfigE
 /// This fail-fast behavior ensures TLS configuration errors are caught at client
 /// construction time rather than failing later during TLS handshakes.
 pub fn native_roots_client_config(tls: &TlsConfig) -> Result<rustls::ClientConfig, TlsConfigError> {
-    let certs = native_root_certs();
+    build_client_config(native_root_store()?, tls)
+}
 
+fn native_root_store() -> Result<rustls::RootCertStore, TlsConfigError> {
+    root_store_from_native(native_root_certs())
+}
+
+fn root_store_from_native(
+    certs: &[CertificateDer<'static>],
+) -> Result<rustls::RootCertStore, TlsConfigError> {
     let mut root_store = rustls::RootCertStore::empty();
 
     if certs.is_empty() {
@@ -415,7 +388,13 @@ pub fn native_roots_client_config(tls: &TlsConfig) -> Result<rustls::ClientConfi
         ));
     }
 
-    build_client_config(root_store, tls)
+    Ok(root_store)
+}
+
+fn webpki_root_store() -> rustls::RootCertStore {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    root_store
 }
 
 /// Build a rustls `ClientConfig` using Mozilla's webpki-roots trust anchors.
@@ -424,10 +403,106 @@ pub fn native_roots_client_config(tls: &TlsConfig) -> Result<rustls::ClientConfi
 /// [`build_client_config`]). This is the FIPS-conformant counterpart to the
 /// `hyper_rustls::HttpsConnectorBuilder::with_provider_and_webpki_roots`
 /// one-liner — we must build the config ourselves so we can flip the EMS bit.
+///
+/// # Errors
+///
+/// See [`custom_roots_client_config`].
 pub fn webpki_roots_client_config(tls: &TlsConfig) -> Result<rustls::ClientConfig, TlsConfigError> {
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    build_client_config(webpki_root_store(), tls)
+}
+
+/// Build a rustls `ClientConfig` trusting exactly `root_store` (e.g. a
+/// private CA for internal upstreams).
+///
+/// Same provider selection and FIPS hardening as the other builders.
+///
+/// # Errors
+///
+/// [`TlsConfigError::NoCryptoProvider`] under `fips` when no provider was
+/// installed, [`TlsConfigError::FipsHardeningFailed`] when the config does
+/// not report FIPS mode, or [`TlsConfigError::Other`] for an invalid
+/// protocol-version or client-certificate setup.
+pub fn custom_roots_client_config(
+    root_store: rustls::RootCertStore,
+    tls: &TlsConfig,
+) -> Result<rustls::ClientConfig, TlsConfigError> {
     build_client_config(root_store, tls)
+}
+
+/// Parse every `CERTIFICATE` block of a PEM bundle; other PEM sections are
+/// skipped.
+///
+/// # Errors
+///
+/// [`TlsConfigError::Other`] when the PEM is malformed or holds no
+/// certificate.
+pub fn load_pem_bundle(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsConfigError> {
+    let certs = CertificateDer::pem_slice_iter(pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| with_context("invalid PEM certificate bundle", e))?;
+    if certs.is_empty() {
+        return Err(TlsConfigError::Other(
+            "PEM certificate bundle contains no certificates".into(),
+        ));
+    }
+    Ok(certs)
+}
+
+/// The root store for `roots` plus `extra` trust anchors.
+///
+/// # Errors
+///
+/// [`TlsConfigError::Other`] for an invalid extra root, or for an OS store
+/// with no usable certificate when there are no extra roots.
+pub fn root_store_with_extra(
+    roots: TlsRootConfig,
+    extra: &[CertificateDer<'static>],
+) -> Result<rustls::RootCertStore, TlsConfigError> {
+    root_store_from_parts(roots, native_root_certs, extra)
+}
+
+/// Unlike the OS store, where unparsable entries are skipped, a bad extra
+/// certificate is an error: it was configured explicitly.
+///
+/// An OS store with no usable certificate is an error only without extra
+/// roots; with them, the extra roots alone are trusted.
+fn root_store_from_parts(
+    roots: TlsRootConfig,
+    native: fn() -> &'static [CertificateDer<'static>],
+    extra: &[CertificateDer<'static>],
+) -> Result<rustls::RootCertStore, TlsConfigError> {
+    let mut root_store = match roots {
+        TlsRootConfig::WebPki => webpki_root_store(),
+        TlsRootConfig::Native if extra.is_empty() => root_store_from_native(native())?,
+        TlsRootConfig::Native => root_store_from_native(native()).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "OS root store unusable; trusting only the extra roots");
+            rustls::RootCertStore::empty()
+        }),
+    };
+    for (index, cert) in extra.iter().enumerate() {
+        root_store
+            .add(cert.clone())
+            .map_err(|e| with_context(format!("invalid extra root certificate #{index}"), e))?;
+    }
+    Ok(root_store)
+}
+
+/// An error message with the underlying error kept as `source()`.
+#[derive(Debug, thiserror::Error)]
+#[error("{context}: {source}")]
+struct Context {
+    context: String,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+fn with_context(
+    context: impl Into<String>,
+    source: impl std::error::Error + Send + Sync + 'static,
+) -> TlsConfigError {
+    TlsConfigError::Other(Box::new(Context {
+        context: context.into(),
+        source: Box::new(source),
+    }))
 }
 
 #[cfg(test)]
@@ -435,6 +510,64 @@ pub fn webpki_roots_client_config(tls: &TlsConfig) -> Result<rustls::ClientConfi
 mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
+
+    fn test_ca() -> rcgen::Certificate {
+        let key = rcgen::KeyPair::generate().expect("key pair");
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("params");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params.self_signed(&key).expect("self-signed CA")
+    }
+
+    #[test]
+    fn extra_roots_are_added_to_webpki_store() {
+        let store =
+            root_store_with_extra(TlsRootConfig::WebPki, &[test_ca().der().clone()]).unwrap();
+        assert_eq!(store.len(), webpki_roots::TLS_SERVER_ROOTS.len() + 1);
+    }
+
+    #[test]
+    fn extra_roots_stand_in_for_an_empty_os_store() {
+        let store =
+            root_store_from_parts(TlsRootConfig::Native, || &[], &[test_ca().der().clone()])
+                .unwrap();
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn empty_os_store_without_extra_roots_is_rejected() {
+        assert!(root_store_from_parts(TlsRootConfig::Native, || &[], &[]).is_err());
+    }
+
+    #[test]
+    fn invalid_extra_root_is_rejected_with_an_empty_os_store() {
+        let garbage = CertificateDer::from(vec![0u8; 8]);
+        assert!(root_store_from_parts(TlsRootConfig::Native, || &[], &[garbage]).is_err());
+    }
+
+    #[test]
+    fn invalid_extra_root_is_rejected() {
+        let garbage = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+        assert!(root_store_with_extra(TlsRootConfig::WebPki, &[garbage]).is_err());
+    }
+
+    #[test]
+    fn pem_bundle_keeps_every_certificate_and_skips_other_sections() {
+        let key = rcgen::KeyPair::generate().expect("key pair");
+        let pem = format!(
+            "{}{}{}",
+            test_ca().pem(),
+            key.serialize_pem(),
+            test_ca().pem()
+        );
+        assert_eq!(load_pem_bundle(pem.as_bytes()).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn pem_bundle_without_certificates_is_rejected() {
+        let key = rcgen::KeyPair::generate().expect("key pair");
+        assert!(load_pem_bundle(key.serialize_pem().as_bytes()).is_err());
+        assert!(load_pem_bundle(b"").is_err());
+    }
 
     /// Test that native root certs are cached after the first load.
     ///

@@ -129,7 +129,7 @@ pub struct ChatCleanupEvent {
 /// reads this payload to know exactly which message range to summarize.
 /// `system_request_id` is generated once and reused across retries.
 #[domain_model]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadSummaryTaskPayload {
     pub tenant_id: Uuid,
     pub chat_id: Uuid,
@@ -155,7 +155,7 @@ pub struct ThreadSummaryTaskPayload {
 /// behind this newtype.
 #[domain_model]
 #[derive(Debug)]
-#[must_use = "a Wake wakes no sequencer until fired; call .fire() after the transaction commits"]
+#[must_use = "a Wake wakes no sequencer until fired; in a toolkit transaction the commit fires it, and on a connection the caller calls .fire() after the commit"]
 pub struct Wake(toolkit_db::outbox::Wake);
 
 impl Wake {

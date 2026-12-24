@@ -5,8 +5,24 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use cf_system_sdks::directory::{
-    DirectoryInvalidArgument, DirectoryPermissionDenied, ServiceEndpoint, ServiceInstanceInfo,
+    DirectoryClient, DirectoryInvalidArgument, DirectoryPermissionDenied, ServiceEndpoint,
+    ServiceInstanceInfo,
 };
+
+use crate::runtime::{DependencyChecker, PresenceManager, ReportedStateSource};
+
+/// Wrap a stub directory in a per-process presence manager (a fresh, ready
+/// `DependencyChecker` so registrations report `Serving`). The manager's
+/// renewal loop is not spawned here, so these tests exercise the *writer*
+/// (register + re-register on update); heartbeat/renewal is covered by
+/// `presence_manager_tests`.
+fn manager(stub: Arc<StubDirectory>) -> Arc<PresenceManager> {
+    PresenceManager::new(
+        stub as Arc<dyn DirectoryClient>,
+        ReportedStateSource::Dependencies(Arc::new(DependencyChecker::new())),
+        Duration::from_secs(5),
+    )
+}
 
 /// The rejection a [`StubDirectory`] returns from `register`.
 #[derive(Clone, Copy)]
@@ -38,6 +54,9 @@ struct StubDirectory {
     fail_resolve: AtomicUsize,
     reject_kind: Option<Rejection>,
     rejecting: AtomicBool,
+    /// While set, `register` waits for `released` after counting the call.
+    holding: AtomicBool,
+    released: tokio::sync::Notify,
 }
 
 impl StubDirectory {
@@ -50,6 +69,8 @@ impl StubDirectory {
             fail_resolve: AtomicUsize::new(fail_resolve),
             reject_kind: None,
             rejecting: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
+            released: tokio::sync::Notify::new(),
         }
     }
 
@@ -85,10 +106,6 @@ impl DirectoryClient for StubDirectory {
         Ok(ServiceEndpoint::new(format!("http://{gear}:8080")))
     }
 
-    async fn get_openapi_spec(&self, _gear: &str) -> anyhow::Result<String> {
-        Ok(String::new())
-    }
-
     async fn list_instances(&self, _gear: &str) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
         Ok(vec![])
     }
@@ -97,8 +114,15 @@ impl DirectoryClient for StubDirectory {
         Ok(vec![])
     }
 
-    async fn register_instance(&self, _info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<crate::directory::RegisterAck> {
+        let session_id = info.session_id;
         self.register_calls.fetch_add(1, Ordering::SeqCst);
+        if self.holding.load(Ordering::SeqCst) {
+            self.released.notified().await;
+        }
         if self.rejecting.load(Ordering::SeqCst) {
             match self.reject_kind {
                 Some(Rejection::InvalidArgument) => {
@@ -125,14 +149,32 @@ impl DirectoryClient for StubDirectory {
             anyhow::bail!("directory unavailable");
         }
         self.register_ok.fetch_add(1, Ordering::SeqCst);
+        Ok(crate::directory::RegisterAck {
+            lease: crate::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
+    }
+
+    async fn deregister_instance(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 
-    async fn deregister_instance(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    async fn send_heartbeat(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+        _reported: Option<crate::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         self.heartbeats.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -142,7 +184,7 @@ fn info() -> RegisterInstanceInfo {
     RegisterInstanceInfo::new("billing", "i-1")
         .with_version("1.0.0")
         .with_rest_endpoint(ServiceEndpoint::new("http://billing:8080"))
-        .with_openapi_spec("{}")
+        .with_openapi_spec_hash("a".repeat(64))
 }
 
 #[test]
@@ -161,9 +203,13 @@ fn backoff_doubles_and_caps() {
 
 #[tokio::test]
 async fn registration_retries_until_success() {
-    let directory: Arc<dyn DirectoryClient> = Arc::new(StubDirectory::new(2, 0));
     let cancel = CancellationToken::new();
-    let ok = register_once_with_backoff(&directory, &info(), &cancel).await;
+    let ok = register_once_with_backoff(
+        &manager(Arc::new(StubDirectory::new(2, 0))),
+        &info(),
+        &cancel,
+    )
+    .await;
     assert!(ok);
 }
 
@@ -173,9 +219,8 @@ async fn registration_keeps_loop_alive_on_permanent_rejection() {
     // after a single attempt rather than retrying a request that can never
     // succeed, yet still return `true` so the presence loop keeps running.
     let stub = Arc::new(StubDirectory::rejecting(Rejection::InvalidArgument));
-    let directory: Arc<dyn DirectoryClient> = stub.clone();
     let cancel = CancellationToken::new();
-    let ok = register_once_with_backoff(&directory, &info(), &cancel).await;
+    let ok = register_once_with_backoff(&manager(Arc::clone(&stub)), &info(), &cancel).await;
     assert!(ok, "a permanent rejection must not stop the presence loop");
     assert_eq!(
         stub.register_calls.load(Ordering::SeqCst),
@@ -192,9 +237,8 @@ async fn registration_does_not_retry_permission_denied() {
     // (regression: it previously fell into the generic transient branch and
     // retried forever at `warn!`), yet still keep the presence loop alive.
     let stub = Arc::new(StubDirectory::rejecting(Rejection::PermissionDenied));
-    let directory: Arc<dyn DirectoryClient> = stub.clone();
     let cancel = CancellationToken::new();
-    let ok = register_once_with_backoff(&directory, &info(), &cancel).await;
+    let ok = register_once_with_backoff(&manager(Arc::clone(&stub)), &info(), &cancel).await;
     assert!(ok, "a permanent rejection must not stop the presence loop");
     assert_eq!(
         stub.register_calls.load(Ordering::SeqCst),
@@ -205,38 +249,80 @@ async fn registration_does_not_retry_permission_denied() {
 
 #[tokio::test]
 async fn registration_returns_false_when_cancelled() {
-    let directory: Arc<dyn DirectoryClient> = Arc::new(StubDirectory::new(1000, 0));
     let cancel = CancellationToken::new();
     cancel.cancel();
-    let ok = register_once_with_backoff(&directory, &info(), &cancel).await;
+    let ok = register_once_with_backoff(
+        &manager(Arc::new(StubDirectory::new(1000, 0))),
+        &info(),
+        &cancel,
+    )
+    .await;
     assert!(!ok, "cancelled registration must return false");
 }
 
 #[tokio::test]
-async fn presence_loop_registers_once_then_heartbeats_until_cancel() {
+async fn presence_loop_registers_once_and_waits_for_cancel() {
     let stub = Arc::new(StubDirectory::new(0, 0));
-    let directory: Arc<dyn DirectoryClient> = stub.clone();
     let cancel = CancellationToken::new();
 
-    // 1s is the minimum interval presence_loop clamps to; wait past one tick so
-    // at least one heartbeat fires.
     let task = tokio::spawn(presence_loop(
-        Arc::clone(&directory),
+        manager(Arc::clone(&stub)),
         info(),
-        Duration::from_secs(1),
         cancel.clone(),
     ));
-
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    while stub.register_ok.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
 
     assert_eq!(
         stub.register_calls.load(Ordering::SeqCst),
         1,
-        "steady state registers exactly once (self-heal re-register is 30s, not fired here)"
+        "the writer registers exactly once"
+    );
+    assert_eq!(
+        stub.heartbeats.load(Ordering::SeqCst),
+        0,
+        "the writer never heartbeats; the presence manager owns renewal"
     );
     assert!(
-        stub.heartbeats.load(Ordering::SeqCst) >= 1,
-        "the single presence task must send heartbeats"
+        !task.is_finished(),
+        "the writer stays alive (for OpenAPI updates) until cancel"
+    );
+
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+/// An `OpenAPI`-document update re-registers through the manager (which then
+/// renews the record carrying the new document); the writer sends no heartbeats.
+#[tokio::test]
+async fn an_openapi_update_re_registers_through_the_manager() {
+    let stub = Arc::new(StubDirectory::new(0, 0));
+    let cancel = CancellationToken::new();
+    let (updates, rx) = tokio::sync::watch::channel(info());
+    let task = tokio::spawn(presence_loop_with_updates(
+        manager(Arc::clone(&stub)),
+        rx,
+        cancel.clone(),
+    ));
+    while stub.register_ok.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+
+    updates.send_replace(info().with_openapi_spec_hash("b".repeat(64)));
+    while stub.register_ok.load(Ordering::SeqCst) < 2 {
+        tokio::task::yield_now().await;
+    }
+
+    assert_eq!(
+        stub.register_calls.load(Ordering::SeqCst),
+        2,
+        "the document update re-registers exactly once"
+    );
+    assert_eq!(
+        stub.heartbeats.load(Ordering::SeqCst),
+        0,
+        "renewal (heartbeats) is the manager's job, not the writer's"
     );
 
     cancel.cancel();
@@ -245,29 +331,34 @@ async fn presence_loop_registers_once_then_heartbeats_until_cancel() {
 
 #[tokio::test]
 async fn presence_loop_survives_permanent_rejection() {
-    // A permanent DirectoryInvalidArgument must NOT tear the presence loop down:
-    // it keeps heartbeating and periodically retrying re-registration. Only
-    // cancellation stops it.
+    // A permanent DirectoryInvalidArgument must NOT tear the writer down: it
+    // stays alive (so OpenAPI updates can still re-register) while the manager
+    // keeps renewing any registration that landed. Only cancellation stops it.
     let stub = Arc::new(StubDirectory::rejecting(Rejection::InvalidArgument));
-    let directory: Arc<dyn DirectoryClient> = stub.clone();
     let cancel = CancellationToken::new();
 
     let task = tokio::spawn(presence_loop(
-        Arc::clone(&directory),
+        manager(Arc::clone(&stub)),
         info(),
-        Duration::from_secs(1),
         cancel.clone(),
     ));
 
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // Let the single (permanent) registration attempt happen.
+    for _ in 0..10 {
+        if stub.register_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
 
     assert!(
         !task.is_finished(),
-        "a permanent rejection must not stop the presence loop"
+        "a permanent rejection must not stop the writer"
     );
-    assert!(
-        stub.heartbeats.load(Ordering::SeqCst) >= 1,
-        "the loop must keep heartbeating despite a permanent rejection"
+    assert_eq!(
+        stub.register_calls.load(Ordering::SeqCst),
+        1,
+        "a permanent rejection is not retried"
     );
 
     cancel.cancel();
@@ -283,13 +374,11 @@ async fn presence_loop_recovers_when_conflict_clears() {
     // retry succeeds, so the instance becomes discoverable without a restart.
     // Driven on virtual time so the backoff costs no wall clock.
     let stub = Arc::new(StubDirectory::rejecting(Rejection::Conflict));
-    let directory: Arc<dyn DirectoryClient> = stub.clone();
     let cancel = CancellationToken::new();
 
     let task = tokio::spawn(presence_loop(
-        Arc::clone(&directory),
+        manager(Arc::clone(&stub)),
         info(),
-        Duration::from_secs(1),
         cancel.clone(),
     ));
 

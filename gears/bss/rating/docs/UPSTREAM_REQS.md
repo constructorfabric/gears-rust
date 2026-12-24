@@ -280,8 +280,8 @@ and they are kept only so earlier citations still resolve.
 | P-22 | Money (`PriceModel`): exact `rust_decimal::Decimal` in **major** currency units, JSON strings on REST; `Flat{amount}`, `PerUnit{unit_amount}` (REST `{rate}`), `Graduated{tiers}`, `Volume{tiers}`, `Package{package_size, package_price}` (readable, not saleable, D-504); `Tier{up_to: Option<Decimal> exclusive, rate}`, last band open (D-387); models per charge kind (D-386): usage = per_unit/graduated/volume/package, recurring and one_time = flat/per_unit; `minimum_fee` scale-checked against the currency (`MIN_FEE_INVALID`). Pricing computes no totals, proration, floor or rounding (D-415) | `pricing-sdk/src/read.rs:27-65`; `pricing/src/domain/money.rs:20-55, 75-169`; `pricing/src/domain/price.rs:94-99`; `pricing/src/domain/price_book_entry.rs:45-52` | **CONFIRMED** — kept exact in major units as fractions with the bound price's stored scale, `price.currency.scale()` (T-D-74, T-D-80; D-531) |
 | P-23 | `InvoiceInputs{template, template_digest, template_source: Entry \| SkuVersion \| SellerSettings, gl_code, tax_category, timing: BillingTiming{Advance, Arrears}, rounding: Rounding{HalfEven}}` on every binding, resolved as of `date` (D-421); prices freeze no descriptors (D-389). `InvoiceInputs` has **no** `currency_scale` since `958b5e2f1` ("feat(pricing)!: exact decimal money on the shared money contract"): under D-531 each price stores its currency spec and a line posts at the bound price's stored scale, `price.currency.scale()` (`pricing-sdk/src/terms.rs:132-156`, `read.rs:93`; `digest.rs:177, 244` hash it) The SDK requires them all: one incomplete covered cell, or a tenant rounding other than half_even, fails the whole `resolve` with `INCOMPLETE_COMMERCIAL_INPUTS` | `pricing-sdk/src/terms.rs:112-158`; `pricing/src/api/pricing_read.rs:284-399`; `docs/DECISIONS.md:183, 458-462, 645` | **CONFIRMED** — frozen in Rating's binding copy; a failed call is `incomplete_commercial_inputs` (Rating may resolve per `item_id` to isolate a cell) |
 | P-24 | Refusals: 400 `PIN_FOREIGN` (whole request), `PIN_DUPLICATE`, `PINS_TOO_MANY` (> 1 000; a consumer with more splits by `item_id`), `DATE_INVALID`, `QUERY_INVALID`, `ID_INVALID`; 409 `REVISION_NOT_PUBLISHED`, `REVISION_NOT_YET_AVAILABLE`; 404 for an unknown or foreign revision, item or price; 503 `REGISTRY_UNAVAILABLE` when Products cannot answer. An uncovered chain is not a refusal (D-420) | `docs/DESIGN.md:514-517`; `pricing/src/infra/pricing_reads.rs:42-93, 188-198, 384-419`; `pricing/src/domain/resolve.rs:25` | **CONFIRMED** — mapped to `pricing_refused(<code>)` / `pricing_unavailable` (DESIGN) |
-| P-25 | Authorization: the PDP is asked for `plan:read` (resolve, current_revision) or `price:read` (price); pricing asks the PDP for the caller's tenant only (`TenantMode::RootOnly`, D-523), so `CatalogRef.tenant_id` must equal the caller's `subject_tenant_id`; "a system-looking subject has no authorization bypass"; Products reads during resolve run as pricing's system actor (D-424) | `pricing/src/api/pricing_read.rs:50-80`; `docs/DECISIONS.md:492-498` | **CONFIRMED** — Rating calls as `bss-rating.system` with `plan:read` and `price:read` and a `SecurityContext` built per work item for its seller tenant (`subject_tenant_id` = `CatalogRef.tenant_id`, V59); the deployment grant is `…-upreq-pricing-read-grant` |
-| P-26 | Events on topic `gts.cf.core.events.topic.v1~cf.bss.pricing.catalog.v1`: `prices_published`, `plan_revision_published`, `approval_unit_decided`, `price_book_entry_reference_lost`, `plan_reference_lost`; written to the toolkit outbox in the act's transaction and dispatched by `DbProducer` when a broker is registered, otherwise held (D-400, D-455) | `pricing/src/infra/events.rs:1-58, 191-293`; `pricing/src/infra/reference_events.rs:16-80` | **CONFIRMED**; Rating consumes none (pull is sufficient) |
+| P-25 | Authorization: a caller of the catalog's tenant asks `plan:read` (resolve, current_revision, the plan lists) or `price:read` (price) there (`TenantMode::RootOnly`, D-523); a platform service subject of another tenant asks `plan:service_read` or `price:service_read` with the catalog tenant as the decision's context tenant (D-567); any other caller of another tenant keeps the `read` gate, which refuses it; "a system-looking subject has no authorization bypass"; Products reads during resolve run as pricing's system actor (D-424) | `pricing/src/api/pricing_read.rs` (`contract_read_scope`, `list_scope`); `pricing/src/authz.rs` (`takes_service_read`, `service_access_scope`); `docs/DECISIONS.md:492-498` | **CONFIRMED** — Rating calls as its service principal homed at the platform root, naming the seller's catalog (`CatalogRef.tenant_id` = the work item's seller, V59). Pricing decides the principal in the catalog the call names and never sees the work item, so refusing a catalog that is not the work item's seller is Rating's check (V59); the deployment grant is `…-upreq-pricing-read-grant` |
+| P-26 | Events on topic `gts.cf.core.events.topic.v1~cf.bss.pricing.catalog.v1`: `prices_published`, `plan_revision_published`, `approval_unit_decided`, `price_book_entry_reference_lost`, `plan_reference_lost`; written to the toolkit outbox in the act's transaction and dispatched by `DbProducer` when a broker is registered, otherwise held (D-400, D-455) | `pricing/src/infra/events.rs:1-60, 193-295`; `pricing/src/infra/reference_events.rs:16-80` | **CONFIRMED**; Rating consumes none (pull is sufficient) |
 | P-27 | Commercial sale capability: `SellabilityV1::{check, check_fulfilment}`, `PricingAcceptanceV1::{acceptance, hold}`, `AcceptanceReceipt{acceptance_id, request_digest, terms_digest, query, accepted_at, hold_until, bindings}` (immutable, retained), `HeldBindings`; `NewSaleQuery` carries `quantity`, `market`, `term` and the Subscriptions-owned `BillingTerms`. SDK only, used by Orders and Subscriptions (D-504, D-508, D-509) | `pricing-sdk/src/acceptance.rs:42-418`; `pricing/src/module.rs:163,167`; `pricing-sdk/src/terms.rs:160-198` | **CONFIRMED**; not called by Rating — the accepted bindings reach Rating through Subscriptions' facts (§2.6) |
 | P-28 | Golden consumer contracts (fifteen files, SQLite and Postgres: `resolve_*`, `price_*`, `price_book_entry_usage`) and SDK seam fixtures (`vm-hour`, `cloudlets-hourly-graduated`, `cloudlets-hourly-volume`, `frozen-acceptance`, `unsupported-terms`) | `pricing/tests/contract/*.json`; `pricing/tests/seam_fixtures/*.json`; `docs/DECISIONS.md:1914-1932` | **CONFIRMED** — Rating's adapter tests and arithmetic vectors read them (cloudlets Q = 8 and Q = 12 hourly give 0.34, not 0.30) |
 
@@ -384,18 +384,27 @@ billable unit, declare it so that Rating can apply rule 5 (aggregate, round up o
 
 - [ ] `p1` - **ID**: `cpt-cf-bss-rating-upreq-pricing-read-grant`
 
-The deployment **MUST** grant Rating's per-tenant system subject (`bss-rating.system` with
-`subject_tenant_id` = the seller tenant) pricing `plan:read` (resolve) and `price:read` (price by id)
-in each seller tenant it rates (D-424, D-510 E3). Pricing answers only the caller's own tenant
-(D-523, `TenantMode::RootOnly`), so the grant is per seller tenant, as for Orders (Orders D-160);
-the same holds for the Products declaration read (P-D-265).
+Rating reads as one service principal, a platform service subject homed at the platform root, for
+every seller it rates. Pricing **MUST** decide its `resolve` and `price` in the seller's catalog,
+named by `CatalogRef.tenant_id`, not in the principal's own tenant; the deployment **MUST** grant the
+principal pricing `plan:service_read` (resolve) and `price:service_read` (price by id) at each seller,
+or once at the root only where its decision point extends a root grant to each tenant below: a decision
+point that answers a root assignment with the root alone (`In([root])`) is refused on every read, as
+pricing's tests show (D-567; D-424, D-510 E3).
+The same holds for the Products declaration read, on `sku:service_read` (products P-D-287).
 
 - **Rationale**: "names confer no privilege" (D-510 E3) and "a system-looking subject has no
-  authorization bypass" (P-25); without the grant every resolve is denied.
+  authorization bypass" (P-25); without the grant every resolve is denied. A principal per seller
+  tenant, which Pricing's own-tenant gate (D-523) required, needs an account and a grant for every
+  seller onboarded.
 - **Source**: `gears/bss/rating` — DESIGN §4.8; DECISIONS T-D-73.
-- **Status**: DOCUMENTED (pricing D-424); deployment grant UNKNOWN.
-- **Acceptance signal**: the adapter test resolves tenant A's revision under subject tenant A, and
-  gets 403 with subject tenant B and `CatalogRef` A.
+- **Status**: CONFIRMED in Pricing (pricing D-567): a platform service subject of another tenant
+  takes the service read path on every read of the read contract, one decision on
+  `plan × service_read` or `price × service_read` with the catalog tenant as the decision's context
+  tenant, whose scope must hold it; a role that names only `read` does not reach it. The
+  deployment's grant: UNKNOWN.
+- **Acceptance signal**: the adapter test resolves seller A's revision as the root-homed principal
+  with `CatalogRef` A under a grant at A, and gets 403 for a seller the grant does not reach.
 
 #### Dimension key encoding
 
@@ -444,28 +453,33 @@ collector's rule, also Atlas R1).
 | G-4 | `CatalogVersionRegistryV1`, `CatalogVersionPublished`, "the registry allocates catalog versions" | the Products PRD puts CatalogVersion snapshots, freeze and diff out of scope (`products/docs/PRD.md:147-148`); legacy `products_catalog_version*` tables are refused at boot (`products/products/src/infra/storage/migrations/m0000_products_refuse_a_legacy_or_stale_schema.rs:45-49`) | **SUPERSEDED** — no catalog-version concept remains |
 | G-5 | `usage_type_ref` on the registry metering declaration | `CatalogSku.usage_type_ref` exists (`pricing/pricing-sdk/src/product_catalog.rs:63-66`), filled by Products | **SUPERSEDED** by G-10 (a usage SKU sells a derived usage type) |
 | G-9 | Dated SKU versions: `SkuVersion{sku_id, published_version, effective_from, content}`; dated read `sku_version_as_of` / `GET /skus/{id}/versions/as-of?date=`; lifecycle `draft \| published \| deprecated \| retired` plus a `retire_pending` flag; events `SkuPublished`, `SkuChanged` (`publishedVersion`, `effectiveFrom`), `SkuRetired` | `products/products-sdk/src/models.rs:221-247`; `products/products-sdk/src/references.rs:130-143`; `products/products/src/infra/broker.rs:30-136` | **CONFIRMED** — Rating does not read them directly: the binding carries `sku_version` as of the resolve date (P-16). `sku_version_as_of` is registered only as the pricing-keyed `PricingReferenceRegistry` and refuses other system subjects (`products/products-sdk/src/references.rs:24-36`) |
-| G-10 | **Derived usage types**: a usage SKU must sell `products.derived/<code>@<n>` (raw GTS refs refused, `DERIVED_USAGE_TYPE_REQUIRED`); its unit is the version's `output_unit`; metering is fixed after the first publish (`METERING_IMMUTABLE`, P-D-258; one exception: a raw meter moved onto its identity wrapper, P-D-251). `DerivedUsageDeclaration{output_unit, granularity: Hour, inputs: [DerivedInput{name, usage_type_ref (raw GTS id), granule_fold: Sum \| Peak \| TimeWeighted, max_hold_seconds?, unit}], formula: Expr, output_scale, output_round}`; `MIN_INPUTS = 1`; versions append-only | `products/docs/DECISIONS.md:1361-1362, 1465-1500, 2009-2036` (P-D-229, P-D-231, P-D-251, P-D-258, P-D-259); `products/products-sdk/src/derived.rs:27-139, 830-934` | **CONFIRMED** — every usage meter Rating rates is one (T-D-76) |
+| G-10 | **Derived usage types**: a usage SKU must sell `products.derived/<code>@<n>` (raw GTS refs refused, `DERIVED_USAGE_TYPE_REQUIRED`); its unit is the version's `output_unit`; metering is fixed after the first publish (`METERING_IMMUTABLE`, P-D-258; one exception: a raw meter moved onto its identity wrapper, P-D-251). `DerivedUsageDeclaration{output_unit, granularity: Hour, inputs: [DerivedInput{name, usage_type_ref (raw GTS id), granule_fold: Sum \| Peak \| TimeWeighted, max_hold_seconds?, unit}], formula: Expr, output_scale, output_round}`; `MIN_INPUTS = 1`; versions append-only | `products/docs/DECISIONS.md:1364-1365, 1468-1503, 2012-2039` (P-D-229, P-D-231, P-D-251, P-D-258, P-D-259); `products/products-sdk/src/derived.rs:27-139, 830-934` | **CONFIRMED** - every usage meter Rating rates is one (T-D-76) |
 | G-11 | Derived evaluator: `bss_products_sdk::derived::{validate, evaluate(decl, &BTreeMap<String, Decimal>) -> Result<Decimal, EvalError>, evaluate_window, canonical_bytes}`; "Rating folds each input over one granule (an hour) … `evaluate` applies the formula … a window's output is the sum of its granule outputs"; the SDK does not fold | `products/products-sdk/src/derived.rs:1-21, 309, 475-544, 622` | **CONFIRMED** — called by `rating-core` (T-D-39, T-D-76) |
 | G-12 | Approvals: the `bss-approval` engine (quorum, separation of duties, generation-checked votes) used by Pricing and Products; the `bss-approvals` inbox lists kinds `prices`, `plan_revision`, `sku_publish`, `sku_change`, `sku_retire` through `ApprovalSourceV1` | `libs/approval`; `approvals/approvals-sdk/src/lib.rs:18` | **CONFIRMED**; Rating has no role (R-12 closed) |
 | G-13 | Meter semantics for Pricing: `UsageMeterSemanticsV1::resolve(ctx, MeterRef) -> {meter, canonical_unit, fold, accrual_policy_version, source_integrated, digest}`; Products answers derived meters (E1b, P-D-233: `fold = Sum`, `accrual_policy_version = derived-v1:<digest>`); raw meters (E1a) are not built | `pricing/pricing-sdk/src/meter_semantics.rs:9-51`; `products/products/src/infra/meter_semantics.rs:5-19` | **CONFIRMED** for derived meters; carries no inputs or formula, so it is not the declaration read Rating needs |
-| G-14 | Products reads are limited to the caller's own tenant: the PEP asks the PDP for `TenantMode::RootOnly`, so a parent tenant's lists hold its own rows only (P-D-265, decided 2026-10-04; on upstream `main` `95eb3f46f`, after this branch's base) | upstream `products/docs/DECISIONS.md:87, 2186` | **DOCUMENTED** upstream — any Products read Rating makes runs per owning tenant, never parent-for-child |
+| G-14 | Products reads are limited to the caller's own tenant: the PEP asks the PDP for `TenantMode::RootOnly`, so a parent tenant's lists hold its own rows only (P-D-265, decided 2026-10-04; on upstream `main` `95eb3f46f`, after this branch's base) | upstream `products/docs/DECISIONS.md:87, 2201-2202` | **DOCUMENTED** upstream - any Products read Rating makes names the owning tenant, never parent-for-child; the typed declaration read decides a platform service subject of another tenant on `sku:service_read` in the named tenant (products P-D-287) |
 
 #### Derived usage declaration read
 
-- [ ] `p1` - **ID**: `cpt-cf-bss-rating-upreq-products-derived-declaration-read`
+- [x] `p1` - **ID**: `cpt-cf-bss-rating-upreq-products-derived-declaration-read`
 
-Products **MUST** provide a ClientHub read of a stored derived usage declaration by meter id, under
-the caller's tenant — for example `DerivedUsageTypeReadV1::declaration(ctx, MeterId{code, version})
--> {DerivedUsageDeclaration, digest}` — authorized for Rating's service identity.
+Products **MUST** provide a ClientHub read of a stored derived usage declaration by meter id, in a
+named seller tenant — `DerivedUsageTypeReadV1::declaration(ctx, tenant, &MeterId) ->
+Option<DerivedDeclarationVersion{meter, declaration, digest}>` — authorized for Rating's service
+principal homed at the platform root.
 
 - **Rationale**: Rating evaluates every usage meter through `derived::evaluate` (G-11) and must
-  freeze the declaration it rated with (T-D-76); products-sdk has the types and the evaluator but no
-  read (`products/products-sdk/src/lib.rs:4-8`). The only read is REST `GET
-  /bss-products/v1/derived-usage-types/{code}/versions/{n}` (`sku:read`,
-  `products/products/src/api/rest/derived_usage_types.rs:224`); `UsageMeterSemanticsV1` (G-13)
-  returns no inputs or formula.
+  freeze the declaration it rated with (T-D-76); products-sdk had the types and the evaluator but no
+  read. The only read was REST `GET /bss-products/v1/derived-usage-types/{code}/versions/{n}`
+  (`sku:read`, in the caller's own tenant); `UsageMeterSemanticsV1` (G-13) returns no inputs or
+  formula.
 - **Source**: `gears/bss/rating` — DECISIONS T-D-76; [contract 03](./DESIGN.md#contract-03).
-- **Status**: UNKNOWN / EXTERNAL CONTRACT REQUIRED.
+- **Status**: CONFIRMED (products P-D-287): `bss_products_sdk::derived_read::DerivedUsageTypeReadV1`,
+  registered in the ClientHub by the Products gear, answers the stored version the meter names, by
+  its exact code and version, with the declaration and the stored digest, or `None`. A caller of
+  the tenant reads on `sku:read`; a platform service subject of another tenant on one
+  `sku × service_read` decision in the named tenant, whose scope must hold it. The REST read still
+  answers the caller's own tenant only.
 - **Register aliases**: DECISIONS R-31.
 - **Acceptance signal**: Rating's child evaluation reads a declaration through the trait and its
   stored digest equals Products' version digest.
@@ -822,7 +836,7 @@ credit-note poster: Billing decides and posts notes (T-D-50).
 
 #### Exact-fraction API of the shared money crate
 
-- [ ] `p1` - **ID**: `cpt-cf-bss-rating-upreq-bss-money-exact-api`
+- [x] `p1` - **ID**: `cpt-cf-bss-rating-upreq-bss-money-exact-api`
 
 The owner of `cf-gears-bss-money` (`gears/bss/libs/money`) **MUST** add to
 `bss_money::exact::ExactAmount`:
@@ -841,10 +855,12 @@ The owner of `cf-gears-bss-money` (`gears/bss/libs/money`) **MUST** add to
   `i128` for a correction or replay, compute a package block or take a 40-digit `Q`. Money ADR
   rule 2 means one crate, so Rating asks for the API instead of keeping a copy.
 - **Source**: `gears/bss/rating` — DESIGN §3.3 (shared money crate API); DECISIONS T-D-80.
-- **Status**: PARTIAL on `main` — `ceil` exists; `numer` / `denom`, `from_parts`, `floor`, the
-  60 + 28-digit constructor and canonical fraction text do not (constructors are still only
-  `from_decimal` and `from_coefficient`, `exact.rs:60, 67`; `Display` prints a fraction "for messages
-  only").
+- **Status**: CONFIRMED (closed by PR #5527) — `ExactAmount` has `numer()` / `denom()`,
+  `from_parts`, `floor` beside `ceil`, `parse_decimal` (at most 60 integer and 28 fractional
+  digits, the syntax of `bss_money::parse_decimal`) and `canonical_fraction` / `parse_fraction`
+  (strict: the parser accepts only the reduced form with a positive denominator, so one value has
+  one text and one digest); `BigInt` is re-exported as `bss_money::exact::BigInt`. `Display`
+  stays for messages only.
 - **Register aliases**: DECISIONS R-35, T-D-80.
 - **Acceptance signal**: the remaining additions are on `main`; Rating's generation vendors that
   release (ADR-0006).
@@ -988,6 +1004,26 @@ catalog-version prefix).
 - **Status**: Rating side adopted (T-D-79, proposed); Orders confirmation open.
 - **Register aliases**: DECISIONS R-24; overlay ticket T3.
 - **Acceptance signal**: both gears' documents name the same DTO and priority.
+
+#### Orders purchase evaluation target — D-197 (2026-10-05)
+
+The selected [Orders R11 contract](../../orders/docs/DESIGN.md#contract-03-rating-purchase-evaluation) and Rating `fr-pre-purchase-evaluation` supersede the historical chain-matrix/catalog-prefix and caller-summation descriptions **for pre-purchase evaluation only**. Input is exact selected Pricing native bindings plus explicit quantity, market and D-193 BillingTerms; Rating owns all money and returns exact amounts and major-unit display estimates for line/order aggregates (Orders D-216) and TCV basis. No renewal resolve, subscription/cohort fabrication, posting or billing input is authorized. Broader snapshot composition remains Rating-owned.
+
+- [ ] Deliver SDK/provider, supported profiles, grants and exact request/response schemas.
+- [ ] Prove finite/rolling/mixed terms, rounding/models, usage versus zero, authorization, Preview-only withholding and receipt-equality/replay scenarios against real providers.
+
+This is an adopted planning target, not runtime conformance or producer-owner signoff; the gear remains docs-only. Historical seam entries remain historical outside this narrow amendment.
+
+
+#### Orders asynchronous start compatibility (Lifecycle D-201)
+
+The actual service start is the Subscriptions `activate` commit instant (`serviceActivatedAt`,
+Subscriptions SUB-D-05; Orders D-217), separate from the held Pricing activation identity and
+quoted date; the OSS outcome time is evidence only. Follow the
+[clock contract](../../orders/docs/DESIGN.md#contract-06-activation-clocks): a supported
+Rating profile must preserve the accepted BillingTerms/period anchors when actual start differs.
+Missing support or a required term change blocks activation and requires reconciliation/new
+commercial acceptance; never silently move the billing anchor. No deployed profile is claimed.
 
 ### 2.12 Platform infrastructure
 

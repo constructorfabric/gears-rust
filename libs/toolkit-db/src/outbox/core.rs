@@ -4,11 +4,11 @@ use std::sync::{Arc, OnceLock};
 use dashmap::DashMap;
 use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseExecutor, DbBackend, FromQueryResult, Statement,
-    TransactionTrait,
 };
 use tokio::sync::{Notify, RwLock};
 
 use super::manager::OutboxBuilder;
+use super::metrics::{OutboxMetrics, QueueMetrics, Tally};
 use super::prioritizer::SharedPrioritizer;
 use super::record::{Record, RecordItem, Records};
 use super::statements::OutboxStatements;
@@ -18,7 +18,8 @@ use super::trace::{TraceOutcome, TraceState};
 use super::types::{OutboxConfig, OutboxError, OutboxMessageId};
 use super::wake::Wake;
 use crate::Db;
-use crate::secure::SeaOrmRunner;
+use crate::secure::{SeaOrmRunner, TxConfig, TxIsolationLevel};
+use crate::tx_begin::SqliteBeginMode;
 
 /// Per-partition notify map shared between sequencer and processors.
 type PartitionNotifyMap = Arc<HashMap<i64, Arc<Notify>>>;
@@ -30,8 +31,9 @@ const BATCH_CHUNK_SIZE: usize = 100;
 pub struct Outbox {
     config: OutboxConfig,
     statements: Arc<OutboxStatements>,
-    /// Cached partition lookup: `partitions[queue_name][partition_number] = partitions.id` (PK).
-    partitions: DashMap<String, Vec<i64>>,
+    /// Cached queue lookup: `partitions[queue_name].ids[partition_number] =
+    /// partitions.id` (PK), with the queue's metrics series.
+    partitions: DashMap<String, QueueSlot>,
     /// Reverse map: `partition_id → queue_name`. Populated during `register_queue`.
     partition_to_queue: DashMap<i64, String>,
     /// Flattened, sorted, deduplicated snapshot of all partition IDs.
@@ -47,6 +49,29 @@ pub struct Outbox {
     /// the ack path so a completion this instance both finishes and owns is
     /// delivered without a query.
     trace_mailbox: Arc<TraceMailbox>,
+    /// Counters, histograms and the commit clock; one series set per queue.
+    metrics: OutboxMetrics,
+}
+
+/// One registered queue, as the enqueue path looks it up.
+struct QueueSlot {
+    /// `partitions.id` by partition number.
+    ids: Vec<i64>,
+    metrics: QueueMetrics,
+}
+
+impl QueueSlot {
+    fn partition(&self, queue: &str, partition: u32) -> Result<i64, OutboxError> {
+        self.ids
+            .get(partition as usize)
+            .copied()
+            .ok_or_else(|| OutboxError::PartitionOutOfRange {
+                queue: queue.to_owned(),
+                partition,
+                #[allow(clippy::cast_possible_truncation)]
+                max: self.ids.len() as u32,
+            })
+    }
 }
 
 #[derive(Debug, FromQueryResult)]
@@ -66,6 +91,7 @@ struct TraceStatusRow {
 #[derive(Debug, FromQueryResult)]
 struct PartitionRow {
     id: i64,
+    queue: String,
 }
 
 impl Outbox {
@@ -85,8 +111,27 @@ impl Outbox {
     }
 
     /// Creates an outbox core for the given config and database backend, precomputing its SQL statements.
+    ///
+    /// Its metrics (feature `otel`) go to the global meter provider.
     #[must_use]
     pub(crate) fn new_with_backend(config: OutboxConfig, backend: DbBackend) -> Self {
+        let metrics = OutboxMetrics::new(config.tables.prefix());
+        Self::new_with_metrics(config, backend, metrics)
+    }
+
+    /// Like [`Self::new_with_backend`], with the metrics' instruments from `provider`.
+    #[cfg(feature = "otel")]
+    #[must_use]
+    pub(crate) fn new_with_provider(
+        config: OutboxConfig,
+        backend: DbBackend,
+        provider: &Arc<dyn opentelemetry::metrics::MeterProvider + Send + Sync>,
+    ) -> Self {
+        let metrics = OutboxMetrics::with_provider(provider, config.tables.prefix());
+        Self::new_with_metrics(config, backend, metrics)
+    }
+
+    fn new_with_metrics(config: OutboxConfig, backend: DbBackend, metrics: OutboxMetrics) -> Self {
         let statements = Arc::new(OutboxStatements::new(backend, &config.tables));
         let trace_mailbox = Arc::new(TraceMailbox::new(
             config.instance_id.clone(),
@@ -101,7 +146,13 @@ impl Outbox {
             all_partition_ids: RwLock::new(Vec::new()),
             prioritizer: OnceLock::new(),
             partition_notify: RwLock::new(None),
+            metrics,
         }
+    }
+
+    /// The outbox's metrics.
+    pub(crate) fn metrics(&self) -> &OutboxMetrics {
+        &self.metrics
     }
 
     /// Register interest in a traced batch's completion.
@@ -300,6 +351,11 @@ impl Outbox {
     /// `register_queue` concurrently for the same queue. The INSERT uses
     /// `ON CONFLICT DO NOTHING`, so concurrent inserts are safe — the
     /// second caller will see the already-inserted rows on its read-back.
+    /// PostgreSQL, MySQL and MariaDB use `READ COMMITTED` here so registration
+    /// observes commits from active processors, rather than retaining a stale metadata
+    /// snapshot. This override does not change the pooled connection's default.
+    /// On MySQL and MariaDB, when binary logging is enabled, use `ROW` or
+    /// `MIXED` for these writes.
     pub async fn register_queue(
         &self,
         db: &Db,
@@ -307,8 +363,16 @@ impl Outbox {
         num_partitions: u16,
     ) -> Result<(), OutboxError> {
         super::validation::validate_queue_name(queue)?;
-        let conn = db.sea_internal();
-        let txn = conn.begin().await?;
+        // Queue metadata must observe commits from active processors and other
+        // registrants, regardless of the server connection's default isolation.
+        let isolation = matches!(db.backend(), DbBackend::Postgres | DbBackend::MySql)
+            .then_some(TxIsolationLevel::ReadCommitted);
+        let txn = db
+            .begin_tx_with_config(TxConfig {
+                isolation,
+                access_mode: None,
+            })
+            .await?;
         let store = OutboxStore::new(self.statements());
 
         let ids = Self::ensure_partition_rows(&txn, &store, queue, num_partitions).await?;
@@ -339,6 +403,7 @@ impl Outbox {
         .all(conn)
         .await?;
 
+        Self::check_queue_spelling(&existing, queue)?;
         if !existing.is_empty() {
             if existing.len() != usize::from(num_partitions) {
                 return Err(OutboxError::PartitionCountMismatch {
@@ -370,7 +435,20 @@ impl Outbox {
         .all(conn)
         .await?;
 
+        Self::check_queue_spelling(&rows, queue)?;
         Ok(rows.into_iter().map(|r| r.id).collect())
+    }
+
+    /// A case-insensitive database collation must not alias two in-memory
+    /// queues (and two clocks) to the same partitions. Also check the read-back
+    /// after insert, since another instance can register a spelling concurrently.
+    fn check_queue_spelling(rows: &[PartitionRow], queue: &str) -> Result<(), OutboxError> {
+        if rows.iter().any(|row| row.queue != queue) {
+            return Err(OutboxError::InvalidQueueName {
+                reason: "must match the exact spelling already registered in the database",
+            });
+        }
+        Ok(())
     }
 
     /// Insert a processor row for each partition ID (idempotent via
@@ -414,25 +492,37 @@ impl Outbox {
         for &id in ids {
             self.partition_to_queue.insert(id, queue.to_owned());
         }
-        self.partitions.insert(queue.to_owned(), ids.to_vec());
+        let metrics = self.metrics.register(queue, ids);
+        self.partitions.insert(
+            queue.to_owned(),
+            QueueSlot {
+                ids: ids.to_vec(),
+                metrics,
+            },
+        );
         self.rebuild_partition_id_cache().await;
     }
 
-    /// Resolve the `partition_id` (PK) for a `(queue, partition)` pair from cache.
-    fn resolve_partition(&self, queue: &str, partition: u32) -> Result<i64, OutboxError> {
-        let entry = self
-            .partitions
+    /// Resolve the `partition_id` (PK) for a `(queue, partition)` pair from
+    /// cache, with the queue's metrics series.
+    fn resolve_partition(
+        &self,
+        queue: &str,
+        partition: u32,
+    ) -> Result<(i64, QueueMetrics), OutboxError> {
+        let slot = self.queue_slot(queue)?;
+        Ok((slot.partition(queue, partition)?, slot.metrics.clone()))
+    }
+
+    /// The cached entry of a registered queue. Never hold it across an
+    /// `.await`: it locks a shard of the map.
+    fn queue_slot(
+        &self,
+        queue: &str,
+    ) -> Result<dashmap::mapref::one::Ref<'_, String, QueueSlot>, OutboxError> {
+        self.partitions
             .get(queue)
-            .ok_or_else(|| OutboxError::QueueNotRegistered(queue.to_owned()))?;
-        let ids = entry.value();
-        ids.get(partition as usize)
-            .copied()
-            .ok_or_else(|| OutboxError::PartitionOutOfRange {
-                queue: queue.to_owned(),
-                partition,
-                #[allow(clippy::cast_possible_truncation)]
-                max: ids.len() as u32,
-            })
+            .ok_or_else(|| OutboxError::QueueNotRegistered(queue.to_owned()))
     }
 
     /// Record one entity. Accepts `&impl DBRunner` - use within a transaction
@@ -443,8 +533,12 @@ impl Outbox {
     /// queue, a partition out of range, and the database itself.
     ///
     /// Returns a [`Wake`]: the write does not wake the sequencers on its
-    /// own. Call [`Wake::flush`] once the enclosing transaction has
-    /// committed so the partition is marked dirty against durable rows.
+    /// own. On a toolkit transaction the wake is deferred: it fires after that
+    /// transaction commits, with no call from the caller, and `discard()` on
+    /// the returned handle cancels the fire at commit. Afterwards
+    /// `partitions()` reads empty and `ids()` still reports the ids. On a
+    /// connection, or on a legacy `SecureTx`, the wake stays live, and `fire()`
+    /// after the write marks the partition dirty against durable rows.
     ///
     /// # Errors
     ///
@@ -456,7 +550,7 @@ impl Outbox {
         msg: Record<'_>,
     ) -> Result<Wake, OutboxError> {
         let (queue, item, trace) = msg.into_parts();
-        let partition_id = self.resolve_partition(queue, item.partition)?;
+        let (partition_id, series) = self.resolve_partition(queue, item.partition)?;
 
         let runner = db.as_seaorm();
         if let Some(trace) = trace {
@@ -472,11 +566,13 @@ impl Outbox {
         )
         .await?;
 
-        Ok(Wake::new(
+        let wake = Wake::new(
             vec![OutboxMessageId(incoming_id)],
             vec![partition_id],
             self.prioritizer.get().cloned(),
-        ))
+        )
+        .counted(Tally::of(&series, 1));
+        Ok(crate::secure::defer_to_commit(&runner, wake))
     }
 
     /// Enqueue a batch of entities for a single queue.
@@ -485,10 +581,13 @@ impl Outbox {
     /// entity rejects the whole batch, matching the validation the
     /// [`Records`] already performed as a whole.
     ///
-    /// Returns a [`Wake`] like [`enqueue`](Self::enqueue): the write does
-    /// not wake the sequencers on its own. Call [`Wake::flush`] once the
-    /// enclosing transaction has committed so the partitions are marked dirty
-    /// against durable rows.
+    /// Returns a [`Wake`] like [`enqueue`](Self::enqueue): on a toolkit
+    /// transaction it fires after that transaction commits, with no call from
+    /// the caller; `discard()` cancels the fire at commit, leaving
+    /// `partitions()` empty. On a connection, or on a legacy `SecureTx`, it
+    /// stays live until `fire()` marks the partitions dirty against durable
+    /// rows. A batch with no entities writes nothing and returns an empty wake,
+    /// whatever its queue.
     ///
     /// # Errors
     ///
@@ -500,11 +599,21 @@ impl Outbox {
         batch: Records<'_>,
     ) -> Result<Wake, OutboxError> {
         let (queue, items, trace) = batch.into_parts();
-
-        let mut resolved = Vec::with_capacity(items.len());
-        for item in &items {
-            resolved.push(self.resolve_partition(queue, item.partition)?);
+        // An untraced batch with no entities (a traced one is refused when it
+        // is built) asks for nothing: no lookup, no write, nothing to wake.
+        if items.is_empty() {
+            return Ok(Wake::empty());
         }
+
+        // One lookup for the whole batch, released before the first write.
+        let (resolved, series) = {
+            let slot = self.queue_slot(queue)?;
+            let resolved = items
+                .iter()
+                .map(|item| slot.partition(queue, item.partition))
+                .collect::<Result<Vec<_>, _>>()?;
+            (resolved, slot.metrics.clone())
+        };
 
         let runner = db.as_seaorm();
         if let Some(trace) = trace {
@@ -521,12 +630,14 @@ impl Outbox {
         }
         let ids = Self::insert_batch(&runner, self.statements(), &resolved, &items, trace).await?;
 
-        // Distinct partitions touched by the batch, to be marked dirty on flush.
+        // Distinct partitions touched by the batch, to be marked dirty when the wake fires.
         let mut partitions = resolved;
         partitions.sort_unstable();
         partitions.dedup();
 
-        Ok(Wake::new(ids, partitions, self.prioritizer.get().cloned()))
+        let tally = Tally::of(&series, ids.len());
+        let wake = Wake::new(ids, partitions, self.prioritizer.get().cloned()).counted(tally);
+        Ok(crate::secure::defer_to_commit(&runner, wake))
     }
 
     /// Insert a batch of body + incoming rows using multi-row INSERTs.
@@ -541,7 +652,8 @@ impl Outbox {
         debug_assert_eq!(backend, statements.backend());
 
         if let Some(c) = Self::conn_requiring_composite_write_tx(runner) {
-            let txn = c.begin().await?;
+            // MySQL only, so the SQLite begin mode does not apply.
+            let txn = crate::tx_begin::begin(c, None, None, SqliteBeginMode::Deferred).await?;
             let exec = DatabaseExecutor::Transaction(&txn);
             let ids =
                 Self::insert_batch_on_conn(&exec, statements, partition_ids, items, trace).await?;
@@ -606,7 +718,8 @@ impl Outbox {
         debug_assert_eq!(backend, statements.backend());
 
         if let Some(c) = Self::conn_requiring_composite_write_tx(runner) {
-            let txn = c.begin().await?;
+            // MySQL only, so the SQLite begin mode does not apply.
+            let txn = crate::tx_begin::begin(c, None, None, SqliteBeginMode::Deferred).await?;
             let store = OutboxStore::new(statements);
             let incoming_id = store
                 .exec_insert_body_and_incoming(
@@ -688,8 +801,14 @@ impl Outbox {
         scope: &super::dead_letter::DeadLetterScope,
         timeout: std::time::Duration,
     ) -> Result<Vec<super::dead_letter::DeadLetterMessage>, OutboxError> {
-        super::dead_letter::dead_letter_replay(db.as_seaorm(), self.statements(), scope, timeout)
-            .await
+        super::dead_letter::dead_letter_replay(
+            db.as_seaorm(),
+            db.sqlite_begin_mode(),
+            self.statements(),
+            scope,
+            timeout,
+        )
+        .await
     }
 
     /// Transition claimed dead letters to `resolved`.
@@ -726,7 +845,13 @@ impl Outbox {
         db: &(impl crate::secure::DBRunner + Sync),
         scope: &super::dead_letter::DeadLetterScope,
     ) -> Result<u64, OutboxError> {
-        super::dead_letter::dead_letter_discard(db.as_seaorm(), self.statements(), scope).await
+        super::dead_letter::dead_letter_discard(
+            db.as_seaorm(),
+            db.sqlite_begin_mode(),
+            self.statements(),
+            scope,
+        )
+        .await
     }
 
     /// Delete terminal-state dead letters (`resolved` + `discarded`).
@@ -779,7 +904,7 @@ impl Outbox {
         let mut ids: Vec<i64> = self
             .partitions
             .iter()
-            .flat_map(|entry| entry.value().clone())
+            .flat_map(|entry| entry.value().ids.clone())
             .collect();
         ids.sort_unstable();
         ids.dedup();
@@ -807,7 +932,7 @@ impl Outbox {
     pub(crate) fn partition_ids_for_queue(&self, queue: &str) -> Vec<i64> {
         self.partitions
             .get(queue)
-            .map(|v| v.value().clone())
+            .map(|slot| slot.ids.clone())
             .unwrap_or_default()
     }
 
@@ -874,16 +999,25 @@ mod tests {
 
     // -- resolve_partition tests --
 
+    /// Cache `ids` as the partitions of `queue`, as registration does.
+    fn cache_queue(outbox: &Outbox, queue: &str, ids: &[i64]) {
+        outbox.partitions.insert(
+            queue.to_owned(),
+            QueueSlot {
+                ids: ids.to_vec(),
+                metrics: outbox.metrics.register(queue, ids),
+            },
+        );
+    }
+
     #[test]
     fn resolve_partition_cache_hit() {
         let outbox = make_default_outbox();
-        outbox
-            .partitions
-            .insert("orders".to_owned(), vec![10, 20, 30]);
+        cache_queue(&outbox, "orders", &[10, 20, 30]);
 
-        assert_eq!(outbox.resolve_partition("orders", 0).unwrap(), 10);
-        assert_eq!(outbox.resolve_partition("orders", 1).unwrap(), 20);
-        assert_eq!(outbox.resolve_partition("orders", 2).unwrap(), 30);
+        assert_eq!(outbox.resolve_partition("orders", 0).unwrap().0, 10);
+        assert_eq!(outbox.resolve_partition("orders", 1).unwrap().0, 20);
+        assert_eq!(outbox.resolve_partition("orders", 2).unwrap().0, 30);
     }
 
     #[test]
@@ -897,9 +1031,7 @@ mod tests {
     #[test]
     fn resolve_partition_out_of_range() {
         let outbox = make_default_outbox();
-        outbox
-            .partitions
-            .insert("orders".to_owned(), vec![10, 20, 30]);
+        cache_queue(&outbox, "orders", &[10, 20, 30]);
 
         let err = outbox.resolve_partition("orders", 3).unwrap_err();
         assert!(matches!(
@@ -983,7 +1115,7 @@ mod tests {
     #[tokio::test]
     async fn enqueue_batch_rejects_out_of_range_partition() {
         let outbox = make_default_outbox();
-        outbox.partitions.insert("q".to_owned(), vec![10, 20]);
+        cache_queue(&outbox, "q", &[10, 20]);
 
         let err = outbox.resolve_partition("q", 5).unwrap_err();
         assert!(matches!(err, OutboxError::PartitionOutOfRange { .. }));

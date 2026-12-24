@@ -1,6 +1,6 @@
 [package]
 name = "cf-redis-cluster-plugin"
-version = "0.1.5"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -14,15 +14,6 @@ metadata.docs.rs.all-features = true
 
 [lib]
 name = "redis_cluster_plugin"
-
-# `testcontainers`/`testcontainers-modules` are declared as *optional* entries
-# under `[dependencies]` (not `[dev-dependencies]`) on purpose: Cargo does not
-# allow optional dev-dependencies, and the `integration` feature must name them
-# via `dep:` (see the `[features]` doc below). cargo-shear's "misplaced optional
-# dependency" heuristic flags that placement; ignore it here since the placement
-# is required, not accidental.
-[package.metadata.cargo-shear]
-ignored = ["testcontainers", "testcontainers-modules"]
 
 [lints]
 workspace = true
@@ -113,8 +104,8 @@ testcontainers = { workspace = true, optional = true }
 testcontainers-modules = { workspace = true, optional = true }
 
 [dev-dependencies]
-# The workspace's pinned Redis image (`test_containers::redis()`, docs/TESTING.md
-# 4.4), for the Layer 3 fixtures in `tests/common/mod.rs`.
+# The workspace's pinned Redis image (`test_containers::redis()`,
+# docs/toolkit_unified_system/15_testing_and_ci.md 4.4), for the Layer 3 fixtures in `tests/common/mod.rs`.
 test-containers = { workspace = true }
 # `#[tokio::test]`, for the async unit tests that drive `ScriptExecutor` doubles
 # and the provider's pre-connection config failures.

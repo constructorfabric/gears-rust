@@ -7,10 +7,12 @@
 //! or a classification and every lifecycle change demand credential step-up,
 //! and a gear's contributed declarations are not admin-editable at all.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use toolkit_macros::domain_model;
 
+use futures_util::StreamExt as _;
 use secrecy::ExposeSecret;
 use serde_json::{Map, Value};
 use settings_service_sdk::{SettingKey, SettingKeyError};
@@ -18,22 +20,28 @@ use toolkit_db::secure::DBRunner;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use crate::audit::{AuditOperation, AuditRecord, AuditSink, AuditValue};
+use crate::audit::{ActorTenant, AuditOperation, AuditRecord, AuditSink, AuditValue};
+use crate::domain::activation::ActivationRepository;
 use crate::domain::category::repo::CategoryRepository;
 use crate::domain::category::visibility;
+use crate::domain::coherence::{CoherencePublisher, correlation_id};
 use crate::domain::contribution::SettingTypeRegistrar;
 use crate::domain::declaration::{
     DataClassification, Declaration, DeclarationDraft, DeclarationMetadata, DeclarationRepository,
     DeclarationStatus,
 };
 use crate::domain::error::DomainError;
+use crate::domain::metric_labels::StepUpResult;
+use crate::domain::ports::{SecretManager, StepUpOperation, WriteMetrics};
 use crate::domain::precondition::{self, ETag};
 use crate::domain::resolution::EffectiveCache;
+use crate::domain::secrets::pending::PendingSecretRepository;
 use crate::domain::stepup::{StepUpRefusal, StepUpVerifier};
 use crate::domain::validation::{TraitSet, TypeValidator};
 use crate::domain::value::{StoredValue, ValueDraft, ValueRepository};
 use crate::domain::writes::WriteActor;
 use crate::field;
+use crate::log_text::LogSafe;
 
 /// Conflict reasons this path raises; the text a `409` carries starts with one.
 pub mod conflict {
@@ -51,6 +59,51 @@ pub mod conflict {
     /// A revive names another value type; the setting's own GTS type stays
     /// registered with the one it was declared with.
     pub const VALUE_TYPE_CHANGED: &str = "value_type_changed";
+    /// A purge removes only a retired declaration; it never retires one.
+    pub const NOT_RETIRED: &str = "declaration_not_retired";
+}
+
+/// How many Credential Store releases a purge has in flight at once.
+const RELEASE_CONCURRENCY: usize = 4;
+
+/// A Credential Store entry a purged declaration held: what the release asks
+/// the Secret Manager to delete.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldSecret {
+    /// The tenant the entry was stored for.
+    pub tenant: Uuid,
+    /// The reference of the entry; never logged.
+    pub secret_ref: String,
+}
+
+/// What a committed purge hands on: the key it freed and the entries to release.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgedDeclaration {
+    /// The id of the declaration that is gone.
+    pub id: Uuid,
+    /// The key of the declaration that is gone.
+    pub key: String,
+    /// Every entry its values and staged secrets held, each reference once,
+    /// less those another declaration still holds.
+    pub secrets: Vec<HeldSecret>,
+    /// The references left out because a value or staged row of another
+    /// declaration still names them: an evolution copies a retired
+    /// predecessor's references into its successor. Checked again after the
+    /// commit ([`DeclarationAdmin::reclaim_kept`]): the other declaration may
+    /// have been purged meanwhile, and then nobody else would release them.
+    pub kept_secrets: Vec<HeldSecret>,
+}
+
+/// How a release ended.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReleaseSummary {
+    /// Entries the store released, or already did not hold.
+    pub released: usize,
+    /// Entries the store refused; left to an operator's reconcile.
+    pub failed: usize,
 }
 
 /// What an administrator supplies to declare a setting.
@@ -84,6 +137,21 @@ pub struct Created {
     pub evolved: bool,
     /// The key an evolution retired, for the caller to evict with the new one.
     pub retired: Option<String>,
+}
+
+impl Created {
+    /// The keys whose cached resolution this create changed: a revive's key,
+    /// an evolve's successor and its retired predecessor; a brand-new setting
+    /// has nothing cached to change.
+    #[must_use]
+    pub fn changed_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        if self.reactivated || self.evolved {
+            keys.push(self.declaration.key.clone());
+        }
+        keys.extend(self.retired.clone());
+        keys
+    }
 }
 
 /// What the create's first phase found: the composed key, the normalised
@@ -273,6 +341,37 @@ pub fn normalise_display_name(raw: &str) -> Result<String, DomainError> {
     Ok(trimmed.to_owned())
 }
 
+/// The longest description, in Unicode characters: the width of the
+/// `varchar(4096)` column, which Postgres counts in characters too.
+const DESCRIPTION_MAX_CHARS: usize = 4096;
+
+/// Check a description against its bound. An empty one is fine: the bound is
+/// an upper one only, and the value is stored as supplied.
+///
+/// Without this check the two backends disagree: Postgres refuses the row at
+/// the column, which reaches the caller as a storage failure for a mistake
+/// that is theirs to fix, and `SQLite`, whose column is unbounded, stores it.
+/// The same rule a category's description follows
+/// (`crate::domain::category::bounds`).
+///
+/// # Errors
+/// [`DomainError::Validation`] naming `description`, with the code
+/// [`field::DECLARATION_DESCRIPTION_LENGTH`], when it is longer than the bound.
+pub fn check_description(description: &str) -> Result<(), DomainError> {
+    let length = description.chars().count();
+    if length > DESCRIPTION_MAX_CHARS {
+        return Err(validation(
+            "description",
+            field::DECLARATION_DESCRIPTION_LENGTH,
+            format!(
+                "a declaration description is at most {DESCRIPTION_MAX_CHARS} characters; \
+                 this one is {length}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn validation(field: &str, code: &'static str, message: impl Into<String>) -> DomainError {
     DomainError::Validation {
         field: field.to_owned(),
@@ -454,7 +553,16 @@ pub fn classify_field(
     };
     let class = match name {
         // @cpt-begin:cpt-cf-settings-service-algo-setting-declarations-mutation-class:p1:inst-decl-mutcls-2
-        "description" | "domain_affinity" | "licence_feature" => {
+        "description" => {
+            if !value.is_null() {
+                let Some(raw) = value.as_str() else {
+                    return Err(wrong_shape("a string or null"));
+                };
+                check_description(raw)?;
+            }
+            FieldClass::Immediate
+        }
+        "domain_affinity" | "licence_feature" => {
             if !(value.is_string() || value.is_null()) {
                 return Err(wrong_shape("a string or null"));
             }
@@ -555,7 +663,7 @@ fn optional_string(value: &Value) -> Option<String> {
 // @cpt-dod:cpt-cf-settings-service-dod-setting-declarations-audit:p1
 // @cpt-dod:cpt-cf-settings-service-dod-setting-declarations-revival-report:p1
 #[domain_model]
-pub struct DeclarationAdmin<R, Cat, Val, S> {
+pub struct DeclarationAdmin<R, Cat, Val, S, P, Act> {
     declarations: R,
     categories: Cat,
     values: Val,
@@ -564,14 +672,21 @@ pub struct DeclarationAdmin<R, Cat, Val, S> {
     step_up: Arc<dyn StepUpVerifier>,
     sink: S,
     cache: Arc<EffectiveCache>,
+    pending: P,
+    secrets: Arc<dyn SecretManager>,
+    metrics: Arc<dyn WriteMetrics>,
+    coherence: Option<Arc<CoherencePublisher>>,
+    activation: Act,
 }
 
-impl<R, Cat, Val, S> DeclarationAdmin<R, Cat, Val, S>
+impl<R, Cat, Val, S, P, Act> DeclarationAdmin<R, Cat, Val, S, P, Act>
 where
     R: DeclarationRepository,
     Cat: CategoryRepository,
     Val: ValueRepository,
     S: AuditSink,
+    P: PendingSecretRepository,
+    Act: ActivationRepository,
 {
     /// Assemble the service over its repositories and ports.
     #[allow(clippy::too_many_arguments)]
@@ -584,6 +699,10 @@ where
         step_up: Arc<dyn StepUpVerifier>,
         sink: S,
         cache: Arc<EffectiveCache>,
+        pending: P,
+        secrets: Arc<dyn SecretManager>,
+        metrics: Arc<dyn WriteMetrics>,
+        activation: Act,
     ) -> Self {
         Self {
             declarations,
@@ -594,6 +713,71 @@ where
             step_up,
             sink,
             cache,
+            pending,
+            secrets,
+            metrics,
+            coherence: None,
+            activation,
+        }
+    }
+
+    /// Publish `cache_invalidate` at the end of each declaration request
+    /// through `hook`. Without one a request ends silently.
+    #[must_use]
+    pub fn with_coherence(mut self, hook: Arc<CoherencePublisher>) -> Self {
+        self.coherence = Some(hook);
+        self
+    }
+
+    /// What follows a durable create: a revived or evolved setting's keys are
+    /// evicted here, then announced to the peers; a brand-new setting has
+    /// nothing cached and announces nothing.
+    pub async fn after_create(&self, created: &Created, request_id: &str) {
+        // Retained values re-enter resolution on a revive; on an evolution the
+        // old key leaves it and the new one enters. Nothing cached may keep
+        // answering for either.
+        if created.reactivated || created.evolved {
+            self.evict(&created.declaration.key);
+        }
+        if let Some(retired) = &created.retired {
+            self.evict(retired);
+        }
+        self.publish_changes(created.changed_keys(), request_id)
+            .await;
+    }
+
+    /// What follows a durable `PATCH`: the key is evicted again — a reader
+    /// between the in-transaction eviction and the commit could have
+    /// re-populated the entry — and announced only when the patch changed the
+    /// classification or the domain affinity; any other metadata change
+    /// publishes nothing.
+    pub async fn after_update(&self, key: &str, reclassified: bool, request_id: &str) {
+        self.evict(key);
+        if reclassified {
+            self.publish_changes(vec![key.to_owned()], request_id).await;
+        }
+    }
+
+    /// What follows a durable retire: evicted again, and announced when this
+    /// call retired it (a declaration already retired changed nothing).
+    pub async fn after_retire(&self, key: &str, changed: bool, request_id: &str) {
+        self.evict(key);
+        if changed {
+            self.publish_changes(vec![key.to_owned()], request_id).await;
+        }
+    }
+
+    /// The end of a declaration request — a retire, a revive, an evolve or a
+    /// reclassifying `PATCH`, committed and evicted locally: one broadcast
+    /// under the root tenant naming `keys`, under the request's correlation
+    /// id. Nothing for no keys; never fails the request.
+    pub async fn publish_changes(&self, keys: Vec<String>, request_id: &str) {
+        if keys.is_empty() {
+            return;
+        }
+        if let Some(hook) = &self.coherence {
+            hook.publish_declaration_changes(keys, correlation_id(request_id))
+                .await;
         }
     }
 
@@ -912,6 +1096,11 @@ where
             .as_deref()
             .map(normalise_display_name)
             .transpose()?;
+        // Before the path is looked up, so a create, a revive and an evolution
+        // all refuse an over-long description the same way.
+        if let Some(description) = request.description.as_deref() {
+            check_description(description)?;
+        }
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-create:p1:inst-decl-create-7
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-create:p1:inst-decl-create-6
         if !matches!(
@@ -968,7 +1157,8 @@ where
 
     /// The create's second phase, which the revival report shares: everything
     /// the create judges before it would ask for step-up — a retired
-    /// `module_contributed` declaration, the value type's traits and the
+    /// `module_contributed` declaration, whether the named value type is one,
+    /// the value type's traits and the
     /// derived classification, a revive's own refusals, the Schema Default and
     /// the remaining body fields.
     ///
@@ -990,6 +1180,14 @@ where
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-create:p1:inst-decl-create-8
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-create:p1:inst-decl-create-9
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-create:p1:inst-decl-create-10
+        // What the request names as its value type has to be one, before its
+        // traits or the default are asked about: a setting key and the
+        // abstract setting base are registered types too, and neither says
+        // what shape a value has. A create, a revive, an evolution and the
+        // revival report all pass here.
+        self.validator
+            .ensure_value_type(&request.value_type_id)
+            .await??;
         let traits = self
             .validator
             .resolve_traits(&request.value_type_id)
@@ -1167,8 +1365,28 @@ where
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-reactivate:p1:inst-decl-react-8
         // Reactivation changes whether a live setting resolves: gated like a
         // value change, before anything else is inspected.
-        self.verify_step_up(actor).await?;
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-reactivate:p1:inst-decl-react-17
+        self.verify_step_up(actor, StepUpOperation::Reactivate)
+            .await?;
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-reactivate:p1:inst-decl-react-17
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-reactivate:p1:inst-decl-react-8
+        // The row for update, then read again by id: a purge of this retired
+        // declaration holds the row until it commits, so this waits for it and
+        // finds the row gone (`404`) rather than writing against it. What was
+        // read before the lock is only a hint.
+        self.declarations
+            .lock_for_update(conn, scope, retired.id)
+            .await?;
+        let retired = self.find(conn, scope, retired.id).await?;
+        if !retired.status.is_retired() {
+            return Err(conflict(
+                conflict::KEY_CONFLICT,
+                format!(
+                    "`{}` is an active declaration; metadata changes use PATCH",
+                    retired.key
+                ),
+            ));
+        }
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-reactivate:p1:inst-decl-react-7
         // Again here, whoever calls: `create` asks first, before the default.
         revive_refusal(&retired, request, derived)?;
@@ -1277,7 +1495,26 @@ where
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-evolve:p1:inst-decl-evolve-3
         // Evolution retires a live setting's current major: gated like a value
         // change, before anything else is inspected.
-        self.verify_step_up(actor).await?;
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-evolve:p1:inst-decl-evolve-9
+        self.verify_step_up(actor, StepUpOperation::Evolve).await?;
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-evolve:p1:inst-decl-evolve-9
+        // The active row for update, then read again by id: a retire and a
+        // purge of it, or another evolution, hold it until they commit, so
+        // this waits for them and sees what they left — a row gone is `404`,
+        // one no longer active is the conflict a second evolution gets.
+        self.declarations
+            .lock_for_update(conn, scope, active.id)
+            .await?;
+        let active = self.find(conn, scope, active.id).await?;
+        if !active.status.is_active() {
+            return Err(conflict(
+                conflict::KEY_CONFLICT,
+                format!(
+                    "`{}` is no longer the active declaration of this setting; read it again",
+                    active.key
+                ),
+            ));
+        }
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-evolve:p1:inst-decl-evolve-3
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-evolve:p1:inst-decl-evolve-4
         // A contributed declaration never reaches this point: `create` refuses
@@ -1369,6 +1606,7 @@ where
                         needs_review: detail.is_some(),
                         needs_review_detail: detail,
                         set_by: row.set_by.clone(),
+                        set_by_tenant: row.set_by_tenant,
                     },
                 )
                 .await?;
@@ -1467,6 +1705,26 @@ where
         patch: &Map<String, Value>,
         actor: &WriteActor,
     ) -> Result<Declaration, DomainError> {
+        self.update_change(conn, scope, id, if_match, patch, actor)
+            .await
+            .map(|(updated, _)| updated)
+    }
+
+    /// [`Self::update`], also saying whether the patch reclassified the
+    /// declaration — changed its classification or its domain affinity — which
+    /// is what the end-of-request broadcast is for.
+    ///
+    /// # Errors
+    /// As [`Self::update`].
+    pub async fn update_change<C: DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        id: Uuid,
+        if_match: Option<&str>,
+        patch: &Map<String, Value>,
+        actor: &WriteActor,
+    ) -> Result<(Declaration, bool), DomainError> {
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-4
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-5
         let current = self.find(conn, scope, id).await?;
@@ -1502,7 +1760,9 @@ where
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-8
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-11
         if needs_step_up {
-            self.verify_step_up(actor).await?;
+            // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-16
+            self.verify_step_up(actor, StepUpOperation::Update).await?;
+            // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-16
         }
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-11
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-10
@@ -1557,6 +1817,8 @@ where
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-12
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-13
         let classification_changed = metadata.data_classification != current.data_classification;
+        let reclassified =
+            classification_changed || metadata.domain_affinity != current.domain_affinity;
         let new_classification = metadata.data_classification.clone();
         // At the version the tag was compared against: a row that moved in
         // between is changed by nobody twice. The definition recency moves
@@ -1600,7 +1862,7 @@ where
         .await?;
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-14
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-15
-        Ok(updated)
+        Ok((updated, reclassified))
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-15
     }
 
@@ -1618,11 +1880,37 @@ where
         if_match: Option<&str>,
         actor: &WriteActor,
     ) -> Result<Declaration, DomainError> {
+        self.retire_change(conn, scope, id, if_match, actor)
+            .await
+            .map(|(retired, _)| retired)
+    }
+
+    /// [`Self::retire`], also saying whether this call retired it: a
+    /// declaration already retired changes nothing and is broadcast by no one.
+    ///
+    /// # Errors
+    /// As [`Self::retire`].
+    pub async fn retire_change<C: DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        id: Uuid,
+        if_match: Option<&str>,
+        actor: &WriteActor,
+    ) -> Result<(Declaration, bool), DomainError> {
+        // @cpt-begin:cpt-cf-settings-service-flow-consumer-activation-record:p1:inst-ca-record-28
+        // A declaration lifecycle change — retire, reactivate, evolve, update, or a
+        // reconcile pass of contributed declarations — takes no mutation lock: it
+        // changes no stored value, and nothing in this service holds the lock a
+        // value write takes.
+        // @cpt-end:cpt-cf-settings-service-flow-consumer-activation-record:p1:inst-ca-record-28
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-4
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-5
         // Retire drops a live setting out of resolution at once: gated like a
         // value change, before the declaration is even looked up.
-        self.verify_step_up(actor).await?;
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-15
+        self.verify_step_up(actor, StepUpOperation::Retire).await?;
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-15
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-5
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-4
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-6
@@ -1637,7 +1925,7 @@ where
         precondition::evaluate(if_match, &etag_of(&current))?;
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-9
         if current.status.is_retired() {
-            return Ok(current);
+            return Ok((current, false));
         }
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-10
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-11
@@ -1678,8 +1966,331 @@ where
         .await?;
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-13
         // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-14
-        Ok(retired)
+        Ok((retired, true))
         // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-14
+    }
+
+    /// Purge a retired, admin-authored declaration: the row, and by cascade
+    /// every value, restriction and staged secret filed under it. Irreversible.
+    ///
+    /// Answers the Credential Store entries those rows held, for the caller to
+    /// release once the transaction has committed ([`Self::release_purged`]).
+    ///
+    /// # Errors
+    /// [`DomainError::StepUpRequired`] / [`DomainError::Unauthorized`] /
+    /// [`DomainError::Unavailable`] without step-up, judged before anything is
+    /// read; [`DomainError::NotFound`]; [`DomainError::Conflict`] on a
+    /// contributed declaration and on one that is not retired; the
+    /// precondition errors on the tag.
+    // @cpt-dod:cpt-cf-settings-service-dod-setting-declarations-purge:p2
+    pub async fn purge<C: DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        id: Uuid,
+        if_match: Option<&str>,
+        actor: &WriteActor,
+    ) -> Result<PurgedDeclaration, DomainError> {
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-4
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-5
+        // Irreversible, and it frees the key and the category: gated before the
+        // declaration is even looked up.
+        self.verify_step_up(actor, StepUpOperation::Purge).await?;
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-5
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-4
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-7
+        // The row for update: a value write in flight holds it for share, and a
+        // concurrent revive or retire takes it too, so each is serialized
+        // against this purge and what is read below is what gets deleted.
+        self.declarations.lock_for_update(conn, scope, id).await?;
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-7
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-8
+        let current = self.find(conn, scope, id).await?;
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-8
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-9
+        // Before the status: a module owns what it contributes, retired or not.
+        Self::refuse_contributed(&current)?;
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-9
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-10
+        if !current.status.is_retired() {
+            return Err(conflict(
+                conflict::NOT_RETIRED,
+                format!(
+                    "`{}` is {}; only a retired declaration is purged, and a purge never \
+                     retires",
+                    current.key,
+                    current.status.as_str()
+                ),
+            ));
+        }
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-10
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-11
+        precondition::evaluate(if_match, &etag_of(&current))?;
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-11
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-12
+        // Collected under the lock and before the delete: the cascade removes
+        // the rows, and with them the only record of what the store holds.
+        let mut seen = HashSet::new();
+        let mut entries = Vec::new();
+        let held = self.values.secret_refs(conn, id).await?;
+        let staged = self
+            .pending
+            .list_for_declaration(conn, id)
+            .await?
+            .into_iter()
+            .map(|row| (row.tenant_id, row.secret_ref));
+        for (tenant, secret_ref) in held.into_iter().chain(staged) {
+            if seen.insert(secret_ref.clone()) {
+                entries.push(HeldSecret { tenant, secret_ref });
+            }
+        }
+        // An evolution copies the predecessor's references into the successor's
+        // rows, and the store deletes by reference: what another declaration's
+        // value or staged row still names is that declaration's, not ours.
+        let references: Vec<String> = entries.iter().map(|e| e.secret_ref.clone()).collect();
+        let mut others = self
+            .values
+            .references_held_by_others(conn, id, &references)
+            .await?;
+        others.extend(
+            self.pending
+                .references_held_by_others(conn, id, &references)
+                .await?,
+        );
+        let (entries, kept): (Vec<HeldSecret>, Vec<HeldSecret>) = entries
+            .into_iter()
+            .partition(|entry| !others.contains(&entry.secret_ref));
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-12
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-13
+        self.declarations
+            .delete(conn, scope, id, current.updated_at)
+            .await?;
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-13
+        self.delete_activation(conn, &current.key).await?;
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-14
+        // The definition is the pre-image; nothing is left to be a post-image.
+        self.record(
+            conn,
+            &current,
+            actor,
+            AuditOperation::Remove,
+            Some(snapshot(&current)),
+            None,
+        )
+        .await?;
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-14
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-15
+        self.cache.invalidate_key(&current.key);
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-15
+        Ok(PurgedDeclaration {
+            id,
+            key: current.key,
+            secrets: entries,
+            kept_secrets: kept,
+        })
+    }
+
+    /// Delete every subscription and activation state of a purged declaration's
+    /// key, in the purge's transaction.
+    async fn delete_activation<C: DBRunner>(&self, conn: &C, key: &str) -> Result<(), DomainError> {
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-24
+        // The activation tables hold no foreign key to the declaration, so the
+        // cascade leaves them: every subscription and state of the key goes in
+        // this transaction, nothing reported for it. Keys are unique across
+        // declarations, so these rows are exactly the purged declaration's.
+        let (subscriptions, states) = self.activation.delete_key(conn, key).await?;
+        if subscriptions + states > 0 {
+            tracing::info!(
+                key = %key,
+                subscriptions,
+                states,
+                "a purge deleted the subscriptions and activation states of the key"
+            );
+        }
+        Ok(())
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-24
+    }
+
+    /// After the commit, re-check the Credential Store references the purge
+    /// kept because another declaration still held them, and move every one
+    /// nobody holds any more into the set to release.
+    ///
+    /// Needed when two retired declarations sharing an entry are purged at the
+    /// same time: each keeps it for the other, so without this re-check nobody
+    /// would release it. Runs on its own connection, after the purge's
+    /// transaction. A failed check leaves the references kept and logs it; the
+    /// purge is committed and stands.
+    pub async fn reclaim_kept<C: DBRunner>(&self, conn: &C, purged: &mut PurgedDeclaration) {
+        if purged.kept_secrets.is_empty() {
+            return;
+        }
+        let references: Vec<String> = purged
+            .kept_secrets
+            .iter()
+            .map(|e| e.secret_ref.clone())
+            .collect();
+        let mut others = match self
+            .values
+            .references_held_by_others(conn, purged.id, &references)
+            .await
+        {
+            Ok(others) => others,
+            Err(err) => {
+                tracing::warn!(
+                    key = %purged.key,
+                    kept = purged.kept_secrets.len(),
+                    err = %LogSafe(&err),
+                    "declaration purge: the kept references could not be checked again; they stay kept"
+                );
+                return;
+            }
+        };
+        match self
+            .pending
+            .references_held_by_others(conn, purged.id, &references)
+            .await
+        {
+            Ok(more) => others.extend(more),
+            Err(err) => {
+                tracing::warn!(
+                    key = %purged.key,
+                    kept = purged.kept_secrets.len(),
+                    err = %LogSafe(&err),
+                    "declaration purge: the kept references could not be checked again; they stay kept"
+                );
+                return;
+            }
+        }
+        let (still, freed): (Vec<HeldSecret>, Vec<HeldSecret>) =
+            std::mem::take(&mut purged.kept_secrets)
+                .into_iter()
+                .partition(|entry| others.contains(&entry.secret_ref));
+        purged.kept_secrets = still;
+        purged.secrets.extend(freed);
+    }
+
+    /// Release the Credential Store entries of a committed purge, at most
+    /// [`RELEASE_CONCURRENCY`] at a time, and answer how it went.
+    ///
+    /// The work runs in a spawned task, so a caller that is dropped
+    /// mid-release does not cut it short. A refusal never undoes the purge:
+    /// it is counted and logged without the secret, and the entry is left as
+    /// an orphan an operator reconciles; nothing retries it. A task that
+    /// panics or is torn down counts every entry it did not report as failed.
+    pub async fn release_purged(
+        &self,
+        purged: PurgedDeclaration,
+        request_id: &str,
+    ) -> ReleaseSummary {
+        let store = Arc::clone(&self.secrets);
+        let metrics = Arc::clone(&self.metrics);
+        let request_id = request_id.to_owned();
+        let total = purged.secrets.len();
+        let key_for_loss = purged.key.clone();
+        // Shared with the task, so what it reported survives it.
+        let released = Arc::new(AtomicUsize::new(0));
+        let failed = Arc::new(AtomicUsize::new(0));
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-18
+        let task = tokio::spawn({
+            let metrics = Arc::clone(&metrics);
+            let request_id = request_id.clone();
+            let released = Arc::clone(&released);
+            let failed = Arc::clone(&failed);
+            async move {
+                let PurgedDeclaration {
+                    key,
+                    secrets,
+                    kept_secrets,
+                    ..
+                } = purged;
+                tracing::info!(
+                    key = %key,
+                    entries = secrets.len(),
+                    kept = kept_secrets.len(),
+                    request_id = %request_id,
+                    "declaration purge: releasing credential store entries"
+                );
+                // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-18
+                // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-19
+                let mut in_flight = futures_util::stream::iter(secrets)
+                    .map(|entry| {
+                        let store = Arc::clone(&store);
+                        let key = key.as_str();
+                        async move {
+                            let outcome = store
+                                .delete_secret(key, entry.tenant, &entry.secret_ref)
+                                .await;
+                            (entry.tenant, outcome)
+                        }
+                    })
+                    .buffer_unordered(RELEASE_CONCURRENCY);
+                // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-19
+                while let Some((tenant, outcome)) = in_flight.next().await {
+                    match outcome {
+                        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-20
+                        Ok(()) => {
+                            metrics.purge_released();
+                            released.fetch_add(1, Ordering::SeqCst);
+                        }
+                        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-20
+                        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-21
+                        Err(err) => {
+                            // Neither the secret nor its reference: the
+                            // reference names the entry an operator would
+                            // reach for.
+                            tracing::error!(
+                                key = %key,
+                                tenant = %tenant,
+                                err = %LogSafe(&err),
+                                "declaration purge: a credential store entry was not released"
+                            );
+                            metrics.purge_release_failed();
+                            failed.fetch_add(1, Ordering::SeqCst);
+                        } // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-21
+                    }
+                }
+                // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-22
+                let summary = ReleaseSummary {
+                    released: released.load(Ordering::SeqCst),
+                    failed: failed.load(Ordering::SeqCst),
+                };
+                tracing::info!(
+                    key = %key,
+                    released = summary.released,
+                    failed = summary.failed,
+                    request_id = %request_id,
+                    "declaration purge: credential store release finished"
+                );
+                // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-purge:p2:inst-decl-purge-22
+                summary
+            }
+        });
+        match task.await {
+            Ok(summary) => summary,
+            Err(err) => {
+                // The purge is committed; a task that panicked or was torn down
+                // with the runtime does not turn that into a failed request.
+                // What it did not report is counted as failed: no one knows
+                // those entries were released.
+                let done_ok = released.load(Ordering::SeqCst);
+                let done_failed = failed.load(Ordering::SeqCst);
+                let unreached = total.saturating_sub(done_ok + done_failed);
+                for _ in 0..unreached {
+                    metrics.purge_release_failed();
+                }
+                tracing::error!(
+                    key = %key_for_loss,
+                    request_id = %request_id,
+                    entries = total,
+                    err = %LogSafe(&err),
+                    "declaration purge: the release task did not finish"
+                );
+                ReleaseSummary {
+                    released: done_ok,
+                    failed: done_failed + unreached,
+                }
+            }
+        }
     }
 
     /// Evict a key from the effective cache, once the change is durable.
@@ -1733,9 +2344,20 @@ where
 
     /// The step-up gate, as the value write path applies it: an interactive
     /// caller must present a fresh assertion; a service principal cannot and
-    /// is refused outright.
-    async fn verify_step_up(&self, actor: &WriteActor) -> Result<(), DomainError> {
+    /// is refused outright. Each outcome is counted on
+    /// `settings_step_up_total` under the `operation` the caller names.
+    async fn verify_step_up(
+        &self,
+        actor: &WriteActor,
+        operation: StepUpOperation,
+    ) -> Result<(), DomainError> {
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-16
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-15
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-reactivate:p1:inst-decl-react-17
+        // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-evolve:p1:inst-decl-evolve-9
         if !actor.is_interactive() {
+            self.metrics
+                .step_up(operation, StepUpResult::ServicePrincipal);
             return Err(DomainError::Unauthorized {
                 resource: settings_service_sdk::gts::DECLARATION_SCHEMA,
             });
@@ -1752,21 +2374,34 @@ where
             )
             .await
         {
-            Ok(()) => Ok(()),
-            // An outage of the platform's AuthN is not a verdict on the token:
-            // the client retries rather than re-authenticates.
-            Err(StepUpRefusal::Unavailable(detail)) => Err(DomainError::Unavailable {
-                detail: format!("step-up could not be verified: {detail}"),
-            }),
+            Ok(()) => {
+                self.metrics.step_up(operation, StepUpResult::Verified);
+                Ok(())
+            }
             Err(refusal) => {
-                let requirement = self.step_up.requirement();
-                Err(DomainError::StepUpRequired {
-                    reason: refusal.code(),
-                    max_age_seconds: requirement.max_age.as_secs(),
-                    acr_values: requirement.acr_values.clone(),
-                })
+                self.metrics
+                    .step_up(operation, StepUpResult::from(&refusal));
+                match refusal {
+                    // An outage of the platform's AuthN is not a verdict on the
+                    // token: the client retries rather than re-authenticates.
+                    StepUpRefusal::Unavailable(detail) => Err(DomainError::Unavailable {
+                        detail: format!("step-up could not be verified: {detail}"),
+                    }),
+                    refusal => {
+                        let requirement = self.step_up.requirement();
+                        Err(DomainError::StepUpRequired {
+                            reason: refusal.code(),
+                            max_age_seconds: requirement.max_age.as_secs(),
+                            acr_values: requirement.acr_values.clone(),
+                        })
+                    }
+                }
             }
         }
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-evolve:p1:inst-decl-evolve-9
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-reactivate:p1:inst-decl-react-17
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-retire:p1:inst-decl-retire-15
+        // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-16
     }
 
     async fn record<C: DBRunner>(
@@ -1786,6 +2421,7 @@ where
             declaration.key.as_str(),
             None,
             actor.subject(),
+            ActorTenant::of(actor.tenant()),
             operation,
             actor.request_id.clone(),
         );

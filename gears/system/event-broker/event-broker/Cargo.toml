@@ -1,7 +1,7 @@
 [package]
 name = "cf-gears-event-broker"
 description = "Event Broker: Ingest/Delivery/Dispatcher composite module (deployment-topology skeleton)"
-version = "0.2.8"
+version = "0.8.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -11,31 +11,45 @@ keywords = ["constructorfabric", "cf-gears", "event-broker"]
 categories = ["asynchronous"]
 metadata.docs.rs.all-features = true
 
-autobins = false
-
 [features]
 # Exposes `test_support` (the in-process `EventBrokerHarness` + `test_router`)
 # to other crates' tests, mirroring oagw's `test-utils`. The event-broker SDK's
 # integration tests enable it to resolve a real in-process `EventBrokerApi`
-# (`LocalBroker`) from the harness's `ClientHub` instead of a mock. All deps the
-# harness's own deps (`sqlite-event-broker-plugin`, `types-registry-sdk`,
+# (`LocalBroker`) from the harness's `ClientHub` instead of a mock. The
+# harness's own deps (`memory-event-broker-plugin`, `types-registry-sdk`,
 # `sea-orm-migration`, `tokio-util`) are already regular dependencies; the
 # router-driving side modules (`request`/`response`) additionally need `http`
-# + `tower`, and the fixtures need `types-registry-sdk`'s `test-util`, so the
-# feature pulls those in (they are otherwise dev-only).
-test-utils = ["dep:http", "dep:tower", "types-registry-sdk/test-util"]
+# + `tower`, and the fixtures need `types-registry-sdk`'s `test-util` and, for
+# the macro-declared event template, `schemars`, so the feature pulls those in
+# (they are otherwise dev-only). It also turns on the SDK's `test-util`, so the
+# SDK's integration tests, which dev-depend on this feature, reach its outbox
+# drain hooks. The harness binds the cluster profile through `cluster-sdk`'s
+# stub over a `standalone-cluster-plugin` cache, linking no cluster gear.
+test-utils = [
+    "authz-resolver-sdk/test-util",
+    "dep:http",
+    "dep:tower",
+    "dep:schemars",
+    "dep:standalone-cluster-plugin",
+    "toolkit/test-support",
+    "types-registry-sdk/test-util",
+    "event-broker-sdk/test-util",
+    "cluster-sdk/test-util",
+]
+# Gates the engine-matrix tests (`tests/*_backends_test.rs`), which need a
+# Docker daemon for their PostgreSQL and MySQL servers (or the servers
+# `EB_TEST_POSTGRES_URL` / `EB_TEST_MYSQL_URL` name), so a default `cargo test`
+# never does. The drivers themselves are production features already.
+integration = []
 
 [lib]
 name = "event_broker"
-
-[[bin]]
-name = "cf-gears-event-broker-server"
-path = "src/bin/server.rs"
 
 [lints]
 workspace = true
 
 [dependencies]
+schemars = { workspace = true, optional = true }
 # A concrete topic and a concrete event type are both derived GTS type schemas,
 # so the broker models neither itself: the identifier wrapper comes from `gts`,
 # the resolved type schema from `types-registry-sdk`, and the DTO shapes the API
@@ -47,9 +61,12 @@ workspace = true
 # `gts_id!(...)` literals.
 event-broker-sdk = { workspace = true }
 gts = { workspace = true }
-types-registry-sdk = { workspace = true }
+# `rest-client`: the resolving client `#[toolkit::consumes]` registers when no
+# in-process registry publishes the platform API.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 
-cluster = { workspace = true }
+# The cluster gear is reached only through its SDK contract (see `module.rs`);
+# the gear crate itself is deliberately not linked.
 cluster-sdk = { workspace = true }
 
 anyhow = { workspace = true }
@@ -64,17 +81,19 @@ tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
+rand = { workspace = true }
 chrono = { workspace = true, features = ["clock", "serde"] }
 bytes = { workspace = true }
 jsonschema = { workspace = true }
 toolkit-stable-hash = { workspace = true }
 http-body-util = { workspace = true }
+# `infra/metrics.rs`: the ingest outbox's retry and stall metrics, on the
+# global `MeterProvider` the host installs.
+opentelemetry = { workspace = true }
 
-# `bootstrap` feature: `toolkit::bootstrap::{AppConfig, run_server}`, used
-# only by `src/bin/server.rs` (eb-single-process-implementation D7) -
-# the library target itself doesn't need it, but Cargo features are
-# crate-wide, matching how `apps/cf-gears-example-server` depends on it.
-toolkit = { workspace = true, features = ["bootstrap"] }
+# No `bootstrap` feature: `run_server` is the deployment's concern and lives in
+# the `cf-gears-event-broker-server` crate.
+toolkit = { workspace = true }
 toolkit-security = { workspace = true }
 # `Iso8601Duration`, to parse a resolved retention trait into a real duration
 # rather than passing a string through to the API.
@@ -82,34 +101,36 @@ toolkit-utils = { workspace = true, features = ["serde", "schemars"] }
 toolkit-canonical-errors = { workspace = true, features = ["axum", "utoipa"] }
 toolkit-odata = { workspace = true, features = ["with-utoipa"] }
 toolkit-macros = { workspace = true }
+toolkit-taskward = { workspace = true }
 utoipa = { workspace = true }
+# The authorization resolver and the type registry are consumed through their
+# SDK contracts (`#[toolkit::consumes]` in `module.rs`), never linked as gears.
 authz-resolver-sdk = { workspace = true, features = ["rest-client"] }
-authz-resolver = { workspace = true }
-types-registry = { workspace = true }
 # GTS ids and schema metadata used by domain authorization.
 toolkit-gts = { workspace = true }
 # `domain/ingest.rs`'s `subject_type_allowed`/`domain/specification.rs`'s
 # `validate_allowed_subject_types` need `GtsIdPattern`/`GtsId::matches_pattern`
 # directly - `toolkit-gts` re-exports `GtsId`/`GtsInstanceId`/`GtsSchema` but
 
-# Minimal Pingora use: `connectors::http::v1::Connector` (pooled outbound
-# HTTP/1 client) called from ordinary axum handlers - not `pingora-proxy`'s
-# full session-owning engine (design.md D7). Crate-local, matching `oagw`'s
-# per-crate Pingora dependency convention - not a shared workspace dependency.
-pingora-core = { version = "0.8" }
-pingora-http = { version = "0.8" }
+# Pooled outbound HTTP/1 client for the dispatcher's forwards, called from
+# ordinary axum handlers (design.md D7). The shared upstream engine
+# (ADR toolkit/0004) gives keep-alive pooling, idle-read timeouts and outbound
+# framing hygiene.
+toolkit-http-proxy = { workspace = true }
 
 # Database - SeaORM (driver features come from toolkit-db), for the
-# SpecificationManager cache, Storage's durable namespaces, and the SQLite
-# EventBrokerBackend (eb-single-process-implementation). All DB access goes
+# SpecificationManager cache, Storage's durable namespaces and the ingest
+# outbox (eb-single-process-implementation). The gear's database may be
+# SQLite, PostgreSQL or MySQL/MariaDB (DESIGN `cpt-cf-evbk-constraint-multi-sql`),
+# so all three drivers are linked. All DB access goes
 # through SecureORM (`toolkit_db::secure`); raw connections are never held by
 # gear code. `toolkit_db::outbox` (same crate) backs the ingest-side
 # transactional outbox (design.md D5) - the same generic library the SDK's
-# client-side `ProducerOutbox` already uses, here on the opposite
+# client-side `OutboxProducer` already uses, here on the opposite
 # (server-enqueue) side.
 sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }
-toolkit-db = { workspace = true, features = ["sqlite"] }
+toolkit-db = { workspace = true, features = ["sqlite", "pg", "mysql"] }
 toolkit-db-macros = { workspace = true }
 
 # Optional, enabled by `test-utils`: the harness's router-driving side modules
@@ -119,26 +140,16 @@ toolkit-db-macros = { workspace = true }
 http = { workspace = true, optional = true }
 tower = { workspace = true, optional = true }
 
-# CLI for the standalone binary (src/bin/server.rs), mirroring
-# apps/cf-gears-example-server's Cli shape.
-clap = { workspace = true }
-
-# `src/bin/server.rs`-only: linked so their `inventory::submit!` gear/plugin
-# registrations are present in the binary. `event_broker` itself needs
-# `cluster`/`authz-resolver`/`types-registry` (already deps above) at
-# compile time for its own domain code; `api-gateway`/`authn-resolver` are
-# needed only for the binary's AuthN pipeline (decision log entry 29) and
-# have no compile-time API surface this crate's library code calls, so they
-# (and the concrete plugins) are declared here but only ever referenced from
-# `src/bin/server.rs`, never from `src/`.
-api-gateway = { workspace = true }
-authn-resolver = { workspace = true }
-static-authn-plugin = { workspace = true }
-static-authz-plugin = { workspace = true }
-standalone-cluster-plugin = { workspace = true }
-# The SQLite storage backend, injected at wiring as a provider (`module.rs`),
-# the same way the cluster gear injects its cache providers. The gear links it
-# but knows only the `EventBrokerBackend` trait behind it.
+# Optional, enabled by `test-utils`: the harness's stub cache backend
+# (`StandaloneCacheProvider` is a cache provider type, not a gear).
+standalone-cluster-plugin = { workspace = true, optional = true }
+# The storage backends, injected at wiring as providers (`module.rs`), the way
+# the cluster gear injects its cache providers. The gear links them but knows
+# only the `backend::Backend` trait behind them; the test harness runs on memory.
+kafka-event-broker-plugin = { workspace = true }
+memory-event-broker-plugin = { workspace = true }
+mysql-event-broker-plugin = { workspace = true }
+postgres-event-broker-plugin = { workspace = true }
 sqlite-event-broker-plugin = { workspace = true }
 
 [[bench]]
@@ -150,22 +161,54 @@ name = "delivery"
 harness = false
 
 [dev-dependencies]
+authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+# The crate itself with `test-utils`, as oagw does: every `tests/` binary gets
+# `test_support` (the in-process harness) with no `required-features`.
+cf-gears-event-broker = { path = ".", features = ["test-utils"] }
+# `tests/migrations_backends_test.rs`: the SDK's producer registration
+# migration (`producer_registration_migrations`, behind its `db` feature) on
+# every engine the gear database may be.
+event-broker-sdk = { workspace = true, features = ["db"] }
+# `MockDatabase`: `migrations_tests.rs` records the DDL the migrations emit
+# on PostgreSQL to compare it with `docs/migration.sql`.
+sea-orm = { workspace = true, features = ["mock"] }
+# `tests/support/containers.rs`: the PostgreSQL and MySQL servers of the
+# engine-matrix tests, on `libs/test-containers`' pinned tags.
+test-containers = { workspace = true }
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true }
 # `benches/partition_cache.rs` - the two hot paths of the per-partition cache
 # were each once wrong in a way only a curve over a swept parameter reveals.
 criterion = { workspace = true, features = ["html_reports"] }
-tokio = { workspace = true, features = ["macros", "rt", "process"] }
+# `test-util` backs the paused-clock session tests.
+tokio = { workspace = true, features = ["macros", "rt", "process", "test-util"] }
 tower = { workspace = true }
 http = { workspace = true }
+# An in-memory exporter to read back `infra/metrics.rs`'s instruments.
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
 tracing-test = { workspace = true }
-# `tests/standalone_integration_tests.rs` (design.md D8, task group 10) -
-# spawns the real `[[bin]]` as a subprocess and drives it over real HTTP,
-# rather than in-process mocks.
-reqwest = { workspace = true, features = ["json", "stream"] }
+# Declared here too (not only via `test-utils`) so the crate's own `#[cfg(test)]`
+# tests reach the harness, matching the `http`/`tower` pattern above.
+cluster-sdk = { workspace = true, features = ["test-util"] }
+standalone-cluster-plugin = { workspace = true }
+# `tests/macro_model_parity.rs`: reads `src/module.rs` as a source tool does and
+# compares the result with this build's consumer registrations (ADR toolkit/0006).
+toolkit-macro-model = { workspace = true }
+syn = { workspace = true }
+# `src/infra/storage/migrations/migrations_tests.rs`: a temp-file SQLite DB the
+# migration DDL is recorded against.
 tempfile = { workspace = true }
-# `types_registry_sdk::testing::MockTypesRegistryClient` - the SDK's own
-# ready-made in-memory test double, reused rather than hand-rolled
-# (`eb-gts-type-registration`).
+# `types_registry_sdk::testing_platform::MockTypesRegistry` - the SDK's own
+# in-memory `PlatformTypesRegistryApi` test double, reused rather than
+# hand-rolled.
 types-registry-sdk = { workspace = true, features = ["test-util"] }
-# `cf-gears-standalone-cluster-plugin` moved to [dependencies] above (also
-# needed by src/bin/server.rs); regular dependencies are available to tests
-# too, so no separate dev-dependency entry is needed here anymore.
+# The publish and consume PDP tests use the real tr-authz service.
+tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", path = "../../authz-resolver/plugins/tr-authz-plugin" }
+# `domain/pdp_fixtures.rs` implements `TenantResolverClient` over an
+# in-memory tenant tree for tr-authz.
+tenant-resolver-sdk = { workspace = true }
+# The lib's PDP tests (`domain/*pdp_tests.rs`) run against the real static-authz service.
+static-authz-plugin = { package = "cf-gears-static-authz-plugin", path = "../../authz-resolver/plugins/static-authz-plugin" }
+# The full-process integration tests that spawn the server binary live in the
+# `cf-gears-event-broker-server` crate (the only crate defining its
+# `CARGO_BIN_EXE`).

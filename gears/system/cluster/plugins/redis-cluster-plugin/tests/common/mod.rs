@@ -68,7 +68,7 @@ use fred::types::Builder;
 use fred::types::config::Config;
 use redis_cluster_plugin::{RedisClusterConfig, RedisLockConfig};
 use serde_json::json;
-use testcontainers::core::ContainerPort;
+use testcontainers::core::{ContainerPort, Mount};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ImageExt};
 use testcontainers_modules::redis::{REDIS_PORT, Redis};
@@ -290,7 +290,16 @@ pub async fn start(recipe: &RedisRecipe) -> (ContainerAsync<Redis>, String) {
         if let Some(tag) = recipe.tag {
             request = request.with_tag(tag);
         }
-        let request = request.with_cmd(recipe.command());
+        // `/data` (the image's working directory, where the AOF lives) on
+        // tmpfs: `appendfsync always` still fsyncs every write and the server
+        // still reports `always` to the durability preflight, but the fsync no
+        // longer waits on the runner's disk. On a loaded CI runner that wait
+        // reached hundreds of milliseconds per write and lapsed the 200 ms
+        // leases the lock conformance scenarios hold. No fixture restarts its
+        // container, so nothing relies on the AOF surviving one.
+        let request = request
+            .with_cmd(recipe.command())
+            .with_mount(Mount::tmpfs_mount("/data"));
         let container = match request.start().await {
             Ok(container) => container,
             Err(error) => {
@@ -1290,6 +1299,9 @@ pub const CLUSTER_NODES: u16 = 3;
 pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig, Vec<u16>) {
     let (container, base) = start_multinode(CLUSTER_NODES, |base| {
         let ports: Vec<u16> = (0..CLUSTER_NODES).map(|offset| base + offset).collect();
+        // Redis 8.12+ refuses to start a cluster node without TLS while
+        // `cluster-bus-port-protected-mode` is on (the default); this
+        // throwaway fixture runs without TLS, so it turns the check off.
         let servers = ports
             .iter()
             .map(|port| {
@@ -1297,8 +1309,8 @@ pub async fn start_redis_cluster() -> (ContainerAsync<Redis>, RedisClusterConfig
                     "redis-server --port {port} --cluster-enabled yes \
                      --cluster-config-file node-{port}.conf --cluster-node-timeout 5000 \
                      --cluster-announce-ip 127.0.0.1 --cluster-announce-port {port} \
-                     --cluster-announce-bus-port {bus} --save '' --appendonly no \
-                     --notify-keyspace-events {KEYSPACE_FLAGS} &",
+                     --cluster-announce-bus-port {bus} --cluster-bus-port-protected-mode no \
+                     --save '' --appendonly no --notify-keyspace-events {KEYSPACE_FLAGS} &",
                     bus = port + CLUSTER_BUS_OFFSET
                 )
             })
