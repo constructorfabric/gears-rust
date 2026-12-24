@@ -113,4 +113,4 @@ This decision directly addresses the following requirements or design elements:
 * `cpt-cf-task-engine-fr-task-supersede` — newer order wins, equal is a replay, older is stale.
 * `cpt-cf-task-engine-fr-task-cancel` — supersession uses the normal cancel path.
 * `cpt-cf-task-engine-fr-retention` — deduplication is bounded by retention.
-* `cpt-cf-task-engine-nfr-security` — identities never cross tenants or access scopes.
+* `cpt-cf-task-engine-nfr-security` — identities never cross tenants, and never cross subjects unless the type declares `tenant` scope.

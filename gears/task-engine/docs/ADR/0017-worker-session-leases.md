@@ -75,7 +75,7 @@ How it works:
 Tests MUST check that:
 
 * a heartbeat writes one session row and no `te_task_state` row;
-* when a worker stops heartbeating, all its tasks are requeued within one lease duration plus one scan interval;
+* when a worker stops heartbeating, all its tasks are expired within one lease duration plus one scan interval: requeued as liveness failures, except a running task already past its execution deadline, which ends `timed_out` (*Expiry*);
 * a worker that loses many tasks with one session gets exactly one blacklist strike per queue;
 * after expiry, every call from the old worker returns `LEASE_LOST`, and a late heartbeat does not revive the session;
 * a session is never renewed or used by another subject;

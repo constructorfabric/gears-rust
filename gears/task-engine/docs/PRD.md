@@ -312,9 +312,9 @@ For a type with `dedup`:
 - A duplicate returns `409 Conflict` with the existing task ID, as for caller keys. Fields outside `key_fields` are not compared; the first accepted request wins.
 - The engine **MUST** validate the policy against the input schema when it first loads the type, and again when the type changes. A type with an invalid policy cannot be created (fail closed).
 
-**Security**: identities never cross tenants, and different scopes never share an identity. When a policy change alters a caller's access scope, the identity changes too, so duplicates may briefly exist across the change — a missed deduplication, never a disclosure. A duplicate reveals the existing task's ID only if the caller may read it; otherwise the request fails with `403` and no ID. Under `tenant` scope, the registrant accepts that callers in the same tenant learn that an identical task exists. The identity is not secret and is never an authorization token.
+**Security**: identities never cross tenants, and different scopes never share an identity. The caller's access rights are not part of the identity (above), so a policy change does not change it. A duplicate reveals the existing task's ID only if the caller may read it; otherwise the request fails with `403` and no ID. Under `tenant` scope, the registrant accepts that callers in the same tenant learn that an identical task exists. The identity is not secret and is never an authorization token.
 
-- **Rationale**: Systems that submit equal work from several producers need one task per piece of work. Putting the access scope into the identity keeps deduplication from crossing authorization boundaries. Releasing the identity on failure avoids a "failed forever" trap.
+- **Rationale**: Systems that submit equal work from several producers need one task per piece of work. Putting the dedup scope (`subject` by default) into the identity keeps one caller's task from answering another caller's request unless the type chose `tenant`. Releasing the identity on failure avoids a "failed forever" trap.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`
 
 #### Task Supersession

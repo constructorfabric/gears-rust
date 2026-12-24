@@ -82,7 +82,7 @@ Nothing is claimed and at least one candidate was skipped for capacity → `429 
 The claim's order — counters first, then task rows — becomes the **one global lock order of the engine** (DESIGN §3.7), for every transaction, not only for claims:
 
 1. **counter rows**, all kinds, each kind by key: concurrency (cross-tenant, then per tenant), queued backlog (cross-tenant, then per tenant), event-wait counters — with the deltas the transaction planned from a plain read;
-2. **task rows**, ascending `task_id` (cascades and links: parent or predecessor first, then dependents ascending);
+2. **task rows**, ascending `task_id` (cascades and links: parent or predecessor first, then dependents ascending). A claim that takes its rows with `SKIP LOCKED` is exempt: it never waits on a task row, so it cannot be part of a cycle whatever its write order;
 3. settlement of deltas on counter rows the transaction **already holds**;
 4. worker sessions.
 
@@ -181,7 +181,7 @@ Benchmark (exit criterion for `accepted`): PostgreSQL and MySQL 8 × {1, 10, 100
 * Good, because it is deadlock-free by construction and needs no locking reads.
 * Good, because it is portable (PostgreSQL, MySQL/MariaDB, SQLite) and the gear stays free of dialect SQL.
 * Good, because the protocol is reviewed and tested once and reused by other gears.
-* Neutral, because the ToolKit may later accelerate candidate selection internally without changing the contract.
+* Neutral, because the ToolKit can change how it takes rows internally without changing the contract; today that is `SKIP LOCKED` in the take step on PostgreSQL/MySQL, never at candidate selection.
 * Bad, because claims that need the same counter row serialize on it for one transaction; batches, coalescing, and shards bound the cost.
 * Bad, because it adds a critical-path ToolKit dependency.
 
