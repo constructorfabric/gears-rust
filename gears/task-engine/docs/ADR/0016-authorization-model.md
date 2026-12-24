@@ -92,6 +92,8 @@ How it works:
 * Losing `claim` stops a worker at its next PDP-checked call. Heartbeats are not checked, so they keep the session alive until then; the assignment and execution deadlines still bound the task.
 * Publishing into tenants behind a barrier depends on the broker's tenant check allowing the publishing subject there by policy; the open question is tracked in DESIGN §3.2 Event Producer.
 
+* Failing closed has a cost during a PDP outage: a handler that finished cannot report it, so a task whose execution timeout passes during the outage ends `timed_out`, and a claimed task that cannot call `start` is requeued at its assignment deadline as a liveness failure. Finishing work from a cached decision would avoid this, but the platform has no PDP decision cache yet; until it has, execution timeouts need room for an outage.
+
 ### Confirmation
 
 * Tests check that a subject allowed only type A cannot create type B, and that a worker allowed only queue Q gets no task from another queue.
