@@ -15,19 +15,12 @@ publish = false
 name = "cf-gears-event-broker-server"
 path = "src/main.rs"
 
-[[test]]
-name = "process_cutover"
-path = "tests/process_cutover.rs"
-required-features = ["process-tests"]
-
 [lints]
 workspace = true
 
 [features]
 default = []
-process-tests = []
 e2e-flight-control = [
-    "process-tests",
     "dep:prost",
     "dep:tonic",
     "dep:tonic-prost",
@@ -67,20 +60,13 @@ uuid = { workspace = true, features = ["v4"] }
 tonic-prost-build = { workspace = true, optional = true }
 
 [dev-dependencies]
-prost = { workspace = true }
-tonic-prost = { workspace = true }
 cf-gears-cluster-conformance = { workspace = true }
 cluster-sdk = { workspace = true, features = ["grpc-client"] }
 # `test-utils` gives the composition tests their platform registry fixtures.
 event-broker = { workspace = true, features = ["test-utils"] }
-event-broker-sdk = { workspace = true }
-reqwest = { workspace = true, features = ["json", "stream"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "process", "time", "test-util"] }
 tokio-stream = { workspace = true }
 tonic = { workspace = true }
-serde-saphyr = { workspace = true }
 serde_json = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
-chrono = { workspace = true, features = ["clock", "serde"] }
-bytes = { workspace = true }

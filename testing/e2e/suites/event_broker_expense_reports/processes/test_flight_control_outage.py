@@ -50,6 +50,9 @@ async def test_a_broker_answers_503_while_flight_control_is_down_and_recovers_on
             }
             [warned] = await pod_platform.log_lines("broker-in-outage", UNAVAILABLE, count=1)
             assert warned["fields"] == {"message": UNAVAILABLE}
+            alive = await broker.get("/healthz")
+            assert alive.status_code == 200, alive.text
+            assert alive.text == "ok"
 
         up = await broker.get("/event-broker/v1/topics", headers=headers)
     assert up.status_code == 200, up.text

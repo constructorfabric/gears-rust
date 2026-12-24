@@ -255,9 +255,26 @@ async fn renew_all_heartbeats_reported_state_from_dependency_checker() {
     pm.renew_all().await;
 
     let hb = &dir.calls.lock().unwrap().heartbeats;
-    assert_eq!(hb[0].2, Some(ReportedState::Starting));
-    assert_eq!(hb[1].2, Some(ReportedState::Serving));
-    assert_eq!(hb[2].2, Some(ReportedState::Draining));
+    assert_eq!(
+        *hb,
+        [
+            (
+                "billing".to_owned(),
+                "i1".to_owned(),
+                Some(ReportedState::Starting)
+            ),
+            (
+                "billing".to_owned(),
+                "i1".to_owned(),
+                Some(ReportedState::Serving)
+            ),
+            (
+                "billing".to_owned(),
+                "i1".to_owned(),
+                Some(ReportedState::Draining)
+            ),
+        ]
+    );
 }
 
 #[tokio::test]

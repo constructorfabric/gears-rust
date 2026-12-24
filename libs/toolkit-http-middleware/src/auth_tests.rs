@@ -1226,10 +1226,28 @@ async fn backend_failures_keep_status_and_retry_without_a_challenge() {
         challenge_of(app(false), "/", Some("Bearer internal-failure-token"), None).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(challenges.is_empty(), "{challenges:?}");
-    assert!(
-        !body.contains("boom"),
-        "diagnostics stay off the wire: {body}"
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).expect("problem body"),
+        serde_json::json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.internal.v1~",
+            "title": "Internal",
+            "status": 500,
+            "detail": "An internal error occurred. Please retry later.",
+            "context": {}
+        }),
+        "diagnostics stay off the wire"
     );
+}
+
+#[tokio::test]
+async fn a_tenant_request_is_validated_once() {
+    let (app, calls) = counted_route_app(true, true);
+    let (status, _, body) = call(app, Method::GET, "/auth", Some(BEARER_TENANT), None).await;
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, "platform=false token_header=false")
+    );
+    assert_eq!(calls.get(), (1, 0));
 }
 
 /// Refusals that are not about the tenant bearer send no `Bearer` challenge: a

@@ -551,10 +551,6 @@ jobs:
         id: setup
         run: pip install -r testing/e2e/requirements.txt
 
-      - name: Run event-broker default-build refusal test
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: tools/scripts/with_rust_annotations.sh make test-event-broker-cutover
-
       # Builds flight-control, the broker and the expense-reports example's two
       # binaries, then runs the example's processes together on loopback (no
       # Docker). The tests run in four pytest-xdist workers, and each worker has
@@ -591,11 +587,15 @@ jobs:
         working-directory: examples/event-broker-expense-reports/ui
         run: npm ci && npm test
 
-      - name: Run current-source event-broker cutover tests
+      - name: Run the unit tests of the event-broker test fixtures
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: tools/scripts/with_rust_annotations.sh make test-event-broker-fixtures
+
+      - name: Run event-broker E2E tests (remote cluster)
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         env:
           PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/event-broker-remote.xml -o junit_suite_name=e2e-event-broker-remote"
-        run: tools/scripts/with_rust_annotations.sh make test-event-broker-cutover-current
+        run: tools/scripts/with_rust_annotations.sh make e2e-event-broker-remote
 
       - name: Add source locations to E2E reports
         if: ${{ !cancelled() }}

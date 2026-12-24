@@ -130,6 +130,9 @@ async def test_a_server_started_with_its_backend_down_serves_once_it_is_up(test_
                 f"{identity} did not report final route attachment: "
                 f"last attachment gear={last_attach!r}"
             ))
+        # Attached routes do not mean that the broker has read the registry. A
+        # publish of an event type it has not read answers 404, not 503.
+        env.wait_for_catalogue(deadline)
 
         base_url = f"{env.base_url}{API_BASE}"
         tenant_id = OWNER_TENANT
@@ -141,7 +144,8 @@ async def test_a_server_started_with_its_backend_down_serves_once_it_is_up(test_
                 503, "application/problem+json",
             ), env.redact(
                 f"{base_url}/events on Event Broker pid={env.broker_pid} returned "
-                f"HTTP {refused.status_code}, {refused.headers.get('content-type')!r}"
+                f"HTTP {refused.status_code}, {refused.headers.get('content-type')!r}: "
+                f"{refused.text}"
             )
             assert refused.json() == {
                 "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.service_unavailable.v1~",
@@ -228,6 +232,8 @@ async def test_sync_publish_times_out_to_202_when_the_backend_is_down(test_env, 
     with _outage_env(tmp_path, down_at_start=False) as (env, sidecar):
         base_url = f"{env.base_url}{API_BASE}"
         env.wait_ready(deadline=time.monotonic() + 90)
+        # The probe below retries while the event type is unread, not the topic.
+        env.wait_for_catalogue(time.monotonic() + STARTUP_TIMEOUT)
         wait_provisioned(base_url, {TOPIC: EVENT_TYPE})
 
         # Take the backend down now that the topic is provisioned.

@@ -81,7 +81,7 @@ fn a_complete_identity_preserves_nil_tenant_absent_subject_type_and_empty_scopes
     let context = mapped(identity()).expect("valid identity");
     assert_eq!(
         serde_json::to_value(&context).expect("serialize context"),
-        json!({"subject_id":SUBJECT,"subject_tenant_id":TENANT,"subject_type":null,"token_scopes":[]})
+        json!({"subject_id":SUBJECT,"subject_tenant_id":TENANT,"subject_type":null,"token_scopes":[],"expires_at":null})
     );
     let mut metadata = tonic::metadata::MetadataMap::new();
     toolkit_transport_grpc::internal_auth::attach_internal_token_grpc(
@@ -109,7 +109,7 @@ fn an_identity_accepts_each_exact_byte_limit_and_rejects_each_malformed_field() 
     assert_eq!(
         serde_json::to_value(mapped(good.clone()).expect("valid boundary"))
             .expect("serialize context"),
-        json!({"subject_id":SUBJECT,"subject_tenant_id":TENANT,"subject_type":max_type,"token_scopes":max_scopes})
+        json!({"subject_id":SUBJECT,"subject_tenant_id":TENANT,"subject_type":max_type,"token_scopes":max_scopes,"expires_at":null})
     );
     for invalid in [
         Identity {
@@ -412,7 +412,7 @@ async fn each_bounded_bearer_reaches_the_peer_once_and_wire_failures_stay_unavai
                     serde_json::to_value(result.expect("wire identity")).expect("serialize");
                 assert_eq!(
                     actual,
-                    json!({"subject_id":SUBJECT,"subject_type":null,"subject_tenant_id":TENANT,"token_scopes":[]})
+                    json!({"subject_id":SUBJECT,"subject_type":null,"subject_tenant_id":TENANT,"token_scopes":[],"expires_at":null})
                 );
             }
         }
