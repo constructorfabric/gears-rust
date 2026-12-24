@@ -7,14 +7,17 @@
 //! `get_by_id` and `list` read in one read-only snapshot transaction; the
 //! proxy's `list_by_alias_for_tenants` runs in none (ADR-0018 *Transactions*).
 //! Creates and updates run in one transaction and replace child rows by
-//! delete-then-insert; `delete` is one statement (cascade).
+//! delete-then-insert; `delete` is one statement (cascade). An expected
+//! revision is part of that statement's filter (`load::at_revision`).
 //! The registry reconcile's cross-tenant reads and its delete live in
 //! `registry_row_db_repo`.
 
 use std::collections::{HashMap, HashSet};
 
 use async_trait::async_trait;
+use oagw_sdk::Revision;
 use sea_orm::ActiveValue::NotSet;
+use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ColumnTrait, EntityTrait, FromQueryResult, IdenStatic, Iterable, JoinType, Order, QueryFilter,
     QuerySelect, RelationTrait,
@@ -29,7 +32,9 @@ use uuid::Uuid;
 
 use super::entity::{upstream, upstream_plugin, upstream_tag};
 use super::error::{internal, invalid_stored, not_found, upstream_create, upstream_update};
-use super::load::{Parent, by_parent, children, max_in_list, snapshot, update_one};
+use super::load::{
+    Parent, at_revision, by_parent, children, max_in_list, snapshot, unmatched, update_one,
+};
 use super::mapper::{parse_managed_by, upstream_from_rows, upstream_rows};
 use crate::domain::model::{ListQuery, Upstream};
 use crate::domain::repo::{RepositoryError, Tags, UpstreamRepository};
@@ -115,7 +120,10 @@ impl UpstreamRepository for DbUpstreamRepo {
                 })
             })
             .await?;
-        Ok(upstream)
+        Ok(Upstream {
+            revision: Revision::INITIAL,
+            ..upstream
+        })
     }
 
     async fn get_by_id(&self, tenant_id: Uuid, id: Uuid) -> Result<Upstream, RepositoryError> {
@@ -163,11 +171,15 @@ impl UpstreamRepository for DbUpstreamRepo {
             .await
     }
 
-    async fn update(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
+    async fn update(
+        &self,
+        upstream: Upstream,
+        expected: Option<Revision>,
+    ) -> Result<Upstream, RepositoryError> {
         let rows = upstream_rows(&upstream, OffsetDateTime::now_utc())?;
         let stored = upstream.clone();
         let backend = self.db.db().backend();
-        let managed_by = self
+        let (managed_by, revision) = self
             .db
             .transaction(move |tx| {
                 Box::pin(async move {
@@ -178,9 +190,19 @@ impl UpstreamRepository for DbUpstreamRepo {
                     row.tenant_id = NotSet;
                     row.managed_by = NotSet;
                     row.created_at = NotSet;
+                    row.revision = NotSet;
                     let update = upstream::Entity::update_many()
                         .set(row)
-                        .filter(upstream::Column::Id.eq(stored.id))
+                        .col_expr(
+                            upstream::Column::Revision,
+                            Expr::col(upstream::Column::Revision).add(1),
+                        )
+                        .filter(at_revision(
+                            upstream::Column::Id,
+                            stored.id,
+                            upstream::Column::Revision,
+                            expected,
+                        ))
                         .secure()
                         .scope_with(&scope);
                     let updated =
@@ -188,7 +210,16 @@ impl UpstreamRepository for DbUpstreamRepo {
                             .await
                             .map_err(|e| upstream_update(e, &stored))?;
                     let Some(updated) = updated else {
-                        return Err(not_found(ENTITY, stored.id));
+                        return Err(unmatched::<upstream::Entity>(
+                            tx,
+                            ENTITY,
+                            upstream::Column::Id,
+                            stored.id,
+                            &scope,
+                            expected,
+                        )
+                        .await
+                        .map_err(internal)?);
                     };
 
                     upstream_tag::Entity::delete_many()
@@ -211,29 +242,51 @@ impl UpstreamRepository for DbUpstreamRepo {
                     secure_insert_many::<upstream_plugin::Entity>(rows.plugins, &scope, tx)
                         .await
                         .map_err(internal)?;
-                    parse_managed_by(&updated.managed_by)
-                        .map_err(|e| invalid_stored(ENTITY, stored.id, e))
+                    let managed_by = parse_managed_by(&updated.managed_by)
+                        .map_err(|e| invalid_stored(ENTITY, stored.id, e))?;
+                    Ok((managed_by, Revision::new(updated.revision)))
                 })
             })
             .await?;
         Ok(Upstream {
             managed_by,
+            revision,
             ..upstream
         })
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<Revision>,
+    ) -> Result<(), RepositoryError> {
         let conn = self.db.conn()?;
+        let scope = AccessScope::for_tenant(tenant_id);
         // Tags, plugins, routes and the routes' children go by cascade.
         let deleted = upstream::Entity::delete_many()
-            .filter(upstream::Column::Id.eq(id))
+            .filter(at_revision(
+                upstream::Column::Id,
+                id,
+                upstream::Column::Revision,
+                expected,
+            ))
             .secure()
-            .scope_with(&AccessScope::for_tenant(tenant_id))
+            .scope_with(&scope)
             .exec(&conn)
             .await
             .map_err(internal)?;
         if deleted.rows_affected == 0 {
-            return Err(not_found(ENTITY, id));
+            return Err(unmatched::<upstream::Entity>(
+                &conn,
+                ENTITY,
+                upstream::Column::Id,
+                id,
+                &scope,
+                expected,
+            )
+            .await
+            .map_err(internal)?);
         }
         Ok(())
     }

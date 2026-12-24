@@ -352,6 +352,7 @@ mod tests {
             &self,
             _: SecurityContext,
             _: uuid::Uuid,
+            _: Option<oagw_sdk::Revision>,
         ) -> Result<(), toolkit_canonical_errors::CanonicalError> {
             unimplemented!()
         }
@@ -389,6 +390,7 @@ mod tests {
             &self,
             _: SecurityContext,
             _: uuid::Uuid,
+            _: Option<oagw_sdk::Revision>,
         ) -> Result<(), toolkit_canonical_errors::CanonicalError> {
             unimplemented!()
         }

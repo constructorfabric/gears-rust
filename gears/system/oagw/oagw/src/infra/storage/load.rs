@@ -9,14 +9,15 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use sea_orm::{ColumnTrait, DbBackend, EntityTrait, QueryFilter};
+use oagw_sdk::Revision;
+use sea_orm::{ColumnTrait, Condition, DbBackend, EntityTrait, QueryFilter};
 use toolkit_db::secure::{
     AccessScope, DBRunner, ScopableEntity, ScopeError, Scoped, SecureEntityExt, SecureUpdateMany,
     TxAccessMode, TxConfig, TxIsolationLevel, max_bind_params_for,
 };
 use uuid::Uuid;
 
-use super::error::internal;
+use super::error::{internal, not_found};
 use crate::domain::repo::RepositoryError;
 
 /// Read-only REPEATABLE READ, for a management read whose parent and child
@@ -76,10 +77,55 @@ pub(super) fn by_parent<M>(rows: Vec<M>, parent: impl Fn(&M) -> Uuid) -> HashMap
     grouped
 }
 
+/// The filter of a write to row `id`: at the `expected` revision, if given.
+/// Comparing in the statement that writes is what makes a conditional write
+/// atomic: a second writer waits for the row, then no longer matches.
+pub(super) fn at_revision<C: ColumnTrait>(
+    id_col: C,
+    id: Uuid,
+    revision_col: C,
+    expected: Option<Revision>,
+) -> Condition {
+    Condition::all()
+        .add(id_col.eq(id))
+        .add_option(expected.map(|r| revision_col.eq(r.get())))
+}
+
+/// Why a write filtered with [`at_revision`] matched no row: the tenant has
+/// no row `id`, or has it at another revision. Read in `scope`, so another
+/// tenant's row is not found, whatever its revision.
+pub(super) async fn unmatched<E>(
+    runner: &impl DBRunner,
+    entity: &'static str,
+    id_col: E::Column,
+    id: Uuid,
+    scope: &AccessScope,
+    expected: Option<Revision>,
+) -> Result<RepositoryError, ScopeError>
+where
+    E: ScopableEntity + EntityTrait,
+    E::Column: ColumnTrait + Copy,
+{
+    if expected.is_none() {
+        return Ok(not_found(entity, id));
+    }
+    let stored = E::find()
+        .filter(id_col.eq(id))
+        .secure()
+        .scope_with(scope)
+        .one(runner)
+        .await?;
+    Ok(match stored {
+        Some(_) => RepositoryError::RevisionMismatch { entity, id },
+        None => not_found(entity, id),
+    })
+}
+
 /// Run `update`, which may match only row `id` in `scope`, and return that row
 /// as written, or `None` when it matched nothing. `MySQL` has no
 /// `UPDATE … RETURNING`, so there the row is read back in the same
-/// transaction; the other backends return it from the update itself.
+/// transaction, if the update matched it; the other backends return it from
+/// the update itself.
 pub(super) async fn update_one<E>(
     runner: &impl DBRunner,
     backend: DbBackend,
@@ -95,7 +141,10 @@ where
     if backend != DbBackend::MySql {
         return Ok(update.exec_with_returning(runner).await?.into_iter().next());
     }
-    update.exec(runner).await?;
+    // The row can exist without having matched (another revision).
+    if update.exec(runner).await?.rows_affected == 0 {
+        return Ok(None);
+    }
     E::find()
         .filter(id_col.eq(id))
         .secure()
