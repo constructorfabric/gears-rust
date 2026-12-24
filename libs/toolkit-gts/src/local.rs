@@ -18,8 +18,9 @@
 //! that declaration fails to compile because the collector is missing.
 //! Listed crates must use `local::*` throughout; collection rejects leftover root
 //! declarations and names their omitted IDs.
-//! Process-wide readers still see every declaration; an embedded types-registry leaves out
-//! those of a disabled gear's own crate ([`crate::inventory_documents_except`]). Merge a
+//! Process-wide readers still see every declaration. An embedded types-registry leaves out
+//! the GTS ids that a disabled gear's own crate declares, except those an enabled gear's
+//! publication descriptor also declares ([`crate::inventory_documents_except`]). Merge a
 //! gear's crate collectors with [`merge_declarations`] or [`DeclarationMerge`].
 
 use std::collections::BTreeMap;

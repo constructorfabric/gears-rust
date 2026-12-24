@@ -44,9 +44,11 @@ too. A disabled gear:
 - runs no hook and no migration, opens no database, registers no REST route or gRPC service, and
   is not spawned when its `runtime.type` is `oop`;
 - publishes no GTS document itself. This does not remove shared library types: an embedded Types
-  Registry seeds itself from everything linked into the process, and leaves out only what the
-  gear's own crate (`crates = [crate]`) alone declares. Documents of the SDK crates the gear lists
-  stay available, because the gears that link the SDK may derive from them;
+  Registry seeds itself from everything linked into the process, and leaves out only the GTS ids
+  that the gear's own crate (`crates = [crate]`) declares and no crate in an enabled gear's `crates`
+  list does. It matches by id, so any other linked declaration of such an id, for example by a
+  crate-root macro, is left out too. All other documents of the SDK crates the gear lists stay
+  available, because the gears that link the SDK may derive from them;
 - gets no client for its `#[toolkit::consumes]` contracts, and `/readyz` does not wait for them;
 - may have `deps` that are missing, disabled or cyclic. Its other settings are not validated by
   the runtime.
