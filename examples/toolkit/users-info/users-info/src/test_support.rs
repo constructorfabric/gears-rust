@@ -14,13 +14,13 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::DBRunner;
 use toolkit_db::secure::{AccessScope, secure_insert};
-use toolkit_db::{ConnectOpts, DBProvider, Db, DbError, connect_db};
+use toolkit_db::{ConnectOpts, Db, connect_db};
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
 
 use crate::domain::events::UserDomainEvent;
 use crate::domain::ports::{AuditPort, EventPublisher, UsersMetricsPort};
-use crate::domain::service::ServiceConfig;
+use crate::domain::service::{DbProvider, ServiceConfig};
 use crate::gear::ConcreteAppServices;
 use crate::infra::storage::{OrmAddressesRepository, OrmCitiesRepository, OrmUsersRepository};
 
@@ -225,7 +225,7 @@ pub fn build_services_with_authz(
     let cities_repo = OrmCitiesRepository::new(limit_cfg);
     let addresses_repo = OrmAddressesRepository::new(limit_cfg);
 
-    let db: Arc<DBProvider<DbError>> = Arc::new(DBProvider::new(db));
+    let db = Arc::new(DbProvider::new(db));
 
     Arc::new(ConcreteAppServices::new(
         users_repo,

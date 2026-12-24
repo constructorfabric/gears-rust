@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use toolkit_db::secure::DBRunner;
+use toolkit_db::secure::{DBRunner, DbTx};
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::AccessScope;
 use users_info_sdk::User;
@@ -12,9 +12,9 @@ use crate::domain::error::DomainError;
 /// This trait abstracts persistence operations for users, allowing the domain service
 /// to remain independent of the underlying storage implementation.
 ///
-/// All methods accept:
-/// - `runner: &C` - secure DB runner (`&SecureConn` or `&SecureTx`)
-/// - `scope: &AccessScope` - security scope prepared by the service layer
+/// Reads and writes use the caller's authorized scope. The authorization
+/// prefetch returns only a tenant ID. Global uniqueness checks run inside
+/// the write transaction and return only a boolean.
 #[async_trait]
 pub trait UsersRepository: Send + Sync {
     /// Find a user by ID within the given security scope.
@@ -38,8 +38,8 @@ pub trait UsersRepository: Send + Sync {
         &self,
         runner: &C,
         scope: &AccessScope,
-        user: User,
-    ) -> Result<User, DomainError>;
+        user: &User,
+    ) -> Result<(), DomainError>;
 
     /// Update an existing user.
     async fn update<C: DBRunner>(
@@ -57,19 +57,16 @@ pub trait UsersRepository: Send + Sync {
         id: Uuid,
     ) -> Result<bool, DomainError>;
 
-    /// Check if a user with the given ID exists within the scope.
-    async fn exists<C: DBRunner>(
+    /// Resolve the owner for a policy decision before opening the transaction.
+    async fn tenant_for_authorization<C: DBRunner>(
         &self,
         runner: &C,
-        scope: &AccessScope,
         id: Uuid,
-    ) -> Result<bool, DomainError>;
+    ) -> Result<Option<Uuid>, DomainError>;
 
-    /// Count users matching the given email within the scope.
-    async fn count_by_email<C: DBRunner>(
-        &self,
-        runner: &C,
-        scope: &AccessScope,
-        email: &str,
-    ) -> Result<u64, DomainError>;
+    /// Is the supplied user ID already taken in any tenant?
+    async fn id_in_use(&self, tx: &DbTx<'_>, id: Uuid) -> Result<bool, DomainError>;
+
+    /// Is the supplied email already taken in any tenant?
+    async fn email_in_use(&self, tx: &DbTx<'_>, email: &str) -> Result<bool, DomainError>;
 }

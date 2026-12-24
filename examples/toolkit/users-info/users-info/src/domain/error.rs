@@ -1,7 +1,7 @@
 use thiserror::Error;
-use toolkit_db::DbError;
 use toolkit_db::secure::InfraError;
 use toolkit_db::secure::ScopeError;
+use toolkit_db::{DbError, HasRetrySource, RetrySource};
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
@@ -24,8 +24,11 @@ pub enum DomainError {
     #[error("Display name too long: {len} characters (max: {max})")]
     DisplayNameTooLong { len: usize, max: usize },
 
-    #[error("Database error: {message}")]
-    Database { message: String },
+    #[error("Database error: {source}")]
+    Database {
+        #[source]
+        source: Box<DbError>,
+    },
 
     #[error("Validation failed: {field}: {message}")]
     Validation { field: String, message: String },
@@ -67,16 +70,13 @@ impl DomainError {
     }
 
     pub fn database(message: impl Into<String>) -> Self {
-        Self::Database {
-            message: message.into(),
-        }
+        Self::from(DbError::Other(anyhow::Error::msg(message.into())))
     }
 
     /// Convert an infrastructure error into a domain database error.
     #[must_use]
-    #[allow(clippy::needless_pass_by_value)]
     pub fn database_infra(e: InfraError) -> Self {
-        Self::database(e.to_string())
+        Self::from(DbError::Other(anyhow::Error::new(e)))
     }
 
     pub fn validation(field: impl Into<String>, message: impl Into<String>) -> Self {
@@ -103,20 +103,26 @@ impl From<Box<dyn std::error::Error>> for DomainError {
     }
 }
 
-// TODO(DE1302): `DomainError::database(...)` only accepts a String, so these
-// From impls drop the source error. Extend `Database` to hold a boxed source
-// so `.source()` returns the original error, then remove these allows.
-#[allow(unknown_lints, de1302_error_from_to_string)]
 impl From<DbError> for DomainError {
-    fn from(e: DbError) -> Self {
-        DomainError::database(e.to_string())
+    fn from(error: DbError) -> Self {
+        Self::Database {
+            source: Box::new(error),
+        }
     }
 }
 
-#[allow(unknown_lints, de1302_error_from_to_string)]
 impl From<ScopeError> for DomainError {
-    fn from(e: ScopeError) -> Self {
-        DomainError::database(e.to_string())
+    fn from(error: ScopeError) -> Self {
+        Self::from(DbError::from(error))
+    }
+}
+
+impl HasRetrySource for DomainError {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self {
+            Self::Database { source } => source.retry_source(),
+            _ => None,
+        }
     }
 }
 

@@ -138,6 +138,15 @@ impl TxConfig {
         }
     }
 
+    /// Request read-write access at the database's default isolation level.
+    #[must_use]
+    pub fn read_write() -> Self {
+        Self {
+            isolation: None,
+            access_mode: Some(TxAccessMode::ReadWrite),
+        }
+    }
+
     /// Create a serializable transaction configuration.
     ///
     /// This is the highest isolation level, ensuring full serialization
@@ -200,6 +209,13 @@ mod tests {
         let cfg = TxConfig::read_only();
         assert!(cfg.isolation.is_none());
         assert_eq!(cfg.access_mode, Some(TxAccessMode::ReadOnly));
+    }
+
+    #[test]
+    fn test_tx_config_read_write() {
+        let cfg = TxConfig::read_write();
+        assert!(cfg.isolation.is_none());
+        assert_eq!(cfg.access_mode, Some(TxAccessMode::ReadWrite));
     }
 
     #[test]

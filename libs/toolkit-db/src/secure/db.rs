@@ -180,7 +180,7 @@ fn retry_backoff_delay(next_attempt: u32) -> Duration {
 /// -- the two are indistinguishable from the returned error type `E` alone,
 /// since both surface as a plain `Err(e)` to the caller.
 #[derive(Clone, Copy, Debug)]
-enum TxPhase {
+pub enum TxPhase {
     /// `BEGIN` (or `BEGIN ... ISOLATION LEVEL ...`) itself failed.
     Begin,
     /// The transaction body closure returned `Err`.
@@ -599,24 +599,8 @@ impl Db {
             + Send,
         T: Send + 'static,
     {
-        let txn = self.begin_tx().await?;
-        let tx = DbTx { tx: &txn };
-
-        // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
-
-        match res {
-            Ok(v) => {
-                txn.commit().await?;
-                on_commit.fire();
-                Ok(v)
-            }
-            Err(e) => {
-                _ = txn.rollback().await;
-                on_commit.discard();
-                Err(e)
-            }
-        }
+        self.transaction_ref_mapped_with_config(TxConfig::default(), f)
+            .await
     }
 
     /// Execute a closure inside a database transaction, mapping infrastructure errors into `E`.
@@ -644,28 +628,8 @@ impl Db {
             + Send,
         T: Send + 'static,
     {
-        let txn = self
-            .begin_tx()
+        self.transaction_ref_mapped_with_config(TxConfig::default(), f)
             .await
-            .map_err(DbError::from)
-            .map_err(E::from)?;
-        let tx = DbTx { tx: &txn };
-
-        // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
-
-        match res {
-            Ok(v) => {
-                txn.commit().await.map_err(DbError::from).map_err(E::from)?;
-                on_commit.fire();
-                Ok(v)
-            }
-            Err(e) => {
-                _ = txn.rollback().await;
-                on_commit.discard();
-                Err(e)
-            }
-        }
     }
 
     /// Execute a closure inside a database transaction with custom configuration
@@ -696,29 +660,24 @@ impl Db {
             + Send,
         T: Send + 'static,
     {
-        self.transaction_ref_mapped_with_config_tagged(tx_config, f)
+        // The adapter retains the legacy callback's captures until the guard
+        // is installed. Keep that state out of the caller's future.
+        Box::pin(self.run_transaction(tx_config, f, async |callback: F, tx| callback(tx).await))
             .await
             .map_err(|(e, _phase)| e)
     }
 
-    /// Like [`Self::transaction_ref_mapped_with_config`], but also reports
-    /// *where* in the transaction lifecycle the error came from.
-    ///
-    /// Exists solely so [`Self::transaction_with_retry_max`] can distinguish
-    /// a body failure from a commit failure in its give-up diagnostics
-    /// without duplicating the begin/run/commit sequence --
-    /// `transaction_ref_mapped_with_config` above is now a thin wrapper
-    /// around this that discards the phase tag, so there is exactly one
-    /// place that knows how to run this sequence.
-    async fn transaction_ref_mapped_with_config_tagged<F, T, E>(
+    /// Run one attempt for both callback styles, keeping the failure phase for retry diagnostics.
+    pub(crate) async fn run_transaction<S, F, T, E>(
         &self,
         tx_config: TxConfig,
+        state: S,
         f: F,
     ) -> Result<T, (E, TxPhase)>
     where
         E: From<DbError> + Send + 'static,
-        F: for<'a> FnOnce(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
+        S: Send,
+        F: for<'a, 'b> AsyncFnOnce(S, &'a DbTx<'b>) -> Result<T, E> + Send,
         T: Send + 'static,
     {
         let txn = self
@@ -729,8 +688,9 @@ impl Db {
             .map_err(|e| (e, TxPhase::Begin))?;
         let tx = DbTx { tx: &txn };
 
-        // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, tx_config.isolation, f(&tx)).await;
+        // Poll the async adapter under the guard so it also covers construction
+        // of a legacy callback's boxed future, on every attempt.
+        let (res, on_commit) = with_tx_guard(&txn, tx_config.isolation, f(state, &tx)).await;
 
         match res {
             Ok(v) => match txn.commit().await {
@@ -883,7 +843,7 @@ impl Db {
         tx_config: TxConfig,
         max_attempts: u32,
         extract_db_err: X,
-        mut body: F,
+        body: F,
     ) -> Result<T, E>
     where
         E: From<DbError> + Send + 'static,
@@ -892,13 +852,40 @@ impl Db {
         F: for<'a> FnMut(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
             + Send,
     {
+        self.retry_transaction(
+            tx_config,
+            max_attempts,
+            extract_db_err,
+            body,
+            async |callback: &mut F, tx| callback(tx).await,
+        )
+        .await
+    }
+
+    // The legacy callback is FnMut, so pass it as mutable state across attempts.
+    // The provider's async closure only needs a fresh copy of the captured references.
+    pub(crate) async fn retry_transaction<T, E, X, S, F>(
+        &self,
+        tx_config: TxConfig,
+        max_attempts: u32,
+        extract_db_err: X,
+        mut state: S,
+        body: F,
+    ) -> Result<T, E>
+    where
+        E: From<DbError> + Send + 'static,
+        T: Send + 'static,
+        X: Fn(&E) -> Option<&sea_orm::DbErr> + Send,
+        S: Send,
+        F: for<'s, 'a, 'b> AsyncFnOnce(&'s mut S, &'a DbTx<'b>) -> Result<T, E> + Copy + Send,
+    {
         let max = max_attempts.max(1);
         let backend = self.backend();
         let mut attempt: u32 = 1;
 
         loop {
             let result = self
-                .transaction_ref_mapped_with_config_tagged(tx_config.clone(), |tx| body(tx))
+                .run_transaction(tx_config.clone(), &mut state, body)
                 .await;
 
             match result {
@@ -1043,7 +1030,7 @@ impl Db {
         let tx = DbTx { tx: &txn };
 
         // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
+        let (res, on_commit) = with_tx_guard(&txn, None, async { f(&tx).await }).await;
 
         match res {
             Ok(v) => match txn.commit().await {
@@ -1101,7 +1088,7 @@ impl Db {
         let tx = DbTx { tx: &txn };
 
         // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
+        let (res, on_commit) = with_tx_guard(&txn, None, async { f(&tx).await }).await;
 
         match res {
             Ok(v) => match txn.commit().await {
@@ -1161,7 +1148,7 @@ impl Db {
         let tx = DbTx { tx: &txn };
 
         // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, config.isolation, f(&tx)).await;
+        let (res, on_commit) = with_tx_guard(&txn, config.isolation, async { f(&tx).await }).await;
 
         match res {
             Ok(v) => match txn.commit().await {

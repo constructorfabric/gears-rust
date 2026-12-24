@@ -4,8 +4,6 @@ use async_trait::async_trait;
 use sea_orm_migration::MigrationTrait;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability, SseBroadcaster};
-use toolkit_db::DBProvider;
-use toolkit_db::DbError;
 use toolkit_http::HttpClient;
 use tracing::{debug, info};
 use url::Url;
@@ -24,7 +22,7 @@ use crate::config::UsersInfoConfig;
 use crate::domain::events::UserDomainEvent;
 use crate::domain::local_client::client::UsersInfoLocalClient;
 use crate::domain::ports::{AuditPort, EventPublisher, UsersMetricsPort};
-use crate::domain::service::{AppServices, ServiceConfig};
+use crate::domain::service::{AppServices, DbProvider, ServiceConfig};
 use crate::infra::audit::HttpAuditClient;
 use crate::infra::metrics::UsersMetricsMeter;
 use crate::infra::storage::{OrmAddressesRepository, OrmCitiesRepository, OrmUsersRepository};
@@ -43,7 +41,6 @@ pub(crate) type ConcreteAppServices =
 )]
 pub struct UsersInfo {
     // Keep the domain service behind OnceLock for set-once access.
-    // AppServices contains the db_handle and provides db() for per-request Db instances.
     service: OnceLock<Arc<ConcreteAppServices>>,
     // SSE broadcaster for user events
     sse: SseBroadcaster<UserEvent>,
@@ -69,7 +66,7 @@ impl Gear for UsersInfo {
         );
 
         // Acquire DB capability (secure wrapper, no DbHandle exposed to gears)
-        let db: Arc<DBProvider<DbError>> = Arc::new(ctx.db_required()?);
+        let db = Arc::new(DbProvider::from(ctx.db_required()?));
 
         // Create event publisher adapter that bridges domain events to SSE
         let publisher: Arc<dyn EventPublisher<UserDomainEvent>> =

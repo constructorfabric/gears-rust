@@ -13,8 +13,8 @@ use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 use sea_orm_migration::prelude as mig;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::secure::{Db, SecureEntityExt, secure_insert};
-use toolkit_db::{ConnectOpts, DbError, connect_db};
+use toolkit_db::secure::{Db, SecureEntityExt, TxConfig, secure_insert};
+use toolkit_db::{AsyncDBProvider, ConnectOpts, DBProvider, DbError, connect_db};
 use toolkit_security::access_scope::{ScopeConstraint, ScopeFilter};
 use toolkit_security::{AccessScope, pep_properties};
 use uuid::Uuid;
@@ -103,6 +103,99 @@ async fn setup(db: Db) -> Db {
         .await
         .expect("migrate");
     db
+}
+
+fn test_row(tenant_id: Uuid, value: &str) -> ent::ActiveModel {
+    ent::ActiveModel {
+        tenant_id: Set(tenant_id),
+        resource_id: Set(Uuid::new_v4()),
+        val: Set(value.to_owned()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn async_provider_commits_and_rolls_back_on_the_legacy_pool() {
+    let db = connect_db(
+        "sqlite::memory:",
+        ConnectOpts {
+            max_conns: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let legacy = DBProvider::<DbError>::new(setup(db).await);
+    let provider: AsyncDBProvider<DbError> = legacy.clone().into();
+    let tenant = Uuid::new_v4();
+    let scope = AccessScope::for_tenants(vec![tenant]);
+
+    provider
+        .transaction(async |tx| {
+            secure_insert::<ent::Entity>(test_row(tenant, "committed"), &scope, tx).await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let failed: Result<(), DbError> = provider
+        .transaction_with_config(TxConfig::serializable(), async |tx| {
+            secure_insert::<ent::Entity>(test_row(tenant, "rolled back"), &scope, tx).await?;
+            Err(DbError::InvalidConfig("abort".into()))
+        })
+        .await;
+    assert!(matches!(failed, Err(DbError::InvalidConfig(_))));
+
+    let rows = ent::Entity::find()
+        .secure()
+        .scope_with(&scope)
+        .all(&legacy.conn().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].val, "committed");
+}
+
+#[tokio::test]
+async fn async_provider_rolls_back_busy_attempt_before_replay() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let db = connect_db(
+        "sqlite::memory:",
+        ConnectOpts {
+            max_conns: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let provider = AsyncDBProvider::<DbError>::new(setup(db).await);
+    let tenant = Uuid::new_v4();
+    let scope = AccessScope::for_tenants(vec![tenant]);
+    let attempts = AtomicU32::new(0);
+
+    provider
+        .transaction_with_retry(TxConfig::default(), async |tx| {
+            let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            secure_insert::<ent::Entity>(test_row(tenant, &n.to_string()), &scope, tx).await?;
+            if n == 1 {
+                return Err(DbError::Sea(DbErr::Custom(
+                    "(code: 5) database is locked".into(),
+                )));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    let rows = ent::Entity::find()
+        .secure()
+        .scope_with(&scope)
+        .all(&provider.conn().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].val, "2");
 }
 
 #[tokio::test]
@@ -263,6 +356,10 @@ async fn sqlite_task_local_guard_prevents_conn_in_tx() {
 
     let (_, result): (_, anyhow::Result<()>) = db
         .transaction(move |_tx| {
+            assert!(matches!(
+                db_for_tx.conn(),
+                Err(DbError::ConnRequestedInsideTx)
+            ));
             Box::pin(async move {
                 // Attempt to get a non-transactional connection - this MUST fail
                 let err = db_for_tx

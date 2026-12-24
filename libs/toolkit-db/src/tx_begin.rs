@@ -282,6 +282,65 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn async_provider_honors_immediate_params_for_writers_only() {
+        use crate::secure::TxConfig;
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::Duration;
+        use tokio::time::timeout;
+
+        let dir = tempfile::tempdir().unwrap();
+        let [holder, by_params] = open_both_ways(&dir.path().join("db.sqlite3"), "immediate").await;
+        let provider = crate::AsyncDBProvider::<crate::DbError>::new(by_params);
+        holder
+            .sea_internal()
+            .execute_unprepared("CREATE TABLE t (x INTEGER)")
+            .await
+            .unwrap();
+        let held = holder.begin_tx().await.unwrap();
+        held.execute_unprepared("INSERT INTO t VALUES (1)")
+            .await
+            .unwrap();
+
+        let reader = provider.transaction_with_config(TxConfig::read_only(), async |tx| {
+            tx.tx
+                .query_one_raw(sea_orm::Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT count(*) FROM t",
+                ))
+                .await?;
+            Ok(())
+        });
+        timeout(Duration::from_secs(2), reader)
+            .await
+            .expect("read-only transaction queued behind writer")
+            .unwrap();
+
+        // Poll the same writer before and after releasing the lock. Even a failed
+        // attempt must wait at BEGIN, before entering the body.
+        let attempts = AtomicU32::new(0);
+        let writer = provider.transaction_with_retry(TxConfig::serializable(), async |tx| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            tx.tx.execute_unprepared("INSERT INTO t VALUES (2)").await?;
+            Ok(())
+        });
+        tokio::pin!(writer);
+        let waiting = timeout(Duration::from_millis(200), &mut writer).await;
+        let early_attempts = attempts.load(Ordering::SeqCst);
+        held.commit().await.unwrap();
+        assert!(
+            waiting.is_err(),
+            "writer finished before lock release: {waiting:?}"
+        );
+        assert_eq!(early_attempts, 0);
+        timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("writer stayed blocked after lock release")
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
     /// A DSN's `transaction_mode` is strict, as a gear's `params` is: a typo fails the connect
     /// instead of leaving the database's writers deferred.
     #[cfg(feature = "sqlite")]

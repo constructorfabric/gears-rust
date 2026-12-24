@@ -127,7 +127,7 @@ pub use sqlite::sqlite_file_dsn;
 pub use secure::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
 
 // Re-export service-friendly provider
-pub use db_provider::DBProvider;
+pub use db_provider::{AsyncDBProvider, DBProvider, HasRetrySource, RetrySource};
 
 /// Connect and return a secure `Db` (no `DbHandle` exposure).
 ///
