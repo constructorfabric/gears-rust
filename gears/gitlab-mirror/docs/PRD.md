@@ -323,11 +323,11 @@ For each issue in scope the system **MUST** store its details, labels, milestone
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-fr-mr-refinement`
 
-For each merge request in scope the system **MUST** store its details, state, reviewers, approvals, discussions with their position in the code, commits, changed files, pipelines and merge status, and, when the scope asks for them, emoji reactions and activity events. When GitLab has not finished computing the merge status, the system **MUST** ask again later instead of storing a wrong value.
+For each merge request in scope the system **MUST** store its details, state, reviewers, approvals, discussions with their position in the code, commits, changed files, pipelines and merge status, and, when the scope asks for them, emoji reactions and activity events. Each commit of a merge request **MUST** have its message, author, committer and dates, also when it is not on the default branch. When GitLab has not finished computing the merge status, the system **MUST** ask again later instead of storing a wrong value.
 
-Data that the server's plan does not offer **MUST** be skipped and recorded in the session, and **MUST NOT** fail the sync.
+Data that the server's plan or edition does not offer **MUST** be skipped and recorded in the session, and **MUST NOT** fail the sync.
 
-- **Rationale**: Review and CI analysis need all of these together. Some approval data exists only on paid plans.
+- **Rationale**: Review and CI analysis need all of these together. Some approval data exists only on paid plans, and the Community Edition (CE) does not know how many approvals are required or left.
 - **Actors**: `cpt-cf-gitlab-mirror-actor-gitlab-rest`, `cpt-cf-gitlab-mirror-actor-gitlab-graphql`
 
 #### Commit and CI Refinement
@@ -526,7 +526,7 @@ Where the mirror cannot answer as GitLab does, it **MUST** say so instead of giv
 
 - A filter that GitLab offers and the mirror does not support **MUST** be refused with `400` and the name of the filter. Ignoring it would return more items than the caller asked for.
 - The caller has no GitLab account in the mirror. Values such as `scope=created_by_me` **MUST** be refused with `400`, and a cross-project list without `scope` **MUST** return all items the caller is allowed to read.
-- A field that the mirror cannot fill **MUST** be left out, never filled with a guess, and **MUST** be named in the API documentation. One is known today: `position.line_range`, the first and last line of a comment on several lines.
+- A field that the mirror cannot fill **MUST** be left out, never filled with a guess, and **MUST** be named in the API documentation. Three cases are known today: `position.line_range`, the first and last line of a comment on several lines; the parents and trailers of a merge request's commit that is not on the default branch; and the fields of a project that are not stored (`cpt-cf-gitlab-mirror-nfr-security`).
 
 - **Rationale**: Existing GitLab tools can use the mirror without new code, and nobody has to learn another API.
 - **Actors**: `cpt-cf-gitlab-mirror-actor-downstream-client`, `cpt-cf-gitlab-mirror-actor-api-consumer`
@@ -785,7 +785,11 @@ Automated tests **MUST** cover the library, and a CI job **MUST** fail when cove
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-nfr-security`
 
-GitLab tokens **MUST** be kept in the platform's credential store. The gear **MUST NOT** write a token to logs, files, database records, telemetry, API answers or error messages, and **MUST NOT** have a credential storage of its own. The file that a CLI user names with `--token-file` is only read. Confidential issues, internal notes and raw responses **MUST NOT** cross tenant borders.
+GitLab tokens **MUST** be kept in the platform's credential store. The gear **MUST NOT** write a token to logs, files, database records, telemetry, API answers or error messages, and **MUST NOT** have a credential storage of its own. The file that a CLI user names with `--token-file` is only read.
+
+A secret that GitLab itself puts in an answer **MUST NOT** be stored or returned, raw responses included. With a maintainer's token, for example, a project comes with `runners_token`, which registers CI runners. Of a project, the gear **MUST** store only the fields on a fixed list.
+
+Confidential issues, internal notes and raw responses **MUST NOT** cross tenant borders.
 
 - **Threshold**: Zero tokens in any output, and zero items of another tenant in any answer, in the automated security tests
 - **Rationale**: One leaked token opens every project its owner can read.
@@ -808,12 +812,12 @@ Projects that sync at the same time **MUST** each get a fair share, so that a la
 The mirror holds personal data: names, accounts and the email addresses in commits.
 
 - **Deletion**: mirrored data **MUST** be deletable per project, per connection and per tenant, raw responses included.
-- **Erasure of a person**: it **MUST** be possible to remove one person's account, name and email from all stored data, commits and raw responses included, without deleting the items themselves. A later sync **MUST NOT** bring them back. Inside texts this covers the account written as `@account` or as a profile link, the email address, and the full name when it has two or more words. Other spellings and nicknames in texts are not covered.
+- **Erasure of a person**: it **MUST** be possible to remove one person's account, name and email from all stored data, commits and raw responses included, without deleting the items themselves. The erasure **MUST** cover every connection of the tenant to the same GitLab server. A later sync **MUST NOT** bring the person back, also through a new connection or after the tenant's mirrored data was deleted. For this the gear **MUST** keep a list of erased people that holds no readable name, account or email. Inside texts this covers the account written as `@account` or as a profile link, the email address, and the full name when it has two or more words. Other spellings and nicknames in texts are not covered.
 - **Retention**: raw responses **MUST** have a configurable maximum age.
 - **Audit**: syncs, reads, deletions and erasures **MUST** be traceable to a caller.
 - **No sharing**: the gear **MUST NOT** send mirrored content to third parties.
 
-- **Threshold**: After an erasure, no search of the database or the raw responses finds the person's GitLab id, email or full name, or `@account` and profile links in texts
+- **Threshold**: After an erasure and one more sync through each of two connections to the same server, no search of the database or the raw responses finds the person's GitLab id, email or full name, or `@account` and profile links in texts
 - **Rationale**: Deployments have legal duties for this data and need the means to meet them.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation
 
@@ -889,7 +893,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 
 - **Direction**: required from GitLab
 - **Protocol/Format**: HTTPS, JSON, `/api/v4`; token in the `PRIVATE-TOKEN` header; page numbers and, where GitLab offers it, keyset paging; `ETag`; `RateLimit-*` and `Retry-After` headers
-- **Compatibility**: GitLab 18.4 and newer. New fields in answers are ignored
+- **Compatibility**: GitLab 18.4 and newer, Community Edition (CE) and Enterprise Edition (EE). New fields in answers are ignored
 
 #### GitLab GraphQL API Contract
 
@@ -897,7 +901,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 
 - **Direction**: required from GitLab
 - **Protocol/Format**: HTTPS, JSON, `/api/graphql`; cursor paging; a limit on the complexity of each query (250 by default for a signed-in user)
-- **Compatibility**: GitLab 18.4 and newer. GitLab marks two lists as experimental: a project's commits and its work items (used for reactions on issues). The gear **MUST** keep working through REST when one is missing or changed. Commit authors then have a name and email only, and reactions cost one request per issue
+- **Compatibility**: GitLab 18.4 and newer, CE and EE. A field that exists only in EE **MUST NOT** be asked for on CE, because GitLab refuses the whole query then. GitLab marks two lists as experimental: a project's commits and its work items (used for reactions on issues). The gear **MUST** keep working through REST when one is missing or changed. Commit authors then have a name and email only, and reactions cost one request per issue
 
 #### Mirror API Contract
 
@@ -992,6 +996,8 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 - [ ] A project that takes the old path of a moved project does not mix with it
 - [ ] A sync with a date limit followed by a full one leaves the same data as a full one alone
 - [ ] The gear writes no token to any log, file, database record, telemetry or error message
+- [ ] After a sync with a maintainer's token, the project's `runners_token` is in no table, raw response or API answer
+- [ ] A sync works against GitLab CE and against GitLab EE, and on CE only the numbers of required and remaining approvals are missing from a merge request
 - [ ] The library has at least 85% line coverage, enforced in CI
 
 ## 10. Dependencies

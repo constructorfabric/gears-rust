@@ -63,7 +63,7 @@ The numbers in this document were measured without a token on the public project
 |---|---|
 | `cpt-cf-gitlab-mirror-fr-connection` | `glm_connections`; every table has `connection_id` in its key |
 | `cpt-cf-gitlab-mirror-fr-allowed-servers` | `allowed_servers` in the configuration, host and port, checked when a connection is saved and again before each sync; see [Security](#security) |
-| `cpt-cf-gitlab-mirror-fr-session-init` | A check before Discovery reads the token's scopes and user and the server's version; `glm_active_syncs` holds the settings a second request is compared with |
+| `cpt-cf-gitlab-mirror-fr-session-init` | A check before Discovery reads the token's scopes and user and the server's version and edition; `glm_active_syncs` holds the settings a second request is compared with |
 | `cpt-cf-gitlab-mirror-fr-session-resume` | `glm_project_sync_status` stays `in_progress` until a run completes; resume queues those projects again |
 | `cpt-cf-gitlab-mirror-fr-sync-deadline` | `sync_deadline_minutes` cancels the run in order |
 | `cpt-cf-gitlab-mirror-fr-idempotent` | Every write is an upsert on tenant, connection and GitLab id |
@@ -115,7 +115,7 @@ The numbers in this document were measured without a token on the public project
 | `cpt-cf-gitlab-mirror-nfr-rate-compliance` | `RateController` | A request starts only when its budget allows it; 10% of each limit is kept free | Sync against a fake server that counts `429` answers |
 | `cpt-cf-gitlab-mirror-nfr-memory-efficiency` | `GitlabClient`, queue | Page-by-page writes; 64 MiB cap per response, and 128 MiB for all responses being read at one time; bounded queue | Memory measured on a generated project of 150,000 items |
 | `cpt-cf-gitlab-mirror-nfr-code-coverage` | CI | A coverage job with `--fail-under-lines 85`, copied from GitHub Mirror | The CI job itself |
-| `cpt-cf-gitlab-mirror-nfr-security` | Connections, `ContentFilter`, storage | Tokens only in the credential store; nothing shared between tenants | Tests that search all output for a known token, and tests with two tenants |
+| `cpt-cf-gitlab-mirror-nfr-security` | Connections, `ContentFilter`, storage | Tokens only in the credential store; only listed fields of a project are stored; nothing shared between tenants | Tests that search all output for a known token and a known `runners_token`, and tests with two tenants |
 | `cpt-cf-gitlab-mirror-nfr-parallel-sync` | `SyncPoolRunner` | One queue per tenant, served in turn | Timed run of 10 projects against a fake server, with `max_concurrent_syncs` set to 10 |
 | `cpt-cf-gitlab-mirror-nfr-data-governance` | `ContentFilter`, `Service` | See [Deletion, Retention and Audit](#deletion-retention-and-audit) and [3.8.7](#387-erasing-a-person) | Test that searches the database and raw responses after an erasure |
 
@@ -310,6 +310,15 @@ Decides when a request may start. One controller exists for each pair of server 
 
 Every GitLab answer passes through it before anything is stored. It removes confidential issues and internal notes when the connection does not include them, and removes erased people. It has no access to the database other than the list of erased people.
 
+Of a project it keeps only the fields on a fixed list. With a maintainer's token, `GET /projects/:id` also returns `runners_token`, a secret that registers CI runners, and everybody who can read the project in the mirror would see it. These fields are kept:
+
+- **Names and addresses**: `id`, `name`, `name_with_namespace`, `path`, `path_with_namespace`, `namespace`, `web_url`, `http_url_to_repo`, `ssh_url_to_repo`, `readme_url`, `avatar_url`
+- **Description**: `description`, `topics`, `tag_list`, `visibility`, `default_branch`, `archived`, `empty_repo`
+- **Times and counts**: `created_at`, `updated_at`, `last_activity_at`, `star_count`, `forks_count`
+- **Features**: `issues_enabled`, `merge_requests_enabled`, `jobs_enabled`, `wiki_enabled`, `snippets_enabled`, `merge_method`, `squash_option`
+
+Every other field is dropped before the raw response and the row are written, also a field that a later GitLab version adds. Examples are `runners_token`, `import_url`, the CI/CD settings, and `permissions`, which holds the rights of the token's owner and not of the caller.
+
 #### ResponseStore
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-component-response-store`
@@ -336,11 +345,13 @@ Where each family gets its data:
 
 | Endpoints | Source |
 |---|---|
-| Projects, issues, commits, branches, tags, releases, milestones, labels, pipelines, jobs, deployments | The REST object, stored in `data_json` and served as it is |
+| Projects | The REST object with only the fields that `ContentFilter` keeps, stored in `data_json` |
+| Issues, commits, branches, tags, releases, milestones, labels, pipelines, jobs, deployments | The REST object, stored in `data_json` and served as it is |
 | Merge requests | The REST list object; `diff_refs`, `head_pipeline`, `changes_count` and `detailed_merge_status` come from the batch, because the list is older than the details |
 | `/notes`, `/discussions` | The batch, rebuilt as below |
-| `/approvals` | The batch: `approved`, `approvals_required`, `approvals_left`, `approved_by` |
-| `/merge_requests/:iid/commits`, `/merge_requests/:iid/pipelines` | The batch gives the list; commits and pipelines are taken from their own tables when they are there |
+| `/approvals` | The batch: `approved`, `approved_by`, and on EE `approvals_required` and `approvals_left`. On CE these two are left out, as CE itself does |
+| `/merge_requests/:iid/commits` | The batch, stored in `glm_merge_request_commits` and rebuilt as below. `glm_commits` is not enough, because it holds only the default branch |
+| `/merge_requests/:iid/pipelines` | The batch gives the list; pipelines are taken from their own table when they are there |
 | `/diffs`, `/diff`, `/statuses`, `/comments`, `/award_emoji`, `/resource_*_events` | The REST object of the same endpoint |
 
 The full table, field by field, is written together with these routes ([gears-rust#6765](https://github.com/constructorfabric/gears-rust/issues/6765)). Tests compare every route with recorded answers of GitLab 18.4 and of the current version, and a field that is missing fails the test unless the table names it as a gap.
@@ -355,7 +366,19 @@ Fields of comments that GraphQL does not return are rebuilt from what it does re
 | `individual_note` | `true` when the discussion's `replyId` contains `IndividualNoteDiscussion` |
 | `noteable_type`, `noteable_id`, `noteable_iid` | The item the batch was read for |
 
-**Known gap**: GraphQL does not return `position.line_range`, the start and end of a comment on several lines. The mirror leaves this field out; `new_line` and `old_line` are present.
+The fields of a merge request's commit come from the batch too. What GraphQL names differently or does not return is rebuilt:
+
+| REST field of a commit | Where it comes from |
+|---|---|
+| `id`, `short_id` | `sha`, and its first 8 characters |
+| `title` | The first line of `message`. The GraphQL field `title` is not used, because GitLab cuts long titles there |
+| `created_at` | The same as `committed_date` |
+| `web_url` | The project's `web_url` with `/-/commit/` and the `sha` |
+
+**Known gaps**: the mirror leaves these fields out, because GraphQL does not return them:
+
+- `position.line_range`, the start and end of a comment on several lines; `new_line` and `old_line` are present
+- `parent_ids`, `trailers` and `extended_trailers` of a merge request's commit, unless the commit is also in `glm_commits`
 
 #### Gear API
 
@@ -369,11 +392,11 @@ Fields of comments that GraphQL does not return are rebuilt from what it does re
 | `GET`, `PATCH`, `DELETE /connections/{connection}` | Read, change or delete one, with all its data; deleting answers `409` while one of its syncs is queued or running |
 | `POST /connections/{connection}/projects/{id}/sync` | Queue a sync; `202` with the session id. The same request again joins the running sync; one with other settings gets `409` |
 | `DELETE /connections/{connection}/projects/{id}` | Delete everything stored for a project; `409` while a sync of it is queued or running |
-| `DELETE /data` | Delete everything the caller's tenant has in the gear |
+| `DELETE /data` | Delete everything the caller's tenant has in the gear, except the list of erased people |
 | `POST /sync/resume` | Queue every project that is still `in_progress` |
 | `GET /sync-status` | Per project: last run, result, time |
 | `GET /sessions`, `GET /sessions/{id}` | Sessions with progress, summary and telemetry totals |
-| `POST /people/erase` | Erase one person by GitLab account or email |
+| `POST /people/erase` | Erase one person by GitLab account or user id, in all connections to the same server |
 
 #### SDK
 
@@ -386,7 +409,7 @@ First version: `list_connections`, `list_projects`, `sync_project`, `sync_status
 
 | Dependency | Interface Used | Purpose |
 |---|---|---|
-| credstore | `credstore-sdk` | Reads the token of a connection as the caller |
+| credstore | `credstore-sdk` | Reads the token of a connection, and the key for the list of erased people, as the caller |
 | authn-resolver, authz-resolver, tenant-resolver | SDK clients | Who calls, what they may do, which tenants they see |
 | toolkit-db | Secure ORM, advisory locks, migrations | Storage |
 | toolkit | `OperationBuilder`, canonical errors, `ClientHub` | Routes, OpenAPI, errors, SDK |
@@ -495,7 +518,7 @@ All keys start with `tenant_id`. `connection_id` is a UUID of the gear; all othe
 |---|---|
 | `tenant_id`, `id` | Primary key |
 | `name` | Unique inside the tenant; part of the URL |
-| `server_url` | Base URL; cannot change once a project was synced |
+| `server_url` | Base URL, stored in one form: host in lower case, no port 443, no `/` at the end; cannot change once a project was synced |
 | `credential_key` | Name of the secret in the credential store |
 | `include_confidential` | `false` by default |
 | `version` | Raised by every change that removes data; see [3.8.6](#386-confidential-data) |
@@ -510,7 +533,7 @@ All keys start with `tenant_id`. `connection_id` is a UUID of the gear; all othe
 | `tenant_id`, `connection_id`, `project_id` | Primary key |
 | `path_with_namespace` | Current full path; unique inside the connection; empty when another project took it and GitLab no longer shows this one |
 | `namespace_id`, `namespace_path` | For lists by group |
-| `visibility`, `default_branch`, `data_json` | From GitLab; `data_json` holds the REST object |
+| `visibility`, `default_branch`, `data_json` | From GitLab; `data_json` holds the REST object with only the fields that `ContentFilter` keeps |
 
 #### Table: glm_issues and glm_merge_requests
 
@@ -587,13 +610,17 @@ With `response_dir` set, the responses are files in `<response_dir>/<tenant_id>/
 
 | Column | Description |
 |---|---|
-| `tenant_id`, `kind`, `connection_id`, `value_hash` | Primary key; `kind` is `user_id`, `account`, `email` or `name`. `connection_id` is set for `user_id` and `account`, because user 5 on another server is another person |
+| `tenant_id`, `kind`, `server_url`, `value_hash` | Primary key; `kind` is `user_id`, `account`, `email` or `name`. `server_url` is set for `user_id` and `account`, because user 5 on another server is another person. It is an empty text for `email` and `name`, which count on every server. `value_hash` is a keyed hash (HMAC-SHA-256) |
 | `word_count` | For `name`: how many words it has |
 | `erased_at` | When |
+
+Rows have no `connection_id`, and deleting a project, a connection or all data of the tenant leaves them in place; see [3.8.7](#387-erasing-a-person).
 
 #### Other Mirrored Tables
 
 `glm_discussions`, `glm_approvals`, `glm_merge_request_commits`, `glm_merge_request_files`, `glm_reactions`, `glm_activity_events`, `glm_commits`, `glm_commit_files`, `glm_commit_statuses`, `glm_branches`, `glm_tags`, `glm_releases`, `glm_labels`, `glm_milestones`, `glm_pipelines`, `glm_jobs`, `glm_deployments`, `glm_contributors`. Each has `tenant_id`, `connection_id` and `project_id` in its key and an `extracted_at` time. Tables of things that hang on an issue or a merge request have `item_type` and `item_iid`.
+
+`glm_merge_request_commits` holds each commit in full: `sha`, position in the list, message, name, email and date of the author and of the committer, and the author's account. A commit of an open merge request is not on the default branch yet, and after a squash it never gets there, so `glm_commits` may not have it.
 
 #### Migrations
 
@@ -636,7 +663,13 @@ query($path: ID!, $iids: [String!]) {
           }
         }
         approvedBy(first: 100) { pageInfo { hasNextPage endCursor } nodes { ...person } }
-        commits(first: 100) { pageInfo { hasNextPage endCursor } nodes { sha author { id username } } }
+        commits(first: 100) {
+          pageInfo { hasNextPage endCursor }
+          nodes {
+            sha message authorName authorEmail authoredDate committerName committerEmail committedDate
+            author { id username }
+          }
+        }
         pipelines(first: 20) { pageInfo { hasNextPage endCursor } nodes { id } }
         awardEmoji(first: 100) { pageInfo { hasNextPage endCursor } nodes { name user { id } } }
       }
@@ -652,9 +685,9 @@ Measured, unauthenticated:
 
 | Batch | Complexity (limit 200, or 250 with a token) | Time |
 |---|---|---|
-| The query above | 215, so it needs a token | not measured |
-| The query above with only `id` for `resolvedBy` and `approvedBy`, 20 merge requests | 195 | 11 s |
-| The same, 10 merge requests | 195 | 9 s |
+| The query above | 229, so it needs a token | not measured |
+| Its discussions only, 20 merge requests | 113 | 7 s |
+| Everything else in it, 20 merge requests | 131 | 2 s |
 | 50 merge requests with discussions only | 76 | 20 s |
 | 50 issues with discussions and reactions | 148 | 14 s |
 
@@ -672,6 +705,7 @@ Rules:
 7. **Right project**: GraphQL finds the project by its path, so the answer's project `id` is compared with the stored one. If it differs, the project has moved: the answer is dropped and Discovery runs again.
 8. **Diffs**: changed files are read through REST, `/merge_requests/:iid/diffs`, 100 files per page until there is no next page, and only when `diffHeadSha` differs from the stored one.
 9. **Reactions**: GraphQL gives the emoji and the user of a reaction but not its `id`, which the mirror has to serve. So the batch is compared with the stored reactions, and only an item where they differ is read through REST, `/award_emoji`. In the measured data 7 of 50 issues had reactions.
+10. **Edition**: `approvalsRequired` and `approvalsLeft` exist only in GitLab's Enterprise Edition (EE). On the Community Edition (CE) GitLab would refuse the whole query for them, and the comments and commits would be lost too. `GET /metadata` at the start of each sync returns `enterprise`. Only when it is `true` does the query contain these two fields; otherwise it is written without them, and the summary names them as not available. An `@include` directive does not help, because GraphQL checks every field before it looks at directives. All other fields of the batches are in CE's source of 18.4.
 
 State, label and milestone events are read through REST, only when the `activity` scope asks for them.
 
@@ -827,16 +861,32 @@ The change is reported as done after the old folder is deleted.
 
 #### 3.8.7 Erasing a Person
 
-`POST /people/erase` takes a connection and a GitLab account or user id, and optionally an email and a full name. The gear adds the names and emails that it has stored for that account.
+`POST /people/erase` takes a connection and a GitLab account or user id, and optionally an email and a full name. The connection only tells which server is meant: the person is erased in every connection of the tenant with the same `server_url`. The gear adds the names and emails that it has stored for that account in any of them.
+
+**Example.** The connections `work` and `research` both lead to `https://gitlab.com`, and user 5 wrote a comment in each. An erasure through `work` stores one row for user 5 on `https://gitlab.com`:
+
+| `glm_notes.id` | Connection | Server | `author_id` before | `author_id` after |
+|---|---|---|---|---|
+| 901 | `work` | `https://gitlab.com` | 5 | placeholder |
+| 902 | `research` | `https://gitlab.com` | 5 | placeholder |
+| 903 | `lab` | `https://gitlab.example.com` | 5 | 5, another person |
+
+The steps:
 
 1. In the same transaction it stores the hashes in `glm_erased_people` and raises `version` of every connection of the tenant, so that running syncs stop as in [3.8.6](#386-confidential-data).
 2. In fields, such as the author of a comment or a commit, the person is replaced with a fixed placeholder.
-3. In texts, `@account`, profile links, the email and the full name are replaced.
+3. In texts, `@account`, profile links, the email and the full name are replaced. The user id and the account are looked for in the connections to that server, the email and the full name in all connections of the tenant.
 4. All raw responses of the tenant are deleted. They are read again when needed.
 
 `ContentFilter` does steps 2 and 3 with every later answer. A hash cannot be searched for in a text, so it works the other way round: it takes each `@word`, each link to a profile, each email address and each group of words as long as an erased name, writes it in lower case with single spaces, hashes it and looks it up. For "Alice Example reviewed this" and an erased name of two words it looks up "alice example", "example reviewed" and "reviewed this".
 
 A name of one word is replaced only in fields, never in texts, because it could be an ordinary word. The table holds no readable name or email.
+
+**The key of the hash.** User ids are small numbers, so with a plain hash anybody who can read the table could try them all and find user 5. The hash therefore needs a secret key, which is kept in the credential store under the name in `erasure_key`. Without the key, `POST /people/erase` is refused, and a sync of a tenant that has erased people does not start. The key must not change while the list has rows.
+
+**The list stays when data is deleted.** `DELETE /data` and the deletion of a project or a connection do not touch `glm_erased_people`. Otherwise the next sync would read the person's comments again and store the name. A connection that is added later finds the list too, because the rows name the server and not the connection.
+
+**Limit**: a server that is reached under two host names counts as two servers. The person has to be erased once for each name.
 
 #### 3.8.8 Scheduling, Deadline and Liveness
 
@@ -906,7 +956,7 @@ Estimated requests for a project with 10,000 issues (1,500 open), 5,000 merge re
 
 ### Deletion, Retention and Audit
 
-- **Deletion**: a project or a connection as in [3.8.8](#388-scheduling-deadline-and-liveness). `DELETE /data` removes a whole tenant: it raises the version of all its connections, which stops running syncs, then deletes all rows and files of the tenant.
+- **Deletion**: a project or a connection as in [3.8.8](#388-scheduling-deadline-and-liveness). `DELETE /data` removes a whole tenant: it raises the version of all its connections, which stops running syncs, then deletes all rows and files of the tenant except `glm_erased_people`, see [3.8.7](#387-erasing-a-person).
 - **Retention**: at the start of each sync, raw responses of the tenant older than `response_max_age_days` are deleted, in the database and in files.
 - **Audit**: every sync, read, deletion, erasure and change of a connection writes one log event with the target `gitlab_mirror::audit`: caller, tenant, connection, project, action and result, without content. A sync is also traceable through its session, which holds the caller. The log pipeline of the deployment keeps these events.
 
@@ -935,10 +985,12 @@ The CLI starts the gear in its own process and calls the same `Service` as the R
 | `sync_deadline_minutes` | 360 |
 | `response_compression` | `gzip` |
 | `response_dir`, `response_max_age_days`, `telemetry_dir` | none |
+| `erasure_key`: name of the secret for the list of erased people, see [3.8.7](#387-erasing-a-person) | none |
 
 ### Points to Check During Implementation
 
 - Batch time with a token, and on a self-hosted server
+- The batches on a CE server; the fields were checked in GitLab's source, not on a running server
 - That deleting a comment and adding a reaction leave `updated_at` unchanged; both are read from GitLab's source, not measured
 - The first version in which GitLab's REST list of branches can be sorted by date; 18.4 sorts by name only
 
