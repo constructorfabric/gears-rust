@@ -5,7 +5,7 @@ use crate::{
         pricing_read::PricingReadProvider,
         rest::authoring::support::{self, DoorError},
     },
-    authz::{actions, resource_types},
+    authz::actions,
     domain::commercial_terms::{
         validate_activation_window, validate_hold_time, validate_stored_terms,
     },
@@ -232,7 +232,7 @@ impl CommercialTermsService {
                 r.related_scope.clone()
             } else {
                 reader
-                    .scope(ctx, tenant, &resource_types::PRICE, binding.price.price_id)
+                    .price_scope(ctx, tenant, binding.price.price_id)
                     .await?
             };
             let row = price_repo::find(&conn, &scope, tenant, binding.price.price_id)

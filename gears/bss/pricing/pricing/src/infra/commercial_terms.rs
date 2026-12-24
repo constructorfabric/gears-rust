@@ -82,23 +82,21 @@ impl CommercialTermsService {
     /// tenant asks `create` there (D-523, D-506). A platform service subject of another tenant
     /// asks `service_create`, decided with `tenant` as the context tenant, `RootOnly`, `tenant`
     /// the single target ([`authz::service_access_scope`]); the scope must hold `tenant`. Any
-    /// other caller of another tenant keeps the `create` gate, which refuses it. The flag is true
-    /// on the service path.
+    /// other caller of another tenant keeps the `create` gate, which refuses it.
     pub(crate) async fn create_scope(
         &self,
         ctx: &SecurityContext,
         tenant: Uuid,
-    ) -> Result<(AccessScope, bool), CanonicalError> {
+    ) -> Result<AccessScope, CanonicalError> {
         if !authz::takes_service_read(ctx, tenant) {
-            let scope = self.scope(ctx, tenant, actions::CREATE, None).await?;
-            return Ok((scope, false));
+            return self.scope(ctx, tenant, actions::CREATE, None).await;
         }
         if !crate::api::rest::authoring::support::authenticated(ctx) {
             return Err(CanonicalError::unauthenticated()
                 .with_reason("AUTHENTICATION_REQUIRED")
                 .create());
         }
-        let scope = authz::service_access_scope(
+        authz::service_access_scope(
             &self.enforcer,
             ctx,
             &resource_types::ACCEPTANCE,
@@ -107,8 +105,7 @@ impl CommercialTermsService {
             None,
         )
         .await
-        .map_err(errors::authorization)?;
-        Ok((scope, true))
+        .map_err(errors::authorization)
     }
     /// The gate of a receipt read, `acceptance` and `check_fulfilment` (D-555). A caller of the
     /// catalog's tenant asks `read` there (D-523). A service principal of another tenant

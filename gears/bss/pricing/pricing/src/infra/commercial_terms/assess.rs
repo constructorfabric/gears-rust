@@ -22,7 +22,6 @@ use crate::{
         pricing_read::{PricingReadProvider, project_resolution},
         rest::authoring::support::{self, DoorError},
     },
-    authz::resource_types,
     domain::{
         RuleError,
         commercial_terms::{
@@ -104,21 +103,10 @@ impl CommercialTermsService {
         };
         let reader = PricingReadProvider::new(self.state.clone(), self.enforcer.clone());
         let revisions = distinct_ids(query.lines.iter().map(|l| l.plan_revision_id));
-        let scopes: BTreeMap<Uuid, AccessScope> = revisions
-            .iter()
-            .copied()
-            .zip(
-                reader
-                    .scopes(
-                        ctx,
-                        tenant,
-                        &resource_types::PLAN,
-                        &revisions,
-                        self.limits.pdp_batch_size,
-                    )
-                    .await?,
-            )
-            .collect();
+        let (grants, related_scope) = reader
+            .commercial_plan_scopes(ctx, tenant, &revisions, self.limits.pdp_batch_size)
+            .await?;
+        let scopes = revisions.iter().copied().zip(grants).collect();
         let observed_at = self.clock.now();
         let today = observed_at.date();
         let mut lines: Vec<Assessed<'_>> = query
@@ -176,15 +164,9 @@ impl CommercialTermsService {
                 .iter()
                 .flat_map(|a| a.bound.iter().map(|b| b.price.price_id)),
         );
-        self.authorize_price_ids(
-            ctx,
-            &reader,
-            tenant,
-            &prices,
-            crate::authz::takes_service_read(ctx, tenant),
-        )
-        .await
-        .map_err(read_failure)?;
+        self.authorize_price_ids(ctx, &reader, tenant, &prices, related_scope.as_ref())
+            .await
+            .map_err(read_failure)?;
         let wanted = distinct_ids(
             lines
                 .iter()

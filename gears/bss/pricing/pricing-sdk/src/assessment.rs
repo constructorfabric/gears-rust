@@ -279,10 +279,10 @@ impl HoldPolicy {
 
 /// Input of the hold-policy read.
 ///
-/// The policy is the deployment's, so the query only says in which catalog the read is
-/// authorized. `Default` names none: the caller's own tenant decides it. A catalog tenant other
-/// than the caller's is decided by the same gate in that tenant (D-569); a platform service
-/// subject homed elsewhere reads there the policy a sale of that seller follows (D-571).
+/// The deployment sets the policy. The catalog selects where the read is authorized.
+/// By default this is the caller's tenant. An ordinary caller needs `plan:read` in
+/// its own tenant and receives 403 for another catalog. Only a platform service
+/// subject with `plan:service_read` in the seller's tenant can read across tenants.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct HoldPolicyQuery {
@@ -305,12 +305,14 @@ impl HoldPolicyQuery {
 pub trait PricingAssessmentV1: Send + Sync {
     /// `SafeRead`: assess a basket without writing anything (D-568).
     ///
-    /// The caller needs `plan:read` on each named revision and `price:read` on each selected
-    /// binding's price in the seller's catalog, as `PricingReadV1::resolve` does, and Products'
-    /// SKU `read` in the catalog's tenant: the live SKUs are read from Products as the caller,
-    /// and Products judges that read. A refusal of any of them fails the whole call. A basket
-    /// over [`ASSESSMENT_LINES_MAX`] lines, a line over [`ASSESSMENT_SELECTIONS_MAX`] selections
-    /// or a repeated `line_key` is refused before any of them is asked.
+    /// In the caller's tenant, assessment requires `plan:read` on each revision,
+    /// `price:read` on each selected price and Products' SKU `read`. A platform service
+    /// subject from another tenant needs `plan:service_read` on each revision and
+    /// `sku:service_read` in Products at the seller. Its plan grant covers only the
+    /// bound prices selected by resolution. Any refusal fails the whole call.
+    ///
+    /// Before authorization, assessment rejects baskets over [`ASSESSMENT_LINES_MAX`] lines,
+    /// lines over [`ASSESSMENT_SELECTIONS_MAX`] selections and repeated `line_key` values.
     /// Text over [`ASSESSMENT_TEXT_MAX`] characters is refused with `ASSESSMENT_LINE_KEY_TOO_LONG`,
     /// `ASSESSMENT_REGION_TOO_LONG` or `ASSESSMENT_DIMENSION_TOO_LONG`. An activation outside
     /// the representable UTC range is refused with `START_AT_OUT_OF_RANGE`.
@@ -320,8 +322,9 @@ pub trait PricingAssessmentV1: Send + Sync {
         query: BasketAssessmentQuery,
     ) -> Result<BasketAssessment, toolkit_canonical_errors::CanonicalError>;
 
-    /// `SafeRead`: the configured seller hold policy (D-569). The caller needs the
-    /// collection-level `plan:read` in its own tenant. A different catalog tenant is refused.
+    /// `SafeRead`: the configured seller hold policy (D-569). The collection-level
+    /// gate requires `plan:read` in the caller's tenant or, for a platform service
+    /// subject reading another catalog, `plan:service_read` in that catalog's tenant.
     async fn hold_policy(
         &self,
         ctx: &toolkit_security::SecurityContext,

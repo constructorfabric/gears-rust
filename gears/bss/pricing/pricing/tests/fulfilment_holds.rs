@@ -1297,17 +1297,17 @@ fn decision(
         Some(authz_resolver_sdk::models::TenantMode::RootOnly),
     )
 }
-/// [`decision`] in full: the owner tenant and the receipt the request named, so a receipt
-/// decision that named no receipt, a scope over every receipt of the seller, would not pass.
+/// Include the owner and resource id so a collection grant cannot silently
+/// replace a decision on an individual receipt or plan revision.
 fn asked(
     resource: &str,
     action: &str,
     context_tenant: Option<Uuid>,
     owner: Uuid,
-    id: Uuid,
+    id: impl Into<Option<Uuid>>,
 ) -> service_grant_support::Asked {
     let (rt, action, context, mode) = decision(resource, action, context_tenant);
-    (rt, action, context, mode, Some(owner), Some(id))
+    (rt, action, context, mode, Some(owner), id.into())
 }
 
 /// Who Products saw on each SKU read since `from`: subject id, subject type and tenant.
@@ -1688,6 +1688,44 @@ fn on_create_grant(
     (sell, receipts, meter)
 }
 
+/// The receipt identifies the seller. Check the durable command and audit
+/// independently of the receipt payload to verify who acted for that seller.
+async fn assert_sale_attribution(
+    f: &AcceptanceFixture,
+    acceptance_id: Uuid,
+    principal: &toolkit_security::SecurityContext,
+) {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+    let db = Database::connect(&f.fixture.dsn).await.unwrap();
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT c.tenant_id, c.caller_tenant_id, c.caller_id, a.actor_ref
+         FROM pricing_commercial_command c
+         JOIN pricing_audit a ON a.subject_id = c.receipt_id AND a.tenant_id = c.tenant_id
+         WHERE c.operation = 'check' AND c.receipt_id = ?
+           AND a.subject_kind = 'acceptance' AND a.action = 'accept'",
+            [acceptance_id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let seller = f.ctx.subject_tenant_id();
+    assert_eq!(row.try_get::<Uuid>("", "tenant_id").unwrap(), seller);
+    assert_eq!(
+        row.try_get::<Uuid>("", "caller_tenant_id").unwrap(),
+        principal.subject_tenant_id()
+    );
+    assert_eq!(
+        row.try_get::<Uuid>("", "caller_id").unwrap(),
+        principal.subject_id()
+    );
+    assert_eq!(
+        row.try_get::<Uuid>("", "actor_ref").unwrap(),
+        principal.subject_id()
+    );
+}
+
 /// D-572: a service principal homed in another tenant (the platform root) accepts a sale in the
 /// seller's catalog on one `acceptance × service_create` decision in the seller's tenant, its
 /// plan read on `plan × service_read` there (D-571). It needs no price read: the bound prices are
@@ -1710,11 +1748,18 @@ async fn a_service_principal_of_another_tenant_accepts_in_the_catalog_tenant() {
         .await
         .unwrap();
     assert_eq!(a.query.tenant_axes.seller_tenant_id, seller);
+    assert_sale_attribution(&f, a.acceptance_id, &principal).await;
     assert_eq!(
-        grant.seen(),
+        grant.asked(),
         vec![
-            decision("acceptance", "service_create", Some(seller)),
-            decision("plan", "service_read", Some(seller)),
+            asked("acceptance", "service_create", Some(seller), seller, None),
+            asked(
+                "plan",
+                "service_read",
+                Some(seller),
+                seller,
+                f.query.plan_revision_id
+            ),
         ],
         "the command and its plan read are decided in the seller's tenant, and no price read"
     );
@@ -1740,6 +1785,33 @@ async fn a_service_principal_of_another_tenant_accepts_in_the_catalog_tenant() {
             .unwrap(),
         a
     );
+}
+
+/// A grant at the service home tenant does not authorize a SKU read at the seller.
+/// Products must refuse the sale before Pricing persists any acceptance state.
+#[tokio::test]
+async fn acceptance_requires_the_products_service_grant_at_the_seller() {
+    let f = fixture().await;
+    let seller = f.ctx.subject_tenant_id();
+    let principal = service_principal(Uuid::new_v4());
+    let grant = service_grant_support::ServiceGrant::only(
+        seller,
+        &["acceptance:service_create", "plan:service_read"],
+    );
+    let (sell, _, _) = on_create_grant(&f, grant);
+    f.catalog
+        .service_readers([(principal.subject_id(), principal.subject_tenant_id())]);
+    let before = f.counts().await;
+    let refused = sell
+        .check(&principal, f.query.clone(), f.meta.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        bss_pricing::infra::commercial_terms::errors::commercial_reason(&refused).as_deref(),
+        Some("SKU_SERVICE_READ_DENIED"),
+    );
+    assert_eq!(f.counts().await, before, "acceptances, commands and audits");
 }
 
 /// A read grant cannot admit a sale, and a create grant alone cannot authorize its plan.
@@ -1878,8 +1950,14 @@ async fn a_service_principal_of_another_tenant_assesses_and_reads_the_hold_polic
         f.query.resolved_bindings_digest
     );
     assert_eq!(
-        grant.seen(),
-        vec![decision("plan", "service_read", Some(seller))],
+        grant.asked(),
+        vec![asked(
+            "plan",
+            "service_read",
+            Some(seller),
+            seller,
+            f.query.plan_revision_id
+        )],
         "the plan read is decided in the seller's tenant, and no price read"
     );
     let seen = sku_readers_since(&f, from);
@@ -1900,10 +1978,16 @@ async fn a_service_principal_of_another_tenant_assesses_and_reads_the_hold_polic
             .get()
     );
     assert_eq!(
-        grant.seen(),
+        grant.asked(),
         vec![
-            decision("plan", "service_read", Some(seller)),
-            decision("plan", "service_read", Some(seller)),
+            asked(
+                "plan",
+                "service_read",
+                Some(seller),
+                seller,
+                f.query.plan_revision_id
+            ),
+            asked("plan", "service_read", Some(seller), seller, None),
         ]
     );
 }

@@ -36,6 +36,17 @@ use toolkit_db::secure::AccessScope;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
+/// Only a successful service plan gate can grant access to the prices selected
+/// by that plan. Keep construction private so a caller cannot opt out of price checks.
+#[derive(Clone)]
+pub(crate) struct BoundPriceScope(AccessScope);
+
+impl BoundPriceScope {
+    pub(crate) fn scope(&self) -> &AccessScope {
+        &self.0
+    }
+}
+
 /// Real pricing read provider; authorization is evaluated for every invocation.
 pub struct PricingReadProvider {
     state: Arc<AuthoringState>,
@@ -47,22 +58,35 @@ impl PricingReadProvider {
     pub fn new(state: Arc<AuthoringState>, enforcer: Arc<PolicyEnforcer>) -> Self {
         Self { state, enforcer }
     }
-    /// Commercial checks use the plan service gate for a foreign platform service
-    /// subject (D-571). Their price reads are governed by the commercial path,
-    /// independently of the read contract's price service gate (D-567).
-    pub(crate) async fn scope(
+    /// Keep the full plan scope for revision reads. Its resource id does not
+    /// apply to the prices that the authorized revision selects (D-571).
+    pub(crate) async fn commercial_plan_scope(
         &self,
         ctx: &SecurityContext,
         tenant: Uuid,
-        resource: &ResourceType,
+        id: Uuid,
+    ) -> Result<(AccessScope, Option<BoundPriceScope>), CanonicalError> {
+        authenticate(ctx)?;
+        let plan = &resource_types::PLAN;
+        if authz::takes_service_read(ctx, tenant) {
+            let scope = self.service_scope(ctx, tenant, plan, Some(id)).await?;
+            let related = BoundPriceScope(scope.tenant_only());
+            Ok((scope, Some(related)))
+        } else {
+            Ok((self.read_gate(ctx, tenant, plan, Some(id)).await?, None))
+        }
+    }
+
+    /// Fulfilment without a service receipt grant needs a direct price read.
+    pub(crate) async fn price_scope(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
         id: Uuid,
     ) -> Result<AccessScope, CanonicalError> {
         authenticate(ctx)?;
-        if resource.name() == resource_types::PLAN.name() && authz::takes_service_read(ctx, tenant)
-        {
-            return self.service_scope(ctx, tenant, resource, Some(id)).await;
-        }
-        self.read_gate(ctx, tenant, resource, Some(id)).await
+        self.read_gate(ctx, tenant, &resource_types::PRICE, Some(id))
+            .await
     }
     /// `resource × read` in the caller's own tenant, with the resource's id when the read names
     /// one. The explicit catalog tenant is a resource hint, never authority: the shared gate
@@ -107,43 +131,61 @@ impl PricingReadProvider {
             self.read_gate(ctx, tenant, resource, Some(id)).await
         }
     }
-    /// [`Self::scope`] for many resources of one type at once (D-568): one scope per id of `ids`,
-    /// in order, decided in the enforcer's batch call ([`authz::access_scopes`]). The first
-    /// refusal fails the whole call, as it does when each id is asked alone.
-    pub(crate) async fn scopes(
+    /// Authorize every revision before deriving access to its bound prices.
+    /// All revisions share the explicit seller filter and each grant must
+    /// contain that seller. An empty basket grants no related access.
+    pub(crate) async fn commercial_plan_scopes(
         &self,
         ctx: &SecurityContext,
         tenant: Uuid,
-        resource: &ResourceType,
         ids: &[Uuid],
         batch_size: std::num::NonZeroUsize,
-    ) -> Result<Vec<AccessScope>, CanonicalError> {
+    ) -> Result<(Vec<AccessScope>, Option<BoundPriceScope>), CanonicalError> {
         authenticate(ctx)?;
-        // Keep the assessment batch limit even for cross-tenant service reads.
-        let action = if resource.name() == resource_types::PLAN.name()
-            && authz::takes_service_read(ctx, tenant)
-        {
+        let service = authz::takes_service_read(ctx, tenant);
+        let action = if service {
             actions::SERVICE_READ
         } else {
             actions::READ
         };
-        authz::access_scopes(
+        let scopes = authz::access_scopes(
             &self.enforcer,
             ctx,
-            resource,
+            &resource_types::PLAN,
             action,
             OwnerTenant(tenant),
             ids,
             batch_size,
         )
         .await
-        .map_err(|e| {
-            if resource.name() == resource_types::PRICE.name() {
-                pricing_reads::price_denied(e)
-            } else {
-                pricing_reads::plan_denied(e)
-            }
-        })
+        .map_err(pricing_reads::plan_denied)?;
+        let related = scopes
+            .first()
+            .filter(|_| service)
+            .map(|scope| BoundPriceScope(scope.tenant_only()));
+        Ok((scopes, related))
+    }
+
+    /// Ordinary commercial reads require a separate decision for each price.
+    pub(crate) async fn price_scopes(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        ids: &[Uuid],
+        batch_size: std::num::NonZeroUsize,
+    ) -> Result<Vec<AccessScope>, CanonicalError> {
+        authenticate(ctx)?;
+        authz::access_scopes(
+            &self.enforcer,
+            ctx,
+            &resource_types::PRICE,
+            actions::READ,
+            OwnerTenant(tenant),
+            ids,
+            batch_size,
+        )
+        .await
+        .map_err(pricing_reads::price_denied)
     }
     /// The plan lists' gate (D-540, D-541): `plan:read` in the catalog's tenant with no resource
     /// id, the explicit tenant a hint the PDP constraints must contain. The scope it compiles
