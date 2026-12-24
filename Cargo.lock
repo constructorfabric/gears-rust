@@ -5622,6 +5622,7 @@ dependencies = [
 name = "cf-gears-toolkit-utils"
 version = "0.7.4"
 dependencies = [
+ "cf-gears-toolkit-data-classification",
  "humantime",
  "regex",
  "schemars 1.2.3",

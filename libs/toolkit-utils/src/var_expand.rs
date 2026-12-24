@@ -154,6 +154,22 @@ impl ExpandVars for secrecy::SecretString {
     }
 }
 
+#[cfg(feature = "data-classification")]
+impl ExpandVars for toolkit_data_classification::SecretString {
+    fn expand_vars(&mut self) -> Result<(), ExpandVarsError> {
+        *self = expand_env_vars(self.expose())?.into();
+        Ok(())
+    }
+}
+
+#[cfg(feature = "data-classification")]
+impl ExpandVars for toolkit_data_classification::PiiString {
+    fn expand_vars(&mut self) -> Result<(), ExpandVarsError> {
+        *self = expand_env_vars(self.expose())?.into();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +304,44 @@ mod tests {
                 assert_eq!(result, "${EXPAND_TEST_B}_val");
             },
         );
+    }
+
+    #[cfg(feature = "data-classification")]
+    #[test]
+    fn classified_texts_are_expanded_and_stay_hidden() {
+        use toolkit_data_classification::{PiiString, SecretString};
+
+        temp_env::with_vars(
+            [
+                ("EXPAND_CLASSIFIED_SECRET", Some("s3cr3t")),
+                ("EXPAND_CLASSIFIED_PII", Some("maria@example.com")),
+            ],
+            || {
+                let mut secret = Some(SecretString::from("${EXPAND_CLASSIFIED_SECRET}"));
+                let mut email = vec![PiiString::from("<${EXPAND_CLASSIFIED_PII}>")];
+                secret.expand_vars().unwrap();
+                email.expand_vars().unwrap();
+
+                assert_eq!(secret.as_ref().unwrap().expose(), "s3cr3t");
+                assert_eq!(email[0].expose(), "<maria@example.com>");
+                assert_eq!(
+                    format!("{secret:?} {email:?}"),
+                    "Some([REDACTED]) [[REDACTED]]"
+                );
+            },
+        );
+    }
+
+    #[cfg(feature = "data-classification")]
+    #[test]
+    fn a_missing_variable_leaves_a_classified_text_unchanged() {
+        use toolkit_data_classification::SecretString;
+
+        temp_env::with_vars([("EXPAND_CLASSIFIED_MISSING", None::<&str>)], || {
+            let mut secret = SecretString::from("${EXPAND_CLASSIFIED_MISSING}");
+            let error = secret.expand_vars().unwrap_err();
+            assert!(error.to_string().contains("EXPAND_CLASSIFIED_MISSING"));
+            assert_eq!(secret.expose(), "${EXPAND_CLASSIFIED_MISSING}");
+        });
     }
 }

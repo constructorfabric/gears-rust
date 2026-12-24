@@ -70,7 +70,7 @@ How a value that is not a text is protected:
 
 ## Decision Outcome
 
-* **D. A new type in `toolkit-data-classification`.** Everything about data classes is in one crate, and no existing code changes. `toolkit_utils::SecretString` stays as it is for backward compatibility and will be replaced in the other gears soon.
+* **D. A new type in `toolkit-data-classification`.** Everything about data classes is in one crate, and existing code continues to work without a change. `toolkit_utils::SecretString` stays as it is for backward compatibility and will be replaced in the other gears soon.
 * **`Serialize` writes `[REDACTED]`**, because a struct with such a field must be usable in a log and in an answer.
 * **`Exposed<T>`**, because GTS ignores `serialize_with` in derived types.
 * **`Secret<T>` and `Pii<T>`**, because a mark hides nothing by itself. `classify::secret` does not exist, and `classify::pii` is only for a field whose type cannot change.
@@ -81,6 +81,7 @@ How a value that is not a text is protected:
 * **A type with a JSON Schema, or one that is serialized, must use it.** With the two others it does not compile.
 * Existing code can keep `toolkit_utils::SecretString` until it is replaced.
 * Existing code can keep `secrecy::SecretString`. `From` converts between it and the new type.
+* **The new crate does not depend on `toolkit-utils`.** Both text types work in config fields with `#[expand_vars]`, because `toolkit-utils` implements its trait `ExpandVars` for them, as it does for `secrecy::SecretString` (feature `data-classification`, enabled by `toolkit`).
 
 ### Behavior
 
