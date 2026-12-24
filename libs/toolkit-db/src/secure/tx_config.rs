@@ -15,7 +15,7 @@
 //! # Example
 //!
 //! ```ignore
-//! use toolkit_db::secure::{Db, TxConfig, TxIsolationLevel};
+//! use toolkit_db::secure::{Db, TxConfig};
 //!
 //! // In a domain service:
 //! pub async fn transfer_funds(
@@ -24,12 +24,9 @@
 //!     to: Uuid,
 //!     amount: Decimal,
 //! ) -> anyhow::Result<()> {
-//!     let cfg = TxConfig {
-//!         isolation: Some(TxIsolationLevel::Serializable),
-//!         ..TxConfig::read_write()
-//!     };
+//!     let cfg = TxConfig::read_write().serializable();
 //!
-//!     db.transaction_with_config(cfg, async |tx| {
+//!     db.transaction(cfg, async |tx| {
 //!         accounts_repo.debit(from, amount, tx).await?;
 //!         accounts_repo.credit(to, amount, tx).await?;
 //!         Ok(())
@@ -107,17 +104,21 @@ pub struct RetryPolicy {
 /// Use this struct to specify transaction isolation level and access mode
 /// without importing `SeaORM` types.
 ///
-/// Use `transaction` to inherit the database defaults. When configuring a
-/// transaction, choose its access mode or isolation level explicitly.
+/// Start with [`TxConfig::read_only`] or [`TxConfig::read_write`].
+/// Isolation defaults to the database setting. Retries are opt-in.
 ///
 /// ```
-/// use toolkit_db::secure::{TxConfig, TxIsolationLevel};
+/// use toolkit_db::secure::TxConfig;
 ///
-/// let write = TxConfig::read_write().with_retry();
-/// let snapshot = TxConfig {
-///     isolation: Some(TxIsolationLevel::RepeatableRead),
-///     ..TxConfig::read_only()
-/// };
+/// let write = TxConfig::read_write().serializable().with_retry();
+/// let snapshot = TxConfig::read_only().repeatable_read();
+/// ```
+///
+/// Isolation requires an access mode.
+///
+/// ```compile_fail,E0061
+/// use toolkit_db::secure::TxConfig;
+/// let config = TxConfig::serializable();
 /// ```
 ///
 /// `TxConfig` deliberately has no public default.
@@ -129,11 +130,11 @@ pub struct RetryPolicy {
 #[derive(Debug, Clone, Copy)]
 pub struct TxConfig<R = NoRetry> {
     /// Transaction isolation level. If `None`, uses database default.
-    pub isolation: Option<TxIsolationLevel>,
+    pub(crate) isolation: Option<TxIsolationLevel>,
     /// Transaction access mode. If `None`, uses database default (usually `ReadWrite`).
-    pub access_mode: Option<TxAccessMode>,
+    pub(crate) access_mode: Option<TxAccessMode>,
     /// Use [`TxConfig::with_retry`] or [`TxConfig::with_max_attempts`] to enable retries.
-    pub retry: R,
+    pub(crate) retry: R,
 }
 
 impl TxConfig {
@@ -154,7 +155,7 @@ impl TxConfig {
     /// # use toolkit_db::{DBProvider, DbError, secure::TxConfig};
     /// # async fn run(db: DBProvider<DbError>, value: String) {
     /// let config = TxConfig::read_write().with_retry();
-    /// db.transaction_with_config(config, async move |_| Ok(value)).await.unwrap();
+    /// db.transaction(config, async move |_| Ok(value)).await.unwrap();
     /// # }
     /// ```
     ///
@@ -163,8 +164,8 @@ impl TxConfig {
     /// ```compile_fail,E0277
     /// # use toolkit_db::{DBProvider, secure::TxConfig};
     /// # async fn run(db: DBProvider<anyhow::Error>) {
-    /// let config = TxConfig::serializable().with_max_attempts(5);
-    /// db.transaction_with_config(config, async |_| Ok(())).await.unwrap();
+    /// let config = TxConfig::read_write().serializable().with_max_attempts(5);
+    /// db.transaction(config, async |_| Ok(())).await.unwrap();
     /// # }
     /// ```
     #[must_use]
@@ -182,16 +183,6 @@ impl TxConfig {
             retry: RetryPolicy {
                 max_attempts: max_attempts.max(1),
             },
-        }
-    }
-
-    /// Create a new configuration with the specified isolation level.
-    #[must_use]
-    pub fn with_isolation(isolation: TxIsolationLevel) -> Self {
-        Self {
-            isolation: Some(isolation),
-            access_mode: None,
-            retry: NoRetry,
         }
     }
 
@@ -214,18 +205,38 @@ impl TxConfig {
             retry: NoRetry,
         }
     }
+}
 
-    /// Create a serializable transaction configuration.
-    ///
-    /// This is the highest isolation level, ensuring full serialization
-    /// of transactions.
+impl<R> TxConfig<R> {
+    /// Set the isolation level without changing the access mode or retry policy.
     #[must_use]
-    pub fn serializable() -> Self {
-        Self {
-            isolation: Some(TxIsolationLevel::Serializable),
-            access_mode: None,
-            retry: NoRetry,
-        }
+    pub fn with_isolation(mut self, isolation: TxIsolationLevel) -> Self {
+        self.isolation = Some(isolation);
+        self
+    }
+
+    /// Request read-uncommitted isolation.
+    #[must_use]
+    pub fn read_uncommitted(self) -> Self {
+        self.with_isolation(TxIsolationLevel::ReadUncommitted)
+    }
+
+    /// Request read-committed isolation.
+    #[must_use]
+    pub fn read_committed(self) -> Self {
+        self.with_isolation(TxIsolationLevel::ReadCommitted)
+    }
+
+    /// Request repeatable-read isolation.
+    #[must_use]
+    pub fn repeatable_read(self) -> Self {
+        self.with_isolation(TxIsolationLevel::RepeatableRead)
+    }
+
+    /// Request serializable isolation.
+    #[must_use]
+    pub fn serializable(self) -> Self {
+        self.with_isolation(TxIsolationLevel::Serializable)
     }
 }
 
@@ -268,10 +279,7 @@ mod tests {
 
     #[test]
     fn retry_state_preserves_transaction_settings() {
-        let single: TxConfig<NoRetry> = TxConfig {
-            isolation: Some(TxIsolationLevel::Serializable),
-            ..TxConfig::read_write()
-        };
+        let single: TxConfig<NoRetry> = TxConfig::read_write().serializable();
         let retry: TxConfig<RetryPolicy> = single.with_retry();
         assert_eq!(retry.isolation, single.isolation);
         assert_eq!(retry.access_mode, single.access_mode);
@@ -281,10 +289,11 @@ mod tests {
     }
 
     #[test]
-    fn test_tx_config_with_isolation() {
-        let cfg = TxConfig::with_isolation(TxIsolationLevel::Serializable);
-        assert_eq!(cfg.isolation, Some(TxIsolationLevel::Serializable));
-        assert!(cfg.access_mode.is_none());
+    fn isolation_after_retry_preserves_mode_and_budget() {
+        let cfg = TxConfig::read_only().with_max_attempts(5).repeatable_read();
+        assert_eq!(cfg.isolation, Some(TxIsolationLevel::RepeatableRead));
+        assert_eq!(cfg.access_mode, Some(TxAccessMode::ReadOnly));
+        assert_eq!(cfg.retry.max_attempts, 5);
     }
 
     #[test]
@@ -303,9 +312,9 @@ mod tests {
 
     #[test]
     fn test_tx_config_serializable() {
-        let cfg = TxConfig::serializable();
+        let cfg = TxConfig::read_write().serializable();
         assert_eq!(cfg.isolation, Some(TxIsolationLevel::Serializable));
-        assert!(cfg.access_mode.is_none());
+        assert_eq!(cfg.access_mode, Some(TxAccessMode::ReadWrite));
     }
 
     #[test]

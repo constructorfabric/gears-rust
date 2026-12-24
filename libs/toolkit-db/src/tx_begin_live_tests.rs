@@ -25,7 +25,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::secure::{TxConfig, TxIsolationLevel};
+use crate::secure::TxConfig;
 use crate::{ConnectOpts, DbError, DbTx, connect_db};
 
 /// Upper bound on each wait, so that a hang fails the test instead of stalling the run.
@@ -187,10 +187,12 @@ async fn drop_a_transaction_in_its_begin(
     .await
     .unwrap();
     // Open the pool's one connection, so the next transaction only has to send BEGIN.
-    db.transaction(noop).await.unwrap();
+    db.transaction(TxConfig::DATABASE_DEFAULTS, noop)
+        .await
+        .unwrap();
 
     gate.arm();
-    let mut tx = Box::pin(db.transaction(noop));
+    let mut tx = Box::pin(db.transaction(TxConfig::DATABASE_DEFAULTS, noop));
     tokio::select! {
         () = gate.begin_held() => {}
         ended = &mut tx => panic!("the transaction ended while its BEGIN answer was held: {ended:?}"),
@@ -207,13 +209,7 @@ async fn drop_a_transaction_in_its_begin(
     let open_transactions = count(watch, open_transactions).await;
     let insert_seen = count(watch, "SELECT count(*) FROM t").await;
     let snapshot_begin = db
-        .transaction_with_config(
-            TxConfig {
-                isolation: Some(TxIsolationLevel::RepeatableRead),
-                ..TxConfig::read_only()
-            },
-            noop,
-        )
+        .transaction(TxConfig::read_only().repeatable_read(), noop)
         .await
         .map_err(|e| e.to_string());
     let insert_kept = count(watch, "SELECT count(*) FROM t").await;
@@ -386,16 +382,10 @@ async fn postgres_a_subscriber_set_for_the_caller_sees_the_begins_statements() {
     .await
     .unwrap();
     let statements = Statements::default();
-    db.transaction_with_config(
-        TxConfig {
-            isolation: Some(TxIsolationLevel::RepeatableRead),
-            ..TxConfig::read_only()
-        },
-        select_one,
-    )
-    .with_subscriber(tracing::Dispatch::new(statements.clone()))
-    .await
-    .unwrap();
+    db.transaction(TxConfig::read_only().repeatable_read(), select_one)
+        .with_subscriber(tracing::Dispatch::new(statements.clone()))
+        .await
+        .unwrap();
     let seen = statements.0.lock().unwrap().clone();
     assert!(
         seen.iter()

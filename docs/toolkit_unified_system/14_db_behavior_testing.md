@@ -104,7 +104,7 @@ present; "None." is written only where a rule really costs nothing. `rec` is the
 - **Cost.** Sorting the keys before the loop.
 - **How to find it.** A loop of `update`/`delete`/locking `select` inside a transaction over an unsorted collection.
 - **How to test it.** A looped PostgreSQL barrier test running two opposite-order inputs without retry
-  (`TxConfig::serializable().with_max_attempts(1)`, or a plain transaction, so a `40P01` surfaces) and asserting
+  (`TxConfig::read_write().serializable().with_max_attempts(1)`, or a plain transaction, so a `40P01` surfaces) and asserting
   both complete.
 
 ### Queries

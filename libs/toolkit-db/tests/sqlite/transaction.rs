@@ -113,7 +113,7 @@ async fn async_transactions_borrow_inputs_and_return_send_futures() {
         .await
         .unwrap();
     let mut trace = Vec::new();
-    let first = db.transaction(async |tx| {
+    let first = db.transaction(TxConfig::read_write(), async |tx| {
         tokio::task::yield_now().await;
         assert_send(&tx);
         trace.push("db");
@@ -122,7 +122,7 @@ async fn async_transactions_borrow_inputs_and_return_send_futures() {
     assert_send(&first);
     assert_eq!(first.await.unwrap(), 1);
     let provider = DBProvider::<DbError>::new(db);
-    let second = provider.transaction_with_config(TxConfig::read_only(), async |_tx| {
+    let second = provider.transaction(TxConfig::read_only(), async |_tx| {
         tokio::task::yield_now().await;
         trace.push("provider");
         Err::<(), _>(DbError::InvalidConfig("body".into()))
@@ -150,7 +150,7 @@ async fn sqlite_with_tx_commit_persists_changes() {
 
     // The transaction borrows db so it remains usable after commit.
     let result = db
-        .transaction(async |tx| {
+        .transaction(TxConfig::read_write(), async |tx| {
             let am = ent::ActiveModel {
                 tenant_id: Set(tenant_id),
                 resource_id: Set(resource_id),
@@ -190,7 +190,7 @@ async fn sqlite_with_tx_error_rolls_back() {
     let resource_id = Uuid::new_v4();
 
     let res: anyhow::Result<()> = db
-        .transaction(async |tx| {
+        .transaction(TxConfig::read_write(), async |tx| {
             let am = ent::ActiveModel {
                 tenant_id: Set(tenant_id),
                 resource_id: Set(resource_id),
@@ -231,7 +231,7 @@ async fn sqlite_with_tx_returns_value() {
     let resource_id = Uuid::new_v4();
 
     let inserted_id = db
-        .transaction(async |tx| {
+        .transaction(TxConfig::read_write(), async |tx| {
             let am = ent::ActiveModel {
                 tenant_id: Set(tenant_id),
                 resource_id: Set(resource_id),
@@ -279,7 +279,7 @@ async fn sqlite_task_local_guard_prevents_conn_in_tx() {
     let db_for_tx = db.clone();
 
     let result: anyhow::Result<()> = db
-        .transaction(async |_tx| {
+        .transaction(TxConfig::read_write(), async |_tx| {
             // Attempt to get a non-transactional connection - this MUST fail
             let err = db_for_tx
                 .conn()

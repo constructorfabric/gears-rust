@@ -374,7 +374,7 @@ impl<E: OutboxEnqueuer + 'static> OrderService<E> {
         // no `anyhow`, no manual wrapping.
         let (placed, captured) = self
             .db
-            .transaction(async |tx| {
+            .transaction(toolkit_db::secure::TxConfig::read_write(), async |tx| {
                 // ... write the order + payment business rows on `tx` here ...
                 let placed = outbox
                     .order_placed(
@@ -412,7 +412,7 @@ impl<E: OutboxEnqueuer + 'static> OrderService<E> {
         let outbox = &self.outbox;
         let shipped = self
             .db
-            .transaction(async |tx| {
+            .transaction(toolkit_db::secure::TxConfig::read_write(), async |tx| {
                 Ok::<_, OrderError>(
                     outbox
                         .order_shipped(

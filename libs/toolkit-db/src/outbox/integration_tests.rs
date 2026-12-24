@@ -2169,7 +2169,7 @@ async fn enqueue_transaction_helper_auto_flushes() {
     let notified = notified.notified();
 
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |tx| {
             let outbox = Arc::clone(&t.outbox);
 
             outbox
@@ -6575,7 +6575,7 @@ async fn pipeline_single_enqueue_one_delivery() {
     let outbox = handle.outbox();
 
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |tx| {
             let o = Arc::clone(outbox);
 
             o.enqueue(
@@ -6848,7 +6848,7 @@ async fn batch_transactional_respects_configured_batch_size() {
     let outbox = handle.outbox();
 
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |tx| {
             let o = Arc::clone(outbox);
 
             let mut flush = Wake::empty();
@@ -7051,21 +7051,18 @@ async fn rows_sequenced_before_a_restart_are_delivered_without_the_idle_poke() {
 // the collector's own transaction (a connection, a legacy `SecureTx`, an outer
 // transaction) still return a live wake, fired by hand as before.
 
-/// One of the three `Db` transaction entry points. The per-exit matrix drives the
+/// One of the three transaction configurations. The per-exit matrix drives the
 /// same enqueue, commit and rollback through each so no exit keeps a private
 /// fire or discard path.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum TxExit {
     Transaction,
     WithRetry,
-    TransactionWithConfig,
+    Serializable,
 }
 
-pub(super) const TX_EXITS: [TxExit; 3] = [
-    TxExit::Transaction,
-    TxExit::WithRetry,
-    TxExit::TransactionWithConfig,
-];
+pub(super) const TX_EXITS: [TxExit; 3] =
+    [TxExit::Transaction, TxExit::WithRetry, TxExit::Serializable];
 
 fn commit_wake_record(partition: u32) -> Record<'static> {
     Record::to("q", partition)
@@ -7133,13 +7130,14 @@ pub(super) async fn run_tx_exit(
 ) -> Result<crate::outbox::Wake, anyhow::Error> {
     match exit {
         TxExit::Transaction => {
-            db.transaction::<_, _, anyhow::Error>(async |tx| {
-                tx_exit_body(tx, outbox, partition, commit).await
-            })
+            db.transaction::<_, _, anyhow::Error>(
+                crate::secure::TxConfig::read_write(),
+                async |tx| tx_exit_body(tx, outbox, partition, commit).await,
+            )
             .await
         }
         TxExit::WithRetry => db
-            .transaction_with_config(
+            .transaction(
                 crate::secure::TxConfig::read_write().with_retry(),
                 async |tx| {
                     tx_exit_body(tx, outbox, partition, commit)
@@ -7149,9 +7147,9 @@ pub(super) async fn run_tx_exit(
             )
             .await
             .map_err(Into::into),
-        TxExit::TransactionWithConfig => {
-            db.transaction_with_config::<_, _, anyhow::Error>(
-                crate::secure::TxConfig::read_write(),
+        TxExit::Serializable => {
+            db.transaction::<_, _, anyhow::Error>(
+                crate::secure::TxConfig::read_write().serializable(),
                 async |tx| tx_exit_body(tx, outbox, partition, commit).await,
             )
             .await
@@ -7167,13 +7165,14 @@ pub(super) async fn run_tx_exit_commit_fail(
 ) -> Result<crate::outbox::Wake, anyhow::Error> {
     match exit {
         TxExit::Transaction => {
-            db.transaction::<_, _, anyhow::Error>(async |tx| {
-                tx_exit_commit_fail_body(tx, outbox).await
-            })
+            db.transaction::<_, _, anyhow::Error>(
+                crate::secure::TxConfig::read_write(),
+                async |tx| tx_exit_commit_fail_body(tx, outbox).await,
+            )
             .await
         }
         TxExit::WithRetry => db
-            .transaction_with_config(
+            .transaction(
                 crate::secure::TxConfig::read_write().with_retry(),
                 async |tx| {
                     tx_exit_commit_fail_body(tx, outbox)
@@ -7183,9 +7182,9 @@ pub(super) async fn run_tx_exit_commit_fail(
             )
             .await
             .map_err(Into::into),
-        TxExit::TransactionWithConfig => {
-            db.transaction_with_config::<_, _, anyhow::Error>(
-                crate::secure::TxConfig::read_write(),
+        TxExit::Serializable => {
+            db.transaction::<_, _, anyhow::Error>(
+                crate::secure::TxConfig::read_write().serializable(),
                 async |tx| tx_exit_commit_fail_body(tx, outbox).await,
             )
             .await
@@ -7247,7 +7246,7 @@ async fn an_enqueue_in_a_committed_transaction_wakes_the_sequencer_with_no_fire_
 
     let outbox = Arc::clone(&t.outbox);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |tx| {
             outbox
                 .enqueue(tx, commit_wake_record(0))
                 .await
@@ -7294,7 +7293,7 @@ async fn an_enqueue_batch_inside_a_transaction_wakes_both_partitions_at_the_comm
     let outbox = Arc::clone(&t.outbox);
     let prioritizer = Arc::clone(&t.prioritizer);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |tx| {
             let (outbox, prioritizer) = (Arc::clone(&outbox), Arc::clone(&prioritizer));
 
             let batch = Records::to("q")
@@ -7340,7 +7339,7 @@ async fn an_enqueue_batch_inside_a_transaction_wakes_both_partitions_at_the_comm
     );
 }
 
-/// The per-exit matrix: each of the three `Db` transaction entry points fires its
+/// The per-exit matrix: each of the three transaction configurations fires its
 /// enqueues' wake after its commit.
 #[tokio::test]
 async fn a_commit_on_every_transaction_exit_fires_the_enqueues_wake() {
@@ -7401,7 +7400,7 @@ async fn an_enqueue_in_a_rolled_back_transaction_wakes_nothing() {
     );
 }
 
-/// The per-exit matrix: each of the three entry points discards its enqueues'
+/// The per-exit matrix: each of the three configurations discards its enqueues'
 /// wake when the closure fails.
 #[tokio::test]
 async fn a_rollback_on_every_transaction_exit_discards_the_enqueues_wake() {
@@ -7470,7 +7469,7 @@ async fn a_transaction_future_dropped_before_it_completes_wakes_nothing() {
     let (_gate, gate_rx) = tokio::sync::oneshot::channel::<()>();
     let task_db = db.clone();
     let task = tokio::spawn(async move {
-        task_db.transaction(async |tx| {
+        task_db.transaction(crate::secure::TxConfig::read_write(), async |tx| {
             let handle = outbox
                 .enqueue(tx, commit_wake_record(0))
                 .await
@@ -7524,7 +7523,7 @@ async fn a_discarded_handle_cancels_its_wake_and_leaves_the_others_of_the_same_t
 
     let outbox = Arc::clone(&t.outbox);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |tx| {
             let first = outbox
                 .enqueue(tx, commit_wake_record(0))
                 .await
@@ -7572,7 +7571,7 @@ async fn an_enqueue_on_a_connection_taken_before_the_transaction_returns_a_live_
     };
     let outbox = Arc::clone(&t.outbox);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |_tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |_tx| {
             outbox
                 .enqueue(&conn, commit_wake_record(0))
                 .await
@@ -7609,11 +7608,11 @@ async fn an_enqueue_on_a_legacy_secure_tx_stays_live_inside_a_toolkit_transactio
     };
     let outbox = Arc::clone(&t.outbox);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |_tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |_tx| {
             let outbox = Arc::clone(&outbox);
 
             let (_conn, secure) = secure_conn
-                .transaction(async |stx| {
+                .transaction(crate::secure::TxConfig::read_write(), async |stx| {
                     outbox
                         .enqueue(stx, commit_wake_record(0))
                         .await
@@ -7651,16 +7650,19 @@ async fn an_enqueue_on_an_outer_transaction_stays_live_and_an_inner_commit_does_
     let other_db = db.clone();
     let outbox = Arc::clone(&t.outbox);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |_inner_tx| {
-            let outer_txn = other_db.begin_tx().await.expect("outer transaction");
-            let outer_tx = crate::secure::DbTx { tx: &outer_txn };
-            let handle = outbox
-                .enqueue(&outer_tx, commit_wake_record(0))
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            drop(outer_txn);
-            Ok(handle)
-        })
+        .transaction::<_, _, anyhow::Error>(
+            crate::secure::TxConfig::read_write(),
+            async |_inner_tx| {
+                let outer_txn = other_db.begin_tx().await.expect("outer transaction");
+                let outer_tx = crate::secure::DbTx { tx: &outer_txn };
+                let handle = outbox
+                    .enqueue(&outer_tx, commit_wake_record(0))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                drop(outer_txn);
+                Ok(handle)
+            },
+        )
         .await;
     let handle = result.expect("the inner transaction commits");
 
@@ -7702,7 +7704,7 @@ async fn a_retried_attempt_fires_only_the_wakes_of_the_attempt_that_commits() {
     let attempts = Arc::new(AtomicU32::new(0));
     let outbox = Arc::clone(&t.outbox);
     let result: Result<crate::outbox::Wake, RetryError> = db
-        .transaction_with_config(
+        .transaction(
             crate::secure::TxConfig::read_write().with_retry(),
             async |tx| {
                 let attempt = attempts.fetch_add(1, Ordering::SeqCst);
@@ -7777,7 +7779,7 @@ async fn two_outboxes_in_one_transaction_each_wake_their_own_sequencers() {
 
     let (a_outbox, b_outbox) = (Arc::clone(&a.outbox), Arc::clone(&b.outbox));
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |tx| {
             let (a_outbox, b_outbox) = (Arc::clone(&a_outbox), Arc::clone(&b_outbox));
 
             let a_handle = a_outbox
@@ -7822,34 +7824,40 @@ async fn a_transaction_opened_inside_another_fires_its_own_wakes_at_its_own_comm
     let outbox = Arc::clone(&t.outbox);
     let prioritizer = Arc::clone(&t.prioritizer);
     let outer = db
-        .transaction::<_, _, anyhow::Error>(async |_outer_tx| {
-            let (outbox, prioritizer) = (Arc::clone(&outbox), Arc::clone(&prioritizer));
+        .transaction::<_, _, anyhow::Error>(
+            crate::secure::TxConfig::read_write(),
+            async |_outer_tx| {
+                let (outbox, prioritizer) = (Arc::clone(&outbox), Arc::clone(&prioritizer));
 
-            let inner = inner_db
-                .transaction::<_, _, anyhow::Error>(async |inner_tx| {
-                    outbox
-                        .enqueue(inner_tx, commit_wake_record(0))
-                        .await
-                        .map_err(|e| anyhow::anyhow!("{e}"))
-                })
-                .await;
-            let inner_handle = inner.expect("the inner transaction commits");
-            assert_eq!(
-                inner_handle.partitions(),
-                &[pid],
-                "the inner handle still reports its partition"
-            );
+                let inner = inner_db
+                    .transaction::<_, _, anyhow::Error>(
+                        crate::secure::TxConfig::read_write(),
+                        async |inner_tx| {
+                            outbox
+                                .enqueue(inner_tx, commit_wake_record(0))
+                                .await
+                                .map_err(|e| anyhow::anyhow!("{e}"))
+                        },
+                    )
+                    .await;
+                let inner_handle = inner.expect("the inner transaction commits");
+                assert_eq!(
+                    inner_handle.partitions(),
+                    &[pid],
+                    "the inner handle still reports its partition"
+                );
 
-            // The inner commit already fired its own wake, before the outer
-            // transaction's outcome was decided.
-            let guard = prioritizer
-                .take()
-                .expect("the inner commit fires its own wake");
-            assert_eq!(guard.partition_id(), pid);
-            guard.processed();
+                // The inner commit already fired its own wake, before the outer
+                // transaction's outcome was decided.
+                let guard = prioritizer
+                    .take()
+                    .expect("the inner commit fires its own wake");
+                assert_eq!(guard.partition_id(), pid);
+                guard.processed();
 
-            Err::<(), _>(anyhow::anyhow!("roll the outer transaction back"))
-        })
+                Err::<(), _>(anyhow::anyhow!("roll the outer transaction back"))
+            },
+        )
         .await;
     let outer_err = outer.expect_err("the outer transaction rolls back");
     assert_eq!(

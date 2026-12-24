@@ -467,22 +467,25 @@ async fn sqlite_busy_is_classified_as_retryable_contention() -> Result<()> {
     // blocked writer has had its turn. Committing early would release the lock.
     let holder_scope = scope.clone();
     let holder = tokio::spawn(async move {
-        db_a.transaction::<_, _, anyhow::Error>(async |tx| {
-            let scope = &holder_scope;
+        db_a.transaction::<_, _, anyhow::Error>(
+            toolkit_db::secure::TxConfig::read_write(),
+            async |tx| {
+                let scope = &holder_scope;
 
-            secure_insert::<ent::Entity>(
-                ent::ActiveModel {
-                    id: Set(Uuid::new_v4()),
-                    tenant_id: Set(tenant_id),
-                },
-                scope,
-                tx,
-            )
-            .await?;
-            lock_held_tx.send(()).ok();
-            release_rx.await.ok();
-            Ok::<(), anyhow::Error>(())
-        })
+                secure_insert::<ent::Entity>(
+                    ent::ActiveModel {
+                        id: Set(Uuid::new_v4()),
+                        tenant_id: Set(tenant_id),
+                    },
+                    scope,
+                    tx,
+                )
+                .await?;
+                lock_held_tx.send(()).ok();
+                release_rx.await.ok();
+                Ok::<(), anyhow::Error>(())
+            },
+        )
         .await
     });
 
@@ -550,7 +553,7 @@ async fn pg_serialization_failure_is_classified_as_retryable_contention() -> Res
 
     let tenant_id = Uuid::new_v4();
     let scope = AccessScope::for_tenants(vec![tenant_id]);
-    let serializable = toolkit_db::secure::TxConfig::serializable;
+    let serializable = toolkit_db::secure::TxConfig::read_write().serializable();
 
     let (a_read_tx, a_read_rx) = oneshot::channel::<()>();
     let (b_read_tx, b_read_rx) = oneshot::channel::<()>();
@@ -561,7 +564,7 @@ async fn pg_serialization_failure_is_classified_as_retryable_contention() -> Res
     // is not guaranteed to be "whichever commits second".
     let scope_a = scope.clone();
     let a = tokio::spawn(async move {
-        db_a.transaction_with_config::<_, _, anyhow::Error>(serializable(), async |tx| {
+        db_a.transaction::<_, _, anyhow::Error>(serializable, async |tx| {
             let scope = &scope_a;
 
             let _ = ent::Entity::find()
@@ -586,7 +589,7 @@ async fn pg_serialization_failure_is_classified_as_retryable_contention() -> Res
     });
 
     let res_b = db_b
-        .transaction_with_config::<_, _, anyhow::Error>(serializable(), async |tx| {
+        .transaction::<_, _, anyhow::Error>(serializable, async |tx| {
             let _ = ent::Entity::find()
                 .secure()
                 .scope_with(&scope)

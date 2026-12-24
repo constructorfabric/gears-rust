@@ -13,7 +13,7 @@ use crate::{Db, DbError};
 ///
 /// ```ignore
 /// let conn = self.db.conn()?;
-/// let out = self.db.transaction(async |tx| { /* ... */ }).await?;
+/// let out = self.db.transaction(TxConfig::read_write(), async |tx| { /* ... */ }).await?;
 /// ```
 pub struct DBProvider<E> {
     db: Db,
@@ -59,34 +59,27 @@ where
         self.db.conn().map_err(E::from)
     }
 
-    /// Execute a closure inside a database transaction.
-    ///
-    /// # Errors
-    ///
-    /// Returns `E` if:
-    /// - starting the transaction fails (mapped from `DbError`)
-    /// - the closure returns an error
-    /// - commit fails (mapped from `DbError`)
-    pub async fn transaction<T, F>(&self, f: F) -> Result<T, E>
-    where
-        T: Send + 'static,
-        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Send,
-    {
-        self.db.transaction(f).await
-    }
-
     /// Set isolation, access mode and optional retries via [`crate::secure::TxConfig`].
     /// [`crate::secure::TxConfig::with_retry`] requires a `Copy` closure and [`HasRetrySource`].
     /// Borrow shared inputs and keep external effects outside a replayable body.
     ///
+    /// The configuration is mandatory.
+    ///
+    /// ```compile_fail,E0061
+    /// # use toolkit_db::{DBProvider, DbError};
+    /// # async fn example(db: DBProvider<DbError>) {
+    /// db.transaction(async |_| Ok(())).await.unwrap();
+    /// # }
+    /// ```
+    ///
     /// # Cancellation
     ///
-    /// This operation is not cancel-safe. See [`Db::transaction_with_config`].
+    /// This operation is not cancel-safe. See [`Db::transaction`].
     ///
     /// # Errors
     ///
     /// Returns the last domain or database error.
-    pub fn transaction_with_config<T, F>(
+    pub fn transaction<T, F>(
         &self,
         config: impl TransactionConfig<F, T, E>,
         body: F,
@@ -95,7 +88,7 @@ where
         T: Send + 'static,
         F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Send,
     {
-        self.db.transaction_with_config(config, body)
+        self.db.transaction(config, body)
     }
 }
 

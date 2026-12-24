@@ -280,13 +280,13 @@ pub enum DbError {
     ///
     /// ```ignore
     /// // Wrong - fails with ConnRequestedInsideTx
-    /// db.transaction(async |_tx| {
+    /// db.transaction(TxConfig::read_write(), async |_tx| {
     ///     let conn = some_db.conn()?;  // Error!
     ///     ...
     /// });
     ///
     /// // Correct - use the transaction runner
-    /// db.transaction(async |tx| {
+    /// db.transaction(TxConfig::read_write(), async |tx| {
     ///     Entity::find().secure().scope_with(&scope).one(tx).await?;
     ///     ...
     /// });

@@ -46,7 +46,9 @@ where
     F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<(T, Wake), E> + Send,
     T: Send + 'static,
 {
-    let (value, wake) = db.transaction(f).await?;
+    let (value, wake) = db
+        .transaction(crate::secure::TxConfig::DATABASE_DEFAULTS, f)
+        .await?;
     wake.fire();
     Ok(value)
 }

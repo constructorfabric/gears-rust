@@ -46,7 +46,7 @@ impl Store {
         now: OffsetDateTime,
     ) -> Result<Uuid, DomainError> {
         self.db
-            .transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
+            .transaction(TxConfig::read_write().with_retry(), async |tx| {
                 self.repos
                     .policies
                     .upsert(

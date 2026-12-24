@@ -210,17 +210,20 @@ async fn run_common_suite(database_url: &str) -> Result<()> {
     let id = uuid::Uuid::new_v4();
 
     let res = secure_db
-        .transaction::<_, _, anyhow::Error>(async |tx| {
-            let scope = scope_for_tx.clone();
+        .transaction::<_, _, anyhow::Error>(
+            toolkit_db::secure::TxConfig::read_write(),
+            async |tx| {
+                let scope = scope_for_tx.clone();
 
-            let am = ent::ActiveModel {
-                id: sea_orm::Set(id),
-                tenant_id: sea_orm::Set(tenant_id),
-                name: sea_orm::Set("test_user".to_owned()),
-            };
-            let _ = toolkit_db::secure::secure_insert::<ent::Entity>(am, &scope, tx).await?;
-            Ok::<(), anyhow::Error>(())
-        })
+                let am = ent::ActiveModel {
+                    id: sea_orm::Set(id),
+                    tenant_id: sea_orm::Set(tenant_id),
+                    name: sea_orm::Set("test_user".to_owned()),
+                };
+                let _ = toolkit_db::secure::secure_insert::<ent::Entity>(am, &scope, tx).await?;
+                Ok::<(), anyhow::Error>(())
+            },
+        )
         .await;
     res?;
 

@@ -1057,7 +1057,7 @@ mod tests {
 
     #[test]
     fn all_in_serializable_transaction_false_at_the_backend_default() {
-        // `None` is what `Db::transaction` records: opened, but at
+        // `None` is what `TxConfig::read_write()` requests: opened, but at
         // whatever the backend's own level is.
         let mut a = make(
             0,

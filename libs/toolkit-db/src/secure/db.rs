@@ -13,7 +13,7 @@
 //! transaction body, including through another handle to the same database.
 //!
 //! ```ignore
-//! let user_id = db.transaction(async |tx| {
+//! let user_id = db.transaction(TxConfig::read_write(), async |tx| {
 //!     service.create_user(tx, &scope, data).await
 //! }).await?;
 //! ```
@@ -276,7 +276,7 @@ pub fn transaction_id_for_testing() -> Option<u64> {
 ///
 /// - the outer `None` means "not inside a transaction at all";
 /// - `Some(None)` means "inside a transaction opened at the backend default",
-///   as requested by `Db::transaction`;
+///   as requested by `TxConfig::read_write()` without an isolation override;
 /// - `Some(Some(level))` means the transaction was opened at `level`.
 ///
 /// This records the *request*, not what the backend did with it. That is the
@@ -370,7 +370,7 @@ where
 /// let result = service.do_something(&conn, &scope).await?;
 ///
 /// // Or use a transaction
-/// let result = db.transaction(async |tx| service.do_something(tx, &scope).await).await?;
+/// let result = db.transaction(TxConfig::read_write(), async |tx| service.do_something(tx, &scope).await).await?;
 /// ```
 #[derive(Clone)]
 pub struct Db {
@@ -542,27 +542,13 @@ impl Db {
         self.handle.try_lock(gear, key, config).await
     }
 
-    /// Run an async closure in a transaction with the default configuration.
+    /// Run an async closure with an explicit read-only or read-write configuration.
     ///
     /// The closure can borrow its inputs. Calls to [`Self::conn`] from inside the
     /// transaction body fail with [`DbError::ConnRequestedInsideTx`].
     /// The returned future is `Send` when the concrete closure future is `Send`.
     /// A generic wrapper cannot infer this from `F: Send` alone.
     ///
-    /// # Errors
-    ///
-    /// Returns the closure error after rollback. Begin and commit failures are
-    /// converted to the same error type via `From<DbError>`.
-    pub async fn transaction<F, T, E>(&self, body: F) -> Result<T, E>
-    where
-        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Send,
-        T: Send + 'static,
-        E: From<DbError> + Send + 'static,
-    {
-        self.transaction_with_config(TxConfig::DATABASE_DEFAULTS, body)
-            .await
-    }
-
     /// Execute once by default, or retry on contention with [`TxConfig::with_retry`].
     /// Only retryable configurations require a `Copy` closure and [`crate::HasRetrySource`].
     /// Each attempt has a fresh transaction. Keep external effects outside the closure.
@@ -575,7 +561,7 @@ impl Db {
     /// # Errors
     ///
     /// Returns the last closure, begin or commit error.
-    pub fn transaction_with_config<F, T, E>(
+    pub fn transaction<F, T, E>(
         &self,
         config: impl TransactionConfig<F, T, E>,
         body: F,
@@ -879,7 +865,7 @@ impl std::fmt::Debug for DbConn<'_> {
 /// # Example
 ///
 /// ```ignore
-/// db.transaction(async |tx| {
+/// db.transaction(TxConfig::read_write(), async |tx| {
 ///     secure_insert::<Entity>(model, &scope, tx).await?;
 ///     Ok::<_, DbError>(())
 /// }).await?;

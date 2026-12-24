@@ -57,7 +57,7 @@ async fn one_shot_config_accepts_owned_input_without_a_retry_classifier() {
         .unwrap();
     let provider = DBProvider::<anyhow::Error>::new(db);
     let value = String::from("moved once");
-    let tx = provider.transaction_with_config(TxConfig::read_write(), async move |_| Ok(value));
+    let tx = provider.transaction(TxConfig::read_write(), async move |_| Ok(value));
     assert_send(&tx);
     assert_eq!(tx.await.unwrap(), "moved once");
 }
@@ -70,7 +70,7 @@ async fn async_provider_borrows_and_moves_inputs_in_send_futures() {
     let other = DBProvider::<DbError>::new(db.clone());
     let provider = DBProvider::<TestError>::new(db);
     let mut input = String::new();
-    let transaction = provider.transaction(async |tx| {
+    let transaction = provider.transaction(TxConfig::read_write(), async |tx| {
         tokio::task::yield_now().await;
         assert_send(&tx);
         input.push_str("borrowed");
@@ -81,8 +81,7 @@ async fn async_provider_borrows_and_moves_inputs_in_send_futures() {
     transaction.await.unwrap();
     assert_eq!(input, "borrowed");
 
-    let transaction =
-        provider.transaction_with_config(TxConfig::read_write(), async move |_tx| Ok(input));
+    let transaction = provider.transaction(TxConfig::read_write(), async move |_tx| Ok(input));
     assert_send(&transaction);
     assert_eq!(transaction.await.unwrap(), "borrowed");
     assert!(provider.conn().is_ok());
@@ -96,10 +95,10 @@ async fn async_provider_applies_requested_isolation() {
         .unwrap();
     let provider = DBProvider::<DbError>::new(db);
     provider
-        .transaction_with_config(TxConfig::serializable(), async |_tx| {
+        .transaction(TxConfig::read_write().serializable(), async |_tx| {
             assert_eq!(
                 toolkit_db::secure::transaction_isolation_for_testing(),
-                Some(TxConfig::serializable().isolation)
+                Some(Some(toolkit_db::secure::TxIsolationLevel::Serializable))
             );
             Ok(())
         })
@@ -114,12 +113,13 @@ async fn provider_retry_borrows_inputs_and_is_send() {
         .expect("connect sqlite memory");
     let provider = DBProvider::<TestError>::new(db);
     let attempts = AtomicU32::new(0);
-    let transaction =
-        provider.transaction_with_config(TxConfig::serializable().with_retry(), async |tx| {
+    let transaction = provider.transaction(
+        TxConfig::read_write().serializable().with_retry(),
+        async |tx| {
             #[cfg(feature = "test-support")]
             assert_eq!(
                 toolkit_db::secure::transaction_isolation_for_testing(),
-                Some(TxConfig::serializable().isolation)
+                Some(Some(toolkit_db::secure::TxIsolationLevel::Serializable))
             );
             tokio::task::yield_now().await;
             assert!(matches!(
@@ -132,7 +132,8 @@ async fn provider_retry_borrows_inputs_and_is_send() {
             } else {
                 Ok(())
             }
-        });
+        },
+    );
     assert_send(&transaction);
     transaction.await.unwrap();
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
@@ -147,7 +148,7 @@ async fn retry_respects_domain_opt_out() {
     let provider = DBProvider::<TestError>::new(db);
     let attempts = AtomicU32::new(0);
     let result: Result<(), TestError> = provider
-        .transaction_with_config(TxConfig::read_write().with_retry(), async |_tx| {
+        .transaction(TxConfig::read_write().with_retry(), async |_tx| {
             attempts.fetch_add(1, Ordering::SeqCst);
             Err(TestError::Db(DbError::Sea(sqlite_busy_err())))
         })
@@ -164,7 +165,7 @@ async fn provider_exhausts_default_budget_and_returns_last_error() {
     let provider = DBProvider::<TestError>::new(db);
     let attempts = AtomicU32::new(0);
     let result: Result<(), TestError> = provider
-        .transaction_with_config(TxConfig::read_write().with_retry(), async |_tx| {
+        .transaction(TxConfig::read_write().with_retry(), async |_tx| {
             let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
             Err(TestError::Retryable(DbErr::Custom(format!(
                 "attempt {n}: {}",
@@ -189,7 +190,7 @@ async fn provider_retries_contention_from_secure_queries() {
     let provider = DBProvider::<DbError>::new(db);
     let attempts = AtomicU32::new(0);
     provider
-        .transaction_with_config(TxConfig::read_write().with_retry(), async |_tx| {
+        .transaction(TxConfig::read_write().with_retry(), async |_tx| {
             if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(DbError::from(ScopeError::Db(sqlite_busy_err())));
             }
@@ -211,7 +212,7 @@ async fn retry_accepts_a_typed_driver_error_inside_anyhow() {
         .await
         .unwrap();
     let attempts = AtomicU32::new(0);
-    db.transaction_with_config(TxConfig::read_write().with_retry(), async |_tx| {
+    db.transaction(TxConfig::read_write().with_retry(), async |_tx| {
         if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err(DbError::Other(anyhow::Error::new(sqlite_busy_err())));
         }
@@ -232,7 +233,7 @@ async fn provider_does_not_retry_configuration_errors() {
     let provider = DBProvider::<DbError>::new(db);
     let attempts = AtomicU32::new(0);
     let result: Result<(), DbError> = provider
-        .transaction_with_config(TxConfig::read_write().with_retry(), async |_tx| {
+        .transaction(TxConfig::read_write().with_retry(), async |_tx| {
             attempts.fetch_add(1, Ordering::SeqCst);
             Err(DbError::InvalidConfig(sqlite_busy_err().to_string()))
         })
@@ -252,7 +253,7 @@ async fn retry_default_succeeds_after_transient_failures() {
     let counter = AtomicU32::new(0);
 
     let result: Result<u32, TestError> = db
-        .transaction_with_config(TxConfig::read_write().with_retry(), async |_tx| {
+        .transaction(TxConfig::read_write().with_retry(), async |_tx| {
             let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
             if n < DEFAULT_TX_RETRY_ATTEMPTS {
                 Err(TestError::Retryable(sqlite_busy_err()))
@@ -277,7 +278,7 @@ async fn retry_returns_last_error_on_exhaustion() {
     let counter = AtomicU32::new(0);
 
     let result: Result<(), TestError> = db
-        .transaction_with_config(TxConfig::read_write().with_max_attempts(3), async |_tx| {
+        .transaction(TxConfig::read_write().with_max_attempts(3), async |_tx| {
             counter.fetch_add(1, Ordering::SeqCst);
             Err(TestError::Retryable(sqlite_busy_err()))
         })
@@ -298,7 +299,7 @@ async fn non_retryable_error_returns_immediately() {
     let counter = AtomicU32::new(0);
 
     let result: Result<(), TestError> = db
-        .transaction_with_config(TxConfig::read_write().with_max_attempts(3), async |_tx| {
+        .transaction(TxConfig::read_write().with_max_attempts(3), async |_tx| {
             counter.fetch_add(1, Ordering::SeqCst);
             Err(TestError::Permanent)
         })
@@ -321,7 +322,7 @@ async fn retry_source_returning_none_skips_retry() {
     let counter = AtomicU32::new(0);
 
     let result: Result<(), TestError> = db
-        .transaction_with_config(TxConfig::read_write().with_max_attempts(3), async |_tx| {
+        .transaction(TxConfig::read_write().with_max_attempts(3), async |_tx| {
             counter.fetch_add(1, Ordering::SeqCst);
             Err(TestError::Db(DbError::InvalidConfig("boom".to_owned())))
         })
@@ -339,7 +340,7 @@ async fn zero_max_attempts_treated_as_one() {
     let counter = AtomicU32::new(0);
 
     let result: Result<(), TestError> = db
-        .transaction_with_config(TxConfig::read_write().with_max_attempts(0), async |_tx| {
+        .transaction(TxConfig::read_write().with_max_attempts(0), async |_tx| {
             counter.fetch_add(1, Ordering::SeqCst);
             Err(TestError::Retryable(sqlite_busy_err()))
         })

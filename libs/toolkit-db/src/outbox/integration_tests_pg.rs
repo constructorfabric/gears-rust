@@ -115,7 +115,7 @@ async fn an_enqueue_on_a_connection_taken_before_the_transaction_returns_a_live_
     };
     let outbox = Arc::clone(&t.outbox);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |_tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |_tx| {
             outbox
                 .enqueue(&conn, commit_wake_record(0))
                 .await
@@ -152,11 +152,11 @@ async fn an_enqueue_on_a_legacy_secure_tx_stays_live_inside_a_toolkit_transactio
     };
     let outbox = Arc::clone(&t.outbox);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |_tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |_tx| {
             let outbox = Arc::clone(&outbox);
 
             let (_conn, secure) = secure_conn
-                .transaction(async |stx| {
+                .transaction(crate::secure::TxConfig::read_write(), async |stx| {
                     outbox
                         .enqueue(stx, commit_wake_record(0))
                         .await
@@ -194,16 +194,19 @@ async fn an_enqueue_on_an_outer_transaction_stays_live_and_an_inner_commit_does_
     let other_db = db.clone();
     let outbox = Arc::clone(&t.outbox);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |_inner_tx| {
-            let outer_txn = other_db.begin_tx().await.expect("outer transaction");
-            let outer_tx = crate::secure::DbTx { tx: &outer_txn };
-            let handle = outbox
-                .enqueue(&outer_tx, commit_wake_record(0))
-                .await
-                .map_err(|e| anyhow::anyhow!("{e}"))?;
-            drop(outer_txn);
-            Ok(handle)
-        })
+        .transaction::<_, _, anyhow::Error>(
+            crate::secure::TxConfig::read_write(),
+            async |_inner_tx| {
+                let outer_txn = other_db.begin_tx().await.expect("outer transaction");
+                let outer_tx = crate::secure::DbTx { tx: &outer_txn };
+                let handle = outbox
+                    .enqueue(&outer_tx, commit_wake_record(0))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                drop(outer_txn);
+                Ok(handle)
+            },
+        )
         .await;
     let handle = result.expect("the inner transaction commits");
 
@@ -232,7 +235,7 @@ async fn an_enqueue_in_a_rolled_back_transaction_wakes_nothing() {
 
     let outbox = Arc::clone(&t.outbox);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |tx| {
             let wake = outbox
                 .enqueue(tx, commit_wake_record(0))
                 .await
@@ -308,7 +311,7 @@ async fn a_failed_commit_wakes_nothing() {
 
     let outbox = Arc::clone(&t.outbox);
     let result = db
-        .transaction::<_, _, anyhow::Error>(async |tx| {
+        .transaction::<_, _, anyhow::Error>(crate::secure::TxConfig::read_write(), async |tx| {
             let wake = outbox
                 .enqueue(tx, commit_wake_record(0))
                 .await
@@ -349,7 +352,7 @@ async fn a_transaction_future_dropped_before_it_completes_wakes_nothing() {
     let (_gate, gate_rx) = tokio::sync::oneshot::channel::<()>();
     let task_db = db.clone();
     let task = tokio::spawn(async move {
-        task_db.transaction(async |tx| {
+        task_db.transaction(crate::secure::TxConfig::read_write(), async |tx| {
             let wake = outbox
                 .enqueue(tx, commit_wake_record(0))
                 .await

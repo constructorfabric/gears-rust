@@ -8,7 +8,7 @@ For security-scoped database access (`AccessScope`, `.secure().scope_with(..)`, 
 
 - **Rule**: No plain SQL in handlers/services/repos. Raw SQL is allowed only in migration infrastructure.
 - **Rule**: Repository methods accept `runner: &impl DBRunner`, so they run on a connection or inside a transaction.
-- **Rule**: Run transactional work through `DBProvider::transaction` (or `transaction_with_config`); enable `TxConfig::with_retry` when the transaction can hit serialization or lock contention.
+- **Rule**: Run transactional work through `DBProvider::transaction`; enable `TxConfig::with_retry` when the transaction can hit serialization or lock contention.
 - **Rule**: Each gear gets its own isolated migration history table.
 - **Rule**: CTEs go through `with_ctes()` / `cte()` / `recursive_cte()`. A raw `WITH`
   string — recursive or not — is forbidden in gear code, as is reaching a raw-SQL sink
@@ -90,24 +90,24 @@ pub async fn create_user(
 A `DBProvider<E>` converts begin and commit failures using `E: From<DbError>`. A service can use `DBProvider::<DomainError>::new(provider.db())` to share the gear's pool. Pass the transaction runner to every repository operation in the closure. Returning `Ok` commits the transaction. Returning `Err` rolls it back.
 
 ```rust
-self.db.transaction(async |tx| {
+self.db.transaction(TxConfig::read_write(), async |tx| {
     self.repos.audit.insert(tx, &audit).await?;
     Ok(())
 }).await
 ```
 
-Use `transaction(body)` to inherit the database defaults. For `transaction_with_config(config, body)`, select an access mode or isolation level explicitly. `TxConfig::read_only()` requests read-only access, `TxConfig::read_write()` requests read-write access and `TxConfig::serializable()` requests serializable isolation. SQLite uses the access mode to select how to begin a transaction. It does not enforce read-only access.
+Choose `TxConfig::read_only()` or `TxConfig::read_write()` first. The database supplies the isolation level unless the builder overrides it. Use `TxConfig::read_only().repeatable_read()` for a repeatable snapshot or `TxConfig::read_write().serializable().with_retry()` for a replayable serializable write. The builder also accepts `.read_committed()`, `.read_uncommitted()` and `.with_isolation(level)`. SQLite uses the access mode to select how to begin a transaction. It does not enforce read-only access.
 
 ### Retrying on contention
 
-Both `DBProvider` and `Db` accept `transaction_with_config(config, body)`. A plain `TxConfig` runs once and permits a closure that consumes owned inputs. Calling `.with_retry()` or `.with_max_attempts(n)` changes the type from `TxConfig<NoRetry>` to `TxConfig<RetryPolicy>`. Only the latter requires a `Copy` closure and an error implementing `HasRetrySource`.
+Both `DBProvider` and `Db` accept `transaction(config, body)`. A plain `TxConfig` runs once and permits a closure that consumes owned inputs. Calling `.with_retry()` or `.with_max_attempts(n)` changes the type from `TxConfig<NoRetry>` to `TxConfig<RetryPolicy>`. Only the latter requires a `Copy` closure and an error implementing `HasRetrySource`.
 
 Each attempt runs in a fresh transaction. Borrow inputs so the closure implements `Copy`. The retry loop copies the references. Keep external effects outside the closure ([R1](14_db_behavior_testing.md#r1-a-retried-closure-is-safe-to-run-again)).
 
 This excerpt from [file-storage](../../gears/file-storage/file-storage/src/infra/storage/store/metadata.rs) shows the version check and audit write in the same transaction.
 
 ```rust
-self.db.transaction_with_config(TxConfig::read_write().with_retry(), async |tx| {
+self.db.transaction(TxConfig::read_write().with_retry(), async |tx| {
     let bumped = self.repos.files
         .touch_meta(tx, scope, file_id, expected_meta_version, now).await?;
     if !bumped {
@@ -119,7 +119,7 @@ self.db.transaction_with_config(TxConfig::read_write().with_retry(), async |tx| 
 }).await
 ```
 
-Implement [`HasRetrySource`](../../libs/toolkit-db/src/db_provider.rs) once on the [domain error](../../gears/file-storage/file-storage/src/domain/error_convert.rs). Return a borrowed `RetrySource` for driver errors and `None` to stop immediately. The backend classifier decides whether a failure warrants another attempt ([R2](14_db_behavior_testing.md#r2-the-retry-can-fire)). The default limit is `DEFAULT_TX_RETRY_ATTEMPTS`. `TxConfig::serializable().with_max_attempts(5)` allows five attempts including the first one. Zero is treated as one.
+Implement [`HasRetrySource`](../../libs/toolkit-db/src/db_provider.rs) once on the [domain error](../../gears/file-storage/file-storage/src/domain/error_convert.rs). Return a borrowed `RetrySource` for driver errors and `None` to stop immediately. The backend classifier decides whether a failure warrants another attempt ([R2](14_db_behavior_testing.md#r2-the-retry-can-fire)). The default limit is `DEFAULT_TX_RETRY_ATTEMPTS`. `TxConfig::read_write().serializable().with_max_attempts(5)` allows five attempts including the first one. Zero is treated as one.
 
 ### SQLite: `transaction_mode`
 

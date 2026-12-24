@@ -182,7 +182,7 @@ mod tests {
     /// transaction with no retries.
     #[cfg(feature = "sqlite")]
     async fn read_then_write(db: crate::Db) -> Result<(), crate::DbError> {
-        db.transaction(async |tx| {
+        db.transaction(crate::secure::TxConfig::read_write(), async |tx| {
             tx.tx
                 .query_one_raw(sea_orm::Statement::from_string(
                     DbBackend::Sqlite,
@@ -309,7 +309,7 @@ mod tests {
         };
         timeout(
             Duration::from_secs(2),
-            provider.transaction_with_config(TxConfig::read_only(), read),
+            provider.transaction(TxConfig::read_only(), read),
         )
         .await
         .expect("read-only transaction queued behind writer")
@@ -317,7 +317,7 @@ mod tests {
 
         timeout(
             Duration::from_secs(2),
-            provider.transaction_with_config(TxConfig::read_only().with_retry(), read),
+            provider.transaction(TxConfig::read_only().with_retry(), read),
         )
         .await
         .expect("retry policy lost read-only access mode")
@@ -326,12 +326,14 @@ mod tests {
         // Poll the same writer before and after releasing the lock. Even a failed
         // attempt must wait at BEGIN, before entering the body.
         let attempts = AtomicU32::new(0);
-        let writer =
-            provider.transaction_with_config(TxConfig::serializable().with_retry(), async |tx| {
+        let writer = provider.transaction(
+            TxConfig::read_write().serializable().with_retry(),
+            async |tx| {
                 attempts.fetch_add(1, Ordering::SeqCst);
                 tx.tx.execute_unprepared("INSERT INTO t VALUES (2)").await?;
                 Ok(())
-            });
+            },
+        );
         tokio::pin!(writer);
         let waiting = timeout(Duration::from_millis(200), &mut writer).await;
         let early_attempts = attempts.load(Ordering::SeqCst);
