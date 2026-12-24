@@ -126,18 +126,19 @@ inventory::collect!(InventoryInstance);
 /// JSON. This should be impossible with a correctly-applied `#[gts_type_schema]`
 /// macro and signals a macro regression.
 pub fn all_inventory_type_schemas() -> anyhow::Result<Vec<serde_json::Value>> {
-    let mut out = Vec::new();
-    for entry in inventory::iter::<InventoryTypeSchema> {
-        let schema_str = (entry.schema_fn)();
-        let value: serde_json::Value = serde_json::from_str(&schema_str).map_err(|e| {
-            anyhow::anyhow!(
-                "invalid GTS Type Schema JSON emitted by GTS type {}: {e}",
-                entry.type_id
-            )
-        })?;
-        out.push(value);
-    }
-    Ok(out)
+    inventory::iter::<InventoryTypeSchema>
+        .into_iter()
+        .map(type_schema_document)
+        .collect()
+}
+
+fn type_schema_document(entry: &InventoryTypeSchema) -> anyhow::Result<serde_json::Value> {
+    serde_json::from_str(&(entry.schema_fn)()).map_err(|e| {
+        anyhow::anyhow!(
+            "invalid GTS Type Schema JSON emitted by GTS type {}: {e}",
+            entry.type_id
+        )
+    })
 }
 
 /// Returns every well-known GTS Instance declared via `gts_instance!` in
@@ -161,10 +162,43 @@ pub fn all_inventory_instances() -> anyhow::Result<Vec<serde_json::Value>> {
         .collect())
 }
 
+/// [`all_inventory_type_schemas`] and [`all_inventory_instances`] without the documents
+/// whose GTS id is in `withheld`: what an embedded types-registry seeds itself from when
+/// some linked gears are disabled.
+///
+/// # Errors
+///
+/// As [`all_inventory_type_schemas`].
+pub fn inventory_documents_except(
+    withheld: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<InventoryDocuments> {
+    let mut documents = InventoryDocuments::default();
+    for entry in inventory::iter::<InventoryTypeSchema> {
+        if !withheld.contains(entry.type_id) {
+            documents.type_schemas.push(type_schema_document(entry)?);
+        }
+    }
+    documents.instances = inventory::iter::<InventoryInstance>
+        .into_iter()
+        .filter(|entry| !withheld.contains(entry.instance_id))
+        .map(|entry| (entry.payload_fn)())
+        .collect();
+    Ok(documents)
+}
+
+/// The JSON documents [`inventory_documents_except`] returns.
+#[derive(Debug, Default)]
+pub struct InventoryDocuments {
+    /// GTS Type Schemas.
+    pub type_schemas: Vec<serde_json::Value>,
+    /// Well-known GTS Instances.
+    pub instances: Vec<serde_json::Value>,
+}
 #[cfg(test)]
 mod tests {
     use super::{
-        InventoryInstance, InventoryTypeSchema, all_inventory_instances, all_inventory_type_schemas,
+        InventoryInstance, InventoryTypeSchema, all_inventory_instances,
+        all_inventory_type_schemas, inventory_documents_except,
     };
 
     #[test]
@@ -198,6 +232,27 @@ mod tests {
                 "schema #{idx} missing top-level type: {s}"
             );
         }
+    }
+
+    #[test]
+    fn withheld_documents_are_left_out_of_the_inventory() {
+        let plugin = crate::gts_id!("cf.toolkit.plugins.plugin.v1~");
+        let ids = |withheld: &[&str]| -> Vec<String> {
+            let withheld = withheld.iter().map(|id| (*id).to_owned()).collect();
+            inventory_documents_except(&withheld)
+                .expect("documents collect cleanly")
+                .type_schemas
+                .iter()
+                .map(|schema| schema["$id"].as_str().expect("an $id").to_owned())
+                .collect()
+        };
+
+        let all = ids(&[]);
+        let rest = ids(&[plugin]);
+
+        assert_eq!(rest.len(), all.len() - 1);
+        assert!(all.contains(&format!("gts://{plugin}")));
+        assert!(!rest.contains(&format!("gts://{plugin}")));
     }
 
     #[test]

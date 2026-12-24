@@ -1207,8 +1207,8 @@ help.BACKEND.values = $(UC_E2E_BACKENDS)
 
 # Run usage-collector E2E tests (BACKEND=timescaledb|clickhouse, default both; Docker required)
 ## Each backend gets a dedicated binary: UC_E2E_FEATURES plus that backend's
-## storage plugin. The two plugins cannot share a binary: every linked gear is
-## initialized, and both fail init without their own live database. Hence one
+## storage plugin. The two plugins do not share a binary: the suite's config
+## enables every linked gear, and both fail init without their own live database. Hence one
 ## build and one run per backend, in sequence: both build the same
 ## target/debug/cf-gears-example-server path, bind 127.0.0.1:8088, and share
 ## ~/.cf-gears, so they must never run concurrently.

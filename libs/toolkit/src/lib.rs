@@ -87,7 +87,9 @@ pub use crate::contracts::{GrpcServiceCapability, RegisterGrpcServiceFn};
 
 // Configuration gear
 pub mod config;
-pub use config::{ConfigError, ConfigProvider, gear_config_or_default, gear_config_required};
+pub use config::{
+    ConfigError, ConfigProvider, gear_config_or_default, gear_config_required, gear_enabled,
+};
 
 // Context gear
 pub mod context;

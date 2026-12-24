@@ -49,8 +49,8 @@ enum Commands {
     Run,
     /// Validate the effective broker configuration offline
     Check,
-    /// Publish every linked gear's GTS documents to a remote types-registry and
-    /// exit (a deployment step; runs no gear)
+    /// Publish the GTS documents of every linked gear the configuration enables to a
+    /// remote types-registry and exit (a deployment step; runs no gear)
     PublishGts {
         /// Base URI of the remote types-registry
         #[arg(long)]

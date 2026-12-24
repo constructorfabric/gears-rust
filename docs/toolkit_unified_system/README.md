@@ -43,6 +43,7 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 - **Secure-by-default DB access**: Get a `DBProvider` from `ctx.db_required()`, then `.conn()` (`DbConn`) or `.transaction(|tx| ..)` (`DbTx`). Every query is scoped: `Entity::find().secure().scope_with(&scope)`, `secure_insert::<Entity>(..)`. Gears cannot access raw database connections.
 - **Canonical errors everywhere**: Handlers return `ApiResult<T>` = `Result<T, CanonicalError>` from `toolkit::api::canonical_prelude`; one `impl From<DomainError> for CanonicalError` per gear. Responses are RFC 9457 `application/problem+json`.
 - **Type-safe REST**: Use `OperationBuilder` with an auth call (`.authenticated()`), a license call (`.require_license_features(..)`), and declared error statuses (`.standard_errors()` or `.error_*`).
+- **The host selects gears**: `gears.<name>.enabled: false` keeps a linked gear from running; see [Selecting gears by configuration](08_lifecycle_stateful_tasks.md#selecting-gears-by-configuration).
 - **Config loading is explicit**: `ctx.config()` / `ctx.config_expanded()` require `gears.<name>.config`; use `ctx.config_or_default()` / `ctx.config_expanded_or_default()` only when missing config should fall back to `Default`.
 - **OData macros are in `toolkit-odata-macros`**: Use `toolkit_odata_macros::ODataFilterable`.
 - **ClientHub registration**: `ctx.client_hub().register::<dyn MyGearApi>(api)`; `ctx.client_hub().get::<dyn MyGearApi>()?`.

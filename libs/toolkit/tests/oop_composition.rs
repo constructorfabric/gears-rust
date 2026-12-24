@@ -555,6 +555,39 @@ fn composed_clients_reach_gear_init_before_start() {
     });
 }
 
+/// The process would register its gear in the directory and serve nothing. The switch comes
+/// from the unit's own configuration or from the master's.
+#[test]
+fn a_process_whose_own_gear_is_disabled_does_not_start() {
+    session(RenderedConfig::Unset, async {
+        for composition in [true, false] {
+            let s = Session::new(if composition {
+                Case::Serve
+            } else {
+                Case::Legacy
+            });
+            let mut cfg = config();
+            cfg["gears"][KEY]["enabled"] = json!(false);
+            let mut options = s.options(cfg);
+            let message = if composition {
+                let error = bounded(composed(options)).await.expect_err("refused");
+                sources(&error).join(": ")
+            } else {
+                options.gear_name = KEY.to_owned();
+                let error = bounded(Box::pin(run_oop_with_options(options)))
+                    .await
+                    .expect_err("refused");
+                format!("{error:#}")
+            };
+            assert!(
+                message.contains(&format!("gears.{KEY}.enabled: false")),
+                "{message}"
+            );
+            assert_eq!(*s.fixture.lifecycle.lock(), Lifecycle::default());
+        }
+    });
+}
+
 #[derive(Debug)]
 struct RoleResponse {
     status: u16,

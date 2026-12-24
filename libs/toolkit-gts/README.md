@@ -156,5 +156,5 @@ with the omitted IDs and migration hint. Other crates' global declarations are u
 
 ## Boundary with `types-registry`
 
-- `types-registry` is a **content-agnostic** aggregator. It calls `all_inventory_type_schemas()` / `all_inventory_instances()` and registers whatever it finds. It never names specific types, so adding a new GTS Type requires zero edits in `types-registry`.
+- `types-registry` is a **content-agnostic** aggregator. It calls `inventory_documents_except()`, leaving out what only a disabled gear's own crate declares, and registers whatever it finds. It never names specific types, so adding a new GTS Type requires zero edits in `types-registry`.
 - The inventory is process-global. In in-process runs, `types-registry::init()` already sees every contributing crate's entries. In the future OoP world, each process publishes its own inventory to the remote registry via the SDK; gears are not involved in that either way.

@@ -89,7 +89,7 @@ Constructor Fabric Gears follows a DDD-light structure in which domain logic is 
 
 Constructor Fabric Gears composes systems by declaration and discovery rather than by hand-written assembly code. Gears declare capabilities and dependencies; the runtime discovers them, builds a dependency-ordered registry, and wires the system from those declarations.
 
-**How.** ToolKit uses the `inventory` crate to collect gear registrators across the workspace and feed them into `GearRegistry::discover_and_build()`. The resulting registry is topologically sorted from declared dependencies before the host runtime starts executing phases. This means a gear contributes its capabilities once, in its own crate, and then becomes available to any host binary without bespoke composition glue.
+**How.** ToolKit uses the `inventory` crate to collect gear registrators across the workspace and feed them into `GearRegistry::discover_and_build_enabled()`, which leaves out the gears [disabled by configuration](toolkit_unified_system/08_lifecycle_stateful_tasks.md#selecting-gears-by-configuration). The resulting registry is topologically sorted from declared dependencies before the host runtime starts executing phases. This means a gear contributes its capabilities once, in its own crate, and then becomes available to any host binary without bespoke composition glue.
 
 **Why.** This keeps composition scalable as the repository grows. Adding a gear does not require editing a central switchboard, and dependency ordering becomes a platform guarantee rather than an application-specific convention.
 

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+use crate::config::{ConfigProvider, gear_enabled};
 // Re-exported contracts are referenced but not defined here.
 use crate::contracts;
 
@@ -340,14 +341,53 @@ impl GearRegistry {
 
     /// Discover via inventory, have registrators fill the builder, then build & topo-sort.
     ///
+    /// Every linked gear is included and validated, whatever `gears.<name>.enabled` says.
+    /// A host uses [`Self::discover_and_build_enabled`].
+    ///
     /// # Errors
     /// Returns `RegistryError` if gear discovery or dependency resolution fails.
     pub fn discover_and_build() -> Result<Self, RegistryError> {
+        Self::discover().build_topo_sorted()
+    }
+
+    /// [`Self::discover_and_build`] over the linked gears `config` enables; see
+    /// [`RegistryBuilder::build_enabled`].
+    ///
+    /// # Errors
+    /// As [`RegistryBuilder::build_enabled`].
+    pub fn discover_and_build_enabled(config: &dyn ConfigProvider) -> Result<Self, RegistryError> {
+        Self::discover().build_enabled(config)
+    }
+
+    fn discover() -> RegistryBuilder {
         let mut b = RegistryBuilder::default();
         for r in ::inventory::iter::<Registrator> {
             r.0(&mut b);
         }
-        b.build_topo_sorted()
+        b
+    }
+
+    /// Drop the gears `config` disables from an already built registry. No-op for one built
+    /// with [`RegistryBuilder::build_enabled`] over the same configuration.
+    ///
+    /// The gears are dropped even when a remaining one needs them; the caller must then not
+    /// run the registry.
+    ///
+    /// # Errors
+    /// The message for [`RegistryError::InvalidRegistryConfiguration`] if a switch is not a
+    /// boolean or a remaining gear lists a dropped one in its `deps`. A message, so that the
+    /// host can keep it and refuse the same selection on every call.
+    pub(crate) fn retain_enabled(&mut self, config: &dyn ConfigProvider) -> Result<(), String> {
+        let disabled = disabled_gears(self.gears.iter().map(|e| e.name), config)?;
+        if disabled.is_empty() {
+            return Ok(());
+        }
+        self.gears.retain(|e| !disabled.contains(&e.name));
+        self.grpc_hub
+            .take_if(|hub| disabled.contains(&hub.as_str()));
+        self.grpc_services
+            .retain(|(gear, _)| !disabled.contains(&gear.as_str()));
+        check_disabled_deps(self.gears.iter().map(|e| (e.name, e.deps)), &disabled)
     }
 
     /// (Optional) quick lookup if you need it.
@@ -357,6 +397,44 @@ impl GearRegistry {
             .iter()
             .find(|e| e.name == name)
             .map(|e| e.core.clone())
+    }
+}
+
+/// The gears among `names` that `config` disables, sorted.
+fn disabled_gears(
+    names: impl Iterator<Item = &'static str>,
+    config: &dyn ConfigProvider,
+) -> Result<Vec<&'static str>, String> {
+    let mut names: Vec<_> = names.collect();
+    names.sort_unstable();
+    let mut disabled = Vec::new();
+    for name in names {
+        if !gear_enabled(config, name).map_err(|error| error.to_string())? {
+            disabled.push(name);
+        }
+    }
+    if !disabled.is_empty() {
+        tracing::info!(gears = ?disabled, "Gears disabled by configuration");
+    }
+    Ok(disabled)
+}
+
+/// Refuse an enabled gear (`deps` lists the enabled ones) that needs a disabled one.
+fn check_disabled_deps(
+    deps: impl Iterator<Item = (&'static str, &'static [&'static str])>,
+    disabled: &[&'static str],
+) -> Result<(), String> {
+    let broken = deps
+        .flat_map(|(gear, deps)| deps.iter().map(move |dep| (gear, *dep)))
+        .filter(|(_, dep)| disabled.contains(dep))
+        // The same edge on every start: the builder's maps have no stable order.
+        .min();
+    match broken {
+        None => Ok(()),
+        Some((gear, depends_on)) => Err(format!(
+            "gear '{gear}' requires gear '{depends_on}', which is disabled \
+             (gears.{depends_on}.enabled: false); enable '{depends_on}' or disable '{gear}'"
+        )),
     }
 }
 
@@ -370,8 +448,10 @@ pub struct RegistryBuilder {
     core: HashMap<&'static str, Arc<dyn contracts::Gear>>,
     deps: HashMap<&'static str, &'static [&'static str]>,
     capabilities: HashMap<&'static str, Vec<Capability>>,
-    rest_host: Option<RestHostEntry>,
-    grpc_hub: Option<GrpcHubEntry>,
+    // At most one of each once built. Every candidate is kept until then, so that
+    // alternatives can be linked together and selected by configuration.
+    rest_hosts: Vec<RestHostEntry>,
+    grpc_hubs: Vec<GrpcHubEntry>,
     errors: Vec<String>,
 }
 
@@ -414,13 +494,7 @@ impl RegistryBuilder {
         name: &'static str,
         m: Arc<dyn contracts::ApiGatewayCapability>,
     ) {
-        if let Some((existing, _)) = &self.rest_host {
-            self.errors.push(format!(
-                "Multiple REST host gears detected: '{existing}' and '{name}'. Only one REST host is allowed."
-            ));
-            return;
-        }
-        self.rest_host = Some((name, m));
+        self.rest_hosts.push((name, m));
     }
 
     #[cfg(feature = "db")]
@@ -473,13 +547,7 @@ impl RegistryBuilder {
         name: &'static str,
         m: Arc<dyn contracts::GrpcHubCapability>,
     ) {
-        if let Some((existing, _)) = &self.grpc_hub {
-            self.errors.push(format!(
-                "Multiple gRPC hub gears detected: '{existing}' and '{name}'. Only one gRPC hub is allowed."
-            ));
-            return;
-        }
-        self.grpc_hub = Some((name, m));
+        self.grpc_hubs.push((name, m));
     }
 
     pub fn register_grpc_service_with_meta(
@@ -563,17 +631,26 @@ impl RegistryBuilder {
     /// Validate that all capabilities reference known core gears.
     fn validate_capabilities(&self) -> Result<(), RegistryError> {
         // Check rest_host early
-        if let Some((host_name, _)) = &self.rest_host
+        if let Some((host_name, _)) = self.rest_hosts.first()
             && !self.core.contains_key(host_name)
         {
             return Err(RegistryError::UnknownGear((*host_name).to_owned()));
         }
 
         // Check for configuration errors
-        if !self.errors.is_empty() {
-            return Err(RegistryError::InvalidRegistryConfiguration {
-                errors: self.errors.clone(),
-            });
+        let mut errors = self.errors.clone();
+        if let [(existing, _), rest @ ..] = self.rest_hosts.as_slice() {
+            errors.extend(rest.iter().map(|(name, _)| format!(
+                "Multiple REST host gears detected: '{existing}' and '{name}'. Only one REST host is allowed."
+            )));
+        }
+        if let [(existing, _), rest @ ..] = self.grpc_hubs.as_slice() {
+            errors.extend(rest.iter().map(|(name, _)| format!(
+                "Multiple gRPC hub gears detected: '{existing}' and '{name}'. Only one gRPC hub is allowed."
+            )));
+        }
+        if !errors.is_empty() {
+            return Err(RegistryError::InvalidRegistryConfiguration { errors });
         }
 
         // Validate all capability gear names reference known core gears
@@ -584,7 +661,7 @@ impl RegistryBuilder {
         }
 
         // Validate grpc_hub
-        if let Some((name, _)) = &self.grpc_hub
+        if let Some((name, _)) = self.grpc_hubs.first()
             && !self.core.contains_key(name)
         {
             return Err(RegistryError::UnknownGear((*name).to_owned()));
@@ -677,14 +754,14 @@ impl RegistryBuilder {
             }
 
             // Add rest_host if this gear is the host
-            if let Some((host_name, gear)) = &self.rest_host
+            if let Some((host_name, gear)) = self.rest_hosts.first()
                 && *host_name == name
             {
                 caps.push(Capability::ApiGateway(gear.clone()));
             }
 
             // Add grpc_hub if this gear is the hub
-            if let Some((hub_name, gear)) = &self.grpc_hub
+            if let Some((hub_name, gear)) = self.grpc_hubs.first()
                 && *hub_name == name
             {
                 caps.push(Capability::GrpcHub(gear.clone()));
@@ -701,7 +778,40 @@ impl RegistryBuilder {
         Ok(entries)
     }
 
+    /// [`Self::build_topo_sorted`] over the registered gears `config` enables
+    /// (`gears.<name>.enabled`, `true` when absent).
+    ///
+    /// A disabled gear is removed with its capabilities and `deps` before any validation,
+    /// so what it needs may be missing and it cannot conflict with its alternative.
+    ///
+    /// # Errors
+    /// [`RegistryError::InvalidRegistryConfiguration`] if a switch is not a boolean or an
+    /// enabled gear lists a disabled one in its `deps`, and as [`Self::build_topo_sorted`]
+    /// for the remaining gears.
+    pub fn build_enabled(
+        mut self,
+        config: &dyn ConfigProvider,
+    ) -> Result<GearRegistry, RegistryError> {
+        let refused = |error| RegistryError::InvalidRegistryConfiguration {
+            errors: vec![error],
+        };
+        let disabled = disabled_gears(self.core.keys().copied(), config).map_err(refused)?;
+        self.core.retain(|name, _| !disabled.contains(name));
+        self.deps.retain(|name, _| !disabled.contains(name));
+        self.capabilities.retain(|name, _| !disabled.contains(name));
+        self.rest_hosts.retain(|(name, _)| !disabled.contains(name));
+        self.grpc_hubs.retain(|(name, _)| !disabled.contains(name));
+        check_disabled_deps(
+            self.deps.iter().map(|(name, deps)| (*name, *deps)),
+            &disabled,
+        )
+        .map_err(refused)?;
+        self.build_topo_sorted()
+    }
+
     /// Finalize & topo-sort; verify deps & capability binding to known cores.
+    ///
+    /// Every registered gear is included; [`Self::build_enabled`] honors the configuration.
     ///
     /// # Errors
     /// Returns `RegistryError` if validation fails or a dependency cycle is detected.
@@ -748,7 +858,7 @@ impl RegistryBuilder {
         let entries = self.assemble_entries(&order, &names)?;
 
         // Collect grpc_hub and grpc_services for the final registry
-        let grpc_hub = self.grpc_hub.as_ref().map(|(name, _)| (*name).to_owned());
+        let grpc_hub = self.grpc_hubs.first().map(|(name, _)| (*name).to_owned());
 
         // Collect grpc_services from capabilities
         let mut grpc_services: Vec<(String, Arc<dyn contracts::GrpcServiceCapability>)> =
@@ -1144,7 +1254,168 @@ mod tests {
         assert!(registry.is_ok(), "Registry should build successfully");
     }
 
+    /* ------------------- Selection by configuration ------------------- */
+
+    /// The `gears` section.
+    struct Gears(serde_json::Value);
+    impl ConfigProvider for Gears {
+        fn get_gear_config(&self, gear: &str) -> Option<&serde_json::Value> {
+            self.0.get(gear)
+        }
+    }
+
+    fn disabling(gears: &[&str]) -> Gears {
+        Gears(
+            gears
+                .iter()
+                .map(|gear| ((*gear).to_owned(), serde_json::json!({ "enabled": false })))
+                .collect(),
+        )
+    }
+
+    fn names(registry: &GearRegistry) -> Vec<&'static str> {
+        registry.gears().iter().map(GearEntry::name).collect()
+    }
+
+    fn core(b: &mut RegistryBuilder, name: &'static str, deps: &'static [&'static str]) {
+        b.register_core_with_meta(name, deps, Arc::new(DummyCore));
+    }
+
+    #[test]
+    fn without_configuration_every_gear_is_enabled() {
+        let mut b = RegistryBuilder::default();
+        core(&mut b, "a", &[]);
+        core(&mut b, "b", &["a"]);
+        let registry = b.build_enabled(&disabling(&[])).unwrap();
+        assert_eq!(names(&registry), ["a", "b"]);
+    }
+
+    /// The disabled gear leaves with its capabilities and its own `deps`: one that is not
+    /// linked at all does not matter.
+    #[test]
+    fn a_disabled_gear_is_removed_before_validation() {
+        let mut b = RegistryBuilder::default();
+        core(&mut b, "kept", &[]);
+        core(&mut b, "off", &["not_linked", "also_off"]);
+        core(&mut b, "also_off", &["off"]);
+        b.register_rest_with_meta("off", Arc::new(DummyRest));
+        b.register_rest_host_with_meta("off", Arc::new(DummyRestHost));
+        b.register_grpc_hub_with_meta("off", Arc::new(DummyGrpc));
+        b.register_grpc_service_with_meta("off", Arc::new(DummyGrpc));
+
+        let registry = b.build_enabled(&disabling(&["off", "also_off"])).unwrap();
+
+        assert_eq!(names(&registry), ["kept"]);
+        assert!(registry.grpc_hub.is_none() && registry.grpc_services.is_empty());
+    }
+
+    #[test]
+    fn an_enabled_gear_needing_a_disabled_one_is_refused_naming_both() {
+        let mut b = RegistryBuilder::default();
+        core(&mut b, "base", &[]);
+        core(&mut b, "consumer", &["base"]);
+        core(&mut b, "another", &["base"]);
+
+        let err = b.build_enabled(&disabling(&["base"])).unwrap_err();
+
+        assert!(
+            matches!(&err, RegistryError::InvalidRegistryConfiguration { .. }),
+            "{err:?}"
+        );
+        // The same edge on every start.
+        let message = err.to_string();
+        assert!(
+            message.contains("gear 'another' requires gear 'base'")
+                && message.contains("gears.base.enabled: false"),
+            "{message}"
+        );
+    }
+
+    /// Alternatives can be linked together; one host and one hub must remain.
+    #[test]
+    fn alternative_hosts_are_selected_by_configuration() {
+        let builder = || {
+            let mut b = RegistryBuilder::default();
+            for name in ["one", "two"] {
+                core(&mut b, name, &[]);
+                b.register_rest_host_with_meta(name, Arc::new(DummyRestHost));
+                b.register_grpc_hub_with_meta(name, Arc::new(DummyGrpc));
+            }
+            b
+        };
+
+        let registry = builder().build_enabled(&disabling(&["one"])).unwrap();
+        assert_eq!(names(&registry), ["two"]);
+        assert_eq!(registry.grpc_hub.as_deref(), Some("two"));
+
+        let err = builder().build_topo_sorted().unwrap_err().to_string();
+        for conflict in ["REST host gears", "gRPC hub gears"] {
+            assert!(
+                err.contains(&format!("Multiple {conflict} detected: 'one' and 'two'")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_switch_that_is_not_a_boolean_fails_the_build() {
+        let mut b = RegistryBuilder::default();
+        core(&mut b, "a", &[]);
+        let config = Gears(serde_json::json!({ "a": { "enabled": "no" } }));
+        let err = b.build_enabled(&config).unwrap_err();
+        assert!(
+            matches!(&err, RegistryError::InvalidRegistryConfiguration { errors }
+                if errors[0].contains("gears.a.enabled must be true or false")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn a_built_registry_drops_the_disabled_gears() {
+        let build = || {
+            let mut b = RegistryBuilder::default();
+            core(&mut b, "hub", &[]);
+            core(&mut b, "off", &["hub"]);
+            core(&mut b, "kept", &[]);
+            b.register_grpc_hub_with_meta("hub", Arc::new(DummyGrpc));
+            b.register_grpc_service_with_meta("off", Arc::new(DummyGrpc));
+            b.build_topo_sorted().unwrap()
+        };
+
+        let mut registry = build();
+        registry.retain_enabled(&disabling(&["off"])).unwrap();
+        let mut left = names(&registry);
+        left.sort_unstable();
+        assert_eq!(left, ["hub", "kept"]);
+        assert_eq!(registry.grpc_hub.as_deref(), Some("hub"));
+        assert!(registry.grpc_services.is_empty());
+
+        let mut registry = build();
+        let err = registry.retain_enabled(&disabling(&["hub"])).unwrap_err();
+        assert!(
+            err.starts_with("gear 'off' requires gear 'hub', which is disabled"),
+            "{err}"
+        );
+        assert!(registry.grpc_hub.is_none());
+    }
+
     /* Test helper implementations */
+    struct DummyGrpc;
+    impl contracts::GrpcHubCapability for DummyGrpc {
+        fn bound_endpoint(&self) -> Option<String> {
+            None
+        }
+    }
+    #[async_trait::async_trait]
+    impl contracts::GrpcServiceCapability for DummyGrpc {
+        async fn get_grpc_services(
+            &self,
+            _ctx: &GearCtx,
+        ) -> anyhow::Result<Vec<contracts::RegisterGrpcServiceFn>> {
+            Ok(Vec::new())
+        }
+    }
+
     #[derive(Default, Clone)]
     struct DummyRest;
     impl contracts::RestApiCapability for DummyRest {

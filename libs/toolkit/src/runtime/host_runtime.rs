@@ -207,7 +207,12 @@ fn arm_force_exit_watchdog(
 /// Owns the lifecycle orchestration for `ToolKit`: encapsulates all runtime
 /// state and drives gears through the full lifecycle (see gear docs).
 pub struct HostRuntime {
+    /// The enabled gears only.
     registry: GearRegistry,
+    /// Whether the configured gear selection can run; if not, every entry point refuses with
+    /// this message. `new` also takes registries built without the configuration and cannot
+    /// fail.
+    selection: Result<(), String>,
     ctx_builder: GearContextBuilder,
     instance_id: Uuid,
     gear_manager: Arc<GearManager>,
@@ -279,15 +284,21 @@ impl HostRuntime {
     /// Create a new `HostRuntime` instance.
     ///
     /// This prepares all runtime components but does not start any lifecycle phases.
+    ///
+    /// Gears and `OoP` children that `gears_cfg` disables (`gears.<name>.enabled: false`)
+    /// are dropped, also from a `registry` built without the configuration. If an enabled
+    /// gear needs a disabled one, running the phases fails before any gear is called.
     pub fn new(
-        registry: GearRegistry,
+        mut registry: GearRegistry,
         gears_cfg: Arc<dyn ConfigProvider>,
         db_options: DbOptions,
         client_hub: Arc<ClientHub>,
         cancel: CancellationToken,
         instance_id: Uuid,
-        oop_options: Option<OopSpawnOptions>,
+        mut oop_options: Option<OopSpawnOptions>,
     ) -> Self {
+        let selection = select_gears(&mut registry, oop_options.as_mut(), gears_cfg.as_ref());
+
         // Create runtime-owned components for system gears
         let gear_manager = Arc::new(GearManager::new());
         let grpc_installers = Arc::new(GrpcInstallerStore::new());
@@ -326,6 +337,7 @@ impl HostRuntime {
 
         Self {
             registry,
+            selection,
             ctx_builder,
             instance_id,
             gear_manager,
@@ -406,6 +418,16 @@ impl HostRuntime {
         self
     }
 
+    /// Fail if the configured gear selection cannot run. Called before anything binds,
+    /// connects or calls a gear. Retrying does not help: the refused selection stays refused.
+    fn check_selection(&self) -> Result<(), RegistryError> {
+        self.selection
+            .clone()
+            .map_err(|error| RegistryError::InvalidRegistryConfiguration {
+                errors: vec![error],
+            })
+    }
+
     /// The system group (`system = true`) or the application group, in
     /// topological order.
     fn group(&self, system: bool) -> Vec<&GearEntry> {
@@ -438,6 +460,7 @@ impl HostRuntime {
     /// # Errors
     /// Returns `RegistryError` if runtime wiring or a `pre_init` fails.
     pub async fn run_pre_init_phase(&self) -> Result<(), RegistryError> {
+        self.check_selection()?;
         self.run_pre_init_phase_for(&self.by_group()).await
     }
 
@@ -730,18 +753,33 @@ impl HostRuntime {
     /// client, so this phase never waits on provider availability (ADR-0007).
     /// A no-op when no consumer is registered, preserving the phase-order
     /// invariants relied on by existing tests.
-    #[cfg_attr(
-        not(test),
-        expect(clippy::unused_self, reason = "reads the test override in test builds")
-    )]
-    fn consumer_registrations(&self) -> Vec<&'static crate::discovery::ConsumerRegistration> {
+    ///
+    /// Registrations are collected at link time, so those of a disabled owner are left out
+    /// here: they would wire a client process-wide and gate `/readyz` on its provider. A
+    /// disabled *provider* stays in: its consumers resolve it as any gear of another process.
+    fn consumer_registrations(
+        &self,
+    ) -> Result<Vec<&'static crate::discovery::ConsumerRegistration>, RegistryError> {
+        let linked = || {
+            inventory::iter::<crate::discovery::ConsumerRegistration>
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
         #[cfg(test)]
-        if let Some(regs) = &self.consumer_registrations {
-            return regs.clone();
+        let linked = self.consumer_registrations.clone().unwrap_or_else(linked);
+        #[cfg(not(test))]
+        let linked = linked();
+        let mut enabled = Vec::with_capacity(linked.len());
+        for reg in linked {
+            if crate::config::gear_enabled(self.gears_cfg.as_ref(), reg.owner_gear).map_err(
+                |error| RegistryError::InvalidRegistryConfiguration {
+                    errors: vec![error.to_string()],
+                },
+            )? {
+                enabled.push(reg);
+            }
         }
-        inventory::iter::<crate::discovery::ConsumerRegistration>
-            .into_iter()
-            .collect()
+        Ok(enabled)
     }
 
     /// Wire `regs` instead of the linked registrations.
@@ -1094,7 +1132,7 @@ impl HostRuntime {
     /// Refuse a local advertised provider missing the contract: discovery would
     /// route publication back to itself (e.g. an embedded registry without a DB).
     fn wire_registry_clients(&self, manifests: &[GtsPublicationPlan]) -> Result<(), RegistryError> {
-        self.wire_registry_clients_over(manifests, &self.consumer_registrations())
+        self.wire_registry_clients_over(manifests, &self.consumer_registrations()?)
     }
 
     /// [`Self::wire_registry_clients`] over the given consumer registrations.
@@ -2098,6 +2136,7 @@ impl HostRuntime {
                 tracing::info!("Running in migration mode (pre-init + db phases only)");
             }
         }
+        self.check_selection()?;
 
         // Migration-only: pre-init and migrations of every gear, then exit.
         if mode == RunMode::MigrateOnly {
@@ -2168,7 +2207,7 @@ impl HostRuntime {
         // client that would be wired before its provider, fails before any
         // gear runs or anything is written.
         let manifests = self.build_gts_manifests()?;
-        let regs = self.consumer_registrations();
+        let regs = self.consumer_registrations()?;
         self.check_wiring_groups(&manifests, &regs)?;
         let mut rest = self.bind_rest_bootstrap().await?;
 
@@ -2345,6 +2384,9 @@ impl HostRuntime {
         use crate::runtime::ReadinessState;
 
         tracing::info!("Running OoP serving lifecycle");
+        self.check_selection()?;
+        // The process registers in the directory under this name.
+        crate::config::ensure_own_gear_enabled(self.gears_cfg.as_ref(), &options.gear_name)?;
 
         // Make the directory client reachable to the proxy-wiring phase, which
         // resolves remote `#[toolkit::consumes]` providers through the
@@ -2459,7 +2501,7 @@ impl HostRuntime {
         };
 
         let manifests = self.build_gts_manifests()?;
-        let regs = self.consumer_registrations();
+        let regs = self.consumer_registrations()?;
         self.check_wiring_groups(&manifests, &regs)?;
 
         // System group, complete before the application group.
@@ -2543,6 +2585,28 @@ impl HostRuntime {
         self.dep_checker.mark_resolved(PREPARATION_GATE);
         Ok(AppStartup::Started)
     }
+}
+
+/// Drop the gears and `OoP` children `config` disables; an error if a remaining gear needs
+/// a dropped one or a switch is invalid.
+fn select_gears(
+    registry: &mut GearRegistry,
+    children: Option<&mut OopSpawnOptions>,
+    config: &dyn ConfigProvider,
+) -> Result<(), String> {
+    registry.retain_enabled(config)?;
+    if let Some(children) = children {
+        let mut enabled = Vec::with_capacity(children.gears.len());
+        for child in std::mem::take(&mut children.gears) {
+            if crate::config::gear_enabled(config, &child.gear_name)
+                .map_err(|error| error.to_string())?
+            {
+                enabled.push(child);
+            }
+        }
+        children.gears = enabled;
+    }
+    Ok(())
 }
 
 /// The transports one gear consumes one dep over, and whether its
@@ -4753,6 +4817,11 @@ mod tests {
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "host_runtime_preparation_tests.rs"]
 mod host_runtime_preparation_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "host_runtime_selection_tests.rs"]
+mod host_runtime_selection_tests;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

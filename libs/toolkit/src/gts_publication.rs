@@ -94,7 +94,9 @@ use serde::de::DeserializeOwned;
 use tokio_util::sync::CancellationToken;
 
 use crate::client_hub::ClientHub;
-use crate::config::{ConfigError, ConfigProvider, gear_config_or_default, gear_config_required};
+use crate::config::{
+    ConfigError, ConfigProvider, gear_config_or_default, gear_config_required, gear_enabled,
+};
 
 use toolkit_gts::local::DeclarationMerge;
 pub use toolkit_gts::local::DeclarationSource;
@@ -542,11 +544,7 @@ impl GtsPublicationDescriptor {
     /// Entity generation, collection, parsing or declaration merging fails.
     pub fn build_gts_manifest(&self, config: &dyn ConfigProvider) -> anyhow::Result<GtsManifest> {
         let mut merge = DeclarationMerge::default();
-        let declarations = std::panic::catch_unwind(self.declarations).map_err(|payload| {
-            let detail = panic_detail(payload, "collector panicked without a text diagnostic");
-            anyhow::anyhow!("{}: GTS declarations: {detail}", self.gear)
-        })?;
-        for source in declarations {
+        for source in self.collect_declarations()? {
             merge.add_source(source);
         }
         if let Some(entities) = self.entities {
@@ -559,6 +557,19 @@ impl GtsPublicationDescriptor {
             documents: merge.finish()?,
         })
     }
+
+    /// The collectors of the `crates` list.
+    fn collect_declarations(&self) -> anyhow::Result<Vec<DeclarationSource>> {
+        collect(self.gear, self.declarations)
+    }
+}
+
+/// Run a collector of `gear`; a misdeclared one is an error, not a panic.
+fn collect<T>(gear: &str, collector: fn() -> T) -> anyhow::Result<T> {
+    std::panic::catch_unwind(collector).map_err(|payload| {
+        let detail = panic_detail(payload, "collector panicked without a text diagnostic");
+        anyhow::anyhow!("{gear}: GTS declarations: {detail}")
+    })
 }
 
 impl fmt::Debug for GtsPublicationDescriptor {
@@ -575,6 +586,25 @@ pub struct GtsPublicationRegistration(pub &'static GtsPublicationDescriptor);
 
 inventory::collect!(GtsPublicationRegistration);
 
+/// The collector of a publishing gear's own crate (`crates = [crate]`), registered by
+/// `#[toolkit::gear(gts_publication(...))]` beside the descriptor. The descriptor lists the
+/// same declarations without telling them from those of the library crates, whose
+/// documents other linked gears may need too.
+pub struct GtsOwnDeclarations {
+    gear: &'static str,
+    declarations: fn() -> Vec<(String, String)>,
+}
+
+impl GtsOwnDeclarations {
+    /// `declarations` is the crate's generated `gts_declarations`.
+    #[must_use]
+    pub const fn new(gear: &'static str, declarations: fn() -> Vec<(String, String)>) -> Self {
+        Self { gear, declarations }
+    }
+}
+
+inventory::collect!(GtsOwnDeclarations);
+
 /// Every publication descriptor linked into this binary, sorted by gear.
 #[must_use]
 pub fn linked_descriptors() -> Vec<&'static GtsPublicationDescriptor> {
@@ -584,6 +614,69 @@ pub fn linked_descriptors() -> Vec<&'static GtsPublicationDescriptor> {
         .collect();
     out.sort_by_key(|d| d.gear);
     out
+}
+
+/// [`linked_descriptors`] of the gears `config` enables (`gears.<gear>.enabled`): what this
+/// binary publishes under `config`.
+///
+/// # Errors
+/// A gear's switch is not a boolean ([`crate::config::gear_enabled`]).
+pub fn enabled_descriptors(
+    config: &dyn ConfigProvider,
+) -> Result<Vec<&'static GtsPublicationDescriptor>, ConfigError> {
+    let mut enabled = Vec::new();
+    for descriptor in linked_descriptors() {
+        if gear_enabled(config, descriptor.gear)? {
+            enabled.push(descriptor);
+        }
+    }
+    Ok(enabled)
+}
+
+/// The GTS ids only disabled gears declare in their own crates (`crates = [crate]`), for a
+/// registry that seeds itself from the link-time inventory: those declarations are linked
+/// although their gear does not run.
+///
+/// What a disabled gear lists from its SDK crates is not included. An SDK is linked by the
+/// gear's consumers too, and their documents may derive from its types while the gear itself
+/// runs in another process.
+///
+/// # Errors
+/// A gear's switch is not a boolean, or a disabled gear's collector is misdeclared.
+pub fn disabled_declarations(
+    config: &dyn ConfigProvider,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    withheld_declarations(
+        inventory::iter::<GtsOwnDeclarations>.into_iter(),
+        &enabled_descriptors(config)?,
+        config,
+    )
+}
+
+fn withheld_declarations<'a>(
+    own: impl Iterator<Item = &'a GtsOwnDeclarations>,
+    enabled: &[&GtsPublicationDescriptor],
+    config: &dyn ConfigProvider,
+) -> anyhow::Result<std::collections::BTreeSet<String>> {
+    let mut withheld = std::collections::BTreeSet::new();
+    for own in own {
+        if !gear_enabled(config, own.gear)? {
+            let declarations = collect(own.gear, own.declarations)?;
+            withheld.extend(declarations.into_iter().map(|(id, _)| id));
+        }
+    }
+    if withheld.is_empty() {
+        return Ok(withheld);
+    }
+    // Two gears of one crate share its collector.
+    for descriptor in enabled {
+        for source in descriptor.collect_declarations()? {
+            for (id, _) in source.declarations {
+                withheld.remove(&id);
+            }
+        }
+    }
+    Ok(withheld)
 }
 
 /// The runtime side of a gear's publication, generated by

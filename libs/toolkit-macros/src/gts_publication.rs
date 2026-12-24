@@ -65,6 +65,21 @@ pub fn expand(cfg: &GtsPublication, ident: &Ident, name: &LitStr) -> TokenStream
         let (call, origin) = declarations_of(path);
         quote! { ::toolkit::gts_publication::DeclarationSource::new(#origin, #call) }
     });
+    // `crate` or `crate::module`: the gear's own crate, not a library it lists.
+    let own_declarations = cfg
+        .crates
+        .iter()
+        .filter(|path| path.segments[0].ident == "crate")
+        .map(|path| {
+            quote! {
+                ::toolkit::inventory::submit! {
+                    ::toolkit::gts_publication::GtsOwnDeclarations::new(
+                        #name,
+                        #path::gts_declarations,
+                    )
+                }
+            }
+        });
     let entities = cfg.entities.as_ref().map_or_else(
         || quote! { ::core::option::Option::None },
         |path| {
@@ -153,6 +168,8 @@ pub fn expand(cfg: &GtsPublication, ident: &Ident, name: &LitStr) -> TokenStream
         ::toolkit::inventory::submit! {
             ::toolkit::gts_publication::GtsPublicationRegistration(&#ident::__TOOLKIT_GTS_PUBLICATION)
         }
+
+        #(#own_declarations)*
 
         #[doc(hidden)]
         fn #wire_fn(

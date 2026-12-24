@@ -66,6 +66,50 @@ pub trait ConfigProvider: Send + Sync {
     fn get_gear_config(&self, gear_name: &str) -> Option<&serde_json::Value>;
 }
 
+/// `gears.<gear>.enabled`: whether the host runs a gear it links or spawns.
+///
+/// Owned by the runtime and read before dependency validation; not the gear's own
+/// `gears.<gear>.config.enabled`, which only the gear interprets.
+pub const GEAR_ENABLED_KEY: &str = "enabled";
+
+/// Whether `gears.<gear>.enabled` lets the gear run: `true` unless it is set to `false`,
+/// so also for a gear absent from the configuration.
+///
+/// # Errors
+/// Returns `ConfigError::InvalidConfig` if the value is not a boolean: a mistyped switch
+/// must not start a gear the operator meant to disable.
+pub fn gear_enabled(provider: &dyn ConfigProvider, gear_name: &str) -> Result<bool, ConfigError> {
+    use serde::de::Error as _;
+
+    let Some(value) = provider
+        .get_gear_config(gear_name)
+        .and_then(|gear| gear.get(GEAR_ENABLED_KEY))
+    else {
+        return Ok(true);
+    };
+    value.as_bool().ok_or_else(|| ConfigError::InvalidConfig {
+        gear: gear_name.to_owned(),
+        cause: serde_json::Error::custom(format!(
+            "gears.{gear_name}.{GEAR_ENABLED_KEY} must be true or false"
+        )),
+    })
+}
+
+/// Refuse to run a process whose own gear is disabled: it would register in the directory
+/// under the gear's name and serve nothing.
+#[cfg(feature = "bootstrap")]
+pub(crate) fn ensure_own_gear_enabled(
+    provider: &dyn ConfigProvider,
+    gear_name: &str,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        gear_enabled(provider, gear_name)?,
+        "this process runs gear '{gear_name}', which is disabled \
+         (gears.{gear_name}.enabled: false); enable it or do not start the process"
+    );
+    Ok(())
+}
+
 /// Lenient configuration loader that falls back to defaults.
 ///
 /// This function provides forgiving behavior for gears that don't require configuration:
@@ -203,6 +247,46 @@ mod tests {
     impl ConfigProvider for MockConfigProvider {
         fn get_gear_config(&self, gear_name: &str) -> Option<&serde_json::Value> {
             self.gears.get(gear_name)
+        }
+    }
+
+    // ========== Tests for the gear switch (gear_enabled) ==========
+
+    struct Section(Option<serde_json::Value>);
+
+    impl ConfigProvider for Section {
+        fn get_gear_config(&self, _gear: &str) -> Option<&serde_json::Value> {
+            self.0.as_ref()
+        }
+    }
+
+    #[test]
+    fn a_gear_is_enabled_unless_its_switch_is_false() {
+        for (section, enabled) in [
+            (None, true),
+            (Some(json!({})), true),
+            (Some(json!({ "enabled": true })), true),
+            (Some(json!({ "enabled": false })), false),
+            // The gear's own setting is not the host's switch.
+            (Some(json!({ "config": { "enabled": false } })), true),
+        ] {
+            assert_eq!(
+                gear_enabled(&Section(section.clone()), "g").unwrap(),
+                enabled,
+                "{section:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_switch_that_is_not_a_boolean_is_refused_naming_the_gear() {
+        for value in [json!("false"), json!(0), json!(null)] {
+            let err = gear_enabled(&Section(Some(json!({ "enabled": value }))), "g").unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::InvalidConfig { gear, cause }
+                    if gear == "g" && cause.to_string().contains("gears.g.enabled")),
+                "{err:?}"
+            );
         }
     }
 

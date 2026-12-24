@@ -128,6 +128,10 @@ fn read_config(config: &AppConfig) -> Result<EventBrokerConfig, OopCompositionEr
     {
         return Err(invalid("gears (move foreign gear sections to the host)"));
     }
+    // Startup refuses a process whose own gear is disabled; the offline check must too.
+    if !matches!(toolkit::gear_enabled(config, "event-broker"), Ok(true)) {
+        return Err(invalid("gears.event-broker.enabled must be true"));
+    }
     toolkit::gear_config_required(config, "event-broker").map_err(|_| {
         let rule = process_decode_rule(config).and_then(|rule| {
             // Omitting the optional process section isolates independent gear decode failures.
