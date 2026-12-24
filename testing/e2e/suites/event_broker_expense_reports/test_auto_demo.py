@@ -183,7 +183,7 @@ def test_a_migrate_run_after_the_stack_is_up_applies_nothing(ebxr):
         )
         assert run.returncode == 0, f"{attempt} migrate run failed:\n{run.stdout}\n{run.stderr}"
         assert _migration_line(run.stdout + run.stderr) == (
-            'DB migrations completed gear="reports" applied=0 skipped=5'
+            'DB migrations completed gear="reports" applied=0 skipped=6'
         )
 
 
@@ -211,7 +211,7 @@ def test_a_restarted_reports_api_applies_no_migration(ebxr):
         assert logs.returncode == 0, logs.stderr
         if "DB migrations completed" in logs.stdout:
             assert _migration_line(logs.stdout) == (
-                'DB migrations completed gear="reports" applied=0 skipped=5'
+                'DB migrations completed gear="reports" applied=0 skipped=6'
             )
             return
         time.sleep(2)

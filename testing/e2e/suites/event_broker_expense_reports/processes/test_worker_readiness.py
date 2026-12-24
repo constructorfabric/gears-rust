@@ -23,19 +23,16 @@ ATTEMPTS_BOUND_SECONDS = 30
 SIGN_IN_BOUND_SECONDS = 30
 
 
-async def test_a_worker_is_ready_only_after_every_tenant_consumer_joined(pod_platform, tmp_path):
+async def test_a_worker_is_ready_only_after_every_tenant_consumer_joined(pod_platform):
     tenants = [pod_platform.unused_tenant(), pod_platform.unused_tenant()]
     url = pod_platform.start_worker(
-        "worker-two-tenants",
-        tmp_path / "reports.db",
-        tenants,
-        {"REPLICA_ID": "worker-two-tenants"},
+        "worker-two-tenants", tenants, {"REPLICA_ID": "worker-two-tenants"}
     )
     pod_platform.wait_until_ready("worker-two-tenants", url)
 
     # Each consumer reports its partitions on its own task.
     resuming = await pod_platform.log_lines("worker-two-tenants", RESUMING, count=16)
-    groups = stored_groups(tmp_path / "reports.db")
+    groups = stored_groups(pod_platform.database("reports"), *tenants)
     assert sorted(groups) == sorted(tenants)
 
     joined = await pod_platform.log_lines("worker-two-tenants", JOINED, count=2)
@@ -79,12 +76,11 @@ async def test_a_worker_is_ready_only_after_every_tenant_consumer_joined(pod_pla
 
 
 async def test_a_worker_without_its_broker_stays_unready_and_keeps_trying_to_start(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant, other_tenant = pod_platform.unused_tenant(), pod_platform.unused_tenant()
     url = pod_platform.start_worker(
         "worker-no-broker",
-        tmp_path / "reports.db",
         [tenant, other_tenant],
         {"REPLICA_ID": "worker-no-broker"},
         broker_url=pod_platform.unused_url(),
@@ -112,15 +108,12 @@ async def test_a_worker_without_its_broker_stays_unready_and_keeps_trying_to_sta
 
 
 async def test_a_worker_stopped_while_it_signs_in_exits_well_within_its_stop_timeout(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant = pod_platform.unused_tenant()
     asked = pod_platform.identity_provider.hold(pod_platform.client_id(tenant))
     pod_platform.start_worker(
-        "worker-signing-in",
-        tmp_path / "reports.db",
-        [tenant],
-        {"REPLICA_ID": "worker-signing-in"},
+        "worker-signing-in", [tenant], {"REPLICA_ID": "worker-signing-in"}
     )
     assert await asyncio.to_thread(asked.wait, SIGN_IN_BOUND_SECONDS), (
         "no token request to hold; the worker logged "
@@ -137,12 +130,11 @@ async def test_a_worker_stopped_while_it_signs_in_exits_well_within_its_stop_tim
 
 
 async def test_a_worker_stopped_between_start_attempts_exits_well_within_its_stop_timeout(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant = pod_platform.unused_tenant()
     pod_platform.start_worker(
         "worker-between-attempts",
-        tmp_path / "reports.db",
         [tenant],
         {"REPLICA_ID": "worker-between-attempts"},
         broker_url=pod_platform.unused_url(),

@@ -7,12 +7,15 @@ trigger that acts as another worker and stores its group just before this one do
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 import httpx
 
 from .broker_events import read_from_earliest
+from .postgres import Database
 from .stack import START_BOUND_SECONDS
-from .worker_database import execute, stored_groups
+from .worker_database import stored_groups
 
 REQUESTED = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~"
 READY = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~"
@@ -26,7 +29,7 @@ WORKER_READY = "worker ready: every tenant consumer joined"
 
 
 async def test_a_stored_group_the_broker_does_not_know_is_replaced_by_a_new_one(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant = pod_platform.unused_tenant()
     worker_id = pod_platform.worker_subject(tenant)
@@ -35,18 +38,14 @@ async def test_a_stored_group_the_broker_does_not_know_is_replaced_by_a_new_one(
     user = pod_platform.identity_provider.employee_token(user_id, tenant)
     lost_group = "9a580000-0000-4000-8000-000000000001"
     report_id = "f5800000-0000-4000-8000-000000000001"
-    database = tmp_path / "reports.db"
-    status, log = pod_platform.run_migrate_job("migrate-lost-group", database)
-    assert status == 0, log
-    execute(
-        database,
-        "INSERT INTO worker_consumer_group (tenant_id, group_id) VALUES (?, ?)",
-        uuid.UUID(tenant).bytes,
-        uuid.UUID(lost_group).bytes,
+    database = pod_platform.database("reports")
+    database.execute(
+        "INSERT INTO worker_consumer_group (tenant_id, group_id) "
+        f"VALUES ('{tenant}', '{lost_group}')"
     )
 
     url = pod_platform.start_worker(
-        "worker-lost-group", database, [tenant], {"REPLICA_ID": "worker-lost-group"}
+        "worker-lost-group", [tenant], {"REPLICA_ID": "worker-lost-group"}
     )
     pod_platform.wait_until_ready("worker-lost-group", url)
 
@@ -72,7 +71,7 @@ async def test_a_stored_group_the_broker_does_not_know_is_replaced_by_a_new_one(
         assert published.text == ""
         committed = await pod_platform.log_lines("worker-lost-group", READY_COMMITTED, count=1)
 
-        groups = stored_groups(database)
+        groups = stored_groups(database, tenant)
         assert list(groups) == [tenant]
         assert groups[tenant] != lost_group
         # Listed before the first read below: a reader's group is one of the tenant's too.
@@ -142,7 +141,7 @@ async def test_a_stored_group_the_broker_does_not_know_is_replaced_by_a_new_one(
 
 
 async def test_a_pod_that_loses_the_store_race_deletes_its_group_and_takes_the_stored_one(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant = pod_platform.unused_tenant()
     worker_id = pod_platform.worker_subject(tenant)
@@ -150,9 +149,7 @@ async def test_a_pod_that_loses_the_store_race_deletes_its_group_and_takes_the_s
     user_id = str(uuid.uuid4())
     user = pod_platform.identity_provider.employee_token(user_id, tenant)
     report_id = "f5800000-0000-4000-8000-000000000002"
-    database = tmp_path / "reports.db"
-    status, log = pod_platform.run_migrate_job("migrate-lost-race", database)
-    assert status == 0, log
+    database = pod_platform.database("reports")
 
     async with httpx.AsyncClient(
         base_url=pod_platform.broker_url, timeout=10, trust_env=False
@@ -173,12 +170,11 @@ async def test_a_pod_that_loses_the_store_race_deletes_its_group_and_takes_the_s
             "description": None,
             "created_at": created.json()["created_at"],
         }
-        execute(database, _another_pod_stores_first(tenant, other_pods_group))
-
-        url = pod_platform.start_worker(
-            "worker-lost-race", database, [tenant], {"REPLICA_ID": "worker-lost-race"}
-        )
-        pod_platform.wait_until_ready("worker-lost-race", url)
+        with _another_pod_stores_first(database, tenant, other_pods_group):
+            url = pod_platform.start_worker(
+                "worker-lost-race", [tenant], {"REPLICA_ID": "worker-lost-race"}
+            )
+            pod_platform.wait_until_ready("worker-lost-race", url)
         published = await broker.post(
             "/event-broker/v1/events",
             headers={"authorization": f"Bearer {user}"},
@@ -198,7 +194,7 @@ async def test_a_pod_that_loses_the_store_race_deletes_its_group_and_takes_the_s
         assert published.text == ""
         committed = await pod_platform.log_lines("worker-lost-race", READY_COMMITTED, count=1)
 
-        assert stored_groups(database) == {tenant: other_pods_group}
+        assert stored_groups(database, tenant) == {tenant: other_pods_group}
         # Listed before the first read below: a reader's group is one of the tenant's too.
         listed = await broker.get(
             "/event-broker/v1/consumer-groups", headers={"authorization": f"Bearer {worker}"}
@@ -263,28 +259,24 @@ async def test_a_pod_that_loses_the_store_race_deletes_its_group_and_takes_the_s
 
 
 async def test_a_worker_that_cannot_store_its_group_keeps_trying_and_is_ready_once_it_can(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant = pod_platform.unused_tenant()
     worker_id = pod_platform.worker_subject(tenant)
     worker = pod_platform.identity_provider.worker_token(worker_id, tenant)
     unknown_group = "9a580000-0000-4000-8000-000000000003"
-    database = tmp_path / "reports.db"
-    status, log = pod_platform.run_migrate_job("migrate-no-store", database)
-    assert status == 0, log
-    execute(database, _another_pod_stores_first(tenant, unknown_group))
-
-    url = pod_platform.start_worker(
-        "worker-no-store", database, [tenant], {"REPLICA_ID": "worker-no-store"}
-    )
-    # Counted from the start of the process.
-    failed = await pod_platform.log_lines(
-        "worker-no-store", START_FAILED, count=2, seconds=START_BOUND_SECONDS
-    )
-    gone = await pod_platform.log_lines("worker-no-store", GROUP_GONE, count=5)
-    async with httpx.AsyncClient(base_url=url, timeout=10, trust_env=False) as service:
-        unready = await service.get("/readyz")
-    execute(database, "DROP TRIGGER another_pod_stores_first")
+    database = pod_platform.database("reports")
+    with _another_pod_stores_first(database, tenant, unknown_group):
+        url = pod_platform.start_worker(
+            "worker-no-store", [tenant], {"REPLICA_ID": "worker-no-store"}
+        )
+        # Counted from the start of the process.
+        failed = await pod_platform.log_lines(
+            "worker-no-store", START_FAILED, count=2, seconds=START_BOUND_SECONDS
+        )
+        gone = await pod_platform.log_lines("worker-no-store", GROUP_GONE, count=5)
+        async with httpx.AsyncClient(base_url=url, timeout=10, trust_env=False) as service:
+            unready = await service.get("/readyz")
 
     assert unready.status_code == 503, unready.text
     assert unready.json() == {"state": "starting", "ready": False}
@@ -312,7 +304,7 @@ async def test_a_worker_that_cannot_store_its_group_keeps_trying_and_is_ready_on
         {"message": WORKER_READY, "replica": "worker-no-store", "tenants": tenant}
     ]
     pod_platform.wait_until_ready("worker-no-store", url)
-    groups = stored_groups(database)
+    groups = stored_groups(database, tenant)
     assert list(groups) == [tenant]
     assert groups[tenant] != unknown_group
     async with httpx.AsyncClient(
@@ -337,14 +329,25 @@ async def test_a_worker_that_cannot_store_its_group_keeps_trying_and_is_ready_on
     }
 
 
-def _another_pod_stores_first(tenant: str, group: str) -> str:
-    """The trigger that stores `group` for `tenant` just before each insert of the worker.
+@contextmanager
+def _another_pod_stores_first(database: Database, tenant: str, group: str) -> Iterator[None]:
+    """Stores `group` for `tenant` just before each insert of the worker, until the block ends.
 
     The worker's own insert then finds the row and stores nothing.
     """
-    return (
-        "CREATE TRIGGER another_pod_stores_first BEFORE INSERT ON worker_consumer_group "
-        f"WHEN NEW.tenant_id = X'{uuid.UUID(tenant).hex}' "
-        "BEGIN INSERT INTO worker_consumer_group (tenant_id, group_id) "
-        f"VALUES (NEW.tenant_id, X'{uuid.UUID(group).hex}'); END"
+    name = f"another_pod_stores_first_{uuid.UUID(tenant).hex}"
+    # The function's own insert must not fire the trigger again: only the worker's is at depth 0.
+    database.change_schema(
+        f"CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        "INSERT INTO worker_consumer_group (tenant_id, group_id) "
+        f"VALUES (NEW.tenant_id, '{group}'); RETURN NEW; END $$; "
+        f"CREATE TRIGGER {name} BEFORE INSERT ON worker_consumer_group FOR EACH ROW "
+        f"WHEN (NEW.tenant_id = '{tenant}' AND pg_trigger_depth() = 0) "
+        f"EXECUTE FUNCTION {name}()"
     )
+    try:
+        yield
+    finally:
+        database.change_schema(
+            f"DROP TRIGGER {name} ON worker_consumer_group; DROP FUNCTION {name}()"
+        )

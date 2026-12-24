@@ -1335,7 +1335,7 @@ event-broker-expense-reports-build:
 		--bin expense-pdp-oop --bin reports-oop \
 		--no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn,reports/oidc-authn
 
-## Run the expense-reports example's pytest process tests (no Docker)
+## Run the expense-reports example's pytest process tests (Docker required)
 e2e-event-broker-expense-reports-processes: py-env event-broker-expense-reports-build
 	$(call print_target_banner)
 	EBXR_BIN_DIR="$$EB_E2E_TARGET_DIR/ebxr/debug" \

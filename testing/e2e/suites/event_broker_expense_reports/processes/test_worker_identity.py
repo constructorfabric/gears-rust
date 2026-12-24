@@ -17,7 +17,7 @@ REPORT_SUBJECT_TYPE = "gts.fabrikam.finance.reports.report.v1~"
 ACTIVITY_SUBJECT_TYPE = "gts.fabrikam.finance.reports.activity.v1~"
 
 
-async def test_a_worker_keeps_working_after_its_first_token_expires(pod_platform, tmp_path):
+async def test_a_worker_keeps_working_after_its_first_token_expires(pod_platform):
     tenant = pod_platform.unused_tenant()
     client_id = pod_platform.client_id(tenant)
     identity_provider = pod_platform.identity_provider
@@ -25,10 +25,7 @@ async def test_a_worker_keeps_working_after_its_first_token_expires(pod_platform
     user_id = str(uuid.uuid4())
     user = identity_provider.employee_token(user_id, tenant)
     url = pod_platform.start_worker(
-        "worker-short-token",
-        tmp_path / "reports.db",
-        [tenant],
-        {"REPLICA_ID": "worker-short-token"},
+        "worker-short-token", [tenant], {"REPLICA_ID": "worker-short-token"}
     )
     pod_platform.wait_until_ready("worker-short-token", url)
     # The token's 3 s, the 1 s the broker allows after them, and 1 s of rounding.

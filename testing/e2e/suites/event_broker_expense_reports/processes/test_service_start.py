@@ -22,14 +22,15 @@ WORKER_READY = "worker ready: every tenant consumer joined"
 
 
 async def test_a_service_on_a_fresh_database_applies_every_migration_in_both_roles(
-    pod_platform, tmp_path
+    pod_platform,
 ):
-    pod_platform.start_api("api-fresh", tmp_path / "api.db")
+    # Each needs an empty database; the shared one is migrated.
+    pod_platform.start_api("api-fresh", pod_platform.new_reports_database("api-fresh"))
     pod_platform.start_worker(
         "worker-fresh",
-        tmp_path / "worker.db",
         [pod_platform.unused_tenant()],
         {"REPLICA_ID": "worker-fresh"},
+        database=pod_platform.new_reports_database("worker-fresh"),
     )
 
     for name in ("api-fresh", "worker-fresh"):
@@ -39,8 +40,9 @@ async def test_a_service_on_a_fresh_database_applies_every_migration_in_both_rol
         ]
 
 
-async def test_migrating_twice_before_run_leaves_nothing_to_apply_at_start(pod_platform, tmp_path):
-    database = tmp_path / "reports.db"
+async def test_migrating_twice_before_run_leaves_nothing_to_apply_at_start(pod_platform):
+    # The first job needs an empty database; the shared one is migrated.
+    database = pod_platform.new_reports_database("migrated-twice")
     for name in ("migrate-first", "migrate-second"):
         status, log = pod_platform.run_migrate_job(name, database)
         assert status == 0, log
@@ -79,10 +81,10 @@ async def test_a_worker_signs_each_tenants_client_in_once_at_start(stack):
     assert signed_in == {tenant: 1 for tenant in stack.tenants}
 
 
-async def test_a_worker_without_replica_id_uses_its_host_name(pod_platform, tmp_path):
+async def test_a_worker_without_replica_id_uses_its_host_name(pod_platform):
     tenant = pod_platform.unused_tenant()
 
-    pod_platform.start_worker("worker-unnamed", tmp_path / "reports.db", [tenant], {})
+    pod_platform.start_worker("worker-unnamed", [tenant], {})
 
     prepared = await pod_platform.log_lines("worker-unnamed", "event types prepared", count=1)
     assert [line["fields"] for line in prepared] == [
@@ -96,7 +98,7 @@ async def test_a_worker_without_replica_id_uses_its_host_name(pod_platform, tmp_
 
 
 async def test_a_refused_worker_client_is_retried_and_the_worker_is_ready_once_accepted(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     refused, accepted = pod_platform.unused_tenant(), pod_platform.unused_tenant()
     refused_client = pod_platform.client_id(refused)
@@ -105,10 +107,7 @@ async def test_a_refused_worker_client_is_retried_and_the_worker_is_ready_once_a
     identity_provider.refuse(refused_client)
 
     url = pod_platform.start_worker(
-        "worker-refused",
-        tmp_path / "reports.db",
-        [refused, accepted],
-        {"REPLICA_ID": "worker-refused"},
+        "worker-refused", [refused, accepted], {"REPLICA_ID": "worker-refused"}
     )
 
     failed = await pod_platform.log_lines("worker-refused", START_FAILED, count=2)
@@ -157,7 +156,7 @@ async def test_a_refused_worker_client_is_retried_and_the_worker_is_ready_once_a
 
 
 async def test_a_worker_with_the_secrets_of_two_tenants_swapped_is_refused_for_both(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     first, second = pod_platform.unused_tenant(), pod_platform.unused_tenant()
     first_client = pod_platform.client_id(first)
@@ -167,7 +166,6 @@ async def test_a_worker_with_the_secrets_of_two_tenants_swapped_is_refused_for_b
 
     url = pod_platform.start_worker(
         "worker-swapped-secrets",
-        tmp_path / "reports.db",
         [first, second],
         {"REPLICA_ID": "worker-swapped-secrets", **swapped},
     )

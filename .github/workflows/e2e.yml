@@ -556,9 +556,9 @@ jobs:
         run: tools/scripts/with_rust_annotations.sh make test-event-broker-cutover
 
       # Builds flight-control, the broker and the expense-reports example's two
-      # binaries, then runs the example's processes together on loopback (no
-      # Docker). The tests run in four pytest-xdist workers, and each worker has
-      # its own stack.
+      # binaries, then runs the example's processes together on loopback, with
+      # one PostgreSQL container for the run, so it needs Docker. The tests run in
+      # four pytest-xdist workers, and each worker has its own stack.
       - name: Run event-broker expense-reports pytest process tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         env:

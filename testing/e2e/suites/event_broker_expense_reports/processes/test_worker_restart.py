@@ -14,7 +14,7 @@ import httpx
 
 from .broker_events import TOPIC, read_from_earliest
 from .stack import START_BOUND_SECONDS
-from .worker_database import execute, rows, stored_groups
+from .worker_database import stored_groups
 
 REQUESTED = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~"
 READY = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~"
@@ -34,12 +34,10 @@ REJOIN_RESTART = "worker consumer cannot re-join its group; restarting it"
 CONSUMER_NOT_STARTED = "worker consumer did not start; trying again"
 GROUP_GONE = "stored consumer group is gone from the broker; creating a new one"
 
-OFFSETS = "SELECT * FROM evbk_consumer_offsets"
-RESULTS_PARTITION = "(SELECT id FROM toolkit_outbox_partitions WHERE queue = ? AND partition = 0)"
-
 LEASE_SECONDS = 8
-# The lease ends on a whole second (+1 s); the worker looks for unpublished results every 5 s;
-# 15 s cover that pass, its publishes and delivery on a loaded runner.
+# 1 s covers the statement that sets the lease, which starts after the test reads its clock; the
+# worker looks for unpublished results every 5 s; 15 s cover that pass, its publishes and delivery
+# on a loaded runner.
 HELD_RESULT_BOUND_SECONDS = LEASE_SECONDS + 1 + 5 + 15
 
 # The 8th attempt to join again begins about 7 s after the broker went away.
@@ -47,7 +45,7 @@ RESTART_BOUND_SECONDS = 20
 READYZ_BOUND_SECONDS = 10
 
 
-async def test_a_restarted_worker_resumes_after_its_last_committed_offset(pod_platform, tmp_path):
+async def test_a_restarted_worker_resumes_after_its_last_committed_offset(pod_platform):
     tenant = pod_platform.unused_tenant()
     worker = pod_platform.identity_provider.worker_token(
         pod_platform.worker_subject(tenant), tenant
@@ -60,9 +58,9 @@ async def test_a_restarted_worker_resumes_after_its_last_committed_offset(pod_pl
     next_id = "e5600000-0000-4000-8000-000000000007"
     first_report = "f5600000-0000-4000-8000-000000000003"
     next_report = "f5600000-0000-4000-8000-000000000007"
-    database = tmp_path / "reports.db"
+    database = pod_platform.database("reports")
     url = pod_platform.start_worker(
-        "worker-resume-1", database, [tenant], {"REPLICA_ID": "worker-resume-1"}
+        "worker-resume-1", [tenant], {"REPLICA_ID": "worker-resume-1"}
     )
     pod_platform.wait_until_ready("worker-resume-1", url)
 
@@ -80,16 +78,14 @@ async def test_a_restarted_worker_resumes_after_its_last_committed_offset(pod_pl
         # A killed worker can leave its lease on the results behind, for up to 30 s. This one ends
         # sooner, and is there each time.
         held_at = time.monotonic()
-        held = execute(
-            database,
+        held = database.execute(
             "UPDATE toolkit_outbox_processor SET locked_by = 'process-tests-killed-worker', "
-            f"locked_until = datetime('now', '+{LEASE_SECONDS} seconds') "
-            f"WHERE partition_id = {RESULTS_PARTITION}",
-            f"report-results-{tenant}",
+            f"locked_until = now() + interval '{LEASE_SECONDS} seconds' "
+            f"WHERE partition_id = {_results_partition(tenant)}"
         )
         assert held == 1
         url = pod_platform.start_worker(
-            "worker-resume-2", database, [tenant], {"REPLICA_ID": "worker-resume-2"}
+            "worker-resume-2", [tenant], {"REPLICA_ID": "worker-resume-2"}
         )
         pod_platform.wait_until_ready("worker-resume-2", url)
 
@@ -230,7 +226,7 @@ async def test_a_restarted_worker_resumes_after_its_last_committed_offset(pod_pl
 
 
 async def test_an_offset_moved_back_by_one_redelivers_one_request_that_publishes_nothing(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant = pod_platform.unused_tenant()
     worker = pod_platform.identity_provider.worker_token(
@@ -245,9 +241,9 @@ async def test_an_offset_moved_back_by_one_redelivers_one_request_that_publishes
     first_report = "f5620000-0000-4000-8000-000000000002"
     second_report = "f5620000-0000-4000-8000-000000000004"
     third_report = "f5620000-0000-4000-8000-000000000007"
-    database = tmp_path / "reports.db"
+    database = pod_platform.database("reports")
     url = pod_platform.start_worker(
-        "worker-moved-back-1", database, [tenant], {"REPLICA_ID": "worker-moved-back-1"}
+        "worker-moved-back-1", [tenant], {"REPLICA_ID": "worker-moved-back-1"}
     )
     pod_platform.wait_until_ready("worker-moved-back-1", url)
 
@@ -262,15 +258,25 @@ async def test_an_offset_moved_back_by_one_redelivers_one_request_that_publishes
             ready_before = [await events.next_event() for _ in range(2)]
         pod_platform.kill("worker-moved-back-1")
 
-        before = rows(database, OFFSETS)
-        execute(database, "UPDATE evbk_consumer_offsets SET offset = offset - 1")
-        after = rows(database, OFFSETS)
-        # The killed worker can leave its lease on the results behind; no result waits for it here.
-        execute(
-            database, "UPDATE toolkit_outbox_processor SET locked_by = NULL, locked_until = NULL"
+        # The other tenants' workers use the same table.
+        of_the_tenant = (
+            "WHERE consumer_group_id = "
+            f"(SELECT group_id FROM worker_consumer_group WHERE tenant_id = '{tenant}')"
         )
+        before = database.rows(f"SELECT * FROM evbk_consumer_offsets {of_the_tenant}")
+        moved = database.execute(
+            f'UPDATE evbk_consumer_offsets SET "offset" = "offset" - 1 {of_the_tenant}'
+        )
+        assert moved == 1
+        after = database.rows(f"SELECT * FROM evbk_consumer_offsets {of_the_tenant}")
+        # The killed worker can leave its lease on the results behind; no result waits for it here.
+        freed = database.execute(
+            "UPDATE toolkit_outbox_processor SET locked_by = NULL, locked_until = NULL "
+            f"WHERE partition_id = {_results_partition(tenant)}"
+        )
+        assert freed == 1
         url = pod_platform.start_worker(
-            "worker-moved-back-2", database, [tenant], {"REPLICA_ID": "worker-moved-back-2"}
+            "worker-moved-back-2", [tenant], {"REPLICA_ID": "worker-moved-back-2"}
         )
         pod_platform.wait_until_ready("worker-moved-back-2", url)
         await pod_platform.log_lines("worker-moved-back-2", ALREADY_PROCESSED, count=1)
@@ -361,7 +367,7 @@ async def test_an_offset_moved_back_by_one_redelivers_one_request_that_publishes
     ]
 
     stored_offset = {
-        "consumer_group_id": stored_groups(database)[tenant],
+        "consumer_group_id": stored_groups(database, tenant)[tenant],
         "topic": TOPIC,
         "partition": 0,
         "offset": requests[1]["sequence"],
@@ -407,24 +413,23 @@ async def test_an_offset_moved_back_by_one_redelivers_one_request_that_publishes
 
 
 async def test_a_worker_restarts_a_consumer_that_cannot_rejoin_and_is_unready_meanwhile(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenants = [pod_platform.unused_tenant(), pod_platform.unused_tenant()]
     user_id = str(uuid.uuid4())
     user = pod_platform.identity_provider.employee_token(user_id, tenants[0])
     report_id = "f6500000-0000-4000-8000-000000000001"
-    database = tmp_path / "reports.db"
+    database = pod_platform.database("reports")
     broker_url = pod_platform.launch_broker("broker-rejoin")
     pod_platform.wait_until_ready("broker-rejoin", broker_url)
     worker_url = pod_platform.start_worker(
         "worker-rejoin",
-        database,
         tenants,
         {"REPLICA_ID": "worker-rejoin"},
         broker_url=broker_url,
     )
     pod_platform.wait_until_ready("worker-rejoin", worker_url)
-    groups = stored_groups(database)
+    groups = stored_groups(database, *tenants)
 
     pod_platform.kill("broker-rejoin")
     restarts = await pod_platform.log_lines(
@@ -521,6 +526,14 @@ async def test_a_worker_restarts_a_consumer_that_cannot_rejoin_and_is_unready_me
     assert messages.count(JOINED) == 4
     assert GROUP_GONE not in messages
     await _wait_for_readyz(worker_url, 200)
+
+
+def _results_partition(tenant: str) -> str:
+    """The subquery for the one partition of the tenant's queue of results."""
+    return (
+        "(SELECT id FROM toolkit_outbox_partitions "
+        f"WHERE queue = 'report-results-{tenant}' AND partition = 0)"
+    )
 
 
 async def _publish_request(

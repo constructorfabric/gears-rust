@@ -71,12 +71,12 @@ async def test_a_broker_answers_503_while_flight_control_is_down_and_recovers_on
 
 
 async def test_an_api_answers_503_while_flight_control_is_down_and_recovers_once_it_returns(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     user = pod_platform.identity_provider.employee_token(str(uuid.uuid4()), str(uuid.uuid4()))
     headers = {"authorization": f"Bearer {user}", "traceparent": TRACE_PARENT}
     amounts = {"travel_cents": 12000, "meals_cents": 3500}
-    url = pod_platform.launch_api("api-in-outage", tmp_path / "reports.db")
+    url = pod_platform.launch_api("api-in-outage")
     pod_platform.wait_until_ready("api-in-outage", url)
 
     async with httpx.AsyncClient(
@@ -147,14 +147,14 @@ async def test_a_broker_started_while_flight_control_is_down_serves_once_it_retu
 
 
 async def test_an_api_started_while_flight_control_is_down_serves_once_it_returns(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     user = pod_platform.identity_provider.employee_token(str(uuid.uuid4()), str(uuid.uuid4()))
     headers = {"authorization": f"Bearer {user}"}
     amounts = {"travel_cents": 12000, "meals_cents": 3500}
 
     with pod_platform.flight_control_down("flight-control-after-api-start"):
-        url = pod_platform.launch_api("api-before-registry", tmp_path / "reports.db")
+        url = pod_platform.launch_api("api-before-registry")
         await pod_platform.log_lines("api-before-registry", PUBLICATION_RETRIED, count=1)
         async with httpx.AsyncClient(
             base_url=url, timeout=10, trust_env=False, limits=NO_KEEP_ALIVE
