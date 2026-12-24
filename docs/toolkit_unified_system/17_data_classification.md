@@ -11,6 +11,7 @@ Some fields contain personal data or secrets, such as an email address or a pass
 - [What happens to a value](#what-happens-to-a-value)
 - [SecretString and PiiString](#secretstring-and-piistring)
 - [Pii and Secret: other types](#pii-and-secret-other-types)
+- [When do I need Exposed?](#when-do-i-need-exposed)
 - [Marks: the last resort](#marks-the-last-resort)
 - [Logs](#logs)
 - [Errors](#errors)
@@ -27,7 +28,7 @@ Some fields contain personal data or secrets, such as an email address or a pass
 ## Core rules
 
 - **Rule**: A text that gives access to something is a `SecretString`. A text about a person is a `PiiString`. For other types, use `Secret<T>` and `Pii<T>`. All four hide themselves in logs, errors, and API answers.
-- **Rule**: Use `Exposed<..>` only for a field that must contain the plain value, and only where somebody has checked who receives it.
+- **Rule**: `PiiString` without `Exposed` is the default. Use `Exposed<..>` only for a field whose plain value must be in the JSON that you write, and only where somebody has checked who receives it. See [When do I need Exposed?](#when-do-i-need-exposed)
 - **Rule**: `classify::pii` is the last resort, for a field whose type you cannot change. **It hides nothing by itself.** Print and return such a struct only through `Redacted`.
 - **Rule**: Never put the result of `.expose()` into a log, an error, a metric label, a span attribute, or a URL.
 
@@ -83,7 +84,7 @@ use toolkit_data_classification::{Exposed, PiiString, SecretString};
 struct Account {
     id: u32,
     owner: PiiString,
-    login: Exposed<PiiString>, // the reader of this struct needs it
+    login: Exposed<PiiString>, // an exception: the reader of the JSON needs it
     password: SecretString,
 }
 
@@ -183,6 +184,26 @@ assert_eq!(*person.birth_year.expose(), 1990);
 - **For a text, use `PiiString` and `SecretString`.** `Pii<String>` hides the value too, but it does not wipe the memory.
 - **`Secret<T>` wipes the memory on drop.** So `T` must implement `zeroize::Zeroize`. Bytes do, and a struct can derive it. `serde_json::Value` does not: keep a secret JSON document as text in a `SecretString`.
 - **To read the type from JSON, `T` must be both `Deserialize` and `Serialize`.** The second one is needed to recognize `[REDACTED]`.
+
+## When do I need Exposed?
+
+**Usually you do not need it.** Take `PiiString`, `SecretString`, `Pii<T>`, or `Secret<T>` alone. Add `Exposed` only if the plain value must be in the JSON that you write:
+
+| Where the field is | Type |
+|---|---|
+| Domain struct, error, argument of a function | `PiiString` |
+| Body of a request that you only read | `PiiString`. Reading works without `Exposed` |
+| Your code needs the value, for example to send an email | `PiiString`, and `.expose()` at the place where you need it |
+| API answer, and the reader should see the value | `Exposed<PiiString>` |
+| Event, JSON column, or request to another service, and the receiver needs the value | `Exposed<PiiString>` |
+
+`Exposed` changes only what `Serialize` writes. `{:?}` still prints `[REDACTED]`, and the class stays in the JSON Schema.
+
+**Why does `PiiString` not write the value itself?** `Serialize` does not know if it writes a log, an API answer, or an event. So it always hides the value, and `Exposed` says: this one must go out. A reviewer finds all these places with a search for `Exposed`.
+
+**Why is `Exposed<SecretString>` so rare?** It works in the same way. But personal data often has a reader who may see it: a user opens their own profile, or Audit shows who did something. A secret almost never has one. Your code uses it with `.expose()`, for example in an HTTP header. There are two exceptions: a key that is shown once when it is created, and the body of a request to the service that the secret belongs to.
+
+Many examples on this page are API answers and events, so you see `Exposed` there more often than in normal code.
 
 ## Marks: the last resort
 
