@@ -466,7 +466,7 @@ The `basic` plugin sets `Authorization: Basic base64(username ":" password)` ([R
 - **On each request**: both secrets are read as the caller and are not cached, so a rotated password is used from the next request.
 - **Encoding**: the bytes as stored, UTF-8, without Unicode normalization, in standard base64 with padding. Either value may be empty.
 - **Unusable values**: a `:` in the user name, or a control character in either value (a trailing newline included), is a plugin misconfiguration (500). A value that is not UTF-8 is 401 `AUTH_PLUGIN_INTERNAL`. Nothing is sent upstream.
-- `X-OAGW-Secret-Ref` does not select the password: per-request references belong to the API-key plugin ([ADR-0022](../ADR/0022-request-secret-refs.md)), so a request that carries it gets 400 `SECRET_REF_NOT_ALLOWED`.
+- `X-OAGW-Secret-Ref` does not select the password: per-request references belong to the API-key plugin ([ADR-0022](../ADR/0022-request-secret-refs.md)), so a request that carries a valid one gets 400 `SECRET_REF_NOT_ALLOWED`. An empty or malformed one is 400 `INVALID_SECRET_REF`, as for every upstream.
 
 ### Auth Plugin Request Signing
 

@@ -48,4 +48,5 @@ What the secrets hold is checked at request time; the upstream receives nothing:
 
 - A user name with a `:`, or a control character in either value: `500`, logged as a plugin misconfiguration naming `auth.config.<key>`.
 - A value that is not UTF-8: `401`, `context.reason` = `AUTH_PLUGIN_INTERNAL`.
-- A missing secret or an unavailable credential store: as in [9.7](negative-9.7-secret-access-control-cred-store.md).
+- A missing secret: `401`, `context.reason` = `AUTH_CREDENTIAL_NOT_FOUND`, as in [9.7](negative-9.7-secret-access-control-cred-store.md).
+- An unavailable credential store: `503`, `context.reason` = `CREDENTIAL_STORE_UNAVAILABLE`.
