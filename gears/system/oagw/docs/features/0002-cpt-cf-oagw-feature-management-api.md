@@ -135,6 +135,7 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 - Alias override rejected for hostname-based endpoints (400 Validation) — applies to both endpoint-change and alias-only updates
 - Hostname→IP endpoint transition without explicit alias (400 Validation)
 - Upstream is managed by the types registry (400 `failed_precondition`, violation type `REGISTRY_MANAGED`)
+- `If-Match` does not name the upstream's current `ETag` (412, violation type `VERSION`) or unreadable (400, reason `INVALID_IF_MATCH`)
 
 **Steps**:
 1. [x] - `p1` - Actor sends PUT /api/oagw/v1/upstreams/{id} with updated configuration - `inst-update-us-1`
@@ -145,16 +146,18 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
    1. [x] - `p1` - **RETURN** 404 Not Found - `inst-update-us-5a`
 6. [x] - `p1` - **IF** the upstream is registry-managed (`managed_by = registry`) - `inst-update-us-5b`
    1. [x] - `p1` - **RETURN** 400 `failed_precondition` (`REGISTRY_MANAGED`): the upstream changes only with its types-registry instance - `inst-update-us-5c`
-7. [x] - `p1` - Domain: Execute upstream validation algorithm (`cpt-cf-oagw-algo-mgmt-validate-upstream`) - `inst-update-us-6`
-8. [x] - `p1` - **IF** server endpoints changed - `inst-update-us-7`
+7. [x] - `p1` - **IF** `If-Match` is present and does not name the upstream's current `ETag` (`"<revision>"`) - `inst-update-us-5d`
+   1. [x] - `p1` - **RETURN** 412 `failed_precondition` (`VERSION`) - `inst-update-us-5e`
+8. [x] - `p1` - Domain: Execute upstream validation algorithm (`cpt-cf-oagw-algo-mgmt-validate-upstream`) - `inst-update-us-6`
+9. [x] - `p1` - **IF** server endpoints changed - `inst-update-us-7`
    1. [x] - `p1` - Domain: Re-execute alias enforcement algorithm (`cpt-cf-oagw-algo-mgmt-enforce-alias`) with old/new endpoint transition rules - `inst-update-us-7a`
    2. [x] - `p1` - **ELSE IF** alias field provided without endpoint change - `inst-update-us-7b`
       1. [x] - `p1` - **IF** endpoints are hostname-based AND normalized alias differs from derived value → **RETURN** 400 Validation: "alias cannot be overridden for hostname-based endpoints" - `inst-update-us-7b1`
       2. [x] - `p1` - **ELSE** (IP-based endpoints): normalize and validate alias; accept update - `inst-update-us-7b2`
-9. [x] - `p1` - Repo: UPDATE upstream row WHERE id = :uuid AND tenant_id = :tenant_id; replace tag and plugin binding rows (one transaction) - `inst-update-us-9`
-10. [x] - `p1` - **IF** `(tenant_id, alias)` uniqueness violation - `inst-update-us-11`
+10. [x] - `p1` - Repo: UPDATE upstream row, `revision = revision + 1`, WHERE id = :uuid AND tenant_id = :tenant_id AND, with `If-Match`, revision = :expected (no row: 412 if the tenant still has the upstream, else 404); replace tag and plugin binding rows (one transaction) - `inst-update-us-9`
+11. [x] - `p1` - **IF** `(tenant_id, alias)` uniqueness violation - `inst-update-us-11`
     1. [x] - `p1` - **RETURN** 409 Conflict - `inst-update-us-11b`
-11. [x] - `p1` - **RETURN** 200 OK with updated upstream resource - `inst-update-us-13`
+12. [x] - `p1` - **RETURN** 200 OK with updated upstream resource and its new `ETag` - `inst-update-us-13`
 
 ### Delete Upstream Flow
 
@@ -168,6 +171,7 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 **Error Scenarios**:
 - Upstream not found
 - Upstream is managed by the types registry (400 `failed_precondition`, violation type `REGISTRY_MANAGED`)
+- `If-Match` does not name the upstream's current `ETag` (412, violation type `VERSION`) or unreadable (400, reason `INVALID_IF_MATCH`)
 
 **Steps**:
 1. [x] - `p1` - Actor sends DELETE /api/oagw/v1/upstreams/{id} - `inst-delete-us-1`
@@ -176,11 +180,13 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 4. [x] - `p1` - Repo: SELECT upstream WHERE id = :uuid AND tenant_id = :tenant_id, to check its owner - `inst-delete-us-4`
 5. [x] - `p1` - **IF** the upstream is registry-managed (`managed_by = registry`) - `inst-delete-us-4a`
    1. [x] - `p1` - **RETURN** 400 `failed_precondition` (`REGISTRY_MANAGED`): the upstream changes only with its types-registry instance - `inst-delete-us-4b`
-6. [x] - `p1` - Repo: DELETE upstream WHERE id = :uuid AND tenant_id = :tenant_id (database: the cascade removes its tags, plugin bindings, routes, and the routes' child rows) - `inst-delete-us-6`
-7. [x] - `p1` - **IF** the upstream was not found or no upstream was deleted - `inst-delete-us-5`
-   1. [x] - `p1` - **RETURN** 404 Not Found - `inst-delete-us-5a`
-8. [x] - `p1` - Repo: delete the tenant's routes left on the upstream (in-memory only; database: a no-op, the cascade has removed them) - `inst-delete-us-6a`
-9. [x] - `p1` - **RETURN** 204 No Content - `inst-delete-us-7`
+6. [x] - `p1` - **IF** `If-Match` is present and does not name the upstream's current `ETag` (`"<revision>"`) - `inst-delete-us-4c`
+   1. [x] - `p1` - **RETURN** 412 `failed_precondition` (`VERSION`) - `inst-delete-us-4d`
+7. [x] - `p1` - Repo: DELETE upstream WHERE id = :uuid AND tenant_id = :tenant_id AND, with `If-Match`, revision = :expected (database: the cascade removes its tags, plugin bindings, routes, and the routes' child rows) - `inst-delete-us-6`
+8. [x] - `p1` - **IF** the upstream was not found or no upstream was deleted - `inst-delete-us-5`
+   1. [x] - `p1` - **RETURN** 404 Not Found, or 412 if the tenant still has the upstream at another revision - `inst-delete-us-5a`
+9. [x] - `p1` - Repo: delete the tenant's routes left on the upstream (in-memory only; database: a no-op, the cascade has removed them) - `inst-delete-us-6a`
+10. [x] - `p1` - **RETURN** 204 No Content - `inst-delete-us-7`
 
 ### List and Get Upstreams Flow
 
@@ -253,6 +259,7 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 - Route not found (wrong ID or tenant)
 - Update validation fails
 - Update or delete of a route managed by the types registry (400 `failed_precondition`, violation type `REGISTRY_MANAGED`)
+- `If-Match` does not name the route's current `ETag` (412, violation type `VERSION`) or unreadable (400, reason `INVALID_IF_MATCH`)
 - Invalid OData query syntax
 
 **Steps**:
@@ -260,15 +267,15 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
    1. [x] - `p1` - API: Extract SecurityContext and validate `gts.cf.core.oagw.route.v1~:override` permission - `inst-route-crud-1a`
    2. [x] - `p1` - Repo: SELECT route WHERE id = :uuid AND tenant_id = :tenant_id - `inst-route-crud-1b`
    3. [x] - `p1` - **IF** not found, **RETURN** 404 Not Found - `inst-route-crud-1c`
-   4. [x] - `p1` - **IF** the route is registry-managed (`managed_by = registry`), **RETURN** 400 `failed_precondition` (`REGISTRY_MANAGED`) - `inst-route-crud-1g`
+   4. [x] - `p1` - **IF** the route is registry-managed (`managed_by = registry`), **RETURN** 400 `failed_precondition` (`REGISTRY_MANAGED`); **IF** `If-Match` is present and does not name the route's current `ETag`, **RETURN** 412 (`VERSION`) - `inst-route-crud-1g`
    5. [x] - `p1` - Domain: Execute route validation algorithm (`cpt-cf-oagw-algo-mgmt-validate-route`) - `inst-route-crud-1d`
-   6. [x] - `p1` - Repo: UPDATE route row (all fields except `managed_by`; the Management API passes the stored `upstream_id`, so a route never moves through the API: only the registry reconcile moves a registry route to another upstream, ADR-0018) WHERE id = :uuid AND tenant_id = :tenant_id; replace match, method, tag, and plugin binding rows (one transaction) - `inst-route-crud-1e`
-   7. [x] - `p1` - **RETURN** 200 OK with updated route - `inst-route-crud-1f`
+   6. [x] - `p1` - Repo: UPDATE route row, `revision = revision + 1`, at the revision `If-Match` names if any (no row: 412 or 404, as for DELETE) (all fields except `managed_by`; the Management API passes the stored `upstream_id`, so a route never moves through the API: only the registry reconcile moves a registry route to another upstream, ADR-0018) WHERE id = :uuid AND tenant_id = :tenant_id; replace match, method, tag, and plugin binding rows (one transaction) - `inst-route-crud-1e`
+   7. [x] - `p1` - **RETURN** 200 OK with updated route and its new `ETag` - `inst-route-crud-1f`
 2. [x] - `p1` - **IF** DELETE /api/oagw/v1/routes/{id} - `inst-route-crud-2`
    1. [x] - `p1` - API: Validate `gts.cf.core.oagw.route.v1~:delete` permission - `inst-route-crud-2a`
-   2. [x] - `p1` - Repo: SELECT route WHERE id = :uuid AND tenant_id = :tenant_id; **IF** not found, **RETURN** 404 Not Found; **IF** registry-managed, **RETURN** 400 `failed_precondition` (`REGISTRY_MANAGED`) - `inst-route-crud-2b`
-   3. [x] - `p1` - Repo: DELETE route WHERE id = :uuid AND tenant_id = :tenant_id (database: cascades to match, method, tag, and plugin binding rows) - `inst-route-crud-2d`
-   4. [x] - `p1` - **IF** no route was deleted, **RETURN** 404 Not Found - `inst-route-crud-2c`
+   2. [x] - `p1` - Repo: SELECT route WHERE id = :uuid AND tenant_id = :tenant_id; **IF** not found, **RETURN** 404 Not Found; **IF** registry-managed, **RETURN** 400 `failed_precondition` (`REGISTRY_MANAGED`); **IF** `If-Match` is present and does not name the current `ETag`, **RETURN** 412 (`VERSION`) - `inst-route-crud-2b`
+   3. [x] - `p1` - Repo: DELETE route WHERE id = :uuid AND tenant_id = :tenant_id, at the revision `If-Match` names if any (database: cascades to match, method, tag, and plugin binding rows) - `inst-route-crud-2d`
+   4. [x] - `p1` - **IF** no route was deleted, **RETURN** 404 Not Found, or 412 if the tenant still has the route at another revision - `inst-route-crud-2c`
    5. [x] - `p1` - **RETURN** 204 No Content - `inst-route-crud-2e`
 3. [x] - `p1` - **IF** GET /api/oagw/v1/routes or GET /api/oagw/v1/routes/{id} - `inst-route-crud-3`
    1. [x] - `p1` - API: Validate `gts.cf.core.oagw.route.v1~:read` permission - `inst-route-crud-3a`
@@ -532,6 +539,8 @@ The system **MUST** return all management API errors in RFC 9457 Problem Details
 - [x] `(tenant_id, alias)` uniqueness enforced by the in-memory repository; 409 Conflict returned on violation
 - [x] `(tenant_id, alias)` uniqueness enforced by a database unique constraint when a database is configured; 409 Conflict returned on violation
 - [x] Deleting an upstream with a database configured writes with one `DELETE` statement, after a read of the upstream's owner; the foreign-key cascade removes the upstream's tags and plugin bindings, its routes, and the routes' child rows
+- [x] Create, get and replace return a strong `ETag` that changes on every successful write; replace and delete accept an optional `If-Match`: the current tag or `*` applies, another or a weak tag returns 412 with violation type `VERSION`, an unreadable one 400 with reason `INVALID_IF_MATCH`, and neither changes anything; a resource of another tenant stays 404
+- [x] Of concurrent writes with the same `If-Match`, exactly one applies on every storage backend
 - [x] Update and delete of an upstream or route managed by the types registry return 400 `failed_precondition` with violation type `REGISTRY_MANAGED` and change nothing; a route created through the API on a registry-managed upstream is accepted
 - [x] A failed multi-table write with a database configured leaves no partial rows
 - [x] With a database, each upstream and route create, update and delete evicts the proxy configuration cache entries it affects, on this replica before it answers and on the other replicas through the cluster change log; a write whose request is cancelled mid-call still evicts locally; a failed change log append does not fail the write

@@ -22,6 +22,7 @@ use crate::domain::model::{
     UpdateRouteRequest, UpdateUpstreamRequest, Upstream,
 };
 use crate::domain::ports::OagwMetricsPort;
+use crate::domain::precondition::Precondition;
 use crate::domain::rate_limit::RateLimiter;
 use crate::domain::repo::{
     ProxyConfigReader, RepositoryError, RouteRepository, Tags, UpstreamRepository,
@@ -65,6 +66,7 @@ use {
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
 use credstore_sdk::CredStoreClientV1;
+use oagw_sdk::Revision;
 use tenant_resolver_sdk::TenantResolverClient;
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
@@ -221,10 +223,15 @@ impl ControlPlaneService for ControlPlaneServiceImpl {
             .map_err(|e| e.on_entity(DeniedOn::Upstream))
     }
 
-    async fn delete_upstream(&self, ctx: &SecurityContext, id: Uuid) -> Result<(), DomainError> {
+    async fn delete_upstream(
+        &self,
+        ctx: &SecurityContext,
+        id: Uuid,
+        precondition: Precondition,
+    ) -> Result<(), DomainError> {
         self.authorize(ctx, Managed::Upstream, Action::Delete(id))
             .await?;
-        self.delete_upstream_as(ctx, id, ManagedBy::Api)
+        self.delete_upstream_as(ctx, id, precondition, ManagedBy::Api)
             .await
             .map_err(|e| e.on_entity(DeniedOn::Upstream))
     }
@@ -271,10 +278,15 @@ impl ControlPlaneService for ControlPlaneServiceImpl {
             .map_err(|e| e.on_entity(DeniedOn::Route))
     }
 
-    async fn delete_route(&self, ctx: &SecurityContext, id: Uuid) -> Result<(), DomainError> {
+    async fn delete_route(
+        &self,
+        ctx: &SecurityContext,
+        id: Uuid,
+        precondition: Precondition,
+    ) -> Result<(), DomainError> {
         self.authorize(ctx, Managed::Route, Action::Delete(id))
             .await?;
-        self.delete_route_as(ctx, id, ManagedBy::Api)
+        self.delete_route_as(ctx, id, precondition, ManagedBy::Api)
             .await
             .map_err(|e| e.on_entity(DeniedOn::Route))
     }
@@ -559,6 +571,7 @@ impl ControlPlaneServiceImpl {
             cors: req.cors,
             tags: canonical_tags(req.tags),
             managed_by,
+            revision: Revision::INITIAL,
         };
         validate_shared_pool_cost(&ancestors, &upstream)?;
 
@@ -582,6 +595,7 @@ impl ControlPlaneServiceImpl {
             .await
             .map_err(DomainError::from)?;
         ensure_owner("upstream", id, existing.managed_by, writer)?;
+        let expected = req.precondition.check("upstream", id, existing.revision)?;
 
         // Snapshot old endpoints before applying server update (needed for alias enforcement).
         let old_endpoints = existing.server.endpoints.clone();
@@ -702,7 +716,7 @@ impl ControlPlaneServiceImpl {
 
         let current = self
             .upstreams
-            .update(existing)
+            .update(existing, expected)
             .await
             .map_err(DomainError::from)?;
         // A changed limit leaves stale buckets: drop them on every write
@@ -728,6 +742,7 @@ impl ControlPlaneServiceImpl {
         &self,
         ctx: &SecurityContext,
         id: Uuid,
+        precondition: Precondition,
         writer: ManagedBy,
     ) -> Result<(), DomainError> {
         let tenant_id = ctx.subject_tenant_id();
@@ -737,12 +752,13 @@ impl ControlPlaneServiceImpl {
             .await
             .map_err(DomainError::from)?;
         ensure_owner("upstream", id, existing.managed_by, writer)?;
+        let expected = precondition.check("upstream", id, existing.revision)?;
         // Upstream first. On a database this one statement cascades to the
         // routes, and the foreign key rejects any later route on it. In memory
         // the second call removes the routes; a route create already past its
         // upstream check can still land after it and stay orphaned.
         self.upstreams
-            .delete(tenant_id, id)
+            .delete(tenant_id, id, expected)
             .await
             .map_err(DomainError::from)?;
         // The deleted routes' buckets go with the idle-bucket sweep.
@@ -811,6 +827,7 @@ impl ControlPlaneServiceImpl {
             priority: req.priority,
             enabled: req.enabled,
             managed_by,
+            revision: Revision::INITIAL,
         };
         // On a database a route whose upstream was deleted after the check
         // above (or never read, for a known registry upstream) is rejected;
@@ -841,6 +858,7 @@ impl ControlPlaneServiceImpl {
             .await
             .map_err(DomainError::from)?;
         ensure_owner("route", id, existing.managed_by, writer)?;
+        let expected = req.precondition.check("route", id, existing.revision)?;
 
         let match_rules = validate_route_update_request(&req)?;
 
@@ -864,7 +882,7 @@ impl ControlPlaneServiceImpl {
         let written = existing.clone();
         let current = self
             .routes
-            .update(existing)
+            .update(existing, expected)
             .await
             .map_err(|e| route_write_error(e, &written))?;
         if previous_rate_limit != current.rate_limit
@@ -879,6 +897,7 @@ impl ControlPlaneServiceImpl {
         &self,
         ctx: &SecurityContext,
         id: Uuid,
+        precondition: Precondition,
         writer: ManagedBy,
     ) -> Result<(), DomainError> {
         let tenant_id = ctx.subject_tenant_id();
@@ -888,8 +907,9 @@ impl ControlPlaneServiceImpl {
             .await
             .map_err(DomainError::from)?;
         ensure_owner("route", id, existing.managed_by, writer)?;
+        let expected = precondition.check("route", id, existing.revision)?;
         self.routes
-            .delete(tenant_id, id)
+            .delete(tenant_id, id, expected)
             .await
             .map_err(DomainError::from)?;
         if let Some(limiter) = &self.rate_limiter {

@@ -1478,7 +1478,7 @@ async fn disable_behind(db: Db, tenant: Uuid, id: Uuid) {
     let behind = DbUpstreamRepo::new(DBProvider::<RepositoryError>::new(db));
     let mut row = behind.get_by_id(tenant, id).await.unwrap();
     row.enabled = false;
-    behind.update(row).await.unwrap();
+    behind.update(row, None).await.unwrap();
 }
 
 /// On a database the gear resolves proxy targets through the cache, and
@@ -1645,7 +1645,7 @@ async fn on_a_database_start_connects_the_cache_to_the_cluster_change_log() {
         .await
         .expect("stop");
     assert!(gear.change_feed.lock().is_none());
-    gw.delete_route(sctx(), route.id)
+    gw.delete_route(sctx(), route.id, None)
         .await
         .expect("delete route");
     assert_eq!(read_log(&log_store).await.unwrap().seq(), 3, "not logged");

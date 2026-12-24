@@ -24355,6 +24355,11 @@
               }
             ]
           },
+          "revision": {
+            "description": "1 on create, raised by every write to the route. Quoted, it is the\n`ETag` to send as `If-Match`.",
+            "format": "int64",
+            "type": "integer"
+          },
           "tags": {
             "items": {
               "type": "string"
@@ -24372,6 +24377,7 @@
         "required": [
           "id",
           "tenant_id",
+          "revision",
           "upstream_id",
           "match",
           "priority",
@@ -28465,6 +28471,11 @@
               }
             ]
           },
+          "revision": {
+            "description": "1 on create, raised by every write to the upstream. Quoted, it is the\n`ETag` to send as `If-Match`.",
+            "format": "int64",
+            "type": "integer"
+          },
           "server": {
             "$ref": "#/components/schemas/Server"
           },
@@ -28482,6 +28493,7 @@
         "required": [
           "id",
           "tenant_id",
+          "revision",
           "alias",
           "server",
           "protocol",
@@ -65448,7 +65460,15 @@
                 }
               }
             },
-            "description": "Created route"
+            "description": "Created route",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -65545,6 +65565,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The `ETag` the resource was last read with: the write applies only if nothing changed the resource since, and is refused with 412 (violation type `VERSION`) otherwise. Without the header, or with `*`, the write always applies.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -65608,6 +65637,16 @@
             },
             "description": "Conflict"
           },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`If-Match` is not the current ETag; nothing was changed"
+          },
           "429": {
             "content": {
               "application/problem+json": {
@@ -65662,7 +65701,15 @@
                 }
               }
             },
-            "description": "Route found"
+            "description": "Route found",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -65757,6 +65804,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The `ETag` the resource was last read with: the write applies only if nothing changed the resource since, and is refused with 412 (violation type `VERSION`) otherwise. Without the header, or with `*`, the write always applies.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -65779,7 +65835,15 @@
                 }
               }
             },
-            "description": "Updated route"
+            "description": "Updated route",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -65830,6 +65894,16 @@
               }
             },
             "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`If-Match` is not the current ETag; nothing was changed"
           },
           "429": {
             "content": {
@@ -66005,7 +66079,15 @@
                 }
               }
             },
-            "description": "Created upstream"
+            "description": "Created upstream",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -66102,6 +66184,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The `ETag` the resource was last read with: the write applies only if nothing changed the resource since, and is refused with 412 (violation type `VERSION`) otherwise. Without the header, or with `*`, the write always applies.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -66165,6 +66256,16 @@
             },
             "description": "Conflict"
           },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`If-Match` is not the current ETag; nothing was changed"
+          },
           "429": {
             "content": {
               "application/problem+json": {
@@ -66219,7 +66320,15 @@
                 }
               }
             },
-            "description": "Upstream found"
+            "description": "Upstream found",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -66314,6 +66423,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "The `ETag` the resource was last read with: the write applies only if nothing changed the resource since, and is refused with 412 (violation type `VERSION`) otherwise. Without the header, or with `*`, the write always applies.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -66336,7 +66454,15 @@
                 }
               }
             },
-            "description": "Updated upstream"
+            "description": "Updated upstream",
+            "headers": {
+              "ETag": {
+                "description": "The revision, quoted; send it back as `If-Match`",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -66387,6 +66513,16 @@
               }
             },
             "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "`If-Match` is not the current ETag; nothing was changed"
           },
           "429": {
             "content": {

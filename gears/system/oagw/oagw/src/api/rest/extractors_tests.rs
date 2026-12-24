@@ -122,3 +122,83 @@ proptest::proptest! {
         }
     }
 }
+
+fn if_match(values: &[&[u8]]) -> http::HeaderMap {
+    values
+        .iter()
+        .map(|v| {
+            let value = http::HeaderValue::from_bytes(v).expect("a header value");
+            (http::header::IF_MATCH, value)
+        })
+        .collect()
+}
+
+/// Only the exact `ETag` OAGW sends names a revision; every other
+/// well-formed tag matches no row. A list, over one or more lines, allows any
+/// revision it names.
+#[test]
+fn if_match_accepts_entity_tags_or_any() {
+    use super::{etag, parse_if_match};
+    use crate::domain::precondition::Precondition;
+    use oagw_sdk::Revision;
+
+    let sent = etag(Revision::new(42))[0].1.clone();
+    assert_eq!(sent, "\"42\"");
+    let revisions = |r: &[i64]| Precondition::AnyOf(r.iter().copied().map(Revision::new).collect());
+    let cases: [(&[&[u8]], Precondition); 18] = [
+        (&[], Precondition::None),
+        (&[b"*"], Precondition::None),
+        (&[b" * "], Precondition::None),
+        (&[sent.as_bytes()], revisions(&[42])),
+        (&[b" \"42\"\t"], revisions(&[42])),
+        // Weak, never strongly equal.
+        (&[b"W/\"42\""], revisions(&[])),
+        // Compared as text, not as a number.
+        (&[b"\"042\""], revisions(&[])),
+        (&[b"\"+42\""], revisions(&[])),
+        (&[b"\"\""], revisions(&[])),
+        (&[b"\"abc\""], revisions(&[])),
+        (&[b"\"*\""], revisions(&[])),
+        (&[b"\"\xff\""], revisions(&[])),
+        // Past `i64`.
+        (&[b"\"9223372036854775808\""], revisions(&[])),
+        (&[b"\"1\", \"2\""], revisions(&[1, 2])),
+        (&[b"\"1\"", b"\"2\",W/\"3\""], revisions(&[1, 2])),
+        (&[b", \"1\" ,, \"2\","], revisions(&[1, 2])),
+        (&[b"\"1\"", b""], revisions(&[1])),
+        // A comma inside a tag separates nothing.
+        (&[b"\"1,2\""], revisions(&[])),
+    ];
+    for (values, expected) in cases {
+        let parsed = parse_if_match(&if_match(values), "/i").expect("a readable If-Match");
+        assert_eq!(parsed, expected, "{values:?}");
+    }
+}
+
+/// An `If-Match` OAGW cannot read is a 400, never an unconditional write.
+#[test]
+fn if_match_rejects_anything_else() {
+    let cases: [&[&[u8]]; 12] = [
+        &[b""],
+        &[b"42"],
+        &[b"\"42"],
+        &[b"\""],
+        &[b"w/\"42\""],
+        &[b"W/*"],
+        &[b"\"4 2\""],
+        &[b","],
+        &[b"\"1\" \"2\""],
+        &[b"\"1\", 2"],
+        &[b"\"1\", *"],
+        &[b"\"1\"", b"*"],
+    ];
+    for values in cases {
+        let problem = super::parse_if_match(&if_match(values), "/i")
+            .expect_err(&format!("{values:?} is malformed"));
+        assert_eq!(problem.status, Some(400), "{values:?}");
+        assert_eq!(problem.instance.as_deref(), Some("/i"));
+        let violation = &problem.context["field_violations"][0];
+        assert_eq!(violation["field"], "If-Match");
+        assert_eq!(violation["reason"], oagw_sdk::field::INVALID_IF_MATCH);
+    }
+}

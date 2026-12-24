@@ -3,6 +3,7 @@
 The in-memory repositories echo their input on create, so every create is
 checked again through a read (GET or list) to prove it was stored.
 """
+import asyncio
 import uuid
 
 import httpx
@@ -286,6 +287,104 @@ async def test_delete_upstream_returns_204(
 
         resp = await _get(client, oagw_base_url, oagw_headers, "upstreams", upstream["id"])
         assert_problem(resp, 404, esrc=None, category="not_found")
+
+
+def _assert_etag(resp) -> str:
+    """The response's strong ETag, which is its body's quoted revision."""
+    etag = resp.headers["etag"]
+    assert etag == f'"{resp.json()["revision"]}"'
+    return etag
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("collection", ["upstreams", "routes"])
+async def test_conditional_writes(
+    collection, oagw_base_url, oagw_headers, mock_upstream_url, mock_upstream, cleanup,
+):
+    """`If-Match` limits PUT and DELETE to the ETag the client read. A stale
+    write is 412, a malformed header 400, and both change nothing; without
+    the header a write is unconditional."""
+    _ = mock_upstream
+    alias = unique_alias("mgmt-etag")
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        upstream = cleanup.upstream(oagw_headers, await create_upstream(
+            client, oagw_base_url, oagw_headers, mock_upstream_url, alias=alias,
+        ))
+        if collection == "upstreams":
+            rid = upstream["id"]
+            body = {"server": upstream["server"], "protocol": upstream["protocol"], "alias": alias}
+        else:
+            route = await create_route(
+                client, oagw_base_url, oagw_headers, upstream["id"], ["GET"], "/v1/etag",
+            )
+            rid = route["id"]
+            body = {"match": {"http": {"methods": ["GET"], "path": "/v1/etag"}}, "priority": 0}
+        url = f"{oagw_base_url}/oagw/v1/{collection}/{rid}"
+
+        async def put(tags, if_match=None):
+            headers = oagw_headers if if_match is None else {**oagw_headers, "If-Match": if_match}
+            return await client.put(url, headers=headers, json={**body, "tags": tags, "enabled": True})
+
+        async def delete(if_match):
+            return await client.delete(url, headers={**oagw_headers, "If-Match": if_match})
+
+        first = _assert_etag(await client.get(url, headers=oagw_headers))
+        resp = await put(["first"], first)
+        assert resp.status_code == 200, resp.text[:500]
+        second = _assert_etag(resp)
+        assert second != first
+
+        for value, status, category in [
+            (first, 412, "failed_precondition"),
+            (f"W/{second}", 412, "failed_precondition"),
+            (second.strip('"'), 400, "invalid_argument"),
+            (f"{first} {second}", 400, "invalid_argument"),
+        ]:
+            for resp in (await put(["lost"], value), await delete(value)):
+                problem = assert_problem(resp, status, esrc=None, category=category)
+                if status == 412:
+                    violation = problem["context"]["violations"][0]
+                    assert (violation["type"], violation["subject"]) == ("VERSION", "revision")
+                else:
+                    violation = problem["context"]["field_violations"][0]
+                    assert violation["field"] == "If-Match"
+                    assert violation["reason"] == "INVALID_IF_MATCH"
+        stored = await client.get(url, headers=oagw_headers)
+        assert _assert_etag(stored) == second
+        assert stored.json()["tags"] == ["first"]
+
+        resp = await put(["unconditional"])
+        assert resp.status_code == 200, resp.text[:500]
+        third = _assert_etag(resp)
+        assert third not in (first, second)
+        assert (await delete(third)).status_code == 204
+        assert (await delete(third)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_concurrent_writes_with_one_etag_apply_once(
+    oagw_base_url, oagw_headers, mock_upstream_url, mock_upstream, cleanup,
+):
+    """Of concurrent replaces with the same `If-Match` exactly one applies."""
+    _ = mock_upstream
+    alias = unique_alias("mgmt-race")
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        upstream = cleanup.upstream(oagw_headers, await create_upstream(
+            client, oagw_base_url, oagw_headers, mock_upstream_url, alias=alias,
+        ))
+        responses = await asyncio.gather(*(
+            update_upstream_raw(
+                client, oagw_base_url, {**oagw_headers, "If-Match": f'"{upstream["revision"]}"'},
+                upstream["id"], mock_upstream_url, alias=alias, tags=[f"writer-{n}"],
+            )
+            for n in range(8)
+        ))
+        won = [r for r in responses if r.status_code == 200]
+        assert len(won) == 1, [r.status_code for r in responses]
+        assert all(r.status_code == 412 for r in responses if r is not won[0])
+
+        stored = await _get(client, oagw_base_url, oagw_headers, "upstreams", upstream["id"])
+        assert stored.json() == won[0].json()
 
 
 @pytest.mark.scenario("positive-3.1-create-http-route-method-path")

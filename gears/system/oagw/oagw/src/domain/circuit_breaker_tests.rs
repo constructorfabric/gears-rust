@@ -46,6 +46,7 @@ fn upstream(id: Uuid, circuit_breaker: Option<CircuitBreakerConfig>) -> Upstream
         cors: None,
         tags: vec![],
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 

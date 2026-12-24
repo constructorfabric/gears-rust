@@ -92,6 +92,7 @@ fn upstream_row(id: Uuid, tenant_id: Uuid, alias: &str) -> upstream::ActiveModel
         created_at: Set(now),
         updated_at: Set(now),
         managed_by: Set("api".into()),
+        revision: Set(1),
     }
 }
 
@@ -113,6 +114,7 @@ fn route_row(id: Uuid, tenant_id: Uuid, upstream_id: Uuid, match_type: &str) -> 
         created_at: Set(now),
         updated_at: Set(now),
         managed_by: Set("api".into()),
+        revision: Set(1),
     }
 }
 
@@ -681,6 +683,74 @@ async fn case_migrating_twice_is_a_no_op(db: &Db) {
     case_registry_state_has_one_empty_seed_row(db).await;
 }
 
+/// Takes the revision migration through every state a cut-off run leaves
+/// behind, inside one migration so that it runs on each backend's schema
+/// manager.
+struct RevisionCutOff;
+
+impl sea_orm_migration::MigrationName for RevisionCutOff {
+    fn name(&self) -> &'static str {
+        "revision_cut_off"
+    }
+}
+
+#[async_trait::async_trait]
+impl sea_orm_migration::MigrationTrait for RevisionCutOff {
+    async fn up(&self, manager: &sea_orm_migration::SchemaManager) -> Result<(), sea_orm::DbErr> {
+        use sea_orm_migration::prelude::{Alias, Table};
+
+        let migration = super::m20261224_000001_add_revision::Migration;
+        // The state between the two statements, in either direction: the
+        // column is on the upstreams and not on the routes.
+        let half = async || {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(Alias::new("oagw_route"))
+                        .drop_column(Alias::new("revision"))
+                        .to_owned(),
+                )
+                .await
+        };
+        let columns = async || {
+            Ok::<_, sea_orm::DbErr>((
+                manager.has_column("oagw_upstream", "revision").await?,
+                manager.has_column("oagw_route", "revision").await?,
+            ))
+        };
+
+        // `up` retried from half way, and once more when complete.
+        half().await?;
+        assert_eq!(columns().await?, (true, false));
+        migration.up(manager).await?;
+        assert_eq!(columns().await?, (true, true));
+        migration.up(manager).await?;
+        assert_eq!(columns().await?, (true, true));
+
+        // `down` the same way.
+        half().await?;
+        migration.down(manager).await?;
+        assert_eq!(columns().await?, (false, false));
+        migration.down(manager).await?;
+        assert_eq!(columns().await?, (false, false));
+
+        migration.up(manager).await?;
+        assert_eq!(columns().await?, (true, true));
+        Ok(())
+    }
+}
+
+/// `MySQL` commits each `ALTER TABLE`, so a run cut off between the two, up
+/// or down, is retried on a half-changed schema: it completes the rest.
+///
+/// ADR-0018: PERS-MIG-007.
+async fn case_the_revision_migration_can_start_over(db: &Db) {
+    let result = run_migrations_for_testing(db, vec![Box::new(RevisionCutOff)])
+        .await
+        .expect("a retry completes the migration");
+    assert_eq!(result.applied, 1);
+}
+
 /// The registry-state table holds exactly its seed row, `id = 1`, empty.
 async fn case_registry_state_has_one_empty_seed_row(db: &Db) {
     let conn = db.conn().expect("connection");
@@ -783,6 +853,11 @@ mod sqlite {
         case_migrating_twice_is_a_no_op(&sqlite().await).await;
     }
 
+    #[tokio::test]
+    async fn the_revision_migration_can_start_over() {
+        case_the_revision_migration_can_start_over(&sqlite().await).await;
+    }
+
     /// An upstream stored before the circuit-breaker columns reads back
     /// without a breaker, as the mapper writes an absent one.
     #[tokio::test]
@@ -819,6 +894,61 @@ mod sqlite {
         assert_eq!(stored[0].circuit_breaker, None);
         assert_eq!(stored[0].circuit_breaker_sharing, "private");
     }
+
+    /// Upstreams and routes stored before the revision columns start at
+    /// revision 1, as a create does.
+    ///
+    /// ADR-0018: PERS-MIG-006.
+    #[tokio::test]
+    async fn rows_stored_before_the_revision_start_at_one() {
+        use sea_orm::ConnectionTrait;
+
+        let file = crate::infra::storage::testing::SqliteFile::new();
+        let mut older = Migrator::migrations();
+        older.retain(|m| m.name() != "m20261224_000001_add_revision");
+        assert_eq!(older.len() + 1, Migrator::migrations().len());
+        drop(file.open_with(older).await);
+
+        let (tenant, upstream_id, route_id) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let raw = sea_orm::Database::connect(file.dsn())
+            .await
+            .expect("raw connection");
+        // `SQLite` stores UUIDs as 16-byte blobs.
+        for insert in [
+            format!(
+                "INSERT INTO oagw_upstream (id, tenant_id, alias, protocol, enabled, managed_by, \
+                 schema_version, server, auth_sharing, cors_sharing, rate_limit_sharing, \
+                 circuit_breaker_sharing, created_at, updated_at) VALUES (X'{}', X'{}', 'old', \
+                 'http', 1, 'api', 1, '{{\"endpoints\":[]}}', 'private', 'private', 'private', \
+                 'private', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                upstream_id.simple(),
+                tenant.simple(),
+            ),
+            format!(
+                "INSERT INTO oagw_route (id, tenant_id, upstream_id, enabled, priority, \
+                 match_type, managed_by, schema_version, rate_limit_sharing, created_at, \
+                 updated_at) VALUES (X'{}', X'{}', X'{}', 1, 0, 'grpc', 'api', 1, 'private', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                route_id.simple(),
+                tenant.simple(),
+                upstream_id.simple(),
+            ),
+        ] {
+            raw.execute_unprepared(&insert)
+                .await
+                .expect("insert a row of the older schema");
+        }
+        drop(raw);
+
+        let db = file.open().await;
+        let upstreams = rows::<upstream::Entity>(&db, tenant).await;
+        let routes = rows::<route::Entity>(&db, tenant).await;
+        assert_eq!(
+            upstreams.iter().map(|u| u.revision).collect::<Vec<_>>(),
+            [1]
+        );
+        assert_eq!(routes.iter().map(|r| r.revision).collect::<Vec<_>>(), [1]);
+    }
 }
 
 #[cfg(feature = "integration")]
@@ -837,6 +967,7 @@ mod postgres {
         case_cross_tenant_child_rows_are_fk_violations(&db).await;
         case_upstream_delete_cascades(&db).await;
         case_migrating_twice_is_a_no_op(&db).await;
+        case_the_revision_migration_can_start_over(&db).await;
     }
 }
 
@@ -856,6 +987,7 @@ mod mysql {
         case_cross_tenant_child_rows_are_fk_violations(&db).await;
         case_upstream_delete_cascades(&db).await;
         case_migrating_twice_is_a_no_op(&db).await;
+        case_the_revision_migration_can_start_over(&db).await;
     }
 }
 

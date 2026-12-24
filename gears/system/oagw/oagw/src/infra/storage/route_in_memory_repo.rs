@@ -3,6 +3,7 @@ use crate::domain::repo::{RepositoryError, RouteOverlap, RouteRepository, RowKey
 use crate::domain::route_matching::{RouteSelection, parse_method};
 use async_trait::async_trait;
 use dashmap::DashMap;
+use oagw_sdk::Revision;
 use std::collections::HashSet;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
@@ -109,7 +110,8 @@ impl Default for InMemoryRouteRepo {
 
 #[async_trait]
 impl RouteRepository for InMemoryRouteRepo {
-    async fn create(&self, route: Route) -> Result<Route, RepositoryError> {
+    async fn create(&self, mut route: Route) -> Result<Route, RepositoryError> {
+        route.revision = Revision::INITIAL;
         let route_id = route.id;
         let upstream_id = route.upstream_id;
         let _writes = self.writes.lock();
@@ -267,7 +269,11 @@ impl RouteRepository for InMemoryRouteRepo {
             .collect())
     }
 
-    async fn update(&self, mut route: Route) -> Result<Route, RepositoryError> {
+    async fn update(
+        &self,
+        mut route: Route,
+        expected: Option<Revision>,
+    ) -> Result<Route, RepositoryError> {
         let _writes = self.writes.lock();
         // Before the route's guard: the check reads other routes, which may
         // share its shard.
@@ -280,7 +286,14 @@ impl RouteRepository for InMemoryRouteRepo {
                 entity: "route",
                 id: route.id,
             })?;
+        if expected.is_some_and(|r| r != stored.revision) {
+            return Err(RepositoryError::RevisionMismatch {
+                entity: "route",
+                id: route.id,
+            });
+        }
         route.managed_by = stored.managed_by;
+        route.revision = Revision::new(stored.revision.get() + 1);
         if stored.upstream_id != route.upstream_id {
             // A registry move: re-index under the route's guard, so a
             // concurrent update or delete of this route waits. One index
@@ -297,15 +310,36 @@ impl RouteRepository for InMemoryRouteRepo {
         Ok(route)
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<Revision>,
+    ) -> Result<(), RepositoryError> {
         // Check the tenant and remove under one lock, so of two concurrent
         // deletes only one succeeds, as on the database.
         let (_, route) = self
             .store
-            .remove_if(&id, |_, r| r.tenant_id == tenant_id)
-            .ok_or(RepositoryError::NotFound {
-                entity: "route",
-                id,
+            .remove_if(&id, |_, r| {
+                r.tenant_id == tenant_id && expected.is_none_or(|wanted| wanted == r.revision)
+            })
+            .ok_or_else(|| {
+                let stale = expected.is_some()
+                    && self
+                        .store
+                        .get(&id)
+                        .is_some_and(|r| r.tenant_id == tenant_id);
+                if stale {
+                    RepositoryError::RevisionMismatch {
+                        entity: "route",
+                        id,
+                    }
+                } else {
+                    RepositoryError::NotFound {
+                        entity: "route",
+                        id,
+                    }
+                }
             })?;
 
         if let Some(mut ids) = self.upstream_index.get_mut(&route.upstream_id) {
@@ -380,6 +414,7 @@ mod tests {
             priority,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -450,7 +485,7 @@ mod tests {
                 .build()
                 .expect("runtime");
             barrier.wait();
-            rt.block_on(repo.delete(tenant_id, id)).is_ok()
+            rt.block_on(repo.delete(tenant_id, id, None)).is_ok()
         };
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()

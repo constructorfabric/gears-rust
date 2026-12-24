@@ -837,3 +837,321 @@ async fn rejected_writes_and_lists_return_the_documented_bodies() {
         );
     }
 }
+
+/// An upstream and a route on it, created over REST: the path of each, the
+/// body that updates it, and the `ETag` its create returned.
+async fn created_rows(h: &AppHarness) -> [(String, serde_json::Value, String); 2] {
+    let server = serde_json::json!({
+        "endpoints": [{"host": "api.example.com", "port": 443, "scheme": "https"}]
+    });
+    let upstream = serde_json::json!({
+        "server": server, "protocol": HTTP_PROTOCOL_ID, "tags": [], "enabled": true
+    });
+    let resp = h
+        .api_v1()
+        .post_upstream()
+        .with_body(upstream.clone())
+        .expect_status(201)
+        .await;
+    let upstream_id = resp.json()["id"].as_str().unwrap().to_owned();
+    let upstream_tag = etag_of(&resp);
+    let mut route = serde_json::json!({
+        "match": {"http": {"methods": ["POST"], "path": "/v1"}},
+        "tags": [], "priority": 0, "enabled": true
+    });
+    let update_route = route.clone();
+    route["upstream_id"] = upstream_id.as_str().into();
+    let resp = h
+        .api_v1()
+        .post_route()
+        .with_body(route)
+        .expect_status(201)
+        .await;
+    let route_id = resp.json()["id"].as_str().unwrap().to_owned();
+    [
+        // The route first: deleting the upstream deletes it too.
+        (route_id, update_route, etag_of(&resp)),
+        (upstream_id, upstream, upstream_tag),
+    ]
+}
+
+/// The response's `ETag`, checked to be the body's quoted `revision`.
+#[track_caller]
+fn etag_of(resp: &oagw::test_support::TestResponse) -> String {
+    let etag = resp.headers()[http::header::ETAG].to_str().unwrap();
+    assert_eq!(etag, format!("\"{}\"", resp.json()["revision"]));
+    etag.to_owned()
+}
+
+fn get<'a>(h: &'a AppHarness, id: &str) -> oagw::test_support::RequestCase<'a> {
+    if id.starts_with(oagw_sdk::gts::ROUTE_SCHEMA) {
+        h.api_v1().get_route(id)
+    } else {
+        h.api_v1().get_upstream(id)
+    }
+}
+
+fn put<'a>(h: &'a AppHarness, id: &str) -> oagw::test_support::RequestCase<'a> {
+    if id.starts_with(oagw_sdk::gts::ROUTE_SCHEMA) {
+        h.api_v1().put_route(id)
+    } else {
+        h.api_v1().put_upstream(id)
+    }
+}
+
+fn delete<'a>(h: &'a AppHarness, id: &str) -> oagw::test_support::RequestCase<'a> {
+    if id.starts_with(oagw_sdk::gts::ROUTE_SCHEMA) {
+        h.api_v1().delete_route(id)
+    } else {
+        h.api_v1().delete_upstream(id)
+    }
+}
+
+fn header(value: &str) -> http::HeaderValue {
+    value.parse().unwrap()
+}
+
+// POST, GET and PUT return the row's ETag; a write with the current one
+// applies and changes it, so the same tag does not work twice.
+#[tokio::test]
+async fn a_matching_if_match_applies_and_changes_the_etag() {
+    let h = AppHarness::builder().build().await;
+    for (id, update, created) in created_rows(&h).await {
+        assert_eq!(created, "\"1\"");
+        let read = etag_of(&get(&h, &id).expect_status(200).await);
+        assert_eq!(read, created);
+
+        let resp = put(&h, &id)
+            // A list applies when it names the current tag.
+            .with_header(http::header::IF_MATCH, header(&format!("\"9\", {read}")))
+            .with_body(update.clone())
+            .expect_status(200)
+            .await;
+        let written = etag_of(&resp);
+        assert_eq!(written, "\"2\"");
+        assert_eq!(etag_of(&get(&h, &id).expect_status(200).await), written);
+
+        put(&h, &id)
+            .with_header(http::header::IF_MATCH, header(&read))
+            .with_body(update)
+            .expect_status(412)
+            .await;
+        delete(&h, &id)
+            .with_header(http::header::IF_MATCH, header(&written))
+            .expect_status(204)
+            .await;
+        get(&h, &id).expect_status(404).await;
+    }
+}
+
+// A write that a readable If-Match does not allow is a 412, one with an
+// unreadable If-Match a 400; neither changes the row.
+#[tokio::test]
+async fn a_stale_weak_or_malformed_if_match_changes_nothing() {
+    let h = AppHarness::builder().build().await;
+    for (id, mut update, _) in created_rows(&h).await {
+        put(&h, &id)
+            .with_body(update.clone())
+            .expect_status(200)
+            .await;
+        let stored = get(&h, &id).expect_status(200).await.json();
+        update["tags"] = serde_json::json!(["changed"]);
+        update["enabled"] = false.into();
+
+        for (value, status) in [
+            ("\"1\"", 412),
+            ("\"3\"", 412),
+            ("W/\"2\"", 412),
+            ("\"abc\"", 412),
+            ("2", 400),
+            ("\"2", 400),
+            ("\"1\", \"3\"", 412),
+            ("\"1\" \"2\"", 400),
+            ("", 400),
+        ] {
+            let updated = put(&h, &id)
+                .with_header(http::header::IF_MATCH, header(value))
+                .with_body(update.clone())
+                .expect_status(status)
+                .await;
+            let deleted = delete(&h, &id)
+                .with_header(http::header::IF_MATCH, header(value))
+                .expect_status(status)
+                .await;
+            for resp in [updated, deleted] {
+                let problem = resp.json();
+                assert_eq!(problem["status"], status);
+                let context = &problem["context"];
+                if status == 412 {
+                    assert_eq!(
+                        problem["type"],
+                        gts_uri!("cf.core.errors.err.v1~cf.core.err.failed_precondition.v1~")
+                    );
+                    assert_eq!(context["violations"][0]["type"], "VERSION");
+                    assert_eq!(context["violations"][0]["subject"], "revision");
+                } else {
+                    assert_eq!(context["field_violations"][0]["field"], "If-Match");
+                    assert_eq!(context["field_violations"][0]["reason"], "INVALID_IF_MATCH");
+                }
+            }
+            assert_eq!(
+                get(&h, &id).expect_status(200).await.json(),
+                stored,
+                "{value}"
+            );
+        }
+    }
+}
+
+// Clients that send no If-Match, or `*`, write whatever revision is stored.
+#[tokio::test]
+async fn an_absent_or_any_if_match_writes_unconditionally() {
+    let h = AppHarness::builder().build().await;
+    for (id, update, _) in created_rows(&h).await {
+        for revision in 2..4 {
+            let resp = put(&h, &id)
+                .with_body(update.clone())
+                .expect_status(200)
+                .await;
+            assert_eq!(resp.json()["revision"], revision);
+        }
+        let resp = put(&h, &id)
+            .with_header(http::header::IF_MATCH, header("*"))
+            .with_body(update)
+            .expect_status(200)
+            .await;
+        assert_eq!(etag_of(&resp), "\"4\"");
+        delete(&h, &id)
+            .with_header(http::header::IF_MATCH, header("*"))
+            .expect_status(204)
+            .await;
+        // `*` asks for a stored row; a missing one is 404 with any If-Match.
+        for value in ["*", "\"4\""] {
+            delete(&h, &id)
+                .with_header(http::header::IF_MATCH, header(value))
+                .expect_status(404)
+                .await;
+        }
+    }
+}
+
+// Lists carry each row's revision, so a client can write from a list.
+#[tokio::test]
+async fn lists_return_revisions() {
+    let h = AppHarness::builder().build().await;
+    let [(route_id, update, _), _] = created_rows(&h).await;
+    put(&h, &route_id)
+        .with_body(update)
+        .expect_status(200)
+        .await;
+    let routes = h.api_v1().list_routes(None).expect_status(200).await;
+    assert_eq!(routes.json()[0]["revision"], 2);
+    let upstreams = h.api_v1().list_upstreams().expect_status(200).await;
+    assert_eq!(upstreams.json()[0]["revision"], 1);
+}
+
+// The SDK's expected revision works as If-Match does, and a stale one is a
+// `VERSION` precondition failure.
+#[tokio::test]
+async fn sdk_writes_check_the_expected_revision() {
+    use oagw_sdk::{
+        CreateRouteRequest, CreateUpstreamRequest, Endpoint, HttpMatch, HttpMethod, MatchRules,
+        PathSuffixMode, Revision, Scheme, Server, ServiceGatewayError, UpdateRouteRequest,
+        UpdateUpstreamRequest,
+    };
+
+    #[track_caller]
+    fn assert_stale<T: std::fmt::Debug>(
+        result: Result<T, toolkit_canonical_errors::CanonicalError>,
+    ) {
+        let err = result.expect_err("a stale revision is refused");
+        assert_eq!(err.status_code(), 412);
+        match ServiceGatewayError::from(err) {
+            ServiceGatewayError::FailedPrecondition {
+                precondition_type,
+                subject,
+                ..
+            } => {
+                assert_eq!(precondition_type, oagw_sdk::precondition::VERSION);
+                assert_eq!(subject, oagw_sdk::precondition::REVISION);
+            }
+            other => panic!("expected FailedPrecondition, got {other:?}"),
+        }
+    }
+
+    let h = AppHarness::builder().build().await;
+    let (gw, ctx) = (h.facade(), h.security_context());
+    let server = Server {
+        endpoints: vec![Endpoint {
+            scheme: Scheme::Https,
+            host: "api.example.com".into(),
+            port: 443,
+        }],
+    };
+    let rules = MatchRules {
+        http: Some(HttpMatch {
+            methods: vec![HttpMethod::Post],
+            path: "/v1".into(),
+            query_allowlist: vec![],
+            path_suffix_mode: PathSuffixMode::Append,
+        }),
+        grpc: None,
+    };
+    let upstream = gw
+        .create_upstream(
+            ctx.clone(),
+            CreateUpstreamRequest::builder(server.clone(), HTTP_PROTOCOL_ID).build(),
+        )
+        .await
+        .unwrap();
+    let route = gw
+        .create_route(
+            ctx.clone(),
+            CreateRouteRequest::builder(upstream.id, rules.clone()).build(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (upstream.revision, route.revision),
+        (Revision::INITIAL, Revision::INITIAL)
+    );
+
+    let update_upstream = |expected| {
+        UpdateUpstreamRequest::builder(server.clone(), HTTP_PROTOCOL_ID)
+            .expected_revision(expected)
+            .build()
+    };
+    let update_route = |expected| {
+        UpdateRouteRequest::builder(rules.clone())
+            .expected_revision(expected)
+            .build()
+    };
+    let written = gw
+        .update_upstream(ctx.clone(), upstream.id, update_upstream(upstream.revision))
+        .await
+        .unwrap();
+    assert_eq!(written.revision, Revision::new(2));
+    let stale = update_upstream(upstream.revision);
+    assert_stale(gw.update_upstream(ctx.clone(), upstream.id, stale).await);
+    let written_route = gw
+        .update_route(ctx.clone(), route.id, update_route(route.revision))
+        .await
+        .unwrap();
+    assert_eq!(written_route.revision, Revision::new(2));
+    let stale = update_route(route.revision);
+    assert_stale(gw.update_route(ctx.clone(), route.id, stale).await);
+
+    let stale = Some(Revision::INITIAL);
+    assert_stale(gw.delete_route(ctx.clone(), route.id, stale).await);
+    assert_stale(gw.delete_upstream(ctx.clone(), upstream.id, stale).await);
+    assert_eq!(
+        gw.get_upstream(ctx.clone(), upstream.id).await.unwrap(),
+        written
+    );
+    gw.delete_route(ctx.clone(), route.id, Some(written_route.revision))
+        .await
+        .unwrap();
+    gw.delete_upstream(ctx.clone(), upstream.id, Some(written.revision))
+        .await
+        .unwrap();
+}

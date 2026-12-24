@@ -1,21 +1,24 @@
 use axum::Json;
 use axum::extract::{Extension, Path};
 use axum::response::IntoResponse;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use toolkit_canonical_errors::Problem;
 use toolkit_security::SecurityContext;
 
 use crate::api::rest::dto::{CreateUpstreamRequest, UpdateUpstreamRequest, UpstreamResponse};
 use crate::api::rest::error::domain_error_to_problem;
-use crate::api::rest::extractors::{PaginationQuery, parse_gts_id, parse_list_query};
+use crate::api::rest::extractors::{
+    PaginationQuery, etag, parse_gts_id, parse_if_match, parse_list_query,
+};
 use crate::domain::gts_helpers as gts;
-use crate::domain::model::Upstream;
+use crate::domain::model::{self as domain, Upstream};
 use crate::gear::AppState;
 
 fn to_response(u: Upstream) -> UpstreamResponse {
     UpstreamResponse {
         id: gts::format_upstream_gts(u.id),
         tenant_id: u.tenant_id,
+        revision: u.revision.get(),
         alias: u.alias,
         server: u.server.into(),
         protocol: u.protocol,
@@ -42,7 +45,11 @@ pub async fn create_upstream(
         .map_err(|e| domain_error_to_problem(e, "/oagw/v1/upstreams"))?;
     // Defensive no-op: new IDs have no cache entry, but keeps CRUD handlers uniform.
     state.backend_selector.invalidate(upstream.id);
-    Ok((StatusCode::CREATED, Json(to_response(upstream))))
+    Ok((
+        StatusCode::CREATED,
+        etag(upstream.revision),
+        Json(to_response(upstream)),
+    ))
 }
 
 pub async fn get_upstream(
@@ -57,7 +64,7 @@ pub async fn get_upstream(
         .get_upstream(&ctx, uuid)
         .await
         .map_err(|e| domain_error_to_problem(e, &instance))?;
-    Ok(Json(to_response(upstream)))
+    Ok((etag(upstream.revision), Json(to_response(upstream))))
 }
 
 pub async fn list_upstreams(
@@ -80,29 +87,34 @@ pub async fn update_upstream(
     Extension(state): Extension<AppState>,
     Extension(ctx): Extension<SecurityContext>,
     Path(id): Path<String>,
+    headers: HeaderMap,
     Json(req): Json<UpdateUpstreamRequest>,
 ) -> Result<impl IntoResponse, Box<Problem>> {
     let instance = format!("/oagw/v1/upstreams/{id}");
     let uuid = parse_gts_id(&id, gts::UPSTREAM_SCHEMA, &instance)?;
+    let mut req = domain::UpdateUpstreamRequest::from(req);
+    req.precondition = parse_if_match(&headers, &instance)?;
     let upstream = state
         .cp
-        .update_upstream(&ctx, uuid, req.into())
+        .update_upstream(&ctx, uuid, req)
         .await
         .map_err(|e| domain_error_to_problem(e, &instance))?;
     state.backend_selector.invalidate(upstream.id);
-    Ok(Json(to_response(upstream)))
+    Ok((etag(upstream.revision), Json(to_response(upstream))))
 }
 
 pub async fn delete_upstream(
     Extension(state): Extension<AppState>,
     Extension(ctx): Extension<SecurityContext>,
     Path(id): Path<String>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, Box<Problem>> {
     let instance = format!("/oagw/v1/upstreams/{id}");
     let uuid = parse_gts_id(&id, gts::UPSTREAM_SCHEMA, &instance)?;
+    let precondition = parse_if_match(&headers, &instance)?;
     state
         .cp
-        .delete_upstream(&ctx, uuid)
+        .delete_upstream(&ctx, uuid, precondition)
         .await
         .map_err(|e| domain_error_to_problem(e, &instance))?;
     state.backend_selector.invalidate(uuid);

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::model as domain;
+use crate::domain::precondition::Precondition;
 
 // ---------------------------------------------------------------------------
 // Shared enums
@@ -449,6 +450,9 @@ pub struct UpdateRouteRequest {
 pub struct UpstreamResponse {
     pub id: String,
     pub tenant_id: Uuid,
+    /// 1 on create, raised by every write to the upstream. Quoted, it is the
+    /// `ETag` to send as `If-Match`.
+    pub revision: i64,
     pub alias: String,
     pub server: Server,
     pub protocol: String,
@@ -473,6 +477,9 @@ pub struct UpstreamResponse {
 pub struct RouteResponse {
     pub id: String,
     pub tenant_id: Uuid,
+    /// 1 on create, raised by every write to the route. Quoted, it is the
+    /// `ETag` to send as `If-Match`.
+    pub revision: i64,
     pub upstream_id: String,
     #[serde(rename = "match")]
     pub match_rules: MatchRules,
@@ -1127,6 +1134,8 @@ impl From<UpdateUpstreamRequest> for domain::UpdateUpstreamRequest {
             cors: r.cors.map(Into::into),
             tags: r.tags,
             enabled: r.enabled,
+            // A header (`If-Match`), which the handler sets.
+            precondition: Precondition::None,
         }
     }
 }
@@ -1157,6 +1166,8 @@ impl From<UpdateRouteRequest> for domain::UpdateRouteRequest {
             tags: r.tags,
             priority: r.priority,
             enabled: r.enabled,
+            // A header (`If-Match`), which the handler sets.
+            precondition: Precondition::None,
         }
     }
 }

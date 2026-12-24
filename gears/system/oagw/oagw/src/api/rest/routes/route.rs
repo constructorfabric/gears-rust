@@ -29,6 +29,7 @@ pub(super) fn register(
                 http::StatusCode::CREATED,
                 "Created route",
             )
+            .response_header(super::etag_header())
             .standard_errors(openapi)
             .register(router, openapi);
     }
@@ -48,6 +49,7 @@ pub(super) fn register(
             http::StatusCode::OK,
             "Route found",
         )
+        .response_header(super::etag_header())
         .standard_errors(openapi)
         .register(router, openapi);
 
@@ -59,6 +61,7 @@ pub(super) fn register(
             .description("Replace an existing route configuration")
             .tag(API_TAG)
             .path_param("id", "Route GTS identifier")
+            .param(super::if_match_param())
             .authenticated()
             .require_license_features::<License>([])
             .json_request::<dto::UpdateRouteRequest>(openapi, "Route update data")
@@ -68,7 +71,13 @@ pub(super) fn register(
                 http::StatusCode::OK,
                 "Updated route",
             )
+            .response_header(super::etag_header())
             .standard_errors(openapi)
+            .problem_response(
+                openapi,
+                http::StatusCode::PRECONDITION_FAILED,
+                super::STALE_IF_MATCH,
+            )
             .register(router, openapi);
 
         // DELETE /oagw/v1/routes/{id} — Delete route
@@ -78,11 +87,17 @@ pub(super) fn register(
             .description("Delete a route by its GTS identifier")
             .tag(API_TAG)
             .path_param("id", "Route GTS identifier")
+            .param(super::if_match_param())
             .authenticated()
             .require_license_features::<License>([])
             .handler(handlers::route::delete_route)
             .json_response(http::StatusCode::NO_CONTENT, "Route deleted")
             .standard_errors(openapi)
+            .problem_response(
+                openapi,
+                http::StatusCode::PRECONDITION_FAILED,
+                super::STALE_IF_MATCH,
+            )
             .register(router, openapi);
     }
 

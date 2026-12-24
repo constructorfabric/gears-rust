@@ -25,7 +25,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use async_trait::async_trait;
+use oagw_sdk::Revision;
 use sea_orm::ActiveValue::NotSet;
+use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{
     ColumnTrait, DbBackend, EntityTrait, FromQueryResult, IdenStatic, Iterable, JoinType, Order,
     QueryFilter, QuerySelect, RelationTrait, Select,
@@ -42,7 +44,9 @@ use super::entity::{
     route, route_grpc_match, route_http_match, route_method, route_plugin, route_tag,
 };
 use super::error::{internal, invalid_stored, not_found, route_create, route_update};
-use super::load::{Parent, by_parent, children, max_in_list, snapshot, update_one};
+use super::load::{
+    Parent, at_revision, by_parent, children, max_in_list, snapshot, unmatched, update_one,
+};
 use super::mapper::{
     CandidateRow, MATCH_TYPE_HTTP, RouteChildRows, RouteChildren, http_candidate, method_text,
     parse_managed_by, parse_stored_method, route_from_rows, route_rows, sorted_tags,
@@ -572,7 +576,10 @@ impl RouteRepository for DbRouteRepo {
         })
         .await
         .map_err(|e| e.into_repo(&route))?;
-        Ok(route)
+        Ok(Route {
+            revision: Revision::INITIAL,
+            ..route
+        })
     }
 
     async fn get_by_id(&self, tenant_id: Uuid, id: Uuid) -> Result<Route, RepositoryError> {
@@ -689,14 +696,18 @@ impl RouteRepository for DbRouteRepo {
         Ok(group_by_upstream(upstreams, routes))
     }
 
-    async fn update(&self, route: Route) -> Result<Route, RepositoryError> {
+    async fn update(
+        &self,
+        route: Route,
+        expected: Option<Revision>,
+    ) -> Result<Route, RepositoryError> {
         let now = OffsetDateTime::now_utc();
         let db = self.db.db();
         let backend = db.backend();
         let stored = route.clone();
         #[cfg(all(test, feature = "integration"))]
         let hold = self.hold.clone();
-        let (upstream_id, managed_by) = db
+        let (upstream_id, managed_by, revision) = db
             .transaction_with_retry(read_committed_for(backend), write_tx_db_err, move |tx| {
                 let stored = stored.clone();
                 #[cfg(all(test, feature = "integration"))]
@@ -714,9 +725,19 @@ impl RouteRepository for DbRouteRepo {
                     row.tenant_id = NotSet;
                     row.managed_by = NotSet;
                     row.created_at = NotSet;
+                    row.revision = NotSet;
                     let update = route::Entity::update_many()
                         .set(row)
-                        .filter(route::Column::Id.eq(stored.id))
+                        .col_expr(
+                            route::Column::Revision,
+                            Expr::col(route::Column::Revision).add(1),
+                        )
+                        .filter(at_revision(
+                            route::Column::Id,
+                            stored.id,
+                            route::Column::Revision,
+                            expected,
+                        ))
                         .secure()
                         .scope_with(&scope);
                     let updated =
@@ -724,7 +745,16 @@ impl RouteRepository for DbRouteRepo {
                             .await
                             .map_err(|e| WriteTxError::Statement(e, Statement::UpdateRoute))?;
                     let Some(updated) = updated else {
-                        return Err(WriteTxError::Repo(not_found(ENTITY, stored.id)));
+                        let error = unmatched::<route::Entity>(
+                            tx,
+                            ENTITY,
+                            route::Column::Id,
+                            stored.id,
+                            &scope,
+                            expected,
+                        )
+                        .await?;
+                        return Err(WriteTxError::Repo(error));
                     };
 
                     delete_children!(
@@ -742,7 +772,11 @@ impl RouteRepository for DbRouteRepo {
                         .map_err(|e| WriteTxError::Repo(invalid_stored(ENTITY, stored.id, e)))?;
                     #[cfg(all(test, feature = "integration"))]
                     hold.wait().await;
-                    Ok((updated.upstream_id, managed_by))
+                    Ok((
+                        updated.upstream_id,
+                        managed_by,
+                        Revision::new(updated.revision),
+                    ))
                 })
             })
             .await
@@ -750,22 +784,43 @@ impl RouteRepository for DbRouteRepo {
         Ok(Route {
             upstream_id,
             managed_by,
+            revision,
             ..route
         })
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<Revision>,
+    ) -> Result<(), RepositoryError> {
         let conn = self.db.conn()?;
+        let scope = AccessScope::for_tenant(tenant_id);
         // Match, method, tag and plugin rows go by cascade.
         let deleted = route::Entity::delete_many()
-            .filter(route::Column::Id.eq(id))
+            .filter(at_revision(
+                route::Column::Id,
+                id,
+                route::Column::Revision,
+                expected,
+            ))
             .secure()
-            .scope_with(&AccessScope::for_tenant(tenant_id))
+            .scope_with(&scope)
             .exec(&conn)
             .await
             .map_err(internal)?;
         if deleted.rows_affected == 0 {
-            return Err(not_found(ENTITY, id));
+            return Err(unmatched::<route::Entity>(
+                &conn,
+                ENTITY,
+                route::Column::Id,
+                id,
+                &scope,
+                expected,
+            )
+            .await
+            .map_err(internal)?);
         }
         Ok(())
     }
@@ -826,6 +881,7 @@ mod race_tests {
             cors: None,
             tags: vec![],
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -851,6 +907,7 @@ mod race_tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -924,10 +981,13 @@ mod race_tests {
 
         let second = tokio::spawn(async move {
             other
-                .update(Route {
-                    upstream_id: to.id,
-                    ..moving
-                })
+                .update(
+                    Route {
+                        upstream_id: to.id,
+                        ..moving
+                    },
+                    None,
+                )
                 .await
         });
         tokio::time::sleep(BLOCKED).await;
@@ -971,12 +1031,164 @@ mod race_tests {
         assert_eq!(written, 1);
     }
 
+    /// An update that waited for another write of the same row compares its
+    /// expected revision with what that write stored, not with what was
+    /// there when it started.
+    ///
+    /// ADR-0018: PERS-RACE-007.
+    async fn a_waiting_conditional_update_sees_the_first(db: Db) {
+        let db = DBProvider::<RepositoryError>::new(db);
+        let upstreams = DbUpstreamRepo::new(db.clone());
+        let held = Arc::new(DbRouteRepo::new(db.clone()));
+        let other = Arc::new(DbRouteRepo::new(db));
+        let tenant = Uuid::new_v4();
+        let up = upstreams.create(upstream(tenant, "api")).await.unwrap();
+        // Disabled: it takes no upstream lock, so only its row orders the two.
+        let stored = Route {
+            enabled: false,
+            ..route(tenant, up.id)
+        };
+        let stored = held.create(stored).await.unwrap();
+        let expected = Some(stored.revision);
+
+        for delete in [false, true] {
+            let current = other.get_by_id(tenant, stored.id).await.unwrap();
+            let (locked_tx, locked_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            held.hold_next_write(HoldBeforeCommit {
+                locked: locked_tx,
+                release: release_rx,
+            });
+            let expected = if delete {
+                Some(current.revision)
+            } else {
+                expected
+            };
+            let first = tokio::spawn({
+                let (held, row) = (held.clone(), current.clone());
+                async move { held.update(row, expected).await }
+            });
+            locked_rx.await.expect("the first write ran its statements");
+            let second = tokio::spawn({
+                let (other, row) = (other.clone(), current.clone());
+                async move {
+                    if delete {
+                        other.delete(tenant, row.id, expected).await
+                    } else {
+                        other.update(row, expected).await.map(drop)
+                    }
+                }
+            });
+            tokio::time::sleep(BLOCKED).await;
+            assert!(!second.is_finished(), "the second write must wait");
+
+            release_tx.send(()).unwrap();
+            let first = first.await.unwrap().unwrap();
+            assert_eq!(first.revision.get(), current.revision.get() + 1);
+            let result = second.await.unwrap();
+            assert!(
+                matches!(result, Err(RepositoryError::RevisionMismatch { .. })),
+                "delete: {delete}, got {result:?}"
+            );
+            assert_eq!(other.get_by_id(tenant, stored.id).await.unwrap(), first);
+        }
+    }
+
+    /// The outcome of `writes` that all expect one revision: exactly one
+    /// applied, and every other found the revision changed.
+    async fn assert_one_wins<T: Send + 'static>(
+        writes: Vec<tokio::task::JoinHandle<Result<T, RepositoryError>>>,
+    ) -> T {
+        let mut won = Vec::new();
+        for write in writes {
+            match write.await.unwrap() {
+                Ok(row) => won.push(row),
+                Err(RepositoryError::RevisionMismatch { .. }) => {}
+                Err(e) => panic!("{e}"),
+            }
+        }
+        assert_eq!(won.len(), 1, "exactly one write applies");
+        won.remove(0)
+    }
+
+    /// Many updates of one row that expect the same revision, at once:
+    /// exactly one applies, and its fields and children are what is stored.
+    ///
+    /// ADR-0018: PERS-RACE-008.
+    async fn concurrent_conditional_updates_apply_one(db: Db) {
+        let db = DBProvider::<RepositoryError>::new(db);
+        let upstreams = Arc::new(DbUpstreamRepo::new(db.clone()));
+        let routes = Arc::new(DbRouteRepo::new(db));
+        let tenant = Uuid::new_v4();
+        let up = Upstream {
+            tags: vec!["old".into()],
+            ..upstream(tenant, "api")
+        };
+        let up = upstreams.create(up).await.unwrap();
+        let stored = routes.create(route(tenant, up.id)).await.unwrap();
+
+        let writes = (0..8)
+            .map(|n| {
+                let upstreams = upstreams.clone();
+                let row = Upstream {
+                    alias: format!("api-{n}"),
+                    tags: vec![format!("tag-{n}")],
+                    ..up.clone()
+                };
+                tokio::spawn(async move { upstreams.update(row, Some(Revision::INITIAL)).await })
+            })
+            .collect();
+        let won = assert_one_wins(writes).await;
+        assert_eq!(won.revision.get(), 2);
+        assert_eq!(upstreams.get_by_id(tenant, up.id).await.unwrap(), won);
+
+        let writes = (0..8)
+            .map(|n| {
+                let routes = routes.clone();
+                let row = Route {
+                    priority: n,
+                    tags: vec![format!("tag-{n}")],
+                    ..stored.clone()
+                };
+                tokio::spawn(async move { routes.update(row, Some(Revision::INITIAL)).await })
+            })
+            .collect();
+        let won = assert_one_wins(writes).await;
+        assert_eq!(won.revision.get(), 2);
+        assert_eq!(routes.get_by_id(tenant, stored.id).await.unwrap(), won);
+    }
+
+    /// Unconditional updates at once all apply, and each raises the revision:
+    /// none is lost.
+    ///
+    /// ADR-0018: PERS-RACE-009.
+    async fn concurrent_updates_each_raise_the_revision(db: Db) {
+        let upstreams = Arc::new(DbUpstreamRepo::new(DBProvider::<RepositoryError>::new(db)));
+        let tenant = Uuid::new_v4();
+        let up = upstreams.create(upstream(tenant, "api")).await.unwrap();
+        let writes: Vec<_> = (0..8)
+            .map(|_| {
+                let (upstreams, row) = (upstreams.clone(), up.clone());
+                tokio::spawn(async move { upstreams.update(row, None).await })
+            })
+            .collect();
+        let mut revisions = Vec::new();
+        for write in writes {
+            revisions.push(write.await.unwrap().unwrap().revision.get());
+        }
+        revisions.sort_unstable();
+        assert_eq!(revisions, (2..=9).collect::<Vec<_>>());
+    }
+
     #[tokio::test]
     async fn races_on_postgres() {
         let server = testing::postgres_server().await;
         a_second_overlapping_create_waits_and_is_rejected(server.fresh().await).await;
         a_move_waits_on_the_target_and_is_rejected(server.fresh().await).await;
         concurrent_overlapping_creates_write_one(server.fresh().await).await;
+        a_waiting_conditional_update_sees_the_first(server.fresh().await).await;
+        concurrent_conditional_updates_apply_one(server.fresh().await).await;
+        concurrent_updates_each_raise_the_revision(server.fresh().await).await;
     }
 
     #[tokio::test]
@@ -985,6 +1197,9 @@ mod race_tests {
         a_second_overlapping_create_waits_and_is_rejected(server.fresh().await).await;
         a_move_waits_on_the_target_and_is_rejected(server.fresh().await).await;
         concurrent_overlapping_creates_write_one(server.fresh().await).await;
+        a_waiting_conditional_update_sees_the_first(server.fresh().await).await;
+        concurrent_conditional_updates_apply_one(server.fresh().await).await;
+        concurrent_updates_each_raise_the_revision(server.fresh().await).await;
     }
 
     /// On `MySQL` an upstream update and a route write lock the upstream's
@@ -1055,13 +1270,16 @@ mod race_tests {
     /// A file, so the pool's connections lock as separate processes would.
     #[tokio::test]
     async fn races_on_sqlite() {
-        for case in 0..3 {
+        for case in 0..6 {
             let file = testing::SqliteFile::new();
             let db = file.open().await;
             match case {
                 0 => a_second_overlapping_create_waits_and_is_rejected(db).await,
                 1 => a_move_waits_on_the_target_and_is_rejected(db).await,
-                _ => concurrent_overlapping_creates_write_one(db).await,
+                2 => concurrent_overlapping_creates_write_one(db).await,
+                3 => a_waiting_conditional_update_sees_the_first(db).await,
+                4 => concurrent_conditional_updates_apply_one(db).await,
+                _ => concurrent_updates_each_raise_the_revision(db).await,
             }
         }
     }
@@ -1102,6 +1320,7 @@ mod tests {
             cors: None,
             tags: vec![],
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -1126,6 +1345,7 @@ mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -1306,10 +1526,13 @@ mod tests {
             let stored = routes.create(variant).await.unwrap();
             for upstream_id in [Uuid::new_v4(), foreign.id] {
                 let result = routes
-                    .update(Route {
-                        upstream_id,
-                        ..stored.clone()
-                    })
+                    .update(
+                        Route {
+                            upstream_id,
+                            ..stored.clone()
+                        },
+                        None,
+                    )
                     .await;
                 assert!(
                     matches!(

@@ -167,6 +167,11 @@ pub const INVALID_MIME_TYPE: &str = "INVALID_MIME_TYPE";
 /// range, enum membership, etc.).
 pub const INVALID_VALUE: &str = "INVALID_VALUE";
 
+/// An `If-Match` header that is neither `*` nor a list of entity
+/// tags. Well-formed tags without the current one are no field violation: the
+/// write is refused with [`crate::precondition::VERSION`].
+pub const INVALID_IF_MATCH: &str = "INVALID_IF_MATCH";
+
 /// A header that must appear at most once is duplicated, or
 /// mutually-exclusive headers (e.g. `Content-Length` + `Transfer-Encoding`)
 /// were both supplied — a request-smuggling protection.

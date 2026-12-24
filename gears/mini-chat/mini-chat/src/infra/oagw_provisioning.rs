@@ -893,6 +893,7 @@ pub mod tests {
         oagw_sdk::Upstream {
             id: uuid::Uuid::new_v4(),
             tenant_id: uuid::Uuid::nil(),
+            revision: oagw_sdk::Revision::INITIAL,
             alias: alias.to_owned(),
             server: oagw_sdk::Server {
                 endpoints: vec![oagw_sdk::Endpoint {
@@ -917,6 +918,7 @@ pub mod tests {
         oagw_sdk::Route {
             id: uuid::Uuid::new_v4(),
             tenant_id: uuid::Uuid::nil(),
+            revision: oagw_sdk::Revision::INITIAL,
             upstream_id: uuid::Uuid::nil(),
             match_rules: oagw_sdk::MatchRules {
                 http: None,
@@ -1014,6 +1016,7 @@ pub mod tests {
             &self,
             _: SecurityContext,
             _: uuid::Uuid,
+            _: Option<oagw_sdk::Revision>,
         ) -> Result<(), CanonicalError> {
             unimplemented!()
         }
@@ -1044,6 +1047,7 @@ pub mod tests {
             &self,
             _: SecurityContext,
             _: uuid::Uuid,
+            _: Option<oagw_sdk::Revision>,
         ) -> Result<(), CanonicalError> {
             unimplemented!()
         }

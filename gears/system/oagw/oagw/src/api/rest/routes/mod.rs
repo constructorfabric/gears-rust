@@ -1,6 +1,8 @@
 use axum::Router;
 use toolkit::api::OpenApiRegistry;
-use toolkit::api::operation_builder::LicenseFeature;
+use toolkit::api::operation_builder::{
+    LicenseFeature, ParamSpec, ResponseHeaderSpec, ResponseHeaderType,
+};
 use toolkit_gts::gts_id;
 
 use crate::gear::AppState;
@@ -20,6 +22,27 @@ impl AsRef<str> for License {
 }
 
 impl LicenseFeature for License {}
+
+/// The 412 of a write whose `If-Match` is not met.
+const STALE_IF_MATCH: &str = "`If-Match` is not the current ETag; nothing was changed";
+
+/// `If-Match` of `PUT` and `DELETE`.
+fn if_match_param() -> ParamSpec {
+    ParamSpec::header("If-Match").required(false).description(
+        "The `ETag` the resource was last read with: the write applies only if nothing \
+         changed the resource since, and is refused with 412 (violation type `VERSION`) \
+         otherwise. Without the header, or with `*`, the write always applies.",
+    )
+}
+
+/// `ETag` of a single upstream or route.
+fn etag_header() -> ResponseHeaderSpec {
+    ResponseHeaderSpec::new(
+        "ETag",
+        "The revision, quoted; send it back as `If-Match`",
+        ResponseHeaderType::String,
+    )
+}
 
 /// Register all OAGW REST routes with OpenAPI metadata.
 ///

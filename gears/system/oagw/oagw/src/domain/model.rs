@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
+use oagw_sdk::Revision;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
 use crate::domain::plugin::credentials::{CREDENTIAL_KEYS, CredentialRef};
+use crate::domain::precondition::Precondition;
 
 // ---------------------------------------------------------------------------
 // Shared enums
@@ -586,6 +588,8 @@ pub struct Route {
     pub enabled: bool,
     /// Who owns the route (API or types registry).
     pub managed_by: ManagedBy,
+    /// Raised by every write to the stored row; the repository assigns it.
+    pub revision: Revision,
 }
 
 /// An external upstream service configuration.
@@ -620,6 +624,8 @@ pub struct Upstream {
     pub tags: Vec<String>,
     /// Who owns the upstream (API or types registry).
     pub managed_by: ManagedBy,
+    /// Raised by every write to the stored row; the repository assigns it.
+    pub revision: Revision,
 }
 
 /// What the proxy resolves a request to.
@@ -746,6 +752,8 @@ pub struct UpdateUpstreamRequest {
     pub tags: Vec<String>,
     /// Whether the upstream accepts traffic.
     pub enabled: bool,
+    /// The revision the stored row must have for the update to apply.
+    pub precondition: Precondition,
 }
 
 /// Request for creating a route.
@@ -792,4 +800,6 @@ pub struct UpdateRouteRequest {
     pub priority: i32,
     /// Whether the route is active.
     pub enabled: bool,
+    /// The revision the stored row must have for the update to apply.
+    pub precondition: Precondition,
 }

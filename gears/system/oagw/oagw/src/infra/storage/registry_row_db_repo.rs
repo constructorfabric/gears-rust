@@ -230,6 +230,7 @@ mod race_tests {
             cors: None,
             tags: vec![],
             managed_by: ManagedBy::Registry,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -254,6 +255,7 @@ mod race_tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 

@@ -28,6 +28,7 @@ use crate::domain::error::DomainError;
 use crate::domain::model::{
     AuthConfig, ListQuery, Route, SharingMode, UpdateUpstreamRequest, Upstream,
 };
+use crate::domain::precondition::Precondition;
 use crate::domain::repo::{
     DeleteOutcome, RepositoryError, RouteRepository, RowKey, Tags, UpstreamRepository,
 };
@@ -77,6 +78,7 @@ fn unchanged(upstream: &Upstream) -> UpdateUpstreamRequest {
         cors: upstream.cors.clone(),
         tags: upstream.tags.clone(),
         enabled: upstream.enabled,
+        precondition: Precondition::None,
     }
 }
 
@@ -270,13 +272,16 @@ async fn a_write_in_one_tenant_leaves_other_tenants_entries_cached() {
             tags: route.tags,
             priority: route.priority,
             enabled: route.enabled,
+            precondition: Precondition::None,
         };
         req.match_rules.http.as_mut().unwrap().path = "/v3".into();
         f.cp.update_route(&ctx, created_id, req).await.unwrap();
     })
     .await;
     leaves_cached(&f, &kept, "route delete", &[api(v1)], async || {
-        f.cp.delete_route(&ctx, route.id).await.unwrap();
+        f.cp.delete_route(&ctx, route.id, Precondition::None)
+            .await
+            .unwrap();
     })
     .await;
     leaves_cached(
@@ -311,7 +316,9 @@ async fn a_write_in_one_tenant_leaves_other_tenants_entries_cached() {
         "upstream delete",
         &[api(None), api(v2)],
         async || {
-            f.cp.delete_upstream(&ctx, upstream).await.unwrap();
+            f.cp.delete_upstream(&ctx, upstream, Precondition::None)
+                .await
+                .unwrap();
         },
     )
     .await;
@@ -360,7 +367,9 @@ async fn deleting_an_upstream_makes_its_alias_not_found_and_its_routes_unmatched
         &[api(child, None), api(child, v1), api(child, v2)],
         async || {
             let ctx = provisioning_ctx(child).unwrap();
-            f.cp.delete_upstream(&ctx, ids[1]).await.unwrap();
+            f.cp.delete_upstream(&ctx, ids[1], Precondition::None)
+                .await
+                .unwrap();
         },
     )
     .await;
@@ -376,7 +385,9 @@ async fn deleting_an_upstream_makes_its_alias_not_found_and_its_routes_unmatched
     ];
     f.assert_sees("the root's upstream deleted", &gone, async || {
         let ctx = provisioning_ctx(root).unwrap();
-        f.cp.delete_upstream(&ctx, ids[0]).await.unwrap();
+        f.cp.delete_upstream(&ctx, ids[0], Precondition::None)
+            .await
+            .unwrap();
     })
     .await;
     not_found(&gone).await;
@@ -550,12 +561,21 @@ impl UpstreamRepository for Outage {
         self.upstream_repo().list(tenant_id, query).await
     }
 
-    async fn update(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
-        self.upstream_repo().update(upstream).await
+    async fn update(
+        &self,
+        upstream: Upstream,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Upstream, RepositoryError> {
+        self.upstream_repo().update(upstream, expected).await
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
-        self.upstream_repo().delete(tenant_id, id).await
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.upstream_repo().delete(tenant_id, id, expected).await
     }
 
     async fn list_by_alias_for_tenants(
@@ -609,12 +629,21 @@ impl RouteRepository for Outage {
         self.route_repo().list_proxy_routes(upstreams).await
     }
 
-    async fn update(&self, route: Route) -> Result<Route, RepositoryError> {
-        self.route_repo().update(route).await
+    async fn update(
+        &self,
+        route: Route,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Route, RepositoryError> {
+        self.route_repo().update(route, expected).await
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
-        self.route_repo().delete(tenant_id, id).await
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.route_repo().delete(tenant_id, id, expected).await
     }
 
     async fn delete_by_upstream(
@@ -1386,7 +1415,13 @@ impl Model {
         let done = format!("delete upstream {} by {:?}", upstream.id, upstream.owner);
         let deleted = match upstream.owner {
             Owner::Api => {
-                self.ok(&done, planes.cp.delete_upstream(&ctx, upstream.id).await);
+                self.ok(
+                    &done,
+                    planes
+                        .cp
+                        .delete_upstream(&ctx, upstream.id, Precondition::None)
+                        .await,
+                );
                 true
             }
             Owner::Registry => {
@@ -1495,6 +1530,7 @@ impl Model {
             tags: current.tags,
             priority: current.priority,
             enabled: current.enabled,
+            precondition: Precondition::None,
         }
     }
 
@@ -1588,7 +1624,12 @@ impl Model {
         let ctx = provisioning_ctx(route.tenant).unwrap();
         let done = format!("delete route {} by {:?}", route.id, route.owner);
         let deleted = match route.owner {
-            Owner::Api => planes.cp.delete_route(&ctx, route.id).await,
+            Owner::Api => {
+                planes
+                    .cp
+                    .delete_route(&ctx, route.id, Precondition::None)
+                    .await
+            }
             Owner::Registry => {
                 planes
                     .provisioner

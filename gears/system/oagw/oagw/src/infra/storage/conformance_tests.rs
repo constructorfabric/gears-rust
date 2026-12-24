@@ -15,6 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use oagw_sdk::Revision;
 use toolkit_db::{DBProvider, Db};
 use uuid::Uuid;
 
@@ -118,6 +119,9 @@ macro_rules! conformance_suite {
             case_route_create_follows_the_overlap_rule,
             case_route_update_follows_the_overlap_rule,
             case_route_overlap_reports_the_lowest_id_then_first_method,
+            case_revision_starts_at_one_and_rises_on_every_write,
+            case_a_stale_revision_changes_nothing,
+            case_a_missing_or_foreign_row_is_not_found_at_any_revision,
             $($only,)*
         );
     };
@@ -240,6 +244,7 @@ fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         cors: None,
         tags: vec![],
         managed_by: ManagedBy::Api,
+        revision: Revision::INITIAL,
     }
 }
 
@@ -371,6 +376,7 @@ fn http_route(tenant_id: Uuid, upstream_id: Uuid, path: &str, priority: i32) -> 
         priority,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: Revision::INITIAL,
     }
 }
 
@@ -447,7 +453,7 @@ async fn add_route(f: &Fixture, route: Route) -> Route {
 /// routes the backend left on it.
 async fn delete_upstream(f: &Fixture, tenant_id: Uuid, id: Uuid) {
     f.upstreams
-        .delete(tenant_id, id)
+        .delete(tenant_id, id, None)
         .await
         .expect("delete upstream");
     f.routes
@@ -524,6 +530,145 @@ fn assert_conflict<T: std::fmt::Debug>(result: Result<T, RepositoryError>, expec
     );
 }
 
+#[track_caller]
+fn assert_stale<T: std::fmt::Debug>(result: Result<T, RepositoryError>, row: Uuid) {
+    assert!(
+        matches!(&result, Err(RepositoryError::RevisionMismatch { id, .. }) if *id == row),
+        "expected RevisionMismatch, got {result:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Conditional writes
+
+/// A create stores revision 1, whatever it was given; every update raises it
+/// by one and returns what it stored, whatever revision the update carries.
+///
+/// ADR-0018: PERS-REV-001.
+async fn case_revision_starts_at_one_and_rises_on_every_write(f: &Fixture) {
+    let tenant = Uuid::new_v4();
+    let up = add_upstream(
+        f,
+        Upstream {
+            revision: Revision::new(9),
+            ..full_upstream(tenant, "api")
+        },
+    )
+    .await;
+    let route = add_route(
+        f,
+        Route {
+            revision: Revision::new(9),
+            ..full_http_route(tenant, up.id)
+        },
+    )
+    .await;
+    assert_eq!((up.revision.get(), route.revision.get()), (1, 1));
+
+    for (expected, written) in [(None, 2), (Some(Revision::new(2)), 3), (None, 4)] {
+        // `up` and `route` still carry revision 1.
+        let stored = f.upstreams.update(up.clone(), expected).await.unwrap();
+        assert_eq!(stored.revision.get(), written);
+        assert_eq!(f.upstreams.get_by_id(tenant, up.id).await.unwrap(), stored);
+        assert_eq!(
+            by_alias(f, "api", &HashSet::from([tenant])).await,
+            std::slice::from_ref(&stored)
+        );
+        assert_eq!(
+            list_upstreams(f, tenant, &ListQuery::default()).await,
+            [stored]
+        );
+
+        let stored = f.routes.update(route.clone(), expected).await.unwrap();
+        assert_eq!(stored.revision.get(), written);
+        assert_eq!(f.routes.get_by_id(tenant, route.id).await.unwrap(), stored);
+        assert_eq!(
+            list_routes(f, tenant, Some(up.id), &ListQuery::default()).await,
+            [stored]
+        );
+    }
+    // A route write leaves its upstream's revision alone.
+    f.routes.update(route, None).await.unwrap();
+    let up = f.upstreams.get_by_id(tenant, up.id).await.unwrap();
+    assert_eq!(up.revision.get(), 4);
+}
+
+/// An update or delete that expects another revision, older or newer, is
+/// refused and leaves the row and its children as they were; one that
+/// expects the stored revision applies.
+///
+/// ADR-0018: PERS-REV-002.
+async fn case_a_stale_revision_changes_nothing(f: &Fixture) {
+    let tenant = Uuid::new_v4();
+    let up = add_upstream(f, full_upstream(tenant, "api")).await;
+    let up = f.upstreams.update(up, None).await.unwrap();
+    let route = add_route(f, full_http_route(tenant, up.id)).await;
+    let route = f.routes.update(route, None).await.unwrap();
+
+    for stale in [1, 3].map(|r| Some(Revision::new(r))) {
+        let changed = Upstream {
+            alias: "changed".into(),
+            plugins: None,
+            tags: strings(&["changed"]),
+            ..up.clone()
+        };
+        assert_stale(f.upstreams.update(changed, stale).await, up.id);
+        assert_stale(f.upstreams.delete(tenant, up.id, stale).await, up.id);
+        let changed = Route {
+            match_rules: grpc_match(),
+            plugins: None,
+            tags: strings(&["changed"]),
+            ..route.clone()
+        };
+        assert_stale(f.routes.update(changed, stale).await, route.id);
+        assert_stale(f.routes.delete(tenant, route.id, stale).await, route.id);
+        assert_eq!(f.upstreams.get_by_id(tenant, up.id).await.unwrap(), up);
+        assert_eq!(f.routes.get_by_id(tenant, route.id).await.unwrap(), route);
+    }
+
+    let current = Some(Revision::new(2));
+    f.routes.delete(tenant, route.id, current).await.unwrap();
+    assert_not_found(f.routes.get_by_id(tenant, route.id).await);
+    f.upstreams.delete(tenant, up.id, current).await.unwrap();
+    assert_not_found(f.upstreams.get_by_id(tenant, up.id).await);
+}
+
+/// Another tenant's row reads as missing whatever revision the write
+/// expects: a mismatch would reveal that the row exists.
+///
+/// ADR-0018: PERS-REV-003.
+async fn case_a_missing_or_foreign_row_is_not_found_at_any_revision(f: &Fixture) {
+    let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let up = add_upstream(f, upstream(tenant, "api")).await;
+    let route = add_route(f, http_route(tenant, up.id, "/v1", 0)).await;
+
+    for expected in [None, Some(Revision::INITIAL), Some(Revision::new(99))] {
+        for (tenant_id, up_id, route_id) in [
+            (other, up.id, route.id),
+            (tenant, Uuid::new_v4(), Uuid::new_v4()),
+        ] {
+            let changed = Upstream {
+                id: up_id,
+                tenant_id,
+                ..up.clone()
+            };
+            assert_not_found(f.upstreams.update(changed, expected).await);
+            assert_not_found(f.upstreams.delete(tenant_id, up_id, expected).await);
+            // Disabled: an enabled HTTP route first looks for its upstream.
+            let changed = Route {
+                id: route_id,
+                tenant_id,
+                enabled: false,
+                ..route.clone()
+            };
+            assert_not_found(f.routes.update(changed, expected).await);
+            assert_not_found(f.routes.delete(tenant_id, route_id, expected).await);
+        }
+    }
+    assert_eq!(f.upstreams.get_by_id(tenant, up.id).await.unwrap(), up);
+    assert_eq!(f.routes.get_by_id(tenant, route.id).await.unwrap(), route);
+}
+
 // ---------------------------------------------------------------------------
 // Upstream round trips
 // ---------------------------------------------------------------------------
@@ -584,8 +729,13 @@ async fn case_upstream_round_trip_all_fields(f: &Fixture) {
     }
     updated.cors = None;
     updated.tags = strings(&["llm"]);
+    // As stored: the revision an update carries is not written.
+    updated.revision = Revision::new(2);
 
-    assert_eq!(f.upstreams.update(updated.clone()).await.unwrap(), updated);
+    assert_eq!(
+        f.upstreams.update(updated.clone(), None).await.unwrap(),
+        updated
+    );
     assert_eq!(
         f.upstreams.get_by_id(tenant, original.id).await.unwrap(),
         updated
@@ -596,7 +746,7 @@ async fn case_upstream_round_trip_all_fields(f: &Fixture) {
         vec![updated.clone()]
     );
 
-    f.upstreams.delete(tenant, original.id).await.unwrap();
+    f.upstreams.delete(tenant, original.id, None).await.unwrap();
     assert_not_found(f.upstreams.get_by_id(tenant, original.id).await);
     assert!(
         list_upstreams(f, tenant, &ListQuery::default())
@@ -604,7 +754,7 @@ async fn case_upstream_round_trip_all_fields(f: &Fixture) {
             .is_empty()
     );
     assert!(by_alias(f, "openai-v2", &tenants).await.is_empty());
-    assert_not_found(f.upstreams.delete(tenant, original.id).await);
+    assert_not_found(f.upstreams.delete(tenant, original.id, None).await);
 }
 
 /// ADR-0018: PERS-STORE-002.
@@ -645,16 +795,18 @@ async fn case_upstream_absent_and_empty_options_are_distinct(f: &Fixture) {
         auth: empty.auth.clone(),
         headers: empty.headers.clone(),
         plugins: empty.plugins.clone(),
+        revision: Revision::new(2),
         ..absent.clone()
     };
     let empty_to_absent = Upstream {
         auth: absent.auth.clone(),
         headers: None,
         plugins: None,
+        revision: Revision::new(2),
         ..empty.clone()
     };
     for u in [&absent_to_empty, &empty_to_absent] {
-        f.upstreams.update(u.clone()).await.unwrap();
+        f.upstreams.update(u.clone(), None).await.unwrap();
         assert_eq!(&f.upstreams.get_by_id(tenant, u.id).await.unwrap(), u);
     }
 }
@@ -681,14 +833,16 @@ async fn case_route_absent_and_empty_options_are_distinct(f: &Fixture) {
 
     let absent_to_empty = Route {
         plugins: empty.plugins.clone(),
+        revision: Revision::new(2),
         ..absent.clone()
     };
     let empty_to_absent = Route {
         plugins: None,
+        revision: Revision::new(2),
         ..empty.clone()
     };
     for r in [&absent_to_empty, &empty_to_absent] {
-        f.routes.update(r.clone()).await.unwrap();
+        f.routes.update(r.clone(), None).await.unwrap();
         assert_eq!(&f.routes.get_by_id(tenant, r.id).await.unwrap(), r);
     }
 }
@@ -709,7 +863,7 @@ async fn case_upstream_alias_conflict(f: &Fixture) {
 
     let mut renamed = anthropic.clone();
     renamed.alias = "openai".into();
-    let renamed_conflict = f.upstreams.update(renamed).await;
+    let renamed_conflict = f.upstreams.update(renamed, None).await;
     // On update only the alias can clash; the message must not blame the ID.
     assert!(
         matches!(&renamed_conflict, Err(RepositoryError::Conflict { detail, .. })
@@ -780,8 +934,8 @@ async fn case_upstream_tenant_isolation(f: &Fixture) {
         alias: "hijacked".into(),
         ..original.clone()
     };
-    assert_not_found(f.upstreams.update(foreign).await);
-    assert_not_found(f.upstreams.delete(intruder, original.id).await);
+    assert_not_found(f.upstreams.update(foreign, None).await);
+    assert_not_found(f.upstreams.delete(intruder, original.id, None).await);
     assert!(
         list_upstreams(f, intruder, &ListQuery::default())
             .await
@@ -814,8 +968,8 @@ async fn case_route_tenant_isolation(f: &Fixture) {
         priority: 99,
         ..original.clone()
     };
-    assert_not_found(f.routes.update(foreign).await);
-    assert_not_found(f.routes.delete(intruder, original.id).await);
+    assert_not_found(f.routes.update(foreign, None).await);
+    assert_not_found(f.routes.delete(intruder, original.id, None).await);
     assert!(
         list_routes(f, intruder, None, &ListQuery::default())
             .await
@@ -931,9 +1085,9 @@ async fn case_route_round_trip_http(f: &Fixture) {
         vec![route.clone()]
     );
 
-    f.routes.delete(tenant, route.id).await.unwrap();
+    f.routes.delete(tenant, route.id, None).await.unwrap();
     assert_not_found(f.routes.get_by_id(tenant, route.id).await);
-    assert_not_found(f.routes.delete(tenant, route.id).await);
+    assert_not_found(f.routes.delete(tenant, route.id, None).await);
 }
 
 async fn case_route_round_trip_grpc(f: &Fixture) {
@@ -983,9 +1137,12 @@ async fn case_route_update_replaces_children_and_moves_upstream(f: &Fixture) {
         priority: 1,
         ..original.clone()
     };
-    let expected = changed.clone();
+    let expected = Route {
+        revision: Revision::new(2),
+        ..changed.clone()
+    };
 
-    assert_eq!(f.routes.update(changed).await.unwrap(), expected);
+    assert_eq!(f.routes.update(changed, None).await.unwrap(), expected);
     assert_eq!(
         f.routes.get_by_id(tenant, original.id).await.unwrap(),
         expected
@@ -1011,18 +1168,20 @@ async fn case_route_update_replaces_children_and_moves_upstream(f: &Fixture) {
     // Switching the match type replaces the HTTP match with a gRPC one.
     let grpc = Route {
         match_rules: grpc_match(),
+        revision: Revision::new(3),
         ..expected.clone()
     };
-    assert_eq!(f.routes.update(grpc.clone()).await.unwrap(), grpc);
+    assert_eq!(f.routes.update(grpc.clone(), None).await.unwrap(), grpc);
     assert_eq!(f.routes.get_by_id(tenant, grpc.id).await.unwrap(), grpc);
     assert_not_found(find(f, &[tenant], &[home.id], "PUT", "/v2/x").await);
 
     // A move: the route now lists, matches and is deleted with `elsewhere`.
     let moved = Route {
         upstream_id: elsewhere.id,
+        revision: Revision::new(4),
         ..expected
     };
-    assert_eq!(f.routes.update(moved.clone()).await.unwrap(), moved);
+    assert_eq!(f.routes.update(moved.clone(), None).await.unwrap(), moved);
     assert_eq!(f.routes.get_by_id(tenant, moved.id).await.unwrap(), moved);
     assert!(
         list_routes(f, tenant, Some(home.id), &ListQuery::default())
@@ -1064,7 +1223,7 @@ async fn case_upstream_delete_removes_only_its_routes(f: &Fixture) {
     let foreign_route = add_route(f, http_route(other, foreign.id, "/f", 0)).await;
 
     // Another tenant deletes neither the upstream nor its routes.
-    assert_not_found(f.upstreams.delete(other, target.id).await);
+    assert_not_found(f.upstreams.delete(other, target.id, None).await);
     f.routes.delete_by_upstream(other, target.id).await.unwrap();
     assert_eq!(
         list_routes(f, tenant, Some(target.id), &ListQuery::default())
@@ -1093,7 +1252,7 @@ async fn case_upstream_delete_removes_only_its_routes(f: &Fixture) {
     );
 
     // Deleting again finds no upstream, and no routes are left to remove.
-    assert_not_found(f.upstreams.delete(tenant, target.id).await);
+    assert_not_found(f.upstreams.delete(tenant, target.id, None).await);
     f.routes
         .delete_by_upstream(tenant, target.id)
         .await
@@ -1289,7 +1448,7 @@ async fn case_list_proxy_routes_follows_writes(f: &Fixture) {
 
     let updated = f
         .routes
-        .update(with_methods(route.clone(), &[HttpMethod::Delete]))
+        .update(with_methods(route.clone(), &[HttpMethod::Delete]), None)
         .await
         .unwrap();
     assert_eq!(
@@ -1301,20 +1460,26 @@ async fn case_list_proxy_routes_follows_writes(f: &Fixture) {
     );
 
     f.routes
-        .update(Route {
-            enabled: false,
-            ..updated.clone()
-        })
+        .update(
+            Route {
+                enabled: false,
+                ..updated.clone()
+            },
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(load().await, vec![(keys[0], vec![]), (keys[1], vec![])]);
 
     let moved = f
         .routes
-        .update(Route {
-            upstream_id: to.id,
-            ..updated
-        })
+        .update(
+            Route {
+                upstream_id: to.id,
+                ..updated
+            },
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -1322,7 +1487,7 @@ async fn case_list_proxy_routes_follows_writes(f: &Fixture) {
         vec![(keys[0], vec![]), (keys[1], vec![untagged(moved)])]
     );
 
-    f.routes.delete(tenant, route.id).await.unwrap();
+    f.routes.delete(tenant, route.id, None).await.unwrap();
     assert_eq!(load().await, vec![(keys[0], vec![]), (keys[1], vec![])]);
 }
 
@@ -1550,19 +1715,21 @@ async fn case_tags_and_methods_keep_canonical_order(f: &Fixture) {
     // Updates rewrite the child rows; the order survives that too.
     let up = Upstream {
         tags: strings(&["Zeta", "alpha"]),
+        revision: Revision::new(2),
         ..up
     };
-    f.upstreams.update(up.clone()).await.unwrap();
+    f.upstreams.update(up.clone(), None).await.unwrap();
     assert_eq!(f.upstreams.get_by_id(tenant, up.id).await.unwrap(), up);
 
     let mut route = Route {
         tags: strings(&["Zeta", "alpha"]),
+        revision: Revision::new(2),
         ..route
     };
     if let Some(http) = route.match_rules.http.as_mut() {
         http.methods = vec![HttpMethod::Post, HttpMethod::Delete];
     }
-    f.routes.update(route.clone()).await.unwrap();
+    f.routes.update(route.clone(), None).await.unwrap();
     assert_eq!(f.routes.get_by_id(tenant, route.id).await.unwrap(), route);
 }
 
@@ -1603,15 +1770,17 @@ async fn case_tags_and_aliases_compare_byte_wise(f: &Fixture) {
     // Updates rewrite the tag rows under the same keys.
     let up = Upstream {
         tags: strings(&["X", "x"]),
+        revision: Revision::new(2),
         ..up
     };
-    f.upstreams.update(up.clone()).await.unwrap();
+    f.upstreams.update(up.clone(), None).await.unwrap();
     assert_eq!(f.upstreams.get_by_id(tenant, up.id).await.unwrap(), up);
     let route = Route {
         tags: strings(&["X", "x"]),
+        revision: Revision::new(2),
         ..route
     };
-    f.routes.update(route.clone()).await.unwrap();
+    f.routes.update(route.clone(), None).await.unwrap();
     assert_eq!(f.routes.get_by_id(tenant, route.id).await.unwrap(), route);
 }
 
@@ -1649,9 +1818,15 @@ async fn case_managed_by_is_kept_on_update(f: &Fixture) {
         ..u.clone()
     };
     for (stored, other) in [(&registry, ManagedBy::Api), (&api, ManagedBy::Registry)] {
-        let expected = flipped(stored, stored.managed_by);
+        let expected = Upstream {
+            revision: Revision::new(2),
+            ..flipped(stored, stored.managed_by)
+        };
         assert_eq!(
-            f.upstreams.update(flipped(stored, other)).await.unwrap(),
+            f.upstreams
+                .update(flipped(stored, other), None)
+                .await
+                .unwrap(),
             expected
         );
         assert_eq!(
@@ -1662,13 +1837,14 @@ async fn case_managed_by_is_kept_on_update(f: &Fixture) {
 
     let expected = Route {
         priority: 7,
+        revision: Revision::new(2),
         ..route.clone()
     };
     let changed = Route {
         managed_by: ManagedBy::Api,
         ..expected.clone()
     };
-    assert_eq!(f.routes.update(changed).await.unwrap(), expected);
+    assert_eq!(f.routes.update(changed, None).await.unwrap(), expected);
     assert_eq!(
         f.routes.get_by_id(tenant, route.id).await.unwrap(),
         expected
@@ -1765,7 +1941,7 @@ async fn case_delete_if_unused_deletes_only_an_unused_upstream(f: &Fixture) {
     assert_eq!(delete(tenant, used.id).await, DeleteOutcome::InUse);
     assert_eq!(f.upstreams.get_by_id(tenant, used.id).await.unwrap(), used);
     assert_eq!(f.routes.get_by_id(tenant, route.id).await.unwrap(), route);
-    f.routes.delete(tenant, route.id).await.unwrap();
+    f.routes.delete(tenant, route.id, None).await.unwrap();
     assert_eq!(delete(tenant, used.id).await, DeleteOutcome::Deleted);
 }
 
@@ -1843,7 +2019,7 @@ async fn case_route_create_follows_the_overlap_rule(f: &Fixture) {
                     }
                     Ok(_) => {
                         assert_eq!(expected, None, "{what}");
-                        f.routes.delete(tenant, candidate.id).await.unwrap();
+                        f.routes.delete(tenant, candidate.id, None).await.unwrap();
                     }
                     Err(e) => panic!("{what}: {e}"),
                 }
@@ -1906,10 +2082,10 @@ async fn case_route_onto_a_missing_or_foreign_upstream_is_upstream_not_found(f: 
                 upstream_id,
                 ..stored.clone()
             };
-            not_found(f.routes.update(moved).await, upstream_id);
+            not_found(f.routes.update(moved, None).await, upstream_id);
             assert_eq!(f.routes.get_by_id(tenant, stored.id).await.unwrap(), stored);
         }
-        f.routes.delete(tenant, stored.id).await.unwrap();
+        f.routes.delete(tenant, stored.id, None).await.unwrap();
     }
     assert!(
         f.routes
@@ -1983,7 +2159,7 @@ async fn case_route_update_follows_the_overlap_rule(f: &Fixture) {
         tags: strings(&["renamed"]),
         ..route.clone()
     };
-    f.routes.update(same).await.unwrap();
+    f.routes.update(same, None).await.unwrap();
 
     // Onto a taken key: rejected, unchanged.
     let onto_taken = with_methods(
@@ -1993,7 +2169,7 @@ async fn case_route_update_follows_the_overlap_rule(f: &Fixture) {
         },
         &[Get, Post],
     );
-    let err = f.routes.update(onto_taken).await.unwrap_err();
+    let err = f.routes.update(onto_taken, None).await.unwrap_err();
     assert_eq!(
         err,
         RepositoryError::RouteOverlap(RouteOverlap {
@@ -2006,11 +2182,14 @@ async fn case_route_update_follows_the_overlap_rule(f: &Fixture) {
 
     // Disabled, it may take the key.
     f.routes
-        .update(Route {
-            enabled: false,
-            match_rules: taken.match_rules.clone(),
-            ..route.clone()
-        })
+        .update(
+            Route {
+                enabled: false,
+                match_rules: taken.match_rules.clone(),
+                ..route.clone()
+            },
+            None,
+        )
         .await
         .unwrap();
 
@@ -2022,10 +2201,13 @@ async fn case_route_update_follows_the_overlap_rule(f: &Fixture) {
     .await;
     let err = f
         .routes
-        .update(Route {
-            upstream_id: other.id,
-            ..route.clone()
-        })
+        .update(
+            Route {
+                upstream_id: other.id,
+                ..route.clone()
+            },
+            None,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -2034,11 +2216,14 @@ async fn case_route_update_follows_the_overlap_rule(f: &Fixture) {
     );
     let moved = f
         .routes
-        .update(Route {
-            upstream_id: other.id,
-            match_rules: with_methods(route.clone(), &[Post]).match_rules,
-            ..route.clone()
-        })
+        .update(
+            Route {
+                upstream_id: other.id,
+                match_rules: with_methods(route.clone(), &[Post]).match_rules,
+                ..route.clone()
+            },
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(moved.upstream_id, other.id);

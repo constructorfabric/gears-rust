@@ -124,6 +124,7 @@ impl ServiceGatewayClientV1 for MockGateway {
         &self,
         _: SecurityContext,
         _: uuid::Uuid,
+        _: Option<oagw_sdk::Revision>,
     ) -> Result<(), CanonicalError> {
         unimplemented!()
     }
@@ -157,7 +158,12 @@ impl ServiceGatewayClientV1 for MockGateway {
     ) -> Result<oagw_sdk::Route, CanonicalError> {
         unimplemented!()
     }
-    async fn delete_route(&self, _: SecurityContext, _: uuid::Uuid) -> Result<(), CanonicalError> {
+    async fn delete_route(
+        &self,
+        _: SecurityContext,
+        _: uuid::Uuid,
+        _: Option<oagw_sdk::Revision>,
+    ) -> Result<(), CanonicalError> {
         unimplemented!()
     }
     async fn resolve_proxy_target(

@@ -62,6 +62,7 @@ fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         cors: None,
         tags: vec![],
         managed_by: ManagedBy::Registry,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -86,6 +87,7 @@ fn route(upstream: &Upstream, path: &str) -> Route {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Registry,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -240,7 +242,7 @@ async fn upstream_writes_evict_their_change() {
     assert_eq!(created, names(["join"]));
 
     let updated = evicted_by(async |f: &Fixture| {
-        f.upstreams.update(f.u.clone()).await.unwrap();
+        f.upstreams.update(f.u.clone(), None).await.unwrap();
     })
     .await;
     assert_eq!(updated, names(["hold"]));
@@ -250,13 +252,13 @@ async fn upstream_writes_evict_their_change() {
             alias: "b".into(),
             ..f.u.clone()
         };
-        f.upstreams.update(renamed).await.unwrap();
+        f.upstreams.update(renamed, None).await.unwrap();
     })
     .await;
     assert_eq!(renamed, names(["hold", "join"]));
 
     let deleted = evicted_by(async |f: &Fixture| {
-        f.upstreams.delete(f.p, f.u.id).await.unwrap();
+        f.upstreams.delete(f.p, f.u.id, None).await.unwrap();
     })
     .await;
     assert_eq!(deleted, names(["hold", "routes_u"]));
@@ -276,7 +278,7 @@ async fn route_writes_evict_their_change() {
     assert_eq!(created, names(["routes_u"]));
 
     let updated = evicted_by(async |f: &Fixture| {
-        f.routes.update(f.r.clone()).await.unwrap();
+        f.routes.update(f.r.clone(), None).await.unwrap();
     })
     .await;
     assert_eq!(updated, names(["routes_u"]));
@@ -286,13 +288,13 @@ async fn route_writes_evict_their_change() {
             upstream_id: f.u.id,
             ..f.r2.clone()
         };
-        f.routes.update(moved).await.unwrap();
+        f.routes.update(moved, None).await.unwrap();
     })
     .await;
     assert_eq!(moved, names(["routes_u", "routes_v"]));
 
     let deleted = evicted_by(async |f: &Fixture| {
-        f.routes.delete(f.p, f.r.id).await.unwrap();
+        f.routes.delete(f.p, f.r.id, None).await.unwrap();
     })
     .await;
     assert_eq!(deleted, names(["routes_u"]));
@@ -311,7 +313,7 @@ async fn route_writes_evict_their_change() {
 #[tokio::test]
 async fn the_registry_delete_evicts_as_an_upstream_delete() {
     let deleted = evicted_by(async |f: &Fixture| {
-        f.store_routes.delete(f.p, f.r2.id).await.unwrap();
+        f.store_routes.delete(f.p, f.r2.id, None).await.unwrap();
         let outcome = f.rows.delete_upstream_if_unused(f.p, f.v.id).await;
         assert_eq!(outcome.unwrap(), DeleteOutcome::Deleted);
     })
@@ -333,7 +335,7 @@ async fn the_registry_delete_evicts_as_an_upstream_delete() {
 async fn a_failed_write_evicts_its_change() {
     let failed = evicted_by(async |f: &Fixture| {
         let missing = upstream(f.p, "b");
-        let result = f.upstreams.update(missing).await;
+        let result = f.upstreams.update(missing, None).await;
         assert!(
             matches!(result, Err(RepositoryError::NotFound { .. })),
             "{result:?}"
@@ -408,13 +410,13 @@ async fn a_write_returns_once_its_change_is_logged() {
     let me = Uuid::new_v4();
     let stop = publish_through(&f, &hub, me).await;
 
-    f.upstreams.update(f.u.clone()).await.unwrap();
+    f.upstreams.update(f.u.clone(), None).await.unwrap();
     let log = read_log(&facade(&hub).await).await.expect("logged");
     let logged: Vec<_> = log.changes().map(|l| (l.seq, l.origin, l.change)).collect();
     assert_eq!(logged, [(1, me, upstream_written(&f.u))]);
 
     let missing = upstream(f.p, "b");
-    assert!(f.upstreams.update(missing.clone()).await.is_err());
+    assert!(f.upstreams.update(missing.clone(), None).await.is_err());
     let log = read_log(&facade(&hub).await).await.unwrap();
     assert_eq!(log.seq(), 2);
     assert_eq!(
@@ -441,7 +443,7 @@ async fn when_the_append_fails_the_write_succeeds_and_evicts() {
     let stop = publish_through(&f, &hub, Uuid::new_v4()).await;
 
     f.upstreams
-        .update(f.u.clone())
+        .update(f.u.clone(), None)
         .await
         .expect("the write stands");
     assert_eq!(f.evicted(), names(["hold"]));
@@ -473,7 +475,7 @@ async fn a_write_waits_for_the_log_at_most_two_seconds() {
     cache.hold();
     let started = tokio::time::Instant::now();
     f.upstreams
-        .update(f.u.clone())
+        .update(f.u.clone(), None)
         .await
         .expect("the write stands");
     assert_eq!(started.elapsed(), PUBLISH_TIMEOUT);
@@ -510,7 +512,7 @@ async fn a_late_failed_append_counts_once() {
     cache.fail_writes(Some(connection_lost()));
     cache.hold();
     f.upstreams
-        .update(f.u.clone())
+        .update(f.u.clone(), None)
         .await
         .expect("the write stands");
     assert_eq!(f.metrics.publish_failures(), 0);
@@ -563,9 +565,9 @@ async fn a_dropped_write_hands_its_change_over_without_waiting() {
 #[tokio::test]
 async fn each_write_counts_one_local_change() {
     let f = Fixture::new().await;
-    f.upstreams.update(f.u.clone()).await.unwrap();
-    assert!(f.upstreams.update(upstream(f.p, "b")).await.is_err());
-    f.routes.delete(f.r.tenant_id, f.r.id).await.unwrap();
+    f.upstreams.update(f.u.clone(), None).await.unwrap();
+    assert!(f.upstreams.update(upstream(f.p, "b"), None).await.is_err());
+    f.routes.delete(f.r.tenant_id, f.r.id, None).await.unwrap();
     assert_eq!(f.metrics.count("changes local"), 3);
 }
 
@@ -623,8 +625,8 @@ async fn a_dropped_write_is_applied_and_published_again_after_a_late_commit() {
 #[tokio::test(start_paused = true)]
 async fn a_completed_write_is_applied_once() {
     let f = Fixture::new().await;
-    f.upstreams.update(f.u.clone()).await.unwrap();
-    assert!(f.upstreams.update(upstream(f.p, "b")).await.is_err());
+    f.upstreams.update(f.u.clone(), None).await.unwrap();
+    assert!(f.upstreams.update(upstream(f.p, "b"), None).await.is_err());
     tokio::time::sleep(LATE_COMMIT_WINDOW * 2).await;
     assert_eq!(f.metrics.count("changes local"), 2);
 }
@@ -640,11 +642,11 @@ async fn a_completed_write_is_applied_once() {
 #[traced_test]
 async fn after_the_feed_stops_changes_are_counted_as_not_published() {
     let f = Fixture::new().await;
-    f.upstreams.update(f.u.clone()).await.unwrap();
+    f.upstreams.update(f.u.clone(), None).await.unwrap();
     assert_eq!(f.metrics.publish_failures(), 0, "no feed yet");
 
     f.upstreams.hook.stop_publishing();
-    f.routes.update(f.r.clone()).await.unwrap();
+    f.routes.update(f.r.clone(), None).await.unwrap();
     assert_eq!(f.evicted(), names(["hold", "routes_u"]));
     assert_eq!(f.metrics.count("publish_failures publisher_stopped"), 1);
     assert!(logs_contain("publisher has stopped"));
@@ -726,7 +728,7 @@ async fn a_change_the_ended_publisher_refuses_is_counted() {
     cancel.cancel();
     task.await.unwrap();
 
-    f.upstreams.update(f.u.clone()).await.unwrap();
+    f.upstreams.update(f.u.clone(), None).await.unwrap();
     assert_eq!(f.evicted(), names(["hold"]));
     assert_eq!(f.metrics.count("publish_failures publisher_stopped"), 1);
     assert!(logs_contain(&upstream_written(&f.u).to_string()));
@@ -793,9 +795,9 @@ async fn writes_in_one_wait_at_the_end_wait_once() {
 
     let started = tokio::time::Instant::now();
     let written = one_wait_at_the_end(async {
-        f.upstreams.update(f.u.clone()).await.unwrap();
-        f.upstreams.update(f.v.clone()).await.unwrap();
-        f.routes.update(f.r.clone()).await.unwrap();
+        f.upstreams.update(f.u.clone(), None).await.unwrap();
+        f.upstreams.update(f.v.clone(), None).await.unwrap();
+        f.routes.update(f.r.clone(), None).await.unwrap();
         started.elapsed()
     })
     .await;
@@ -806,8 +808,8 @@ async fn writes_in_one_wait_at_the_end_wait_once() {
     cache.hold();
     let started = tokio::time::Instant::now();
     let written = one_wait_at_the_end(async {
-        f.upstreams.update(f.u.clone()).await.unwrap();
-        f.routes.update(f.r2.clone()).await.unwrap();
+        f.upstreams.update(f.u.clone(), None).await.unwrap();
+        f.routes.update(f.r2.clone(), None).await.unwrap();
         started.elapsed()
     })
     .await;
@@ -815,7 +817,7 @@ async fn writes_in_one_wait_at_the_end_wait_once() {
     assert_eq!(started.elapsed(), PUBLISH_TIMEOUT, "the scope waited once");
 
     let started = tokio::time::Instant::now();
-    f.upstreams.update(f.u.clone()).await.unwrap();
+    f.upstreams.update(f.u.clone(), None).await.unwrap();
     assert_eq!(started.elapsed(), PUBLISH_TIMEOUT, "outside, a write waits");
     cache.release();
     until("every change is logged", || cache.writes() >= 2).await;
