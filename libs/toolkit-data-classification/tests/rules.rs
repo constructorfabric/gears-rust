@@ -1192,6 +1192,9 @@ fn a_part_that_is_forbidden_in_every_way_is_hidden() {
         json!({ "allOf": [{ "allOf": [false] }] }),
         json!({ "$ref": "#/$defs/never" }),
         json!({ "anyOf": [false, false] }),
+        json!({ "anyOf": [{ "allOf": [false] }] }),
+        json!({ "oneOf": [{ "$ref": "#/$defs/never" }, false] }),
+        json!({ "allOf": [{ "anyOf": [{ "oneOf": [{ "allOf": [false] }] }, false] }] }),
     ] {
         let mut schema = object(json!({ "label": forbidden }));
         schema["$defs"] = never["$defs"].clone();
@@ -1208,6 +1211,8 @@ fn a_part_that_an_alternative_allows_is_not_forbidden() {
     for allowed in [
         json!({ "anyOf": [false, true] }),
         json!({ "oneOf": [{ "allOf": [false] }, { "type": "string" }] }),
+        json!({ "anyOf": [{ "anyOf": [{ "allOf": [false] }, true] }, false] }),
+        json!({ "if": { "const": "y" }, "then": { "allOf": [false] } }),
         json!({ "if": { "const": "y" }, "then": false }),
         json!({ "not": false }),
     ] {
@@ -1246,6 +1251,90 @@ fn a_default_inherits_the_class_of_everything_around_it() {
     assert_eq!(lint_schema(&definition), []);
     marked["properties"]["contacts"]["items"]["properties"]["email"]["default"] = json!("");
     assert_eq!(lint_schema(&marked), []);
+}
+
+#[test]
+fn an_alternative_that_allows_nothing_does_not_open_a_type() {
+    let closed = json!({ "properties": { "a": {} }, "additionalProperties": false });
+    for nothing in [json!(false), json!({ "allOf": [false] })] {
+        let schema = json!({ "anyOf": [closed, nothing] });
+        assert_eq!(
+            redacted(schema, json!({ "a": 1, "b": 2 })),
+            json!({ "a": 1, "b": null }),
+            "{nothing}"
+        );
+    }
+}
+
+#[test]
+fn a_default_has_the_class_that_another_schema_gives_the_field() {
+    let found = |schema: Value| into_pairs(lint_schema(&schema));
+    let secret = json!({ KEYWORD: "secret" });
+    let value = json!({ "type": "string", "default": "p-123" });
+    let is_at = |location: &str| vec![(location.to_owned(), IssueKind::DefaultWithValue)];
+
+    for (marked, with_default, location) in [
+        (
+            json!({ "properties": { "password": secret } }),
+            json!({ "properties": { "password": value } }),
+            "/allOf/1/properties/password",
+        ),
+        (
+            json!({ "items": { "properties": { "password": secret } } }),
+            json!({ "items": { "properties": { "password": value } } }),
+            "/allOf/1/items/properties/password",
+        ),
+        (
+            json!({ "prefixItems": [{}, secret] }),
+            json!({ "prefixItems": [{ "default": "public" }, value] }),
+            "/allOf/1/prefixItems/1",
+        ),
+        (
+            json!({ "additionalProperties": secret }),
+            json!({ "additionalProperties": value }),
+            "/allOf/1/additionalProperties",
+        ),
+        (
+            json!({ "patternProperties": { "^p": secret } }),
+            json!({ "properties": { "password": value } }),
+            "/allOf/1/properties/password",
+        ),
+    ] {
+        assert_eq!(
+            found(json!({ "allOf": [marked, with_default] })),
+            is_at(location)
+        );
+        let by_ref = json!({
+            "$defs": { "base": marked },
+            "allOf": [{ "$ref": "#/$defs/base" }, with_default]
+        });
+        assert_eq!(found(by_ref), is_at(location));
+        // Without a relation between them, the definitions are separate.
+        let separate = json!({ "$defs": { "a": marked, "b": with_default } });
+        assert_eq!(found(separate), []);
+    }
+}
+
+#[test]
+fn a_default_in_a_type_that_is_not_resolved_yet_is_no_mistake() {
+    // As GTS writes a derived type. Nobody knows here what the base type says.
+    let derived = |label: Value| {
+        json!({ "allOf": [
+            { "$ref": "gts://gts.cf.core.events.event.v1~" },
+            object(json!({ "data": object(json!({ "label": label })) }))
+        ] })
+    };
+    let public = json!({ "type": "string", "default": "new" });
+    assert_eq!(lint_schema(&derived(public)), []);
+
+    let personal = json!({ "type": "string", "default": "maria", KEYWORD: "pii" });
+    assert_eq!(
+        into_pairs(lint_schema(&derived(personal))),
+        [(
+            "/allOf/1/properties/data/properties/label".to_owned(),
+            IssueKind::DefaultWithValue
+        )]
+    );
 }
 
 #[test]

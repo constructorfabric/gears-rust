@@ -203,23 +203,59 @@ impl SchemaClassification {
         redactor.visit(&self.place([&*self.schema], None), value, &Location::Root);
     }
 
-    /// The parts of `default` that a reader may not see, for the node `schema` of this
-    /// document.
-    /// `around` are the nodes that contain it: their classes count for it too.
-    pub(crate) fn hidden_in_default(
-        &self,
-        schema: &Value,
-        around: &[&Value],
-        default: &Value,
-    ) -> Vec<Value> {
+    /// The parts of the `default` of `field` that a reader may not see.
+    pub(crate) fn hidden_in_default(&self, field: &Place<'_>, default: &Value) -> Vec<Value> {
         let mut redactor = Redactor::new(self, DataClass::Public, &Value::Null, Mode::Default);
-        let around = around.iter().filter_map(|s| self.place([*s], None).class);
-        let place = self.place([schema], around.max());
-        redactor.visit(&place, &mut default.clone(), &Location::Root);
+        redactor.visit(field, &mut default.clone(), &Location::Root);
         let hidden = redactor.hidden.iter();
         hidden
             .filter_map(|path| default.pointer(path).cloned())
             .collect()
+    }
+
+    /// What `schema`, a node of this document, says about a field. Nothing around it
+    /// counts.
+    pub(crate) fn field<'a>(&'a self, schema: &'a Value) -> Place<'a> {
+        self.place([schema], None)
+    }
+
+    /// The part of `field` that `schema` describes, together with everything else that
+    /// the document says about this part. `schema` is in the `keyword` of one of the
+    /// nodes of `field`, and `name` is its name or its index there.
+    pub(crate) fn part<'a>(
+        &'a self,
+        field: &Place<'a>,
+        keyword: &str,
+        name: &str,
+        schema: &'a Value,
+    ) -> Place<'a> {
+        let in_all_nodes = || field.nodes.iter().filter_map(|node| node.get(keyword));
+        let mut schemas = match keyword {
+            "properties" => self.property_schemas(field, name),
+            "patternProperties" => in_all_nodes().filter_map(|map| map.get(name)).collect(),
+            "additionalProperties" | "unevaluatedProperties" => in_all_nodes().collect(),
+            "items" | "prefixItems" | "additionalItems" | "contains" | "unevaluatedItems" => {
+                // Without an index, it describes the elements after the tuple.
+                Self::element_schemas(field, name.parse().unwrap_or(usize::MAX))
+            }
+            _ => Vec::new(),
+        };
+        if !schemas.iter().any(|other| ptr::eq(*other, schema)) {
+            schemas.push(schema);
+        }
+        // A part whose class is not known makes the field `secret`. This is right for a
+        // document, but here it says nothing about the other parts.
+        let around = if field.issues.is_empty() {
+            field.class
+        } else {
+            let marks = field.nodes.iter().filter_map(|node| node.get(KEYWORD));
+            let classes = marks.filter_map(|mark| match parse_mark(mark) {
+                Ok(Mark::Class(class)) => Some(class),
+                Ok(Mark::Opaque(_)) | Err(_) => None,
+            });
+            classes.max().max(field.around)
+        };
+        self.place(schemas, around)
     }
 
     /// The document, whose nodes the other methods refer to.
@@ -378,8 +414,11 @@ impl SchemaClassification {
         };
         let mut always = Users::new();
         let mut any = Users::new();
-        // The node, and how many of its alternatives are not closed.
+        // The node, and how many of its alternatives are open: they allow something, and
+        // later in this function, they are also not closed.
         let mut choices: Vec<(usize, usize)> = Vec::new();
+        // The same as `any`, without the schemas that apply only to some values.
+        let mut alternatives = Users::new();
         let mut never: Vec<usize> = Vec::new();
         for node in nodes {
             let owner = address(node);
@@ -407,7 +446,9 @@ impl SchemaClassification {
                     continue;
                 };
                 match (relation, choice) {
-                    (_, Some(choice)) => any.entry(address(used)).or_default().push(choice),
+                    (_, Some(choice)) => {
+                        alternatives.entry(address(used)).or_default().push(choice);
+                    }
                     (Relation::Always | Relation::Ref, _) => {
                         always.entry(address(used)).or_default().push(owner);
                     }
@@ -423,13 +464,14 @@ impl SchemaClassification {
             }
         }
         // A choice between nothing but `false`.
-        never.extend(
-            choices
-                .iter()
-                .filter(|(_, open)| *open == 0)
-                .map(|(owner, _)| *owner),
-        );
-        self.never = with_users(never.into_iter(), &always);
+        let no_choice = choices.iter().filter(|(_, open)| *open == 0);
+        never.extend(no_choice.map(|(owner, _)| *owner));
+        while let Some(node) = never.pop() {
+            if self.never.insert(node) {
+                never.extend(always.get(&node).into_iter().flatten());
+                never.extend(close(&mut choices, alternatives.get(&node)));
+            }
+        }
 
         // `unevaluatedProperties` does not forbid what `additionalProperties` allows.
         let open = nodes.iter().filter(|node| {
@@ -450,12 +492,10 @@ impl SchemaClassification {
                 continue;
             }
             queue.extend(always.get(&node).into_iter().flatten());
-            for choice in any.get(&node).into_iter().flatten() {
-                let (owner, still_open) = &mut choices[*choice];
-                *still_open -= 1;
-                if *still_open == 0 {
-                    queue.push(*owner);
-                }
+            queue.extend(close(&mut choices, any.get(&node)));
+            // Otherwise it does not count as open any more.
+            if !self.never.contains(&node) {
+                queue.extend(close(&mut choices, alternatives.get(&node)));
             }
         }
     }
@@ -505,10 +545,12 @@ impl SchemaClassification {
         around: Option<DataClass>,
     ) -> Place<'a> {
         let schemas: Vec<&Value> = schemas.into_iter().collect();
+        // `public` around a field hides nothing, and it must not make a forgotten field
+        // look classified.
+        let around = around.filter(|class| *class > DataClass::Public);
         let mut place = Place {
-            // `public` around a field hides nothing, and it must not make a
-            // forgotten field look classified.
-            class: around.filter(|class| *class > DataClass::Public),
+            class: around,
+            around,
             is_forbidden: !schemas.is_empty()
                 && schemas.iter().all(|schema| match schema {
                     Value::Object(node) => self.never.contains(&address(node)),
@@ -753,6 +795,20 @@ const fn classes_that_hide() -> [DataClass; 2] {
 
 /// The nodes that use a node, by address.
 type Users = HashMap<usize, Vec<usize>>;
+
+/// Counts one alternative less as open in each of `closing`, and returns the nodes
+/// that have no open alternative any more.
+fn close(choices: &mut [(usize, usize)], closing: Option<&Vec<usize>>) -> Vec<usize> {
+    let mut without_choice = Vec::new();
+    for choice in closing.into_iter().flatten() {
+        let (owner, open) = &mut choices[*choice];
+        *open -= 1;
+        if *open == 0 {
+            without_choice.push(*owner);
+        }
+    }
+    without_choice
+}
 
 /// `nodes`, everything that uses them, everything that uses that, and so on.
 fn with_users(nodes: impl Iterator<Item = usize>, users: &Users) -> HashSet<usize> {
@@ -1001,10 +1057,12 @@ fn list_index(segment: &str) -> Option<usize> {
 
 /// A field and everything the schema says about it.
 #[derive(Debug, Default)]
-struct Place<'a> {
+pub struct Place<'a> {
     nodes: Vec<&'a Node>,
     /// The strictest class of the field and of everything around it.
     class: Option<DataClass>,
+    /// The class of the object or the list that contains the field.
+    around: Option<DataClass>,
     /// The segments of each path to a personal part.
     opaque_paths: Vec<Vec<String>>,
     issues: Vec<IssueKind>,

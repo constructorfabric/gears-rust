@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     Issue, IssueKind, IssueLocation, KEYWORD, REDACTED, SchemaClassification,
-    is_mark_among_properties, join_pointer,
+    is_mark_among_properties, join_pointer, schema::Place,
 };
 
 /// Keywords whose value is a map of names to schemas.
@@ -61,16 +61,16 @@ pub fn lint_schema(schema: &Value) -> Vec<Issue> {
     let mut issues = Vec::new();
     let classification = SchemaClassification::new(schema.clone());
     let root = classification.schema();
-    lint_node(&classification, root, &mut Vec::new(), "", &mut issues);
+    let field = classification.field(root);
+    lint_node(&classification, root, &field, "", &mut issues);
     issues
 }
 
-/// `around` are the nodes that contain `schema`, without the ones around a definition:
-/// a definition can be used in other places.
+/// `field` is what the whole document says about the field that `schema` describes.
 fn lint_node<'a>(
-    classification: &SchemaClassification,
+    classification: &'a SchemaClassification,
     schema: &'a Value,
-    around: &mut Vec<&'a Value>,
+    field: &Place<'a>,
     location: &str,
     issues: &mut Vec<Issue>,
 ) {
@@ -87,7 +87,7 @@ fn lint_node<'a>(
     };
     lint_marks(classification, node, location, issues);
     let has_value = node.get("default").is_some_and(|default| {
-        let hidden = classification.hidden_in_default(schema, around, default);
+        let hidden = classification.hidden_in_default(field, default);
         !hidden.iter().all(is_empty)
     });
     if has_value {
@@ -96,13 +96,19 @@ fn lint_node<'a>(
             kind: IssueKind::DefaultWithValue,
         });
     }
-    around.push(schema);
     for (keyword, value) in node {
         let location = join_pointer(location, keyword);
-        let around = if matches!(keyword.as_str(), "$defs" | "definitions") {
-            &mut Vec::new()
-        } else {
-            &mut *around
+        let mut lint = |name: &str, schema: &'a Value, location: &str| {
+            let part = match keyword.as_str() {
+                // They describe the same field.
+                "allOf" | "anyOf" | "oneOf" | "if" | "then" | "else" | "dependencies"
+                | "dependentSchemas" => None,
+                // A definition can be used in other places.
+                "$defs" | "definitions" => Some(classification.field(schema)),
+                _ => Some(classification.part(field, keyword, name, schema)),
+            };
+            let field = part.as_ref().unwrap_or(field);
+            lint_node(classification, schema, field, location, issues);
         };
         match value {
             Value::Object(schemas) if SCHEMA_MAPS.contains(&keyword.as_str()) => {
@@ -115,33 +121,19 @@ fn lint_node<'a>(
                     };
                     !is_ignored
                 }) {
-                    lint_node(
-                        classification,
-                        schema,
-                        around,
-                        &join_pointer(&location, name),
-                        issues,
-                    );
+                    lint(name, schema, &join_pointer(&location, name));
                 }
             }
             Value::Array(schemas) if SCHEMAS.contains(&keyword.as_str()) => {
                 for (index, schema) in schemas.iter().enumerate() {
-                    lint_node(
-                        classification,
-                        schema,
-                        around,
-                        &join_pointer(&location, &index.to_string()),
-                        issues,
-                    );
+                    let index = index.to_string();
+                    lint(&index, schema, &join_pointer(&location, &index));
                 }
             }
-            _ if SCHEMAS.contains(&keyword.as_str()) => {
-                lint_node(classification, value, around, &location, issues);
-            }
+            _ if SCHEMAS.contains(&keyword.as_str()) => lint("", value, &location),
             _ => {}
         }
     }
-    around.pop();
 }
 
 /// The mistakes that the redactor also knows, see
