@@ -73,6 +73,8 @@ pub struct SchemaClassification {
     strictest_part: HashMap<usize, DataClass>,
     /// The nodes that do not allow other properties than the declared ones.
     closed: HashSet<usize>,
+    /// The nodes that allow no value at all, because they use a `false`.
+    never: HashSet<usize>,
 }
 
 /// How many fields [`SchemaClassification::inspect`] visits. A type has far fewer.
@@ -104,6 +106,7 @@ impl SchemaClassification {
             strictest: HashMap::new(),
             strictest_part: HashMap::new(),
             closed: HashSet::new(),
+            never: HashSet::new(),
         };
         let mut nodes = Vec::new();
         classification.collect(&schema, &mut String::new(), "", &mut nodes);
@@ -202,9 +205,16 @@ impl SchemaClassification {
 
     /// The parts of `default` that a reader may not see, for the node `schema` of this
     /// document.
-    pub(crate) fn hidden_in_default(&self, schema: &Value, default: &Value) -> Vec<Value> {
+    /// `around` are the nodes that contain it: their classes count for it too.
+    pub(crate) fn hidden_in_default(
+        &self,
+        schema: &Value,
+        around: &[&Value],
+        default: &Value,
+    ) -> Vec<Value> {
         let mut redactor = Redactor::new(self, DataClass::Public, &Value::Null, Mode::Default);
-        let place = self.place([schema], None);
+        let around = around.iter().filter_map(|s| self.place([*s], None).class);
+        let place = self.place([schema], around.max());
         redactor.visit(&place, &mut default.clone(), &Location::Root);
         let hidden = redactor.hidden.iter();
         hidden
@@ -359,8 +369,8 @@ impl SchemaClassification {
         }
     }
 
-    /// Computes `closed`. A node is also closed if it uses a closed one, or if all of
-    /// its alternatives are closed.
+    /// Computes `closed` and `never`. A node is also closed if it uses a closed one, or
+    /// if all of its alternatives are closed.
     fn collect_closed(&mut self, nodes: &[&Node]) {
         let says = |node: &Node, keyword: &str, is_allowed: bool| {
             node.get(keyword)
@@ -370,6 +380,7 @@ impl SchemaClassification {
         let mut any = Users::new();
         // The node, and how many of its alternatives are not closed.
         let mut choices: Vec<(usize, usize)> = Vec::new();
+        let mut never: Vec<usize> = Vec::new();
         for node in nodes {
             let owner = address(node);
             let mut choice_of = HashMap::new();
@@ -384,6 +395,9 @@ impl SchemaClassification {
                     _ => None,
                 };
                 if is_false(schema) {
+                    if matches!(relation, Relation::Always | Relation::Ref) {
+                        never.push(owner);
+                    }
                     continue;
                 }
                 if let Some(choice) = choice {
@@ -408,6 +422,15 @@ impl SchemaClassification {
                 }
             }
         }
+        // A choice between nothing but `false`.
+        never.extend(
+            choices
+                .iter()
+                .filter(|(_, open)| *open == 0)
+                .map(|(owner, _)| *owner),
+        );
+        self.never = with_users(never.into_iter(), &always);
+
         // `unevaluatedProperties` does not forbid what `additionalProperties` allows.
         let open = nodes.iter().filter(|node| {
             says(node, "additionalProperties", true) || says(node, "unevaluatedProperties", true)
@@ -486,7 +509,11 @@ impl SchemaClassification {
             // `public` around a field hides nothing, and it must not make a
             // forgotten field look classified.
             class: around.filter(|class| *class > DataClass::Public),
-            is_forbidden: !schemas.is_empty() && schemas.iter().all(|schema| is_false(schema)),
+            is_forbidden: !schemas.is_empty()
+                && schemas.iter().all(|schema| match schema {
+                    Value::Object(node) => self.never.contains(&address(node)),
+                    _ => is_false(schema),
+                }),
             is_closed: schemas
                 .iter()
                 .filter_map(|schema| schema.as_object())

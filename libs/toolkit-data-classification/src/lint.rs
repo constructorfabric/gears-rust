@@ -60,13 +60,17 @@ const MISPRINT_SIMILARITY: f64 = 0.8;
 pub fn lint_schema(schema: &Value) -> Vec<Issue> {
     let mut issues = Vec::new();
     let classification = SchemaClassification::new(schema.clone());
-    lint_node(&classification, classification.schema(), "", &mut issues);
+    let root = classification.schema();
+    lint_node(&classification, root, &mut Vec::new(), "", &mut issues);
     issues
 }
 
-fn lint_node(
+/// `around` are the nodes that contain `schema`, without the ones around a definition:
+/// a definition can be used in other places.
+fn lint_node<'a>(
     classification: &SchemaClassification,
-    schema: &Value,
+    schema: &'a Value,
+    around: &mut Vec<&'a Value>,
     location: &str,
     issues: &mut Vec<Issue>,
 ) {
@@ -83,7 +87,7 @@ fn lint_node(
     };
     lint_marks(classification, node, location, issues);
     let has_value = node.get("default").is_some_and(|default| {
-        let hidden = classification.hidden_in_default(schema, default);
+        let hidden = classification.hidden_in_default(schema, around, default);
         !hidden.iter().all(is_empty)
     });
     if has_value {
@@ -92,8 +96,14 @@ fn lint_node(
             kind: IssueKind::DefaultWithValue,
         });
     }
+    around.push(schema);
     for (keyword, value) in node {
         let location = join_pointer(location, keyword);
+        let around = if matches!(keyword.as_str(), "$defs" | "definitions") {
+            &mut Vec::new()
+        } else {
+            &mut *around
+        };
         match value {
             Value::Object(schemas) if SCHEMA_MAPS.contains(&keyword.as_str()) => {
                 // In `dependencies`, a list has names of properties.
@@ -108,6 +118,7 @@ fn lint_node(
                     lint_node(
                         classification,
                         schema,
+                        around,
                         &join_pointer(&location, name),
                         issues,
                     );
@@ -118,17 +129,19 @@ fn lint_node(
                     lint_node(
                         classification,
                         schema,
+                        around,
                         &join_pointer(&location, &index.to_string()),
                         issues,
                     );
                 }
             }
             _ if SCHEMAS.contains(&keyword.as_str()) => {
-                lint_node(classification, value, &location, issues);
+                lint_node(classification, value, around, &location, issues);
             }
             _ => {}
         }
     }
+    around.pop();
 }
 
 /// The mistakes that the redactor also knows, see

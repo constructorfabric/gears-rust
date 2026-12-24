@@ -1183,3 +1183,82 @@ fn an_issue_says_which_kind_of_path_it_has() {
     );
     assert_eq!(inspected[0].location, IssueLocation::Field("/a".to_owned()));
 }
+
+#[test]
+fn a_part_that_is_forbidden_in_every_way_is_hidden() {
+    let never = json!({ "$defs": { "never": false } });
+    for forbidden in [
+        json!({ "allOf": [{ "type": "string" }, false] }),
+        json!({ "allOf": [{ "allOf": [false] }] }),
+        json!({ "$ref": "#/$defs/never" }),
+        json!({ "anyOf": [false, false] }),
+    ] {
+        let mut schema = object(json!({ "label": forbidden }));
+        schema["$defs"] = never["$defs"].clone();
+        assert_eq!(
+            redacted(schema, json!({ "label": "x" })),
+            json!({ "label": null }),
+            "{forbidden}"
+        );
+    }
+}
+
+#[test]
+fn a_part_that_an_alternative_allows_is_not_forbidden() {
+    for allowed in [
+        json!({ "anyOf": [false, true] }),
+        json!({ "oneOf": [{ "allOf": [false] }, { "type": "string" }] }),
+        json!({ "if": { "const": "y" }, "then": false }),
+        json!({ "not": false }),
+    ] {
+        let schema = object(json!({ "label": allowed }));
+        assert_eq!(
+            redacted(schema, json!({ "label": "x" })),
+            json!({ "label": "x" }),
+            "{allowed}"
+        );
+    }
+}
+
+#[test]
+fn a_default_inherits_the_class_of_everything_around_it() {
+    let label = json!({ "type": "string", "default": "maria@example.com" });
+    let mut marked = object(json!({ "contacts": { "items": object(json!({ "email": label })) } }));
+    marked[KEYWORD] = json!("pii");
+    let found = "/properties/contacts/items/properties/email";
+    assert_eq!(
+        into_pairs(lint_schema(&marked)),
+        [(found.to_owned(), IssueKind::DefaultWithValue)]
+    );
+
+    let beside = json!({ "allOf": [{ KEYWORD: "pii" }, object(json!({ "email": label }))] });
+    assert_eq!(
+        into_pairs(lint_schema(&beside)),
+        [(
+            "/allOf/1/properties/email".to_owned(),
+            IssueKind::DefaultWithValue
+        )]
+    );
+
+    // A definition is used in other places too, so it has only its own class.
+    let mut definition = json!({ "$defs": { "email": label } });
+    definition[KEYWORD] = json!("pii");
+    assert_eq!(lint_schema(&definition), []);
+    marked["properties"]["contacts"]["items"]["properties"]["email"]["default"] = json!("");
+    assert_eq!(lint_schema(&marked), []);
+}
+
+#[test]
+fn an_invalid_opaque_mark_among_the_properties_is_found() {
+    let mark = json!({ "class": "opaque", "pii": ["email"] });
+    let schema = object(json!({ KEYWORD: mark, "email": { "type": "string" } }));
+
+    assert_eq!(
+        into_pairs(lint_schema(&schema)),
+        [(
+            String::new(),
+            IssueKind::MarkAmongProperties(KEYWORD.to_owned())
+        )]
+    );
+    assert_eq!(redacted(schema, json!({ "email": "x" })), Value::Null);
+}

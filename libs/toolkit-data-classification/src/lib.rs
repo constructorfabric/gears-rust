@@ -354,7 +354,13 @@ fn parse_mark(value: &Value) -> Result<Mark<'_>, String> {
 
 /// Whether an entry of `properties` is a mark and not the schema of a field.
 fn is_mark_among_properties(entry: &Value) -> bool {
-    !matches!(entry, Value::Object(_) | Value::Bool(_)) || parse_mark(entry).is_ok()
+    match entry {
+        Value::Bool(_) => false,
+        // No keyword of a JSON Schema is called `class`, so the mark is meant, even if
+        // its paths are wrong.
+        Value::Object(map) => map.get("class").and_then(Value::as_str) == Some(OPAQUE),
+        _ => true,
+    }
 }
 
 /// A JSON Pointer to something inside a value: not empty, no empty segment,
