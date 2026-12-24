@@ -202,6 +202,11 @@ tempfile = { workspace = true }
 # in-memory `PlatformTypesRegistryApi` test double, reused rather than
 # hand-rolled.
 types-registry-sdk = { workspace = true, features = ["test-util"] }
+# `tests/data_classification_test.rs`: the real registry admits and resolves the event types,
+# and a consumer reads their data classes.
+# Path-only: this crate can be published before it, see docs/RELEASING.md.
+types-registry = { package = "cf-gears-types-registry", path = "../../types-registry/types-registry", features = ["test-util"] }
+toolkit-data-classification = { workspace = true }
 # The publish and consume PDP tests use the real tr-authz service.
 tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", path = "../../authz-resolver/plugins/tr-authz-plugin" }
 # `domain/pdp_fixtures.rs` implements `TenantResolverClient` over an

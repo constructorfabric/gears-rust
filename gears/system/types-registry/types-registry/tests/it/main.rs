@@ -16,6 +16,7 @@ mod bootstrap_endpoint_test;
 mod compat_backends_test;
 mod compat_test;
 mod config_test;
+mod data_classification_test;
 mod deletion_backends_test;
 mod deletion_key_test;
 mod deletion_test;
