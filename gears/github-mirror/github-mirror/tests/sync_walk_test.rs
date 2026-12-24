@@ -740,10 +740,10 @@ fn batch_answer(pulls: Vec<serde_json::Value>) -> serde_json::Value {
     json!({ "data": { "rateLimit": { "cost": 1 }, "repository": repository } })
 }
 
-async fn mock_batch<'a>(
-    server: &'a MockServer,
+async fn mock_batch(
+    server: &MockServer,
     answer: impl Fn(&[i64]) -> serde_json::Value + Send + Sync + 'static,
-) -> httpmock::Mock<'a> {
+) -> httpmock::Mock<'_> {
     server
         .mock_async(move |when, then| {
             when.method("POST").path("/graphql").body_includes("$n0");
