@@ -1397,18 +1397,19 @@ mod tests {
         );
 
         // Gear params win over DSN query params (case-insensitively).
+        // Put deferred in DSN and TRANSACTION_MODE=immediate in params so the test fails unless params win.
         let overrides = std::collections::HashMap::from([
             ("JOURNAL_MODE".to_owned(), "DELETE".to_owned()),
-            ("transaction_mode".to_owned(), "deferred".to_owned()),
+            ("TRANSACTION_MODE".to_owned(), "immediate".to_owned()),
         ]);
         let opts = build_sqlite_options(&dsn_cfg(
-            "journal_mode=NONSENSE&transaction_mode=immediate",
+            "journal_mode=NONSENSE&transaction_mode=deferred",
             Some(overrides),
         ))
         .unwrap();
         assert!(matches!(
             opts,
-            DbConnectOptions::Sqlite(_, crate::sqlite::pragmas::TransactionMode::Deferred)
+            DbConnectOptions::Sqlite(_, crate::sqlite::pragmas::TransactionMode::Immediate)
         ));
     }
 }
