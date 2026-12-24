@@ -25,7 +25,8 @@ The **ClientHub** (`libs/toolkit/src/client_hub.rs`) resolves typed clients for 
 | Registration | `ClientHub::register()` | `#[toolkit::consumes]` registers a resolving client unless a local one exists; see [09_oop_grpc_sdk_pattern.md](09_oop_grpc_sdk_pattern.md) |
 
 `get` returns, in order: a local registration, the calling gear's remote proxy, a process-wide remote
-proxy. A local registration always wins over a proxy.
+proxy. A local registration always wins over a proxy. When a provider's `clients.provides` config selects
+a transport, the other gears get that client and the provider itself still gets its local implementation.
 
 ## Publish in `init` (provider gear)
 
@@ -58,6 +59,30 @@ impl Gear for MyGear {
 ```rust
 let api = ctx.client_hub().get::<dyn my_gear_sdk::MyGearApi>()?;
 ```
+
+`get` needs the provider to have registered already. To store a client in `init` whatever order the
+gears start in, or when two gears call each other, declare the contract and use `bind`:
+
+```rust
+#[toolkit::consumes(contract = my_gear_sdk::MyGearApi, from = "my-gear")]
+#[toolkit::gear(name = "orders")]
+pub struct Orders { /* ... */ }
+
+// In `init`. The returned client finds the provider on each call.
+let api = ctx.client_hub().bind::<dyn my_gear_sdk::MyGearApi>()?;
+```
+
+- A call before the provider registers fails with `ServiceUnavailable`, reason `BINDING_PENDING`. To
+  wait instead, wrap one `async` call in `toolkit::binding::with_binding_deadline`. Do not wait inside
+  `init`: gears initialize one after another.
+- Startup fails if a provider in the same process has not registered when `init` of all gears is over.
+- The contract needs `#[toolkit::contract]` and errors that implement `From<CanonicalError>`. A provider
+  in the same process needs `#[toolkit::provides]`. `bind` returns an error that says what is missing.
+- In a unit test, call `hub.for_gear("orders").install_binding::<dyn Api>("my-gear")` first, then
+  register the mock through `hub.for_gear("my-gear")`.
+
+Targets, scopes and deadlines:
+[lazy client bindings](../arch/toolkit-contract-binding/DESIGN.md#lazy-client-bindings).
 
 ## Scoped Clients (for Plugins)
 

@@ -1962,7 +1962,7 @@ Regardless of edge mode, the following is always true:
 **Extension to [instance discovery](ADR/0009-cpt-cf-adr-instance-addressable-discovery.md#extension-for-contracts-10)**
 ([#6844](https://github.com/constructorfabric/gears-rust/issues/6844), part of #6336).
 The Directory behavior below is implemented. The consumer binding that uses
-it (`bind_scoped`) remains a
+it (`bind_scoped` without a named provider) remains a
 [proposal](../toolkit-contract-binding/DESIGN.md#select-an-instance-of-the-same-contract).
 `resolve_by_labels(gear, selector)` still needs a gear name, and the edge
 snapshot `list_all_instances()` still omits labels.

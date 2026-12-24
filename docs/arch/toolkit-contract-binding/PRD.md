@@ -14,8 +14,9 @@ view of ClientHub. A separately deployed provider can evolve independently, so d
 endpoint alone cannot prove contract compatibility.
 
 [ADR-0004](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md) describes the current API.
-The [lazy binding proposal](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings)
-extends client acquisition during initialization. It is not available on main.
+A gear can also store a client before its provider exists ([lazy client bindings](DESIGN.md#lazy-client-bindings)).
+The [rest of the proposal](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings),
+parallel initialization and individual publication, is not implemented.
 
 ### 1.3 Goals (Business Outcomes)
 
@@ -521,10 +522,14 @@ In the default lifecycle, HostRuntime SHALL wire remaining application consumers
 Eager providers explicitly register their clients. Legacy `deps` still links and orders gears.
 `#[toolkit::consumes]` adds no startup or drain edges.
 
-> **Proposed amendment (not on main; [ADR-0004 § Lazy contract bindings](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings), #6286, delivery #6285).**
-> Participating application gears MAY initialize concurrently. A declared `bind()` handle
-> SHALL be available during `init()`. Async calls in that scope SHALL inherit a deadline
-> and cancellation. Publish each provider only after its own required hooks and wiring
+A gear MAY store a client with `bind()` during `init`, before its provider registers. A target bound
+there and still missing after `init` and wiring SHALL fail startup. A missing or failed local
+provider SHALL NOT be replaced by a remote one. A provider SHALL keep calling its own local
+implementation when a transport is configured for its peers.
+
+> **Proposed amendment (not implemented; [ADR-0004 § Lazy contract bindings](ADR/0004-cpt-cf-binding-adr-consumer-wiring.md#lazy-contract-bindings), #6286, delivery #6285).**
+> Participating application gears MAY initialize concurrently. Async calls through a bound
+> client during `init()` SHALL inherit a deadline and cancellation. Publish each provider only after its own required hooks and wiring
 > succeed. Missing required registrations SHALL fail startup. Keep legacy wiring intact.
 
 - **Rationale**: Independent providers can serve startup calls while legacy plugins keep their lifecycle prerequisites.
@@ -534,7 +539,7 @@ Eager providers explicitly register their clients. Legacy `deps` still links and
 
 - [ ] `p1` - **ID**: `cpt-cf-binding-fr-binding-agnostic`
 
-Consumers SHALL call the same trait methods for local and remote targets. On main, use `hub.get::<dyn Trait>()` after registration. The consumer SHALL NOT need to handle or be aware of the binding mode.
+Consumers SHALL call the same trait methods for local and remote targets. Use `hub.get::<dyn Trait>()` after registration, or `hub.bind::<dyn Trait>()` at any time from `init` on. The consumer SHALL NOT need to handle or be aware of the binding mode.
 
 - **Rationale**: Decouples consumer code from deployment topology decisions.
 - **Actors**: `cpt-cf-binding-actor-gear-developer`

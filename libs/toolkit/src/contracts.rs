@@ -49,7 +49,8 @@ pub trait SystemCapability: Send + Sync {
 ///
 /// `init` can use its configured, migrated database and register local clients.
 /// Ordinary `#[toolkit::consumes]` clients may be absent until proxy wiring;
-/// resolve them in `post_init` or lazily. System-provider and publication registry
+/// resolve them in `post_init`, or keep a lazy client from `init` on with
+/// [`ClientHub::bind`](crate::ClientHub::bind). System-provider and publication registry
 /// clients are wired earlier; `deps` can order local client registration.
 ///
 /// `Any` lets the registry match a gear with what macros submitted for its type.

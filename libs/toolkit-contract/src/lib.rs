@@ -13,7 +13,7 @@ pub mod wiring;
 #[cfg(feature = "grpc-client")]
 pub mod grpc;
 
-pub use contract::{Contract, ServiceContract};
+pub use contract::{Contract, LazyContract, LazyErrorStream, LazyResolver, ServiceContract};
 pub use descriptor::{ContractDescriptor, ContractKind, MethodDescriptor, ServiceDescriptor};
 pub use error::ContractError;
 pub use grpc_repr::{

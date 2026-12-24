@@ -32,6 +32,7 @@
 //! resolving wrapper, so the hub entry is wired once and never replaced; all
 //! churn handling lives inside this transport.
 
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
 use std::task::Poll;
 use std::time::Duration;
@@ -53,6 +54,11 @@ const MAX_ENDPOINTS: usize = 16;
 /// so a dead endpoint under load does not turn every call into a directory
 /// round-trip.
 const INVALIDATE_DEBOUNCE: Duration = Duration::from_secs(1);
+
+/// Pause before an absent provider is looked up again, doubled up to the
+/// maximum. Only for a call that [waits](EndpointResolver::awaits_provider).
+const ABSENT_RETRY_MIN: Duration = Duration::from_millis(20);
+const ABSENT_RETRY_MAX: Duration = Duration::from_millis(200);
 
 /// Directory-lookup failure (the directory backend itself could not answer —
 /// e.g. the gRPC directory is unreachable), as opposed to a successful lookup
@@ -124,6 +130,10 @@ impl ResolveTarget {
     }
 }
 
+/// Completes when a call must stop waiting for an absent provider. See
+/// [`EndpointResolver::awaits_provider`].
+pub type ProviderWaitEnd = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// Resolves a logical gear name or gRPC service name to a live base endpoint
 /// URI.
 ///
@@ -178,6 +188,16 @@ pub trait EndpointResolver: Send + Sync {
     /// Forget any memoized answer for `target`: its endpoint just failed. The
     /// default does nothing (a resolver that does not memoize).
     fn invalidate(&self, _target: &ResolveTarget) {}
+
+    /// Whether the current call waits for an absent provider. After `Ok(None)`
+    /// [`DirectoryResolvingClient`] then looks it up again until the returned
+    /// future completes. The default is `None`: absence is reported at once.
+    ///
+    /// The client sets no limit of its own, so something else has to end the
+    /// wait: this future, or a deadline around the call.
+    fn awaits_provider(&self) -> Option<ProviderWaitEnd> {
+        None
+    }
 
     /// The fixed address this resolver answers every gRPC lookup with, if it
     /// has one, read without a lookup.
@@ -300,7 +320,9 @@ impl<C: Send + Sync + 'static> DirectoryResolvingClient<C> {
     /// registered.
     ///
     /// The lookup runs once per logical call, before the retry loop, and takes
-    /// at most the `timeout` of one attempt ([`resolve_within`]).
+    /// at most the `timeout` of one attempt ([`resolve_within`]). Only a call
+    /// that [waits](EndpointResolver::awaits_provider) for an absent provider
+    /// repeats it, each time within that `timeout`. A failed lookup ends it.
     ///
     /// # Errors
     /// - [`TransportError::Unresolved`] if the directory has no live endpoint,
@@ -309,7 +331,13 @@ impl<C: Send + Sync + 'static> DirectoryResolvingClient<C> {
     pub async fn resolved(&self) -> Result<Arc<C>, TransportError> {
         let gear = self.target.gear();
         let limit = self.tuning.timeout.unwrap_or(DEFAULT_TIMEOUT);
-        let uri = match resolve_within(&*self.resolver, &self.target, limit).await {
+        let mut answer = resolve_within(&*self.resolver, &self.target, limit).await;
+        if let Ok(None) = answer
+            && let Some(end) = self.resolver.awaits_provider()
+        {
+            answer = self.wait_for_provider(limit, end).await;
+        }
+        let uri = match answer {
             Ok(Some(uri)) => uri,
             Ok(None) => {
                 debug!(gear, target = ?self.target, "no live instance registered; provider not ready");
@@ -348,6 +376,32 @@ impl<C: Send + Sync + 'static> DirectoryResolvingClient<C> {
             w.truncate(MAX_ENDPOINTS);
         }
         Ok(client)
+    }
+
+    /// Look an absent provider up again until it is there, a lookup fails or
+    /// `end` completes. The last one gives `Ok(None)`, also when a lookup is
+    /// still running.
+    // cancel-safe: dropping it drops only a lookup or a pause.
+    async fn wait_for_provider(
+        &self,
+        limit: Duration,
+        end: ProviderWaitEnd,
+    ) -> Result<Option<String>, ResolveError> {
+        let lookups = async {
+            let mut pause = ABSENT_RETRY_MIN;
+            loop {
+                tokio::time::sleep(pause).await;
+                match resolve_within(&*self.resolver, &self.target, limit).await {
+                    Ok(None) => pause = (pause * 2).min(ABSENT_RETRY_MAX),
+                    answer => return answer,
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = end => Ok(None),
+            answer = lookups => answer,
+        }
     }
 
     /// The config for a client of `uri`: the tuning, a circuit breaker of its
@@ -538,6 +592,102 @@ mod tests {
                 assert_eq!(started.elapsed(), expected);
             }
         }
+    }
+
+    /// Each lookup takes [`LATENCY`] and finds nothing the first ten times.
+    struct Awaited {
+        /// How long a call waits, or `None` when it does not.
+        wait: Option<Duration>,
+        /// The number of the lookup, from 1, that never ends.
+        stalls_at: Option<usize>,
+        lookups: AtomicUsize,
+    }
+
+    const LATENCY: Duration = Duration::from_millis(500);
+
+    #[async_trait]
+    impl EndpointResolver for Awaited {
+        async fn resolve_endpoint(&self, _gear: &str) -> Result<Option<String>, ResolveError> {
+            let number = self.lookups.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.stalls_at == Some(number) {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(LATENCY).await;
+            Ok((number > 10).then(|| "http://a:8080".to_owned()))
+        }
+
+        fn awaits_provider(&self) -> Option<ProviderWaitEnd> {
+            let wait = self.wait?;
+            Some(Box::pin(tokio::time::sleep(wait)))
+        }
+    }
+
+    /// The client `timeout` bounds each lookup, not the wait for the provider.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_caller_outlasts_the_client_timeout_but_a_lookup_does_not() {
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        const LONG: Duration = Duration::from_secs(60);
+        let run = async |wait: Option<Duration>, stalls_at: Option<usize>| {
+            let resolver = Arc::new(Awaited {
+                wait,
+                stalls_at,
+                lookups: AtomicUsize::new(0),
+            });
+            let tuning = ClientTuning {
+                timeout: Some(TIMEOUT),
+                ..ClientTuning::default()
+            };
+            let lookups = Arc::clone(&resolver);
+            let c = DirectoryResolvingClient::new(resolver, "billing", tuning, Ok);
+            let started = Instant::now();
+            let found = c.resolved().await.is_ok();
+            let lookups = lookups.lookups.load(Ordering::SeqCst);
+            (found, lookups, started.elapsed())
+        };
+
+        let (found, lookups, elapsed) = run(Some(LONG), None).await;
+        assert_eq!((found, lookups), (true, 11));
+        assert!(elapsed > TIMEOUT * 2, "{elapsed:?}");
+
+        // Two absent answers with their pauses, then a lookup that stalls.
+        let (found, lookups, elapsed) = run(Some(LONG), Some(3)).await;
+        assert_eq!((found, lookups), (false, 3));
+        assert_eq!(elapsed, LATENCY * 2 + ABSENT_RETRY_MIN * 3 + TIMEOUT);
+
+        // The end of the wait stops a pause (after 500 to 520 ms) and a lookup
+        // that would still have its own time.
+        let pause = ABSENT_RETRY_MIN / 2;
+        assert_eq!(
+            run(Some(pause), None).await,
+            (false, 1, LATENCY + pause),
+            "in a pause"
+        );
+        let stalled = ABSENT_RETRY_MIN + TIMEOUT / 2;
+        assert_eq!(
+            run(Some(stalled), Some(2)).await,
+            (false, 2, LATENCY + stalled),
+            "in a lookup"
+        );
+
+        // By default an absent provider is reported after one lookup.
+        assert_eq!(run(None, None).await, (false, 1, LATENCY));
+    }
+
+    /// `limit` is the whole budget of a caller of its own, such as the cluster
+    /// client, whatever the resolver allows a resolving client.
+    #[tokio::test(start_paused = true)]
+    async fn resolve_within_looks_up_once() {
+        let resolver = Awaited {
+            wait: Some(Duration::from_secs(60)),
+            stalls_at: None,
+            lookups: AtomicUsize::new(0),
+        };
+        let started = Instant::now();
+        let target = ResolveTarget::rest("billing");
+        let answer = resolve_within(&resolver, &target, LATENCY * 2).await;
+        assert!(matches!(answer, Ok(None)), "{answer:?}");
+        assert_eq!(resolver.lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(started.elapsed(), LATENCY);
     }
 
     #[test]

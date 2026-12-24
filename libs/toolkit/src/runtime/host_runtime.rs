@@ -8,8 +8,9 @@
 //! 3. Application preparation: `pre_init`, migrations, registry-client wiring,
 //!    then concurrent GTS publication. All manifests must be admitted before
 //!    any application `init`; failed admission stops the process for restart.
-//! 4. Application `init`, remaining client wiring, legacy registry finalization,
-//!    `post_init`, REST composition, late gRPC installation, `start`.
+//! 4. Lazy binding plans, application `init`, remaining client wiring, legacy
+//!    registry finalization, `post_init`, REST composition, late gRPC
+//!    installation, `start`.
 //! 5. In-process host: advertise REST providers, then spawn configured children
 //!    without waiting for readiness. Parent publication cannot depend on them.
 //!
@@ -26,6 +27,9 @@
 //! - `#[toolkit::consumes(contract, from)]` wires a local client or a resolving
 //!   proxy and gates `/readyz`, without adding an ordering edge. Wiring precedes
 //!   `post_init` and `start` in both profiles.
+//! - A consumer that keeps a client from `init` on uses `ClientHub::bind`, which
+//!   needs no order ([`crate::binding`]). A client bound in `init` without a
+//!   target fails startup.
 //!
 //! Prefer `consumes` for inter-gear calls; use `deps` for local init ordering.
 
@@ -44,7 +48,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::backends::OopSpawnConfig;
-use crate::client_hub::ClientHub;
+use crate::client_hub::{BindingCheck, ClientHub};
 use crate::config::ConfigProvider;
 use crate::context::{GearContextBuilder, GtsAdmittedManifests};
 use crate::gts_publication::{
@@ -752,6 +756,67 @@ impl HostRuntime {
     ) -> Self {
         self.consumer_registrations = Some(regs);
         self
+    }
+
+    /// Initialize the application group and wire its consumers, with the lazy
+    /// bindings planned before and their targets checked after each step.
+    async fn init_applications(
+        &self,
+        app: &[&GearEntry],
+        regs: &[&'static crate::discovery::ConsumerRegistration],
+    ) -> Result<(), RegistryError> {
+        let demands: Vec<_> = inventory::iter::<crate::binding::BindingDemand>
+            .into_iter()
+            .collect();
+        let providers: Vec<_> = inventory::iter::<crate::binding::ProviderRegistration>
+            .into_iter()
+            .collect();
+        self.client_hub
+            .plan_bindings(self.binding_plans(&demands, &providers));
+        let initialized = self.run_init_phase_for(app).await;
+        self.client_hub.end_init();
+        initialized?;
+        self.check_bindings(BindingCheck::Registered)?;
+        self.wire_consumer_registrations(regs)?;
+        self.check_bindings(BindingCheck::Wired)
+    }
+
+    /// Plan `demands` against the gears of this process.
+    fn binding_plans(
+        &self,
+        demands: &[&'static crate::binding::BindingDemand],
+        providers: &[&'static crate::binding::ProviderRegistration],
+    ) -> Vec<crate::binding::BindingPlan> {
+        use crate::binding::InProcess;
+
+        let gear = |name: &str| {
+            let entry = self.registry.gears().iter().find(|e| e.name == name)?;
+            Some(if entry.is_system() {
+                InProcess::System
+            } else {
+                InProcess::Application(entry.gear_type_id())
+            })
+        };
+        // A malformed entry is reported by the provider's own wiring.
+        let transport_wired = |gear: &str, key: &str| {
+            crate::clients_config::provided_wiring(self.gears_cfg.as_ref(), gear, key).is_ok_and(
+                |wiring| !matches!(wiring, toolkit_contract::wiring::ClientWiring::Local),
+            )
+        };
+        crate::binding::plan(demands, providers, &gear, &transport_wired)
+    }
+
+    /// Fail startup when a client bound during application `init` has no target.
+    fn check_bindings(&self, check: BindingCheck) -> Result<(), RegistryError> {
+        let Some(missing) = self.client_hub.missing_target(check) else {
+            return Ok(());
+        };
+        let gear = missing.gear;
+        let source = anyhow::anyhow!(missing.detail);
+        Err(match check {
+            BindingCheck::Registered => RegistryError::Init { gear, source },
+            BindingCheck::Wired => RegistryError::ProxyWiring { gear, source },
+        })
     }
 
     /// Wire registrations once, deduplicated by address so contracts sharing a
@@ -1816,6 +1881,8 @@ impl HostRuntime {
         // grpc-hub as each deregistered). Stopping it only now — after the stop
         // phase — keeps it the single writer and clears any record still left.
         self.shutdown_presence().await;
+        // After the stop phase: a gear may call its bound clients to clean up.
+        self.client_hub.retire_bindings();
         stopped
     }
 
@@ -2219,8 +2286,7 @@ impl HostRuntime {
             }
         }
 
-        self.run_init_phase_for(&app).await?;
-        self.wire_consumer_registrations(&regs)?;
+        self.init_applications(&app, &regs).await?;
         self.run_legacy_finalization().await?;
         self.run_post_init_phase_for(&app).await?;
 
@@ -2519,10 +2585,9 @@ impl HostRuntime {
                 return Ok(other);
             }
         }
-        self.run_init_phase_for(&app).await?;
         // Proxy-wiring before start: a gear resolving a consumed contract
         // during `start` finds the client in the hub under both profiles.
-        self.wire_consumer_registrations(&regs)?;
+        self.init_applications(&app, &regs).await?;
         self.run_legacy_finalization().await?;
         self.run_post_init_phase_for(&app).await?;
         self.run_grpc_late_phase(&mut grpc_seen).await?;
@@ -4756,6 +4821,11 @@ mod tests {
         assert_eq!(checker.unresolved_deps(), vec!["billing".to_owned()]);
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "host_runtime_binding_tests.rs"]
+mod host_runtime_binding_tests;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
