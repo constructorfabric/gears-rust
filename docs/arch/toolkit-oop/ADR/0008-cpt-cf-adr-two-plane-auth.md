@@ -85,6 +85,24 @@ for.
   production. Root-tenant S2S work is authorized through the same `PolicyEnforcer` path as any tenant.
 * Gear developers write no auth code — middleware handles everything.
 
+### Credential from `x-api-key` at the gateway
+
+*Amendment, December 2026* ([#6478](https://github.com/constructorfabric/gears-rust/issues/6478)). Clients of some
+public HTTP APIs send their key in `x-api-key` and cannot send a bearer. A gear that serves a compatible route opts in
+per operation with `.authenticated_accepting(CredentialHeader::XApiKey)`. This changes only where the gateway reads the
+credential, not the model:
+
+* **Only declaring routes.** Every other route ignores `x-api-key` as a credential. The accepted headers are a closed
+  list, so a route cannot name `cookie` or the platform token. An OoP gear's declaration reaches the gateway as an
+  `apiKey` alternative of its own in the operation's OpenAPI `security`, and never affects a route the gateway serves itself.
+* **One credential.** Before it selects the plane, the gateway turns the value into `Authorization: Bearer` and removes
+  the original header. An `Authorization` that is not the same bearer is refused with `401` `CONFLICTING_CREDENTIALS`;
+  the gateway never picks one or falls back to the other. Beside `X-ToolKit-Internal-Token` the request is refused with
+  `401` `MIXED_CREDENTIALS`, like any bearer.
+* **Same validation.** The configured AuthN plugin validates the value as an opaque bearer and must accept it.
+* **Later hops are unchanged.** They receive a bearer and re-validate it. An OoP gear's own listener does not accept
+  `x-api-key`.
+
 ### Remote AuthN topology
 
 *Amendment, December 2026.* This section defines the default worker binding and the optional remote role.
@@ -176,7 +194,7 @@ system work stays on the tenant plane (see the criterion above).
 
 | Call | Plane | Credential / header |
 |------|-------|---------------------|
-| External client → Gateway | Tenant | `Authorization: Bearer <jwt>` (user JWT) |
+| External client → Gateway | Tenant | `Authorization: Bearer <jwt>` (user JWT), or `x-api-key` on a route that [declares it](#credential-from-x-api-key-at-the-gateway) |
 | Gateway → Gear (user request) | Tenant | `Authorization: Bearer <jwt>` — re-validated each hop |
 | Gear → Gear, user-propagated | Tenant | `Authorization: Bearer <jwt>` — re-validated each hop |
 | Gear → Gear/infra, **tenant-scoped** system work (no user) | Tenant | `Authorization: Bearer <jwt>` (S2S client-credentials) — re-validated each hop |

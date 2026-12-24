@@ -36,6 +36,31 @@ resolver takes precedence. Without one, configure the outbound workload credenti
 in `oop_http.internal_auth` and run a resolver with `rest.enabled: true` in the
 directory. See the [Flight Control example](../../../apps/cf-gears-flight-control/README.md#remote-authn-at-the-gateway).
 
+### Credential from `x-api-key`
+
+The gateway reads the tenant credential from `Authorization: Bearer`. An operation declared with
+`.authenticated_accepting(CredentialHeader::XApiKey)` also accepts it from `x-api-key`; every other
+operation ignores that header as a credential and passes it on like any other. For an out-of-process gear
+the declaration comes from its OpenAPI document, as an `apiKey` alternative of its own in the operation's
+`security`.
+
+On a declaring operation the gateway turns the value into an ordinary bearer before it authenticates, so the
+handler or the upstream gear sees one `Authorization: Bearer` and no `x-api-key`. The AuthN plugin receives
+the value unchanged and must be configured to accept it. Every refusal below is a `401`:
+
+| Request | Reason |
+|---------|--------|
+| neither header | `MISSING_BEARER` |
+| `x-api-key` duplicated, empty, not ASCII or with whitespace inside | `INVALID_CREDENTIAL` |
+| `x-api-key` beside an `Authorization` that is not the same bearer | `CONFLICTING_CREDENTIALS` |
+| `x-api-key` beside `X-ToolKit-Internal-Token` | `MIXED_CREDENTIALS` |
+| a value the AuthN plugin rejects | `AUTHN_FAILED` |
+
+The value is never logged. With `auth_disabled: true` the first and last rows do not apply; the others still do.
+
+For browser clients with `cors_enabled`, a `cors.allowed_headers` list must name `x-api-key`; the default
+allows any header.
+
 ### Request body limits
 
 `defaults.body_limit_bytes` is the transport limit for operations that declare
