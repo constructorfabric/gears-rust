@@ -18,6 +18,11 @@ enum EvalOutcome {
     /// Answer `NOSCRIPT` to `EVALSHA` and succeed on the `EVAL` recovery — the
     /// ordinary case this policy exists for.
     NoScriptThenOk,
+    /// Refuse `EVALSHA` with a cluster redirect.
+    Redirect,
+    /// Answer `NOSCRIPT` to `EVALSHA`, then refuse the `EVAL` recovery with a
+    /// cluster redirect: the slot moved between the two.
+    NoScriptThenRedirect,
 }
 
 /// An in-memory [`ScriptExecutor`] that records what it was asked to do.
@@ -64,6 +69,11 @@ impl FakeExecutor {
     fn noscript() -> Error {
         Error::new(ErrorKind::Unknown, "NOSCRIPT No matching script.")
     }
+
+    /// What `fred` reports for `MOVED` or `ASK` on a client that follows none.
+    fn redirect() -> Error {
+        Error::new(ErrorKind::Routing, "Too many redirections.")
+    }
 }
 
 impl ScriptExecutor for FakeExecutor {
@@ -80,10 +90,12 @@ impl ScriptExecutor for FakeExecutor {
             .expect("uncontended")
             .evalshas
             .push(sha.to_owned());
-        if self.outcome == EvalOutcome::Ok {
-            Ok(Value::Integer(1))
-        } else {
-            Err(Self::noscript())
+        match self.outcome {
+            EvalOutcome::Ok => Ok(Value::Integer(1)),
+            EvalOutcome::Redirect => Err(Self::redirect()),
+            EvalOutcome::NoScript
+            | EvalOutcome::NoScriptThenOk
+            | EvalOutcome::NoScriptThenRedirect => Err(Self::noscript()),
         }
     }
 
@@ -98,10 +110,12 @@ impl ScriptExecutor for FakeExecutor {
             .expect("uncontended")
             .eval_sources
             .push((source, key.to_owned()));
-        if self.outcome == EvalOutcome::NoScript {
-            Err(Self::noscript())
-        } else {
-            Ok(Value::Integer(1))
+        match self.outcome {
+            EvalOutcome::NoScript => Err(Self::noscript()),
+            EvalOutcome::NoScriptThenRedirect => Err(Self::redirect()),
+            EvalOutcome::Ok | EvalOutcome::NoScriptThenOk | EvalOutcome::Redirect => {
+                Ok(Value::Integer(1))
+            }
         }
     }
 }
@@ -219,6 +233,25 @@ async fn a_second_noscript_is_a_provider_error_rather_than_an_unbounded_loop() {
         1,
         "the recovery path must be entered at most once per call"
     );
+}
+
+#[tokio::test]
+async fn a_redirect_reaches_the_caller_unmapped_from_either_command() {
+    // The cache decides whether to send a write again from this exact error, so
+    // the script layer must neither translate it nor retry on its own.
+    for (outcome, evals) in [
+        (EvalOutcome::Redirect, 0),
+        (EvalOutcome::NoScriptThenRedirect, 1),
+    ] {
+        let executor = FakeExecutor::new(outcome);
+        let script = &CACHE_SCRIPTS[0];
+        let err = eval_unmapped(&executor, "sha", script, "cluster:c:k", &[], &signals())
+            .await
+            .expect_err("a refused script is an error");
+        assert_eq!(err, FakeExecutor::redirect());
+        assert_eq!(executor.evalsha_count(), 1);
+        assert_eq!(executor.eval_source_calls().len(), evals);
+    }
 }
 
 #[tokio::test]

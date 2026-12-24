@@ -21,7 +21,7 @@ use fred::types::{Builder, ConnectHandle};
 
 use crate::config::Topology;
 use crate::redis_error::map_redis_error;
-use crate::shutdown::{abandon_subscriber, close_pool};
+use crate::shutdown::{abandon_subscriber, close_pool, close_pools};
 
 /// Upper bound on the initial connect, so an unreachable server fails startup
 /// promptly instead of spending [`RECONNECT_ATTEMPTS`]' whole schedule on it.
@@ -88,6 +88,11 @@ pub struct ConnectSpec<'a> {
     /// The subscriber's event-stream capacity (`fred`'s
     /// `broadcast_channel_capacity`).
     pub subscriber_buffer_capacity: usize,
+    /// Whether this plugin pins conditional writes to a primary so `WAIT` can
+    /// follow them (DESIGN.md §3.6). In Redis Cluster that opens
+    /// [`Connected::write_pool`]; elsewhere there is nothing to redirect and
+    /// the flag has no effect.
+    pub pinned_writes: bool,
 }
 
 /// What [`connect`] established.
@@ -96,6 +101,13 @@ pub struct Connected {
     pub database: u8,
     /// The connected command pool.
     pub pool: Pool,
+    /// The pool for pinned conditional writes, whose clients follow no
+    /// redirections (DESIGN.md §3.3).
+    ///
+    /// Separate from [`pool`](Self::pool) because the redirection limit is a
+    /// property of the client: at zero on the shared pool, every other command
+    /// would fail on the first `MOVED`.
+    pub write_pool: Option<Pool>,
     /// The subscriber client and the `ConnectHandle` that resolves when its
     /// reconnect policy is exhausted.
     ///
@@ -124,8 +136,8 @@ pub struct Connected {
 /// # Errors
 /// [`ClusterError::InvalidConfig`] for a URL `fred` cannot parse, and
 /// [`ClusterError::Provider`] for a failing connect. A subscriber that fails to
-/// connect abandons its own router task *and* closes the pool on the way out, so
-/// a half-open startup leaves nothing behind.
+/// connect abandons its own router task *and* closes every pool on the way out,
+/// so a half-open startup leaves nothing behind.
 pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
     let mut client_config = Config::from_url(spec.url).map_err(map_redis_error)?;
     if spec.database != 0 {
@@ -142,37 +154,32 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
 
     let mut builder = Builder::from_config(client_config);
     builder.set_policy(reconnect_policy());
-    let pool = builder
-        .with_performance_config(|perf| {
-            // The client-side bound every other timing guarantee rests on: with
-            // it, no command can block indefinitely once issued, which is what
-            // makes `stop()`'s pool drain finite (DESIGN.md §11, §12). Each
-            // config's `validate` has already rejected the zero that would
-            // disable it rather than shorten it.
-            perf.default_command_timeout = spec.command_timeout;
-        })
-        .build_pool(usize::try_from(spec.pool_size).unwrap_or(usize::MAX))
-        .map_err(map_redis_error)?;
+    builder.with_performance_config(|perf| {
+        // The client-side bound every other timing guarantee rests on: with
+        // it, no command can block indefinitely once issued, which is what
+        // makes `stop()`'s pool drain finite (DESIGN.md §11, §12). Each
+        // config's `validate` has already rejected the zero that would
+        // disable it rather than shorten it.
+        perf.default_command_timeout = spec.command_timeout;
+    });
+    let pool_size = usize::try_from(spec.pool_size).unwrap_or(usize::MAX);
+    let pool = open_pool(&builder, pool_size).await?;
 
-    // `init` awaits the first successful connect and surfaces the failure to the
-    // caller, rather than returning a pool that reconnects in the background
-    // while every command fails.
-    //
-    // Bounded by [`CONNECT_TIMEOUT`], because the reconnect policy applies to
-    // the initial connect too: without the bound, a URL pointing at a closed
-    // port would retry for the policy's whole schedule before `build_and_start`
-    // returned (`RD-LIFE-005`).
-    match tokio::time::timeout(CONNECT_TIMEOUT, pool.init()).await {
-        Ok(Ok(_connection)) => {}
-        Ok(Err(err)) => {
-            close_pool(&pool).await;
-            return Err(map_redis_error(err));
+    let write_pool = if spec.pinned_writes && clustered {
+        // Zero makes `fred` hand every `MOVED` and `ASK` back instead of
+        // resending the command. It has to be set on the client: `fred` reads a
+        // zero in a command's own `Options` as "not set".
+        builder.with_connection_config(|connection| connection.max_redirections = 0);
+        match open_pool(&builder, pool_size).await {
+            Ok(write_pool) => Some(write_pool),
+            Err(err) => {
+                close_pool(&pool).await;
+                return Err(err);
+            }
         }
-        Err(_elapsed) => {
-            close_pool(&pool).await;
-            return Err(unreachable_within_budget());
-        }
-    }
+    } else {
+        None
+    };
 
     // Built from the same config but outside the pool, because a connection in
     // subscribe mode accepts only subscribe-family commands (DESIGN.md §3.3).
@@ -197,7 +204,7 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
     {
         Ok(client) => client,
         Err(err) => {
-            close_pool(&pool).await;
+            close_pools(&pool, write_pool.as_ref()).await;
             return Err(map_redis_error(err));
         }
     };
@@ -218,12 +225,12 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
         Ok(Ok(())) => (client, connection),
         Ok(Err(err)) => {
             abandon_subscriber(&client, &connection).await;
-            close_pool(&pool).await;
+            close_pools(&pool, write_pool.as_ref()).await;
             return Err(map_redis_error(err));
         }
         Err(_elapsed) => {
             abandon_subscriber(&client, &connection).await;
-            close_pool(&pool).await;
+            close_pools(&pool, write_pool.as_ref()).await;
             return Err(unreachable_within_budget());
         }
     };
@@ -231,10 +238,32 @@ pub async fn connect(spec: ConnectSpec<'_>) -> Result<Connected, ClusterError> {
     Ok(Connected {
         database,
         pool,
+        write_pool,
         subscriber,
         clustered,
         url_topology,
     })
+}
+
+/// Builds one pool from `builder` and awaits its first connect, closing it again
+/// if that fails.
+async fn open_pool(builder: &Builder, size: usize) -> Result<Pool, ClusterError> {
+    let pool = builder.build_pool(size).map_err(map_redis_error)?;
+    // `init` awaits the first successful connect and surfaces the failure to the
+    // caller, rather than returning a pool that reconnects in the background
+    // while every command fails.
+    //
+    // Bounded by [`CONNECT_TIMEOUT`], because the reconnect policy applies to
+    // the initial connect too: without the bound, a URL pointing at a closed
+    // port would retry for the policy's whole schedule before `build_and_start`
+    // returned (`RD-LIFE-005`).
+    let err = match tokio::time::timeout(CONNECT_TIMEOUT, pool.init()).await {
+        Ok(Ok(_connection)) => return Ok(pool),
+        Ok(Err(err)) => map_redis_error(err),
+        Err(_elapsed) => unreachable_within_budget(),
+    };
+    close_pool(&pool).await;
+    Err(err)
 }
 
 /// The error a connect that outlived [`CONNECT_TIMEOUT`] reports.

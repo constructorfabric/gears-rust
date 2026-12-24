@@ -179,3 +179,27 @@ fn only_a_noscript_reply_is_classified_as_one() {
     )));
     assert!(!is_noscript(&Error::new(ErrorKind::IO, "connection reset")));
 }
+
+#[test]
+fn only_a_refused_redirect_proves_the_command_did_not_run() {
+    assert!(is_unexecuted_redirect(&Error::new(
+        ErrorKind::Routing,
+        "Too many redirections."
+    )));
+    for unproven in [
+        // `fred` says this both when a redirected command has no attempts left
+        // and when a connection dropped with the command already sent.
+        Error::new(ErrorKind::Unknown, "Too many failed write attempts."),
+        Error::new(ErrorKind::IO, "Connection closed."),
+        Error::new(ErrorKind::Timeout, "Request timed out."),
+        Error::new(ErrorKind::Cluster, "CLUSTERDOWN Hash slot not served"),
+        // The kind and the text have to agree.
+        Error::new(ErrorKind::Routing, "Max attempts reached."),
+        Error::new(ErrorKind::Unknown, "Too many redirections."),
+    ] {
+        assert!(
+            !is_unexecuted_redirect(&unproven),
+            "{unproven:?} does not prove the command never ran"
+        );
+    }
+}

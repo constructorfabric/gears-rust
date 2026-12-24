@@ -72,7 +72,7 @@ fn enabled_wait_rejects_a_cluster_slot_without_a_known_primary() {
     let policy = WaitPolicy::from_config(Some(1), 50).expect("valid WAIT policy");
     let slot = fred::util::redis_keyslot(key.as_bytes());
     assert!(matches!(
-        CacheWriteConnection::new(&pool, key, policy),
+        CacheWriteConnection::new(pool.next_connected(), key, policy),
         Err(ClusterError::Provider {
             kind: ProviderErrorKind::ConnectionLost,
             message,
@@ -114,7 +114,8 @@ async fn rd_cache_013_reconnect_invalidates_replication_confirmation() {
     let pool = Pool::from_clients(vec![client]).expect("single-client pool builds");
     let key = "cluster:c:reconnect";
     let policy = WaitPolicy::from_config(Some(0), 50).expect("valid WAIT policy");
-    let write = CacheWriteConnection::new(&pool, key, policy).expect("pin the connected client");
+    let write = CacheWriteConnection::new(pool.next_connected(), key, policy)
+        .expect("pin the connected client");
     let result = write
         .client()
         .eval_source(
