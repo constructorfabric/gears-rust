@@ -1263,14 +1263,24 @@ e2e-event-broker-build:
 		mv -f "$$staged" "$$broker"; \
 		trap - EXIT
 
+# $(1) is an extra cargo flag: empty runs the tests, --no-run only compiles them.
+define EB_FIXTURES_CARGO_TESTS
+	$(EB_E2E_BUILD_DIR) cargo test $(1) --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p cf-gears-event-broker-server --features e2e-flight-control \
+		--bin cf-gears-event-broker-server
+	$(EB_E2E_BUILD_DIR) cargo test $(1) --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		-p test-flight-control --features event-broker-remote-cluster --bin test-flight-control
+endef
+
 ## Run the unit tests of the event-broker test fixtures: the broker's authentication adapter and Flight Control
 .PHONY: test-event-broker-fixtures
 test-event-broker-fixtures:
-	$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
-		-p cf-gears-event-broker-server --features e2e-flight-control \
-		--bin cf-gears-event-broker-server
-	$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
-		-p test-flight-control --features event-broker-remote-cluster --bin test-flight-control
+	$(call EB_FIXTURES_CARGO_TESTS)
+
+.PHONY: test-event-broker-fixtures-build
+## Compile what test-event-broker-fixtures runs
+test-event-broker-fixtures-build:
+	$(call EB_FIXTURES_CARGO_TESTS,--no-run)
 
 ## Join a consumer group on a broker whose cluster runs in Flight Control
 .PHONY: e2e-event-broker-remote
