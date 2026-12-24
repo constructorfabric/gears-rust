@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import random
+import secrets
 import signal
 import socket
 import sqlite3
@@ -28,12 +29,11 @@ TENANT_POOL_SIZE = 32
 # The header that carries the platform secret.
 INTERNAL_TOKEN = "x-toolkit-internal-token"
 PLATFORM_SECRET = "pT7kQ2vX9mLr4wZs8nB3cYh6"
-WORKER_SECRET = "wKa5Rt8pLx2qN7vZc4mH9sJd"
 # No process accepts it; a test sends it to be refused.
 WRONG_PLATFORM_SECRET = "wR0ngS3cr3tX7qL2mN9vB4kZ"
+# The same for every stack; a stack generates the secrets of its worker clients.
 SECRETS = {
     "platform secret": PLATFORM_SECRET,
-    "worker secret": WORKER_SECRET,
     "wrong platform secret": WRONG_PLATFORM_SECRET,
 }
 # 64 bytes, the most the `handled_by` column of a report holds.
@@ -79,9 +79,23 @@ class Stack:
                 tenant=str(uuid.uuid4()),
                 client_id=f"reports-worker-{number}",
                 subject=f"22000000-0000-4000-8000-{number:012}",
+                secret=secrets.token_hex(16),
             )
             for number in range(1, TENANT_POOL_SIZE + 1)
         ]
+        # For a worker with the committed tenants. It exits before it signs in, so the identity
+        # provider does not know these two clients.
+        self.committed_worker_secrets = {
+            "WORKER_A_CLIENT_SECRET": secrets.token_hex(16),
+            "WORKER_B_CLIENT_SECRET": secrets.token_hex(16),
+        }
+        # Every secret a process of this stack can get, by the name that a leak is reported with.
+        self.secrets = {
+            **SECRETS,
+            **{f"{worker.client_id} secret": worker.secret for worker in self._workers},
+            "reports-worker-a secret": self.committed_worker_secrets["WORKER_A_CLIENT_SECRET"],
+            "reports-worker-b secret": self.committed_worker_secrets["WORKER_B_CLIENT_SECRET"],
+        }
         self.tenants = [worker.tenant for worker in self._workers]
         self._unused_tenants = list(self.tenants)
         self._children: dict[str, _Child] = {}
@@ -93,7 +107,7 @@ class Stack:
         # The api serves the page's files from here; a test writes them.
         self.page_folder = folder / "page"
         self.page_folder.mkdir()
-        self.identity_provider = IdentityProvider(folder, self._workers, WORKER_SECRET)
+        self.identity_provider = IdentityProvider(folder, self._workers)
         self.api_url = ""
         self.flight_control_url = ""
         self.directory_url = ""
@@ -275,7 +289,7 @@ class Stack:
             {
                 "TOOLKIT_DIRECTORY_ENDPOINT": self.directory_url,
                 "REPORTS_DATABASE_URL": _database_url(database),
-                "WORKER_CLIENT_SECRET": WORKER_SECRET,
+                **self.worker_secrets(tenants),
                 **env,
             },
         )
@@ -377,6 +391,14 @@ class Stack:
     def client_id(self, tenant: str) -> str:
         """The client a worker signs in as for `tenant` of the pool."""
         return next(worker.client_id for worker in self._workers if worker.tenant == tenant)
+
+    def worker_secrets(self, tenants: list[str]) -> dict[str, str]:
+        """The variable and the secret of the client of each of `tenants`, in this order."""
+        workers = {worker.tenant: worker for worker in self._workers}
+        return {
+            _secret_variable(workers[tenant].client_id): workers[tenant].secret
+            for tenant in tenants
+        }
 
     def worker_subject(self, tenant: str) -> str:
         """The `sub` claim of the tokens that a worker gets for `tenant` of the pool."""
@@ -509,14 +531,25 @@ class Stack:
         return self._log_text("reports-api")
 
     def check_no_secret_was_logged(self) -> None:
-        """Fails naming the process and the line numbers, never the text of a line."""
+        """Fails naming the file and the line numbers, never the text of a line.
+
+        A server also writes log files of its own, under `logs/` in its home.
+        """
         leaks = []
         for name, child in self._children.items():
-            lines = child.log.read_text(encoding="utf-8", errors="replace").splitlines()
-            for secret_name, secret in SECRETS.items():
-                numbers = [number for number, line in enumerate(lines, 1) if secret in line]
-                if numbers:
-                    leaks.append(f"{name} logged the {secret_name} at lines {numbers}")
+            home = child.log.parent
+            # A rotated file has a timestamp after `.log`, so no suffix is required.
+            own_logs = sorted(path for path in (home / "logs").rglob("*") if path.is_file())
+            for path in [child.log, *own_logs]:
+                text = path.read_text(encoding="utf-8", errors="replace")
+                for secret_name, secret in self.secrets.items():
+                    if secret not in text:
+                        continue
+                    numbers = [
+                        number for number, line in enumerate(text.splitlines(), 1) if secret in line
+                    ]
+                    file = path.relative_to(home).as_posix()
+                    leaks.append(f"{name}/{file} holds the {secret_name} at lines {numbers}")
         if leaks:
             raise AssertionError("; ".join(leaks))
 
@@ -685,12 +718,17 @@ class Stack:
         state = "still running" if status is None else f"exit status {status}"
         tail = "\n".join(self._log_text(name).splitlines()[-LOG_TAIL_LINES:])
         return RuntimeError(
-            _redacted(f"{name} {what} ({state}); its last log lines:\n{tail}")
+            self._redacted(f"{name} {what} ({state}); its last log lines:\n{tail}")
         )
 
     def _log_text(self, name: str) -> str:
         log = self._children[name].log
-        return _redacted(log.read_text(encoding="utf-8", errors="replace"))
+        return self._redacted(log.read_text(encoding="utf-8", errors="replace"))
+
+    def _redacted(self, text: str) -> str:
+        for secret in self.secrets.values():
+            text = text.replace(secret, "[REDACTED]")
+        return text
 
     def _home(self, name: str) -> Path:
         home = self._folder / name
@@ -854,13 +892,18 @@ class Stack:
         """The committed worker file, pointed at what runs here, for `tenants` in this order."""
         entries = "".join(
             f"        - {{ tenant_id: {tenant}, client_id: {self.client_id(tenant)}, "
-            'client_secret: "${WORKER_CLIENT_SECRET}" }\n'
+            f'client_secret: "${{{_secret_variable(self.client_id(tenant))}}}" }}\n'
             for tenant in tenants
         )
         config = self._service_config(
             "service-worker.yaml", self.flight_control_url, self.policy_url, broker_url
         )
         return replace_once(config, COMMITTED_WORKER_TENANTS, entries)
+
+
+def _secret_variable(client_id: str) -> str:
+    """`WORKER_7_CLIENT_SECRET` for `reports-worker-7`, as the committed file names them."""
+    return f"{client_id.removeprefix('reports-').replace('-', '_').upper()}_CLIENT_SECRET"
 
 
 def _database_url(database: Path) -> str:
@@ -894,9 +937,3 @@ def _log_lines(log: str) -> list[dict]:
         if isinstance(fields, dict):
             lines.append(line)
     return lines
-
-
-def _redacted(text: str) -> str:
-    for secret in SECRETS.values():
-        text = text.replace(secret, "[REDACTED]")
-    return text
