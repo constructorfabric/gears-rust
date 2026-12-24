@@ -7,6 +7,7 @@ pub mod gear;
 #[cfg(feature = "grpc-server")]
 pub mod grpc_gear;
 
+pub use api::grpc::PaymentApiGrpcService;
 pub use gear::ApiContracts;
 #[cfg(feature = "grpc-server")]
 pub use grpc_gear::ApiContractsGrpc;
