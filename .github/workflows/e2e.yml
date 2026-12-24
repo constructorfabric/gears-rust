@@ -566,7 +566,7 @@ jobs:
         id: setup
         run: pip install -r testing/e2e/requirements.txt
 
-      - name: Run event-broker split-process Rust tests
+      - name: Run event-broker default-build refusal test
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-event-broker-cutover
 

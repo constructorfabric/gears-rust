@@ -2831,7 +2831,6 @@ dependencies = [
  "cf-gears-oidc-authn-plugin",
  "cf-gears-toolkit",
  "cf-gears-toolkit-security",
- "cf-gears-toolkit-stable-hash",
  "cf-gears-toolkit-taskward",
  "cf-gears-toolkit-trace-context",
  "cf-gears-toolkit-transport-grpc",
