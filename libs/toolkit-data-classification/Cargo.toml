@@ -35,5 +35,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 gts = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
 # Path-only: this crate can be published before it, see docs/RELEASING.md.
 toolkit-gts = { package = "cf-gears-toolkit-gts", path = "../toolkit-gts" }

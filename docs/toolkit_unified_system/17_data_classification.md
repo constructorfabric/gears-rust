@@ -129,6 +129,16 @@ Both types also:
 
 Neither type can be the key of a `HashMap`, because the class of a key does not get into the JSON Schema. If the keys of a map are personal, put the whole map into `Pii`, for example `Pii<HashMap<String, u32>>`.
 
+Both types work in the config of a gear, also with `#[expand_vars]`:
+
+```rust,ignore
+#[derive(Debug, serde::Deserialize, toolkit_macros::ExpandVars)]
+struct Config {
+    #[expand_vars]
+    client_secret: SecretString, // "${CLIENT_SECRET}" in the YAML file
+}
+```
+
 One difference: `PiiString` has `==`. `SecretString` has no `==`, because the duration of a normal comparison tells how much of a guess is right. Compare secrets with a constant-time function, for example from the crate `subtle`.
 
 **There are two more types with the name `SecretString`.** Use the one from `toolkit-data-classification` in new code:
@@ -254,12 +264,32 @@ assert_eq!(
 
 ## Logs
 
-```rust,ignore
+```rust
+use toolkit_data_classification::{PiiString, Redacted, classify};
+
+#[derive(Debug)]
+struct Account {
+    id: u32,
+    email: PiiString,
+}
+
+#[derive(serde::Serialize, schemars::JsonSchema)]
+struct Mail {
+    template: String,
+    #[schemars(transform = classify::pii)]
+    sender: String,
+}
+
+let account = Account { id: 7, email: "maria@example.com".into() };
+let mail = Mail { template: "welcome".into(), sender: "maria@example.com".into() };
+
 // Every personal or secret field has a type that hides itself
 tracing::info!(account = ?account, "created");
+assert_eq!(format!("{account:?}"), "Account { id: 7, email: [REDACTED] }");
 
 // The struct has fields with a mark
 tracing::info!(mail = %Redacted::new(&mail), "sent");
+assert_eq!(Redacted::new(&mail).to_string(), r#"{"sender":"[REDACTED]","template":"welcome"}"#);
 ```
 
 - `tracing::info!(email = %user.email)` does not compile for these types. Write `?user.email` to log `[REDACTED]`, or log the id of the user instead.
@@ -272,13 +302,19 @@ tracing::info!(mail = %Redacted::new(&mail), "sent");
 
 The `detail` of a `CanonicalError` is sent to the client. The diagnostic text of `CanonicalError::internal(..)` is written to the log. Neither may contain personal data or a secret. The library cannot look into a text, so **the types protect an error only until somebody calls `.expose()`**:
 
-```rust,ignore
+```rust
+use toolkit_data_classification::PiiString;
+
 #[derive(Debug, thiserror::Error)]
 enum DomainError {
     // `{email}` does not compile. `{email:?}` prints `[REDACTED]`
     #[error("the email address is already in use")]
     EmailAlreadyExists { email: PiiString },
 }
+
+let error = DomainError::EmailAlreadyExists { email: "maria@example.com".into() };
+assert_eq!(error.to_string(), "the email address is already in use");
+assert_eq!(format!("{error:?}"), "EmailAlreadyExists { email: [REDACTED] }");
 ```
 
 - Name the field and the rule, not the value: `with_field_violation("email", "is not an email address", "INVALID_FORMAT")`.

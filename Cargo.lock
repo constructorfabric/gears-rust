@@ -5080,6 +5080,8 @@ dependencies = [
  "serde",
  "serde_json",
  "strsim",
+ "thiserror 2.0.21",
+ "tracing",
  "utoipa",
  "zeroize",
 ]
@@ -5405,16 +5407,19 @@ dependencies = [
  "anyhow",
  "async-trait",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-data-classification",
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-gts-declarations-fixture",
  "cf-gears-toolkit-macros",
  "gts",
  "parking_lot",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "tokio",
  "tokio-util",
  "trybuild",
+ "utoipa",
  "uuid",
 ]
 

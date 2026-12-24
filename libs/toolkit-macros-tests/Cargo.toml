@@ -34,3 +34,7 @@ serde_json = { workspace = true }
 gts = { workspace = true }
 parking_lot = { workspace = true }
 uuid = { workspace = true }
+# `#[api_dto]` and `#[expand_vars]` with the types for personal data and secrets.
+schemars = { workspace = true }
+toolkit-data-classification = { workspace = true, features = ["utoipa"] }
+utoipa = { workspace = true }
