@@ -83,7 +83,7 @@ pub struct SyncOptions {
     /// access rules decide whether the caller may use it. `None` keeps the
     /// credential the repository is already bound to, or reads without a
     /// token for a repository that is not bound to one.
-    pub credential: Option<String>,
+    pub credential_key: Option<String>,
 }
 
 /// Runtime identity of the mirror gear.

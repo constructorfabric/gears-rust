@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
     CommitListing, DeclaredCounts, FetchOptions, FetchedRepository, ForceMode, GithubPort,
-    IssueListing, ListingState, PullListing, RepoRef,
+    IssueListing, ListingState, PullBatchEntry, PullListing, RepoRef,
 };
 use github_mirror::domain::repo::{
     ArtifactRecord, BranchRecord, CheckRunRecord, CommentRecord, CommitFileRecord, CommitRecord,
@@ -271,6 +271,17 @@ impl GithubPort for Recording {
     ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError> {
         self.record(format!("pull {number}"));
         self.inner.get_pull_request(repo, number, options).await
+    }
+
+    async fn get_pull_request_batch(
+        &self,
+        repo: RepoRef<'_>,
+        numbers: &[i64],
+        options: &FetchOptions,
+    ) -> Result<HashMap<i64, PullBatchEntry>, DomainError> {
+        self.inner
+            .get_pull_request_batch(repo, numbers, options)
+            .await
     }
 
     async fn get_pull_request_reviews(

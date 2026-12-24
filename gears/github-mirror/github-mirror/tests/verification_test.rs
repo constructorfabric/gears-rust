@@ -2,13 +2,14 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
     CommitListing, DeclaredCounts, FetchOptions, ForceMode, GithubPort, IssueListing, ListingState,
-    PullListing, RepoRef,
+    PullBatchEntry, PullListing, RepoRef,
 };
 use github_mirror::domain::repo::{
     ArtifactRecord, BranchRecord, CheckRunRecord, CommitFileRecord, CommitRecord,
@@ -255,6 +256,17 @@ impl GithubPort for ShortPullWalk {
             declared.commits = Some(self.declared);
         }
         Ok((pull_request, declared))
+    }
+
+    async fn get_pull_request_batch(
+        &self,
+        repo: RepoRef<'_>,
+        numbers: &[i64],
+        options: &FetchOptions,
+    ) -> Result<HashMap<i64, PullBatchEntry>, DomainError> {
+        self.inner
+            .get_pull_request_batch(repo, numbers, options)
+            .await
     }
 
     async fn get_pull_request_reviews(

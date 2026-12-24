@@ -57,7 +57,7 @@ impl GithubMirrorClientV1 for LocalClient {
         options: SyncOptions,
     ) -> Result<SyncSummary, CanonicalError> {
         let request = SyncRequest {
-            credential: options.credential,
+            credential: options.credential_key,
             ..SyncRequest::default()
         };
         self.service

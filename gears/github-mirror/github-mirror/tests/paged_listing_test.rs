@@ -2,13 +2,14 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
     CommitListing, DeclaredCounts, FetchOptions, FetchedRepository, ForceMode, GithubPort,
-    IssueListing, ListingCompleteness, ListingState, PullListing, RepoRef,
+    IssueListing, ListingCompleteness, ListingState, PullBatchEntry, PullListing, RepoRef,
 };
 use github_mirror::domain::repo::{
     ArtifactRecord, BranchRecord, CheckRunRecord, CommitFileRecord, CommitRecord,
@@ -325,6 +326,17 @@ impl GithubPort for PagedIssues {
         options: &FetchOptions,
     ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError> {
         self.inner.get_pull_request(repo, number, options).await
+    }
+
+    async fn get_pull_request_batch(
+        &self,
+        repo: RepoRef<'_>,
+        numbers: &[i64],
+        options: &FetchOptions,
+    ) -> Result<HashMap<i64, PullBatchEntry>, DomainError> {
+        self.inner
+            .get_pull_request_batch(repo, numbers, options)
+            .await
     }
 
     async fn get_pull_request_reviews(

@@ -213,7 +213,7 @@ async fn two_tenants_sync_one_repository_each_with_its_own_credential() {
                 OWNER,
                 NAME,
                 SyncOptions {
-                    credential: Some("github".to_owned()),
+                    credential_key: Some("github".to_owned()),
                 },
             )
             .await
@@ -280,7 +280,7 @@ async fn the_sdk_reports_a_refused_credential_as_not_found() {
             OWNER,
             NAME,
             SyncOptions {
-                credential: Some("github".to_owned()),
+                credential_key: Some("github".to_owned()),
             },
         )
         .await

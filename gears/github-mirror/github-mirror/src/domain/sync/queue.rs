@@ -178,6 +178,9 @@ impl TaskQueue {
 
     /// Wait until a task is queued, so a runner with nothing to claim wakes
     /// as soon as an Indexing task seeds new work.
+    // cancel-safe: `RepoPhaseRunner::drain` drops this future when a task finishes first. A
+    // wake-up is not lost: `notify_one` keeps its permit for the next call when nobody waits.
+    // One kept permit is enough because a queue has one runner, which claims until it is empty.
     pub async fn task_seeded(&self) {
         self.seeded.notified().await;
     }

@@ -253,6 +253,11 @@ pub struct PullDetail {
     pub contributors: Vec<ContributorRecord>,
 }
 
+/// One pull request of a batched read.
+///
+/// `None` in `reviews`, `commits` or `review_threads` means the batch does not
+/// hold that part whole, so the caller reads it on its own. It does not mean
+/// the pull request has none: that is an empty list.
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullBatchEntry {
@@ -672,14 +677,22 @@ pub trait GithubPort: Send + Sync {
         options: &FetchOptions,
     ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError>;
 
+    /// Pull requests `numbers` read in one GraphQL request, by number.
+    ///
+    /// A number missing from the answer is not an error and does not mean the
+    /// pull request is gone: GitHub left it out or its part did not decode, and
+    /// the caller reads that pull request on its own over REST.
+    ///
+    /// # Errors
+    /// As for every [`GithubPort`] read, when the request as a whole failed.
+    /// Never an empty map instead: the caller asks for fewer pull requests at
+    /// a time only after an error.
     async fn get_pull_request_batch(
         &self,
-        _repo: RepoRef<'_>,
-        _numbers: &[i64],
-        _options: &FetchOptions,
-    ) -> Result<HashMap<i64, PullBatchEntry>, DomainError> {
-        Ok(HashMap::new())
-    }
+        repo: RepoRef<'_>,
+        numbers: &[i64],
+        options: &FetchOptions,
+    ) -> Result<HashMap<i64, PullBatchEntry>, DomainError>;
 
     /// Every review of pull request `number`, and the people who wrote them:
     /// `GET /repos/{owner}/{name}/pulls/{number}/reviews`, all pages.

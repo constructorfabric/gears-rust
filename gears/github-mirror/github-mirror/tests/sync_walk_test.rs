@@ -1227,13 +1227,13 @@ async fn a_forced_full_sync_reads_every_pull_over_rest() {
     rest.details.assert_calls_async(2).await;
 }
 
-async fn mock_numbered_page(
-    server: &MockServer,
+async fn mock_numbered_page<'a>(
+    server: &'a MockServer,
     path: &'static str,
     page: &'static str,
     next: Option<u32>,
     body: serde_json::Value,
-) -> httpmock::Mock<'_> {
+) -> httpmock::Mock<'a> {
     let next = next.map(|n| format!("<{}{path}?page={n}>; rel=\"next\"", server.base_url()));
     server
         .mock_async(move |when, then| {

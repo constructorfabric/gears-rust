@@ -103,7 +103,7 @@ All keys are optional — `api_base_url` falls back to the public GitHub API.
 The gear has no GitHub token of its own. A sync names the token's secret in the
 credential store (`credstore` gear): `credential_key` on
 `POST /github-mirror/v1/repos/{owner}/{name}/sync`, or
-`GithubMirrorClientV1::sync_repository_with(ctx, owner, name, SyncOptions { credential })`
+`GithubMirrorClientV1::sync_repository_with(ctx, owner, name, SyncOptions { credential_key })`
 in process. The secret is read from the credential store as the caller each time a sync
 is requested, the sync never falls back to another token, and a repository the
 credential read stays bound to it: later syncs and resumes that name no credential keep

@@ -498,6 +498,9 @@ impl RateLimitController {
 
     /// Wait until the answer time spent in the last 60 s leaves room for
     /// `requests` more under the 85.5 s budget. `true` when it had to wait.
+    // cancel-safe: `GithubClient::admit` drops this future when the run is cancelled, also during
+    // the sleep. Nothing is left to undo only because `admit_attempt` takes the in-flight slot
+    // after this gate; a slot taken before it would never be released.
     pub async fn await_answer_room(&self, requests: u32) -> bool {
         let mut parked = false;
         while let Some(wait) = self.answer_room_wait(requests).await {

@@ -1,5 +1,6 @@
 #![allow(dead_code, clippy::too_many_lines)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -11,7 +12,7 @@ use authz_resolver_sdk::{
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
     CommitListing, DeclaredCounts, FetchOptions, FetchedRepository, GithubPort, IssueListing,
-    Listing, ListingCompleteness, ListingState, PullListing, RepoRef,
+    Listing, ListingCompleteness, ListingState, PullBatchEntry, PullListing, RepoRef,
 };
 use github_mirror::domain::repo::{
     ArtifactRecord, BranchRecord, CheckRunRecord, CommentRecord, CommitCommentRecord,
@@ -461,6 +462,15 @@ impl GithubPort for FakeGithub {
         Ok((pull_request, DeclaredCounts::default()))
     }
 
+    async fn get_pull_request_batch(
+        &self,
+        _repo: RepoRef<'_>,
+        _numbers: &[i64],
+        _options: &FetchOptions,
+    ) -> Result<HashMap<i64, PullBatchEntry>, DomainError> {
+        Ok(HashMap::new())
+    }
+
     async fn get_pull_request_reviews(
         &self,
         _repo: RepoRef<'_>,
@@ -813,7 +823,7 @@ pub fn build_service_scoped(
             sync_deadline,
             telemetry_dir: None,
             cache_max_age_days: None,
-            tenant_cache_max_age_days: std::collections::HashMap::new(),
+            tenant_cache_max_age_days: HashMap::new(),
         },
         std::sync::Arc::new(
             github_mirror::infra::telemetry_sink::JsonlTelemetrySink::start()

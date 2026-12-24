@@ -1052,6 +1052,8 @@ impl MirrorWorker {
             Err(e) => {
                 *batch_size /= 2;
                 tracing::warn!(
+                    session_id = %run.session_id,
+                    repository = %format!("{}/{}", run.owner, run.name),
                     pulls = numbers.len(),
                     next_size = *batch_size,
                     error = %e.public_text(),

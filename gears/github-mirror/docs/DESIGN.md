@@ -295,7 +295,7 @@ With `rest.enabled: false` the gear registers none of these routes and none of t
 
 #### SDK
 
-`GithubMirrorClientV1` in `github-mirror-sdk`: `status`, `list_repos`, `sync_repository`, and `sync_repository_with(ctx, owner, name, SyncOptions { credential })`, which names the credential-store key of the secret the sync reads GitHub with. `LocalClient` serves it in process; a sync runs on a task of its own, and the call waits for it and returns its `SyncSummary` (see [In-Process Sync](#in-process-sync)). The trait's default `sync_repository_with` refuses a named credential, so an implementation that cannot honour one never syncs with another token.
+`GithubMirrorClientV1` in `github-mirror-sdk`: `status`, `list_repos`, `sync_repository`, and `sync_repository_with(ctx, owner, name, SyncOptions { credential_key })`, which names the credential-store key of the secret the sync reads GitHub with. `LocalClient` serves it in process; a sync runs on a task of its own, and the call waits for it and returns its `SyncSummary` (see [In-Process Sync](#in-process-sync)). The trait's default `sync_repository_with` refuses a named credential, so an implementation that cannot honour one never syncs with another token.
 
 #### Ports
 

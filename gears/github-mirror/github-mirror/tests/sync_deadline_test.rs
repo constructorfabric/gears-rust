@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use async_trait::async_trait;
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::github::{
     CommitListing, DeclaredCounts, FetchOptions, ForceMode, GithubPort, IssueListing, ListingState,
-    PullListing, RepoRef,
+    PullBatchEntry, PullListing, RepoRef,
 };
 use github_mirror::domain::repo::{
     ArtifactRecord, BranchRecord, CheckRunRecord, CommitFileRecord, CommitRecord,
@@ -206,6 +207,15 @@ impl GithubPort for NeverAnswers {
         _number: i64,
         _options: &FetchOptions,
     ) -> Result<(PullRequestRecord, DeclaredCounts), DomainError> {
+        unreachable!("discovery never finishes")
+    }
+
+    async fn get_pull_request_batch(
+        &self,
+        _repo: RepoRef<'_>,
+        _numbers: &[i64],
+        _options: &FetchOptions,
+    ) -> Result<HashMap<i64, PullBatchEntry>, DomainError> {
         unreachable!("discovery never finishes")
     }
 

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use serde::Deserialize;
 
 use crate::domain::error::DomainError;
-use crate::domain::ports::github::{DeclaredCounts, PullBatchEntry};
+use crate::domain::ports::github::{DeclaredCounts, PullBatchEntry, RepoRef};
 use crate::domain::repo::PullRequestCommitRecord;
 
 use super::github_json::{GhActor, GhReview, review_records, review_thread_record};
@@ -269,8 +269,8 @@ impl BatchedPull {
 }
 
 pub(super) fn pull_batch_entries(
-    repo_id: i64,
-    pulls: usize,
+    repo: RepoRef<'_>,
+    numbers: &[i64],
     answer: &serde_json::Value,
 ) -> Result<HashMap<i64, PullBatchEntry>, DomainError> {
     let errors = answer["errors"]
@@ -285,7 +285,7 @@ pub(super) fn pull_batch_entries(
         refused.insert(alias);
     }
     let mut entries = HashMap::new();
-    for i in 0..pulls {
+    for (i, number) in numbers.iter().enumerate() {
         let alias = format!("p{i}");
         let pull = &answer["data"]["repository"][&alias];
         if refused.contains(alias.as_str()) || pull.is_null() {
@@ -293,10 +293,15 @@ pub(super) fn pull_batch_entries(
         }
         match BatchedPull::deserialize(pull) {
             Ok(pull) => {
-                entries.insert(pull.number, pull.into_entry(repo_id));
+                entries.insert(pull.number, pull.into_entry(repo.repo_id));
             }
             Err(e) => {
-                tracing::warn!(error = %e, "a pull request in a batched answer did not decode");
+                tracing::warn!(
+                    repository = %format!("{}/{}", repo.owner, repo.name),
+                    pull = number,
+                    error = %e,
+                    "a pull request in a batched answer did not decode"
+                );
             }
         }
     }
