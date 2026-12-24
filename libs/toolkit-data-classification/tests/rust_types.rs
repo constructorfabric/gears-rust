@@ -737,3 +737,51 @@ fn lint_finds_a_value_in_the_default_of_a_hidden_field() {
         }]
     );
 }
+
+/// Nobody could classify the fields of a variant that is not in the schema.
+#[test]
+fn redacted_hides_a_variant_that_is_not_in_the_schema() {
+    #[derive(Serialize, JsonSchema)]
+    #[serde(tag = "kind")]
+    enum Target {
+        Host {
+            address: String,
+        },
+        #[schemars(skip)]
+        Mail {
+            address: String,
+        },
+    }
+    #[derive(Serialize, JsonSchema)]
+    enum Level {
+        Low,
+        #[schemars(skip)]
+        Hidden,
+    }
+    #[derive(Serialize, JsonSchema)]
+    struct Event {
+        target: Target,
+        level: Level,
+    }
+    let log =
+        |target, level| serde_json::to_value(Redacted::new(&Event { target, level })).unwrap();
+
+    assert_eq!(
+        log(
+            Target::Host {
+                address: "a".into()
+            },
+            Level::Low
+        ),
+        json!({ "target": { "kind": "Host", "address": "a" }, "level": "Low" })
+    );
+    assert_eq!(
+        log(
+            Target::Mail {
+                address: "maria".into()
+            },
+            Level::Hidden
+        ),
+        json!({ "target": "[REDACTED]", "level": "[REDACTED]" })
+    );
+}

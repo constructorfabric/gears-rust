@@ -14,13 +14,13 @@ use toolkit_data_classification::{Exposed, Pii, PiiString, Redacted, SecretStrin
 
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct User {
-    id: u32,
-    email: PiiString,
-    password: SecretString,
     birth_year: Exposed<Pii<u16>>,
+    email: PiiString,
+    id: u32,
+    password: SecretString,
 }
 
-let user = User { id: 1, email: "maria@example.com".into(), password: "p-123".into(), birth_year: 1990.into() };
+let user = User { birth_year: 1990.into(), email: "maria@example.com".into(), id: 1, password: "p-123".into() };
 
 assert_eq!(
     Redacted::new(&user).to_string(),

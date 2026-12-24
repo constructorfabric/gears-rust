@@ -6,8 +6,9 @@ use crate::{Pii, PiiString, REDACTED, Secret, SecretString};
 /// A field that is serialized with its plain value.
 ///
 /// [`SecretString`], [`PiiString`], [`Secret`], and [`Pii`] write [`REDACTED`] when
-/// they are serialized. Wrap the type of a field that must contain the value, for example in an event, in a request to another service, or
-/// in an answer to a reader who may see it:
+/// they are serialized. Wrap the type of a field that must contain the value, for
+/// example in an event, in a request to another service, or in an answer to a reader
+/// who may see it:
 ///
 /// ```
 /// use toolkit_data_classification::{Exposed, PiiString};

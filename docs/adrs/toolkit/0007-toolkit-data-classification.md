@@ -259,9 +259,8 @@ other vendors can have their own.
 the classes and print everything. Therefore:
 
 * **For a secret or personal data, use a type that hides itself**: `SecretString`, `PiiString`, `Secret<T>`, or
-  `Pii<T>`. This is
-  the first protection, because nobody can forget to use it. It works in logs, in errors, and in answers
-  of an API.
+  `Pii<T>`. This is the first protection, because nobody can forget to use it. It works in logs, in errors,
+  and in answers of an API.
 * **To log or return a struct with marked fields, use `Redacted::new(&value)`.** It also hides what
   the type keeps out of the schema, because nobody could classify it.
 * **An error response must not repeat a value that was rejected.** The text of a JSON Schema validation
@@ -321,8 +320,7 @@ No gear must change anything now. Types without classes work as before.
 * Bad, because a wrong path in an opaque value cannot be found from the schema. It needs a test with
   example values.
 * Bad, because a value that is not in the schema is shown, and `inspect` cannot list it. An example is a
-  Rust field with `#[schemars(skip)]`. `Redacted` hides such a field, unless the
-  schema allows any property. `Json(dto)` shows it. In a stored document, a property is hidden if the
+  Rust field with `#[schemars(skip)]`. `Redacted` hides such a field, unless the schema allows any property. `Json(dto)` shows it. In a stored document, a property is hidden if the
   schema says `"additionalProperties": false`.
 * Bad, because two mistakes lose a class without a warning at runtime. The field is then public:
   * the class is directly next to a `$ref` in a GTS schema that is written by hand. `lint_schema` finds
@@ -336,6 +334,8 @@ No gear must change anything now. Types without classes work as before.
   that `redact` returns also contain the keys.
 * Everything behind a `$dynamicRef` or `$recursiveRef` is hidden, because the library cannot follow them.
 * A gear should keep a `SchemaClassification` for each GTS type and not build it for each value.
+* Good, because the library reads each schema once, in linear time and without recursion over its references. A
+  schema with very many combinations cannot stop a gear. `inspect` stops after 10,000 fields and reports it.
 
 ### Confirmation
 
@@ -345,7 +345,8 @@ No gear must change anything now. Types without classes work as before.
   * `tests/rust_types.rs`: normal structs and enums, marked types, renamed and flattened fields, and logs;
   * `tests/gts_types.rs`: a chain of three GTS types that GTS resolves, and derived types that try to
     make a hidden field visible;
-  * the examples of the README and of the guide.
+  * the examples of the README and of the guide. The guide's GTS example is `tests/guide_gts.rs`, and the two
+    that need ToolKit are in `libs/toolkit-macros-tests/tests/data_classification.rs`. CI runs all of them.
 * Not tested: a running Types Registry, Event Broker, or Settings Service.
 
 ## Pros and Cons of the Options

@@ -155,7 +155,8 @@ macro_rules! redacted_value {
 /// `integer`. If a client reads the field, leave it out, or use
 /// [`Exposed<Pii<T>>`](crate::Exposed) and hide it as `null`.
 ///
-/// Write `Option<Pii<T>>` and not `Pii<Option<T>>`, so that `None` is `null`.
+/// Write `Option<Pii<T>>` and not `Pii<Option<T>>`, so that `None` is `null`. `T`
+/// must not hide itself, such as a struct around a `PiiString`: it cannot be read.
 ///
 /// ```
 /// use toolkit_data_classification::Pii;

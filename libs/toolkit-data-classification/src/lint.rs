@@ -3,8 +3,8 @@
 use serde_json::{Map, Value};
 
 use crate::{
-    DataClass, Issue, IssueKind, KEYWORD, Mark, REDACTED, is_mark_among_properties, join_pointer,
-    parse_mark,
+    Issue, IssueKind, KEYWORD, REDACTED, SchemaClassification, is_mark_among_properties,
+    join_pointer, parse_mark,
 };
 
 /// Keywords whose value is a map of names to schemas.
@@ -18,12 +18,13 @@ const SCHEMA_MAPS: [&str; 6] = [
 ];
 
 /// Keywords whose value is a schema or a list of schemas.
-const SCHEMAS: [&str; 15] = [
+const SCHEMAS: [&str; 16] = [
     "additionalItems",
     "additionalProperties",
     "allOf",
     "anyOf",
     "contains",
+    "contentSchema",
     "else",
     "if",
     "items",
@@ -58,29 +59,57 @@ const MISPRINT_SIMILARITY: f64 = 0.8;
 #[must_use]
 pub fn lint_schema(schema: &Value) -> Vec<Issue> {
     let mut issues = Vec::new();
-    lint_node(schema, "", &mut issues);
+    let classification = SchemaClassification::new(schema.clone());
+    lint_node(&classification, classification.schema(), "", &mut issues);
     issues
 }
 
-fn lint_node(schema: &Value, location: &str, issues: &mut Vec<Issue>) {
+fn lint_node(
+    classification: &SchemaClassification,
+    schema: &Value,
+    location: &str,
+    issues: &mut Vec<Issue>,
+) {
     let Value::Object(node) = schema else {
         return;
     };
     lint_marks(node, location, issues);
+    let has_value = node.get("default").is_some_and(|default| {
+        let hidden = classification.hidden_in_default(schema, default);
+        !hidden.iter().all(is_empty)
+    });
+    if has_value {
+        issues.push(Issue {
+            location: location.to_owned(),
+            kind: IssueKind::DefaultWithValue,
+        });
+    }
     for (keyword, value) in node {
         let location = join_pointer(location, keyword);
         match value {
             Value::Object(schemas) if SCHEMA_MAPS.contains(&keyword.as_str()) => {
                 for (name, schema) in schemas {
-                    lint_node(schema, &join_pointer(&location, name), issues);
+                    lint_node(
+                        classification,
+                        schema,
+                        &join_pointer(&location, name),
+                        issues,
+                    );
                 }
             }
             Value::Array(schemas) if SCHEMAS.contains(&keyword.as_str()) => {
                 for (index, schema) in schemas.iter().enumerate() {
-                    lint_node(schema, &join_pointer(&location, &index.to_string()), issues);
+                    lint_node(
+                        classification,
+                        schema,
+                        &join_pointer(&location, &index.to_string()),
+                        issues,
+                    );
                 }
             }
-            _ if SCHEMAS.contains(&keyword.as_str()) => lint_node(value, &location, issues),
+            _ if SCHEMAS.contains(&keyword.as_str()) => {
+                lint_node(classification, value, &location, issues);
+            }
             _ => {}
         }
     }
@@ -100,11 +129,6 @@ fn lint_marks(node: &Map<String, Value>, location: &str, issues: &mut Vec<Issue>
         if node.contains_key("$ref") {
             report(IssueKind::BesideRef);
         }
-        let is_public = matches!(parse_mark(mark), Ok(Mark::Class(DataClass::Public)));
-        let default = node.get("default").and_then(Value::as_str);
-        if !is_public && default.is_some_and(|text| !matches!(text, "" | REDACTED)) {
-            report(IssueKind::DefaultWithValue);
-        }
     }
     for keyword in node.keys().filter(|keyword| *keyword != KEYWORD) {
         if is_misprint(keyword) {
@@ -121,10 +145,23 @@ fn lint_marks(node: &Map<String, Value>, location: &str, issues: &mut Vec<Issue>
     }
 }
 
+/// Whether a default says nothing about a person: a value such as `""`, `0`, or `[]`.
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Bool(value) => !value,
+        Value::Number(number) => number.as_f64() == Some(0.0),
+        Value::String(text) => matches!(text.as_str(), "" | REDACTED),
+        Value::Array(items) => items.iter().all(is_empty),
+        Value::Object(map) => map.values().all(is_empty),
+    }
+}
+
 /// Whether the keyword belongs to the platform, but is neither [`KEYWORD`] nor a
 /// misprint of it.
 pub fn is_unknown_platform_keyword(keyword: &str) -> bool {
-    keyword.starts_with(PLATFORM_PREFIX) && keyword != KEYWORD && !is_misprint(keyword)
+    let normalized = keyword.to_ascii_lowercase().replace('_', "-");
+    normalized.starts_with(PLATFORM_PREFIX) && keyword != KEYWORD && !is_misprint(keyword)
 }
 
 /// Whether the keyword looks like [`KEYWORD`] but is written differently.

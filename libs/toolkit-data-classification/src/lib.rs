@@ -31,12 +31,15 @@
 //!   instead of an object, it is hidden when a part of it has a class that the
 //!   reader may not see. `null` is never hidden for this reason.
 //! - A mark that cannot be understood counts as `secret`: an unknown class, a
-//!   misspelled keyword, any other keyword that starts with `x-cf-`, or a `$ref`
-//!   that cannot be followed.
+//!   misspelled keyword, any other keyword that starts with `x-cf-`, a list such as
+//!   `allOf` that is not a list, or a `$ref` that cannot be followed.
+//! - A class of the names of the properties (`propertyNames`) or of the content of a
+//!   text (`contentSchema`) counts for the whole object or text.
 //! - `opaque` lists the personal parts of a value that has no schema, as JSON
 //!   Pointers relative to the value. In a list, an index selects one element;
-//!   without an index, the rest of the pointer applies to each element. If the value has another structure than the pointer
-//!   expects, it is hidden from that point on.
+//!   without an index, the rest of the pointer applies to each element. If the
+//!   value has another structure than the pointer expects, it is hidden from that
+//!   point on.
 //!
 //! Only values are hidden, not the names of properties.
 //!
@@ -211,12 +214,16 @@ pub enum IssueKind {
     /// with its target, such as GTS, lose the keyword there. Put the `$ref` into
     /// an `allOf`.
     BesideRef,
-    /// A field with the class `pii` or `secret` has this text as its `default`, so
-    /// everybody who can read the schema can read the text.
+    /// The `default` contains a value for a field with the class `pii` or `secret`, so
+    /// everybody who can read the schema can read it.
     DefaultWithValue,
     /// A `$ref` leads out of the document or to nothing, or it is a dynamic
     /// reference (`$dynamicRef`, `$recursiveRef`).
     UnresolvedRef(String),
+    /// The value of this keyword must be a list, and is not.
+    MalformedKeyword(String),
+    /// The schema describes so many fields that not all of them were inspected.
+    TooManyFields,
     /// The schema does not declare the inspected root.
     RootNotFound,
 }
@@ -249,6 +256,8 @@ impl fmt::Display for Issue {
                 "the `default` of a personal or secret field is visible in the schema, remove it",
             ),
             IssueKind::UnresolvedRef(target) => write!(f, "cannot follow the `$ref` `{target}`"),
+            IssueKind::MalformedKeyword(found) => write!(f, "`{found}` must be a list"),
+            IssueKind::TooManyFields => f.write_str("the schema has too many fields to inspect"),
             IssueKind::RootNotFound => f.write_str("the schema does not declare this path"),
         }
     }

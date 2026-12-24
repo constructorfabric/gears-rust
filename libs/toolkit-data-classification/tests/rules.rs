@@ -612,3 +612,267 @@ fn a_property_that_the_schema_forbids_is_hidden() {
     );
     assert_eq!(for_everything, value);
 }
+
+/// `count` definitions in which almost every set of nodes describes some field.
+fn many_combinations(count: usize) -> Value {
+    let definition = |index: usize| json!({ "$ref": format!("#/$defs/s{index}") });
+    let mut definitions = json!({});
+    definitions["s0"] = object(json!({
+        "a": { "anyOf": [definition(0), definition(1)] }, "b": definition(0)
+    }));
+    for index in 1..count {
+        let next = definition(index + 1);
+        definitions[format!("s{index}")] = object(json!({ "a": next, "b": next }));
+    }
+    definitions[format!("s{count}")] = object(json!({ "end": field("pii") }));
+    json!({ "$defs": definitions, "$ref": "#/$defs/s0" })
+}
+
+#[test]
+fn a_hostile_schema_ends_and_hides_the_value() {
+    let mut chain = json!({ "s20000": field("pii") });
+    for index in 0..20_000 {
+        let next = json!({ "$ref": format!("#/$defs/s{}", index + 1) });
+        chain[format!("s{index}")] = object(json!({ "a": next }));
+    }
+    let chain = json!({ "$defs": chain, "$ref": "#/$defs/s0" });
+
+    for schema in [many_combinations(40), chain] {
+        let classification = SchemaClassification::new(schema);
+        let mut value = json!("maria");
+        classification.redact("", &mut value, DataClass::Public, &Value::Null);
+        assert_eq!(value, Value::Null);
+
+        let inspection = classification.inspect("");
+        assert_eq!(inspection.strictest, DataClass::Secret);
+        assert_eq!(
+            into_pairs(inspection.issues),
+            [(String::new(), IssueKind::TooManyFields)]
+        );
+    }
+}
+
+#[test]
+fn many_values_of_an_unexpected_type_do_not_take_long() {
+    let properties: serde_json::Map<_, _> = (0..500)
+        .map(|index| (format!("p{index}"), field("public")))
+        .collect();
+    let schema = json!({ "type": "array", "items": object(properties.into()) });
+    let mut value = json!(vec![1; 100_000]);
+    let start = std::time::Instant::now();
+
+    SchemaClassification::new(schema).redact("", &mut value, DataClass::Public, &Value::Null);
+
+    // It took minutes without the precomputed classes.
+    assert!(start.elapsed().as_secs() < 10);
+}
+
+#[test]
+fn a_path_with_many_indexes_does_not_take_long() {
+    let mut value = json!("maria");
+    for _ in 0..60 {
+        value = json!([{ "0": value }]);
+    }
+    let schema = json!({ KEYWORD: { "class": "opaque", "pii": ["/0".repeat(100)] } });
+    let start = std::time::Instant::now();
+
+    redacted(schema, value);
+
+    assert!(start.elapsed().as_secs() < 10);
+}
+
+#[test]
+fn a_class_of_the_names_or_of_an_embedded_text_counts_for_the_whole_field() {
+    let schema = object(json!({
+        "names": { "type": "object", "propertyNames": field("pii") },
+        "harmless_names": { "type": "object", "propertyNames": { "type": "string" } },
+        "text": {
+            "type": "string",
+            "contentMediaType": "application/json",
+            "contentSchema": object(json!({ "user": object(json!({ "email": field("pii") })) }))
+        },
+        "not": { "not": field("secret") }
+    }));
+
+    assert_eq!(
+        redacted(
+            schema,
+            json!({ "names": { "maria": 1 }, "harmless_names": { "a": 1 }, "text": "{}", "not": 1 })
+        ),
+        json!({ "names": null, "harmless_names": { "a": 1 }, "text": null, "not": null })
+    );
+    // The type of the names is not a type of the object.
+    let users = json!({
+        "type": "object",
+        "propertyNames": { "type": "string" },
+        "additionalProperties": object(json!({ "email": field("pii") }))
+    });
+    assert_eq!(redacted(users, json!("maria")), Value::Null);
+}
+
+#[test]
+fn a_ref_in_an_embedded_document_stays_in_it() {
+    let order = |name: Value| {
+        json!({
+            "$id": "http://example.com/order",
+            "$defs": { "Name": name },
+            "properties": { "name": { "$ref": "#/$defs/Name" } }
+        })
+    };
+    let schema = |order: Value| {
+        json!({
+            "$id": "http://example.com/root",
+            "$defs": { "Name": field("public"), "Order": order },
+            "properties": { "name": { "$ref": "#/$defs/Name" }, "order": { "$ref": "#/$defs/Order" } }
+        })
+    };
+    let value = json!({ "name": "public", "order": { "name": "maria" } });
+
+    assert_eq!(
+        redacted(schema(order(field("pii"))), value.clone()),
+        json!({ "name": "public", "order": { "name": null } })
+    );
+    // It does not lead to the definition of the outer document.
+    let mut without_target = order(Value::Null);
+    without_target["$defs"] = json!({});
+    assert_eq!(
+        redacted(schema(without_target), value),
+        json!({ "name": "public", "order": { "name": null } })
+    );
+}
+
+/// `\w` matches only ASCII letters in a JSON Schema, but all letters in Rust.
+#[test]
+fn a_pattern_that_rust_reads_differently_does_not_lose_a_class() {
+    for (pattern, name) in [
+        ("^\\w+$", "\u{41c}\u{430}\u{440}\u{438}\u{44f}"),
+        ("^\\d+$", "\u{661}\u{662}"),
+        ("^[a&&b]+$", "ab"),
+    ] {
+        let others = json!({
+            "patternProperties": { pattern: { "type": "string" } },
+            "additionalProperties": field("pii")
+        });
+        assert_eq!(
+            redacted(others, json!({ name: "x" })),
+            json!({ name: null })
+        );
+    }
+    let schema = json!({ "patternProperties": { "^\\W+$": field("pii") } });
+    assert_eq!(
+        redacted(
+            schema.clone(),
+            json!({ "\u{41c}\u{430}\u{440}\u{438}\u{44f}": "x" })
+        ),
+        json!({ "\u{41c}\u{430}\u{440}\u{438}\u{44f}": null })
+    );
+    assert_eq!(
+        redacted(schema, json!({ "abc": "x" })),
+        json!({ "abc": "x" })
+    );
+}
+
+#[test]
+fn a_part_that_the_schema_forbids_is_hidden() {
+    let schema = object(json!({
+        "prefix": { "prefixItems": [{ "type": "string" }], "items": false },
+        "tuple": { "items": [{ "type": "string" }], "additionalItems": false },
+        "unevaluated": { "prefixItems": [{ "type": "string" }], "unevaluatedItems": false },
+        "password": false,
+        "either": { "anyOf": [
+            { "prefixItems": [{ "type": "string" }], "items": false },
+            { "prefixItems": [{ "type": "string" }, { "type": "string" }], "items": false }
+        ] }
+    }));
+
+    assert_eq!(
+        redacted(
+            schema,
+            json!({
+                "prefix": ["a", "maria"], "tuple": ["a", "maria"], "unevaluated": ["a", "maria"],
+                "password": "p", "either": ["a", "b", "maria"]
+            })
+        ),
+        json!({
+            "prefix": ["a", null], "tuple": ["a", null], "unevaluated": ["a", null],
+            "password": null, "either": ["a", "b", null]
+        })
+    );
+}
+
+#[test]
+fn an_opaque_path_with_an_index_hides_a_single_object() {
+    let schema = json!({ KEYWORD: { "class": "opaque", "pii": ["/users/0/email"] } });
+
+    assert_eq!(
+        redacted(schema.clone(), json!({ "users": { "email": "maria" } })),
+        json!({ "users": null })
+    );
+    assert_eq!(
+        redacted(schema, json!({ "users": {} })),
+        json!({ "users": {} })
+    );
+}
+
+#[test]
+fn a_malformed_or_differently_written_keyword_hides_the_field() {
+    for (broken, issue) in [
+        (
+            json!({ "$ref": ["#/x"] }),
+            IssueKind::UnresolvedRef("[\"#/x\"]".to_owned()),
+        ),
+        (
+            json!({ "allOf": field("pii") }),
+            IssueKind::MalformedKeyword("allOf".to_owned()),
+        ),
+        (
+            json!({ "X-CF-Class": "pii" }),
+            IssueKind::UnknownKeyword("X-CF-Class".to_owned()),
+        ),
+        (
+            json!({ "x_cf_class": "pii" }),
+            IssueKind::UnknownKeyword("x_cf_class".to_owned()),
+        ),
+    ] {
+        let schema = object(json!({ "a": broken }));
+        assert_eq!(
+            redacted(schema.clone(), json!({ "a": "x" })),
+            json!({ "a": null })
+        );
+        assert_eq!(issues(schema), [("/a".to_owned(), issue)]);
+    }
+}
+
+#[test]
+fn lint_finds_a_real_value_in_a_default() {
+    let with_default = |mut schema: Value, default: Value| {
+        schema["default"] = default;
+        into_pairs(lint_schema(&object(json!({ "a": schema }))))
+    };
+    let year = json!({ "type": "integer", KEYWORD: "pii" });
+    let user = object(json!({ "email": field("pii"), "role": field("public") }));
+    let found = [("/properties/a".to_owned(), IssueKind::DefaultWithValue)];
+
+    assert_eq!(with_default(field("pii"), json!("maria")), found);
+    assert_eq!(with_default(year.clone(), json!(1990)), found);
+    assert_eq!(
+        with_default(user.clone(), json!({ "email": "maria" })),
+        found
+    );
+    for harmless in [
+        json!(null),
+        json!(0),
+        json!(""),
+        json!("[REDACTED]"),
+        json!([]),
+    ] {
+        assert_eq!(with_default(year.clone(), harmless), []);
+    }
+    assert_eq!(
+        with_default(user, json!({ "email": "", "role": "admin" })),
+        []
+    );
+    // It also looks into a schema for the content of a text.
+    let text = json!({ "contentSchema": { "x-cf-pii": true } });
+    assert_eq!(lint_schema(&text).len(), 1);
+}

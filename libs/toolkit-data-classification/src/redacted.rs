@@ -22,10 +22,10 @@ use crate::{DataClass, REDACTED, SchemaClassification};
 ///
 /// #[derive(serde::Serialize, schemars::JsonSchema)]
 /// struct User {
-///     id: u32,
 ///     email: Exposed<PiiString>,
+///     id: u32,
 /// }
-/// let user = User { id: 1, email: "maria@example.com".into() };
+/// let user = User { email: "maria@example.com".into(), id: 1 };
 ///
 /// // For a log
 /// assert_eq!(Redacted::new(&user).to_string(), r#"{"email":"[REDACTED]","id":1}"#);
@@ -40,6 +40,9 @@ use crate::{DataClass, REDACTED, SchemaClassification};
 /// `#[schemars(skip)]`, is hidden too, because nobody could classify it. This is
 /// not possible if the schema allows any other property, for example because the
 /// struct also has a flattened map.
+///
+/// `schemars` keeps the value type of only one flattened map. Do not flatten two of
+/// them if one has personal values: they can be visible.
 ///
 /// Prefer [`SecretString`](crate::SecretString) and
 /// [`PiiString`](crate::PiiString) for the fields: this wrapper protects only
