@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::infra::plugin::read_credential;
+use crate::infra::plugin::waiting::{Backend, waiting_on};
 use crate::infra::ttl_cache::TtlCache;
 use toolkit_auth::oauth2::types::SecretString;
 use toolkit_auth::oauth2::{
@@ -367,7 +368,11 @@ impl AuthPlugin for OAuth2ClientCredAuthPlugin {
             ..OAuthClientConfig::new(config.endpoint, client_id_str, credentials)
         };
 
-        let fetched = fetch_token(oauth_config).await.map_err(token_error)?;
+        // The HTTP client's timeout covers one attempt up to the response
+        // head, not its retries or the body; the request deadline covers all.
+        let fetched = waiting_on(Backend::IdentityProvider, fetch_token(oauth_config))
+            .await
+            .map_err(token_error)?;
 
         // A token the upstream cannot use is never cached or sent: one
         // already expired, or one a header cannot carry.

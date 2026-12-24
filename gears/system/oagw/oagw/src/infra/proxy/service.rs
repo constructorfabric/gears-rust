@@ -43,7 +43,9 @@ use crate::domain::services::management::forbid_http_endpoints;
 use crate::domain::services::{
     ControlPlaneService, DataPlaneService, EndpointSelector, ProxyGrant, SelectedEndpoint,
 };
-use crate::infra::plugin::{AuthPluginRegistry, GuardPluginRegistry, TransformPluginRegistry};
+use crate::infra::plugin::{
+    AuthPluginRegistry, GuardPluginRegistry, TransformPluginRegistry, waiting,
+};
 
 use super::engine::{
     ProxyEngine, TargetError, into_body_stream, is_connect_failure, map_proxy_error,
@@ -1259,6 +1261,12 @@ impl DataPlaneServiceImpl {
         // owner-chain and type guards run after the guard plugins (5b'), so a
         // guard rejection does not load it either. `config` mode keeps its
         // order.
+        //
+        // The request timeout starts here, in both modes: it covers the auth
+        // plugin or the `request_ref` CredStore read, the guards, selection
+        // (a first selection resolves the endpoints), target resolution and
+        // the exchange together.
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
         let mut early_rate_limit = None;
         let mut signer = None;
         if request_ref.is_some() {
@@ -1282,6 +1290,7 @@ impl DataPlaneServiceImpl {
                 auth,
                 &mut outbound_headers,
                 ctx,
+                deadline,
                 &instance_uri,
             )
             .await;
@@ -1320,15 +1329,12 @@ impl DataPlaneServiceImpl {
 
         // 5b'. `request_ref` CredStore read and owner-chain and type guards
         //      (ADR-0022), after the guard plugins, which need no secret.
-        //      The admission (step 5), the key and the deadline exist together
-        //      or not at all: one `RequestRefState`.
+        //      The admission (step 5) and the key exist together or not at
+        //      all: one `RequestRefState`.
         let request_ref_state = if let Some((plan, rate_limit)) =
             request_ref.as_ref().zip(early_rate_limit)
         {
             let auth_start = std::time::Instant::now();
-            // The request timeout starts at the CredStore read, which shares
-            // it with selection and the exchange.
-            let deadline = tokio::time::Instant::now() + self.request_timeout;
             let scope = secret_ref::ResolveScope {
                 tenant_chain: &tenant_chain,
                 auth_owner_tenant_id,
@@ -1358,11 +1364,7 @@ impl DataPlaneServiceImpl {
             // the auth header now; the key goes in after the final header
             // setup (step 6b).
             secret.strip(&mut outbound_headers);
-            Some(RequestRefState {
-                rate_limit,
-                secret,
-                deadline,
-            })
+            Some(RequestRefState { rate_limit, secret })
         } else {
             None
         };
@@ -1417,13 +1419,6 @@ impl DataPlaneServiceImpl {
         }
 
         // 6. Endpoint selection (two-tier: target-host header or round-robin).
-        // The request timeout covers selection (a first selection resolves
-        // the endpoints), target resolution and the exchange together, and in
-        // `request_ref` mode the CredStore read before them.
-        let deadline = request_ref_state.as_ref().map_or_else(
-            || tokio::time::Instant::now() + self.request_timeout,
-            |state| state.deadline,
-        );
         let selected = tokio::time::timeout_at(
             deadline,
             self.select_endpoint(&upstream, &req_headers, &instance_uri),
@@ -2215,6 +2210,7 @@ async fn execute_auth_plugin(
     auth: &crate::domain::model::AuthConfig,
     outbound_headers: &mut HeaderMap,
     ctx: &SecurityContext,
+    deadline: tokio::time::Instant,
     instance_uri: &str,
 ) -> Result<Arc<dyn AuthPlugin>, DomainError> {
     tracing::debug!(plugin = %auth.plugin_type, "executing auth plugin");
@@ -2226,13 +2222,53 @@ async fn execute_auth_plugin(
         }
     })?;
     let mut auth_ctx = AuthContext::new(auth.config.clone().unwrap_or_default(), ctx.clone());
-    plugin
-        .authenticate(&mut auth_ctx)
+    let scope = AuthScope::new(upstream, auth, ctx);
+    waiting::track(deadline, plugin.authenticate(&mut auth_ctx))
         .await
+        .map_err(|backend| auth_timeout_error(backend, instance_uri, scope))?
         .and_then(|()| set_auth_headers(outbound_headers, auth_ctx.set_headers))
-        .map_err(|e| auth_plugin_error(e, instance_uri, AuthScope::new(upstream, auth, ctx)))?;
+        .map_err(|e| auth_plugin_error(e, instance_uri, scope))?;
     tracing::debug!(plugin = %auth.plugin_type, "auth plugin succeeded");
     Ok(plugin)
+}
+
+/// The error for an `authenticate` cut off at the request deadline, by the
+/// backend it waited on: an outage of the credential store or of the
+/// identity provider, else a plain request timeout. Nothing was sent.
+fn auth_timeout_error(
+    backend: Option<waiting::Backend>,
+    instance_uri: &str,
+    scope: AuthScope<'_>,
+) -> DomainError {
+    let outage = match backend {
+        Some(waiting::Backend::CredentialStore { key }) => {
+            PluginError::CredentialStoreUnavailable {
+                detail: format!(
+                    "credential store unavailable for auth.config.{key}: \
+                     no answer within the request timeout"
+                ),
+                retry_after: None,
+            }
+        }
+        Some(waiting::Backend::IdentityProvider) => {
+            PluginError::IdpUnavailable("no answer within the request timeout".into())
+        }
+        None => {
+            tracing::warn!(
+                caller_tenant_id = %scope.caller_tenant_id,
+                upstream_id = %scope.upstream_id,
+                upstream_alias = scope.upstream_alias,
+                plugin = scope.plugin_type,
+                "auth plugin did not finish within the request timeout"
+            );
+            return DomainError::RequestTimeout {
+                detail: "the auth plugin did not finish within the request timeout".into(),
+                instance: instance_uri.to_owned(),
+                dispatch: Dispatch::NotSent,
+            };
+        }
+    };
+    auth_plugin_error(outage, instance_uri, scope)
 }
 
 /// Set the headers an auth plugin asked for, each replacing any line of the
@@ -2566,8 +2602,6 @@ struct RequestRefState {
     rate_limit: Option<(RateLimitOutcome, bool)>,
     /// The resolved key, checked at step 5f and injected at step 6b.
     secret: secret_ref::InjectedSecret,
-    /// The request deadline, started at the CredStore read.
-    deadline: tokio::time::Instant,
 }
 
 /// Check rate limits for both upstream and route, returning the tightest outcome.
@@ -4873,6 +4907,7 @@ pub(crate) mod tests {
             &auth,
             &mut headers,
             &test_ctx(),
+            far_deadline(),
             "/i",
         )
         .await
@@ -4884,6 +4919,11 @@ pub(crate) mod tests {
         let auth_lines: Vec<_> = headers.get_all("authorization").iter().collect();
         assert_eq!(auth_lines, ["Bearer sk-1"]);
         assert!(auth_lines[0].is_sensitive());
+    }
+
+    /// A request deadline the test does not reach.
+    fn far_deadline() -> tokio::time::Instant {
+        tokio::time::Instant::now() + REQUEST_TIMEOUT
     }
 
     /// A scope for calling `auth_plugin_error` directly.
@@ -5035,6 +5075,7 @@ pub(crate) mod tests {
             &auth,
             &mut headers,
             &test_ctx(),
+            far_deadline(),
             "/i",
         )
         .await
@@ -5172,6 +5213,7 @@ pub(crate) mod tests {
             &auth,
             &mut HeaderMap::new(),
             &ctx,
+            far_deadline(),
             "/i",
         )
         .await
