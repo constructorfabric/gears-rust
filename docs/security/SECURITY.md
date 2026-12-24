@@ -19,6 +19,7 @@ Gears take a **defense-in-depth** approach to security and provide application-l
     - [GTS-Based Attribute Access Control (ABAC)](#gts-based-attribute-access-control-abac)
   - [4. Credentials Storage Architecture](#4-credentials-storage-architecture)
     - [Secret Material Handling](#secret-material-handling)
+    - [Secrets and Personal Data in Gear Code](#secrets-and-personal-data-in-gear-code)
     - [Scoping Model](#scoping-model)
     - [Plugin Isolation](#plugin-isolation)
     - [Planned Encryption at Rest](#planned-encryption-at-rest)
@@ -272,6 +273,23 @@ The SDK enforces secure handling of secret material at the type level:
 | **Serialization safety** | `SecretValue` does not implement `Serialize`/`Deserialize` — secrets cannot be accidentally persisted or transmitted |
 | **Key validation** | `SecretRef` validates keys as `[a-zA-Z0-9_-]+` (max 255 chars, no colons) — prevents injection via key names |
 | **Anti-enumeration** | Failed lookups return `Ok(None)`, not a distinct "forbidden" error — prevents existence probing |
+
+### Secrets and Personal Data in Gear Code
+
+> Source: [`libs/toolkit-data-classification/`](../../libs/toolkit-data-classification/) · [Developer guide](../toolkit_unified_system/17_data_classification.md)
+
+`SecretValue` protects a secret from the credential store. For other secrets, and for personal data, gears use the types of `toolkit-data-classification`:
+
+| Data | Text | Other types |
+|---|---|---|
+| Secret, such as a password or a token | `SecretString` | `Secret<T>` |
+| Personal data, such as an email address or a name | `PiiString` | `Pii<T>` |
+
+- **Hidden by default** — `Debug` and `Serialize` write `[REDACTED]`, and there is no `Display`. A log, an error, or an API answer cannot contain the value by accident.
+- **Shown only on purpose** — code reads the value with `.expose()`. A field that must be serialized with its value has the type `Exposed<..>`, so a reviewer can search for it.
+- **Classified in the schema** — the JSON Schema of the field has the keyword `x-cf-data-classification`, also in GTS types. A gear such as Audit can use it to hide personal data from a reader without the permission.
+
+The types protect only the fields that use them. No lint finds a password or an email address in a plain `String` yet, so this is a part of the code review (`RUST-SEC-003` in [`docs/toolkit-pr-review/`](../toolkit-pr-review/README.md)). Existing gears still use `secrecy::SecretString` and `toolkit_utils::SecretString` for secrets, and plain types for personal data.
 
 ### Scoping Model
 
@@ -792,7 +810,7 @@ The following areas have been identified for future hardening:
 
 5. **Security-focused architecture lints** — extend the `DE07xx` series with additional rules:
    - Detecting hardcoded secrets or API keys
-   - Enforcing `SecretString` / `SecretValue` usage for sensitive fields
+   - Enforcing `SecretString` / `SecretValue` for secrets and `PiiString` / `Pii<T>` for personal data
    - Flagging raw SQL string construction
    - Validating `SecurityContext` propagation in gear handlers
    - Detecting a discarded PDP-derived `AccessScope` or an unjustified production `AccessScope::allow_all()`
