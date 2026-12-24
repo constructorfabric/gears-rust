@@ -445,7 +445,7 @@ After a sync the system **MUST** check that nothing is missing, read missing par
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-fr-removed-items`
 
-An item that was deleted in GitLab, or that the token can no longer see, **MUST** be removed from the mirror no later than the next full listing. The time between two full listings of a project **MUST** be configurable, with a default of 24 hours. A list that was not read to its end **MUST NOT** remove anything. Everything that belongs to a removed item, such as its comments, **MUST** go with it.
+An item that was deleted in GitLab, or that the token can no longer see, **MUST** be removed from the mirror no later than the next full listing. The time between two full listings of a project **MUST** be configurable, with a default of 24 hours. A list that was not read to its end **MUST NOT** remove anything. An item that still exists in GitLab **MUST NOT** be removed because the list changed while it was read. Everything that belongs to a removed item, such as its comments, **MUST** go with it.
 
 The same holds for a whole project. When a sync finds that GitLab no longer shows a mirrored project, because it was deleted or the token lost access to it, the system **MUST**:
 
@@ -583,6 +583,7 @@ Confidential issues and internal notes **MUST NOT** be mirrored unless the conne
 - With the switch off, they **MUST NOT** be stored in any form, raw responses included.
 - A sync that is running while the switch is turned off **MUST NOT** store confidential data after that moment.
 - When an issue becomes confidential, or the switch is turned off, data that was mirrored before **MUST** be removed, raw responses included. This **MUST** happen in the next sync when the token can see the issue, and no later than the next full listing (`cpt-cf-gitlab-mirror-fr-removed-items`) when it cannot.
+- After the switch is turned on, the next sync of a project **MUST** bring in the confidential issues and internal notes that the token can see, also those that did not change since the last sync.
 - With the switch on, the items **MUST** keep GitLab's `confidential` and `internal` marks in every answer.
 - Confidential data **MUST NOT** reach another tenant in any case.
 
