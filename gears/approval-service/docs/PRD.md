@@ -177,7 +177,7 @@ The service **MUST NOT** perform, orchestrate, or wait for the protected operati
 ### 4.1 In Scope
 
 - **p1**: opportunity registration with mandatory default action, mandatory standing approval setting, context attributes, and decision authority; resource projections; subjects; layered firewall-style rules; separate check and approve permissions; live approval policies with minimum approvals, mandatory approvers, and narrowed approver lists; decisions with mandatory reason and separation of duties; approval requests raised by verification, bound to context fingerprints; request reconciliation; synchronous explainable verification and batch verification; correlation ID and decision reasons in verdicts; approval leases; SDK with bounded cache; tenant hierarchy; administrator browsing and approver inbox; bulk decisions; audit trail; durable change and request events; refusal and denial reasons; self-managed tenant barriers.
-- **p2**: auto-approval rules; conditional policies; staged policies; group approvers; policy snapshot per request; subject-type selectors on rules; request escalation; decisions on behalf of an approver; subject group decisions; decision expiry; access review report; governance versions with drafts, comparison, and rollback; approver exclusions.
+- **p2**: auto-approval rules; conditional policies; staged policies; group approvers; policy snapshot per request; subject-type selectors on rules; request escalation; decisions on behalf of an approver; subject group decisions; decision expiry; access review report; governance versions with drafts, comparison, and rollback; approver exclusions; revoking all decisions of an approver.
 - **p3**: periodic recertification campaigns; delegable (overridable) ancestor rules; second-administrator review of governance changes; trial mode and previews of governance changes.
 
 ### 4.2 Out of Scope
@@ -255,6 +255,8 @@ The system **MUST** accept context attributes on a verification call and **MUST*
 
 The system **MUST** bind every request, and every approve decision recorded against it, to the request's context fingerprint; deny decisions and standing approvals are unbound. A request or bound decision whose fingerprint differs from the call's **MUST** be inapplicable, and the verdict follows normal precedence (`cpt-cf-approval-service-fr-verdict-resolution`); if approval is still required and unsatisfied, the outcome is `approval_required` with reason `context_changed`. With the register option, the mismatched request **MUST** close with `context_changed`, and a new one opens only if approval is still required and unsatisfied.
 
+An approve decision bound to a request **MUST** keep applying after that request closes: it applies to every later verification of the same opportunity, projection, and subject whose context fingerprint equals the request's, until it is superseded, revoked, or expired. When the context returns to an earlier fingerprint, the approve decisions bound to that fingerprint apply again. An approval is therefore reusable, not single-use: a gear that needs a separate approval for each execution of an operation **MUST** send a value unique to that execution in the projection version or in a context attribute.
+
 - **Rationale**: Approvers need the facts of a request, such as an order amount, and conditions need values to evaluate, without the service mirroring gear data.
 - **Actors**: `cpt-cf-approval-service-actor-integrated-gear`, `cpt-cf-approval-service-actor-approver`
 
@@ -328,7 +330,7 @@ The system **MUST** let administrators evaluate a draft rule or policy against s
 
 - [ ] `p2` - **ID**: `cpt-cf-approval-service-fr-group-approvers`
 
-The system **MUST** let approver lists and mandatory approvers of a policy name groups from the Group Source. A mandatory group **MUST** be satisfied by an approval from any one of its members.
+The system **MUST** let approver lists and mandatory approvers of a policy name groups from the Group Source. A mandatory group **MUST** be satisfied by an approval from any one of its members. Group membership **MUST** be evaluated at verification time.
 
 - **Rationale**: Code owners, finance teams, and security teams change membership often; policies reference the team, not its members.
 - **Actors**: `cpt-cf-approval-service-actor-admin`, `cpt-cf-approval-service-actor-group-source`
@@ -359,11 +361,15 @@ The system **MUST** let administrators create, change, enable, disable, and dele
 
 Conditions **MUST** be expressions in a sandboxed expression language (see DESIGN) over the opportunity, subject, projection, and context attributes. A condition that fails to evaluate **MUST** be treated as not matching.
 
-Auto-approval **MUST** apply only where approval is required and **MUST NOT** override a `deny` rule or a deny decision. A matching auto-approval rule is an authorized exception that satisfies only policies whose scope tenant is the rule's scope tenant or one of its descendants; a policy of an ancestor of the rule's scope tenant **MUST** still be satisfied by its own approvals or by an auto-approval rule of its own tenant or above. A policy **MUST** be able to forbid auto-approval entirely (human approval only). An ancestor **MUST** be able to disable auto-approval for its descendants.
+Auto-approval **MUST** apply only where approval is required and **MUST NOT** override a `deny` rule or a deny decision. A matching auto-approval rule is an authorized exception that satisfies only policies whose scope tenant is the rule's scope tenant or one of its descendants; a policy of an ancestor of the rule's scope tenant **MUST** still be satisfied by its own approvals or by an auto-approval rule of its own tenant or above.
+
+The same limit applies to the requirement itself. When `require_approval` was selected by a runtime rule of an ancestor of the auto-approval rule's scope tenant, the auto-approval rule **MUST NOT** apply unless that runtime rule allows auto-approval by descendants; a runtime rule does not allow it by default, and its administrators **MUST** be able to allow it. A requirement selected from a configuration file rule or a gear default places no such limit. For an owner-only opportunity, an auto-approval rule **MUST** apply only when its scope tenant is the resource tenant or one of its ancestors. An auto-approval rule that does not apply is ignored for the whole verdict.
+
+A policy **MUST** be able to forbid auto-approval entirely (human approval only). An ancestor **MUST** be able to disable auto-approval for its descendants.
 
 An auto-approved verdict **MUST** name the auto-approval rule. When the verification call has the register option, the system **MUST** record the automatic approval in audit.
 
-- **Rationale**: Manual approval of every request does not scale. Administrators build automatic policies such as "approve purchase orders below 1,000" or "approve read access to non-production repositories" while staying auditable and within ancestor limits.
+- **Rationale**: Manual approval of every request does not scale. Administrators build automatic policies such as "approve purchase orders below 1,000" or "approve read access to non-production repositories" while staying auditable and within ancestor limits. A requirement that an ancestor set explicitly at runtime is not undone by a descendant's automation unless the ancestor allows it, and automation never replaces the owner of an owner-only resource.
 - **Actors**: `cpt-cf-approval-service-actor-admin`
 - **Covers**: `cpt-cf-approval-service-upreq-auto-approval`, `cpt-cf-approval-service-upreq-threshold-evaluation`
 
@@ -395,7 +401,7 @@ The system **MUST** let a policy define ordered stages, each with its own minimu
 
 When a verification call with the register option results in approval being required, the system **MUST** register the projection and open an approval request for (opportunity, projection, subject), recording the requester, the context attributes, and an optional justification supplied by the caller. At most one open request **MUST** exist per (opportunity, projection, subject); repeated calls **MUST** return the existing request and publish no second request-opened event, so this key is the request's idempotency key.
 
-A request **MUST** close when its verdict is no longer `pending`, when the requester, the gear that opened it, or an administrator withdraws it, or when its projection is deregistered. The verdict of a request **MUST** be evaluated with its own subject, projection, and stored context attributes. Closed requests **MUST NOT** appear in approver inboxes. The requester and the gear that opened a request **MUST** be able to read it and its current outcome by request ID.
+A request **MUST** close when its verdict is no longer `pending`, when the requester, the gear that opened it, or an administrator withdraws it, or when its projection is deregistered. Withdrawing a request **MUST** revoke the approve decisions bound to it, so that a withdrawn request cannot later be answered `approved` by them. The verdict of a request **MUST** be evaluated with its own subject, projection, and stored context attributes. Closed requests **MUST NOT** appear in approver inboxes. The requester and the gear that opened a request **MUST** be able to read it and its current outcome by request ID.
 
 - **Rationale**: Asking for approval is a regular verdict call, so end users can request access through any gear without a separate flow. A gear that waits on request events, such as a Task Engine worker that receives only the event header, reads the outcome by ID; a gear closes the requests of a superseded version, such as an amended order.
 - **Actors**: `cpt-cf-approval-service-actor-requester`, `cpt-cf-approval-service-actor-integrated-gear`
@@ -405,7 +411,7 @@ A request **MUST** close when its verdict is no longer `pending`, when the reque
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-request-reconciliation`
 
-After every committed change that can alter verdicts (decision, rule, policy, auto-approval rule, opportunity update, projection deregistration), the system **MUST** close each affected open request whose verdict is no longer `pending`, with the outcome, cause, audit record, and request event.
+After every committed change that can alter verdicts (decision, rule, policy, auto-approval rule, opportunity update, projection deregistration, tenant move, change of a tenant's managed or self-managed mode), the system **MUST** close each affected open request whose verdict is no longer `pending`, with the outcome, cause, audit record, and request event.
 
 - The request of a decision's own (opportunity, projection, subject) **MUST** be re-evaluated in the decision's transaction; other affected requests after commit, within `cpt-cf-approval-service-nfr-reconciliation-delay`.
 - Reconciliation **MUST** be idempotent and resumable, and close each request at most once.
@@ -428,19 +434,23 @@ The scope tenant of a decision **MUST** follow the opportunity's decision author
 
 Every decision **MUST** record the approver, the scope tenant, the time, and a mandatory reason.
 
+The approve permission **MUST** be checked when a decision is recorded. A recorded decision **MUST** stay valid if its approver later loses the permission, until it is superseded, revoked, or expired. Policy approver lists are evaluated at verification time, so an approver removed from a list stops counting toward that policy.
+
 Decisions **MUST** follow this lifecycle:
 
 | From | To | Trigger |
 |------|----|---------|
 | — | `active` | An approver records `approve` or `deny`. |
 | `active` | `superseded` | The same approver records a new decision for the same (opportunity, projection, subject, scope tenant); the new decision becomes `active`. |
-| `active` | `revoked` | The author withdraws it, or a holder of the administer permission revokes it, with a reason. |
+| `active` | `revoked` | The author withdraws it, or a holder of the administer permission revokes it, with a reason; or the request it is bound to is withdrawn. |
 | `active` | `expired` | Its expiry time passes (p2). |
 | `active`, `superseded`, `revoked`, `expired` | `archived` | The projection is deregistered. |
 
 Only `active` decisions apply. At most one `active` decision **MUST** exist per approver and (opportunity, projection, subject, scope tenant). An approver **MUST** only supersede their own decision; another approver's deny **MUST** be revoked before it stops applying. Between approvers, any applicable active deny wins over any number of approvals. Every transition **MUST** trigger reconciliation of affected open requests (`cpt-cf-approval-service-fr-request-reconciliation`); a later verification with the register option opens a new request.
 
 The system **MUST** reject a decision whose approver is the subject or the requester.
+
+When a mandatory approver of an applicable policy is the subject or the requester, that policy cannot be satisfied for the request. The request **MUST** stay open; the `pending` verdict and the approver inbox **MUST** mark the unmet requirement as blocked by separation of duties, and administrators **MUST** be able to list the open requests blocked this way (`cpt-cf-approval-service-fr-administration`).
 
 - **Rationale**: Who may approve is an authorization question, answered by the PDP per opportunity, so business approvers need no special role in this service. Owner-only authority lets a resource owner, such as the tenant that owns a shared model, keep approval of inherited resources to itself.
 - **Actors**: `cpt-cf-approval-service-actor-approver`, `cpt-cf-approval-service-actor-admin`
@@ -450,7 +460,7 @@ The system **MUST** reject a decision whose approver is the subject or the reque
 
 - [ ] `p2` - **ID**: `cpt-cf-approval-service-fr-approver-exclusions`
 
-An opportunity **MAY** declare context attributes that name people involved in the request, for example a pull request author or a refund preparer. A policy **MUST** be able to exclude the people named in such attributes from approving. The system **MUST** reject a decision by an excluded person with the separation-of-duties reason, in addition to the subject and the requester.
+An opportunity **MAY** declare context attributes that name people involved in the request, for example a pull request author or a refund preparer. A policy **MUST** be able to exclude the people named in such attributes from approving. The system **MUST** reject a decision by an excluded person with the separation-of-duties reason, in addition to the subject and the requester. A standing approval of a person whom the context of a verification call excludes **MUST NOT** count toward that call's verdict. An excluded mandatory approver blocks the policy as the subject or the requester does (`cpt-cf-approval-service-fr-submit-decision`).
 
 - **Rationale**: Four-eyes control requires that the person who prepared or authored the work never approves it, even when that person is not the requester.
 - **Actors**: `cpt-cf-approval-service-actor-admin`, `cpt-cf-approval-service-actor-approver`
@@ -491,7 +501,7 @@ Verification **MUST** return one of these outcomes, each with a machine-readable
 | `approved` | `true` | Approval is required and is satisfied by decisions or an auto-approval rule. |
 | `approval_required` | `false` | Approval is required, not satisfied, and no request with the call's context fingerprint is open. |
 | `pending` | `false` | Approval is required, not satisfied, and a request with the call's context fingerprint is open. |
-| `denied` | `false` | A `deny` rule or an applicable deny decision. |
+| `denied` | `false` | A `deny` rule, an applicable deny decision, or an approval that no one can grant. |
 | `invalid` | `false` | Unknown opportunity, an unaccepted projection or subject type, or invalid context attributes. |
 | `unavailable` | `false` | The verdict cannot be established reliably (fail closed). |
 
@@ -532,6 +542,7 @@ Every verdict that does not let the operation proceed **MUST** carry a reason ca
 | `no_permission` | The caller lacks the permission for the call, for example the check or request permission |
 | `blocked_by_rule` | A `deny` rule applies; the verdict names the rule |
 | `denied_by_approver` | An applicable deny decision exists; the verdict carries the approver's reason |
+| `no_eligible_approver` | Approval is required and no one can grant it, for example an owner-only opportunity whose resource tenant is outside the subject's path |
 | `approval_missing` | Approval is required and not yet satisfied; the verdict names the unmet requirements |
 | `invalid_facts` | Unknown opportunity, unaccepted type, or invalid or missing context attributes |
 | `unavailable` | The verdict cannot be established reliably |
@@ -566,9 +577,10 @@ The system **MUST** resolve a verdict as follows:
 3. **Action**: `deny` returns `denied`; `not_required` returns `not_required`.
 4. For `require_approval`, using the applicable decisions (those on the subject itself and those on any tenant subject on the subject tenant's path to the top tenant):
    1. Any applicable active deny decision returns `denied`.
-   2. An approve decision bound to a request counts only with that request's context fingerprint; a standing approval counts only if the opportunity allows standing approvals.
-   3. When policies apply: `approved` when every applicable policy is satisfied, by applicable approve decisions or by an auto-approval rule allowed to satisfy it (§5.2). When no policy applies: `approved` when an applicable active approve decision or a matching auto-approval rule exists.
-   4. Otherwise `pending` when an open request has the call's fingerprint, else `approval_required` (reason `context_changed` if the open request has another fingerprint).
+   2. When no one can grant the approval, the outcome is `denied` with reason `no_eligible_approver`, and no request opens. This is the case for an owner-only opportunity whose resource tenant is not the subject tenant or one of its ancestors up to the top tenant.
+   3. An approve decision bound to a request counts only with that request's context fingerprint; a standing approval counts only if the opportunity allows standing approvals and its approver is not excluded for the call (`cpt-cf-approval-service-fr-approver-exclusions`).
+   4. An auto-approval rule counts only where it applies (`cpt-cf-approval-service-fr-auto-approval`). When policies apply: `approved` when every applicable policy is satisfied, by applicable approve decisions or by an auto-approval rule allowed to satisfy it. When no policy applies: `approved` when an applicable active approve decision or an applying auto-approval rule exists.
+   5. Otherwise `pending` when an open request has the call's fingerprint, else `approval_required` (reason `context_changed` if the open request has another fingerprint).
 
 A context mismatch **MUST NOT** change this order. An approval recorded at the subject tenant **MUST** be able to satisfy a `require_approval` rule set by an ancestor. Decisions and auto-approval **MUST NOT** override a `deny` rule.
 
@@ -594,7 +606,7 @@ For a subject at or below a self-managed tenant, that tenant is the top tenant o
 
 Configuration file rules and policies **MUST** apply to every tenant, including self-managed ones. Configuration file rules and gear defaults are layers of the top tenant (`cpt-cf-approval-service-fr-rule-layers`), so a runtime rule of the self-managed tenant takes precedence over them exactly as a root runtime rule does at the root. Configuration file policies **MUST** be satisfied whenever approval is required.
 
-For an owner-only opportunity whose resource tenant is above the barrier, an approve decision cannot be recorded (`cpt-cf-approval-service-fr-submit-decision`). Administrators and approvers of an ancestor **MUST NOT** see or decide the requests of a tenant behind a barrier. A change of a tenant's managed or self-managed mode **MUST** take effect from the next verification.
+For an owner-only opportunity whose resource tenant is above the barrier, an approve decision cannot be recorded (`cpt-cf-approval-service-fr-submit-decision`), and verification returns `denied` with reason `no_eligible_approver`. Administrators and approvers of an ancestor **MUST NOT** see or decide the requests of a tenant behind a barrier. A change of a tenant's managed or self-managed mode **MUST** take effect from the next verification and **MUST** trigger request reconciliation (`cpt-cf-approval-service-fr-request-reconciliation`).
 
 - **Rationale**: A self-managed tenant operates independently of its parent and governs like a root; only platform-wide configuration applies everywhere. Ending the walk at the barrier keeps a verdict defined for every subject: without it, a gear default of `deny` could never be changed for a self-managed tenant.
 - **Actors**: `cpt-cf-approval-service-actor-platform-vendor`, `cpt-cf-approval-service-actor-admin`
@@ -605,7 +617,7 @@ For an owner-only opportunity whose resource tenant is above the barrier, an app
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-administration`
 
-The system **MUST** let authorized administrators list, within the tenants they manage: opportunities; projections by projection type and resource tenant; open requests by opportunity, projection, and subject; decisions; rules of all layers; policies; and auto-approval rules. The system **MUST** let an administrator see why a given verdict would be returned without side effects.
+The system **MUST** let authorized administrators list, within the tenants they manage: opportunities; projections by projection type and resource tenant; open requests by opportunity, projection, and subject, and those blocked by separation of duties; decisions; rules of all layers; policies; and auto-approval rules. The system **MUST** let an administrator see why a given verdict would be returned without side effects.
 
 The system **MUST** give each approver a list of the open requests they hold the approve permission for, with context attributes, justification, and unmet policy requirements.
 
@@ -642,7 +654,7 @@ The system **MUST** record every registration, rule, policy, and auto-approval c
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-event-notifications`
 
-The system **MUST** publish an event for every change that can alter a verdict: decision recorded or revoked; rule, policy, or auto-approval change; request opened or closed; projection deregistered. Events **MUST** carry the affected opportunity, projection or pattern, subject when applicable, scope tenant, verdict version, and a deduplication key. Events **MUST** be recorded durably with their change (`cpt-cf-approval-service-nfr-atomicity`) and delivered to the Event Broker at least once after commit; consumers deduplicate by the key.
+The system **MUST** publish an event for every change that can alter a verdict: decision recorded or revoked; rule, policy, or auto-approval change; request opened or closed; projection deregistered; tenant move or change of a tenant's managed or self-managed mode. Events **MUST** carry the affected opportunity, projection or pattern, subject when applicable, scope tenant, verdict version, and a deduplication key. Events **MUST** be recorded durably with their change (`cpt-cf-approval-service-nfr-atomicity`) and delivered to the Event Broker at least once after commit; consumers deduplicate by the key.
 
 The system **MUST** publish request events, of GTS event types, when a request opens, receives a decision, is escalated (p2), and closes, whatever the cause of closing. Each request event **MUST** be published in the subject tenant and, when different, in the requester's tenant, with the opportunity GTS type as event subject type and the request ID as event subject ID, and **MUST** carry the resulting outcome, the closing reason, and the correlation ID. A gear holding the request ID can therefore wait for its approval by event type, subject type, and subject ID, for example with a Task Engine event wait, and read the outcome by request ID.
 
@@ -683,6 +695,15 @@ The system **MUST** let an approver or administrator set an expiry time on a dec
 
 - **Rationale**: Time-limited access is a common governance need and supports access reviews.
 - **Actors**: `cpt-cf-approval-service-actor-admin`, `cpt-cf-approval-service-actor-approver`
+
+#### Revoke All Decisions of an Approver
+
+- [ ] `p2` - **ID**: `cpt-cf-approval-service-fr-revoke-approver-decisions`
+
+The system **MUST** let a holder of the administer permission revoke, in one action with a reason, every active decision of a named approver within the tenants the administrator manages. Each revoked decision **MUST** produce its own audit record and change event and **MUST** trigger request reconciliation (`cpt-cf-approval-service-fr-request-reconciliation`).
+
+- **Rationale**: A decision stays valid after its approver loses the approve permission, so offboarding or a compromised account needs one action that withdraws everything that person approved or denied.
+- **Actors**: `cpt-cf-approval-service-actor-admin`
 
 #### Access Review Report
 
@@ -882,7 +903,7 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 
 **Alternative Flows**:
 - **Revision**: the buyer changes the order; the new revision is a new projection and needs approval again.
-- **Amount changed without a new revision**: the context fingerprint changes; the open request closes with `context_changed`, approvals bound to it stop applying, and a new request opens unless the new amount is auto-approved.
+- **Amount changed without a new revision**: the context fingerprint changes; the open request closes with `context_changed`, approvals bound to it do not apply to the new amount, and a new request opens unless the new amount is auto-approved.
 - **Standing approval attempted**: a finance manager tries to approve without a request; rejected because `po.release` prohibits standing approvals.
 - **Buyer approves own order**: rejected by separation of duties.
 - **Policy tightened during review**: the open request keeps its fixed policies.
@@ -1041,7 +1062,13 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 - [ ] A bulk decision with one failing item records nothing and reports each item's reason.
 - [ ] A revocation takes effect for SDK callers no later than the end of the approval lease.
 - [ ] A verdict lease never exceeds the configured maximum or an applicable policy's maximum; with two mandatory approvers who set 60 seconds and 10 minutes, the lease is 60 seconds.
-- [ ] A changed context fingerprint closes the open request with `context_changed`, and approvals bound to the old fingerprint stop applying.
+- [ ] A changed context fingerprint closes the open request with `context_changed`, and approvals bound to the old fingerprint do not apply to calls with another fingerprint; they apply again only if the context returns to that fingerprint.
+- [ ] An approve decision bound to a closed request still applies to a later verification with the same projection, subject, and context fingerprint.
+- [ ] Withdrawing a request revokes the approve decisions bound to it; a later verification with the same context is not `approved` by them.
+- [ ] An owner-only opportunity whose resource tenant is outside the subject's path, or above a self-managed barrier, returns `denied` with reason `no_eligible_approver` and opens no request.
+- [ ] A request whose policy names the subject or the requester as a mandatory approver stays `pending`, is marked as blocked by separation of duties, and appears in the administrators' list of blocked requests.
+- [ ] A decision stays valid after its approver loses the approve permission; an approver removed from a policy's approver list stops counting toward that policy.
+- [ ] A tenant move or a change of a tenant's managed or self-managed mode reconciles the open requests of the affected tenants.
 - [ ] With a changed context fingerprint, `deny` and `not_required` rules still win; `context_changed` is returned only when approval is still required and unsatisfied.
 - [ ] An approver's new decision supersedes their own previous one; another approver's deny stays until revoked.
 - [ ] Verification sustains 1,000 calls/s from 8 parallel clients with 1,000,000 approval decisions stored, on PostgreSQL and on MariaDB.
@@ -1050,10 +1077,13 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 - [ ] Every verdict that does not let the operation proceed carries a reason category, a reason code, and a message; refusals are logged without context attribute values.
 - [ ] (p2) A rule or policy change saved as a draft does not affect verdicts; a version put into effect applies from the next verification; a rollback restores the earlier behaviour in one action and appears in the history.
 - [ ] (p3) A rule or policy in trial mode never changes a verdict, and its would-be outcome is reported to administrators.
-- [ ] (p2) A person named in an excluding context attribute cannot approve the request.
+- [ ] (p2) A person named in an excluding context attribute cannot approve the request, and that person's standing approval does not count toward it.
+- [ ] (p2) One administrator action revokes every active decision of a named approver, with one audit record and change event per decision.
 - [ ] For a subject behind a self-managed barrier, verdict resolution ends at the self-managed tenant: runtime rules, runtime policies, and decisions of the tenants above it do not apply.
 - [ ] Behind a barrier, a configuration file rule or the gear default decides when the self-managed tenant has no matching runtime rule, and a runtime rule of the self-managed tenant takes precedence over both; configuration file policies still have to be satisfied.
 - [ ] (p2) An auto-approval never overrides a `deny` rule or a deny decision, and never satisfies a policy of an ancestor of its scope tenant.
+- [ ] (p2) An auto-approval rule of a descendant does not satisfy a `require_approval` selected by an ancestor's runtime rule unless that rule allows it, and does satisfy one selected from the configuration file or the gear default.
+- [ ] (p2) For an owner-only opportunity, an auto-approval rule outside the resource tenant and its ancestors does not apply.
 - [ ] (p2) Policy changes do not alter the policies fixed for an open request.
 - [ ] (p2) In a staged policy, an approval counts toward a stage only after the previous stage is satisfied.
 - [ ] (p2) Escalating a request publishes an event naming the escalation recipients and changes neither the verdict nor the request state.
@@ -1094,6 +1124,7 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 - What availability target must verification meet? (Owner: Approval Service owner; Resolve by: before DESIGN approval)
 - What default and maximum approval leases balance load and revocation delay? (Owner: Approval Service owner; Resolve by: before DESIGN approval)
 - What reconciliation bound must request reconciliation meet after a governance change? (Owner: Approval Service owner; Resolve by: before DESIGN approval)
+- Can Tenant Resolver notify this service of tenant moves and of changes of a tenant's managed or self-managed mode, so that open requests are reconciled without waiting for their next verification? (Owner: Tenant Resolver team; Resolve by: before DESIGN approval)
 - Will Model Registry move its model approval state to this service? Its PRD currently keeps approval locally. (Owner: Model Registry team; Resolve by: before p1 implementation)
 - Can the Resource Group gear publish membership change events and accept GTS subject types as resource types? (Owner: Resource Group team; Resolve by: before p2 planning)
 - Will Orders Workflow replace its stand-in with this service, and does [UPSTREAM_REQS.md](./UPSTREAM_REQS.md) §2.3 replace its §9.2 expectations contract as the normative home? (Owner: BSS team; Resolve by: before p2 planning)
