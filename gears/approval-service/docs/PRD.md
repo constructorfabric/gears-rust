@@ -176,7 +176,7 @@ The service **MUST NOT** perform, orchestrate, or wait for the protected operati
 
 ### 4.1 In Scope
 
-- **p1**: opportunity registration with mandatory default action, mandatory standing approval setting, context attributes, and decision authority; resource projections; subjects; layered firewall-style rules; separate check and approve permissions; live approval policies with minimum approvals, mandatory approvers, and narrowed approver lists; decisions with mandatory reason and separation of duties; approval requests raised by verification, bound to context fingerprints; request reconciliation; synchronous explainable verification and batch verification; correlation ID and decision reasons in verdicts; approval leases; SDK with bounded cache; tenant hierarchy; administrator browsing and approver inbox; bulk decisions; audit trail; durable change and request events; refusal and denial reasons; self-managed tenant barriers.
+- **p1**: opportunity registration and deregistration, with mandatory default action, mandatory standing approval setting, context attributes, and decision authority; resource projections; subjects; layered firewall-style rules; separate check and approve permissions; live approval policies with minimum approvals, mandatory approvers, and narrowed approver lists; decisions with mandatory reason and separation of duties; approval requests raised by verification, bound to context fingerprints; request reconciliation; synchronous explainable verification and batch verification; correlation ID and decision reasons in verdicts; approval leases; SDK with bounded cache; tenant hierarchy; administrator browsing and approver inbox; bulk decisions; audit trail; durable change and request events; refusal and denial reasons; self-managed tenant barriers.
 - **p2**: auto-approval rules; conditional policies; staged policies; group approvers; policy snapshot per request; subject-type selectors on rules; request escalation; decisions on behalf of an approver; subject group decisions; decision expiry; access review report; governance versions with drafts, comparison, and rollback; approver exclusions; revoking all decisions of an approver.
 - **p3**: periodic recertification campaigns; delegable (overridable) ancestor rules; second-administrator review of governance changes; trial mode and previews of governance changes.
 
@@ -214,7 +214,9 @@ Candidates without a committed priority:
 
 The system **MUST** let a gear register approval opportunities as GTS types. Each opportunity **MUST** declare its accepted projection types, its accepted subject types, its context attributes (possibly none), its decision authority (subject tenant by default, or resource tenant), whether standing approvals are `allowed` or `prohibited`, and exactly one default action (`deny`, `require_approval`, or `not_required`). Registration without a default action or without the standing approval setting **MUST** be rejected. When an update changes the setting to `prohibited`, existing standing approvals for the opportunity **MUST** stop applying.
 
-The system **MUST** let only the owning gear's service identity register or update its opportunities. Administrators **MUST** be able to see each opportunity's default action. An update that removes or renames a declared context attribute **MUST** be rejected unless the opportunity moves to a new major version, and a rule or policy that refers to an attribute the opportunity no longer declares **MUST** make verification return `invalid`, never let the operation proceed.
+The system **MUST** let only the owning gear's service identity register, update, or deregister its opportunities. The owning gear is the one whose service identity the PDP grants the register permission on the opportunity GTS type (`cpt-cf-approval-service-fr-validate-eligibility`); this holds for the first registration too, so no gear can claim a type by registering it first. Administrators **MUST** be able to see each opportunity's default action. An update that removes or renames a declared context attribute **MUST** be rejected unless the opportunity moves to a new major version, and a rule or policy that refers to an attribute the opportunity no longer declares **MUST** make verification return `invalid`, never let the operation proceed.
+
+When a gear deregisters an opportunity, its open requests **MUST** close with a request event, and its requests and decisions **MUST** be archived and **MUST NOT** become active again if the same type is registered later. Rules, policies, and auto-approval rules are kept, because their patterns can match other opportunities. Verification of a deregistered opportunity returns `invalid`.
 
 - **Rationale**: A mandatory default makes every verdict resolvable without any hard-coded fallback. A mandatory standing approval setting makes gear vendors decide whether an approval may outlive the facts of a request: acceptable for `repo.read`, not for `po.release`.
 - **Actors**: `cpt-cf-approval-service-actor-gear-vendor`, `cpt-cf-approval-service-actor-integrated-gear`
@@ -228,7 +230,7 @@ The system **MUST** store resource projections identified by projection type (GT
 
 The system **MUST NOT** store internal resource fields in a projection.
 
-A projection **MUST** be registered either by an explicit registration call or by a verification call with the register option. Re-registration **MUST** update the display name. A gear **MUST** register projections only for projection types it owns.
+A projection **MUST** be registered either by an explicit registration call or by a verification call with the register option. Re-registration **MUST** update the display name. A gear **MUST** register projections only for projection types it owns, that is, types on which the PDP grants its service identity the register permission.
 
 The system **MUST** let a gear deregister a projection. Decisions and requests for a deregistered projection **MUST** be archived and **MUST NOT** become active again if the same identity is registered later.
 
@@ -286,6 +288,8 @@ The system **MUST** apply the layers one by one, in this order:
 3. The gear default, only if no rule of the previous layers matches. It matches every projection type the opportunity accepts, so a decision always exists.
 
 Layers **MUST** be read at verification time and **MUST NOT** be copied into one another. Deleting a runtime rule **MUST** restore the effect of the configuration and gear layers.
+
+Configuration file rules and policies **MUST** change only when the service loads the file, at start or on reload. On load, the system **MUST** compare them with the last applied configuration and record every difference as a governance change made by the identity or deployment that applied it: audited, published as change events, and followed by request reconciliation, as for a runtime change (`cpt-cf-approval-service-nfr-atomicity`, `cpt-cf-approval-service-fr-request-reconciliation`).
 
 - **Rationale**: Gear upgrades and product configuration changes take effect without data migration, and runtime changes are reversible.
 - **Actors**: `cpt-cf-approval-service-actor-gear-vendor`, `cpt-cf-approval-service-actor-platform-vendor`, `cpt-cf-approval-service-actor-admin`
@@ -401,9 +405,9 @@ The system **MUST** let a policy define ordered stages, each with its own minimu
 
 When a verification call with the register option results in approval being required, the system **MUST** register the projection and open an approval request for (opportunity, projection, subject), recording the requester, the context attributes, and an optional justification supplied by the caller. At most one open request **MUST** exist per (opportunity, projection, subject); repeated calls **MUST** return the existing request and publish no second request-opened event, so this key is the request's idempotency key.
 
-A request **MUST** close when its verdict is no longer `pending`, when the requester, the gear that opened it, or an administrator withdraws it, or when its projection is deregistered. Withdrawing a request **MUST** revoke the approve decisions bound to it, so that a withdrawn request cannot later be answered `approved` by them. The verdict of a request **MUST** be evaluated with its own subject, projection, and stored context attributes. Closed requests **MUST NOT** appear in approver inboxes. The requester and the gear that opened a request **MUST** be able to read it and its current outcome by request ID.
+A request **MUST** close when its verdict is no longer `pending`, when the requester, the gear that opened it, or an administrator withdraws it, or when its projection or its opportunity is deregistered. Withdrawing a request **MUST** revoke the approve decisions bound to it, so that a withdrawn request cannot later be answered `approved` by them. The verdict of a request **MUST** be evaluated with its own subject, projection, and stored context attributes. Closed requests **MUST NOT** appear in approver inboxes. The requester and the gear that opened a request **MUST** be able to read it and its current outcome by request ID.
 
-- **Rationale**: Asking for approval is a regular verdict call, so end users can request access through any gear without a separate flow. A gear that waits on request events, such as a Task Engine worker that receives only the event header, reads the outcome by ID; a gear closes the requests of a superseded version, such as an amended order.
+- **Rationale**: Asking for approval is a regular verdict call, so end users can request access through any gear without a separate flow. A gear that waits on request events, such as a Task Engine worker that receives only the event header, reads the outcome by ID; a gear closes the requests of a superseded version, such as an amended order. The request key makes retries idempotent without a caller-supplied key; a process gear's gate maps to the request, and the caller reference (`cpt-cf-approval-service-fr-correlation`) carries the gear's own gate identifier.
 - **Actors**: `cpt-cf-approval-service-actor-requester`, `cpt-cf-approval-service-actor-integrated-gear`
 - **Covers**: `cpt-cf-approval-service-upreq-lifecycle`, `cpt-cf-approval-service-upreq-approval-request`, `cpt-cf-approval-service-upreq-request-read`, `cpt-cf-approval-service-upreq-gate-cancel`
 
@@ -411,7 +415,7 @@ A request **MUST** close when its verdict is no longer `pending`, when the reque
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-request-reconciliation`
 
-After every committed change that can alter verdicts (decision, rule, policy, auto-approval rule, opportunity update, projection deregistration, tenant move, change of a tenant's managed or self-managed mode), the system **MUST** close each affected open request whose verdict is no longer `pending`, with the outcome, cause, audit record, and request event.
+After every committed change that can alter verdicts (decision, runtime or configuration file rule or policy, auto-approval rule, opportunity update or deregistration, projection deregistration, tenant move, change of a tenant's managed or self-managed mode), the system **MUST** close each affected open request whose verdict is no longer `pending`, with the outcome, cause, audit record, and request event.
 
 - The request of a decision's own (opportunity, projection, subject) **MUST** be re-evaluated in the decision's transaction; other affected requests after commit, within `cpt-cf-approval-service-nfr-reconciliation-delay`.
 - Reconciliation **MUST** be idempotent and resumable, and close each request at most once.
@@ -444,7 +448,7 @@ Decisions **MUST** follow this lifecycle:
 | `active` | `superseded` | The same approver records a new decision for the same (opportunity, projection, subject, scope tenant); the new decision becomes `active`. |
 | `active` | `revoked` | The author withdraws it, or a holder of the administer permission revokes it, with a reason; or the request it is bound to is withdrawn. |
 | `active` | `expired` | Its expiry time passes (p2). |
-| `active`, `superseded`, `revoked`, `expired` | `archived` | The projection is deregistered. |
+| `active`, `superseded`, `revoked`, `expired` | `archived` | The projection or the opportunity is deregistered. |
 
 Only `active` decisions apply. At most one `active` decision **MUST** exist per approver and (opportunity, projection, subject, scope tenant). An approver **MUST** only supersede their own decision; another approver's deny **MUST** be revoked before it stops applying. Between approvers, any applicable active deny wins over any number of approvals. Every transition **MUST** trigger reconciliation of affected open requests (`cpt-cf-approval-service-fr-request-reconciliation`); a later verification with the register option opens a new request.
 
@@ -525,7 +529,7 @@ The system **MUST** verify a bounded list of resource projections, each with its
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-correlation`
 
-The system **MUST** accept a caller correlation ID on a verification call, store it with the request it opens, and echo it in verdicts and request events for that request. Verdicts produced by decisions **MUST** include the reasons of those decisions.
+The system **MUST** accept a caller correlation ID and an optional caller reference (an opaque string, for example the caller's gate identifier) on a verification call, store them with the request it opens, and echo them in verdicts and request events for that request. Verdicts produced by decisions **MUST** include the reasons of those decisions.
 
 - **Rationale**: Process gears, such as Orders Workflow, correlate approvals with their own process instances and record why an approval was granted or denied.
 - **Actors**: `cpt-cf-approval-service-actor-integrated-gear`
@@ -628,23 +632,30 @@ The system **MUST** give each approver a list of the open requests they hold the
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-validate-eligibility`
 
-The system **MUST** authorize every operation through the platform PDP, with distinct permissions per opportunity GTS type:
+The system **MUST** authorize every operation through the platform PDP, with distinct permissions per GTS type:
 
-- **check**: ask for a verdict;
-- **request**: open an approval request through the register option;
-- **approve**: record approve and deny decisions;
-- **administer**: manage rules, policies, and auto-approval rules, and revoke decisions.
+| Operation | Permission | Evaluated for | On |
+|-----------|------------|---------------|----|
+| Register, update, or deregister an opportunity | register | The calling gear's service identity | The opportunity GTS type |
+| Register, update, or deregister a projection | register | The calling gear's service identity | The projection GTS type |
+| Verify and batch-verify | check | The calling gear's service identity | The opportunity GTS type |
+| Open a request through the register option; escalate it (p2) | request | The requester: the identity on whose behalf the gear calls, or the gear's own service identity when it acts for itself | The opportunity GTS type, in the subject tenant |
+| Read or withdraw a request | None beyond identity | The requester and the gear that opened it | That request |
+| Record decisions, singly or in bulk; withdraw one's own decision; see the approver inbox | approve | The approver | The opportunity GTS type and projection, in the scope tenant |
+| Record or revoke a decision on behalf of a user (p2) | on-behalf for the gear, approve for the named user | The calling gear's service identity and the named user | The opportunity GTS type and projection, in the scope tenant |
+| Manage rules, policies, and auto-approval rules; revoke decisions; withdraw requests | administer | The administrator | The opportunity GTS type, in the tenants the administrator manages |
+| Browse opportunities, projections, requests, decisions, and governance; preview a verdict; read audit | administer | The administrator | The tenants the administrator manages |
 
-The check permission **MUST NOT** imply the approve permission. Registration, request withdrawal, and reads **MUST** also be authorized. Administration **MUST** be limited to the tenants an administrator manages.
+No permission **MUST** imply another; in particular the check permission **MUST NOT** imply the approve permission. Reports, campaigns, governance versions, and trial mode (p2, p3) **MUST** require the administer permission.
 
-- **Rationale**: Approval governance is meaningful only when its own operations are authorized. Separating check from approve lets every gear ask for verdicts while only designated users decide.
+- **Rationale**: Approval governance is meaningful only when its own operations are authorized. Separating check from approve lets every gear ask for verdicts while only designated users decide. Checking the gear, not the end user, for the check permission keeps a gate to one call without granting every user a permission per opportunity; the request permission still decides which users may raise requests.
 - **Actors**: `cpt-cf-approval-service-actor-admin`, `cpt-cf-approval-service-actor-approver`, `cpt-cf-approval-service-actor-integrated-gear`
 
 #### Audit Trail
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-audit-trail`
 
-The system **MUST** record every registration, rule, policy, and auto-approval change, decision, revocation, automatic approval, and request change in an append-only audit trail with the identity that made the change, scope tenant, previous and new state, reason where required, and time.
+The system **MUST** record every registration and deregistration, runtime and configuration file rule and policy change, auto-approval change, decision, revocation, automatic approval, and request change in an append-only audit trail with the identity that made the change, scope tenant, previous and new state, reason where required, and time.
 
 - **Rationale**: Compliance and support need a complete history of who governed what and why.
 - **Actors**: `cpt-cf-approval-service-actor-admin`
@@ -654,9 +665,9 @@ The system **MUST** record every registration, rule, policy, and auto-approval c
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-event-notifications`
 
-The system **MUST** publish an event for every change that can alter a verdict: decision recorded or revoked; rule, policy, or auto-approval change; request opened or closed; projection deregistered; tenant move or change of a tenant's managed or self-managed mode. Events **MUST** carry the affected opportunity, projection or pattern, subject when applicable, scope tenant, verdict version, and a deduplication key. Events **MUST** be recorded durably with their change (`cpt-cf-approval-service-nfr-atomicity`) and delivered to the Event Broker at least once after commit; consumers deduplicate by the key.
+The system **MUST** publish an event for every change that can alter a verdict: decision recorded or revoked; runtime or configuration file rule or policy change; auto-approval change; request opened or closed; projection or opportunity deregistered; tenant move or change of a tenant's managed or self-managed mode. Events **MUST** carry the affected opportunity, projection or pattern, subject when applicable, scope tenant, verdict version, and a deduplication key. Events **MUST** be recorded durably with their change (`cpt-cf-approval-service-nfr-atomicity`) and delivered to the Event Broker at least once after commit; consumers deduplicate by the key.
 
-The system **MUST** publish request events, of GTS event types, when a request opens, receives a decision, is escalated (p2), and closes, whatever the cause of closing. Each request event **MUST** be published in the subject tenant and, when different, in the requester's tenant, with the opportunity GTS type as event subject type and the request ID as event subject ID, and **MUST** carry the resulting outcome, the closing reason, and the correlation ID. A gear holding the request ID can therefore wait for its approval by event type, subject type, and subject ID, for example with a Task Engine event wait, and read the outcome by request ID.
+The system **MUST** publish request events, of GTS event types, when a request opens, receives a decision, is escalated (p2), and closes, whatever the cause of closing. Each request event **MUST** be published in the subject tenant and, when different, in the requester's tenant, with the opportunity GTS type as event subject type and the request ID as event subject ID, and **MUST** carry the request's current outcome, the correlation ID, and the caller reference. Decision and closed events **MUST** also carry, for each decision that produced the outcome, the approver, the scope tenant as the deciding authority, and the decision reason. Only closed events carry a closing reason. A gear holding the request ID can therefore wait for its approval by event type, subject type, and subject ID, for example with a Task Engine event wait, and read the outcome by request ID.
 
 Events **MUST** only signal changes. They **MUST NOT** command or orchestrate gears.
 
@@ -1034,13 +1045,16 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 - [ ] A gear gates an operation with one SDK call and no approval logic.
 - [ ] Registering an opportunity without a default action or without a standing approval setting is rejected.
 - [ ] For an opportunity that prohibits standing approvals, an approve decision or bulk approve item without an open request is rejected, and existing standing approvals stop applying when the setting changes to prohibited.
-- [ ] A gear cannot register opportunities or projections for types it does not own.
+- [ ] A gear cannot register opportunities or projections for types on which the PDP does not grant it the register permission, including a type no one has registered yet.
+- [ ] Deregistering an opportunity closes its open requests with a request event and archives its requests and decisions; registering the type again does not reactivate them.
+- [ ] A changed configuration file rule or policy is audited, published as a change event, and reconciled when the service loads it.
 - [ ] A verification with the register option opens at most one request per (opportunity, projection, subject) and records the requester and context attributes.
 - [ ] A verification without the register option changes nothing.
 - [ ] Unknown opportunities, unaccepted types, and invalid context attributes return `invalid` with distinct reason codes.
 - [ ] Within one tenant level, layers are checked one by one (runtime, configuration, gear default) and the first layer with a matching rule decides, by its most specific rule; across levels, the strictest action wins.
 - [ ] Deleting a runtime rule restores the configuration or gear default result.
 - [ ] The check permission does not allow deciding; any holder of the approve permission for the opportunity can decide.
+- [ ] Verification is authorized by the calling gear's check permission; opening a request is authorized by the requester's request permission.
 - [ ] A policy is satisfied only with the minimum number of distinct counting approvals and every mandatory approver.
 - [ ] Every applicable policy of the subject tenant and its ancestors must be satisfied.
 - [ ] For an owner-only opportunity, approve decisions outside the resource tenant and its ancestors are rejected.
@@ -1051,7 +1065,8 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 - [ ] Every verdict names what produced it.
 - [ ] Batch verification returns, for each item, the verdict a separate verification would return.
 - [ ] Every request closure, whatever its cause, publishes a request event in the subject tenant and the requester's tenant, and the requester and the opening gear can read the outcome by request ID.
-- [ ] A caller correlation ID is echoed in verdicts and request events, and decision-produced verdicts carry the decision reasons.
+- [ ] A caller correlation ID and caller reference are echoed in verdicts and request events, and decision-produced verdicts carry the decision reasons.
+- [ ] Decision and closed request events carry the approver, scope tenant, and reason of each decision that produced the outcome; only closed events carry a closing reason.
 - [ ] Decisions and runtime governance changes without a reason are rejected.
 - [ ] A decision whose approver is the subject or the requester is rejected.
 - [ ] A request closes when its verdict is no longer `pending`.
