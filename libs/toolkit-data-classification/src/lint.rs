@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::schema::malformed_keywords;
 use crate::{
     Issue, IssueKind, KEYWORD, REDACTED, SchemaClassification, is_mark_among_properties,
     join_pointer, parse_mark,
@@ -70,8 +71,16 @@ fn lint_node(
     location: &str,
     issues: &mut Vec<Issue>,
 ) {
-    let Value::Object(node) = schema else {
-        return;
+    let node = match schema {
+        Value::Object(node) => node,
+        Value::Bool(_) => return,
+        _ => {
+            issues.push(Issue {
+                location: location.to_owned(),
+                kind: IssueKind::NotASchema(schema.to_string()),
+            });
+            return;
+        }
     };
     lint_marks(node, location, issues);
     let has_value = node.get("default").is_some_and(|default| {
@@ -88,7 +97,15 @@ fn lint_node(
         let location = join_pointer(location, keyword);
         match value {
             Value::Object(schemas) if SCHEMA_MAPS.contains(&keyword.as_str()) => {
-                for (name, schema) in schemas {
+                // In `dependencies`, a list has names of properties.
+                for (name, schema) in schemas.iter().filter(|(name, schema)| {
+                    let is_ignored = match keyword.as_str() {
+                        "dependencies" => schema.is_array(),
+                        "properties" => is_misplaced_mark(name, schema),
+                        _ => false,
+                    };
+                    !is_ignored
+                }) {
                     lint_node(
                         classification,
                         schema,
@@ -130,6 +147,9 @@ fn lint_marks(node: &Map<String, Value>, location: &str, issues: &mut Vec<Issue>
             report(IssueKind::BesideRef);
         }
     }
+    for keyword in malformed_keywords(node) {
+        report(IssueKind::MalformedKeyword(keyword.to_owned()));
+    }
     for keyword in node.keys().filter(|keyword| *keyword != KEYWORD) {
         if is_misprint(keyword) {
             report(IssueKind::MisspelledKeyword(keyword.clone()));
@@ -143,6 +163,11 @@ fn lint_marks(node: &Map<String, Value>, location: &str, issues: &mut Vec<Issue>
             report(IssueKind::MarkAmongProperties(name.clone()));
         }
     }
+}
+
+/// Whether an entry of `properties` is a class that must stand next to `properties`.
+pub fn is_misplaced_mark(name: &str, schema: &Value) -> bool {
+    (name == KEYWORD || is_misprint(name)) && is_mark_among_properties(schema)
 }
 
 /// Whether a default says nothing about a person: a value such as `""`, `0`, or `[]`.

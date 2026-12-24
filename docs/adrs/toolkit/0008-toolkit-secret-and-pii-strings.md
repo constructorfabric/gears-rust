@@ -120,7 +120,7 @@ How a value that is not a text is protected:
 
 ### Which type for secrets
 
-* A. Only ours: good, because there is one type. Bad, because 43 crates change, some of them public SDKs.
+* A. Only ours: good, because there is one type. Bad, because more than 40 crates use `secrecy` and must change, some of them public SDKs.
 * B. Only `secrecy`: good, because fewer crates change. Bad, because it can never have a JSON Schema: the type and the trait are both external.
 * C. Both: good, because nothing must change now, and it does not prevent A later. Bad, because the rule needs a review, and `toolkit-utils` would get a JSON Schema and data classes, which are not its purpose.
 * D. A new type: good, because the types and the rules of the classes are in one crate, and the old type does not change. Bad, because there is a third type for some time.

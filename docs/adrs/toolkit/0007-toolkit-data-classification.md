@@ -6,7 +6,7 @@ date: 2026-12-24
 
 # Classify data next to the field, with one library `toolkit-data-classification`
 
-> **Implementation:** `libs/toolkit-data-classification`. No gear uses it yet.
+> **Implementation:** `libs/toolkit-data-classification`. No gear uses it yet, only the example `users-info`.
 
 **ID**: `cpt-toolkit-adr-data-classification`
 
@@ -139,7 +139,7 @@ In Rust nobody writes the keyword. Either the type of the field brings it, or a 
 ```rust
 pub template: String,
 pub sender: PiiString,
-#[schemars(transform = classify::opaque(&["/user/email", "/client_ip"]))]
+#[schemars(transform = classify::opaque(PERSONAL_PARTS))] // &["/user/email", "/client_ip"]
 pub provider_response: Value,
 ```
 
@@ -172,6 +172,9 @@ cannot understand how. It hides the field, and `inspect` reports the mistake.
 
 This is also true for every unknown keyword that starts with `x-cf-`, for example `x-cf-pii`, because this
 prefix belongs to the platform. Other unknown keywords can belong to other vendors, so they are ignored.
+
+A `$ref` that cannot be followed counts as `secret` too, and so does another value in the place of a schema,
+such as `"email": "pii"`: the class can be in the part that the library cannot read.
 
 **5. For a value without a schema, list the paths of the personal parts.** This is the class `opaque`. The
 rest of the value is visible. The paths start inside the value.
@@ -320,22 +323,29 @@ No gear must change anything now. Types without classes work as before.
 * Bad, because a wrong path in an opaque value cannot be found from the schema. It needs a test with
   example values.
 * Bad, because a value that is not in the schema is shown, and `inspect` cannot list it. An example is a
-  Rust field with `#[schemars(skip)]`. `Redacted` hides such a field, unless the schema allows any property. `Json(dto)` shows it. In a stored document, a property is hidden if the
-  schema says `"additionalProperties": false`.
-* Bad, because two mistakes lose a class without a warning at runtime. The field is then public:
+  Rust field with `#[schemars(skip)]`. `Redacted` hides such a field, unless the schema allows any property.
+  `Json(dto)` shows it. In a stored document, a property or a list element is hidden if the schema forbids
+  it, for example with `"additionalProperties": false`.
+* Bad, because some mistakes lose a class without a warning at runtime. The field is then public:
   * the class is directly next to a `$ref` in a GTS schema that is written by hand. `lint_schema` finds
     this. The Rust functions avoid it;
-  * the class is at a Rust field with `#[serde(flatten)]`. Classify the fields of the inner struct instead.
+  * the class is at a Rust field with `#[serde(flatten)]`. Classify the fields of the inner struct instead;
+  * a Rust struct flattens two maps. `schemars` keeps the value type of only one of them;
+  * two Rust types in one module have the same schema name. `schemars` uses one schema for both;
+  * `#[schemars(with = "...")]` or `#[schemars(extend(...))]` replaces the class of a field.
 * If a flattened Rust type has a class itself, the whole outer struct gets this class. If several have one,
   the strictest wins. For this, the Rust functions write the class of an object also into its `allOf`.
 * If a field allows several alternatives (`anyOf`), the classes of all of them count. A value can be
   hidden because of an alternative that it does not use.
-* The names of fields are not hidden. A map with personal keys must have a class as a whole. The paths
-  that `redact` returns also contain the keys.
+* The names of fields are not hidden. A map with personal keys must have a class as a whole. A class in
+  `propertyNames` or `contentSchema` therefore counts for the whole object or text. The paths that `redact`
+  returns also contain the keys.
 * Everything behind a `$dynamicRef` or `$recursiveRef` is hidden, because the library cannot follow them.
 * A gear should keep a `SchemaClassification` for each GTS type and not build it for each value.
 * Good, because the library reads each schema once, in linear time and without recursion over its references. A
-  schema with very many combinations cannot stop a gear. `inspect` stops after 10,000 fields and reports it.
+  schema with very many combinations cannot stop a gear. `inspect` stops after 10,000 fields and reports it. A
+  pattern that needs too much memory is not used, and `redact` hides the whole document if the paths that it
+  returns need more than 64 MiB.
 
 ### Confirmation
 

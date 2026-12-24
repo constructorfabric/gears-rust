@@ -20,7 +20,7 @@ struct Config {
 pub struct UserDto {
     pub id: Uuid,
     pub email: Exposed<PiiString>,
-    pub birth_year: Option<Exposed<Pii<u16>>>, // hidden as `null`
+    pub birth_year: Option<Exposed<Pii<u16>>>, // `.mask(Value::Null)` hides it as `null`
 }
 
 #[test]

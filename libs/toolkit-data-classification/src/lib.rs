@@ -31,8 +31,8 @@
 //!   instead of an object, it is hidden when a part of it has a class that the
 //!   reader may not see. `null` is never hidden for this reason.
 //! - A mark that cannot be understood counts as `secret`: an unknown class, a
-//!   misspelled keyword, any other keyword that starts with `x-cf-`, a list such as
-//!   `allOf` that is not a list, or a `$ref` that cannot be followed.
+//!   misspelled keyword, any other keyword that starts with `x-cf-`, a `$ref`
+//!   that cannot be followed, or another value in the place of a schema.
 //! - A class of the names of the properties (`propertyNames`) or of the content of a
 //!   text (`contentSchema`) counts for the whole object or text.
 //! - `opaque` lists the personal parts of a value that has no schema, as JSON
@@ -220,8 +220,11 @@ pub enum IssueKind {
     /// A `$ref` leads out of the document or to nothing, or it is a dynamic
     /// reference (`$dynamicRef`, `$recursiveRef`).
     UnresolvedRef(String),
-    /// The value of this keyword must be a list, and is not.
+    /// The value of this keyword must be a list or an object, and is not.
     MalformedKeyword(String),
+    /// This value stands in the place of a schema. It can be a class that somebody
+    /// wrote without the keyword.
+    NotASchema(String),
     /// The schema describes so many fields that not all of them were inspected.
     TooManyFields,
     /// The schema does not declare the inspected root.
@@ -256,7 +259,10 @@ impl fmt::Display for Issue {
                 "the `default` of a personal or secret field is visible in the schema, remove it",
             ),
             IssueKind::UnresolvedRef(target) => write!(f, "cannot follow the `$ref` `{target}`"),
-            IssueKind::MalformedKeyword(found) => write!(f, "`{found}` must be a list"),
+            IssueKind::MalformedKeyword(found) => {
+                write!(f, "the value of `{found}` has a wrong JSON type")
+            }
+            IssueKind::NotASchema(found) => write!(f, "`{found}` is not a schema"),
             IssueKind::TooManyFields => f.write_str("the schema has too many fields to inspect"),
             IssueKind::RootNotFound => f.write_str("the schema does not declare this path"),
         }
@@ -327,5 +333,9 @@ fn pointer_segments(pointer: &str) -> impl Iterator<Item = String> + '_ {
 
 /// `base` extended by one segment.
 fn join_pointer(base: &str, segment: &str) -> String {
-    format!("{base}/{}", segment.replace('~', "~0").replace('/', "~1"))
+    format!("{base}/{}", escape_segment(segment))
+}
+
+fn escape_segment(segment: &str) -> String {
+    segment.replace('~', "~0").replace('/', "~1")
 }

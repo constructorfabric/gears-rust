@@ -628,28 +628,33 @@ fn many_combinations(count: usize) -> Value {
     json!({ "$defs": definitions, "$ref": "#/$defs/s0" })
 }
 
+fn assert_ends_and_hides(schema: Value) {
+    let classification = SchemaClassification::new(schema);
+    let mut value = json!("maria");
+    classification.redact("", &mut value, DataClass::Public, &Value::Null);
+    assert_eq!(value, Value::Null);
+
+    let inspection = classification.inspect("");
+    assert_eq!(inspection.strictest, DataClass::Secret);
+    assert_eq!(
+        into_pairs(inspection.issues),
+        [(String::new(), IssueKind::TooManyFields)]
+    );
+}
+
 #[test]
-fn a_hostile_schema_ends_and_hides_the_value() {
+fn a_schema_with_many_combinations_ends() {
+    assert_ends_and_hides(many_combinations(20));
+}
+
+#[test]
+fn a_schema_with_a_long_chain_of_definitions_ends() {
     let mut chain = json!({ "s20000": field("pii") });
     for index in 0..20_000 {
         let next = json!({ "$ref": format!("#/$defs/s{}", index + 1) });
         chain[format!("s{index}")] = object(json!({ "a": next }));
     }
-    let chain = json!({ "$defs": chain, "$ref": "#/$defs/s0" });
-
-    for schema in [many_combinations(40), chain] {
-        let classification = SchemaClassification::new(schema);
-        let mut value = json!("maria");
-        classification.redact("", &mut value, DataClass::Public, &Value::Null);
-        assert_eq!(value, Value::Null);
-
-        let inspection = classification.inspect("");
-        assert_eq!(inspection.strictest, DataClass::Secret);
-        assert_eq!(
-            into_pairs(inspection.issues),
-            [(String::new(), IssueKind::TooManyFields)]
-        );
-    }
+    assert_ends_and_hides(json!({ "$defs": chain, "$ref": "#/$defs/s0" }));
 }
 
 #[test]
@@ -875,4 +880,204 @@ fn lint_finds_a_real_value_in_a_default() {
     // It also looks into a schema for the content of a text.
     let text = json!({ "contentSchema": { "x-cf-pii": true } });
     assert_eq!(lint_schema(&text).len(), 1);
+}
+
+#[test]
+fn alternatives_that_allow_other_properties_show_them() {
+    let closed = json!({ "properties": { "a": {} }, "additionalProperties": false });
+    let open = json!({ "type": "object", "properties": { "c": field("pii") } });
+    let value = json!({ "b": 1, "c": "x" });
+    let shown = json!({ "b": 1, "c": null });
+    let hidden = json!({ "b": null, "c": null });
+    let cases = [
+        (json!({ "oneOf": [closed, open] }), &shown),
+        (
+            json!({ "anyOf": [open, { "$ref": "#/$defs/closed" }] }),
+            &shown,
+        ),
+        (json!({ "oneOf": [closed, false] }), &hidden),
+        (
+            json!({ "oneOf": [closed, { "$ref": "#/$defs/closed" }] }),
+            &hidden,
+        ),
+        (
+            json!({ "allOf": [open, { "$ref": "#/$defs/closed" }] }),
+            &hidden,
+        ),
+        (json!({ "if": {}, "then": closed }), &hidden),
+        (json!({ "dependentSchemas": { "c": closed } }), &hidden),
+        (
+            json!({ "allOf": [{ "additionalProperties": true }, open], "unevaluatedProperties": false }),
+            &shown,
+        ),
+        (
+            json!({ "allOf": [open], "unevaluatedProperties": false }),
+            &hidden,
+        ),
+    ];
+
+    for (mut schema, expected) in cases {
+        schema["$defs"]["closed"] = closed.clone();
+        schema["$defs"]["c"] = json!({ "properties": { "c": field("pii") } });
+        let schema =
+            json!({ "allOf": [schema, { "$ref": "#/$defs/c" }], "$defs": schema["$defs"] });
+        assert_eq!(
+            &redacted(schema.clone(), value.clone()),
+            expected,
+            "{schema}"
+        );
+    }
+}
+
+/// Somebody can write the class in the place of the schema.
+#[test]
+fn a_value_that_is_not_a_schema_counts_as_secret() {
+    let not_a_schema = || IssueKind::NotASchema(r#""pii""#.to_owned());
+    let malformed = |keyword: &str| IssueKind::MalformedKeyword(keyword.to_owned());
+    let unresolved = |target: &str| IssueKind::UnresolvedRef(target.to_owned());
+    let cases = [
+        (
+            json!({ "properties": { "e": "pii" } }),
+            "/e",
+            not_a_schema(),
+        ),
+        (
+            json!({ "additionalProperties": "pii" }),
+            "/*",
+            not_a_schema(),
+        ),
+        (json!({ "properties": ["e"] }), "", malformed("properties")),
+        (
+            json!({ "$ref": "#/$defs/A/type", "$defs": { "A": { "type": "object" } } }),
+            "",
+            unresolved("#/$defs/A/type"),
+        ),
+    ];
+
+    for (schema, location, issue) in cases {
+        assert_eq!(
+            issues(schema.clone()),
+            [(location.to_owned(), issue)],
+            "{schema}"
+        );
+        let value = redacted(schema.clone(), json!({ "e": "maria" }));
+        assert!(!value.to_string().contains("maria"), "{schema}");
+        // The class also counts for a value of another type.
+        assert_eq!(
+            redacted(schema.clone(), json!("maria")),
+            Value::Null,
+            "{schema}"
+        );
+    }
+    assert_eq!(
+        into_pairs(lint_schema(
+            &json!({ "properties": { "e": "pii" }, "allOf": {} })
+        )),
+        [
+            (String::new(), malformed("allOf")),
+            ("/properties/e".to_owned(), not_a_schema()),
+        ]
+    );
+    // These are names of properties.
+    let dependencies = json!({ "dependencies": { "a": ["b"] } });
+    assert!(lint_schema(&dependencies).is_empty());
+    assert!(issues(dependencies).is_empty());
+}
+
+#[test]
+fn a_part_that_is_forbidden_is_also_hidden_as_the_root() {
+    let schema = object(json!({ "data": false }));
+    let mut value = json!({ "a": 1 });
+    let hidden =
+        SchemaClassification::new(schema).redact("/data", &mut value, DataClass::Pii, &Value::Null);
+    assert_eq!((value, hidden), (Value::Null, vec![String::new()]));
+}
+
+#[test]
+fn more_patterns_that_rust_reads_differently_do_not_lose_a_class() {
+    for (pattern, name) in [
+        ("^[a[b]c]$", "bc]"),
+        ("^\\<x\\>$", "<x>"),
+        ("^\\Ax$", "Ax"),
+        ("^note.$", "note\r"),
+        // Rust would need too much memory for this one.
+        ("^\\w{1,60000}$", "a"),
+    ] {
+        let schema = json!({
+            "patternProperties": { pattern: field("public") },
+            "additionalProperties": field("pii")
+        });
+        assert_eq!(
+            redacted(schema, json!({ name: "x" })),
+            json!({ name: null }),
+            "{pattern}"
+        );
+    }
+    // The usual patterns are understood.
+    for pattern in [
+        "^[a-zA-Z0-9._-]{1,255}$",
+        "^\\w{1,64}$",
+        "^(?:a|b)[^/]*$",
+        "^\\p{L}\\d+\\.x$",
+    ] {
+        let schema = json!({
+            "patternProperties": { pattern: field("public") },
+            "additionalProperties": field("pii")
+        });
+        let value = json!({ "b1.x": "x" });
+        let expected = if pattern.starts_with("^\\w") {
+            json!({ "b1.x": null })
+        } else {
+            value.clone()
+        };
+        assert_eq!(redacted(schema, value), expected, "{pattern}");
+    }
+}
+
+/// Each hidden value has a path, and each path contains the long key.
+#[test]
+fn a_document_with_long_keys_does_not_use_all_memory() {
+    let classification = SchemaClassification::new(json!({
+        "additionalProperties": { "type": "array", "items": field("pii") }
+    }));
+    let key = "k".repeat(1 << 20);
+    let redact = |count: usize| {
+        let mut value = json!({ key.as_str(): vec!["x"; count] });
+        let hidden = classification.redact("", &mut value, DataClass::Public, &json!("*"));
+        (value, hidden)
+    };
+
+    assert_eq!(redact(10).1.len(), 10);
+    assert_eq!(redact(100), (json!("*"), vec![String::new()]));
+}
+
+#[test]
+fn many_unevaluated_parts_do_not_take_long() {
+    let mut definitions = json!({ "d1000": field("public") });
+    for index in 0..1000 {
+        let next = format!("#/$defs/d{}", index + 1);
+        definitions[format!("d{index}")] =
+            json!({ "allOf": [{ "$ref": next }], "unevaluatedProperties": field("pii") });
+    }
+    let schema = json!({ "$ref": "#/$defs/d0", "$defs": definitions });
+    let names = || (0..50).map(|index| format!("p{index}"));
+    let value: Value = names().map(|name| (name, json!("x"))).collect();
+    let expected: Value = names().map(|name| (name, Value::Null)).collect();
+    assert_eq!(redacted(schema, value), expected);
+}
+
+/// `lint_schema` reads GTS documents before their references are resolved.
+#[test]
+fn a_default_below_an_unresolved_ref_is_no_mistake() {
+    let base = json!({ "$ref": "gts://gts.x.y.z.v1~" });
+    for schema in [base.clone(), json!({ "allOf": [base] })] {
+        let mut schema = object(json!({ "a": schema, "b": field("pii") }));
+        schema["default"] = json!({ "a": { "x": 5 } });
+        assert_eq!(lint_schema(&schema), []);
+        schema["default"]["b"] = json!("maria");
+        assert_eq!(
+            into_pairs(lint_schema(&schema)),
+            [(String::new(), IssueKind::DefaultWithValue)]
+        );
+    }
 }

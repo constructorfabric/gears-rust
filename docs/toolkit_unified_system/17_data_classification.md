@@ -225,7 +225,7 @@ A mark adds the class to the JSON Schema and does nothing else. There are only t
 
 | Mark | When |
 |---|---|
-| `classify::opaque(&[..])` | A value with free content, and you know which parts are personal |
+| `classify::opaque(PATHS)` | A value with free content, and you know which parts are personal |
 | `classify::pii` | A personal field whose type you cannot change yet, in a public struct until its next breaking version. In `overrides(...)` of a [GTS type](#gts-types) it is an alternative to `PiiString` |
 
 There is no mark for a secret: use `SecretString` or `Secret<T>`.
@@ -236,13 +236,15 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use toolkit_data_classification::{PiiString, Redacted, classify};
 
+const PERSONAL_PARTS: &[&str] = &["/user/email"];
+
 #[derive(Serialize, JsonSchema)]
 struct Mail {
     template: String, // no class, so it is public
     sender: PiiString,
 
     // We do not know everything in this value, but we know where the email address is
-    #[schemars(transform = classify::opaque(&["/user/email"]))]
+    #[schemars(transform = classify::opaque(PERSONAL_PARTS))]
     provider_response: Value,
 }
 
@@ -372,7 +374,7 @@ A DTO of a gear uses `#[api_dto]`. It does not add `JsonSchema`, which `Redacted
 pub struct UserDto {
     pub id: Uuid,
     pub email: Exposed<PiiString>,
-    pub birth_year: Option<Exposed<Pii<u16>>>, // hidden as `null`
+    pub birth_year: Option<Exposed<Pii<u16>>>, // `.mask(Value::Null)` hides it as `null`
 }
 ```
 
@@ -646,11 +648,13 @@ This test only knows the fields that are in the schema. A field with `#[schemars
 - **A default value is in the schema as plain text.** Do not give a personal or secret field a default with a real value. `lint_schema` finds it, also in the default of the object around the field. It does not check `examples`.
 - **Two types in one Rust module must not have the same schema name**, for example through `#[serde(rename)]`. `schemars` then uses one schema for both, and the class of the other type is lost.
 - **Flatten at most one map in a struct.** `schemars` keeps the value type of only one of them. If another one has personal values, they are visible.
+- **Do not give a struct a field with the same name as a field of a flattened type.** `schemars` keeps only one of the two classes.
 - **Do not put one hiding type into another**, such as `Pii<Email>` with `struct Email(PiiString)`. Its value is always written as `[REDACTED]` and cannot be read. Nothing becomes visible.
 - **Do not mark a field with `#[serde(flatten)]`.** The mark gets lost, and the data is visible. Use the types for the fields of the inner struct. If the flattened type has a class itself, such as `Exposed<Pii<Contact>>`, `Redacted` hides the whole outer struct. A flattened `Pii<Contact>` cannot be serialized at all.
 - **A value of another type than the schema says is hidden if a part of it has a class.** For example, `user` is an object with a `pii` field `email`, but the value is the text `"maria@example.com"`. This can happen with old data. If the schema also allows a text, the text is visible.
-- **`Redacted` hides a value that does not fit its schema, even without a class.** Then the type keeps something out of the schema, for example a skipped variant of an enum, and nobody could classify it. An `#[serde(untagged)]` enum with a `serde_json::Value` variant is hidden for the same reason, if the value fits no other variant.
-- **A part that the schema forbids is hidden**, such as a third element in a list of two (`"items": false`).
+- **`Redacted` hides a value that does not fit its schema, even without a class.** Then the type keeps something out of the schema, for example a skipped variant of an enum, and nobody could classify it. It cannot find this in an enum that also has a variant with a `serde_json::Value`, because this variant allows everything. The `tag` of a struct (`#[serde(tag = "...")]` on a struct, not on an enum) is hidden, because `schemars` does not describe it.
+- **A part that the schema forbids is hidden**, such as a third element in a list of two (`"items": false`). If the schema has alternatives (`anyOf`, `oneOf`), an undeclared property is hidden only if all of them forbid it.
+- **`redact` hides the whole document if the paths that it returns need more than 64 MiB.** Only a document with extremely long keys reaches this limit.
 - **Only values are hidden, not the names of fields.** In a schema that is written by hand, a class in `propertyNames` hides the whole object, and one in `contentSchema` the whole text. If the keys of a map are personal, put the whole map into `Pii`. `redact` returns the paths of the hidden values, and these paths contain the keys. Do not log them if the keys can be personal.
 - **`Redacted` shows all of a `serde_json::Value`**, because its type has no schema. If you know the schema of the document, use `SchemaClassification`, see [API answers](#api-answers). If you do not, do not log the document.
 - **In a list, a path in `opaque` applies to every element.** `/users/email` hides the email address of all users, `/users/0/email` only the one of the first user. `*` is not supported.

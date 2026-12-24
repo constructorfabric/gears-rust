@@ -785,3 +785,91 @@ fn redacted_hides_a_variant_that_is_not_in_the_schema() {
         json!({ "target": "[REDACTED]", "level": "[REDACTED]" })
     );
 }
+
+/// An enum can have a variant that allows everything.
+#[test]
+fn redacted_shows_a_public_variant_with_free_content() {
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize, JsonSchema)]
+    #[serde(tag = "type", content = "value")]
+    enum Setting {
+        Text(String),
+        Json(Value),
+        Personal(Exposed<Pii<u8>>),
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct Strict {
+        a: u8,
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[serde(tag = "type")]
+    enum Event {
+        Created { id: u8 },
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[serde(untagged)]
+    enum Known<T> {
+        Yes(T),
+        No(BTreeMap<String, Value>),
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[serde(untagged)]
+    enum Any {
+        Known(Strict),
+        Other(Value),
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[serde(tag = "type", content = "value")]
+    #[allow(dead_code)]
+    enum Content {
+        Empty,
+        Yes(bool),
+        Range(u8, u8),
+        Set(Vec<u8>),
+        Json(Value),
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[serde(untagged)]
+    enum Shape {
+        Point(f64, f64),
+        Line(Vec<f64>),
+    }
+    fn assert_visible<T: Serialize + JsonSchema + 'static>(value: &T) {
+        assert_eq!(
+            serde_json::to_value(Redacted::new(value)).unwrap(),
+            serde_json::to_value(value).unwrap()
+        );
+    }
+    let free = || {
+        BTreeMap::from([
+            ("type".to_owned(), json!("new")),
+            ("n".to_owned(), json!(1)),
+        ])
+    };
+
+    assert_visible(&Known::Yes(Strict { a: 1 }));
+    assert_visible(&Known::<Strict>::No(free()));
+    assert_visible(&Known::Yes(Event::Created { id: 1 }));
+    assert_visible(&Known::<Event>::No(free()));
+    assert_visible(&Any::Known(Strict { a: 1 }));
+    assert_visible(&Any::Other(json!("x")));
+    assert_visible(&Any::Other(json!({ "x": 1 })));
+    assert_visible(&Content::Json(json!({ "a": 1 })));
+    assert_visible(&Content::Set(vec![1, 2, 3]));
+    assert_visible(&Content::Range(1, 2));
+    assert_visible(&Shape::Point(1.0, 2.0));
+    assert_visible(&Shape::Line(vec![1.0, 2.0, 3.0]));
+
+    // A class in one variant still counts for all of them.
+    let hidden = json!("[REDACTED]");
+    for setting in [
+        Setting::Text("a".into()),
+        Setting::Json(json!({ "a": 1 })),
+        Setting::Personal(7.into()),
+    ] {
+        let log = serde_json::to_value(Redacted::new(&setting)).unwrap();
+        assert_eq!(log["value"], hidden);
+    }
+}

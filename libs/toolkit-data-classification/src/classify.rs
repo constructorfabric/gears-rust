@@ -72,6 +72,22 @@ pub(crate) fn mark_class(schema: &mut Schema, class: DataClass) {
 /// known to be personal. `pii_pointers` are JSON Pointers relative to the field.
 /// In a list, a pointer without an index applies to every element.
 ///
+/// Put the list into a constant. `#[schemars(transform = classify::opaque(&["/a"]))]`
+/// compiles only in a crate where some other macro enables the feature `full` of `syn`.
+///
+/// ```
+/// use toolkit_data_classification::classify;
+///
+/// const PERSONAL_PARTS: &[&str] = &["/user/email"];
+///
+/// #[derive(schemars::JsonSchema)]
+/// #[allow(dead_code)]
+/// struct Mail {
+///     #[schemars(transform = classify::opaque(PERSONAL_PARTS))]
+///     provider_response: serde_json::Value,
+/// }
+/// ```
+///
 /// Everything else in the field is public. Use [`pii`] when it is not known what
 /// the field can contain.
 pub fn opaque<'a>(pii_pointers: &'a [&'a str]) -> impl FnMut(&mut Schema) + 'a {
