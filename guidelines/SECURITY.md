@@ -3,25 +3,30 @@
 ## Input Validation
 
 ```rust
-use validator::{Validate, ValidationError};
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_data_classification::{PiiString, SecretString};
 
-#[derive(Deserialize, Validate)]
+#[toolkit_macros::api_dto(request)]
 pub struct CreateUserRequest {
-    #[validate(length(min = 1, max = 100))]
-    pub name: String,
-
-    #[validate(email)]
-    pub email: String,
-
-    #[validate(custom = "validate_password")]
-    pub password: String,
+    pub email: PiiString,
+    pub password: SecretString,
 }
 
-fn validate_password(password: &str) -> Result<(), ValidationError> {
-    if password.len() < 8 {
-        return Err(ValidationError::new("Password too short"));
+impl CreateUserRequest {
+    /// Names the field and the rule in the error, never the value
+    fn validate(&self) -> Result<(), CanonicalError> {
+        if !self.email.expose().contains('@') {
+            return Err(UserResourceError::invalid_argument()
+                .with_field_violation("email", "is not an email address", "INVALID_FORMAT")
+                .create());
+        }
+        if self.password.expose().chars().count() < 8 {
+            return Err(UserResourceError::invalid_argument()
+                .with_field_violation("password", "is shorter than 8 characters", "TOO_SHORT")
+                .create());
+        }
+        Ok(())
     }
-    Ok(())
 }
 ```
 

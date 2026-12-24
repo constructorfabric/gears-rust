@@ -401,7 +401,9 @@ instruments with unbounded attribute values.
 ## Best practices
 
 Use consistent, low-cardinality attribute names, and keep high-cardinality
-values (ids, keys, names) on spans rather than on metric attributes:
+values (ids, keys, names) on spans rather than on metric attributes. Never put
+personal data or a secret on either, such as the name or the email address of a
+person, see [Data Classification](toolkit_unified_system/17_data_classification.md#logs):
 
 ```rust,ignore
 tracing::info_span!(

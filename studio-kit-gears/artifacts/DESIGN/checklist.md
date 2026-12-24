@@ -437,7 +437,7 @@ Before evaluating each checklist item, the expert MUST:
 - [ ] Data encryption at rest documented
 - [ ] Data encryption in transit documented
 - [ ] Encryption key management documented
-- [ ] Sensitive data classification documented
+- [ ] Sensitive data classification documented, with the classes of `docs/toolkit_unified_system/17_data_classification.md`
 - [ ] PII handling procedures documented
 - [ ] Data masking/anonymization documented
 - [ ] Secure data disposal documented

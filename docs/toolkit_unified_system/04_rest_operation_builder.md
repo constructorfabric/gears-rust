@@ -250,6 +250,7 @@ pub async fn create_user(
 - [ ] Protected endpoints: `.authenticated()` + `.require_license_features::<License>([])` (or `.no_license_required()`).
 - [ ] Declare error statuses: `.standard_errors(openapi)` or individual `.error_*`; add 413/415/422 for `extract::Json` bodies.
 - [ ] Body types carry `#[toolkit_macros::api_dto(..)]`; use `.json_response_with_schema()` for typed responses.
+- [ ] Every `Exposed<..>` field in a response has a reason: each reader of the endpoint may see the value, or the DTO is returned through `Redacted` ([17](17_data_classification.md#api-answers)).
 - [ ] Declare runtime response headers with `.response_header()`.
 - [ ] Use `Extension<Arc<Service>>` and attach once after all routes.
 - [ ] Use `Extension(ctx): Extension<SecurityContext>` to get `SecurityContext`.

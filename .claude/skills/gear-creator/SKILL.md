@@ -120,6 +120,7 @@ Follow the DDD-light layer rules:
 
 - **Contract**: NO serde, NO utoipa, NO HTTP types
 - **API/REST DTOs**: MUST have `Serialize`, `Deserialize`, `ToSchema`; MUST be in `api/rest/`
+- **Personal data and secrets**: Use `PiiString` / `Pii<T>` and `SecretString` / `Secret<T>` from `toolkit-data-classification`, never `String`; `Exposed<..>` only where the reader may see the value. SeaORM entities keep plain types. See `docs/toolkit_unified_system/17_data_classification.md`
 - **Domain**: All non-module-private structs/enums (`pub`/`pub(crate)`/`pub(super)`) MUST have `#[domain_model]` (strictly module-private helpers are exempt)
 - **Entities**: Use `#[derive(Scopable)]` with `#[secure(tenant_col = "...")]`
 - **Endpoints**: MUST follow `/{service-name}/v{N}/{resource}` pattern
