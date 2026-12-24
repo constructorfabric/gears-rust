@@ -75,6 +75,12 @@ pub fn expand_env_vars(input: &str) -> Result<String, ExpandVarsError> {
                 {
                     return default.as_str().to_owned();
                 }
+                // The error of `std` contains the value, which can be a secret.
+                let e = if matches!(e, std::env::VarError::NotUnicode(_)) {
+                    std::env::VarError::NotUnicode(std::ffi::OsString::new())
+                } else {
+                    e
+                };
                 err = Some(ExpandVarsError::Var {
                     name: name.to_owned(),
                     source: e,
@@ -330,6 +336,19 @@ mod tests {
                 );
             },
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_error_of_an_unreadable_variable_does_not_contain_its_value() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let value = std::ffi::OsStr::from_bytes(b"hunter2\xff");
+        temp_env::with_var("EXPAND_NOT_UNICODE", Some(value), || {
+            let error = expand_env_vars("${EXPAND_NOT_UNICODE}").unwrap_err();
+            assert!(error.to_string().contains("EXPAND_NOT_UNICODE"));
+            assert!(!format!("{error} {error:?}").contains("hunter2"));
+        });
     }
 
     #[cfg(feature = "data-classification")]
