@@ -7,7 +7,7 @@ conventions, and `docs/toolkit-pr-review/comment-style.md` for how a finding is 
 
 ## Scope of this module
 
-Apply `RUST-SEC-001`, `RUST-SEC-002` and `RUST-NO-006` to every changed `.rs` file.
+Apply `RUST-SEC-001`, `RUST-SEC-002`, `RUST-SEC-003` and `RUST-NO-006` to every changed `.rs` file.
 
 Apply `RUST-DEP-001` **only** to the files listed in `manifest_files`, which you were given
 separately. No other agent applies this rule.
@@ -54,7 +54,6 @@ finding; do not infer it from the example in the Output Contract.
   why: `String::from_utf16le`/`from_utf16be` name the endianness and skip the intermediate
        `Vec<u16>`. The fallible form matters because U+FFFD substitution collapses distinct
        malformed inputs and defeats allowlist comparison.
-- [HIGH] A secret held in a plain `String` rather than wrapped (`secrecy::Secret<String>`), so it neither zeroizes on drop nor redacts in `Debug`/`Display`. A plain field leaks through any `{:?}` log line
 
 ### 2. RUST-SEC-002 — HTTP Response Security Headers and Fingerprint Suppression
 **Severity**: HIGH
@@ -79,7 +78,37 @@ Reporting rules specific to this check:
 - A header set applied per handler instead of as a layer is its own finding: the next route will forget it
 - **Flag a permissive CSP (`unsafe-inline`, `unsafe-eval`, `*`) added without a stated reason.** A present-but-weakened CSP is the realistic failure mode, and checking only for the recommended string misses it
 
-### 3. RUST-NO-006 — No Unsafe Without Tight Justification
+### 3. RUST-SEC-003 — Personal Data and Secrets Have a Type That Hides Them
+**Severity**: HIGH
+
+Applies to a field, function argument or error variant that the PR adds or changes. The types are in
+`toolkit-data-classification`, and `docs/toolkit_unified_system/17_data_classification.md` explains
+them; link it in the suggestion.
+
+| Value | Type |
+|---|---|
+| Secret: password, token, API key, private key, connection string with a password | `SecretString`; `Secret<T>` if it is not a text |
+| Personal data: email address, name, phone number, postal address, IP address, date of birth | `PiiString`; `Pii<T>` if it is not a text |
+
+- A secret held in a plain `String`, `Vec<u8>` or other plain type
+  why: it is printed by any `{:?}`, written by any `Serialize`, and not wiped from memory.
+- Personal data held in a plain type, in a struct or enum that derives `Debug` or `Serialize`
+- The result of `.expose()` or `.into_inner()` put into a log, a span attribute, a metric label, an error text or a URL
+- `Exposed<..>` in an API response with no reason or authorization check visible in the PR, or `Exposed<SecretString>` / `Exposed<Secret<T>>` in an event or a stored JSON document
+- One of these types without `Exposed` in a struct that is serialized into an event, a JSON column or a request to another service, where the receiver needs the value
+  why: `Serialize` writes `[REDACTED]`, so the value is lost without an error.
+- A struct with a `classify::pii` or `classify::opaque` field that is logged with `{:?}` or returned through `Json(..)` instead of through `Redacted`
+  why: a mark hides nothing by itself.
+- `format!("Bearer {token}")` or another `{}` on a `toolkit_utils::SecretString`
+  why: it has a `Display`, so this compiles and sends `Bearer [REDACTED]`.
+- [MEDIUM] `classify::pii` on a field whose type could be `PiiString` or `Pii<T>`. It is right only in `overrides(...)` of a derived GTS type, and in a public struct whose field type cannot change yet
+- [MEDIUM] `toolkit_utils::SecretString` or `secrecy::SecretString` in a new type, unless the crate already uses it or an external API needs it
+
+Negative guardrail: do not report an internal id such as the UUID of a user or a tenant, a column of a
+SeaORM entity (it must have a plain type), made-up values in tests, fixtures and examples, or a plain
+field that the PR only moves or reformats.
+
+### 4. RUST-NO-006 — No Unsafe Without Tight Justification
 **Severity**: CRITICAL
 
 `Enforcement: rustc unsafe_code (forbid)` workspace-wide, and `forbid` cannot be overridden locally.
@@ -109,7 +138,7 @@ Negative guardrail: do not demand Miri coverage on a crate with `unsafe_code = "
 FFI-heavy crate, or on a bare-metal target. **Use `cargo-geiger` for transitive `unsafe` instead** —
 say that rather than leaving the reviewer with a prohibition and no alternative.
 
-### 4. RUST-DEP-001 — Dependency and Advisory Manifest Hygiene
+### 5. RUST-DEP-001 — Dependency and Advisory Manifest Hygiene
 **Severity**: HIGH
 
 **Gated: skip entirely when `manifest_files` in `context.json` is empty or absent.** Apply only to
