@@ -117,7 +117,7 @@ The numbers in this document were measured without a token on the public project
 | `cpt-cf-gitlab-mirror-nfr-code-coverage` | CI | A coverage job with `--fail-under-lines 85`, copied from GitHub Mirror | The CI job itself |
 | `cpt-cf-gitlab-mirror-nfr-security` | Connections, `ContentFilter`, storage | Tokens only in the credential store; only listed fields of a project are stored; nothing shared between tenants | Tests that search all output for a known token and a known `runners_token`, and tests with two tenants |
 | `cpt-cf-gitlab-mirror-nfr-parallel-sync` | `SyncPoolRunner` | One queue per tenant, served in turn | Timed run of 10 projects against a fake server, with `max_concurrent_syncs` set to 10 |
-| `cpt-cf-gitlab-mirror-nfr-data-governance` | `ContentFilter`, `Service` | See [Deletion, Retention and Audit](#deletion-retention-and-audit) and [3.8.7](#387-erasing-a-person) | Test that searches the database and raw responses after an erasure |
+| `cpt-cf-gitlab-mirror-nfr-data-governance` | `ContentFilter`, `Service` | See [Deletion, Retention and Audit](#deletion-retention-and-audit) and [3.8.7](#387-erasing-a-person) | Test that searches the database and raw responses after an erasure, also one that is asked for while a sync is writing a file |
 
 #### Key ADRs
 
@@ -872,10 +872,23 @@ With `include_confidential` off:
 **Turning the switch off while a sync runs.** At 10:00:00 a sync has read an internal note and is about to store it. At 10:00:01 the switch is turned off and the stored notes are deleted. Without a check, the note would be written at 10:00:02 and stay.
 
 - The change raises `version` in `glm_connections` and deletes the confidential issues, the internal notes and all raw responses of the connection, in one transaction.
-- Every write of a sync reads `version` in its own transaction, with a lock that makes it wait for a change in progress. If it is not the version the sync started with, nothing is written and the sync ends as `interrupted`.
-- Raw responses in files are kept in a folder per version. After the change the old folder is deleted, and each start of the gear and of a sync deletes folders of old versions that are left. A late write can only land in an old folder.
+- Every write of a sync, a row or a file, happens in a transaction that first reads `version` with a shared lock on the connection's row. If it is not the version the sync started with, nothing is written and the sync ends as `interrupted`.
+- The lock is held until the write is finished, for a file until it is complete on disk. Writes of syncs do not wait for each other, but a change of `version` waits for all of them. SQLite has no row locks, but lets only one transaction write at a time. There, the transaction itself is the lock. It has to take the right to write before it reads `version`, so the database needs toolkit-db's setting `transaction_mode=immediate`.
+- Raw responses in files are kept in a folder per version. After the change is committed, the old folder is deleted. No write into it can still be running: one that began before the change is finished, and a later one reads the new version and stops.
+- When the connection to the database breaks during a file write, the lock is lost too early. The transaction then cannot commit, and the sync deletes the file that it has just written. If the gear stops before that, the file is still in an old folder: each start of the gear and of a sync deletes the folders of old versions that are left.
 
 The change is reported as done after the old folder is deleted.
+
+**Example with a file.** The connection has `version` 4, so its files go into the folder `4`:
+
+| Time | Sync | Change of the switch |
+|---|---|---|
+| 10:00:00 | Locks the connection's row and reads `version`: 4 | |
+| 10:00:01 | Is writing a file into folder `4` | Wants to raise `version`, has to wait |
+| 10:00:02 | The file is complete, the lock is released | Raises `version` to 5 and commits |
+| 10:00:03 | Wants to write the next file, reads 5 and stops | Deletes folder `4` with the file in it, reports "done" |
+
+Without the lock, the file could land in folder `4` after the folder was deleted. The internal note would then be on disk although the change was reported as done.
 
 #### 3.8.7 Erasing a Person
 
@@ -891,10 +904,12 @@ The change is reported as done after the old folder is deleted.
 
 The steps:
 
-1. In the same transaction it stores the hashes in `glm_erased_people` and raises `version` of every connection of the tenant, so that running syncs stop as in [3.8.6](#386-confidential-data).
+1. In the same transaction it stores the hashes in `glm_erased_people` and raises `version` of every connection of the tenant. As in [3.8.6](#386-confidential-data), this waits for writes that are running, files included, and stops running syncs.
 2. In fields, such as the author of a comment or a commit, the person is replaced with a fixed placeholder.
 3. In texts, `@account`, profile links, the email and the full name are replaced. The user id and the account are looked for in the connections to that server, the email and the full name in all connections of the tenant.
-4. All raw responses of the tenant are deleted. They are read again when needed.
+4. All raw responses of the tenant are deleted: rows in the same transaction, and files after it, with the old version folders of all connections of the tenant. They are read again when needed.
+
+The erasure is reported as done after these folders are deleted.
 
 `ContentFilter` does steps 2 and 3 with every later answer. A hash cannot be searched for in a text, so it works the other way round: it takes each `@word`, each link to a profile, each email address and each group of words as long as an erased name, writes it in lower case with single spaces, hashes it and looks it up. For "Alice Example reviewed this" and an erased name of two words it looks up "alice example", "example reviewed" and "reviewed this".
 
@@ -974,7 +989,7 @@ Estimated requests for a project with 10,000 issues (1,500 open), 5,000 merge re
 
 ### Deletion, Retention and Audit
 
-- **Deletion**: a project or a connection as in [3.8.8](#388-scheduling-deadline-and-liveness). `DELETE /data` removes a whole tenant: it raises the version of all its connections, which stops running syncs, then deletes all rows and files of the tenant except `glm_erased_people`, see [3.8.7](#387-erasing-a-person).
+- **Deletion**: a project or a connection as in [3.8.8](#388-scheduling-deadline-and-liveness). `DELETE /data` removes a whole tenant: it raises the version of all its connections, which waits for running writes and stops running syncs as in [3.8.6](#386-confidential-data), then deletes all rows and files of the tenant except `glm_erased_people`, see [3.8.7](#387-erasing-a-person).
 - **Retention**: at the start of each sync, raw responses of the tenant older than `response_max_age_days` are deleted, in the database and in files.
 - **Audit**: every sync, read, deletion, erasure and change of a connection writes one log event with the target `gitlab_mirror::audit`: caller, tenant, connection, project, action and result, without content. A sync is also traceable through its session, which holds the caller. The log pipeline of the deployment keeps these events.
 
