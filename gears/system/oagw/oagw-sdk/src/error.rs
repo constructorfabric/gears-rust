@@ -222,7 +222,9 @@ pub enum ServiceGatewayError {
         /// [`crate::precondition::ACCESS_KEY_ID_REF`],
         /// [`crate::precondition::SECRET_ACCESS_KEY_REF`],
         /// [`crate::precondition::SESSION_TOKEN_REF`],
-        /// [`crate::precondition::PRIVATE_KEY_REF`]), or
+        /// [`crate::precondition::PRIVATE_KEY_REF`],
+        /// [`crate::precondition::USERNAME_REF`],
+        /// [`crate::precondition::PASSWORD_REF`]), or
         /// [`crate::precondition::MANAGED_BY`].
         subject: String,
         detail: String,

@@ -11,6 +11,7 @@ from .helpers import (
     APIKEY_AUTH_PLUGIN_ID,
     AWS_SIGV4_AUTH_PLUGIN_ID,
     BASIC_AUTH_PLUGIN_ID,
+    BEARER_AUTH_PLUGIN_ID,
     LOGGING_TRANSFORM_PLUGIN_ID,
     NOOP_AUTH_PLUGIN_ID,
     OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID,
@@ -41,6 +42,7 @@ _IMPLEMENTED_AUTH = [
     OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID,
     AWS_SIGV4_AUTH_PLUGIN_ID,
     OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID,
+    BASIC_AUTH_PLUGIN_ID,
 ]
 
 
@@ -153,7 +155,7 @@ def _case(case_id, part, body, expected):
             _violation("auth.type", "NOT_IMPLEMENTED", "is not implemented"),
         ),
         _case(
-            "catalog-only-auth-type", "C", {"auth": {"type": BASIC_AUTH_PLUGIN_ID}},
+            "catalog-only-auth-type", "C", {"auth": {"type": BEARER_AUTH_PLUGIN_ID}},
             _violation("auth.type", "NOT_IMPLEMENTED", "is not implemented"),
         ),
         _case(
@@ -343,13 +345,13 @@ def _invalid_argument(context: dict, detail: str = "Request validation failed") 
             marks=pytest.mark.scenario(_SCENARIO, part="A"),
         ),
         pytest.param(
-            {"auth": {"type": BASIC_AUTH_PLUGIN_ID}},
+            {"auth": {"type": BEARER_AUTH_PLUGIN_ID}},
             _invalid_argument({
                 "field_violations": [{
                     "field": "auth.type",
                     "reason": "NOT_IMPLEMENTED",
                     "description": (
-                        f"auth plugin '{BASIC_AUTH_PLUGIN_ID}' is not implemented; use one of ["
+                        f"auth plugin '{BEARER_AUTH_PLUGIN_ID}' is not implemented; use one of ["
                         + ", ".join(f'"{p}"' for p in _IMPLEMENTED_AUTH)
                         + "]"
                     ),

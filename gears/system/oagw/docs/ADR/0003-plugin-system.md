@@ -120,10 +120,11 @@ Included in `oagw` crate (`infra/plugin/`):
 **Auth Plugins**:
 
 - `ApiKeyAuthPlugin`: API key injection (header/query)
+- `BasicAuthPlugin`: HTTP Basic (RFC 7617) with a user name and a password from `cred_store`
 - `NoopAuthPlugin`: No authentication
 - `OAuth2ClientCredAuthPlugin`: OAuth2 client credentials flow (registered twice — `Form` and `Basic` client-auth-method variants — see [ADR: OAuth2 Client Credentials Auth Plugin](./0016-oauth2-client-credentials-auth-plugin.md))
 
-`cf.core.oagw.basic.v1` and `cf.core.oagw.bearer.v1` are reserved GTS identifiers cataloged in the types-registry with no backing `AuthPlugin` implementation in `infra/plugin/`.
+`cf.core.oagw.bearer.v1` is a reserved GTS identifier cataloged in the types-registry with no backing `AuthPlugin` implementation in `infra/plugin/`.
 
 **Guard Plugins**:
 
