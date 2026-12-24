@@ -20,12 +20,20 @@
 //! stream open, matching `streaming_tests.rs`'s same raw-router pattern.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use authz_resolver_sdk::{EvaluationRequest, PolicyEnforcer};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use chrono::Utc;
 use event_broker_sdk::Sequence;
+use event_broker_sdk::api::Position;
+use event_broker_sdk::backend::{
+    AppendRequest, Appended, Backend, BackendError, Dedup, LogClaim, Provisioning, TopicPartition,
+    TopicSpec, Wait, Watch,
+};
+use event_broker_sdk::models::{Event as SdkEvent, PartitionRange, TopicSegment};
+use memory_event_broker_plugin::MemoryBackend;
 use serde_json::json;
 use tokio_stream::StreamExt;
 use toolkit_gts::GtsInstanceId;
@@ -555,6 +563,284 @@ async fn a_join_during_a_spec_cache_fault_answers_503() {
         json!({
             "items": [],
             "page_info": { "next_cursor": null, "prev_cursor": null, "limit": 25 },
+        })
+    );
+}
+
+/// A memory backend that says whether it has started as the test sets it. Its
+/// operations answer either way, so a refusal can only come from what it says.
+struct SwitchedBackend {
+    inner: MemoryBackend,
+    started: AtomicBool,
+}
+
+impl SwitchedBackend {
+    fn not_started() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemoryBackend::new(),
+            started: AtomicBool::new(false),
+        })
+    }
+
+    fn finish_starting(&self) {
+        self.started.store(true, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl Backend for SwitchedBackend {
+    async fn provision(
+        &self,
+        topic: &TopicSpec,
+        claim: &LogClaim,
+    ) -> Result<Provisioning, BackendError> {
+        self.inner.provision(topic, claim).await
+    }
+    async fn append(&self, request: &AppendRequest<'_>) -> Result<Appended, BackendError> {
+        self.inner.append(request).await
+    }
+    fn dedup(&self) -> Dedup {
+        self.inner.dedup()
+    }
+    fn max_events_per_append(&self) -> usize {
+        self.inner.max_events_per_append()
+    }
+    async fn read(
+        &self,
+        at: &TopicPartition,
+        offset: Sequence,
+        max_events: usize,
+        wait: Wait,
+    ) -> Result<Vec<SdkEvent>, BackendError> {
+        self.inner.read(at, offset, max_events, wait).await
+    }
+    async fn resolve(
+        &self,
+        at: &TopicPartition,
+        position: Position,
+    ) -> Result<Sequence, BackendError> {
+        self.inner.resolve(at, position).await
+    }
+    fn watch(&self) -> Watch<'_> {
+        self.inner.watch()
+    }
+    async fn query(
+        &self,
+        at: &TopicPartition,
+        range: PartitionRange,
+    ) -> Result<Vec<TopicSegment>, BackendError> {
+        self.inner.query(at, range).await
+    }
+    fn started(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
+    }
+}
+
+/// A JOIN on a topic whose storage backend has not finished starting is answered
+/// `503`, retryable, and leaves no subscription behind; the same JOIN succeeds
+/// once the backend has started.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn a_join_before_the_backend_has_started_answers_503_and_leaves_no_subscription() {
+    const TENANT: Uuid = Uuid::from_u128(0x7e7a_0504);
+    let backend = SwitchedBackend::not_started();
+    let harness = EventBrokerHarness::builder()
+        .with_backend(backend.clone())
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1", "partitions": 1 },
+        ])))
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let request = json!({
+        "consumer_group": group,
+        "client_agent": "test-agent",
+        "interests": [{
+            "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
+            "subject_tenant": TENANT, "ownership_filter": "entire_tenant",
+            "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+        }],
+    });
+
+    let refused = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&request))
+        .send()
+        .await;
+
+    refused.assert_status(503);
+    assert_eq!(
+        refused.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.service_unavailable.v1~",
+            "title": "Service Unavailable",
+            "status": 503,
+            "detail": "Service temporarily unavailable",
+            "instance": "/event-broker/v1/subscriptions",
+            "context": {},
+        })
+    );
+    let logged = std::cell::RefCell::new(Vec::new());
+    logs_assert(|lines| {
+        *logged.borrow_mut() = mapping_lines(lines);
+        Ok(())
+    });
+    assert_eq!(
+        logged.into_inner(),
+        vec![
+            "WARN answering 503 with the generic body error=storage backend unavailable: \
+             event storage backend unavailable: backend unavailable: the storage backend of \
+             topic 'gts.cf.core.events.topic.v1~x.eb.t1.topic.v1' has not finished starting"
+                .to_owned()
+        ]
+    );
+    let listed = harness.api_v1().get_subscriptions().send().await;
+    listed.assert_status(200);
+    assert_eq!(
+        listed.json(),
+        json!({
+            "items": [],
+            "page_info": { "next_cursor": null, "prev_cursor": null, "limit": 25 },
+        })
+    );
+
+    backend.finish_starting();
+    let joined = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&request))
+        .send()
+        .await;
+
+    joined.assert_status(201);
+    let body = joined.json();
+    let id = body["id"].as_str().expect("id must be a string").to_owned();
+    let created_at = body["created_at"]
+        .as_str()
+        .expect("created_at must be a string")
+        .to_owned();
+    assert_eq!(
+        body,
+        json!({
+            "id": id,
+            "consumer_group": group,
+            "client_agent": "test-agent",
+            "interests": [{
+                "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
+                "subject_tenant": TENANT,
+                "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+                "ownership_filter": "entire_tenant",
+                "barrier_mode": "respect",
+                "filter": null,
+                "unmatched_types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+            }],
+            "assigned": [
+                { "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1", "partition": 0 },
+            ],
+            "topology_version": 1,
+            "created_at": created_at,
+        })
+    );
+}
+
+/// An unregistered topic is a `404` whatever its backend's state: retrying the
+/// JOIN would not help.
+#[tokio::test]
+async fn a_join_for_an_unregistered_topic_answers_404_before_the_backend_has_started() {
+    const TENANT: Uuid = Uuid::from_u128(0x7e7a_0505);
+    let harness = EventBrokerHarness::builder()
+        .with_backend(SwitchedBackend::not_started())
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let resp = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "test-agent",
+            "interests": [{
+                "topic": "gts.cf.core.events.topic.v1~x.eb.missing.topic.v1",
+                "subject_tenant": TENANT, "ownership_filter": "entire_tenant",
+                "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+            }],
+        })))
+        .send()
+        .await;
+
+    resp.assert_status(404);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.not_found.v1~",
+            "title": "Not Found",
+            "status": 404,
+            "detail": "topic 'gts.cf.core.events.topic.v1~x.eb.missing.topic.v1' is not registered",
+            "instance": "/event-broker/v1/subscriptions",
+            "context": {
+                "resource_name": "gts.cf.core.events.topic.v1~x.eb.missing.topic.v1",
+                "resource_type": "gts.cf.core.events.topic.v1~",
+            },
+        })
+    );
+}
+
+/// A caller the policy refuses gets its `403` whatever the backend's state, so
+/// the `503` tells it nothing about a topic it may not consume.
+#[tokio::test]
+async fn a_join_the_policy_refuses_answers_403_before_the_backend_has_started() {
+    const TENANT: Uuid = Uuid::from_u128(0x7e7a_0506);
+    let harness = EventBrokerHarness::builder()
+        .with_backend(SwitchedBackend::not_started())
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1", "partitions": 1 },
+        ])))
+        .with_policy_enforcer(PolicyEnforcer::new(Arc::new(DenyingAuthZ {
+            deny_if: |req: &EvaluationRequest| req.resource.properties.contains_key("topic_id"),
+        })))
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let resp = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "test-agent",
+            "interests": [{
+                "topic": "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1",
+                "subject_tenant": TENANT, "ownership_filter": "entire_tenant",
+                "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+            }],
+        })))
+        .send()
+        .await;
+
+    resp.assert_status(403);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.permission_denied.v1~",
+            "title": "Permission Denied",
+            "status": 403,
+            "detail": "You do not have permission to perform this operation",
+            "instance": "/event-broker/v1/subscriptions",
+            "context": {
+                "reason": "access denied by policy",
+                "resource_type": "gts.cf.core.events.topic.v1~",
+            },
         })
     );
 }

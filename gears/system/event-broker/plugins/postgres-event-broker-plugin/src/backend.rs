@@ -107,6 +107,10 @@ impl Backend for PostgresBackend {
         Ok(())
     }
 
+    fn started(&self) -> bool {
+        self.shared.pool().is_ok()
+    }
+
     /// Ends the startup, `LISTEN` and notifier tasks and the maintenance,
     /// waits for them, and closes both pools; every operation after it is
     /// `Unavailable`.

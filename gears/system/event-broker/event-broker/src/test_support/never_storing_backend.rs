@@ -85,6 +85,10 @@ impl Backend for NeverStoringBackend {
         self.inner.start().await
     }
 
+    fn started(&self) -> bool {
+        self.inner.started()
+    }
+
     async fn stop(&self, deadline: CancellationToken) {
         self.inner.stop(deadline).await;
     }

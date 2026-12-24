@@ -206,14 +206,13 @@ The plugin talks to PostgreSQL through `sqlx` directly, following the cluster ge
 - **`LISTEN` connection.** A `PgListener` on its own connection outside the pools, held in `LISTEN evbk__head`. An entry holds at most `pools.main + 1` connections in a delivery process, and `pools.main + 1 + pools.background + detacher.concurrency` where the maintenance runs.
 - **Notifier.** Under `head_notify: after_commit` (§2.3), one worker borrows a main-pool connection for each send.
 - **Names.** Each kind of connection sets its `application_name`, so `pg_stat_activity` tells them apart: `evbk-main`, `evbk-background`, `evbk-listen`, `evbk-detacher`. `try_recv` returning `Ok(None)` means sqlx reconnected and notifications may be lost: the watch emits every subscribed partition's current head again (§4.7). An error reconnects with jittered exponential backoff, 1 s to 30 s.
-- **Startup task.** `build` validates the settings and connects nothing. `start` starts one task and returns at once; it never fails because the database is unreachable (feature 0007 §2.7). The task, retrying with backoff until it succeeds or the backend is stopped:
+- **Startup task.** `build` validates the settings and connects nothing. `start` starts one task and returns at once; it never fails because the database is unreachable (feature 0007 §2.7). Until its checks and migrations are done, `started` is `false`, every operation returns `Unavailable`, and the broker refuses a JOIN on a topic of this entry with `503`. The task, retrying with backoff until it succeeds or the backend is stopped:
   1. connects the pool, checks `server_version_num >= 140000` and `transaction_isolation = read committed`;
   2. `CREATE SCHEMA IF NOT EXISTS {schema}`;
   3. runs the embedded migrations (`sqlx::migrate!`, §3.2);
   4. connects the `LISTEN` connection, and under `head_notify: after_commit` starts the notifier;
   5. where the role runs it, makes the background pool and starts the maintenance workers (§4.9).
 - **PgBouncer.** A transaction-mode pooler cannot be detected from a client: it would silently detach the `LISTEN` session. As in the cluster gear's PostgreSQL plugin, the operator declares it with `pgbouncer_transaction_mode: true`, and `build` refuses that with `InvalidConfig`.
-  Until it completes, every operation returns `Unavailable` and readiness reports the entry as not ready.
 - **Stop.** `stop` ends the startup task, the listener and the maintenance workers and waits for them, then closes the pool; every operation after it is `Unavailable`. Both waits give up once the gear's deadline is cancelled. The tasks run on a `TaskTracker` per instance, so `stop` waits for what the startup task started too. A worker's pass still running at `stop` is dropped after `toolkit-taskward`'s stop grace; its transaction rolls back, and a detach cut off there is finished by the next start (§4.9).
 
 ### 3.2 Migrations

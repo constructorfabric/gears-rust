@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from .postgres import PostgresServer
 from .stack import Stack
 
 LEAKY_SERVICE = """\
@@ -23,12 +24,15 @@ def test_a_logged_client_secret_is_redacted_and_fails_the_teardown(tmp_path):
     service = binaries / "reports-oop"
     service.write_text(LEAKY_SERVICE, encoding="utf-8")
     service.chmod(0o755)
-    stack = Stack(binaries, folder)
+    # Never started: the service gets a database URL, so nothing connects to it.
+    stack = Stack(binaries, folder, PostgresServer())
     variables = {**stack.worker_secrets([stack.tenants[0]]), **stack.committed_worker_secrets}
 
     with pytest.raises(RuntimeError) as raised:
         with stack.stopped_at_the_end():
-            status, log = stack.run_service_to_exit("leaky", "", variables)
+            status, log = stack.run_service_to_exit(
+                "leaky", "", {**variables, "REPORTS_DATABASE_URL": "postgres://unused"}
+            )
 
     # A failed assertion prints the log, so a secret that is still in it is replaced by its name.
     for variable, secret in variables.items():

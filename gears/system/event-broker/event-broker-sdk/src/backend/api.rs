@@ -90,6 +90,15 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
+    /// Whether the startup work behind [`start`](Self::start) has completed.
+    /// While `false`, every operation answers `Unavailable`. It turns `true`
+    /// once and stays so, also after [`stop`](Self::stop) and while the medium
+    /// is unreachable. It reads memory only: no statement, no wait. A backend
+    /// with no such work keeps the default.
+    fn started(&self) -> bool {
+        true
+    }
+
     /// Stops this instance's own work and returns once it has ended: in good
     /// order until `deadline` is cancelled, then at once. Touches no other
     /// instance, even one over the same storage; harmless before `start` and

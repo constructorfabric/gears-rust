@@ -70,6 +70,7 @@ on_both!(
     a_server_that_does_not_flush_every_commit_is_refused_unless_allowed,
     a_clock_step_back_does_not_lower_seq_time,
     stop_closes_every_connection_even_past_its_deadline,
+    a_backend_is_started_once_its_startup_completed,
 );
 
 fn topic() -> GtsInstanceId {
@@ -1183,4 +1184,48 @@ async fn stop_closes_every_connection_even_past_its_deadline(engine: Engine) {
 
     settles(0, open).await;
     drop(stopped);
+}
+
+/// The backend counts as started from the end of its startup on, a stopped one
+/// included.
+async fn a_backend_is_started_once_its_startup_completed(engine: Engine) {
+    let server = common::server(engine, "started").await;
+    let backend = common::built(
+        &server.url,
+        &common::fresh_database(),
+        serde_json::json!({}),
+    )
+    .await;
+    let after_build = backend.started();
+
+    backend.start().await.unwrap();
+    common::started(backend.as_ref()).await;
+    let once_answering = backend.started();
+    backend.stop(CancellationToken::new()).await;
+    let after_stop = backend.started();
+
+    assert_eq!(
+        (after_build, once_answering, after_stop),
+        (false, true, true)
+    );
+}
+
+/// `start` returns with nothing connected, and a backend whose server does not
+/// answer does not count as started, stopped or not. Nothing listens on port 1,
+/// so no engine takes part.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backend_whose_server_is_unreachable_is_not_started() {
+    let backend = common::built(
+        "mysql://root@127.0.0.1:1/test",
+        &common::fresh_database(),
+        serde_json::json!({}),
+    )
+    .await;
+
+    backend.start().await.unwrap();
+    let after_start = backend.started();
+    backend.stop(CancellationToken::new()).await;
+    let after_stop = backend.started();
+
+    assert_eq!((after_start, after_stop), (false, false));
 }

@@ -105,6 +105,10 @@ impl Backend for SqliteBackend {
         Ok(())
     }
 
+    fn started(&self) -> bool {
+        self.shared.opened().is_ok()
+    }
+
     /// Ends the startup task and the sweep, waits for them, and closes the
     /// pool; every operation after it is `Unavailable`. Other instances over
     /// the file keep their own pools and workers.

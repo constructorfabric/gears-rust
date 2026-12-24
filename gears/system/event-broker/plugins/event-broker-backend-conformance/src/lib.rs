@@ -44,8 +44,8 @@ pub use dedup::{
 pub use durability::{appended_events_survive_a_rebuild, tail_read_sees_another_instance};
 pub use harness::{Harness, Unreachable};
 pub use lifecycle::{
-    start_succeeds_with_the_medium_unreachable, stop_ends_the_workers,
-    stop_is_harmless_unstarted_and_repeated,
+    an_answering_backend_has_started, start_succeeds_with_the_medium_unreachable,
+    stop_ends_the_workers, stop_is_harmless_unstarted_and_repeated,
 };
 pub use provision::{
     not_provisioned_everywhere, provision_compare_and_set,

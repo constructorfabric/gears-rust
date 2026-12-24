@@ -108,6 +108,9 @@ pub trait Backend: Send + Sync {
     /// Starts this instance's own work; default: nothing (§2.7).
     async fn start(&self) -> Result<(), BackendError> { Ok(()) }
 
+    /// Whether the startup work behind `start` has completed; default: yes, for a backend with none (§2.7).
+    fn started(&self) -> bool { true }
+
     /// Stops it and waits for it, in good order until `deadline` is cancelled; default: nothing (§2.7).
     async fn stop(&self, _deadline: CancellationToken) {}
 }
@@ -315,7 +318,8 @@ pub enum Role {
 
 - `build` validates the settings, including how the plugin talks to its medium. Nothing runs and nothing connects until `start`.
 - **One lifecycle per instance.** Each backend `build` returns is one instance; a provider may build several of one type, and they may share storage. `start` and `stop` act on the instance they are called on and never on another, even one over the same storage.
-- **Start.** The gear builds every backend in its `init` and starts each, in build order, when it begins serving. A dispatcher process reads and writes no event, and builds none. `start` starts whatever the instance runs in the background (retention, connection upkeep) and returns without waiting on the medium: an unreachable medium is a failed operation per topic (`Unavailable`) and a degraded readiness signal, never a failed start (feature 0005 C2). An error is a fault no retry fixes, and fails the gear's start. Operations before `start` answer `Unavailable` or succeed.
+- **Start.** The gear builds every backend in its `init` and starts each, in build order, when it begins serving. A dispatcher process reads and writes no event, and builds none. `start` starts whatever the instance runs in the background (retention, connection upkeep) and returns without waiting on the medium: an unreachable medium is a failed operation per topic (`Unavailable`), never a failed start (feature 0005 C2). An error is a fault no retry fixes, and fails the gear's start. Operations before `start` answer `Unavailable` or succeed.
+- **Started.** `started` says whether the startup work behind `start` has completed: connecting, checking and migrating the medium, for a backend that does so in the background. While it is `false`, every operation answers `Unavailable`. It turns `true` once and stays so, also after `stop` and while the medium is unreachable. It reads memory only: no statement and no wait. A backend with no such work keeps the default, `true`. JOIN asks it of the backend of each interest's topic, once the topic is found registered: while one has not started, the JOIN answers `503` and creates neither a routing marker nor a member, because the SEEK that follows a JOIN needs the backend. The gear's readiness check does not read it.
 - **Stop.** When the gear stops serving, after its own workers have ended, it stops each backend in reverse order. `stop` returns once the instance's work has ended: in good order until `deadline` is cancelled, then at once. It is harmless before `start` and when called again; an instance is not started again after it. Operations after `stop` answer `Unavailable` or succeed.
 - A `build` error names the setting and the rule it breaks. It never carries a setting's value or a deserializer's message quoting one, since settings hold expanded `${VAR}` secrets.
 

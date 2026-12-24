@@ -366,7 +366,8 @@ async def test_the_service_publishes_the_contract_before_it_starts(stack, new_pl
     new_platform.start_policy()
     assert await _contract(new_platform) == []
 
-    new_platform.start_api()
+    # Only `start_platform` creates the shared `reports` database.
+    new_platform.start_api(database=new_platform.new_reports_database("reports"))
 
     finished = await new_platform.log_lines("reports-api", "reconciliation finished", count=3)
     [admitted] = [line for line in finished if line["span"]["publisher"] == "reports"]

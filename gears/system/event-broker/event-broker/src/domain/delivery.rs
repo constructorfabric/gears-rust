@@ -224,7 +224,8 @@ pub trait DeliveryService: Send + Sync {
     /// "Subscription Lifecycle"), and reports the interest entries that match no
     /// registered event type. Only the principal that created an anonymous
     /// group, in its tenant, may JOIN it, and the policy must allow `consume`
-    /// on the group.
+    /// on the group. While the storage backend of an interest's topic has not
+    /// finished starting, it answers `StorageUnavailable` and creates nothing.
     async fn join(
         &self,
         ctx: &SecurityContext,
@@ -1295,6 +1296,17 @@ where
                     message: format!("topic '{}' is not registered", interest.topic),
                     resource: interest.topic.to_string(),
                 })?;
+            // Refused before any marker or member exists: the SEEK that follows a
+            // JOIN needs the backend, so a member admitted now would be of no use.
+            if !self.backend_resolver.resolve(&topic).started() {
+                return Err(
+                    event_broker_sdk::backend::BackendError::unavailable(format!(
+                        "the storage backend of topic '{}' has not finished starting",
+                        topic.id
+                    ))
+                    .into(),
+                );
+            }
             topics.push(topic.id.clone());
             topic_interests.push(TopicInterest {
                 id: topic.id.clone(),

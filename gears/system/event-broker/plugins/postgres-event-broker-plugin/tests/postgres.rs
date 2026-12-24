@@ -838,6 +838,45 @@ async fn a_drifted_schema_fails_startup() {
     );
 }
 
+/// The backend counts as started from the end of its startup on, a stopped one
+/// included.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_is_started_once_its_startup_completed() {
+    let server = common::server("started").await;
+    let backend = common::built(&server.url, &common::fresh_schema(), serde_json::json!({})).await;
+    let after_build = backend.started();
+
+    backend.start().await.unwrap();
+    common::started(backend.as_ref()).await;
+    let once_answering = backend.started();
+    backend.stop(CancellationToken::new()).await;
+    let after_stop = backend.started();
+
+    assert_eq!(
+        (after_build, once_answering, after_stop),
+        (false, true, true)
+    );
+}
+
+/// `start` returns with nothing connected, and a backend whose server does not
+/// answer does not count as started, stopped or not. Nothing listens on port 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backend_whose_server_is_unreachable_is_not_started() {
+    let backend = common::built(
+        "postgres://postgres:postgres@127.0.0.1:1/postgres",
+        &common::fresh_schema(),
+        serde_json::json!({}),
+    )
+    .await;
+
+    backend.start().await.unwrap();
+    let after_start = backend.started();
+    backend.stop(CancellationToken::new()).await;
+    let after_stop = backend.started();
+
+    assert_eq!((after_start, after_stop), (false, false));
+}
+
 /// A retry blocked on a hung transaction's fence row gives up on
 /// `lock_timeout` (5 s) instead of waiting forever, and the outbox retries.
 #[tokio::test(flavor = "multi_thread")]

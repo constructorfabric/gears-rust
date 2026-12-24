@@ -36,7 +36,7 @@ Each test starts its own server (or uses `EB_TEST_POSTGRES_URL`) and a schema of
 
 | DESIGN | Case | Test |
 |---|---|---|
-| §3.1 | the default isolation, server version and schema are checked, and operations are `Unavailable` until startup completes | every test's `common::started`; conformance `start_succeeds_with_the_medium_unreachable` |
+| §3.1 | the default isolation, server version and schema are checked, and operations are `Unavailable`, and `started` is `false`, until startup completes | every test's `common::started`; `a_backend_is_started_once_its_startup_completed`; `a_backend_whose_server_is_unreachable_is_not_started`; conformance `start_succeeds_with_the_medium_unreachable`, `an_answering_backend_has_started` |
 | §3.2 | migrations are recorded in the plugin's own schema; a recorded migration that no longer matches keeps the backend `Unavailable` | `a_drifted_schema_fails_startup` |
 | §4.1 | `provision` creates one parent and its first segments per partition, a partition and retention row each and an `open` segment row per segment, with the names stored | `provision_creates_parents_and_first_segments` |
 | §4.1 | more than 9999 partitions is refused | `too_many_partitions_is_refused` |
