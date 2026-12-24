@@ -70,25 +70,22 @@ async fn main() -> anyhow::Result<()> {
     // handle never crosses the commit boundary by hand. Enqueue accumulates
     // into one handle with `+=`, returned as the closure's final value.
     let outbox = Arc::clone(handle.outbox());
-    in_transaction::<_, (), anyhow::Error>(&db, |tx| {
-        let outbox = Arc::clone(&outbox);
-        Box::pin(async move {
-            let mut wake = Wake::empty();
-            for i in 0..5u32 {
-                let payload = format!(r#"{{"order_id": {i}}}"#);
-                wake += outbox
-                    // payload_type is user-defined — convention: mime base + vendor domain type
-                    .enqueue(
-                        tx,
-                        Record::to("orders", i % 2)
-                            .payload(payload.into_bytes(), "application/json;orders.created.v1")
-                            .build()?,
-                    )
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-            }
-            Ok(((), wake))
-        })
+    in_transaction::<_, (), anyhow::Error>(&db, async |tx| {
+        let mut wake = Wake::empty();
+        for i in 0..5u32 {
+            let payload = format!(r#"{{"order_id": {i}}}"#);
+            wake += outbox
+                // payload_type is user-defined — convention: mime base + vendor domain type
+                .enqueue(
+                    tx,
+                    Record::to("orders", i % 2)
+                        .payload(payload.into_bytes(), "application/json;orders.created.v1")
+                        .build()?,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        }
+        Ok(((), wake))
     })
     .await?;
     println!("Enqueued 5 messages across 2 partitions");

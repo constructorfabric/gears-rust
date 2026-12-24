@@ -123,7 +123,6 @@ mod secure_conn;
 mod select;
 mod tests;
 mod tx_config;
-mod tx_error;
 
 // Public API re-exports
 
@@ -153,9 +152,6 @@ pub use db::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
 pub use db::{
     in_transaction_for_testing, transaction_id_for_testing, transaction_isolation_for_testing,
 };
-
-// Transaction error types (no SeaORM types leaked)
-pub use tx_error::{InfraError, TxError};
 
 // Transaction configuration (no SeaORM types leaked)
 pub use tx_config::{TxAccessMode, TxConfig, TxIsolationLevel};

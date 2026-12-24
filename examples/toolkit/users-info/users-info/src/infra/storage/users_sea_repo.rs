@@ -9,7 +9,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{EntityTrait, QueryFilter, Set};
 use toolkit_db::odata::{LimitCfg, paginate_odata};
 use toolkit_db::secure::{
-    DBRunner, DbTx, SecureDeleteExt, SecureEntityExt, secure_insert, secure_update_with_scope,
+    DBRunner, SecureDeleteExt, SecureEntityExt, secure_insert, secure_update_with_scope,
 };
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
@@ -43,7 +43,8 @@ impl UsersRepository for OrmUsersRepository {
             .secure()
             .scope_with(scope)
             .one(conn)
-            .await?;
+            .await
+            .map_err(db_err)?;
         Ok(found.map(Into::into))
     }
 
@@ -73,8 +74,8 @@ impl UsersRepository for OrmUsersRepository {
         &self,
         conn: &C,
         scope: &AccessScope,
-        user: &User,
-    ) -> Result<(), DomainError> {
+        user: User,
+    ) -> Result<User, DomainError> {
         let m = UserAM {
             id: Set(user.id),
             tenant_id: Set(user.tenant_id),
@@ -84,8 +85,10 @@ impl UsersRepository for OrmUsersRepository {
             updated_at: Set(user.updated_at),
         };
 
-        let _ = secure_insert::<UserEntity>(m, scope, conn).await?;
-        Ok(())
+        let _ = secure_insert::<UserEntity>(m, scope, conn)
+            .await
+            .map_err(db_err)?;
+        Ok(user)
     }
 
     async fn update<C: DBRunner>(
@@ -103,7 +106,9 @@ impl UsersRepository for OrmUsersRepository {
             updated_at: Set(user.updated_at),
         };
 
-        let _ = secure_update_with_scope::<UserEntity>(m, scope, user.id, conn).await?;
+        let _ = secure_update_with_scope::<UserEntity>(m, scope, user.id, conn)
+            .await
+            .map_err(db_err)?;
         Ok(user)
     }
 
@@ -118,45 +123,41 @@ impl UsersRepository for OrmUsersRepository {
             .secure()
             .scope_with(scope)
             .exec(conn)
-            .await?;
+            .await
+            .map_err(db_err)?;
 
         Ok(result.rows_affected > 0)
     }
 
-    async fn tenant_for_authorization<C: DBRunner>(
+    async fn exists<C: DBRunner>(
         &self,
         conn: &C,
+        scope: &AccessScope,
         id: Uuid,
-    ) -> Result<Option<Uuid>, DomainError> {
-        // SAFETY(multi-tenant bypass): the PDP needs the owner to issue a scope.
-        // Return only the tenant ID and re-read the user under that scope.
-        let scope = AccessScope::allow_all();
-        Ok(self.get(conn, &scope, id).await?.map(|user| user.tenant_id))
+    ) -> Result<bool, DomainError> {
+        let found = UserEntity::find()
+            .filter(sea_orm::Condition::all().add(Expr::col(Column::Id).eq(id)))
+            .secure()
+            .scope_with(scope)
+            .one(conn)
+            .await
+            .map_err(db_err)?;
+        Ok(found.is_some())
     }
 
-    async fn id_in_use(&self, tx: &DbTx<'_>, id: Uuid) -> Result<bool, DomainError> {
-        // SAFETY(multi-tenant bypass): IDs share a global primary key. Only
-        // the conflict flag leaves the repository.
-        let scope = AccessScope::allow_all();
+    async fn count_by_email<C: DBRunner>(
+        &self,
+        conn: &C,
+        scope: &AccessScope,
+        email: &str,
+    ) -> Result<u64, DomainError> {
         let count = UserEntity::find()
-            .filter(Expr::col(Column::Id).eq(id))
+            .filter(sea_orm::Condition::all().add(Expr::col(Column::Email).eq(email)))
             .secure()
-            .scope_with(&scope)
-            .count(tx)
-            .await?;
-        Ok(count > 0)
-    }
-
-    async fn email_in_use(&self, tx: &DbTx<'_>, email: &str) -> Result<bool, DomainError> {
-        // SAFETY(multi-tenant bypass): the service rejects duplicate emails
-        // across tenants. Only the conflict flag leaves the repository.
-        let scope = AccessScope::allow_all();
-        let count = UserEntity::find()
-            .filter(Expr::col(Column::Email).eq(email))
-            .secure()
-            .scope_with(&scope)
-            .count(tx)
-            .await?;
-        Ok(count > 0)
+            .scope_with(scope)
+            .count(conn)
+            .await
+            .map_err(db_err)?;
+        Ok(count)
     }
 }

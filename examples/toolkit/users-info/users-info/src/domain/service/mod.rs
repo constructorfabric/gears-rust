@@ -47,27 +47,25 @@
 //!
 //! ## Connection Management
 //!
-//! Services share an `AsyncDBProvider<DomainError>`. Single queries use `conn()?`.
-//! For user creation and updates, the service obtains the authorization scope
-//! before requesting `TxConfig::serializable()`. Updates re-read the user under
-//! that scope and verify that the tenant still matches the policy decision.
-//! Each attempt of `transaction_with_retry` runs the uniqueness checks and
-//! write on the same `tx`. The task-local guard rejects `conn()` in the closure.
-//! `DomainError` preserves database errors for contention checks. The service
-//! sends notifications and publishes events only after commit.
+//! Services acquire database connections internally via `DBProvider`. Handlers
+//! do NOT touch database objects - they simply call service methods with
+//! business parameters only.
+//!
+//! This design:
+//! - Keeps handlers clean and focused on HTTP concerns
+//! - Maintains transaction safety via the task-local guard
 
 use std::sync::Arc;
 
 use toolkit_macros::domain_model;
 
-use crate::domain::error::DomainError;
 use crate::domain::events::UserDomainEvent;
 use crate::domain::ports::{AuditPort, EventPublisher, UsersMetricsPort};
 use crate::domain::repos::{AddressesRepository, CitiesRepository, UsersRepository};
 use authz_resolver_sdk::AuthZResolverApi;
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::ResourceType;
-use toolkit_db::AsyncDBProvider;
+use toolkit_db::DBProvider;
 use toolkit_db::odata::LimitCfg;
 
 mod addresses;
@@ -148,7 +146,7 @@ pub(crate) use addresses::AddressesService;
 pub(crate) use cities::CitiesService;
 pub(crate) use users::UsersService;
 
-pub(crate) type DbProvider = AsyncDBProvider<DomainError>;
+pub(crate) type DbProvider = DBProvider<toolkit_db::DbError>;
 
 /// Configuration for the domain service
 #[domain_model]
@@ -183,7 +181,7 @@ impl ServiceConfig {
 //
 // # Database Access
 //
-// Services acquire database connections internally via `AsyncDBProvider`. Handlers
+// Services acquire database connections internally via `DBProvider`. Handlers
 // do NOT touch database objects - they call service methods with business
 // parameters only (e.g., `svc.users.get_user(&ctx, id)`).
 //

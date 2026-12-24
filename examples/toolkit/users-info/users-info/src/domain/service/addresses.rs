@@ -51,7 +51,7 @@ impl<R: AddressesRepository, U: UsersRepository> AddressesService<R, U> {
     ) -> Result<Address, DomainError> {
         debug!("Getting address by id");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         // Prefetch: load address to extract owner properties for PDP.
         // PDP returns a narrow `eq` constraint instead of expanding the subtree.
@@ -98,7 +98,7 @@ impl<R: AddressesRepository, U: UsersRepository> AddressesService<R, U> {
     ) -> Result<Page<Address>, DomainError> {
         debug!("Listing addresses with cursor pagination");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         let scope = self
             .policy_enforcer
@@ -125,7 +125,7 @@ impl<R: AddressesRepository, U: UsersRepository> AddressesService<R, U> {
     ) -> Result<Option<Address>, DomainError> {
         debug!("Getting address by user_id");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         let scope = self
             .policy_enforcer
@@ -155,7 +155,7 @@ impl<R: AddressesRepository, U: UsersRepository> AddressesService<R, U> {
     ) -> Result<Address, DomainError> {
         info!("Upserting address for user");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         // Prefetch: load user and existing address without authorization scope.
         // These internal reads extract tenant_id for the PDP request — no data
@@ -246,7 +246,7 @@ impl<R: AddressesRepository, U: UsersRepository> AddressesService<R, U> {
     ) -> Result<(), DomainError> {
         info!("Deleting address for user");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         // Prefetch: load existing address to extract owner properties for PDP.
         let prefetch_scope = AccessScope::allow_all();
@@ -288,7 +288,7 @@ impl<R: AddressesRepository, U: UsersRepository> AddressesService<R, U> {
     ) -> Result<Address, DomainError> {
         info!("Creating new address");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         // Prefetch: load user without authorization scope. This internal read
         // extracts tenant_id for the PDP request — no data is leaked to the
@@ -347,7 +347,7 @@ impl<R: AddressesRepository, U: UsersRepository> AddressesService<R, U> {
     ) -> Result<Address, DomainError> {
         info!("Updating address");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         // Prefetch: load existing address to extract owner properties for PDP.
         // Authorization is enforced on the mutation below via the narrowed scope.
@@ -394,7 +394,7 @@ impl<R: AddressesRepository, U: UsersRepository> AddressesService<R, U> {
     pub async fn delete_address(&self, ctx: &SecurityContext, id: Uuid) -> Result<(), DomainError> {
         info!("Deleting address");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         // Prefetch: load existing address to extract owner properties for PDP.
         // Authorization is enforced on the delete below via the narrowed scope.

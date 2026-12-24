@@ -182,20 +182,15 @@ mod tests {
     /// transaction with no retries.
     #[cfg(feature = "sqlite")]
     async fn read_then_write(db: crate::Db) -> Result<(), crate::DbError> {
-        fn no_retry(_: &crate::DbError) -> Option<&DbErr> {
-            None
-        }
-        db.transaction_with_retry_max(crate::secure::TxConfig::default(), 1, no_retry, |tx| {
-            Box::pin(async move {
-                tx.tx
-                    .query_one_raw(sea_orm::Statement::from_string(
-                        DbBackend::Sqlite,
-                        "SELECT count(*) FROM t",
-                    ))
-                    .await?;
-                tx.tx.execute_unprepared("INSERT INTO t VALUES (2)").await?;
-                Ok(())
-            })
+        db.transaction(async |tx| {
+            tx.tx
+                .query_one_raw(sea_orm::Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT count(*) FROM t",
+                ))
+                .await?;
+            tx.tx.execute_unprepared("INSERT INTO t VALUES (2)").await?;
+            Ok(())
         })
         .await
     }
@@ -292,7 +287,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let [holder, by_params] = open_both_ways(&dir.path().join("db.sqlite3"), "immediate").await;
-        let provider = crate::AsyncDBProvider::<crate::DbError>::new(by_params);
+        let provider = crate::DBProvider::<crate::DbError>::new(by_params);
         holder
             .sea_internal()
             .execute_unprepared("CREATE TABLE t (x INTEGER)")

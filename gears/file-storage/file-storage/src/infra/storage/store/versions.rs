@@ -12,7 +12,6 @@ use file_storage_sdk::{File, FileVersion, VersionStatus};
 
 use crate::domain::audit::{AuditEntry, FileEvent};
 use crate::domain::error::DomainError;
-use crate::domain::error_convert::db_err;
 use crate::domain::etag;
 use crate::domain::multipart::{BindDecision, MultipartUploadState, StoredCompleteResult};
 use crate::domain::ports::{
@@ -39,7 +38,7 @@ impl Store {
         backend_path: &str,
         now: OffsetDateTime,
     ) -> Result<(), DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         let pending = pending_version(
             file_id,
             version_id,
@@ -60,7 +59,7 @@ impl Store {
         file_id: Uuid,
         version_id: Uuid,
     ) -> Result<Option<FileVersion>, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .versions
             .get(&conn, &AccessScope::allow_all(), file_id, version_id)
@@ -70,7 +69,7 @@ impl Store {
     /// List **all** versions of a file, newest first (unbounded; see
     /// `UNBOUNDED_VERSIONS`).
     pub async fn list_versions(&self, file_id: Uuid) -> Result<Vec<FileVersion>, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .versions
             .list_by_file(
@@ -105,7 +104,7 @@ impl Store {
             })
             .transpose()?;
 
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         let rows = self
             .repos
             .versions
@@ -164,56 +163,50 @@ impl Store {
         audit: AuditEntry,
         auto_bind: Option<AutoBindOnFinalize>,
     ) -> Result<FinalizeVersionOutcome, DomainError> {
-        let repos = self.repos.clone();
-        let versions = self.repos.versions.clone();
-        let audit_repo = self.repos.audit.clone();
         let hash_mode_str = hash_mode.as_str();
         let now = OffsetDateTime::now_utc();
         // Retryable: auto-bind locks `file_versions` then `files`, a file delete the opposite; can deadlock.
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let repos = repos.clone();
-                let versions = versions.clone();
-                let audit_repo = audit_repo.clone();
-                let hash_value = hash_value.clone();
-                let mime_type = mime_type.clone();
-                let manifest = manifest.clone();
-                let audit = audit.clone();
-                let auto_bind = auto_bind.clone();
-                Box::pin(async move {
-                    let scope = AccessScope::allow_all();
-                    let updated = versions
-                        .finalize(
-                            tx,
-                            &scope,
-                            file_id,
-                            version_id,
-                            size,
-                            hash_value,
-                            hash_mode_str,
-                            part_count,
-                            mime_type,
-                        )
-                        .await?;
-                    let bound = if updated {
-                        // Manifest and version row commit atomically.
-                        if let Some(manifest) = manifest {
-                            versions
-                                .insert_manifest(tx, &scope, version_id, &manifest, now)
-                                .await?;
-                        }
-                        audit_repo.insert(tx, &audit).await?;
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                let scope = AccessScope::allow_all();
+                let updated = self
+                    .repos
+                    .versions
+                    .finalize(
+                        tx,
+                        &scope,
+                        file_id,
+                        version_id,
+                        size,
+                        hash_value.clone(),
+                        hash_mode_str,
+                        part_count,
+                        mime_type.clone(),
+                    )
+                    .await?;
+                let bound = if updated {
+                    // Manifest and version row commit atomically.
+                    if let Some(manifest) = &manifest {
+                        self.repos
+                            .versions
+                            .insert_manifest(tx, &scope, version_id, manifest, now)
+                            .await?;
+                    }
+                    self.repos.audit.insert(tx, &audit).await?;
 
-                        auto_bind_in_tx(&repos, tx, file_id, version_id, auto_bind, now).await?
-                    } else {
-                        false
-                    };
-                    Ok::<FinalizeVersionOutcome, DomainError>(FinalizeVersionOutcome {
-                        updated,
-                        bound,
-                    })
-                })
+                    auto_bind_in_tx(
+                        &self.repos,
+                        tx,
+                        file_id,
+                        version_id,
+                        auto_bind.as_ref(),
+                        now,
+                    )
+                    .await?
+                } else {
+                    false
+                };
+                Ok(FinalizeVersionOutcome { updated, bound })
             })
             .await
     }
@@ -235,120 +228,120 @@ impl Store {
         auto_bind: Option<AutoBindOnFinalize>,
         finish: MultipartFinishSnapshot,
     ) -> Result<FinalizeMultipartOutcome, DomainError> {
-        let repos = self.repos.clone();
         let hash_mode_str = finish.hash_mode.as_str();
         let auto_bind_requested = auto_bind.is_some();
         let now = OffsetDateTime::now_utc();
         // Retryable: lock order `multipart_uploads` -> `file_versions` -> `files`; only the latter half can deadlock.
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let repos = repos.clone();
-                let manifest = manifest.clone();
-                let mime_type = mime_type.clone();
-                let finalize_audit = finalize_audit.clone();
-                let auto_bind = auto_bind.clone();
-                let finish = finish.clone();
-                Box::pin(async move {
-                    let scope = AccessScope::allow_all();
-                    let session_state = repos
-                        .multipart
-                        .lock_session_state(tx, finish.upload_id)
-                        .await?;
-                    let reclaimed_by_cleanup = match session_state.as_deref() {
-                        Some(state) => state == MultipartUploadState::Aborted.as_str(),
-                        None => true,
-                    };
-                    if reclaimed_by_cleanup {
-                        return Err(DomainError::conflict(
-                            crate::domain::error::MULTIPART_SESSION_RECLAIMED_BY_CLEANUP_MESSAGE,
-                        ));
-                    }
-                    let updated = repos
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                let scope = AccessScope::allow_all();
+                let session_state = self
+                    .repos
+                    .multipart
+                    .lock_session_state(tx, finish.upload_id)
+                    .await?;
+                let reclaimed_by_cleanup = match session_state.as_deref() {
+                    Some(state) => state == MultipartUploadState::Aborted.as_str(),
+                    None => true,
+                };
+                if reclaimed_by_cleanup {
+                    return Err(DomainError::conflict(
+                        crate::domain::error::MULTIPART_SESSION_RECLAIMED_BY_CLEANUP_MESSAGE,
+                    ));
+                }
+                let updated = self
+                    .repos
+                    .versions
+                    .finalize(
+                        tx,
+                        &scope,
+                        file_id,
+                        finish.version_id,
+                        finish.size,
+                        finish.content_hash.clone(),
+                        hash_mode_str,
+                        finish.part_count,
+                        mime_type.clone(),
+                    )
+                    .await?;
+                if !updated {
+                    return Ok(FinalizeMultipartOutcome {
+                        updated: false,
+                        bound: false,
+                        session_completed: false,
+                        current_etag: None,
+                    });
+                }
+
+                if let Some(manifest) = &manifest {
+                    self.repos
                         .versions
-                        .finalize(
-                            tx,
-                            &scope,
-                            file_id,
-                            finish.version_id,
-                            finish.size,
-                            finish.content_hash.clone(),
-                            hash_mode_str,
-                            finish.part_count,
-                            mime_type,
-                        )
+                        .insert_manifest(tx, &scope, finish.version_id, manifest, now)
                         .await?;
-                    if !updated {
-                        return Ok::<FinalizeMultipartOutcome, DomainError>(
-                            FinalizeMultipartOutcome {
-                                updated: false,
-                                bound: false,
-                                session_completed: false,
-                                current_etag: None,
-                            },
-                        );
+                }
+                self.repos.audit.insert(tx, &finalize_audit).await?;
+
+                let bound = auto_bind_in_tx(
+                    &self.repos,
+                    tx,
+                    file_id,
+                    finish.version_id,
+                    auto_bind.as_ref(),
+                    now,
+                )
+                .await?;
+
+                let decision = if bound {
+                    BindDecision::Bound
+                } else if auto_bind_requested {
+                    let fresh = self
+                        .repos
+                        .files
+                        .get(tx, &scope, file_id)
+                        .await?
+                        .ok_or_else(|| {
+                            DomainError::database(
+                                "file row missing during multipart finalize's fresh-etag read",
+                            )
+                        })?;
+                    BindDecision::Conflict {
+                        current_etag: etag::etag_for(&fresh),
                     }
+                } else {
+                    BindDecision::Manual
+                };
+                let (bind_state, result_etag, current_etag) =
+                    decision.outcome(file_id, finish.version_id);
 
-                    if let Some(manifest) = manifest {
-                        repos
-                            .versions
-                            .insert_manifest(tx, &scope, finish.version_id, &manifest, now)
-                            .await?;
-                    }
-                    repos.audit.insert(tx, &finalize_audit).await?;
+                let stored = StoredCompleteResult {
+                    version_id: finish.version_id,
+                    size: finish.size,
+                    content_hash: hex::encode(&finish.content_hash),
+                    hash_mode: hash_mode_str.to_owned(),
+                    part_count: finish.part_count.unwrap_or(1),
+                    bind_state: bind_state.as_str().to_owned(),
+                    etag: result_etag,
+                    current_etag: current_etag.clone(),
+                };
+                let result_json = serde_json::to_string(&stored)
+                    .map_err(|_| DomainError::database("failed to serialize complete result"))?;
 
-                    let bound =
-                        auto_bind_in_tx(&repos, tx, file_id, finish.version_id, auto_bind, now)
-                            .await?;
+                // Owner `None`: the won finalize CAS proves authorship, and an owner check would re-strand a
+                // stale completer; `in_progress` is accepted too (see `MultipartRepo::finish_complete`).
+                let session_completed = self
+                    .repos
+                    .multipart
+                    .finish_complete(tx, finish.upload_id, None, &result_json)
+                    .await?;
+                if session_completed {
+                    self.repos.audit.insert(tx, &finish.session_audit).await?;
+                }
 
-                    let decision = if bound {
-                        BindDecision::Bound
-                    } else if auto_bind_requested {
-                        let fresh =
-                            repos.files.get(tx, &scope, file_id).await?.ok_or_else(|| {
-                                DomainError::database(
-                                    "file row missing during multipart finalize's fresh-etag read",
-                                )
-                            })?;
-                        BindDecision::Conflict {
-                            current_etag: etag::etag_for(&fresh),
-                        }
-                    } else {
-                        BindDecision::Manual
-                    };
-                    let (bind_state, result_etag, current_etag) =
-                        decision.outcome(file_id, finish.version_id);
-
-                    let stored = StoredCompleteResult {
-                        version_id: finish.version_id,
-                        size: finish.size,
-                        content_hash: hex::encode(&finish.content_hash),
-                        hash_mode: hash_mode_str.to_owned(),
-                        part_count: finish.part_count.unwrap_or(1),
-                        bind_state: bind_state.as_str().to_owned(),
-                        etag: result_etag,
-                        current_etag: current_etag.clone(),
-                    };
-                    let result_json = serde_json::to_string(&stored).map_err(|_| {
-                        DomainError::database("failed to serialize complete result")
-                    })?;
-
-                    // Owner `None`: the won finalize CAS proves authorship, and an owner check would re-strand a
-                    // stale completer; `in_progress` is accepted too (see `MultipartRepo::finish_complete`).
-                    let session_completed = repos
-                        .multipart
-                        .finish_complete(tx, finish.upload_id, None, &result_json)
-                        .await?;
-                    if session_completed {
-                        repos.audit.insert(tx, &finish.session_audit).await?;
-                    }
-
-                    Ok(FinalizeMultipartOutcome {
-                        updated,
-                        bound,
-                        session_completed,
-                        current_etag,
-                    })
+                Ok(FinalizeMultipartOutcome {
+                    updated,
+                    bound,
+                    session_completed,
+                    current_etag,
                 })
             })
             .await
@@ -359,7 +352,7 @@ impl Store {
         &self,
         version_id: Uuid,
     ) -> Result<Option<String>, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .versions
             .get_manifest(&conn, &AccessScope::allow_all(), version_id)
@@ -370,7 +363,7 @@ impl Store {
         &self,
         version_ids: &[Uuid],
     ) -> Result<HashMap<Uuid, String>, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .versions
             .get_manifests(&conn, &AccessScope::allow_all(), version_ids)
@@ -389,33 +382,33 @@ impl Store {
         version_id: Uuid,
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
-        let versions = self.repos.versions.clone();
-        let audit_repo = self.repos.audit.clone();
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let versions = versions.clone();
-                let audit_repo = audit_repo.clone();
-                let audit = audit.clone();
-                Box::pin(async move {
-                    let scope = AccessScope::allow_all();
-                    // Re-read in-transaction: `is_current` mirrors `files.content_id`
-                    // (both flip together in `bind_atomic`).
-                    let Some(existing) = versions.get(tx, &scope, file_id, version_id).await?
-                    else {
-                        return Ok::<bool, DomainError>(false);
-                    };
-                    if existing.is_current {
-                        return Ok(false);
-                    }
-                    let rows_affected = versions.delete(tx, &scope, file_id, version_id).await?;
-                    if rows_affected == 0 {
-                        // Raced: a concurrent bind made it current after the read above.
-                        return Ok(false);
-                    }
-                    audit_repo.insert(tx, &audit).await?;
-                    Ok(true)
-                })
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                let scope = AccessScope::allow_all();
+                // Re-read in-transaction: `is_current` mirrors `files.content_id`
+                // (both flip together in `bind_atomic`).
+                let Some(existing) = self
+                    .repos
+                    .versions
+                    .get(tx, &scope, file_id, version_id)
+                    .await?
+                else {
+                    return Ok(false);
+                };
+                if existing.is_current {
+                    return Ok(false);
+                }
+                let rows_affected = self
+                    .repos
+                    .versions
+                    .delete(tx, &scope, file_id, version_id)
+                    .await?;
+                if rows_affected == 0 {
+                    // Raced: a concurrent bind made it current after the read above.
+                    return Ok(false);
+                }
+                self.repos.audit.insert(tx, &audit).await?;
+                Ok(true)
             })
             .await
     }
@@ -429,29 +422,23 @@ impl Store {
         version_id: Uuid,
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
-        let versions = self.repos.versions.clone();
-        let audit_repo = self.repos.audit.clone();
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let versions = versions.clone();
-                let audit_repo = audit_repo.clone();
-                let audit = audit.clone();
-                Box::pin(async move {
-                    let removed = versions
-                        .delete_if_status(
-                            tx,
-                            &AccessScope::allow_all(),
-                            file_id,
-                            version_id,
-                            VersionStatus::Pending,
-                        )
-                        .await?;
-                    if removed {
-                        audit_repo.insert(tx, &audit).await?;
-                    }
-                    Ok::<bool, DomainError>(removed)
-                })
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                let removed = self
+                    .repos
+                    .versions
+                    .delete_if_status(
+                        tx,
+                        &AccessScope::allow_all(),
+                        file_id,
+                        version_id,
+                        VersionStatus::Pending,
+                    )
+                    .await?;
+                if removed {
+                    self.repos.audit.insert(tx, &audit).await?;
+                }
+                Ok(removed)
             })
             .await
     }
@@ -471,39 +458,23 @@ impl Store {
         now: OffsetDateTime,
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
-        let files = self.repos.files.clone();
-        let versions = self.repos.versions.clone();
-        let audit_repo = self.repos.audit.clone();
-        let bind_scope = scope.clone();
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let files = files.clone();
-                let versions = versions.clone();
-                let audit_repo = audit_repo.clone();
-                let bind_scope = bind_scope.clone();
-                let audit = audit.clone();
-                Box::pin(async move {
-                    let swapped = files
-                        .bind_content_cas(
-                            tx,
-                            &bind_scope,
-                            file_id,
-                            expected_content_id,
-                            version_id,
-                            now,
-                        )
-                        .await?;
-                    if !swapped {
-                        return Ok(false);
-                    }
-                    // Honours the unique-current index.
-                    versions
-                        .promote_current(tx, &AccessScope::allow_all(), file_id, version_id)
-                        .await?;
-                    audit_repo.insert(tx, &audit).await?;
-                    Ok::<bool, DomainError>(true)
-                })
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                let swapped = self
+                    .repos
+                    .files
+                    .bind_content_cas(tx, scope, file_id, expected_content_id, version_id, now)
+                    .await?;
+                if !swapped {
+                    return Ok(false);
+                }
+                // Honours the unique-current index.
+                self.repos
+                    .versions
+                    .promote_current(tx, &AccessScope::allow_all(), file_id, version_id)
+                    .await?;
+                self.repos.audit.insert(tx, &audit).await?;
+                Ok(true)
             })
             .await
     }
@@ -521,44 +492,25 @@ impl Store {
         audit: AuditEntry,
         event: Option<FileEvent>,
     ) -> Result<bool, DomainError> {
-        let files = self.repos.files.clone();
-        let versions = self.repos.versions.clone();
-        let audit_repo = self.repos.audit.clone();
-        let events_repo = self.repos.events_outbox.clone();
-        let bind_scope = scope.clone();
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let files = files.clone();
-                let versions = versions.clone();
-                let audit_repo = audit_repo.clone();
-                let events_repo = events_repo.clone();
-                let bind_scope = bind_scope.clone();
-                let audit = audit.clone();
-                let event = event.clone();
-                Box::pin(async move {
-                    let swapped = files
-                        .bind_content_cas(
-                            tx,
-                            &bind_scope,
-                            file_id,
-                            expected_content_id,
-                            version_id,
-                            now,
-                        )
-                        .await?;
-                    if !swapped {
-                        return Ok(false);
-                    }
-                    versions
-                        .promote_current(tx, &AccessScope::allow_all(), file_id, version_id)
-                        .await?;
-                    audit_repo.insert(tx, &audit).await?;
-                    if let Some(ev) = event {
-                        events_repo.enqueue(tx, &ev).await?;
-                    }
-                    Ok::<bool, DomainError>(true)
-                })
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                let swapped = self
+                    .repos
+                    .files
+                    .bind_content_cas(tx, scope, file_id, expected_content_id, version_id, now)
+                    .await?;
+                if !swapped {
+                    return Ok(false);
+                }
+                self.repos
+                    .versions
+                    .promote_current(tx, &AccessScope::allow_all(), file_id, version_id)
+                    .await?;
+                self.repos.audit.insert(tx, &audit).await?;
+                if let Some(ev) = &event {
+                    self.repos.events_outbox.enqueue(tx, ev).await?;
+                }
+                Ok(true)
             })
             .await
     }
@@ -577,40 +529,26 @@ impl Store {
         new_backend_path: &str,
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
-        let versions = self.repos.versions.clone();
-        let audit_repo = self.repos.audit.clone();
-        let expected_backend_id = expected_backend_id.to_owned();
-        let expected_backend_path = expected_backend_path.to_owned();
-        let new_backend_id = new_backend_id.to_owned();
-        let new_backend_path = new_backend_path.to_owned();
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let versions = versions.clone();
-                let audit_repo = audit_repo.clone();
-                let expected_backend_id = expected_backend_id.clone();
-                let expected_backend_path = expected_backend_path.clone();
-                let new_backend_id = new_backend_id.clone();
-                let new_backend_path = new_backend_path.clone();
-                let audit = audit.clone();
-                Box::pin(async move {
-                    let updated = versions
-                        .rebind_backend(
-                            tx,
-                            &AccessScope::allow_all(),
-                            file_id,
-                            version_id,
-                            &expected_backend_id,
-                            &expected_backend_path,
-                            &new_backend_id,
-                            &new_backend_path,
-                        )
-                        .await?;
-                    if updated {
-                        audit_repo.insert(tx, &audit).await?;
-                    }
-                    Ok::<bool, DomainError>(updated)
-                })
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                let updated = self
+                    .repos
+                    .versions
+                    .rebind_backend(
+                        tx,
+                        &AccessScope::allow_all(),
+                        file_id,
+                        version_id,
+                        expected_backend_id,
+                        expected_backend_path,
+                        new_backend_id,
+                        new_backend_path,
+                    )
+                    .await?;
+                if updated {
+                    self.repos.audit.insert(tx, &audit).await?;
+                }
+                Ok(updated)
             })
             .await
     }
@@ -628,40 +566,20 @@ impl Store {
         audit: AuditEntry,
         event: Option<FileEvent>,
     ) -> Result<bool, DomainError> {
-        let files = self.repos.files.clone();
-        let audit_repo = self.repos.audit.clone();
-        let events_repo = self.repos.events_outbox.clone();
-        let transfer_scope = scope.clone();
-        let new_owner_kind = new_owner_kind.to_owned();
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let files = files.clone();
-                let audit_repo = audit_repo.clone();
-                let events_repo = events_repo.clone();
-                let transfer_scope = transfer_scope.clone();
-                let new_owner_kind = new_owner_kind.clone();
-                let audit = audit.clone();
-                let event = event.clone();
-                Box::pin(async move {
-                    let updated = files
-                        .update_owner(
-                            tx,
-                            &transfer_scope,
-                            file_id,
-                            &new_owner_kind,
-                            new_owner_id,
-                            now,
-                        )
-                        .await?;
-                    if updated {
-                        audit_repo.insert(tx, &audit).await?;
-                        if let Some(ev) = event {
-                            events_repo.enqueue(tx, &ev).await?;
-                        }
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                let updated = self
+                    .repos
+                    .files
+                    .update_owner(tx, scope, file_id, new_owner_kind, new_owner_id, now)
+                    .await?;
+                if updated {
+                    self.repos.audit.insert(tx, &audit).await?;
+                    if let Some(ev) = &event {
+                        self.repos.events_outbox.enqueue(tx, ev).await?;
                     }
-                    Ok::<bool, DomainError>(updated)
-                })
+                }
+                Ok(updated)
             })
             .await
     }
@@ -674,7 +592,7 @@ async fn auto_bind_in_tx<C: DBRunner>(
     tx: &C,
     file_id: Uuid,
     version_id: Uuid,
-    auto_bind: Option<AutoBindOnFinalize>,
+    auto_bind: Option<&AutoBindOnFinalize>,
     now: OffsetDateTime,
 ) -> Result<bool, DomainError> {
     let Some(ab) = auto_bind else {
@@ -695,8 +613,8 @@ async fn auto_bind_in_tx<C: DBRunner>(
             .mark_bound_on_finalize(tx, &scope, file_id, version_id)
             .await?;
         repos.audit.insert(tx, &ab.audit).await?;
-        if let Some(ev) = ab.event {
-            repos.events_outbox.enqueue(tx, &ev).await?;
+        if let Some(ev) = &ab.event {
+            repos.events_outbox.enqueue(tx, ev).await?;
         }
     }
     Ok(swapped)

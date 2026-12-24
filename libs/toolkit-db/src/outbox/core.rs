@@ -167,7 +167,7 @@ impl Outbox {
     ///
     /// ```ignore
     /// let sub = outbox.subscribe("import-2026-09-08")?;
-    /// db.in_transaction(|txn| async move {
+    /// db.transaction(async |txn| {
     ///     orders_repo.insert(txn, &orders).await?;
     ///     outbox.enqueue_batch(txn, batch).await
     /// }).await?;

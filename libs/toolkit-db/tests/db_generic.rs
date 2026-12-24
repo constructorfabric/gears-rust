@@ -209,18 +209,17 @@ async fn run_common_suite(database_url: &str) -> Result<()> {
     let scope_for_tx = scope.clone();
     let id = uuid::Uuid::new_v4();
 
-    let (secure_db, res) = secure_db
-        .transaction(move |tx| {
+    let res = secure_db
+        .transaction::<_, _, anyhow::Error>(async |tx| {
             let scope = scope_for_tx.clone();
-            Box::pin(async move {
-                let am = ent::ActiveModel {
-                    id: sea_orm::Set(id),
-                    tenant_id: sea_orm::Set(tenant_id),
-                    name: sea_orm::Set("test_user".to_owned()),
-                };
-                let _ = toolkit_db::secure::secure_insert::<ent::Entity>(am, &scope, tx).await?;
-                Ok::<(), anyhow::Error>(())
-            })
+
+            let am = ent::ActiveModel {
+                id: sea_orm::Set(id),
+                tenant_id: sea_orm::Set(tenant_id),
+                name: sea_orm::Set("test_user".to_owned()),
+            };
+            let _ = toolkit_db::secure::secure_insert::<ent::Entity>(am, &scope, tx).await?;
+            Ok::<(), anyhow::Error>(())
         })
         .await;
     res?;

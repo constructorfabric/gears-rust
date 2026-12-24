@@ -6,7 +6,6 @@ use uuid::Uuid;
 
 use crate::domain::audit::AuditEntry;
 use crate::domain::error::DomainError;
-use crate::domain::error_convert::db_err;
 use crate::domain::multipart::{MultipartPart, MultipartUploadSession};
 use crate::infra::storage::store::Store;
 
@@ -28,7 +27,7 @@ impl Store {
         expires_at: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<(), DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .multipart
             .create(
@@ -54,7 +53,7 @@ impl Store {
         &self,
         upload_id: Uuid,
     ) -> Result<Option<MultipartUploadSession>, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos.multipart.get(&conn, upload_id).await
     }
 
@@ -69,7 +68,7 @@ impl Store {
         size: i64,
         now: OffsetDateTime,
     ) -> Result<(), DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .multipart
             .upsert_part(
@@ -86,7 +85,7 @@ impl Store {
 
     /// Whether `file_id` has an active (`in_progress` or `completing`) session (orphan-reconciliation guard).
     pub async fn has_active_multipart_for_file(&self, file_id: Uuid) -> Result<bool, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .multipart
             .has_active_for_file(&conn, file_id)
@@ -101,7 +100,7 @@ impl Store {
         upload_id: Uuid,
         expires_at: OffsetDateTime,
     ) -> Result<(), DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .multipart
             .set_expires_at(&conn, upload_id, expires_at)
@@ -113,7 +112,7 @@ impl Store {
         &self,
         upload_id: Uuid,
     ) -> Result<Vec<MultipartPart>, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos.multipart.list_parts(&conn, upload_id).await
     }
 
@@ -130,28 +129,18 @@ impl Store {
         result_json: &str,
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
-        let multipart = self.repos.multipart.clone();
-        let audit_repo = self.repos.audit.clone();
-        let lease_owner = lease_owner.to_owned();
-        let result_json = result_json.to_owned();
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let multipart = multipart.clone();
-                let audit_repo = audit_repo.clone();
-                let audit = audit.clone();
-                let lease_owner = lease_owner.clone();
-                let result_json = result_json.clone();
-                Box::pin(async move {
-                    // Terminal transition from `completing`; persists the snapshot for idempotent re-completes.
-                    let updated = multipart
-                        .finish_complete(tx, upload_id, Some(&lease_owner), &result_json)
-                        .await?;
-                    if updated {
-                        audit_repo.insert(tx, &audit).await?;
-                    }
-                    Ok::<bool, DomainError>(updated)
-                })
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                // Terminal transition from `completing`; persists the snapshot for idempotent re-completes.
+                let updated = self
+                    .repos
+                    .multipart
+                    .finish_complete(tx, upload_id, Some(lease_owner), result_json)
+                    .await?;
+                if updated {
+                    self.repos.audit.insert(tx, &audit).await?;
+                }
+                Ok(updated)
             })
             .await
     }
@@ -164,7 +153,7 @@ impl Store {
         lease_until: OffsetDateTime,
         now: OffsetDateTime,
     ) -> Result<bool, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .multipart
             .acquire_complete_lease(&conn, upload_id, owner, lease_until, now)
@@ -177,7 +166,7 @@ impl Store {
         upload_id: Uuid,
         owner: &str,
     ) -> Result<bool, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .multipart
             .release_complete_lease(&conn, upload_id, owner)
@@ -190,29 +179,25 @@ impl Store {
         upload_id: Uuid,
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
-        let multipart = self.repos.multipart.clone();
-        let audit_repo = self.repos.audit.clone();
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let multipart = multipart.clone();
-                let audit_repo = audit_repo.clone();
-                let audit = audit.clone();
-                Box::pin(async move {
-                    let mut updated = multipart
-                        .update_state(tx, upload_id, "in_progress", "aborted", None)
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                let mut updated = self
+                    .repos
+                    .multipart
+                    .update_state(tx, upload_id, "in_progress", "aborted", None)
+                    .await?;
+                if !updated {
+                    // An expired `completing` lease is abortable too; a live one never is (`lease_until < now`).
+                    updated = self
+                        .repos
+                        .multipart
+                        .abort_expired_completing(tx, upload_id, OffsetDateTime::now_utc())
                         .await?;
-                    if !updated {
-                        // An expired `completing` lease is abortable too; a live one never is (`lease_until < now`).
-                        updated = multipart
-                            .abort_expired_completing(tx, upload_id, OffsetDateTime::now_utc())
-                            .await?;
-                    }
-                    if updated {
-                        audit_repo.insert(tx, &audit).await?;
-                    }
-                    Ok::<bool, DomainError>(updated)
-                })
+                }
+                if updated {
+                    self.repos.audit.insert(tx, &audit).await?;
+                }
+                Ok(updated)
             })
             .await
     }

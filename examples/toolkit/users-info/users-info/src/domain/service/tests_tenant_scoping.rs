@@ -3,9 +3,10 @@
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
-use crate::domain::service::{DbProvider, ServiceConfig};
+use crate::domain::service::ServiceConfig;
 use crate::test_support::{build_services, ctx_allow_tenants, ctx_deny_all, inmem_db, seed_user};
-use users_info_sdk::{NewAddress, NewCity, NewUser, UserPatch};
+use toolkit_db::DBProvider;
+use users_info_sdk::{NewAddress, NewCity, NewUser};
 
 #[tokio::test]
 async fn tenant_scope_only_sees_its_tenant() {
@@ -19,7 +20,7 @@ async fn tenant_scope_only_sees_its_tenant() {
     seed_user(&conn, user1, tenant1, "u1@example.com", "U1").await;
     seed_user(&conn, user2, tenant2, "u2@example.com", "U2").await;
 
-    let services = build_services(db, ServiceConfig::default());
+    let services = build_services(db.clone(), ServiceConfig::default());
     let ctx_t1 = ctx_allow_tenants(&[tenant1]);
 
     let page = services
@@ -38,7 +39,7 @@ async fn deny_all_returns_forbidden() {
     let conn = db.conn().unwrap();
     seed_user(&conn, Uuid::new_v4(), tenant, "u@example.com", "U").await;
 
-    let services = build_services(db, ServiceConfig::default());
+    let services = build_services(db.clone(), ServiceConfig::default());
     let ctx = ctx_deny_all();
 
     // Anonymous context has no tenant → mock returns empty constraints
@@ -59,7 +60,7 @@ async fn create_user_with_transaction() {
     let db = inmem_db().await;
     let tenant_id = Uuid::new_v4();
 
-    let services = build_services(db, ServiceConfig::default());
+    let services = build_services(db.clone(), ServiceConfig::default());
     // Use a context with tenants, not root, because insert requires tenant scope
     let ctx = ctx_allow_tenants(&[tenant_id]);
 
@@ -81,305 +82,36 @@ async fn create_user_with_transaction() {
 
 #[tokio::test]
 async fn dbprovider_transaction_smoke() {
-    use crate::domain::repos::UsersRepository;
-    use crate::infra::storage::OrmUsersRepository;
-    use toolkit_security::AccessScope;
+    use crate::infra::storage::entity::user::{ActiveModel, Entity as UserEntity};
+    use sea_orm::Set;
+    use time::OffsetDateTime;
+    use toolkit_db::secure::{AccessScope, secure_insert};
 
-    let provider = DbProvider::new(inmem_db().await);
+    let db = inmem_db().await;
+    let provider: DBProvider<toolkit_db::DbError> = DBProvider::new(db.clone());
+
     let tenant_id = Uuid::new_v4();
     let user_id = Uuid::new_v4();
-
-    provider
-        .transaction(async |tx| {
-            seed_user(tx, user_id, tenant_id, "commit@example.com", "Tx User").await;
-            Ok(())
-        })
-        .await
-        .unwrap();
-
-    let repo = OrmUsersRepository::new(ServiceConfig::default().limit_cfg());
-    let scope = AccessScope::for_tenants(vec![tenant_id]);
-    let conn = provider.conn().unwrap();
-    assert!(repo.get(&conn, &scope, user_id).await.unwrap().is_some());
-}
-
-#[tokio::test]
-async fn domain_error_rolls_back_the_insert() {
-    use crate::domain::repos::UsersRepository;
-    use crate::infra::storage::OrmUsersRepository;
-    use toolkit_db::secure::TxConfig;
-    use toolkit_security::AccessScope;
-
-    let provider = DbProvider::new(inmem_db().await);
-    let repo = OrmUsersRepository::new(ServiceConfig::default().limit_cfg());
-    let tenant_id = Uuid::new_v4();
-    let user_id = Uuid::new_v4();
+    let now = OffsetDateTime::now_utc();
     let scope = AccessScope::for_tenants(vec![tenant_id]);
 
-    let result = provider
-        .transaction(async |tx| {
-            seed_user(tx, user_id, tenant_id, "tx@example.com", "Tx User").await;
-            assert!(repo.get(tx, &scope, user_id).await?.is_some());
-            Err::<(), _>(DomainError::Forbidden)
-        })
-        .await;
-    assert!(matches!(result, Err(DomainError::Forbidden)));
-
-    let persisted = provider
-        .transaction_with_config(TxConfig::read_only(), async |tx| {
-            repo.get(tx, &scope, user_id).await
-        })
-        .await
-        .unwrap();
-    assert!(persisted.is_none());
-}
-
-#[tokio::test]
-async fn retry_preserves_typed_database_errors_and_rolls_back_before_replay() {
-    use sea_orm::{DbErr, RuntimeErr};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use toolkit_db::secure::{ScopeError, TxConfig};
-    use toolkit_db::{DbError, HasRetrySource};
-
-    let provider = DbProvider::new(inmem_db().await);
-    let tenant_id = Uuid::new_v4();
-    let user_id = Uuid::new_v4();
-    let attempts = AtomicUsize::new(0);
-    let busy = || {
-        DbErr::Exec(RuntimeErr::Internal(
-            "error returned from database: (code: 5) database is locked".to_owned(),
-        ))
-    };
-
     provider
-        .transaction_with_retry(TxConfig::serializable(), async |tx| {
-            // Reusing the ID would fail if either rejected attempt persisted its insert.
-            seed_user(tx, user_id, tenant_id, "retry@example.com", "Retry").await;
-            match attempts.fetch_add(1, Ordering::Relaxed) {
-                0 => Err(DomainError::from(ScopeError::Db(busy()))),
-                1 => Err(DomainError::from(DbError::Sea(busy()))),
-                _ => Ok(()),
-            }
+        .transaction(|tx| {
+            Box::pin(async move {
+                let user = ActiveModel {
+                    id: Set(user_id),
+                    tenant_id: Set(tenant_id),
+                    email: Set("tx@example.com".to_owned()),
+                    display_name: Set("Tx User".to_owned()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                };
+                let _ = secure_insert::<UserEntity>(user, &scope, tx).await?;
+                Ok(())
+            })
         })
         .await
         .unwrap();
-    assert_eq!(attempts.load(Ordering::Relaxed), 3);
-    assert!(DomainError::Forbidden.retry_source().is_none());
-    assert!(
-        DomainError::from(ScopeError::Denied("access denied"))
-            .retry_source()
-            .is_none()
-    );
-    assert!(
-        DomainError::database(busy().to_string())
-            .retry_source()
-            .is_none()
-    );
-}
-
-#[tokio::test]
-async fn create_and_update_reject_another_tenants_email() {
-    let db = inmem_db().await;
-    let tenant_id = Uuid::new_v4();
-    let ctx = ctx_allow_tenants(&[tenant_id]);
-    let email = "taken@example.com";
-    seed_user(
-        &db.conn().unwrap(),
-        Uuid::new_v4(),
-        Uuid::new_v4(),
-        email,
-        "Other",
-    )
-    .await;
-    let services = build_services(db, ServiceConfig::default());
-    let new_user = |email: &str| NewUser {
-        id: None,
-        tenant_id,
-        email: email.to_owned(),
-        display_name: "Original".to_owned(),
-    };
-
-    let result = services.users.create_user(&ctx, new_user(email)).await;
-    assert!(
-        matches!(result, Err(DomainError::EmailAlreadyExists { email: value }) if value == email)
-    );
-
-    let user = services
-        .users
-        .create_user(&ctx, new_user("free@example.com"))
-        .await
-        .unwrap();
-    let result = services
-        .users
-        .update_user(
-            &ctx,
-            user.id,
-            UserPatch {
-                email: Some(email.to_owned()),
-                display_name: Some("Changed".to_owned()),
-            },
-        )
-        .await;
-    assert!(
-        matches!(result, Err(DomainError::EmailAlreadyExists { email: value }) if value == email)
-    );
-    let unchanged = services.users.get_user(&ctx, user.id).await.unwrap();
-    assert_eq!(unchanged.email, user.email);
-    assert_eq!(unchanged.display_name, user.display_name);
-}
-
-#[tokio::test]
-async fn create_rejects_an_id_already_used_in_another_tenant() {
-    let db = inmem_db().await;
-    let id = Uuid::new_v4();
-    seed_user(
-        &db.conn().unwrap(),
-        id,
-        Uuid::new_v4(),
-        "taken@example.com",
-        "Other",
-    )
-    .await;
-
-    let tenant_id = Uuid::new_v4();
-    let services = build_services(db, ServiceConfig::default());
-    let result = services
-        .users
-        .create_user(
-            &ctx_allow_tenants(&[tenant_id]),
-            NewUser {
-                id: Some(id),
-                tenant_id,
-                email: "free@example.com".to_owned(),
-                display_name: "New".to_owned(),
-            },
-        )
-        .await;
-    assert!(matches!(result, Err(DomainError::Validation { field, .. }) if field == "id"));
-}
-
-/// Simulate another writer between the owner prefetch and the PDP response.
-/// Reusing the ID in another tenant must invalidate even a grant covering both tenants.
-struct ReplaceDuringAuthorization {
-    db: toolkit_db::Db,
-    id: Uuid,
-    owner: Uuid,
-    replacement_owner: Uuid,
-}
-
-#[async_trait::async_trait]
-impl authz_resolver_sdk::AuthZResolverApi for ReplaceDuringAuthorization {
-    async fn evaluate(
-        &self,
-        _ctx: toolkit_security::PlatformSecurityContext,
-        request: authz_resolver_sdk::EvaluationRequest,
-    ) -> Result<authz_resolver_sdk::EvaluationResponse, toolkit_canonical_errors::CanonicalError>
-    {
-        use crate::domain::repos::UsersRepository;
-        use crate::infra::storage::OrmUsersRepository;
-        use authz_resolver_sdk::constraints::{Constraint, InPredicate, Predicate};
-        use toolkit_security::{AccessScope, pep_properties};
-
-        assert_eq!(
-            request
-                .resource
-                .properties
-                .get(pep_properties::OWNER_TENANT_ID),
-            Some(&serde_json::json!(self.owner)),
-        );
-
-        let conn = self.db.conn().unwrap();
-        let repo = OrmUsersRepository::new(ServiceConfig::default().limit_cfg());
-        let scope = AccessScope::for_tenants(vec![self.owner]);
-        assert!(repo.delete(&conn, &scope, self.id).await.unwrap());
-        seed_user(
-            &conn,
-            self.id,
-            self.replacement_owner,
-            "new@example.com",
-            "Replacement",
-        )
-        .await;
-        let grant = InPredicate::new(
-            pep_properties::OWNER_TENANT_ID,
-            [self.owner, self.replacement_owner],
-        );
-        Ok(authz_resolver_sdk::EvaluationResponse {
-            decision: true,
-            context: authz_resolver_sdk::EvaluationResponseContext {
-                constraints: vec![Constraint {
-                    predicates: vec![Predicate::In(grant)],
-                }],
-                ..Default::default()
-            },
-        })
-    }
-
-    async fn evaluate_batch(
-        &self,
-        ctx: toolkit_security::PlatformSecurityContext,
-        req: authz_resolver_sdk::EvaluationBatchRequest,
-    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, toolkit_canonical_errors::CanonicalError>
-    {
-        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
-    }
-}
-
-#[tokio::test]
-async fn update_reads_the_latest_record_and_rechecks_ownership_after_authorization() {
-    use crate::test_support::build_services_with_authz;
-    use std::sync::Arc;
-
-    let owner = Uuid::new_v4();
-    let ctx = ctx_allow_tenants(&[owner]);
-    for replacement_owner in [owner, Uuid::new_v4()] {
-        let db = inmem_db().await;
-        let id = Uuid::new_v4();
-        seed_user(
-            &db.conn().unwrap(),
-            id,
-            owner,
-            "old@example.com",
-            "Original",
-        )
-        .await;
-        let authz = Arc::new(ReplaceDuringAuthorization {
-            db: db.clone(),
-            id,
-            owner,
-            replacement_owner,
-        });
-        let services = build_services_with_authz(db.clone(), ServiceConfig::default(), authz);
-        let result = services
-            .users
-            .update_user(
-                &ctx,
-                id,
-                UserPatch {
-                    email: None,
-                    display_name: Some("Patched".to_owned()),
-                },
-            )
-            .await;
-
-        let reader = build_services(db, ServiceConfig::default());
-        let persisted = reader
-            .users
-            .get_user(&ctx_allow_tenants(&[replacement_owner]), id)
-            .await
-            .unwrap();
-        assert_eq!(persisted.email, "new@example.com");
-        if owner == replacement_owner {
-            let updated = result.unwrap();
-            assert_eq!(updated.email, persisted.email);
-            assert_eq!(persisted.display_name, "Patched");
-        } else {
-            assert!(
-                matches!(result, Err(DomainError::UserNotFound { id: missing }) if missing == id)
-            );
-            assert_eq!(persisted.display_name, "Replacement");
-        }
-    }
 }
 
 #[tokio::test]

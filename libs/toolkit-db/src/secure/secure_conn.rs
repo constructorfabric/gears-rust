@@ -47,8 +47,6 @@
 //! }
 //! ```
 
-use std::{future::Future, pin::Pin};
-
 use sea_orm::{
     AccessMode, ColumnTrait, DatabaseConnection, DatabaseTransaction, EntityTrait, ExprTrait,
     IsolationLevel, QueryFilter, sea_query::Expr,
@@ -56,8 +54,6 @@ use sea_orm::{
 use uuid::Uuid;
 
 use crate::tx_begin::SqliteBeginMode;
-
-use crate::secure::tx_error::{InfraError, TxError};
 
 use toolkit_security::AccessScope;
 
@@ -445,229 +441,24 @@ impl SecureConn {
     // Transaction support
     // ========================================================================
 
-    /// Execute a closure inside a database transaction.
-    ///
-    /// This method starts a `SeaORM` transaction, provides the transaction handle
-    /// to the closure as `&SecureTx`, and handles commit/rollback.
-    ///
-    /// # Return Type
-    ///
-    /// Returns `anyhow::Result<Result<T, E>>` where:
-    /// - Outer `Err`: Database/infrastructure error (transaction rolls back)
-    /// - Inner `Ok(T)`: Success (transaction commits)
-    /// - Inner `Err(E)`: Domain/validation error (transaction still commits)
-    ///
-    /// This design ensures domain validation errors don't cause rollback.
-    ///
-    /// # Architecture Note
-    ///
-    /// Transaction boundaries should be managed by **application/domain services**,
-    /// not by REST handlers. REST handlers should call service methods that
-    /// internally decide when to open transactions.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use toolkit_db::secure::SecureConn;
-    ///
-    /// // In a domain service:
-    /// pub async fn create_user(
-    ///     db: &SecureConn,
-    ///     repo: &UsersRepo,
-    ///     user: User,
-    /// ) -> Result<User, DomainError> {
-    ///     let result = db.transaction(|conn| async move {
-    ///         // Check email uniqueness
-    ///         if repo.email_exists(conn, &user.email).await? {
-    ///             return Ok(Err(DomainError::EmailExists));
-    ///         }
-    ///         // Create user
-    ///         let created = repo.create(conn, user).await?;
-    ///         Ok(Ok(created))
-    ///     }).await?;
-    ///     result
-    /// }
-    /// ```
-    ///
-    /// # Security
-    ///
-    /// This method **consumes** `self` and returns it after the transaction completes.
-    /// This prevents accidental use of the outer connection inside the transaction,
-    /// making transaction bypass impossible by construction.
-    ///
-    /// Only `&SecureTx` is available inside the closure, ensuring all operations
-    /// execute within the transaction scope.
-    ///
-    /// # Returns
-    ///
-    /// Returns a tuple `(Self, Result<()>)` where:
-    /// - `Self` is the connection (always returned, even on error)
-    /// - `Result<()>` indicates transaction success or failure
+    /// Execute a transaction on an owned secure connection.
     ///
     /// # Errors
     ///
-    /// The `Result` component is `Err(anyhow::Error)` if:
-    /// - The transaction cannot be started
-    /// - A database operation fails (transaction is rolled back)
-    /// - The commit fails
-    pub async fn transaction<F>(self, f: F) -> (Self, anyhow::Result<()>)
-    where
-        F: for<'a> FnOnce(
-                &'a SecureTx<'a>,
-            )
-                -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>
-            + Send,
-    {
-        let txn = match self.begin_top_level(None, None).await {
-            Ok(t) => t,
-            Err(e) => return (self, Err(e.into())),
-        };
-        let tx = SecureTx::new(&txn);
-
-        let res = f(&tx).await;
-
-        match res {
-            Ok(()) => match txn.commit().await {
-                Ok(()) => (self, Ok(())),
-                Err(e) => (self, Err(e.into())),
-            },
-            Err(e) => {
-                _ = txn.rollback().await;
-                (self, Err(e))
-            }
-        }
-    }
-
-    /// Execute a transaction and return both the connection and a result value.
-    ///
-    /// This method consumes `self` and returns both the connection and the result
-    /// from the transaction closure. Use this when you need to return data from
-    /// within the transaction.
-    ///
-    /// # Security
-    ///
-    /// Like [`transaction`](Self::transaction), this method prevents transaction bypass
-    /// by consuming `self`, making it impossible to access the outer connection
-    /// inside the transaction closure.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let (conn, result) = conn.transaction_with(|tx| {
-    ///     Box::pin(async move {
-    ///         let user = repo.create(tx, &scope, new_user).await?;
-    ///         Ok(user)
-    ///     })
-    /// }).await;
-    /// let user = result?;
-    /// ```
-    ///
-    /// # Returns
-    ///
-    /// Returns a tuple `(Self, Result<T>)` where:
-    /// - `Self` is the connection (always returned)
-    /// - `Result<T>` contains the transaction result or error
-    ///
-    /// # Errors
-    ///
-    /// The `Result` component is `Err(anyhow::Error)` if:
-    /// - The transaction cannot be started
-    /// - A database operation fails (transaction is rolled back)
-    /// - The commit fails
-    pub async fn transaction_with<T, F>(self, f: F) -> (Self, anyhow::Result<T>)
+    /// Returns the closure error or a begin or commit failure alongside the connection.
+    pub async fn transaction<T, F>(self, f: F) -> (Self, anyhow::Result<T>)
     where
         T: Send + 'static,
-        F: for<'a> FnOnce(
-                &'a SecureTx<'a>,
-            )
-                -> Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>
-            + Send,
+        F: for<'a, 'b> AsyncFnOnce(&'a SecureTx<'b>) -> anyhow::Result<T> + Send,
     {
-        let txn = match self.begin_top_level(None, None).await {
-            Ok(t) => t,
-            Err(e) => return (self, Err(e.into())),
-        };
-        let tx = SecureTx::new(&txn);
-
-        let res = f(&tx).await;
-
-        match res {
-            Ok(v) => match txn.commit().await {
-                Ok(()) => (self, Ok(v)),
-                Err(e) => (self, Err(e.into())),
-            },
-            Err(e) => {
-                _ = txn.rollback().await;
-                (self, Err(e))
-            }
-        }
+        self.transaction_with_config(TxConfig::default(), f).await
     }
 
-    /// Execute a closure inside a database transaction with custom configuration.
-    ///
-    /// This method is similar to [`transaction`](Self::transaction), but allows
-    /// specifying the isolation level and access mode.
-    ///
-    /// # Configuration
-    ///
-    /// Use [`TxConfig`] to specify transaction settings without importing `SeaORM` types:
-    ///
-    /// ```ignore
-    /// use toolkit_db::secure::{TxConfig, TxIsolationLevel, TxAccessMode};
-    ///
-    /// let cfg = TxConfig {
-    ///     isolation: Some(TxIsolationLevel::Serializable),
-    ///     access_mode: Some(TxAccessMode::ReadWrite),
-    /// };
-    /// ```
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use toolkit_db::secure::{SecureConn, TxConfig, TxIsolationLevel};
-    ///
-    /// // In a domain service requiring serializable isolation:
-    /// pub async fn reconcile_accounts(
-    ///     db: &SecureConn,
-    ///     repo: &AccountsRepo,
-    /// ) -> anyhow::Result<Result<ReconciliationResult, DomainError>> {
-    ///     let cfg = TxConfig::serializable();
-    ///
-    ///     db.transaction_with_config(cfg, |conn| async move {
-    ///         let accounts = repo.find_all_pending(conn).await?;
-    ///         for account in accounts {
-    ///             repo.reconcile(conn, &account).await?;
-    ///         }
-    ///         Ok(Ok(ReconciliationResult { processed: accounts.len() }))
-    ///     }).await
-    /// }
-    /// ```
-    ///
-    /// # Backend Notes
-    ///
-    /// - **`PostgreSQL`**: Full support for all isolation levels and access modes.
-    /// - **MySQL/InnoDB**: Full support for all isolation levels and access modes.
-    /// - **`SQLite`**: Only supports `Serializable` isolation. Other levels are
-    ///   mapped to `Serializable`. Read-only mode is a hint only.
-    ///
-    /// # Security
-    ///
-    /// This method consumes `self` and returns both the connection and result,
-    /// preventing transaction bypass by making the outer connection unavailable
-    /// inside the closure.
-    ///
-    /// # Returns
-    ///
-    /// Returns a tuple `(Self, Result<T>)` where:
-    /// - `Self` is the connection (always returned)
-    /// - `Result<T>` contains the transaction result or error
+    /// Run [`Self::transaction`] with an explicit isolation level and access mode.
     ///
     /// # Errors
     ///
-    /// The `Result` component is `Err(anyhow::Error)` if:
-    /// - The transaction cannot be started with the specified configuration
-    /// - A database operation fails (transaction is rolled back)
-    /// - The commit fails
+    /// Returns the closure error or a begin or commit failure alongside the connection.
     pub async fn transaction_with_config<T, F>(
         self,
         cfg: TxConfig,
@@ -675,11 +466,7 @@ impl SecureConn {
     ) -> (Self, anyhow::Result<T>)
     where
         T: Send + 'static,
-        F: for<'a> FnOnce(
-                &'a SecureTx<'a>,
-            )
-                -> Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>
-            + Send,
+        F: for<'a, 'b> AsyncFnOnce(&'a SecureTx<'b>) -> anyhow::Result<T> + Send,
     {
         let isolation: Option<IsolationLevel> = cfg.isolation.map(Into::into);
         let access_mode: Option<AccessMode> = cfg.access_mode.map(Into::into);
@@ -702,131 +489,5 @@ impl SecureConn {
                 (self, Err(e))
             }
         }
-    }
-
-    /// Execute a closure inside a typed domain transaction.
-    ///
-    /// This method returns [`TxError<E>`] which distinguishes domain errors from
-    /// infrastructure errors, allowing callers to handle them appropriately.
-    ///
-    /// # Error Handling
-    ///
-    /// - Domain errors returned from the closure are wrapped in `TxError::Domain(e)`
-    /// - Database infrastructure errors are wrapped in `TxError::Infra(InfraError)`
-    ///
-    /// Use [`TxError::into_domain`] to convert the result into your domain error type.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use toolkit_db::secure::SecureConn;
-    ///
-    /// async fn create_user(db: &SecureConn, repo: &UsersRepo, user: User) -> Result<User, DomainError> {
-    ///     db.in_transaction(move |tx| Box::pin(async move {
-    ///         if repo.exists(tx, user.id).await? {
-    ///             return Err(DomainError::already_exists(user.id));
-    ///         }
-    ///         repo.create(tx, user).await
-    ///     }))
-    ///     .await
-    ///     .map_err(|e| e.into_domain(DomainError::database_infra))
-    /// }
-    /// ```
-    ///
-    /// # Security
-    ///
-    /// This method consumes `self` and returns both the connection and result,
-    /// preventing transaction bypass by making the outer connection unavailable
-    /// inside the closure.
-    ///
-    /// # Returns
-    ///
-    /// Returns a tuple `(Self, Result<T, TxError<E>>)` where:
-    /// - `Self` is the connection (always returned)
-    /// - `Result<T, TxError<E>>` contains the transaction result or error
-    ///
-    /// # Errors
-    ///
-    /// The `Result` component is `Err(TxError<E>)` if:
-    /// - The callback returns a domain error (`TxError::Domain(E)`).
-    /// - The transaction fails due to a database/infrastructure error (`TxError::Infra(InfraError)`).
-    pub async fn in_transaction<T, E, F>(self, f: F) -> (Self, Result<T, TxError<E>>)
-    where
-        T: Send + 'static,
-        E: std::fmt::Debug + std::fmt::Display + Send + 'static,
-        F: for<'a> FnOnce(
-                &'a SecureTx<'a>,
-            ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
-    {
-        let txn = match self.begin_top_level(None, None).await {
-            Ok(t) => t,
-            Err(e) => return (self, Err(TxError::Infra(InfraError::new(e.to_string())))),
-        };
-        let tx = SecureTx::new(&txn);
-
-        let res = f(&tx).await;
-
-        match res {
-            Ok(v) => match txn.commit().await {
-                Ok(()) => (self, Ok(v)),
-                Err(e) => (self, Err(TxError::Infra(InfraError::new(e.to_string())))),
-            },
-            Err(e) => {
-                _ = txn.rollback().await;
-                (self, Err(TxError::Domain(e)))
-            }
-        }
-    }
-
-    /// Execute a typed domain transaction with automatic infrastructure error mapping.
-    ///
-    /// This is a convenience wrapper around [`in_transaction`](Self::in_transaction) that
-    /// automatically converts [`TxError`] into the domain error type using the provided
-    /// mapping function for infrastructure errors.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use toolkit_db::secure::SecureConn;
-    ///
-    /// async fn create_user(db: &SecureConn, repo: &UsersRepo, user: User) -> Result<User, DomainError> {
-    ///     db.in_transaction_mapped(DomainError::database_infra, move |tx| Box::pin(async move {
-    ///         if repo.exists(tx, user.id).await? {
-    ///             return Err(DomainError::already_exists(user.id));
-    ///         }
-    ///         repo.create(tx, user).await
-    ///     })).await
-    /// }
-    /// ```
-    ///
-    /// # Security
-    ///
-    /// This method consumes `self` and returns both the connection and result,
-    /// preventing transaction bypass.
-    ///
-    /// # Returns
-    ///
-    /// Returns a tuple `(Self, Result<T, E>)` where:
-    /// - `Self` is the connection (always returned)
-    /// - `Result<T, E>` contains the transaction result or mapped error
-    ///
-    /// # Errors
-    ///
-    /// The `Result` component is `Err(E)` if:
-    /// - The callback returns a domain error (`E`).
-    /// - The transaction fails due to a database/infrastructure error, mapped via `map_infra`.
-    pub async fn in_transaction_mapped<T, E, F, M>(self, map_infra: M, f: F) -> (Self, Result<T, E>)
-    where
-        T: Send + 'static,
-        E: std::fmt::Debug + std::fmt::Display + Send + 'static,
-        M: FnOnce(InfraError) -> E + Send,
-        F: for<'a> FnOnce(
-                &'a SecureTx<'a>,
-            ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
-    {
-        let (conn, result) = self.in_transaction(f).await;
-        (conn, result.map_err(|tx_err| tx_err.into_domain(map_infra)))
     }
 }

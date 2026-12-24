@@ -467,26 +467,23 @@ async fn sqlite_busy_is_classified_as_retryable_contention() -> Result<()> {
     // blocked writer has had its turn. Committing early would release the lock.
     let holder_scope = scope.clone();
     let holder = tokio::spawn(async move {
-        let (_db, res) = db_a
-            .transaction(move |tx| {
-                let scope = holder_scope.clone();
-                Box::pin(async move {
-                    secure_insert::<ent::Entity>(
-                        ent::ActiveModel {
-                            id: Set(Uuid::new_v4()),
-                            tenant_id: Set(tenant_id),
-                        },
-                        &scope,
-                        tx,
-                    )
-                    .await?;
-                    lock_held_tx.send(()).ok();
-                    release_rx.await.ok();
-                    Ok::<(), anyhow::Error>(())
-                })
-            })
-            .await;
-        res
+        db_a.transaction::<_, _, anyhow::Error>(async |tx| {
+            let scope = &holder_scope;
+
+            secure_insert::<ent::Entity>(
+                ent::ActiveModel {
+                    id: Set(Uuid::new_v4()),
+                    tenant_id: Set(tenant_id),
+                },
+                scope,
+                tx,
+            )
+            .await?;
+            lock_held_tx.send(()).ok();
+            release_rx.await.ok();
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
     });
 
     lock_held_rx
@@ -567,55 +564,49 @@ async fn pg_serialization_failure_is_classified_as_retryable_contention() -> Res
     // is not guaranteed to be "whichever commits second".
     let scope_a = scope.clone();
     let a = tokio::spawn(async move {
-        let (_db, res) = db_a
-            .transaction_with_config(serializable(), move |tx| {
-                let scope = scope_a.clone();
-                Box::pin(async move {
-                    let _ = ent::Entity::find()
-                        .secure()
-                        .scope_with(&scope)
-                        .count(tx)
-                        .await?;
-                    a_read_tx.send(()).ok();
-                    b_read_rx.await.ok();
-                    secure_insert::<ent::Entity>(
-                        ent::ActiveModel {
-                            id: Set(Uuid::new_v4()),
-                            tenant_id: Set(tenant_id),
-                        },
-                        &scope,
-                        tx,
-                    )
-                    .await?;
-                    Ok::<(), anyhow::Error>(())
-                })
-            })
-            .await;
-        res
+        db_a.transaction_with_config::<_, _, anyhow::Error>(serializable(), async |tx| {
+            let scope = &scope_a;
+
+            let _ = ent::Entity::find()
+                .secure()
+                .scope_with(scope)
+                .count(tx)
+                .await?;
+            a_read_tx.send(()).ok();
+            b_read_rx.await.ok();
+            secure_insert::<ent::Entity>(
+                ent::ActiveModel {
+                    id: Set(Uuid::new_v4()),
+                    tenant_id: Set(tenant_id),
+                },
+                scope,
+                tx,
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
     });
 
-    let (_db_b, res_b) = db_b
-        .transaction_with_config(serializable(), move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                let _ = ent::Entity::find()
-                    .secure()
-                    .scope_with(&scope)
-                    .count(tx)
-                    .await?;
-                b_read_tx.send(()).ok();
-                a_read_rx.await.ok();
-                secure_insert::<ent::Entity>(
-                    ent::ActiveModel {
-                        id: Set(Uuid::new_v4()),
-                        tenant_id: Set(tenant_id),
-                    },
-                    &scope,
-                    tx,
-                )
+    let res_b = db_b
+        .transaction_with_config::<_, _, anyhow::Error>(serializable(), async |tx| {
+            let _ = ent::Entity::find()
+                .secure()
+                .scope_with(&scope)
+                .count(tx)
                 .await?;
-                Ok::<(), anyhow::Error>(())
-            })
+            b_read_tx.send(()).ok();
+            a_read_rx.await.ok();
+            secure_insert::<ent::Entity>(
+                ent::ActiveModel {
+                    id: Set(Uuid::new_v4()),
+                    tenant_id: Set(tenant_id),
+                },
+                &scope,
+                tx,
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
         })
         .await;
 

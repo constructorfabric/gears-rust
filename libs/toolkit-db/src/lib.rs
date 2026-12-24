@@ -127,7 +127,7 @@ pub use sqlite::sqlite_file_dsn;
 pub use secure::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
 
 // Re-export service-friendly provider
-pub use db_provider::{AsyncDBProvider, DBProvider, HasRetrySource, RetrySource};
+pub use db_provider::{DBProvider, HasRetrySource, RetrySource};
 
 /// Connect and return a secure `Db` (no `DbHandle` exposure).
 ///
@@ -280,13 +280,13 @@ pub enum DbError {
     ///
     /// ```ignore
     /// // Wrong - fails with ConnRequestedInsideTx
-    /// db.transaction(|_tx| {
+    /// db.transaction(async |_tx| {
     ///     let conn = some_db.conn()?;  // Error!
     ///     ...
     /// });
     ///
     /// // Correct - use the transaction runner
-    /// db.transaction(|tx| {
+    /// db.transaction(async |tx| {
     ///     Entity::find().secure().scope_with(&scope).one(tx).await?;
     ///     ...
     /// });
@@ -646,7 +646,7 @@ impl DbHandle {
     }
 
     // NOTE: We intentionally do not expose raw SQL transactions from `DbHandle`.
-    // Use `SecureConn::transaction` for application-level atomic operations.
+    // Use `DBProvider::transaction` for application-level atomic operations.
 
     /// **Test-only**: attach a `SeaORM` metric callback to the underlying
     /// connection. See [`connect_db_with_metric_callback`] for why this must

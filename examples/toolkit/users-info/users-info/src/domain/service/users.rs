@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::Semaphore;
-use toolkit_db::secure::TxConfig;
 use toolkit_macros::domain_model;
 use tracing::instrument;
 
@@ -26,7 +25,7 @@ use uuid::Uuid;
 ///
 /// # Design
 ///
-/// Services acquire database connections internally via `AsyncDBProvider`. Handlers
+/// Services acquire database connections internally via `DBProvider`. Handlers
 /// call service methods with business parameters only - no DB objects.
 ///
 /// This design:
@@ -110,7 +109,7 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
     pub async fn get_user(&self, ctx: &SecurityContext, id: Uuid) -> Result<User, DomainError> {
         tracing::debug!("Getting user by id");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         audit_get_user_access_best_effort(&self.audit, id);
 
@@ -161,7 +160,7 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
     ) -> Result<Page<User>, DomainError> {
         tracing::debug!("Listing users with cursor pagination");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         let scope = self
             .policy_enforcer
@@ -195,6 +194,8 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
 
         self.validate_new_user(&new_user)?;
 
+        let conn = self.db.conn().map_err(DomainError::from)?;
+
         let NewUser {
             id: provided_id,
             tenant_id,
@@ -226,21 +227,29 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
             updated_at: now,
         };
 
-        self.db
-            .transaction_with_retry(TxConfig::serializable(), async |tx| {
-                if provided_id.is_some() && self.repo.id_in_use(tx, id).await? {
-                    return Err(DomainError::validation(
-                        "id",
-                        "User with this ID already exists",
-                    ));
-                }
-                if self.repo.email_in_use(tx, &user.email).await? {
-                    return Err(DomainError::email_already_exists(user.email.clone()));
-                }
+        // SAFETY(multi-tenant bypass): Email and ID uniqueness are enforced
+        // globally across all tenants, not per-tenant. This intentionally
+        // bypasses tenant isolation so that a CREATE in tenant A is rejected
+        // if the same email/ID already exists in tenant B.
+        let global = AccessScope::allow_all();
 
-                self.repo.create(tx, &scope, &user).await
-            })
-            .await?;
+        if provided_id.is_some() && self.repo.exists(&conn, &global, id).await? {
+            return Err(DomainError::validation(
+                "id",
+                "User with this ID already exists",
+            ));
+        }
+
+        if self
+            .repo
+            .count_by_email(&conn, &global, &user.email)
+            .await?
+            > 0
+        {
+            return Err(DomainError::email_already_exists(user.email.clone()));
+        }
+
+        let created_user = self.repo.create(&conn, &scope, user).await?;
 
         let notification_result = self.audit.notify_user_created().await;
         if let Err(e) = notification_result {
@@ -248,12 +257,12 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
         }
 
         self.events.publish(&UserDomainEvent::Created {
-            id: user.id,
-            at: user.created_at,
+            id: created_user.id,
+            at: created_user.created_at,
         });
 
-        tracing::info!("Successfully created user with id={}", user.id);
-        Ok(user)
+        tracing::info!("Successfully created user with id={}", created_user.id);
+        Ok(created_user)
     }
 
     /// Update an existing user.
@@ -268,9 +277,14 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
 
         self.validate_user_patch(&patch)?;
 
-        let tenant_id = self
+        let conn = self.db.conn().map_err(DomainError::from)?;
+
+        // Prefetch: load user to extract owner_tenant_id for PDP.
+        // Narrow scope + WHERE constraint provides TOCTOU protection.
+        let prefetch_scope = AccessScope::allow_all();
+        let mut current = self
             .repo
-            .tenant_for_authorization(&self.db.conn()?, id)
+            .get(&conn, &prefetch_scope, id)
             .await?
             .ok_or_else(|| DomainError::user_not_found(id))?;
 
@@ -281,39 +295,32 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
                 &resources::USER,
                 actions::UPDATE,
                 Some(id),
-                &AccessRequest::new().resource_property(pep_properties::OWNER_TENANT_ID, tenant_id),
+                &AccessRequest::new()
+                    .resource_property(pep_properties::OWNER_TENANT_ID, current.tenant_id),
             )
             .await?;
 
-        let updated_user = self
-            .db
-            .transaction_with_retry(TxConfig::serializable(), async |tx| {
-                // The user may have changed while the PDP evaluated the request.
-                // Reject a reused ID even when the scope permits both tenants.
-                let mut current = self
-                    .repo
-                    .get(tx, &scope, id)
-                    .await?
-                    .filter(|user| user.tenant_id == tenant_id)
-                    .ok_or_else(|| DomainError::user_not_found(id))?;
+        if let Some(ref new_email) = patch.email
+            && new_email != &current.email
+        {
+            // SAFETY(multi-tenant bypass): see comment in create_user().
+            let global = AccessScope::allow_all();
+            let count = self.repo.count_by_email(&conn, &global, new_email).await?;
+            if count > 0 {
+                return Err(DomainError::email_already_exists(new_email.clone()));
+            }
+        }
 
-                if let Some(email) = &patch.email
-                    && email != &current.email
-                {
-                    if self.repo.email_in_use(tx, email).await? {
-                        return Err(DomainError::email_already_exists(email.clone()));
-                    }
-                    current.email.clone_from(email);
-                }
-                if let Some(display_name) = &patch.display_name {
-                    current.display_name.clone_from(display_name);
-                }
-                current.updated_at = OffsetDateTime::now_utc();
+        if let Some(email) = patch.email {
+            current.email = email;
+        }
+        if let Some(display_name) = patch.display_name {
+            current.display_name = display_name;
+        }
+        current.updated_at = OffsetDateTime::now_utc();
 
-                // Apply the authorized scope in the UPDATE predicate.
-                self.repo.update(tx, &scope, current).await
-            })
-            .await?;
+        // repo.update applies scope constraints via WHERE clause (TOCTOU-safe).
+        let updated_user = self.repo.update(&conn, &scope, current).await?;
 
         self.events.publish(&UserDomainEvent::Updated {
             id: updated_user.id,
@@ -328,7 +335,7 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
     pub async fn delete_user(&self, ctx: &SecurityContext, id: Uuid) -> Result<(), DomainError> {
         tracing::info!("Deleting user");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         // Prefetch: load user to extract owner_tenant_id for PDP.
         // Narrow scope + WHERE constraint provides TOCTOU protection.

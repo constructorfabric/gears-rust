@@ -80,21 +80,20 @@ present; "None." is written only where a rule really costs nothing. `rec` is the
   with a negative control ([How to run an audit](#how-to-run-an-audit), step 8).
 
 #### R2. The retry can fire
-- **Rule.** For a contention failure, the extractor passed to `transaction_with_retry` (the gear's own
-  `Fn(&E) -> Option<&DbErr>`, called `as_db_err` in the examples) returns a `DbErr` the classifier recognizes after
-  every `map_err`.
+- **Rule.** For a contention failure, the domain error's `HasRetrySource::retry_source` must expose the underlying
+  driver error after every conversion.
 - **Why.** The classifier reads only the error's message text, never a code value: on PostgreSQL `SQLSTATE 40001` or
   `(40001)` (and the same for `40P01`) or a phrase such as `deadlock detected`; on MySQL a bare `40001`, `deadlock`, a
   Galera (wsrep) conflict phrase such as `write-set conflict`, or `try restarting transaction`, which also matches a
   lock wait timeout (error 1205); on SQLite `(code: 5)` or `(code: 517)` together with `database is locked`. It reads a
-  `DbErr::Custom` message the same way. If the error was flattened into a `String` that `as_db_err` cannot return as a
+  `DbErr::Custom` message the same way. If the error was flattened into a `String` that `retry_source` cannot return as a
   `DbErr`, or a conversion drops that text, the loop never retries and the wrapper is dead code. A `.to_string()` used
   only for a log line does not change the returned error.
 - **Cost.** The domain error type keeps the source `DbErr` (or a `DbErr::Custom` carrying the original message)
   reachable.
 - **How to find it.** Follow every `map_err` between the repository call and the closure's return value.
 - **How to test it.** A unit round-trip passing a real contention error through the actual `map_err` chain into
-  `as_db_err` and the classifier.
+  `retry_source` and the classifier.
 
 #### R3. Rows locked one at a time are locked in key order
 - **Rule.** A transaction that updates, deletes or locks several rows of one table one statement at a time visits them

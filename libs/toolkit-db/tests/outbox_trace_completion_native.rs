@@ -102,22 +102,20 @@ async fn a_half_acked_batch_is_not_reported_complete(url: &str) {
     // one connection - on MySQL the id comes from `LAST_INSERT_ID()`, which is
     // per-connection, so a pooled standalone connection would read the wrong id.
     let o_inner = std::sync::Arc::clone(outbox);
-    let (db, result) = db
-        .clone()
-        .transaction(move |tx| {
+    let result = db
+        .transaction::<_, _, anyhow::Error>(async |tx| {
             let o2 = std::sync::Arc::clone(&o_inner);
-            Box::pin(async move {
-                let batch = Records::to("q")
-                    .payload_type("test/plain")
-                    .trace("split-1")
-                    .push(0, b"free".to_vec())
-                    .push(0, HELD.to_vec())
-                    .build()
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                o2.enqueue_batch(tx, batch)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-            })
+
+            let batch = Records::to("q")
+                .payload_type("test/plain")
+                .trace("split-1")
+                .push(0, b"free".to_vec())
+                .push(0, HELD.to_vec())
+                .build()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            o2.enqueue_batch(tx, batch)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
         })
         .await;
     result.expect("enqueue").fire();
@@ -289,21 +287,19 @@ async fn a_completion_reaches_the_submitting_instance(url: &str) {
     // one connection - on MySQL the id comes from `LAST_INSERT_ID()`, which is
     // per-connection.
     let o_inner = std::sync::Arc::clone(outbox_a);
-    let (_db, result) = db
-        .clone()
-        .transaction(move |tx| {
+    let result = db
+        .transaction::<_, _, anyhow::Error>(async |tx| {
             let o2 = std::sync::Arc::clone(&o_inner);
-            Box::pin(async move {
-                let batch = Records::to("shared-q")
-                    .payload_type("test/plain")
-                    .trace("cross-1")
-                    .push(0, b"work".to_vec())
-                    .build()
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                o2.enqueue_batch(tx, batch)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-            })
+
+            let batch = Records::to("shared-q")
+                .payload_type("test/plain")
+                .trace("cross-1")
+                .push(0, b"work".to_vec())
+                .build()
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            o2.enqueue_batch(tx, batch)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
         })
         .await;
     result.expect("enqueue").fire();

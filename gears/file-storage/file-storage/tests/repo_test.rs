@@ -151,7 +151,7 @@ async fn policy_upsert_on_conflict_updates_existing_row_not_duplicates() {
         (PolicyScope::User, Some(owner_id)),
     ] {
         let (db, dsn) = common::build_db_with_dsn("repo").await;
-        let store = Store::new(db);
+        let store = Store::new(db.db());
         let scope = AccessScope::allow_all();
         let tenant_id: Uuid = TENANT.parse().expect("valid uuid");
         let now = time::OffsetDateTime::now_utc();

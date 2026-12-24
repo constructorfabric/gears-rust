@@ -934,7 +934,7 @@ impl StackBuilder {
             .unwrap_or_else(|| Arc::new(TenantOnlyAuthorizer));
         let cfg = self.cfg;
 
-        let store = Store::new(Arc::clone(&db));
+        let store = Store::new(db.db());
         let multipart_store: Arc<dyn MultipartStore> = Arc::new(store.clone());
         let policy_store: Arc<dyn PolicyStore> = Arc::new(store.clone());
         let sweep_store: Arc<dyn CleanupStore> = Arc::new(store.clone());

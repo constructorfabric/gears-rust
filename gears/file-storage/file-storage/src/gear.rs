@@ -8,7 +8,6 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sea_orm_migration::MigrationTrait;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::{DBProvider, DbError};
 use tracing::{debug, info};
 
 use crate::api::rest::routes;
@@ -90,7 +89,7 @@ impl Gear for FileStorageGear {
                 anyhow::anyhow!("{} finalize auth already initialized", Self::MODULE_NAME)
             })?;
 
-        let db: Arc<DBProvider<DbError>> = Arc::new(ctx.db_required()?);
+        let db = ctx.db_required()?.db();
 
         let backends =
             build_backend_registry(&cfg).map_err(|e| anyhow::anyhow!("backend registry: {e}"))?;
@@ -144,7 +143,7 @@ impl Gear for FileStorageGear {
             "file_storage",
         ));
 
-        let store = Store::new(Arc::clone(&db));
+        let store = Store::new(db);
 
         let multipart_store: Arc<dyn MultipartStore> = Arc::new(store.clone());
         let policy_store: Arc<dyn PolicyStore> = Arc::new(store.clone());

@@ -6,7 +6,6 @@ use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
-use crate::domain::error_convert::db_err;
 use crate::domain::policy::{
     PolicyBody, PolicyScope, RetentionRuleBody, RetentionScope, StoredPolicy, StoredRetentionRule,
 };
@@ -22,7 +21,7 @@ impl Store {
         policy_scope: &PolicyScope,
         scope_owner_id: Option<Uuid>,
     ) -> Result<Option<StoredPolicy>, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .policies
             .get(&conn, scope, tenant_id, policy_scope, scope_owner_id)
@@ -46,30 +45,20 @@ impl Store {
         body: &PolicyBody,
         now: OffsetDateTime,
     ) -> Result<Uuid, DomainError> {
-        let policies = self.repos.policies.clone();
-        let scope = scope.clone();
-        let policy_scope = policy_scope.clone();
-        let body = body.clone();
         self.db
-            .db()
-            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-                let policies = policies.clone();
-                let scope = scope.clone();
-                let policy_scope = policy_scope.clone();
-                let body = body.clone();
-                Box::pin(async move {
-                    policies
-                        .upsert(
-                            tx,
-                            &scope,
-                            tenant_id,
-                            &policy_scope,
-                            scope_owner_id,
-                            &body,
-                            now,
-                        )
-                        .await
-                })
+            .transaction_with_retry(TxConfig::default(), async |tx| {
+                self.repos
+                    .policies
+                    .upsert(
+                        tx,
+                        scope,
+                        tenant_id,
+                        policy_scope,
+                        scope_owner_id,
+                        body,
+                        now,
+                    )
+                    .await
             })
             .await
     }
@@ -80,7 +69,7 @@ impl Store {
         scope: &AccessScope,
         tenant_id: Uuid,
     ) -> Result<Vec<StoredRetentionRule>, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .retention_rules
             .list_for_tenant(&conn, scope, tenant_id)
@@ -105,7 +94,7 @@ impl Store {
             .map(|cursor| pagination::seek(cursor, pagination::RETENTION_RULES_ID_FIELD, None))
             .transpose()?;
 
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         let rows = self
             .repos
             .retention_rules
@@ -136,7 +125,7 @@ impl Store {
         scope: &AccessScope,
         rule_id: Uuid,
     ) -> Result<Option<StoredRetentionRule>, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos.retention_rules.get(&conn, scope, rule_id).await
     }
 
@@ -150,7 +139,7 @@ impl Store {
         body: &RetentionRuleBody,
         now: OffsetDateTime,
     ) -> Result<Uuid, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .retention_rules
             .insert(
@@ -173,7 +162,7 @@ impl Store {
         scope: &AccessScope,
         rule_id: Uuid,
     ) -> Result<bool, DomainError> {
-        let conn = self.db.conn().map_err(DomainError::from)?;
+        let conn = self.db.conn()?;
         self.repos
             .retention_rules
             .delete(&conn, scope, rule_id)

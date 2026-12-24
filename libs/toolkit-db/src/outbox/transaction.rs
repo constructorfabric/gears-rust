@@ -1,6 +1,3 @@
-use std::future::Future;
-use std::pin::Pin;
-
 use crate::DbError;
 use crate::secure::{Db, DbTx};
 
@@ -46,13 +43,10 @@ use super::Wake;
 pub async fn in_transaction<F, T, E>(db: &Db, f: F) -> Result<T, E>
 where
     E: From<DbError> + Send + 'static,
-    F: for<'a> FnOnce(
-            &'a DbTx<'a>,
-        ) -> Pin<Box<dyn Future<Output = Result<(T, Wake), E>> + Send + 'a>>
-        + Send,
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<(T, Wake), E> + Send,
     T: Send + 'static,
 {
-    let (value, wake) = db.transaction_ref_mapped(f).await?;
+    let (value, wake) = db.transaction(f).await?;
     wake.fire();
     Ok(value)
 }

@@ -14,7 +14,7 @@ use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::config::ConfigProvider;
 use toolkit::{ClientHub, DatabaseCapability, Gear, GearCtx};
 use toolkit_db::migration_runner::run_migrations_for_gear;
-use toolkit_db::{ConnectOpts, DBProvider, Db, connect_db};
+use toolkit_db::{ConnectOpts, DBProvider, Db, DbError, connect_db};
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -123,10 +123,7 @@ async fn users_info_registers_sdk_client_and_handles_basic_crud() {
     )
     .await
     .expect("db connect");
-    let gear = UsersInfo::default();
-    run_migrations_for_gear(&db, "users_info", gear.migrations())
-        .await
-        .expect("migrate");
+    let dbp: DBProvider<DbError> = DBProvider::new(db.clone());
 
     let hub = Arc::new(ClientHub::new());
 
@@ -140,8 +137,12 @@ async fn users_info_registers_sdk_client_and_handles_basic_crud() {
         hub.clone(),
         CancellationToken::new(),
     )
-    .with_db(DBProvider::new(db));
+    .with_db(dbp);
 
+    let gear = UsersInfo::default();
+    run_migrations_for_gear(&db, "users_info", gear.migrations())
+        .await
+        .expect("migrate");
     gear.init(&ctx).await.expect("init");
 
     // Act: resolve SDK client from hub and do basic CRUD.

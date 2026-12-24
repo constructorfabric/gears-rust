@@ -149,7 +149,7 @@ async fn migrate_backend_race_with_another_migration() {
     for racer_target in ["alt2", "alt1"] {
         let same_target = racer_target == "alt1";
         let (db, dsn) = common::build_db_with_dsn("migrate-backend").await;
-        let store = Store::new(Arc::clone(&db));
+        let store = Store::new(db.db());
         let tenant = Uuid::now_v7();
         let content = Bytes::from_static(b"race content");
 

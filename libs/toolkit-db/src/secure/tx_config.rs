@@ -29,7 +29,7 @@
 //!         access_mode: Some(TxAccessMode::ReadWrite),
 //!     };
 //!
-//!     db.transaction_with_config(cfg, |tx| async move {
+//!     db.transaction_with_config(cfg, async |tx| {
 //!         accounts_repo.debit(from, amount, tx).await?;
 //!         accounts_repo.credit(to, amount, tx).await?;
 //!         Ok(())

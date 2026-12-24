@@ -20,7 +20,7 @@ use uuid::Uuid;
 ///
 /// # Design
 ///
-/// Services acquire database connections internally via `AsyncDBProvider`. Handlers
+/// Services acquire database connections internally via `DBProvider`. Handlers
 /// call service methods with business parameters only - no DB objects.
 ///
 /// This design:
@@ -50,7 +50,7 @@ impl<R: CitiesRepository> CitiesService<R> {
     pub async fn get_city(&self, ctx: &SecurityContext, id: Uuid) -> Result<City, DomainError> {
         debug!("Getting city by id");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         // Prefetch: load city to extract owner_tenant_id for PDP.
         // PDP returns a narrow `eq` constraint instead of expanding the subtree.
@@ -94,7 +94,7 @@ impl<R: CitiesRepository> CitiesService<R> {
     ) -> Result<Page<City>, DomainError> {
         debug!("Listing cities with cursor pagination");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         let scope = self
             .policy_enforcer
@@ -121,7 +121,7 @@ impl<R: CitiesRepository> CitiesService<R> {
     ) -> Result<City, DomainError> {
         info!("Creating new city");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         let tenant_id = new_city.tenant_id;
 
@@ -163,7 +163,7 @@ impl<R: CitiesRepository> CitiesService<R> {
     ) -> Result<City, DomainError> {
         info!("Updating city");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         // Prefetch: load city to extract owner_tenant_id for PDP.
         // Narrow scope + WHERE constraint provides TOCTOU protection.
@@ -205,7 +205,7 @@ impl<R: CitiesRepository> CitiesService<R> {
     pub async fn delete_city(&self, ctx: &SecurityContext, id: Uuid) -> Result<(), DomainError> {
         info!("Deleting city");
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
 
         // Prefetch: load city to extract owner_tenant_id for PDP.
         // Narrow scope + WHERE constraint provides TOCTOU protection.

@@ -14,7 +14,7 @@ use sea_orm::entity::prelude::*;
 use sea_orm_migration::prelude as mig;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::{Db, SecureEntityExt, TxConfig, secure_insert};
-use toolkit_db::{AsyncDBProvider, ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
 use toolkit_security::access_scope::{ScopeConstraint, ScopeFilter};
 use toolkit_security::{AccessScope, pep_properties};
 use uuid::Uuid;
@@ -105,97 +105,32 @@ async fn setup(db: Db) -> Db {
     db
 }
 
-fn test_row(tenant_id: Uuid, value: &str) -> ent::ActiveModel {
-    ent::ActiveModel {
-        tenant_id: Set(tenant_id),
-        resource_id: Set(Uuid::new_v4()),
-        val: Set(value.to_owned()),
-        ..Default::default()
-    }
-}
-
 #[tokio::test]
-async fn async_provider_commits_and_rolls_back_on_the_legacy_pool() {
-    let db = connect_db(
-        "sqlite::memory:",
-        ConnectOpts {
-            max_conns: Some(1),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let legacy = DBProvider::<DbError>::new(setup(db).await);
-    let provider: AsyncDBProvider<DbError> = legacy.clone().into();
-    let tenant = Uuid::new_v4();
-    let scope = AccessScope::for_tenants(vec![tenant]);
+async fn async_transactions_borrow_inputs_and_return_send_futures() {
+    fn assert_send<T: Send>(_: &T) {}
 
-    provider
-        .transaction(async |tx| {
-            secure_insert::<ent::Entity>(test_row(tenant, "committed"), &scope, tx).await?;
-            Ok(())
-        })
+    let db = connect_db("sqlite::memory:", ConnectOpts::default())
         .await
         .unwrap();
-    let failed: Result<(), DbError> = provider
-        .transaction_with_config(TxConfig::serializable(), async |tx| {
-            secure_insert::<ent::Entity>(test_row(tenant, "rolled back"), &scope, tx).await?;
-            Err(DbError::InvalidConfig("abort".into()))
-        })
-        .await;
-    assert!(matches!(failed, Err(DbError::InvalidConfig(_))));
-
-    let rows = ent::Entity::find()
-        .secure()
-        .scope_with(&scope)
-        .all(&legacy.conn().unwrap())
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].val, "committed");
-}
-
-#[tokio::test]
-async fn async_provider_rolls_back_busy_attempt_before_replay() {
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    let db = connect_db(
-        "sqlite::memory:",
-        ConnectOpts {
-            max_conns: Some(1),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let provider = AsyncDBProvider::<DbError>::new(setup(db).await);
-    let tenant = Uuid::new_v4();
-    let scope = AccessScope::for_tenants(vec![tenant]);
-    let attempts = AtomicU32::new(0);
-
-    provider
-        .transaction_with_retry(TxConfig::default(), async |tx| {
-            let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-            secure_insert::<ent::Entity>(test_row(tenant, &n.to_string()), &scope, tx).await?;
-            if n == 1 {
-                return Err(DbError::Sea(DbErr::Custom(
-                    "(code: 5) database is locked".into(),
-                )));
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(attempts.load(Ordering::SeqCst), 2);
-    let rows = ent::Entity::find()
-        .secure()
-        .scope_with(&scope)
-        .all(&provider.conn().unwrap())
-        .await
-        .unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].val, "2");
+    let mut trace = Vec::new();
+    let first = db.transaction(async |tx| {
+        tokio::task::yield_now().await;
+        assert_send(&tx);
+        trace.push("db");
+        Ok::<_, DbError>(trace.len())
+    });
+    assert_send(&first);
+    assert_eq!(first.await.unwrap(), 1);
+    let provider = DBProvider::<DbError>::new(db);
+    let second = provider.transaction_with_config(TxConfig::read_only(), async |_tx| {
+        tokio::task::yield_now().await;
+        trace.push("provider");
+        Err::<(), _>(DbError::InvalidConfig("body".into()))
+    });
+    assert_send(&second);
+    assert!(matches!(second.await, Err(DbError::InvalidConfig(message)) if message == "body"));
+    assert_eq!(trace, ["db", "provider"]);
+    assert!(provider.conn().is_ok());
 }
 
 #[tokio::test]
@@ -211,23 +146,19 @@ async fn sqlite_with_tx_commit_persists_changes() {
 
     let tenant_id = Uuid::new_v4();
     let scope = AccessScope::for_tenants(vec![tenant_id]);
-    let scope_for_tx = scope.clone();
     let resource_id = Uuid::new_v4();
 
-    // Transaction consumes db and returns it after completion
-    let (db, result) = db
-        .transaction(move |tx| {
-            let scope = scope_for_tx.clone();
-            Box::pin(async move {
-                let am = ent::ActiveModel {
-                    tenant_id: Set(tenant_id),
-                    resource_id: Set(resource_id),
-                    val: Set("committed".to_owned()),
-                    ..Default::default()
-                };
-                let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
-                Ok::<(), anyhow::Error>(())
-            })
+    // The transaction borrows db so it remains usable after commit.
+    let result = db
+        .transaction(async |tx| {
+            let am = ent::ActiveModel {
+                tenant_id: Set(tenant_id),
+                resource_id: Set(resource_id),
+                val: Set("committed".to_owned()),
+                ..Default::default()
+            };
+            let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
+            Ok::<(), anyhow::Error>(())
         })
         .await;
     result.expect("Transaction failed");
@@ -256,22 +187,18 @@ async fn sqlite_with_tx_error_rolls_back() {
 
     let tenant_id = Uuid::new_v4();
     let scope = AccessScope::for_tenants(vec![tenant_id]);
-    let scope_for_tx = scope.clone();
     let resource_id = Uuid::new_v4();
 
-    let (db, res): (_, anyhow::Result<()>) = db
-        .transaction(move |tx| {
-            let scope = scope_for_tx.clone();
-            Box::pin(async move {
-                let am = ent::ActiveModel {
-                    tenant_id: Set(tenant_id),
-                    resource_id: Set(resource_id),
-                    val: Set("should_rollback".to_owned()),
-                    ..Default::default()
-                };
-                let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
-                anyhow::bail!("Simulated error");
-            })
+    let res: anyhow::Result<()> = db
+        .transaction(async |tx| {
+            let am = ent::ActiveModel {
+                tenant_id: Set(tenant_id),
+                resource_id: Set(resource_id),
+                val: Set("should_rollback".to_owned()),
+                ..Default::default()
+            };
+            let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
+            anyhow::bail!("Simulated error");
         })
         .await;
 
@@ -303,19 +230,16 @@ async fn sqlite_with_tx_returns_value() {
     let scope = AccessScope::for_tenants(vec![tenant_id]);
     let resource_id = Uuid::new_v4();
 
-    let (db, inserted_id) = db
-        .transaction(move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                let am = ent::ActiveModel {
-                    tenant_id: Set(tenant_id),
-                    resource_id: Set(resource_id),
-                    val: Set("test_value".to_owned()),
-                    ..Default::default()
-                };
-                let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
-                Ok::<Uuid, anyhow::Error>(resource_id)
-            })
+    let inserted_id = db
+        .transaction(async |tx| {
+            let am = ent::ActiveModel {
+                tenant_id: Set(tenant_id),
+                resource_id: Set(resource_id),
+                val: Set("test_value".to_owned()),
+                ..Default::default()
+            };
+            let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
+            Ok::<Uuid, anyhow::Error>(resource_id)
         })
         .await;
     let inserted_id = inserted_id.expect("Transaction failed");
@@ -354,26 +278,20 @@ async fn sqlite_task_local_guard_prevents_conn_in_tx() {
     // Clone a second `Db` value to attempt bypass inside the transaction.
     let db_for_tx = db.clone();
 
-    let (_, result): (_, anyhow::Result<()>) = db
-        .transaction(move |_tx| {
-            assert!(matches!(
-                db_for_tx.conn(),
-                Err(DbError::ConnRequestedInsideTx)
-            ));
-            Box::pin(async move {
-                // Attempt to get a non-transactional connection - this MUST fail
-                let err = db_for_tx
-                    .conn()
-                    .expect_err("conn() should fail inside transaction");
+    let result: anyhow::Result<()> = db
+        .transaction(async |_tx| {
+            // Attempt to get a non-transactional connection - this MUST fail
+            let err = db_for_tx
+                .conn()
+                .expect_err("conn() should fail inside transaction");
 
-                // Verify it's the correct error type
-                assert!(
-                    matches!(err, DbError::ConnRequestedInsideTx),
-                    "Expected ConnRequestedInsideTx, got: {err:?}"
-                );
+            // Verify it's the correct error type
+            assert!(
+                matches!(err, DbError::ConnRequestedInsideTx),
+                "Expected ConnRequestedInsideTx, got: {err:?}"
+            );
 
-                Ok(())
-            })
+            Ok(())
         })
         .await;
 

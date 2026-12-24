@@ -114,15 +114,12 @@ async fn an_enqueue_on_a_connection_taken_before_the_transaction_returns_a_live_
         conn: db.sea_internal(),
     };
     let outbox = Arc::clone(&t.outbox);
-    let (_db, result) = db
-        .transaction(move |_tx| {
-            let outbox = Arc::clone(&outbox);
-            Box::pin(async move {
-                outbox
-                    .enqueue(&conn, commit_wake_record(0))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))
-            })
+    let result = db
+        .transaction::<_, _, anyhow::Error>(async |_tx| {
+            outbox
+                .enqueue(&conn, commit_wake_record(0))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))
         })
         .await;
     let handle = result.expect("the transaction commits");
@@ -154,23 +151,19 @@ async fn an_enqueue_on_a_legacy_secure_tx_stays_live_inside_a_toolkit_transactio
         conn: db.sea_internal(),
     };
     let outbox = Arc::clone(&t.outbox);
-    let (_db, result) = db
-        .transaction(move |_tx| {
+    let result = db
+        .transaction::<_, _, anyhow::Error>(async |_tx| {
             let outbox = Arc::clone(&outbox);
-            Box::pin(async move {
-                let (_conn, secure) = secure_conn
-                    .transaction_with(|stx| {
-                        let outbox = Arc::clone(&outbox);
-                        Box::pin(async move {
-                            outbox
-                                .enqueue(stx, commit_wake_record(0))
-                                .await
-                                .map_err(|e| anyhow::anyhow!("{e}"))
-                        })
-                    })
-                    .await;
-                secure
-            })
+
+            let (_conn, secure) = secure_conn
+                .transaction(async |stx| {
+                    outbox
+                        .enqueue(stx, commit_wake_record(0))
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))
+                })
+                .await;
+            secure
         })
         .await;
     let handle = result.expect("both transactions commit");
@@ -200,19 +193,16 @@ async fn an_enqueue_on_an_outer_transaction_stays_live_and_an_inner_commit_does_
 
     let other_db = db.clone();
     let outbox = Arc::clone(&t.outbox);
-    let (_db, result) = db
-        .transaction(move |_inner_tx| {
-            let outbox = Arc::clone(&outbox);
-            Box::pin(async move {
-                let outer_txn = other_db.begin_tx().await.expect("outer transaction");
-                let outer_tx = crate::secure::DbTx { tx: &outer_txn };
-                let handle = outbox
-                    .enqueue(&outer_tx, commit_wake_record(0))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                drop(outer_txn);
-                Ok(handle)
-            })
+    let result = db
+        .transaction::<_, _, anyhow::Error>(async |_inner_tx| {
+            let outer_txn = other_db.begin_tx().await.expect("outer transaction");
+            let outer_tx = crate::secure::DbTx { tx: &outer_txn };
+            let handle = outbox
+                .enqueue(&outer_tx, commit_wake_record(0))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            drop(outer_txn);
+            Ok(handle)
         })
         .await;
     let handle = result.expect("the inner transaction commits");
@@ -241,17 +231,14 @@ async fn an_enqueue_in_a_rolled_back_transaction_wakes_nothing() {
     t.outbox.register_queue(&db, QUEUE, 1).await.unwrap();
 
     let outbox = Arc::clone(&t.outbox);
-    let (_db, result) = db
-        .transaction(move |tx| {
-            let outbox = Arc::clone(&outbox);
-            Box::pin(async move {
-                let wake = outbox
-                    .enqueue(tx, commit_wake_record(0))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                drop(wake);
-                Err::<Wake, _>(anyhow::anyhow!("forced rollback"))
-            })
+    let result = db
+        .transaction::<_, _, anyhow::Error>(async |tx| {
+            let wake = outbox
+                .enqueue(tx, commit_wake_record(0))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            drop(wake);
+            Err::<Wake, _>(anyhow::anyhow!("forced rollback"))
         })
         .await;
     let err = result.expect_err("the closure fails");
@@ -320,24 +307,21 @@ async fn a_failed_commit_wakes_nothing() {
     t.outbox.register_queue(&db, QUEUE, 1).await.unwrap();
 
     let outbox = Arc::clone(&t.outbox);
-    let (_db, result) = db
-        .transaction(move |tx| {
-            let outbox = Arc::clone(&outbox);
-            Box::pin(async move {
-                let wake = outbox
-                    .enqueue(tx, commit_wake_record(0))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                tx.tx
-                    .execute_raw(Statement::from_sql_and_values(
-                        DbBackend::Postgres,
-                        "INSERT INTO tx_commit_fk_child (id, parent_id) VALUES ($1, $2)",
-                        [1i64.into(), 999i64.into()],
-                    ))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-                Ok(wake)
-            })
+    let result = db
+        .transaction::<_, _, anyhow::Error>(async |tx| {
+            let wake = outbox
+                .enqueue(tx, commit_wake_record(0))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            tx.tx
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "INSERT INTO tx_commit_fk_child (id, parent_id) VALUES ($1, $2)",
+                    [1i64.into(), 999i64.into()],
+                ))
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(wake)
         })
         .await;
     let err = result.expect_err("the commit fails on the deferred foreign key");
@@ -363,9 +347,9 @@ async fn a_transaction_future_dropped_before_it_completes_wakes_nothing() {
     let outbox = Arc::clone(&t.outbox);
     let (sent, sent_rx) = tokio::sync::oneshot::channel::<Wake>();
     let (_gate, gate_rx) = tokio::sync::oneshot::channel::<()>();
-    let fut = db.transaction(move |tx| {
-        let outbox = Arc::clone(&outbox);
-        Box::pin(async move {
+    let task_db = db.clone();
+    let task = tokio::spawn(async move {
+        task_db.transaction(async |tx| {
             let wake = outbox
                 .enqueue(tx, commit_wake_record(0))
                 .await
@@ -380,10 +364,9 @@ async fn a_transaction_future_dropped_before_it_completes_wakes_nothing() {
                 reason = "the gate is never opened; the task parks here until the test aborts it"
             )]
             let _ = gate_rx.await;
-            Ok(())
-        })
+            Ok::<(), anyhow::Error>(())
+        }).await
     });
-    let task = tokio::spawn(fut);
     let wake = sent_rx
         .await
         .expect("the enqueue ran inside the transaction");

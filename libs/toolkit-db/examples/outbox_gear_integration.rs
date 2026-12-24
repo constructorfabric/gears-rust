@@ -368,40 +368,34 @@ impl<E: OutboxEnqueuer + 'static> OrderService<E> {
     /// Place an order and capture its payment atomically, emitting one event
     /// each.
     async fn place_order(&self, order_id: u64) -> Result<(), OrderError> {
-        let outbox = Arc::clone(&self.outbox);
-        // `transaction_ref_mapped` lets the closure return `Result<_, OrderError>`,
+        let outbox = &self.outbox;
+        // `transaction` lets the closure return `Result<_, OrderError>`,
         // so the enqueue's `EnqueueError` and any `DbError` both convert with `?` -
         // no `anyhow`, no manual wrapping.
         let (placed, captured) = self
             .db
-            .transaction_ref_mapped(|tx| {
-                // The closure's future owns an `Arc` clone (not a borrow), so it
-                // satisfies the transaction's lifetime; the calls still
-                // monomorphise to the concrete enqueuer, no `dyn`.
-                let outbox = Arc::clone(&outbox);
-                Box::pin(async move {
-                    // ... write the order + payment business rows on `tx` here ...
-                    let placed = outbox
-                        .order_placed(
-                            tx,
-                            OrderPlaced {
-                                order_id,
-                                customer_id: 42,
-                                total_cents: 9_900,
-                            },
-                        )
-                        .await?;
-                    let captured = outbox
-                        .payment_captured(
-                            tx,
-                            PaymentCaptured {
-                                order_id,
-                                amount_cents: 9_900,
-                            },
-                        )
-                        .await?;
-                    Ok::<_, OrderError>((placed, captured))
-                })
+            .transaction(async |tx| {
+                // ... write the order + payment business rows on `tx` here ...
+                let placed = outbox
+                    .order_placed(
+                        tx,
+                        OrderPlaced {
+                            order_id,
+                            customer_id: 42,
+                            total_cents: 9_900,
+                        },
+                    )
+                    .await?;
+                let captured = outbox
+                    .payment_captured(
+                        tx,
+                        PaymentCaptured {
+                            order_id,
+                            amount_cents: 9_900,
+                        },
+                    )
+                    .await?;
+                Ok::<_, OrderError>((placed, captured))
             })
             .await?;
         // Committed: the transaction has fired each enqueue's wake, so the
@@ -415,24 +409,21 @@ impl<E: OutboxEnqueuer + 'static> OrderService<E> {
     /// `toolkit_db::outbox::in_transaction` convenience wrapper is an option
     /// too; a service is free to run its own transaction as here.
     async fn ship_order(&self, order_id: u64) -> Result<(), OrderError> {
-        let outbox = Arc::clone(&self.outbox);
+        let outbox = &self.outbox;
         let shipped = self
             .db
-            .transaction_ref_mapped(|tx| {
-                let outbox = Arc::clone(&outbox);
-                Box::pin(async move {
-                    Ok::<_, OrderError>(
-                        outbox
-                            .order_shipped(
-                                tx,
-                                OrderShipped {
-                                    order_id,
-                                    carrier: "acme-express".to_owned(),
-                                },
-                            )
-                            .await?,
-                    )
-                })
+            .transaction(async |tx| {
+                Ok::<_, OrderError>(
+                    outbox
+                        .order_shipped(
+                            tx,
+                            OrderShipped {
+                                order_id,
+                                carrier: "acme-express".to_owned(),
+                            },
+                        )
+                        .await?,
+                )
             })
             .await?;
         shipped.fire();

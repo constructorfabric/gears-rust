@@ -1168,24 +1168,21 @@ async fn produce_range(
                 state.watch_trace(t, outbox.subscribe(t).expect("valid trace"));
             }
             let o = Arc::clone(outbox);
-            let (_, result) = db
-                .clone()
-                .transaction(|tx| {
+            let result = db
+                .transaction::<_, _, anyhow::Error>(async |tx| {
                     let o2 = Arc::clone(&o);
                     let trace = trace.clone();
-                    Box::pin(async move {
-                        let mut record =
-                            Record::to(&queue, partition).payload(payload, "bench/seq");
-                        if let Some(trace) = &trace {
-                            record = record.trace(trace);
-                        }
-                        let msg = record.build().map_err(|e| anyhow::anyhow!("{e}"))?;
-                        let handle = o2
-                            .enqueue(tx, msg)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("{e}"))?;
-                        Ok(handle)
-                    })
+
+                    let mut record = Record::to(&queue, partition).payload(payload, "bench/seq");
+                    if let Some(trace) = &trace {
+                        record = record.trace(trace);
+                    }
+                    let msg = record.build().map_err(|e| anyhow::anyhow!("{e}"))?;
+                    let handle = o2
+                        .enqueue(tx, msg)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    Ok(handle)
                 })
                 .await;
             result.unwrap().fire();
@@ -1217,37 +1214,35 @@ async fn produce_range(
                     trace
                 });
                 let o = Arc::clone(outbox);
-                let (_, result) = db
-                    .clone()
-                    .transaction(|tx| {
+                let result = db
+                    .transaction::<_, _, anyhow::Error>(async |tx| {
                         let o2 = Arc::clone(&o);
                         let trace = trace.clone();
-                        Box::pin(async move {
-                            let mut records = msgs.into_iter().fold(
-                                Records::to(&queue).payload_type("bench/seq"),
-                                |b, (partition, payload)| {
-                                    let payload = match &trace {
-                                        Some(t) => {
-                                            let mut p = t.as_bytes().to_vec();
-                                            p.push(b'|');
-                                            p.extend_from_slice(&payload);
-                                            p
-                                        }
-                                        None => payload,
-                                    };
-                                    b.push(partition, payload)
-                                },
-                            );
-                            if let Some(trace) = &trace {
-                                records = records.trace(trace);
-                            }
-                            let batch = records.build().map_err(|e| anyhow::anyhow!("{e}"))?;
-                            let handle = o2
-                                .enqueue_batch(tx, batch)
-                                .await
-                                .map_err(|e| anyhow::anyhow!("{e}"))?;
-                            Ok(handle)
-                        })
+
+                        let mut records = msgs.into_iter().fold(
+                            Records::to(&queue).payload_type("bench/seq"),
+                            |b, (partition, payload)| {
+                                let payload = match &trace {
+                                    Some(t) => {
+                                        let mut p = t.as_bytes().to_vec();
+                                        p.push(b'|');
+                                        p.extend_from_slice(&payload);
+                                        p
+                                    }
+                                    None => payload,
+                                };
+                                b.push(partition, payload)
+                            },
+                        );
+                        if let Some(trace) = &trace {
+                            records = records.trace(trace);
+                        }
+                        let batch = records.build().map_err(|e| anyhow::anyhow!("{e}"))?;
+                        let handle = o2
+                            .enqueue_batch(tx, batch)
+                            .await
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
+                        Ok(handle)
                     })
                     .await;
                 result.unwrap().fire();

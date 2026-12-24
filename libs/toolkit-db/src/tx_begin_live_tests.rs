@@ -15,7 +15,6 @@
 //! the statements of its transaction's begin.
 
 use std::net::SocketAddr;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -129,8 +128,8 @@ async fn server_to_client(
     }
 }
 
-fn noop<'a>(_: &'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + 'a>> {
-    Box::pin(async { Ok(()) })
+async fn noop(_: &DbTx<'_>) -> Result<(), DbError> {
+    Ok(())
 }
 
 async fn count(conn: &DatabaseConnection, sql: &str) -> i64 {
@@ -188,12 +187,12 @@ async fn drop_a_transaction_in_its_begin(
     .await
     .unwrap();
     // Open the pool's one connection, so the next transaction only has to send BEGIN.
-    db.transaction_ref_mapped_with_config(TxConfig::default(), noop)
+    db.transaction_with_config(TxConfig::default(), noop)
         .await
         .unwrap();
 
     gate.arm();
-    let mut tx = Box::pin(db.transaction_ref_mapped_with_config(TxConfig::default(), noop));
+    let mut tx = Box::pin(db.transaction_with_config(TxConfig::default(), noop));
     tokio::select! {
         () = gate.begin_held() => {}
         ended = &mut tx => panic!("the transaction ended while its BEGIN answer was held: {ended:?}"),
@@ -210,7 +209,7 @@ async fn drop_a_transaction_in_its_begin(
     let open_transactions = count(watch, open_transactions).await;
     let insert_seen = count(watch, "SELECT count(*) FROM t").await;
     let snapshot_begin = db
-        .transaction_ref_mapped_with_config(
+        .transaction_with_config(
             TxConfig {
                 isolation: Some(TxIsolationLevel::RepeatableRead),
                 access_mode: Some(TxAccessMode::ReadOnly),
@@ -360,13 +359,9 @@ impl tracing::Subscriber for Statements {
 }
 
 #[cfg(feature = "pg")]
-fn select_one<'a>(
-    tx: &'a DbTx<'a>,
-) -> Pin<Box<dyn Future<Output = Result<(), DbError>> + Send + 'a>> {
-    Box::pin(async move {
-        tx.tx.execute_unprepared("SELECT 1").await?;
-        Ok(())
-    })
+async fn select_one(tx: &DbTx<'_>) -> Result<(), DbError> {
+    tx.tx.execute_unprepared("SELECT 1").await?;
+    Ok(())
 }
 
 /// A subscriber set for one future, as a test that counts statements sets it, sees the
@@ -393,7 +388,7 @@ async fn postgres_a_subscriber_set_for_the_caller_sees_the_begins_statements() {
     .await
     .unwrap();
     let statements = Statements::default();
-    db.transaction_ref_mapped_with_config(
+    db.transaction_with_config(
         TxConfig {
             isolation: Some(TxIsolationLevel::RepeatableRead),
             access_mode: Some(TxAccessMode::ReadOnly),
