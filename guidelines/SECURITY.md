@@ -3,14 +3,17 @@
 ## Input Validation
 
 ```rust
-use toolkit_canonical_errors::CanonicalError;
-use toolkit_data_classification::{PiiString, SecretString};
+use toolkit::api::canonical_prelude::*;
+use toolkit_data_classification::{PiiString, SecretString}; // with the feature `utoipa`
 
 #[toolkit_macros::api_dto(request)]
 pub struct CreateUserRequest {
     pub email: PiiString,
     pub password: SecretString,
 }
+
+#[resource_error(gts_id!("cf.example1.users.user.v1~"))]
+struct UserResourceError;
 
 impl CreateUserRequest {
     /// Names the field and the rule in the error, never the value

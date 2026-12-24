@@ -81,8 +81,9 @@ Reporting rules specific to this check:
 ### 3. RUST-SEC-003 — Personal Data and Secrets Have a Type That Hides Them
 **Severity**: HIGH
 
-Applies to a field, function argument or error variant that the PR adds or changes. The types are in
-`toolkit-data-classification`, and `docs/toolkit_unified_system/17_data_classification.md` explains
+Applies to a field, function argument or error variant that the PR adds or changes, and to code that the
+PR adds or changes and that logs, serializes or returns such a value, also if its type did not change. The
+types are in `toolkit-data-classification`, and `docs/toolkit_unified_system/17_data_classification.md` explains
 them; link it in the suggestion.
 
 | Value | Type |

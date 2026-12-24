@@ -24,11 +24,12 @@ pub struct UserDto {
 
 #[test]
 fn a_secret_in_a_config_is_expanded_and_stays_hidden() {
-    // The default value stands for the environment variable.
     let mut config: Config =
-        serde_json::from_value(json!({ "client_secret": "${TOOLKIT_TEST_UNSET_SECRET:-s3cr3t}" }))
+        serde_json::from_value(json!({ "client_secret": "${TOOLKIT_TEST_CLIENT_SECRET}" }))
             .unwrap();
-    config.expand_vars().unwrap();
+    temp_env::with_var("TOOLKIT_TEST_CLIENT_SECRET", Some("s3cr3t"), || {
+        config.expand_vars().unwrap();
+    });
 
     assert_eq!(config.client_secret.expose(), "s3cr3t");
     assert_eq!(format!("{:?}", config.client_secret), "[REDACTED]");
