@@ -360,6 +360,7 @@ async fn every_route_denies_authorization_before_preconditions_or_disclosure() {
         ("POST", format!("/price-books/{id}/unarchive")),
         ("GET", format!("/price-books/{id}/entries")),
         ("GET", format!("/price-books/{id}/export")),
+        ("GET", "/settings".into()),
         ("GET", "/dimension-keys".into()),
         ("PUT", "/dimension-keys".into()),
         ("POST", format!("/price-book-entries/{id}/prices")),
@@ -705,6 +706,8 @@ async fn authorization_labels_actions_and_cross_tenant_reads_are_pinned() {
             "price_book",
             "read",
         ),
+        // D-573: the temporary read of the tenant settings, under the grant it always had.
+        ("GET", "/settings".into(), "config", "read"),
         // D-537: the deployment's table, read by any authenticated caller; an empty label
         // marks the one door that asks no permission.
         ("GET", "/currencies".into(), "", ""),
@@ -858,10 +861,10 @@ async fn authorization_labels_actions_and_cross_tenant_reads_are_pinned() {
             )
         })
         .collect();
-    // 59: run 9.7's batch checks read (D-482), run 9.8b's plans counts (D-485), the cancel and
+    // 60: run 9.7's batch checks read (D-482), run 9.8b's plans counts (D-485), the cancel and
     // end doors (D-520, D-521), the book's archive and unarchive (D-522), and the currency table
-    // (D-537); the tenant settings have no door here (D-558).
-    assert_eq!(table.len(), 59);
+    // (D-537), and the temporary settings read (D-573).
+    assert_eq!(table.len(), 60);
     assert_eq!(rows.len(), table.len(), "one row per route");
     assert_eq!(
         rows, f.registered,

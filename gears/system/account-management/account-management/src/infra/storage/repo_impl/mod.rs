@@ -186,6 +186,15 @@ impl TenantRepo for TenantRepoImpl {
         updates::set_status(self, scope, tenant_id, new_status, now).await
     }
 
+    async fn erase_tenant_name(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<TenantModel, DomainError> {
+        updates::erase_tenant_name(self, scope, tenant_id, now).await
+    }
+
     async fn load_ancestor_chain_through_parent(
         &self,
         scope: &AccessScope,
@@ -276,8 +285,9 @@ impl TenantRepo for TenantRepoImpl {
         scope: &AccessScope,
         id: Uuid,
         claimed_by: Uuid,
+        erasure_seen: bool,
     ) -> Result<HardDeleteOutcome, DomainError> {
-        lifecycle::hard_delete_one(self, scope, id, claimed_by).await
+        lifecycle::hard_delete_one(self, scope, id, claimed_by, erasure_seen).await
     }
 
     async fn mark_provisioning_terminal_failure(

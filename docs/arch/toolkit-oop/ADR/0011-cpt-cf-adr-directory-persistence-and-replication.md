@@ -207,7 +207,7 @@ Staleness between replicas is the watch delivery delay, normally well under a se
 | `directory/inst/<gear>/<instance>` | endpoints, version, labels, gRPC services, `openapi_spec_hash` | register | none |
 | `directory/lease/<gear>/<instance>` | committed deadline and state, registration identity, and any pending Kubernetes renewal | register, heartbeat, closure | backend retention |
 | `directory/generation-sequence/<shard>` | monotonic registration-generation counter | each fresh registration | none |
-| `directory/claim/<service>` | stable owner or a time-stamped reservation | registration, deregistration, janitor | none |
+| `directory/claim/<service>` | stable owner, a time-stamped reservation, or shared (scoped services) | registration, deregistration, janitor | none |
 
 * Segments are encoded into the cache key grammar (`[a-zA-Z0-9_-]`, `cluster-sdk` `CACHE_KEY_RULE`). gRPC service names
   contain `.`, so service and instance segments are always encoded, for example as unpadded lowercase base32.
@@ -407,6 +407,25 @@ replicas. With a shared backend, ownership uses one fenced claim key per service
   lease in place. The janitor cleans up remaining orphan records and claims.
 * Deregistration commits when its guarded lease deletion succeeds. Cleanup of instance metadata and unused claims
   can continue through the janitor. A cleanup error does not prevent the replica from applying the committed removal.
+
+> **Amendment (2026-12-22; shared claims,
+> [#6844](https://github.com/constructorfabric/gears-rust/issues/6844)):** a gRPC service listed in
+> `scoped_contracts` can have several publishing gears (see
+> [scoped contracts](../DESIGN.md#cross-gear-discovery-for-scoped-contracts)). Its claim key holds one constant
+> `shared` value instead of an owner.
+>
+> * The first listed publisher moves the claim to `shared` with a write conditional on the claim version. A live
+>   owner outside the list, or a pending reservation, blocks that write. Later publishers find the claim shared and
+>   write nothing. Each publisher then confirms the claim after publication, as for a stable claim, so a concurrent
+>   exclusive registration and a scoped one cannot both succeed.
+> * Readers advertise a shared service only for gears their own policy lists. Replicas must therefore have the same
+>   `scoped_contracts`.
+> * A replica without the policy can register the service exclusively only when no other gear advertises it. Its
+>   janitor returns the claim to a stable or empty owner once at most one gear advertises the service. This is the
+>   path back to exclusive ownership. A janitor with the policy keeps the claim shared.
+> * `shared` is encoded as a reservation with no owner, a start time in the year 9999 and an added `shared` field.
+>   A replica that predates it ignores the field. It hides the service, refuses to register it and never reclaims
+>   the claim.
 
 With `memory`, the existing mutex-based logic stays.
 

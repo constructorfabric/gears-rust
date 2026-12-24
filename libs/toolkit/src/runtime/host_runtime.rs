@@ -1504,7 +1504,15 @@ impl HostRuntime {
         }
         if !owners.is_empty() {
             self.gear_manager
-                .merge_authoritative_grpc_service_owners(owners);
+                .merge_authoritative_grpc_service_owners(owners)
+                .map_err(|denied| RegistryError::GrpcRegister {
+                    gear: denied.gear.clone(),
+                    source: anyhow::Error::new(denied).context(
+                        "a scoped gRPC service is compiled into this process by a gear outside \
+                         its publishers, so no gear could publish it; add the gear to \
+                         scoped_contracts or remove the contract",
+                    ),
+                })?;
         }
         Ok(gears_data)
     }

@@ -1,4 +1,5 @@
-//! Books, entries, prices, approvals, plans and dimension keys REST doors.
+//! Books, entries, prices, approvals, plans and dimension keys REST doors, and the temporary read
+//! of the tenant settings.
 mod approvals;
 mod book_list;
 mod books;
@@ -29,6 +30,7 @@ use caps::Capped;
 use dto::{
     PriceBookCreate, PriceBookDto, PriceBookExport, PriceBookPatch, PricingCurrencyTable,
     PricingDimensionKeyPatch, PricingDimensionRegistry, PricingDimensions, PricingPriceBookReadDto,
+    PricingSettingsDto,
 };
 use std::sync::Arc;
 use support::{
@@ -358,6 +360,29 @@ pub fn router(state: Arc<AuthoringState>, openapi: &dyn OpenApiRegistry) -> Rout
         .path_param("id", "Price book id")
         .handler(export_book)
         .json_response_with_schema::<PriceBookExport>(openapi, StatusCode::OK, "Response")
+        .standard_errors(openapi)
+        .error_503(openapi)
+        .register(router, openapi);
+    let router = OperationBuilder::get("/bss-pricing/v1/settings")
+        .operation_id("bss_pricing.get_settings")
+        .summary("Read the tenant settings (temporary)")
+        .description(
+            "Temporary, read-only: it is removed when the console reads the Settings Service \
+             itself, so a new client reads the settings there (D-573). Returns the tenant's \
+             billing defaults (timing, GL code, tax category), invoice-line templates by SKU type \
+             and the currencies a new book may take (empty: any), as the Settings Service answers \
+             them now; a setting nobody set answers its declared default. The caller needs config \
+             read here and no grant in the Settings Service. version is always 0, and updated_at, \
+             updated_by and updated_by_name are always null: who changed a setting, and when, is \
+             in the Settings Service. There is no write here: a setting is changed through the \
+             Settings Service (D-558). Refusals: 403 without config read; 503 \
+             SETTINGS_UNAVAILABLE when the settings cannot be read.",
+        )
+        .tag("Pricing")
+        .authenticated()
+        .no_license_required()
+        .handler(get_settings)
+        .json_response_with_schema::<PricingSettingsDto>(openapi, StatusCode::OK, "Response")
         .standard_errors(openapi)
         .error_503(openapi)
         .register(router, openapi);
@@ -1491,6 +1516,7 @@ async fn list_approval_units(
         impact: query.impact.unwrap_or(true),
         approve_scope,
         submit_scope,
+        backend: state.db.db().backend(),
     };
     let caller = ctx.clone();
     let body = transaction_read(&state.db.db(), move |tx| {
@@ -1525,6 +1551,7 @@ fn unit_narrowing(
         state,
         kind,
         ref_id: reference,
+        text: None,
     })
 }
 /// The one field the unit list's `$orderby` takes (D-470): `submitted_at`, ascending or descending.
@@ -1668,7 +1695,14 @@ async fn count_approval_units(
     // doors' serializable transaction, whose read locks over the scanned units would push
     // concurrent submits and votes into serialization failures (the phase 9 review's R32).
     let conn = state.db.conn().map_err(support::DoorError::from)?;
-    Ok(approvals::count_units(&conn, &scope, ctx.subject_tenant_id(), &filter).await?)
+    Ok(approvals::count_units(
+        &conn,
+        state.db.db().backend(),
+        &scope,
+        ctx.subject_tenant_id(),
+        &filter,
+    )
+    .await?)
 }
 async fn get_approval_unit(
     Extension(state): Extension<Arc<AuthoringState>>,
@@ -2549,6 +2583,31 @@ async fn export_book(
     })
     .await?;
     names::named(&state, &ctx, body, None).await
+}
+/// D-573: temporary, until the console reads the Settings Service itself. No `ETag`: the settings
+/// have no common version, and a constant tag would confirm a stale copy for ever.
+async fn get_settings(
+    Extension(state): Extension<Arc<AuthoringState>>,
+    Extension(enforcer): Extension<PolicyEnforcer>,
+    ctx: Option<Extension<SecurityContext>>,
+) -> Result<Response, CanonicalError> {
+    let ctx = require_authenticated(ctx)?;
+    let tenant = ctx.subject_tenant_id();
+    // The values are read as pricing's system actor, which could read any tenant's, and no storage
+    // read narrows by the caller's scope: the scope itself must hold the caller's tenant.
+    authz::access_scope(
+        &enforcer,
+        &ctx,
+        &resource_types::CONFIG,
+        actions::READ,
+        Some(OwnerTenant(tenant)),
+        None,
+    )
+    .await
+    .map_err(authz_failure)?;
+    let settings = state.tenant_settings(tenant).await?;
+    let body = configuration::settings_answer(settings).map_err(support::DoorError::from)?;
+    response(StatusCode::OK, &body, None)
 }
 async fn list_currencies(
     Extension(state): Extension<Arc<AuthoringState>>,

@@ -22,6 +22,7 @@ fn declared_paths() -> Routes {
         ("POST", "/bss-pricing/v1/price-books/{id}/unarchive"),
         ("GET", "/bss-pricing/v1/price-books/{id}/entries"),
         ("GET", "/bss-pricing/v1/price-books/{id}/export"),
+        ("GET", "/bss-pricing/v1/settings"),
         ("GET", "/bss-pricing/v1/currencies"),
         ("GET", "/bss-pricing/v1/dimension-keys"),
         ("PUT", "/bss-pricing/v1/dimension-keys"),
@@ -131,15 +132,15 @@ async fn the_registered_route_set_is_exactly_the_declared_paths() {
         .collect();
     assert_eq!(registered, declared_paths());
     assert_eq!(census::source_routes(), registered);
-    assert_eq!(registered.len(), 59);
+    assert_eq!(registered.len(), 60);
     assert!(router.has_routes());
 }
 
-/// D-558: the tenant settings are edited through the Settings Service, so pricing serves no
-/// `/settings` path: a read or a write of it is the router's answer to an unknown route, whatever
-/// the caller may do, and the registry describes no such operation.
+/// D-558, D-573: the tenant settings are edited through the Settings Service, so `/settings` is a
+/// read and nothing else: a write of it is refused as a method the path does not have, whatever the
+/// caller may do, and the registry describes the read alone, as temporary.
 #[tokio::test]
-async fn the_settings_path_is_not_served() {
+async fn the_settings_path_is_read_only() {
     use tower::ServiceExt;
     let tenant = uuid::Uuid::new_v4();
     let caller = toolkit_security::SecurityContext::builder()
@@ -157,14 +158,14 @@ async fn the_settings_path_is_not_served() {
     .await
     .unwrap();
     let (router, openapi) = harness.router(axum::Router::new()).unwrap();
-    let ask = |method: &'static str, path: &'static str| {
+    let ask = |method: &'static str| {
         let (router, caller) = (router.clone(), caller.clone());
         async move {
-            let response = router
+            router
                 .oneshot(
                     axum::http::Request::builder()
                         .method(method)
-                        .uri(path)
+                        .uri("/bss-pricing/v1/settings")
                         .extension(caller)
                         .header("content-type", "application/json")
                         .header("if-match", "\"0\"")
@@ -172,42 +173,77 @@ async fn the_settings_path_is_not_served() {
                         .unwrap(),
                 )
                 .await
-                .unwrap();
-            let status = response.status().as_u16();
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            (status, body)
+                .unwrap()
+                .status()
+                .as_u16()
         }
     };
-    let unknown = ask("GET", "/bss-pricing/v1/no-such-door").await;
-    assert_eq!(unknown.0, 404, "the router's answer to an unknown route");
-    for method in ["GET", "PUT"] {
-        let (status, body) = ask(method, "/bss-pricing/v1/settings").await;
-        assert_eq!(status, unknown.0, "{method} /settings is an unknown route");
-        assert_eq!(
-            String::from_utf8_lossy(&body),
-            String::from_utf8_lossy(&unknown.1).replace("no-such-door", "settings"),
-            "{method} /settings answers as any unknown route does"
-        );
+    assert_eq!(ask("GET").await, 200);
+    for method in ["PUT", "PATCH", "POST", "DELETE"] {
+        assert_eq!(ask(method).await, 405, "{method} /settings");
     }
-    assert_eq!(
-        ask("GET", "/bss-pricing/v1/currencies").await.0,
-        200,
-        "a served route answers the same caller"
+    let described: Vec<_> = openapi
+        .operation_specs
+        .iter()
+        .filter(|entry| entry.key().ends_with(":/bss-pricing/v1/settings"))
+        .map(|entry| {
+            (
+                entry.key().clone(),
+                entry.value().operation_id.clone().unwrap_or_default(),
+                entry.value().description.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let [(key, id, description)] = described.as_slice() else {
+        panic!("one operation on the path: {described:?}");
+    };
+    assert_eq!(key, "GET:/bss-pricing/v1/settings");
+    assert_eq!(id, "bss_pricing.get_settings");
+    assert!(
+        description.starts_with("Temporary, read-only"),
+        "{description}"
     );
-    for entry in &openapi.operation_specs {
-        assert!(
-            !entry.key().ends_with(":/bss-pricing/v1/settings"),
-            "{} is registered",
-            entry.key()
-        );
-        let id = entry.value().operation_id.as_deref().unwrap_or_default();
-        assert!(
-            !["bss_pricing.get_settings", "bss_pricing.put_settings"].contains(&id),
-            "{id} is described"
-        );
-    }
+}
+
+/// D-573: the settings are read as pricing's system actor, which could read any tenant's, and no
+/// storage read narrows by the caller's scope. So a grant whose scope does not hold the caller's
+/// tenant is refused before the Settings Service is asked.
+#[tokio::test]
+async fn a_scope_without_the_callers_tenant_reads_no_settings() {
+    use bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader;
+    use tower::ServiceExt;
+    let harness = rest_support::Harness::with_pdp(
+        serde_json::json!({}),
+        Some(std::sync::Arc::new(rest_support::AllowingResolver {
+            tenant: uuid::Uuid::new_v4(),
+        })),
+    )
+    .await
+    .unwrap();
+    let (router, _) = harness.router(axum::Router::new()).unwrap();
+    let caller = toolkit_security::SecurityContext::builder()
+        .subject_id(uuid::Uuid::new_v4())
+        .subject_tenant_id(uuid::Uuid::new_v4())
+        .subject_type("user")
+        .build()
+        .unwrap();
+    let response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/bss-pricing/v1/settings")
+                .extension(caller)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 403);
+    let reader = harness
+        .ctx
+        .client_hub()
+        .get::<FakeSettingsReader>()
+        .expect("the harness installs the settings double");
+    assert!(reader.bulk_reads().is_empty());
 }
 
 /// D-428, P-D-197: init registers pricing's SKU usage port under the key Products resolves at
@@ -298,8 +334,9 @@ fn every_precondition_reading_route_is_in_the_precondition_census() {
         // unarchive (D-522), two registrations and two 200 answers, while the book read answers
         // through `names::named` now; + 2: the currency table (D-537), its registration and its
         // 200 answer; - 6: the settings doors (D-558), their three registered statuses, the
-        // write's 200 answer and the two of `revalidate_version`.
-        ("StatusCode::", 2, 106),
+        // write's 200 answer and the two of `revalidate_version`; + 2: the temporary settings read
+        // (D-573), its registration and its 200 answer.
+        ("StatusCode::", 2, 108),
     ] {
         assert_eq!(census::count_in_functions(census::CONTROL, needle), control);
         assert_eq!(census::production_count(needle), production, "{needle}");
@@ -407,7 +444,7 @@ async fn every_operation_has_a_human_summary_and_a_description() {
         assert_ne!(description, summary, "{id}");
         described += 1;
     }
-    assert_eq!(described, 59);
+    assert_eq!(described, 60);
 }
 
 /// Every answer that sets an `ETag` declares the header on its success response, and nothing else
@@ -479,6 +516,7 @@ async fn no_operation_declares_a_422() {
 // PATCH /price-books/{id} price_book:author true false
 // GET /price-books/{id}/entries price_book_entry:read false false
 // GET /price-books/{id}/export price_book:read false false
+// GET /settings config:read false false (D-573: temporary)
 // GET /currencies authenticated false false (D-537: no permission, no PDP call)
 // GET /dimension-keys config:read false false
 // PUT /dimension-keys config:settings true false
@@ -593,6 +631,10 @@ async fn init_registers_both_commercial_ports_separately_from_read() {
             .is_ok()
     );
     assert!(hub.get::<dyn SellabilityV1>().is_ok());
+    assert!(
+        hub.get::<dyn bss_pricing_sdk::assessment::PricingAssessmentV1>()
+            .is_ok()
+    );
     let acceptance = hub.get::<dyn PricingAcceptanceV1>().unwrap();
     let tenant = uuid::Uuid::new_v4();
     let ctx = toolkit_security::SecurityContext::builder()

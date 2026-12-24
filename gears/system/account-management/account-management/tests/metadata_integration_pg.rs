@@ -279,7 +279,7 @@ async fn pg_hard_delete_one_clears_metadata_via_combined_path() {
         .expect("stamp claim");
 
     h.repo
-        .hard_delete_one(&allow_all(), target, worker)
+        .hard_delete_one(&allow_all(), target, worker, false)
         .await
         .expect("hard_delete_one");
 

@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use toolkit::directory::RegistrationLease;
-use toolkit::runtime::{Endpoint, GearInstance, GrpcServiceNameConflict};
+use toolkit::runtime::{
+    Endpoint, GearInstance, GrpcServiceNameConflict, ScopedContractPolicy, ScopedServiceDenied,
+};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -21,9 +23,14 @@ pub type DirectoryChangeStream = std::pin::Pin<
 #[derive(Debug, thiserror::Error)]
 pub enum DirectoryBackendError {
     /// The registration advertises a gRPC service name claimed by another
-    /// gear. Returned to the caller as `ALREADY_EXISTS`.
+    /// gear. Returned to the caller as `FAILED_PRECONDITION` when the claim can
+    /// be released, or `PERMISSION_DENIED` when the name is pinned.
     #[error(transparent)]
     Conflict(#[from] GrpcServiceNameConflict),
+    /// The registration advertises a scoped gRPC service that its gear may not
+    /// publish. Permanent. Returned to the caller as `PERMISSION_DENIED`.
+    #[error(transparent)]
+    NotPublisher(#[from] ScopedServiceDenied),
     /// The caller does not own the active registration, or replayed a spent session.
     #[cfg_attr(
         not(any(
@@ -153,8 +160,43 @@ pub struct ServiceClaim {
     pub(crate) endpoint: Endpoint,
     /// Version of the retained claim key, or zero when the key was absent.
     pub(crate) version: u64,
-    /// Whether the observed stable claim names the registration's gear.
+    /// Whether the observed claim [admits](ClaimOwner::admits) the registration's gear.
     pub(crate) visible: bool,
+}
+
+/// The settled ownership of a gRPC service name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(
+        test,
+        feature = "storage-k8s",
+        feature = "storage-postgres",
+        feature = "storage-redis"
+    )),
+    allow(dead_code, reason = "shared backends observe claims")
+)]
+pub enum ClaimOwner {
+    /// No settled owner: the claim is absent, vacant or being reserved.
+    #[default]
+    Unclaimed,
+    /// One gear owns the name.
+    Gear(String),
+    /// Every publisher in the scoped-contract policy may advertise the name.
+    Shared,
+}
+
+impl ClaimOwner {
+    /// Whether this claim lets `gear` advertise `service`. A replica whose
+    /// policy does not list the gear hides a shared service. An exclusive claim
+    /// is reported as stored; the read model separately rejects an owner that
+    /// the policy or a pin excludes.
+    pub fn admits(&self, service: &str, gear: &str, policy: &ScopedContractPolicy) -> bool {
+        match self {
+            Self::Unclaimed => false,
+            Self::Gear(owner) => owner == gear,
+            Self::Shared => policy.allows_service(service, gear),
+        }
+    }
 }
 
 impl DirectoryRecord {
@@ -184,14 +226,14 @@ pub enum DirectoryChange {
     Upsert(DirectoryRecord),
     /// A record's lease was renewed by a heartbeat.
     Renew(DirectoryRecord),
-    /// The stable ownership of a gRPC service was observed.
+    /// The settled ownership of a gRPC service was observed.
     Claim {
         /// The advertised service name.
         service: String,
         /// The version of the retained claim key.
         version: u64,
-        /// The stable owner, if any.
-        owner: Option<String>,
+        /// Who may advertise the service.
+        owner: ClaimOwner,
     },
     /// A registration was deregistered.
     Remove {
@@ -213,9 +255,13 @@ pub enum DirectoryChange {
 /// `(gear, instance_id)`. Service-name ownership is coordinated with
 /// per-name compare-and-swap reservations: records are not advertised until
 /// all claims are secured and revalidated, and readers expose a service only
-/// when its current claim names that record's gear. A crash may leave an
-/// orphan claim, which the backend janitor reclaims after confirming no live
-/// record backs it.
+/// when its current claim [admits](ClaimOwner::admits) that record's gear. A
+/// crash may leave an orphan claim, which the backend janitor reclaims after
+/// confirming no live record backs it.
+///
+/// A service in the [`ScopedContractPolicy`] has a shared claim instead of one
+/// owner. Its configured publishers do not conflict with each other. An
+/// exclusive claim and a shared one still exclude each other.
 #[async_trait]
 pub trait DirectoryBackend: Send + Sync {
     /// Whether this backend can currently trust its deadline clock.
@@ -244,6 +290,9 @@ pub trait DirectoryBackend: Send + Sync {
     ///    before reporting success. Readers filter services against current
     ///    claims, so competing registrations cannot both advertise a name.
     ///    On conflict, release only reservations acquired by this call.
+    ///    For a scoped service, refuse a gear that is not one of its
+    ///    publishers with [`DirectoryBackendError::NotPublisher`], and admit
+    ///    the others together.
     /// 4. **Assign versions** per [`DirectoryRecord`]: keep the stored
     ///    generation for a live record, start a new one otherwise, and bump
     ///    the revision.
@@ -427,6 +476,7 @@ impl State {
 pub struct MemoryDirectoryBackend {
     state: Arc<Mutex<State>>,
     changes: tokio::sync::broadcast::Sender<DirectoryChange>,
+    scoped: Arc<ScopedContractPolicy>,
 }
 
 #[cfg(test)]
@@ -436,12 +486,18 @@ impl Default for MemoryDirectoryBackend {
         Self {
             state: Arc::new(Mutex::new(State::default())),
             changes,
+            scoped: Arc::default(),
         }
     }
 }
 
 #[cfg(test)]
 impl MemoryDirectoryBackend {
+    pub fn with_scoped_contracts(mut self, policy: Arc<ScopedContractPolicy>) -> Self {
+        self.scoped = policy;
+        self
+    }
+
     pub fn set_lease_age(&self, gear: &str, instance_id: Uuid, age: Duration) {
         if let Some(record) = self.lock().records.get_mut(&(gear.to_owned(), instance_id)) {
             record.lease_expires_at = SystemTime::now() - age;
@@ -490,25 +546,29 @@ impl MemoryDirectoryBackend {
     }
 
     fn check_claims(
+        &self,
         records: &HashMap<(String, Uuid), DirectoryRecord>,
         record: &GearInstance,
         grace: Duration,
-    ) -> Result<(), GrpcServiceNameConflict> {
+    ) -> Result<(), DirectoryBackendError> {
+        for name in record.grpc_services.keys() {
+            self.scoped.check_service(name, &record.gear)?;
+        }
         let now = SystemTime::now();
         for entry in records.values().filter(|entry| {
             entry.instance.gear != record.gear && entry.lease_expires_at + grace > now
         }) {
             let other = &entry.instance;
-            if let Some(name) = record
-                .grpc_services
-                .keys()
-                .find(|name| other.grpc_services.contains_key(*name))
-            {
+            if let Some(name) = record.grpc_services.keys().find(|name| {
+                other.grpc_services.contains_key(*name)
+                    && !self.scoped.allows_service(name, &other.gear)
+            }) {
                 return Err(GrpcServiceNameConflict {
                     service_name: name.clone(),
                     owner: other.gear.clone(),
                     recoverable: true,
-                });
+                }
+                .into());
             }
         }
         Ok(())
@@ -582,7 +642,7 @@ impl DirectoryBackend for MemoryDirectoryBackend {
             .or_else(|| existing.and_then(|record| record.instance.reported_state))
             .unwrap_or_default();
         let merged = merged.with_reported_state(reported);
-        Self::check_claims(&state.records, &merged, grace)?;
+        self.check_claims(&state.records, &merged, grace)?;
         let generation = if let Some(record) = state.records.get(&key) {
             record.generation
         } else {

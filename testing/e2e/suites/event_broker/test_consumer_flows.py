@@ -4,12 +4,14 @@ These tests exercise multi-step journeys that don't fit neatly in a single
 scenario domain:
 
 - 1.01: Two-consumer rebalance - both consumers stream concurrently and each
-  receives events from its assigned partitions.
+  receives the events of its own partitions and of no other.
 - 1.02: PositionsNotSet recovery - SDK-style re-SEEK loop after a 409.
 - 1.03: Path-A consumer with persistent offset store - reconnect from exact
   last-processed offset.
-- 1.04: Leave triggers gain+terminate - leaving member's partition is gained
-  by surviving member; the leaving member's stream terminates.
+- 1.04: Leave triggers gain+terminate - the stream of the member that gains the
+  leaver's partitions ends; the member re-JOINs and streams from its recorded
+  positions. With three members, the two that stay split every partition between
+  them.
 """
 
 from __future__ import annotations
@@ -25,10 +27,10 @@ from .conftest import (
     API_BASE,
     DEFAULT_SUBJECT_ID,
     DEFAULT_TENANT_ID,
-    EVENT_TYPE_4P,
+    EVENT_TYPE_GROUP_KEYED,
     EVENT_TYPE_STREAM,
     SUBJECT_TYPE,
-    TOPIC_4P,
+    TOPIC_GROUP_KEYED,
     TOPIC_STREAM,
     TRACE_ID,
 )
@@ -44,17 +46,36 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-@pytest.mark.timeout(5, func_only=True)
-async def test_two_consumer_rebalance(api, test_env):
+async def _publish_stored(client, event):
+    """Publish `event` and return once the broker has stored it."""
+    published = await client.post(
+        "/events", json=event, headers={"Prefer": "wait=10"}, timeout=12
+    )
+    assert (
+        published.status_code,
+        published.content,
+        published.headers.get("preference-applied"),
+    ) == (201, b"", "wait=10"), published.text
+
+
+async def test_two_consumer_rebalance(api, group_keys):
     """scenario: consumer/flows/1.01-flow-two-consumer-rebalance.md"""
-    topic = TOPIC_4P
-    event_type = EVENT_TYPE_4P
+    topic = TOPIC_GROUP_KEYED
+    event_type = EVENT_TYPE_GROUP_KEYED
     partitions = list(range(4))
     interest = {
         "topic": topic,
         "subject_tenant": DEFAULT_TENANT_ID,
         "ownership_filter": "entire_tenant",
         "types": [event_type],
+    }
+    event = {
+        "type": event_type,
+        "subject_tenant": DEFAULT_TENANT_ID,
+        "source": "e2e-test",
+        "subject": "s1",
+        "subject_type": SUBJECT_TYPE,
+        "occurred_at": "2026-01-19T10:20:30Z",
     }
     async with api() as client, AsyncExitStack() as stack:
         heads = {}
@@ -144,6 +165,31 @@ async def test_two_consumer_rebalance(api, test_env):
             ],
         }
         assert baseline == ("topology", topology)
+        positions = {}
+        for p in partitions:
+            sent = {
+                **event,
+                "id": f"17e20000-0000-4000-8000-{4100 + p:012d}",
+                "data": {"k": group_keys[p]},
+            }
+            await _publish_stored(client, sent)
+            frame = await reader.await_kind("event", timeout=5)
+            payload = frame["payload"]
+            assert type(payload["sequence"]) is int and payload["sequence"] > heads[p]
+            assert _stream_instant(payload["occurred_at"]) == _stream_instant(sent["occurred_at"])
+            _stream_instant(payload["sequence_time"])
+            assert frame == {
+                "kind": "event",
+                "payload": {
+                    **sent,
+                    "occurred_at": payload["occurred_at"],
+                    "trace_parent": None,
+                    "partition": p,
+                    "sequence": payload["sequence"],
+                    "sequence_time": payload["sequence_time"],
+                },
+            }
+            positions[p] = payload["sequence"]
         joined = await client.post(
             "/subscriptions",
             json={
@@ -190,7 +236,8 @@ async def test_two_consumer_rebalance(api, test_env):
             "kind": "topology",
             "topology_version": 2,
             "assigned": [
-                {"topic": topic, "partition": p, "offset": heads[p], "last_examined": heads[p]}
+                {"topic": topic, "partition": p,
+                 "offset": positions[p], "last_examined": positions[p]}
                 for p in kept
             ],
         }
@@ -201,7 +248,7 @@ async def test_two_consumer_rebalance(api, test_env):
         )
         assert (seek.status_code, seek.headers["content-type"]) == (200, "application/json")
         assert seek.json() == {
-            "positions": {topic: [{"partition": p, "value": heads[p]} for p in gained]},
+            "positions": {topic: [{"partition": p, "value": positions[p]} for p in gained]},
         }
         peer_reader = await stack.enter_async_context(_member_stream(api, peer_id, "sse"))
         baseline = await peer_reader.next_frame(timeout=5)
@@ -209,11 +256,47 @@ async def test_two_consumer_rebalance(api, test_env):
             "kind": "topology",
             "topology_version": 2,
             "assigned": [
-                {"topic": topic, "partition": p, "offset": heads[p], "last_examined": heads[p]}
+                {"topic": topic, "partition": p,
+                 "offset": positions[p], "last_examined": positions[p]}
                 for p in gained
             ],
         }
         assert baseline == ("topology", topology)
+        owners = {
+            p: member_reader
+            for member_reader, own in ((reader, kept), (peer_reader, gained))
+            for p in own
+        }
+        # A session reads every partition that has events once before it reads one of them
+        # again. A member still reading a partition it lost would get that partition's event
+        # of turn 0, which the owner has received by then, before its own event of turn 2.
+        for turn in range(3):
+            for p in partitions:
+                sent = {
+                    **event,
+                    "id": f"17e20000-0000-4000-8000-{4110 + 10 * turn + p:012d}",
+                    "data": {"k": group_keys[p]},
+                }
+                await _publish_stored(client, sent)
+                frame = await owners[p].await_kind("event", timeout=5)
+                payload = frame["payload"]
+                assert frame == {
+                    "kind": "event",
+                    "payload": {
+                        **sent,
+                        "occurred_at": payload["occurred_at"],
+                        "trace_parent": None,
+                        "partition": p,
+                        "sequence": payload["sequence"],
+                        "sequence_time": payload["sequence_time"],
+                    },
+                }
+                assert type(payload["sequence"]) is int and payload["sequence"] > positions[p]
+                assert _stream_instant(payload["occurred_at"]) == _stream_instant(
+                    sent["occurred_at"]
+                )
+                _stream_instant(payload["sequence_time"])
+                positions[p] = payload["sequence"]
 
 
 @pytest.mark.timeout(5, func_only=True)
@@ -877,10 +960,10 @@ async def test_path_a_consumer_reconnects_from_exact_offset(api, test_env):
 
 @pytest.mark.parametrize("disconnect", [False, True], ids=["delete", "disconnect"])
 @pytest.mark.timeout(20, func_only=True)
-async def test_gain_and_terminate(api, test_env, disconnect):
+async def test_gain_and_terminate(api, group_keys, disconnect):
     """scenario: consumer/flows/1.04-flow-leave-triggers-gain-terminate.md"""
-    topic = TOPIC_4P
-    event_type = EVENT_TYPE_4P
+    topic = TOPIC_GROUP_KEYED
+    event_type = EVENT_TYPE_GROUP_KEYED
     partitions = list(range(4))
     interest = {
         "topic": topic,
@@ -888,6 +971,15 @@ async def test_gain_and_terminate(api, test_env, disconnect):
         "ownership_filter": "entire_tenant",
         "types": [event_type],
     }
+    event = {
+        "type": event_type,
+        "subject_tenant": DEFAULT_TENANT_ID,
+        "source": "e2e-test",
+        "subject": "s1",
+        "subject_type": SUBJECT_TYPE,
+        "occurred_at": "2026-01-19T10:20:30Z",
+    }
+    first_id = 4310 if disconnect else 4300
     async with api() as client, AsyncExitStack() as stack:
         heads = {}
         for partition in partitions:
@@ -1123,6 +1215,29 @@ async def test_gain_and_terminate(api, test_env, disconnect):
             ],
         }
         assert baseline == ("topology", topology)
+        for p in partitions:
+            sent = {
+                **event,
+                "id": f"17e20000-0000-4000-8000-{first_id + p:012d}",
+                "data": {"k": group_keys[p]},
+            }
+            await _publish_stored(client, sent)
+            frame = await replacement_reader.await_kind("event", timeout=5)
+            payload = frame["payload"]
+            assert type(payload["sequence"]) is int and payload["sequence"] > recorded[p]
+            assert _stream_instant(payload["occurred_at"]) == _stream_instant(sent["occurred_at"])
+            _stream_instant(payload["sequence_time"])
+            assert frame == {
+                "kind": "event",
+                "payload": {
+                    **sent,
+                    "occurred_at": payload["occurred_at"],
+                    "trace_parent": None,
+                    "partition": p,
+                    "sequence": payload["sequence"],
+                    "sequence_time": payload["sequence_time"],
+                },
+            }
         async with client.stream(
             "GET",
             "/events:stream",
@@ -1147,3 +1262,276 @@ async def test_gain_and_terminate(api, test_env, disconnect):
                 "resource_name": sub_id,
             },
         }
+
+
+@pytest.mark.timeout(20, func_only=True)
+async def test_a_member_leaving_a_group_of_three_leaves_each_partition_with_one_survivor(
+    api, group_keys,
+):
+    """scenario: consumer/flows/1.04-flow-leave-triggers-gain-terminate.md
+
+    The variant with three members. Partitions are split by range over the member
+    ids in sorted order: `[0], [1], [2, 3]` for three, `[0, 1], [2, 3]` for two.
+    """
+    topic = TOPIC_GROUP_KEYED
+    partitions = [0, 1, 2, 3]
+    interest = {
+        "topic": topic,
+        "subject_tenant": DEFAULT_TENANT_ID,
+        "ownership_filter": "entire_tenant",
+        "types": [EVENT_TYPE_GROUP_KEYED],
+    }
+    event = {
+        "type": EVENT_TYPE_GROUP_KEYED,
+        "subject_tenant": DEFAULT_TENANT_ID,
+        "source": "e2e-test",
+        "subject": "s1",
+        "subject_type": SUBJECT_TYPE,
+        "occurred_at": "2026-01-19T10:20:30Z",
+    }
+    json_ok = (200, "application/json")
+    json_created = (201, "application/json")
+    clock = asyncio.get_running_loop().time
+    # One deadline for every frame of the test: the number of re-JOINs is random.
+    deadline = clock() + 18
+    async with api() as client, AsyncExitStack() as stack:
+        positions = {}
+        for p in partitions:
+            manifest = await client.get("/topics/segments", params={"topic": topic, "partition": p})
+            assert (manifest.status_code, manifest.headers["content-type"]) == json_ok, (
+                manifest.text
+            )
+            positions[p] = manifest.json()["end_sequence"]
+            assert type(positions[p]) is int and positions[p] >= 0
+        created = await client.post("/consumer-groups")
+        assert (created.status_code, created.headers["content-type"]) == json_created, created.text
+        group_id = created.json()["id"]
+
+        members = {}
+        for version, ranges in (
+            (1, ([0, 1, 2, 3],)),
+            (2, ([0, 1], [2, 3])),
+            (3, ([0], [1], [2, 3])),
+        ):
+            joined = await client.post(
+                "/subscriptions",
+                json={
+                    "consumer_group": group_id,
+                    "client_agent": f"consumer-{version}",
+                    "interests": [interest],
+                },
+            )
+            assert (joined.status_code, joined.headers["content-type"]) == json_created, joined.text
+            sub_id = _created_subscription_id(joined)
+            assert sub_id not in members
+            members[sub_id] = {
+                "id": sub_id,
+                "consumer_group": group_id,
+                "client_agent": f"consumer-{version}",
+                "interests": [{**interest, "barrier_mode": "respect", "filter": None}],
+                "created_at": _subscription_created_at(joined.json()),
+            }
+            assigned = dict(zip(sorted(members, key=uuid.UUID), ranges, strict=True))
+            assert joined.json() == {
+                **members[sub_id],
+                "interests": [{**members[sub_id]["interests"][0], "unmatched_types": []}],
+                "assigned": [{"topic": topic, "partition": p} for p in assigned[sub_id]],
+                "topology_version": version,
+            }
+
+        readers = {}
+        for sub_id, own in assigned.items():
+            seek = await client.post(
+                f"/subscriptions/{sub_id}:seek",
+                json={
+                    "topology_version": 3,
+                    "positions": {topic: [{"partition": p, "value": "latest"} for p in own]},
+                },
+            )
+            assert (seek.status_code, seek.headers["content-type"]) == json_ok, seek.text
+            assert seek.json() == {
+                "positions": {topic: [{"partition": p, "value": positions[p]} for p in own]},
+            }
+            readers[sub_id] = await stack.enter_async_context(_member_stream(api, sub_id, "sse"))
+            assert await readers[sub_id].next_frame(timeout=deadline - clock()) == ("topology", {
+                "kind": "topology",
+                "topology_version": 3,
+                "assigned": [
+                    {"topic": topic, "partition": p,
+                     "offset": positions[p], "last_examined": positions[p]}
+                    for p in own
+                ],
+            })
+
+        for sub_id, own in assigned.items():
+            for p in own:
+                sent = {
+                    **event,
+                    "id": f"17e20000-0000-4000-8000-{4200 + p:012d}",
+                    "data": {"k": group_keys[p]},
+                }
+                await _publish_stored(client, sent)
+                frame = await readers[sub_id].await_kind("event", timeout=deadline - clock())
+                payload = frame["payload"]
+                assert type(payload["sequence"]) is int and payload["sequence"] > positions[p]
+                assert _stream_instant(payload["occurred_at"]) == _stream_instant(
+                    sent["occurred_at"]
+                )
+                _stream_instant(payload["sequence_time"])
+                assert frame == {
+                    "kind": "event",
+                    "payload": {
+                        **sent,
+                        "occurred_at": payload["occurred_at"],
+                        "trace_parent": None,
+                        "partition": p,
+                        "sequence": payload["sequence"],
+                        "sequence_time": payload["sequence_time"],
+                    },
+                }
+                positions[p] = payload["sequence"]
+
+        lowest, middle, highest = sorted(members, key=uuid.UUID)
+        left = await client.delete(f"/subscriptions/{lowest}")
+        assert (left.status_code, left.content) == (204, b""), left.text
+        version = 4
+        assert await readers[highest].await_kind("topology", timeout=deadline - clock()) == {
+            "kind": "topology",
+            "topology_version": 4,
+            "assigned": [
+                {"topic": topic, "partition": p,
+                 "offset": positions[p], "last_examined": positions[p]}
+                for p in (2, 3)
+            ],
+        }
+        assert await readers[middle].await_kind("control", timeout=deadline - clock()) == {
+            "kind": "control",
+            "code": "terminal",
+            "reason": "rebalanced",
+            "positions": [
+                {"topic": topic, "partition": 1,
+                 "offset": positions[1], "last_examined": positions[1]},
+            ],
+        }
+        with pytest.raises(StopAsyncIteration):
+            await readers[middle].next_frame(timeout=deadline - clock())
+
+        # The id of a re-JOIN is random. When it sorts above the streaming member's, that
+        # member moves from [2, 3] to [0, 1], which ends its stream, and it re-JOINs in
+        # turn. The member still streaming holds [2, 3] at the start of every pass.
+        ended, streaming = middle, highest
+        while True:
+            version += 1
+            agent = members[ended]["client_agent"]
+            joined = await client.post(
+                "/subscriptions",
+                json={
+                    "consumer_group": group_id,
+                    "client_agent": agent,
+                    "interests": [interest],
+                },
+            )
+            assert (joined.status_code, joined.headers["content-type"]) == json_created, joined.text
+            sub_id = _created_subscription_id(joined)
+            assert sub_id not in members
+            members[sub_id] = {
+                "id": sub_id,
+                "consumer_group": group_id,
+                "client_agent": agent,
+                "interests": [{**interest, "barrier_mode": "respect", "filter": None}],
+                "created_at": _subscription_created_at(joined.json()),
+            }
+            live = sorted((sub_id, streaming), key=uuid.UUID)
+            assigned = dict(zip(live, ([0, 1], [2, 3]), strict=True))
+            own = assigned[sub_id]
+            assert joined.json() == {
+                **members[sub_id],
+                "interests": [{**members[sub_id]["interests"][0], "unmatched_types": []}],
+                "assigned": [{"topic": topic, "partition": p} for p in own],
+                "topology_version": version,
+            }
+            recorded = [{"partition": p, "value": positions[p]} for p in own]
+            seek = await client.post(
+                f"/subscriptions/{sub_id}:seek",
+                json={"topology_version": version, "positions": {topic: recorded}},
+            )
+            assert (seek.status_code, seek.headers["content-type"]) == json_ok, seek.text
+            assert seek.json() == {"positions": {topic: recorded}}
+            readers[sub_id] = await stack.enter_async_context(_member_stream(api, sub_id, "sse"))
+            assert await readers[sub_id].next_frame(timeout=deadline - clock()) == ("topology", {
+                "kind": "topology",
+                "topology_version": version,
+                "assigned": [
+                    {"topic": topic, "partition": p,
+                     "offset": positions[p], "last_examined": positions[p]}
+                    for p in own
+                ],
+            })
+            if assigned[streaming] == [2, 3]:
+                assert await readers[streaming].await_kind(
+                    "topology", timeout=deadline - clock()
+                ) == {
+                    "kind": "topology",
+                    "topology_version": version,
+                    "assigned": [
+                        {"topic": topic, "partition": p,
+                         "offset": positions[p], "last_examined": positions[p]}
+                        for p in (2, 3)
+                    ],
+                }
+                break
+            assert await readers[streaming].await_kind("control", timeout=deadline - clock()) == {
+                "kind": "control",
+                "code": "terminal",
+                "reason": "rebalanced",
+                "positions": [
+                    {"topic": topic, "partition": p,
+                     "offset": positions[p], "last_examined": positions[p]}
+                    for p in (2, 3)
+                ],
+            }
+            with pytest.raises(StopAsyncIteration):
+                await readers[streaming].next_frame(timeout=deadline - clock())
+            ended, streaming = streaming, sub_id
+
+        owners = {p: readers[sub_id] for sub_id, own in assigned.items() for p in own}
+        # A session reads every partition that has events once before it reads one of them
+        # again. A member also reading a partition it does not hold, from its owner's
+        # position, would get that partition's event of turn 0, which the owner has received
+        # by then, before its own event of turn 2.
+        for turn in range(3):
+            for p in partitions:
+                sent = {
+                    **event,
+                    "id": f"17e20000-0000-4000-8000-{4210 + 10 * turn + p:012d}",
+                    "data": {"k": group_keys[p]},
+                }
+                await _publish_stored(client, sent)
+                frame = await owners[p].await_kind("event", timeout=deadline - clock())
+                payload = frame["payload"]
+                assert frame == {
+                    "kind": "event",
+                    "payload": {
+                        **sent,
+                        "occurred_at": payload["occurred_at"],
+                        "trace_parent": None,
+                        "partition": p,
+                        "sequence": payload["sequence"],
+                        "sequence_time": payload["sequence_time"],
+                    },
+                }
+                assert type(payload["sequence"]) is int and payload["sequence"] > positions[p]
+                assert _stream_instant(payload["occurred_at"]) == _stream_instant(
+                    sent["occurred_at"]
+                )
+                _stream_instant(payload["sequence_time"])
+                positions[p] = payload["sequence"]
+
+        for sub_id, own in assigned.items():
+            read = await client.get(f"/subscriptions/{sub_id}")
+            assert (read.status_code, read.headers["content-type"]) == json_ok, read.text
+            assert read.json() == {
+                **members[sub_id],
+                "assigned": [{"topic": topic, "partition": p} for p in own],
+                "topology_version": version,
+            }

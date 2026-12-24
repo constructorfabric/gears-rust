@@ -28,6 +28,7 @@ Use only these kinds and link kinds. When a fact fits none of them, make no chan
 - Before an `add`, look for the node in the profile. The same kind with the same name, under the same owner, is the same node, also in other words or case. Never add it a second time: use its number, to link it or to `replace` it with the new fields.
 - When an `add` is refused because the profile holds the node, the answer gives its number. Link to that number, or leave it.
 - A thing the record names becomes a node once. Then link it: a person who works on a project is a `works_on` link from the person to the project, not text in a field.
+- A team or group the text puts a person in ("Dana from Legal", "our Operations team") is a `team` node and a `member_of` link from the person to it, also when the person is only named in passing. Add no team the text does not give.
 - A promise, an action or a follow-up is a `commitment` owned by the thing it is about, usually the project. Link it to the person who has to do it by `owner`, and to the person it is for by `counterpart`.
 - A decision, a question or a number the person tracks is a `decision`, a `question` or a `metric`, owned by the thing it is about.
 - A ticket, a document or an activity that belongs to a product or a project is a `belongs_to` link to it.

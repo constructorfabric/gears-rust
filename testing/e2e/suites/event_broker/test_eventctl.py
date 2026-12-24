@@ -43,7 +43,7 @@ from .conftest import (
     _topic_instance,
     public_headers,
 )
-from .topology import _artifact
+from .topology import UNKNOWN_TOKEN, _artifact
 
 EVENTCTL_TIMEOUT = 5.0
 
@@ -170,7 +170,7 @@ async def test_topic_list_shows_the_demo_topic(api, test_env):
 
 def test_an_unknown_token_exits_3(test_env):
     """scenario: auth/1.02-negative-invalid-bearer-token.md"""
-    done = run_eventctl(test_env, "this-is-not-a-valid-jwt", "topic", "list")
+    done = run_eventctl(test_env, UNKNOWN_TOKEN, "topic", "list")
 
     assert done.returncode == 3
     assert done.stdout == b""

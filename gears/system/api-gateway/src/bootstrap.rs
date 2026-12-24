@@ -4,14 +4,33 @@
 use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwap;
+use axum::serve::{ListenerExt as _, TapIo};
 use axum::{
     Router,
     response::{IntoResponse as _, Response},
 };
 use parking_lot::Mutex;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
+
+/// A TCP listener that disables Nagle's algorithm on every accepted connection.
+pub(super) type NoDelayListener = TapIo<TcpListener, fn(&mut TcpStream)>;
+
+/// Wrap the main API listener so accepted connections have `TCP_NODELAY` set.
+///
+/// A response written as several small frames (a response head followed by
+/// server-sent events or small chunks) otherwise waits for the client's delayed
+/// acknowledgement before the second segment leaves.
+pub(super) fn no_delay(listener: TcpListener) -> NoDelayListener {
+    listener.tap_io(set_no_delay)
+}
+
+fn set_no_delay(stream: &mut TcpStream) {
+    if let Err(error) = stream.set_nodelay(true) {
+        tracing::debug!(%error, "failed to set TCP_NODELAY on an accepted connection");
+    }
+}
 
 /// Owns the early listener and the routers published on it during startup.
 #[derive(Default)]
@@ -50,7 +69,7 @@ impl BootstrapServer {
             .map_err(|_| anyhow::anyhow!("REST bootstrap already started"))?;
         let task = tokio::spawn(async move {
             let main = axum::serve(
-                listener,
+                no_delay(listener),
                 outer.into_make_service_with_connect_info::<std::net::SocketAddr>(),
             )
             .with_graceful_shutdown(stop.clone().cancelled_owned());
@@ -129,4 +148,28 @@ pub(super) fn restrict_to_system_routes(
             }
         },
     ))
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use axum::serve::Listener as _;
+
+    #[tokio::test]
+    async fn no_delay_listener_sets_tcp_nodelay_on_accepted_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // A plain listener leaves Nagle's algorithm on, so the assertion below
+        // observes the wrapper and not a platform default.
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let _client = client.unwrap();
+        assert!(!accepted.unwrap().0.nodelay().unwrap());
+
+        let mut listener = no_delay(listener);
+        let (client, (accepted, _peer)) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        let _client = client.unwrap();
+        assert!(accepted.nodelay().unwrap());
+    }
 }

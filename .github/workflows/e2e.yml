@@ -506,7 +506,7 @@ jobs:
           result: success
           github-token: ${{ steps.app.outputs.token || github.token }}
 
-  # The four event-broker process steps (~25 min) run as their own job so the
+  # The event-broker process steps run as their own job so the
   # `e2e` job stays under its 75-minute timeout (#6461); setup mirrors the
   # `e2e` job (the moved steps gate on its `setup` step id) and post/nightly
   # steps are duplicated because a failure here no longer fails the `e2e` job.
@@ -517,7 +517,9 @@ jobs:
   # search is:open only).
   e2e-event-broker-process:
     runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
-    timeout-minutes: 45
+    # PR runs take about 30 to 40 minutes, but one on a slow runner on
+    # 2026-12-23 needed more than 45 and was cut off in its last suite.
+    timeout-minutes: 60
 
     steps:
       - name: Checkout
@@ -564,16 +566,19 @@ jobs:
         id: setup
         run: pip install -r testing/e2e/requirements.txt
 
-      - name: Run event-broker split-process Rust tests
+      - name: Run event-broker default-build refusal test
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: tools/scripts/with_rust_annotations.sh make test-event-broker-cutover
 
       # Builds flight-control, the broker and the expense-reports example's two
       # binaries, then runs the example's processes together on loopback (no
-      # Docker).
-      - name: Run event-broker expense-reports process tests
+      # Docker). The tests run in four pytest-xdist workers, and each worker has
+      # its own stack.
+      - name: Run event-broker expense-reports pytest process tests
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
-        run: tools/scripts/with_rust_annotations.sh make test-event-broker-expense-reports
+        env:
+          PYTEST_ADDOPTS: "--junitxml=${{ github.workspace }}/test-results/e2e/event-broker-expense-reports.xml -o junit_suite_name=e2e-event-broker-expense-reports --basetemp=${{ runner.temp }}/ebxr"
+        run: tools/scripts/with_rust_annotations.sh make e2e-event-broker-expense-reports-processes
 
       - name: Set up Node for the expense-reports page
         if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
@@ -621,6 +626,10 @@ jobs:
           path: |
             ${{ github.workspace }}/testing/e2e/logs/**
             ${{ runner.home }}/.constructorfabric/logs/**
+            ${{ runner.temp }}/ebxr/popen-gw*/expense-reports-*[0-9]/*/output.log
+            ${{ runner.temp }}/ebxr/popen-gw*/expense-reports-*[0-9]/*/logs/*
+            ${{ runner.temp }}/ebxr/popen-gw*/test_*[0-9]/output.log
+            ${{ runner.temp }}/ebxr/popen-gw*/test_*[0-9]/logs/*
 
       - name: Mint gears-rust-nightly app token
         id: app

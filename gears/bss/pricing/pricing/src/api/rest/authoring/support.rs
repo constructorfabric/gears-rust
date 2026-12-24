@@ -600,6 +600,30 @@ pub async fn transaction_door_read<T: Send + 'static>(
 ) -> Result<T, DoorError> {
     transaction_coded(db, CONTENDED, read_only(), work).await
 }
+/// [`transaction_read`] at repeatable read rather than serializable, still read-only: one
+/// snapshot of the rows it reads, without the predicate read locks a serializable read takes
+/// over every row it scans. For a read that scans many rows it does not keep (the approvals
+/// inbox's `q` search, AP-D-12), whose locks would make concurrent submits and votes fail as
+/// serialization conflicts. `SQLite` runs every transaction serializable, so there it is
+/// [`transaction_read`].
+/// # Errors
+/// As [`transaction`].
+pub async fn transaction_snapshot_read<T: Send + 'static>(
+    db: &Db,
+    work: impl for<'a> FnMut(
+        &'a DbTx<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<T, DoorError>> + Send + 'a>,
+    > + Send,
+) -> Result<T, CanonicalError> {
+    let config = TxConfig {
+        isolation: Some(toolkit_db::secure::TxIsolationLevel::RepeatableRead),
+        access_mode: Some(TxAccessMode::ReadOnly),
+    };
+    transaction_coded(db, CONTENDED, config, work)
+        .await
+        .map_err(Into::into)
+}
 /// Serializable and read-only: the reading doors' transaction.
 fn read_only() -> TxConfig {
     TxConfig {

@@ -17,6 +17,7 @@ Patterns:
 - Multipart (``/events:stream``) tests use ``MultipartReader`` from conftest.
 - SSE tests use ``SseFrameReader`` from conftest.
 - Every streaming test opens a fresh subscription on its own group/tenant_id.
+- The consume scope renewal test starts its own server, for a short scope window.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import re
 import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 import httpx
 import pytest
@@ -59,12 +61,18 @@ from .conftest import (
     TOKEN_PRINCIPAL_B,
     TRACE_ID,
     XFAIL_AUTH_DISABLED,
+    _api_for_env,
+    _derived_event_type,
+    _topic_instance,
+    patch_backend,
+    wait_provisioned,
 )
 from .test_consumer_subscriptions import (
     _created_subscription_id,
     _member_stream,
     _subscription_created_at,
 )
+from .topology import FlightControlBrokerEnv, replace_once
 
 
 _LIVE_CHILD_TENANT = "00000000-0000-0000-0000-000000000004"
@@ -2475,3 +2483,98 @@ async def test_stream_subscription_not_owned(api):
             assert type(assignment["partition"]) is int
             assert type(assignment["offset"]) is int
             assert type(assignment["last_examined"]) is int
+
+
+# The renewal test's own server: a consume scope serves 5 s before it must be renewed.
+TOPIC_RENEWAL = "gts.cf.core.events.topic.v1~cf.e2e.event_broker.renewal.v1"
+EVENT_TYPE_RENEWAL = "gts.cf.core.events.event.v1~cf.e2e.event_broker.renewal.v1~"
+SCOPE_TTL_S = 5
+SCOPE_EVAL_DEADLINE_S = 1
+RENEWAL_HOLD_S = 8
+
+
+def _renewal_env(root: Path, sidecars: dict) -> FlightControlBrokerEnv:
+    namespace = f"evbk_e2e_renewal_{uuid.uuid4().hex[:8]}"
+
+    def config(text, home, handles):
+        text = patch_backend(text, handles, namespace, home)
+        text = replace_once(
+            text,
+            "      topics:\n",
+            f'      topics:\n        "{TOPIC_RENEWAL}":\n          partitions: 1\n',
+        )
+        return replace_once(
+            text,
+            "      backends:\n",
+            "      streaming:\n"
+            f"        authz_scope_ttl_secs: {SCOPE_TTL_S}\n"
+            f"        authz_eval_deadline_secs: {SCOPE_EVAL_DEADLINE_S}\n"
+            "      backends:\n",
+        )
+
+    return FlightControlBrokerEnv(
+        root,
+        broker_config=config,
+        documents=[
+            _topic_instance(TOPIC_RENEWAL),
+            _derived_event_type(EVENT_TYPE_RENEWAL, TOPIC_RENEWAL),
+        ],
+        sidecars=sidecars,
+    )
+
+
+@pytest.mark.timeout(60, func_only=True)
+async def test_a_stream_outlives_its_consume_scope_window(test_env, tmp_path):
+    """A stream stays open and delivers past the window its consume scope was opened with.
+
+    A group that respects tenant barriers is renewed one evaluation deadline plus 2 s,
+    so 3 s, before its 5 s window ends: about 2 s and 4 s after the open. Without a
+    renewal the stream ends at 5 s, with only one at 7 s, so an event delivered 8 s
+    after the open needs two. A late publish only widens that margin.
+    """
+    interest = {
+        "topic": TOPIC_RENEWAL,
+        "subject_tenant": DEFAULT_TENANT_ID,
+        "ownership_filter": "entire_tenant",
+        "types": [EVENT_TYPE_RENEWAL],
+    }
+    event = {
+        "id": "17e20000-0000-4000-8000-000000005001",
+        "type": EVENT_TYPE_RENEWAL,
+        "subject_tenant": DEFAULT_TENANT_ID,
+        "source": "e2e-test",
+        "subject": "s1",
+        "subject_type": SUBJECT_TYPE,
+        "occurred_at": "2026-01-19T10:20:30Z",
+    }
+    with _renewal_env(tmp_path, test_env.sidecars) as env:
+        wait_provisioned(f"{env.base_url}{API_BASE}", {TOPIC_RENEWAL: EVENT_TYPE_RENEWAL})
+        api = _api_for_env(env)
+        async with api() as client:
+            group_id = await _live_group(client)
+            sub_id = await _live_join(client, group_id, interest, [0])
+            await _live_seek_earliest(client, sub_id, TOPIC_RENEWAL, {0: 0})
+            async with _member_stream(api, sub_id, "sse") as reader:
+                kind, frame = await reader.next_frame(timeout=5)
+                assert kind == "topology"
+                _live_topology(frame, TOPIC_RENEWAL, {0: 0})
+                # The time since the open is what this test is about, so it sleeps.
+                await asyncio.sleep(RENEWAL_HOLD_S)
+                published = await client.post("/events", json=event)
+                assert (published.status_code, published.content) == (202, b""), published.text
+                delivered = await reader.await_kind("event", timeout=10)
+    payload = delivered["payload"]
+    assert _stream_instant(payload["occurred_at"]) == _stream_instant(event["occurred_at"])
+    _stream_instant(payload["sequence_time"])
+    assert delivered == {
+        "kind": "event",
+        "payload": {
+            **event,
+            "occurred_at": payload["occurred_at"],
+            "trace_parent": None,
+            "data": None,
+            "partition": 0,
+            "sequence": 1,
+            "sequence_time": payload["sequence_time"],
+        },
+    }

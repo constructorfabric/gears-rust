@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::tenant::closure::ClosureRow;
-use crate::domain::tenant::model::{NewTenant, TenantModel, TenantStatus};
+use crate::domain::tenant::model::{NewTenant, TenantModel, TenantStatus, erased_tenant_name};
 use crate::domain::tenant::retention::{HardDeleteEligibility, HardDeleteOutcome};
 use crate::infra::storage::entity::{
     conversion_requests, pending_user_deprovisions, tenant_closure, tenant_idp_metadata,
@@ -947,6 +947,7 @@ pub(super) async fn hard_delete_one(
     scope: &AccessScope,
     id: Uuid,
     claimed_by: Uuid,
+    erasure_seen: bool,
 ) -> Result<HardDeleteOutcome, DomainError> {
     // The trait keeps `scope` for symmetry with other write methods,
     // but every read/write inside the hard-delete TX runs under
@@ -994,6 +995,14 @@ pub(super) async fn hard_delete_one(
                 // hooks).
                 if row.claimed_by != Some(claimed_by) {
                     return Ok(HardDeleteOutcome::NotEligible);
+                }
+                // Erasure fence. An erasure that committed after the
+                // pipeline checked the name (its own delivery may have
+                // failed, leaving the client's retry as the only other
+                // path) would otherwise lose its event with the row.
+                // Defer: the next tick delivers `TenantErased` first.
+                if !erasure_seen && row.name == erased_tenant_name(id) {
+                    return Ok(HardDeleteOutcome::CascadeRetryable);
                 }
 
                 // In-tx child-existence guard. If any row (including
