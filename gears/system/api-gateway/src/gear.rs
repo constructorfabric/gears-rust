@@ -386,7 +386,16 @@ impl ApiGateway {
             .gateway_proxy
             .enabled
             .then(|| Arc::clone(&self.proxy_registry));
-        let route_policy = auth::build_route_policy(&config, routes, proxy_registry)?;
+        let credential_headers = self.openapi_registry.operation_specs.iter().map(|spec| {
+            let spec = spec.value();
+            (
+                spec.method.clone(),
+                spec.path.clone(),
+                spec.credential_header,
+            )
+        });
+        let route_policy = auth::build_route_policy(&config, routes, proxy_registry)?
+            .with_credential_headers(credential_headers);
 
         tracing::info!(
             auth_disabled = config.auth_disabled,

@@ -43,6 +43,7 @@ mod tests {
             responses: vec![],
             handler_id: "test".to_owned(),
             auth: toolkit::api::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             license_requirement: None,
             request_timeout: RouteTimeout::Inherit,

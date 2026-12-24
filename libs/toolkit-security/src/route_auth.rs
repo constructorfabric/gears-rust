@@ -17,3 +17,32 @@ pub enum RouteAuth {
     /// (`.platform_authenticated()`).
     Platform,
 }
+
+/// A header other than `Authorization` that a tenant-authenticated route accepts its
+/// credential from. A closed list on purpose: a free header name could turn `cookie` or
+/// the platform-plane token into a tenant credential.
+///
+/// Only the gateway reads it, and hands the value on as an ordinary bearer. A consumer
+/// that ignores the declaration stays bearer-only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CredentialHeader {
+    /// `x-api-key`.
+    XApiKey,
+}
+
+impl CredentialHeader {
+    /// The header's name, in lower case.
+    #[must_use]
+    pub const fn header_name(self) -> &'static str {
+        match self {
+            Self::XApiKey => "x-api-key",
+        }
+    }
+
+    /// The accepted header called `name`, compared case-insensitively.
+    #[must_use]
+    pub fn from_header_name(name: &str) -> Option<Self> {
+        name.eq_ignore_ascii_case(Self::XApiKey.header_name())
+            .then_some(Self::XApiKey)
+    }
+}

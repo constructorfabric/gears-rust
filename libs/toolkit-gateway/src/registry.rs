@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use parking_lot::RwLock;
 
 use crate::types::{Endpoint, GearInstance, GearName};
+use toolkit_security::CredentialHeader;
 
 /// Per-route request deadline declared by the upstream gear, parsed from the
 /// `x-toolkit-request-timeout` `OpenAPI` vendor extension. Mirrors
@@ -41,6 +42,9 @@ pub struct RouteTemplate {
     /// Request deadline the upstream declared for this route. `Inherit` when
     /// the spec carries no `x-toolkit-request-timeout` extension.
     pub request_timeout: RouteTimeout,
+    /// Header the edge also accepts the tenant credential from on this route. `None`
+    /// is bearer-only.
+    pub credential_header: Option<CredentialHeader>,
 }
 
 impl RouteTemplate {
@@ -52,7 +56,15 @@ impl RouteTemplate {
             path: path.into(),
             authenticated,
             request_timeout: RouteTimeout::Inherit,
+            credential_header: None,
         }
+    }
+
+    /// Accepts the tenant credential from `header` as well as from the bearer.
+    #[must_use]
+    pub fn with_credential_header(mut self, header: Option<CredentialHeader>) -> Self {
+        self.credential_header = header;
+        self
     }
 
     /// Overrides the inherited edge request timeout for this route.
@@ -92,14 +104,16 @@ pub struct InstanceRoutes {
 }
 
 /// The edge policy for one `(path, method)`: whether the edge enforces auth
-/// and the request deadline the upstream declared. Kept as one unit so the two
-/// cannot drift apart — they are always derived from the same [`RouteTemplate`].
+/// and from which headers, and the request deadline the upstream declared. Kept as one
+/// unit so they cannot drift apart — they are always derived from the same [`RouteTemplate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MethodPolicy {
     /// Whether the edge must enforce authentication for this method.
     authenticated: bool,
     /// Request deadline the upstream declared; `Inherit` when unspecified.
     request_timeout: RouteTimeout,
+    /// Extra header the credential is accepted from.
+    credential_header: Option<CredentialHeader>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +172,14 @@ impl ProxySelection {
             .as_ref()
             .map(|(_, _, policy)| policy.request_timeout)
     }
+
+    /// The header the chosen instance also accepts the tenant credential from.
+    #[must_use]
+    pub fn credential_header(&self) -> Option<CredentialHeader> {
+        self.route
+            .as_ref()
+            .and_then(|(_, _, policy)| policy.credential_header)
+    }
 }
 
 /// Mutable state guarded by the registry's lock.
@@ -209,6 +231,7 @@ impl State {
                     MethodPolicy {
                         authenticated: template.authenticated,
                         request_timeout: template.request_timeout,
+                        credential_header: template.credential_header,
                     },
                 );
             }
@@ -423,16 +446,27 @@ impl ProxyRegistry {
                     && candidate.is_live(directory, now)
             })
         })?;
-        let methods = if state.directory_routes.is_some() {
-            &candidate.methods
-        } else {
-            &registered.methods
-        };
+        // The instance that serves the request decides. Without a directory, a method it
+        // does not declare takes the path's merged policy, but another instance never
+        // widens where the credential comes from.
         let policy = method
-            .and_then(|method| candidate_policy(methods, method))
+            .and_then(|method| {
+                candidate_policy(&candidate.methods, method).or_else(|| {
+                    let merged = state
+                        .directory_routes
+                        .is_none()
+                        .then(|| candidate_policy(&registered.methods, method))
+                        .flatten()?;
+                    Some(MethodPolicy {
+                        credential_header: None,
+                        ..merged
+                    })
+                })
+            })
             .unwrap_or(MethodPolicy {
                 authenticated: true,
                 request_timeout: RouteTimeout::Inherit,
+                credential_header: None,
             });
         Some((
             candidate.instance.clone(),
@@ -1044,6 +1078,96 @@ mod tests {
         );
         // Exactly one of the conflicting templates wins; the path is routable.
         assert!(registry.match_path("/calc/v1/anything").is_some());
+    }
+
+    #[test]
+    fn credential_header_follows_the_method_policy() {
+        use toolkit_security::CredentialHeader;
+
+        let registry = ProxyRegistry::new();
+        let key = Some(CredentialHeader::XApiKey);
+        let register = |header| {
+            registry.register(
+                GearName::from("calc"),
+                "calc-1",
+                endpoint("http://calc:8080"),
+                vec![
+                    RouteTemplate::new(http::Method::GET, "/calc/v1/items/{id}", true)
+                        .with_credential_header(header),
+                    RouteTemplate::new(http::Method::PUT, "/calc/v1/items/{id}", true),
+                    RouteTemplate::new(http::Method::GET, "/calc/v1/items/special", true),
+                    RouteTemplate::new(http::Method::GET, "/calc/v1/head", true)
+                        .with_credential_header(header),
+                    RouteTemplate::new(http::Method::HEAD, "/calc/v1/head", true),
+                ],
+            );
+        };
+        register(key);
+        for (method, path, want) in [
+            (http::Method::GET, "/calc/v1/items/1", key),
+            (http::Method::HEAD, "/calc/v1/items/1", key),
+            (http::Method::PUT, "/calc/v1/items/1", None),
+            (http::Method::POST, "/calc/v1/items/1", None),
+            (http::Method::GET, "/calc/v1/items/special", None),
+            (http::Method::HEAD, "/calc/v1/head", None),
+            (http::Method::GET, "/calc/v1/unknown/path", None),
+        ] {
+            let selection = registry.select_request(&method, path);
+            assert_eq!(selection.credential_header(), want, "{method} {path}");
+        }
+
+        // A declaration withdrawn after selection invalidates the pinned route.
+        let pinned = registry.select_request(&http::Method::GET, "/calc/v1/items/1");
+        register(None);
+        assert!(
+            registry
+                .confirmed_target(&pinned, &http::Method::GET, "/calc/v1/items/1")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn credential_header_comes_only_from_the_instance_that_serves_the_request() {
+        use toolkit_security::CredentialHeader;
+
+        let registry = ProxyRegistry::new();
+        let get = RouteTemplate::new(http::Method::GET, "/calc", true);
+        let keyed = |method| {
+            RouteTemplate::new(method, "/calc", true)
+                .with_credential_header(Some(CredentialHeader::XApiKey))
+        };
+        for (id, templates) in [
+            ("a", vec![get]),
+            (
+                "b",
+                vec![keyed(http::Method::HEAD), keyed(http::Method::POST)],
+            ),
+        ] {
+            registry.register(
+                GearName::from("calc"),
+                id,
+                endpoint(&format!("http://{id}")),
+                templates,
+            );
+        }
+        // `a` serves every method of the path, and declared no header.
+        for method in [http::Method::GET, http::Method::HEAD, http::Method::POST] {
+            let selection = registry.select_request(&method, "/calc");
+            assert_eq!(selection.requires_auth(), Some(true), "{method}");
+            assert_eq!(selection.credential_header(), None, "{method}");
+        }
+
+        // Nor does another instance's anonymous HEAD open the HEAD of `a`'s GET.
+        registry.register(
+            GearName::from("calc"),
+            "b",
+            endpoint("http://b"),
+            vec![RouteTemplate::new(http::Method::HEAD, "/calc", false)],
+        );
+        assert_eq!(
+            registry.requires_auth(&http::Method::HEAD, "/calc"),
+            Some(true)
+        );
     }
 
     #[test]

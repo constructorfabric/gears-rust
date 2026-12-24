@@ -1296,6 +1296,20 @@ async fn every_tenant_bearer_refusal_renders_its_wire_answer() {
             Some("INVALID_BEARER"),
         ),
         (
+            R::InvalidCredential,
+            StatusCode::UNAUTHORIZED,
+            Some(invalid_token),
+            None,
+            Some("INVALID_CREDENTIAL"),
+        ),
+        (
+            R::ConflictingCredentials,
+            StatusCode::UNAUTHORIZED,
+            Some(invalid_token),
+            None,
+            Some("CONFLICTING_CREDENTIALS"),
+        ),
+        (
             R::Rejected,
             StatusCode::UNAUTHORIZED,
             Some(invalid_token),
@@ -1376,4 +1390,91 @@ fn platform_admission_marks_the_request_and_a_tenant_route_drops_the_mark() {
         Err(PlatformRefusal::MissingInternalToken)
     );
     assert!(outbound.extensions().get::<PlatformAdmitted>().is_none());
+}
+
+type Headers<'a> = &'a [(&'a str, &'a str)];
+
+/// A request with every `(name, value)`, after [`adopt_credential_header`] for `x-api-key`.
+fn adopted(headers: Headers<'_>) -> (Result<(), TenantBearerRefusal>, HeaderMap) {
+    let mut builder = HttpRequest::builder().uri("/");
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let mut request = builder.body(Body::empty()).unwrap();
+    let outcome = adopt_credential_header(CredentialHeader::XApiKey, &mut request);
+    (outcome, request.headers().clone())
+}
+
+#[test]
+fn a_lone_credential_header_becomes_a_sensitive_bearer() {
+    let (outcome, headers) = adopted(&[("X-Api-Key", " key ")]);
+    assert_eq!(outcome, Ok(()));
+    assert!(!headers.contains_key("x-api-key"));
+    assert_eq!(headers[AUTHORIZATION], "Bearer key");
+    assert!(headers[AUTHORIZATION].is_sensitive());
+}
+
+#[test]
+fn an_absent_credential_header_leaves_the_request_alone() {
+    assert_eq!(adopted(&[]), (Ok(()), HeaderMap::new()));
+    // A malformed bearer is for `authenticate_tenant_bearer` to refuse.
+    let (outcome, headers) = adopted(&[("authorization", "Basic x")]);
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(headers[AUTHORIZATION], "Basic x");
+}
+
+#[test]
+fn a_credential_header_beside_the_same_bearer_is_dropped() {
+    let (outcome, headers) = adopted(&[("authorization", "bearer  key"), ("x-api-key", "key")]);
+    assert_eq!(outcome, Ok(()));
+    assert!(!headers.contains_key("x-api-key"));
+    assert_eq!(headers.get_all(AUTHORIZATION).iter().count(), 1);
+}
+
+#[test]
+fn an_ambiguous_or_malformed_credential_header_is_refused() {
+    use TenantBearerRefusal::{ConflictingCredentials, InvalidCredential};
+    let cases: [(Headers<'_>, TenantBearerRefusal); 7] = [
+        (&[("x-api-key", "")], InvalidCredential),
+        (&[("x-api-key", "a b")], InvalidCredential),
+        (
+            &[("x-api-key", "key"), ("x-api-key", "key")],
+            InvalidCredential,
+        ),
+        (
+            &[("x-api-key", "key"), ("authorization", "Bearer KEY")],
+            ConflictingCredentials,
+        ),
+        (
+            &[("x-api-key", "key"), ("authorization", "Basic key")],
+            ConflictingCredentials,
+        ),
+        (
+            &[("x-api-key", "key"), ("authorization", "key")],
+            ConflictingCredentials,
+        ),
+        (
+            &[
+                ("x-api-key", "key"),
+                ("authorization", "Bearer key"),
+                ("authorization", "Bearer key"),
+            ],
+            ConflictingCredentials,
+        ),
+    ];
+    for (headers, refusal) in cases {
+        assert_eq!(adopted(headers).0, Err(refusal), "{headers:?}");
+    }
+}
+
+/// Only the gateway adopts the header: a listener's stack stays bearer-only.
+#[tokio::test]
+async fn a_listener_does_not_accept_a_credential_header() {
+    let request = HttpRequest::builder()
+        .uri("/")
+        .header("x-api-key", GOOD_TOKEN)
+        .body(Body::empty())
+        .unwrap();
+    let response = app(false).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 }

@@ -19,7 +19,7 @@ use crate::types::{Endpoint, GearInstance, GearName, OpenApiSpec};
 use crate::{
     API_VISIBILITY_EXPOSED, API_VISIBILITY_EXTENSION, REQUEST_TIMEOUT_EXTENSION, RouteTimeout,
 };
-use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
+use toolkit_security::{CredentialHeader, constants::INTERNAL_TOKEN_HEADER};
 
 /// HTTP method keys recognized when scanning an `OpenAPI` path item.
 const HTTP_METHOD_KEYS: [&str; 7] = ["get", "put", "post", "delete", "patch", "head", "options"];
@@ -261,16 +261,12 @@ fn extract_public_routes(spec: &OpenApiSpec<'_>) -> Result<PublicRoutes, Gateway
             continue;
         };
         for key in HTTP_METHOD_KEYS {
-            let Some(operation) = item.get(key).and_then(serde_json::Value::as_object) else {
+            let Some(value) = item.get(key).filter(|value| is_exposed(value)) else {
                 continue;
             };
-            let exposed = operation
-                .get(API_VISIBILITY_EXTENSION)
-                .and_then(serde_json::Value::as_str)
-                == Some(API_VISIBILITY_EXPOSED);
-            if !exposed {
+            let Some(operation) = value.as_object() else {
                 continue;
-            }
+            };
             let method =
                 http::Method::from_bytes(key.to_uppercase().as_bytes()).map_err(|err| {
                     GatewayError::InvalidSpec {
@@ -293,9 +289,22 @@ fn extract_public_routes(spec: &OpenApiSpec<'_>) -> Result<PublicRoutes, Gateway
                 .or(doc_authenticated)
                 .unwrap_or(false);
             let request_timeout = parse_request_timeout(operation);
+            let credential_header = accepted_credential_header(security, &doc);
+            // The edge answers HEAD as this GET. A HEAD the gear declares but does not
+            // expose stays so, except that it did not accept the header.
+            if method == http::Method::GET
+                && credential_header.is_some()
+                && item.get("head").is_some_and(|head| !is_exposed(head))
+            {
+                found.routes.push(
+                    RouteTemplate::new(http::Method::HEAD, path.clone(), authenticated)
+                        .with_request_timeout(request_timeout),
+                );
+            }
             found.routes.push(
                 RouteTemplate::new(method, path.clone(), authenticated)
-                    .with_request_timeout(request_timeout),
+                    .with_request_timeout(request_timeout)
+                    .with_credential_header(credential_header),
             );
         }
     }
@@ -342,6 +351,39 @@ fn security_authenticated(security: Option<&serde_json::Value>) -> Option<bool> 
         .map(|reqs| !reqs.is_empty())
 }
 
+/// Whether an operation is marked for publication at the edge.
+fn is_exposed(operation: &serde_json::Value) -> bool {
+    operation
+        .get(API_VISIBILITY_EXTENSION)
+        .and_then(serde_json::Value::as_str)
+        == Some(API_VISIBILITY_EXPOSED)
+}
+
+/// The credential header the effective `security` offers as an alternative of its own.
+/// One that must accompany another scheme (AND) is not a substitute for the bearer, so
+/// it does not count.
+fn accepted_credential_header(
+    security: Option<&serde_json::Value>,
+    doc: &serde_json::Value,
+) -> Option<CredentialHeader> {
+    let definitions = doc.pointer("/components/securitySchemes")?.as_object()?;
+    security?.as_array()?.iter().find_map(|requirement| {
+        let schemes = requirement
+            .as_object()
+            .filter(|schemes| schemes.len() == 1)?;
+        let definition = definitions.get(schemes.keys().next()?)?;
+        CredentialHeader::from_header_name(api_key_header(definition)?)
+    })
+}
+
+/// The header name of an `apiKey` scheme carried in a header.
+fn api_key_header(definition: &serde_json::Value) -> Option<&str> {
+    let field = |name: &str| definition.get(name).and_then(serde_json::Value::as_str);
+    (field("type") == Some("apiKey") && field("in") == Some("header"))
+        .then(|| field("name"))
+        .flatten()
+}
+
 /// True when every security alternative (OR) requires an internal-token header
 /// scheme (AND). Component names are arbitrary; identify the credential by its
 /// `apiKey` definition and case-insensitive HTTP header name.
@@ -359,19 +401,12 @@ fn requires_internal_token(security: Option<&serde_json::Value>, doc: &serde_jso
                 && alternatives.iter().all(|requirement| {
                     requirement.as_object().is_some_and(|schemes| {
                         schemes.keys().any(|name| {
-                            let Some(definition) = definitions.get(name) else {
-                                return false;
-                            };
-                            definition.get("type").and_then(serde_json::Value::as_str)
-                                == Some("apiKey")
-                                && definition.get("in").and_then(serde_json::Value::as_str)
-                                    == Some("header")
-                                && definition
-                                    .get("name")
-                                    .and_then(serde_json::Value::as_str)
-                                    .is_some_and(|header| {
-                                        header.eq_ignore_ascii_case(INTERNAL_TOKEN_HEADER)
-                                    })
+                            definitions
+                                .get(name)
+                                .and_then(api_key_header)
+                                .is_some_and(|header| {
+                                    header.eq_ignore_ascii_case(INTERNAL_TOKEN_HEADER)
+                                })
                         })
                     })
                 })
@@ -390,7 +425,7 @@ fn to_value(api: &utoipa::openapi::OpenApi) -> Result<serde_json::Value, Gateway
 mod tests {
     use bytes::Bytes;
 
-    use super::{InstanceSpec, ToolKitGatewayProvider, extract_public_routes};
+    use super::{CredentialHeader, InstanceSpec, ToolKitGatewayProvider, extract_public_routes};
     use crate::RouteTimeout;
     use crate::provider::GatewayProvider;
     use crate::registry::ProxyRegistry;
@@ -561,6 +596,84 @@ mod tests {
         );
         assert_eq!(published("/bearer"), Some(true));
         assert_eq!(published("/anonymous"), Some(false));
+    }
+
+    #[test]
+    fn credential_header_needs_an_alternative_of_its_own() {
+        use serde_json::json;
+        let bearer_or_key = json!([{ "bearerAuth": [] }, { "key": [] }]);
+        let mut doc: serde_json::Value = serde_json::from_slice(&security_cases_spec(
+            &bearer_or_key,
+            &[
+                ("/declared", Some(bearer_or_key.clone())),
+                ("/inherited", None),
+                ("/bearer", Some(json!([{ "bearerAuth": [] }]))),
+                ("/anonymous", Some(json!([]))),
+                (
+                    "/and",
+                    Some(json!([{ "bearerAuth": [], "key": [] }, { "key": [], "other": [] }])),
+                ),
+                (
+                    "/not-the-header",
+                    Some(json!([{ "query": [] }, { "cookie": [] }, { "other": [] }])),
+                ),
+                ("/undefined", Some(json!([{}, { "nowhere": [] }]))),
+            ],
+        ))
+        .unwrap();
+        doc["components"]["securitySchemes"] = json!({
+            "bearerAuth": { "type": "http", "scheme": "bearer" },
+            "key": { "type": "apiKey", "in": "header", "name": "X-API-Key" },
+            "query": { "type": "apiKey", "in": "query", "name": "x-api-key" },
+            "cookie": { "type": "apiKey", "in": "cookie", "name": "x-api-key" },
+            "other": { "type": "apiKey", "in": "header", "name": "cookie" },
+        });
+        let spec = OpenApiSpec::SerializedJson(Bytes::from(serde_json::to_vec(&doc).unwrap()));
+        let routes = extract_public_routes(&spec).unwrap().routes;
+        assert_eq!(routes.len(), 7);
+        for route in routes {
+            let declared = matches!(route.path.as_str(), "/declared" | "/inherited");
+            assert_eq!(
+                route.credential_header,
+                declared.then_some(CredentialHeader::XApiKey),
+                "{}",
+                route.path
+            );
+        }
+    }
+
+    #[test]
+    fn an_unexposed_head_does_not_inherit_the_credential_header() {
+        use serde_json::json;
+        let mut doc: serde_json::Value = serde_json::from_slice(&security_cases_spec(
+            &json!([{ "bearerAuth": [] }, { "key": [] }]),
+            &[("/with-head", None), ("/without-head", None)],
+        ))
+        .unwrap();
+        doc["components"]["securitySchemes"]["key"] =
+            json!({ "type": "apiKey", "in": "header", "name": "x-api-key" });
+        doc["paths"]["/with-head"]["head"] =
+            json!({ "security": [{ "bearerAuth": [] }], "responses": {} });
+        let spec = OpenApiSpec::SerializedJson(Bytes::from(serde_json::to_vec(&doc).unwrap()));
+
+        let registry = ProxyRegistry::new();
+        registry.register(
+            GearName::from("calc"),
+            "calc-1",
+            Endpoint::parse("http://calc:8080").unwrap(),
+            extract_public_routes(&spec).unwrap().routes,
+        );
+        let key = Some(CredentialHeader::XApiKey);
+        for (method, path, want) in [
+            (http::Method::GET, "/with-head", key),
+            (http::Method::HEAD, "/with-head", None),
+            (http::Method::GET, "/without-head", key),
+            (http::Method::HEAD, "/without-head", key),
+        ] {
+            let selection = registry.select_request(&method, path);
+            assert_eq!(selection.requires_auth(), Some(true), "{method} {path}");
+            assert_eq!(selection.credential_header(), want, "{method} {path}");
+        }
     }
 
     #[test]

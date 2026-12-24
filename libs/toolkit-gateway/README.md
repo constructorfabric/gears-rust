@@ -19,6 +19,13 @@ vendor extension (from `OperationSpec.exposed`); this crate mirrors that
 well-known key as the `API_VISIBILITY_EXTENSION` constant so it needs no
 dependency on `cf-gears-toolkit`.
 
+## Credential header
+
+A route is bearer-only at the edge unless its effective OpenAPI `security` offers an `apiKey` scheme in the
+`x-api-key` header as an alternative of its own (`[{bearerAuth: []}, {apiKeyAuth: []}]`). The edge then also
+accepts the tenant credential from that header (`RouteTemplate::credential_header`). A scheme combined with
+another one in the same alternative does not count, nor does any other header name.
+
 ## Status
 
 Unstable. The `GatewayProvider` trait may change in a minor release while the OoP
