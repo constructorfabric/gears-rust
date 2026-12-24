@@ -444,6 +444,8 @@ async fn defaults_for_missing_headers() {
     let e = &events[0];
     assert_eq!(e.fields.get("content_length").unwrap(), "0");
     assert_eq!(e.fields.get("user_agent").unwrap(), "");
+    // No `ClientIp` extension (this stack has no client-address layer).
+    assert_eq!(e.fields.get("client_ip").unwrap(), "");
     // No `trace_id` event field is emitted at all — not even an empty string.
     // The formatter owns that name via the top-level splice.
     assert!(!e.fields.contains_key("trace_id"));
@@ -473,18 +475,9 @@ async fn e2e_handler() -> impl IntoResponse {
     "e2e-ok"
 }
 
-#[tokio::test]
-async fn e2e_full_middleware_stack_logs_remote_addr() -> anyhow::Result<()> {
-    let cfg = json!({
-        "api-gateway": {
-            "config": {
-                "bind_addr": "127.0.0.1:0",
-                "cors_enabled": false,
-                "auth_disabled": true,
-            }
-        }
-    });
-
+/// The production gateway router for `cfg`, with one anonymous route at
+/// `/tests/v1/access-log-e2e`.
+async fn e2e_app(cfg: serde_json::Value) -> anyhow::Result<Router> {
     let hub = Arc::new(toolkit::ClientHub::new());
     let ctx = GearCtx::new(
         "api-gateway",
@@ -505,11 +498,25 @@ async fn e2e_full_middleware_stack_logs_remote_addr() -> anyhow::Result<()> {
         .handler(get(e2e_handler))
         .register(Router::new(), &api);
 
-    let app = api.rest_finalize(
+    api.rest_finalize(
         &ctx,
         router,
         Arc::new(toolkit::RestHealthcheckRegistry::new()),
-    )?;
+    )
+}
+
+#[tokio::test]
+async fn e2e_full_middleware_stack_logs_remote_addr() -> anyhow::Result<()> {
+    let app = e2e_app(json!({
+        "api-gateway": {
+            "config": {
+                "bind_addr": "127.0.0.1:0",
+                "cors_enabled": false,
+                "auth_disabled": true,
+            }
+        }
+    }))
+    .await?;
 
     // Set up capturing layer for the access log.
     let layer = CapturingLayer::default();
@@ -578,6 +585,8 @@ async fn e2e_full_middleware_stack_logs_remote_addr() -> anyhow::Result<()> {
         "54321",
         "remote_addr_port must reflect ConnectInfo"
     );
+    // Without trusted proxies the resolved client address is the peer.
+    assert_eq!(e.fields.get("client_ip").unwrap(), "192.168.1.42");
 
     // bytes_sent should reflect actual body size
     let bytes_sent: u64 = e.fields.get("bytes_sent").unwrap().parse().unwrap();
@@ -589,6 +598,61 @@ async fn e2e_full_middleware_stack_logs_remote_addr() -> anyhow::Result<()> {
     assert!(e.fields.contains_key("duration_ms"));
     assert!(e.fields.contains_key("duration"));
     assert!(e.fields.contains_key("pid"));
+
+    Ok(())
+}
+
+/// Behind a reverse proxy the peer is the proxy: `client_ip` carries the
+/// caller's address the gateway resolved from `X-Forwarded-For`, also for a
+/// request the gateway itself refuses before any handler runs.
+#[tokio::test]
+async fn e2e_behind_a_trusted_proxy_logs_the_resolved_client_ip() -> anyhow::Result<()> {
+    let app = e2e_app(json!({
+        "api-gateway": {
+            "config": {
+                "bind_addr": "127.0.0.1:0",
+                "cors_enabled": false,
+                "auth_disabled": true,
+                "trusted_proxy_hops": 1,
+            }
+        }
+    }))
+    .await?;
+
+    let layer = CapturingLayer::default();
+    let events = layer.events.clone();
+    let subscriber = tracing_subscriber::registry().with(layer);
+    keep_interest_shared();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // The proxy's own address is the peer; it appended the caller's address to
+    // a header the caller had already filled with a spoofed one.
+    let proxy: SocketAddr = "10.42.5.146:43210".parse().unwrap();
+    for uri in ["/tests/v1/access-log-e2e", "/tests/v1/no-such-route"] {
+        let mut req = Request::builder()
+            .uri(uri)
+            .header("x-forwarded-for", "198.51.100.1, 203.0.113.7")
+            .body(Body::empty())?;
+        req.extensions_mut().insert(ConnectInfo(proxy));
+        let response = app.clone().oneshot(req).await?;
+        let _ = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    }
+
+    let captured = events.lock().unwrap().clone();
+    assert_eq!(
+        captured.len(),
+        2,
+        "expected one access_log event per request"
+    );
+    let statuses: Vec<&str> = captured
+        .iter()
+        .map(|e| e.fields.get("status").unwrap().as_str())
+        .collect();
+    assert_eq!(statuses, ["200", "404"]);
+    for e in &captured {
+        assert_eq!(e.fields.get("remote_addr_ip").unwrap(), "10.42.5.146");
+        assert_eq!(e.fields.get("client_ip").unwrap(), "203.0.113.7");
+    }
 
     Ok(())
 }
