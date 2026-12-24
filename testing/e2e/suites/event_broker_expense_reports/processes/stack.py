@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import random
 import secrets
 import signal
@@ -45,8 +46,22 @@ POLL_REQUEST_SECONDS = 2
 LOG_BOUND_SECONDS = 10
 DATABASE_BUSY_SECONDS = 5
 LOG_TAIL_LINES = 40
+
+
+def _worker_ports(ports: range) -> range:
+    """The part of `ports` for this pytest-xdist worker; all of them without xdist.
+
+    A picked port stays free until the child binds it, so another worker must not pick it too.
+    """
+    worker = os.environ.get("PYTEST_XDIST_WORKER")
+    if worker is None:
+        return ports
+    number = int(worker.removeprefix("gw"))
+    return ports[number :: int(os.environ["PYTEST_XDIST_WORKER_COUNT"])]
+
+
 # Below every platform's ephemeral range, so no outgoing connection takes a picked port.
-LISTEN_PORTS = range(20_000, 32_768)
+LISTEN_PORTS = _worker_ports(range(20_000, 32_768))
 
 # For a client that sends a POST the server refuses. The server can answer before it has read the
 # body; it then closes the connection without announcing it, and a next request on it can fail.
