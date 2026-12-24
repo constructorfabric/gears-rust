@@ -176,8 +176,8 @@ The service **MUST NOT** perform, orchestrate, or wait for the protected operati
 
 ### 4.1 In Scope
 
-- **p1**: opportunity registration and deregistration, with mandatory default action, mandatory standing approval setting, context attributes, and decision authority; resource projections; subjects; layered firewall-style rules; separate check and approve permissions; live approval policies with minimum approvals, mandatory approvers, and narrowed approver lists; decisions with mandatory reason and separation of duties; approval requests raised by verification, bound to context fingerprints; request reconciliation; synchronous explainable verification and batch verification; correlation ID and decision reasons in verdicts; approval leases; SDK with bounded cache; tenant hierarchy; administrator browsing and approver inbox; bulk decisions; audit trail; durable change and request events; refusal and denial reasons; self-managed tenant barriers.
-- **p2**: auto-approval rules; conditional policies; staged policies; group approvers; policy snapshot per request; subject-type selectors on rules; request escalation; decisions on behalf of an approver; subject group decisions; decision expiry; access review report; governance versions with drafts, comparison, and rollback; approver exclusions; revoking all decisions of an approver.
+- **p1**: opportunity registration and deregistration, with mandatory default action, mandatory standing approval setting, context attributes, and decision authority; resource projections; subjects; layered firewall-style rules; separate check and approve permissions; live approval policies with minimum approvals, mandatory approvers, and narrowed approver lists; decisions with mandatory reason and separation of duties; approval requests raised by verification, bound to context fingerprints; request reconciliation; synchronous explainable verification and batch verification; correlation ID and decision reasons in verdicts; approval leases; SDK with bounded cache; tenant hierarchy; administrator browsing and approver inbox; bulk decisions; audit trail; durable change and request events; refusal and denial reasons; self-managed tenant barriers; data retention.
+- **p2**: auto-approval rules; conditional policies; staged policies; group approvers; policy snapshot per request; subject-type selectors on rules; request escalation; decisions on behalf of an approver; subject group decisions; decision expiry; access review report; governance versions with drafts, comparison, and rollback; approver exclusions; revoking all decisions of an approver; per-subject request limits; erasure of deleted users' identifiers; audit forwarding to the platform Audit gear.
 - **p3**: periodic recertification campaigns; delegable (overridable) ancestor rules; second-administrator review of governance changes; trial mode and previews of governance changes.
 
 ### 4.2 Out of Scope
@@ -201,7 +201,7 @@ Candidates without a committed priority:
 - Rule hygiene: warnings for shadowed or redundant rules.
 - Break-glass: time-limited, audited emergency bypass with alerting.
 - Audit export to a SIEM.
-- Per-tenant quotas on projections and requests.
+- Per-tenant quotas on projections and on total requests, beyond the per-subject request limit (`cpt-cf-approval-service-fr-request-limits`).
 - Resources shared across tenant branches, where the resource tenant is not on the subject tenant's ancestor path. Owner-only decisions apply only along that path.
 
 ## 5. Functional Requirements
@@ -560,7 +560,7 @@ Administrators **MUST** be able to attach a message to a rule, shown to requeste
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-approval-lease`
 
-The configuration **MUST** define a default and a maximum lease. An approver **MUST** be able to set a lease on an approve decision (the default otherwise), and a policy **MAY** set a maximum lease; both **MUST NOT** exceed the configured maximum.
+The configuration **MUST** define a default and a maximum lease; the provisional values are 60 seconds and 10 minutes (§13). An approver **MUST** be able to set a lease on an approve decision (the default otherwise), and a policy **MAY** set a maximum lease; both **MUST NOT** exceed the configured maximum.
 
 The effective lease **MUST** be the shortest of: the configured maximum; every applicable policy maximum; and the time until the verdict would stop being satisfied, where each approve decision counts until its lease or (p2) expiry ends, and an auto-approval or `not_required` rule until the configured default ends. For example, mandatory approvers with 60 s and 10 min give 60 s; two required approvals out of 60 s, 10 min, and 10 min give 10 min.
 
@@ -655,7 +655,7 @@ No permission **MUST** imply another; in particular the check permission **MUST 
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-audit-trail`
 
-The system **MUST** record every registration and deregistration, runtime and configuration file rule and policy change, auto-approval change, decision, revocation, automatic approval, and request change in an append-only audit trail with the identity that made the change, scope tenant, previous and new state, reason where required, and time.
+The system **MUST** record every registration and deregistration, runtime and configuration file rule and policy change, auto-approval change, decision, revocation, automatic approval, and request change in an append-only audit trail with the identity that made the change, scope tenant, previous and new state, reason where required, and time. The service's own audit trail **MUST** be the system of record: the audit record is stored by the service in the transaction of the change (`cpt-cf-approval-service-nfr-atomicity`) and read through the service's API.
 
 - **Rationale**: Compliance and support need a complete history of who governed what and why.
 - **Actors**: `cpt-cf-approval-service-actor-admin`
@@ -725,6 +725,33 @@ The system **MUST** report the active approve decisions within a tenant scope wi
 - **Rationale**: SOX, ISO 27001, and SOC 2 expect standing access to be reviewed periodically.
 - **Actors**: `cpt-cf-approval-service-actor-admin`
 
+#### Request Limits
+
+- [ ] `p2` - **ID**: `cpt-cf-approval-service-fr-request-limits`
+
+The system **MUST** limit the number of open requests one subject holds per opportunity and tenant, with the limit set in configuration. A verification with the register option beyond the limit **MUST** open no request and return `approval_required` with reason `request_limit_reached`.
+
+- **Rationale**: Every new projection or version can open a request, so a faulty or hostile caller could flood approver inboxes.
+- **Actors**: `cpt-cf-approval-service-actor-integrated-gear`, `cpt-cf-approval-service-actor-admin`
+
+#### Erasure of Deleted Users
+
+- [ ] `p2` - **ID**: `cpt-cf-approval-service-fr-user-erasure`
+
+When the platform reports that a user was deleted, the system **MUST** replace that user's identifiers in stored requests and decisions with a pseudonym that no longer identifies the person, keeping the records and the links between them. Audit records follow their own retention (`cpt-cf-approval-service-nfr-data-retention`).
+
+- **Rationale**: Requests and decisions name requesters, subjects, and approvers; a deleted person must stop being identifiable while the history of what was approved stays intact.
+- **Actors**: `cpt-cf-approval-service-actor-admin`
+
+#### Audit Forwarding
+
+- [ ] `p2` - **ID**: `cpt-cf-approval-service-fr-audit-forwarding`
+
+The system **MUST** forward every audit record to the platform Audit gear, at least once after commit, from the durable record written with the change (`cpt-cf-approval-service-nfr-atomicity`). The service's own audit trail stays the system of record (`cpt-cf-approval-service-fr-audit-trail`).
+
+- **Rationale**: Auditors and security teams read one platform-wide trail; forwarding after commit keeps a change and its audit record atomic without a distributed transaction.
+- **Actors**: `cpt-cf-approval-service-actor-admin`
+
 #### Recertification Campaigns
 
 - [ ] `p3` - **ID**: `cpt-cf-approval-service-fr-recertification`
@@ -755,7 +782,7 @@ Project baselines apply ([ARCHITECTURE_MANIFEST.md](../../../docs/ARCHITECTURE_M
 
 The system **MUST** answer verification calls within 50 ms at p95 under nominal load, including policy, condition, and group membership evaluation. An SDK cache hit **MUST** make no network call.
 
-- **Threshold**: 50 ms p95, service side, nominal load as defined in DESIGN.
+- **Threshold**: 50 ms p95, service side, at the nominal load of `cpt-cf-approval-service-nfr-throughput`.
 - **Rationale**: Verification sits on the hot path of every protected request.
 - **Covers**: `cpt-cf-approval-service-upreq-query-status`
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation
@@ -764,9 +791,9 @@ The system **MUST** answer verification calls within 50 ms at p95 under nominal 
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-nfr-throughput`
 
-The system **MUST** sustain 1,000 verification calls per second on average, served by the service without SDK caching, from 8 parallel test clients, on an average machine with its database holding 1,000,000 approval decisions, with both PostgreSQL and MariaDB.
+The system **MUST** sustain 1,000 verification calls per second, served by the service without SDK caching, with 1,000,000 approval decisions stored, on PostgreSQL and on MariaDB. This is the nominal load that the other NFRs refer to.
 
-- **Threshold**: 1,000 calls/s average, 8 parallel clients, 1,000,000 approval decisions stored, reference machine defined in DESIGN, PostgreSQL and MariaDB.
+- **Threshold**: 1,000 calls/s sustained with 1,000,000 approval decisions stored, on PostgreSQL and on MariaDB; the load generator and the reference machine are defined in DESIGN.
 - **Rationale**: Verification runs on every protected request of every integrated gear and must not degrade as decisions accumulate.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation
 
@@ -776,7 +803,7 @@ The system **MUST** sustain 1,000 verification calls per second on average, serv
 
 The SDK **MUST** cache only `approved` and `not_required` verdicts, keyed by every verification input including the context fingerprint, and only until the verdict's approval lease ends. Calls with the register option **MUST NOT** be served from the cache. A revoked decision, a new deny, a stricter rule or policy, or a disabled auto-approval rule **MUST** therefore take effect for SDK callers no later than the end of the lease. Callers **MUST** be able to bypass the cache for a single call.
 
-- **Threshold**: At most the approval lease; default set in configuration.
+- **Threshold**: At most the approval lease: 60 seconds by default and never more than the configured maximum of 10 minutes (provisional values, §13).
 - **Rationale**: Caching must never let a revoked approval live on indefinitely.
 - **Covers**: `cpt-cf-approval-service-upreq-status-changed-event`
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation
@@ -797,7 +824,7 @@ A decision, governance change, or request change **MUST** be committed in one tr
 
 Request reconciliation (`cpt-cf-approval-service-fr-request-reconciliation`) **MUST** close every affected open request whose verdict is no longer `pending` within a configured bound after the triggering change commits, under nominal load.
 
-- **Threshold**: Configured bound; target value is an open question (§13).
+- **Threshold**: 60 seconds after commit for a change that affects up to 10,000 open requests (provisional value, §13); the bound is set in configuration.
 - **Rationale**: Approver inboxes and waiting gears must learn soon after a change that a request is settled.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation
 
@@ -805,9 +832,9 @@ Request reconciliation (`cpt-cf-approval-service-fr-request-reconciliation`) **M
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-nfr-availability`
 
-Verification **MUST** return `unavailable` with `mayProceed = false` whenever the verdict cannot be established reliably, including when the Group Source cannot answer. The SDK **MUST** treat any error as refusal, except that a cached verdict within its approval lease **MUST** remain usable. The availability target is an open question (§13).
+Verification **MUST** return `unavailable` with `mayProceed = false` whenever the verdict cannot be established reliably, including when the Group Source cannot answer. The SDK **MUST** treat any error as refusal, except that a cached verdict within its approval lease **MUST** remain usable. Verification **MUST** be available 99.9% of each calendar month (provisional value, §13).
 
-- **Threshold**: Zero `mayProceed = true` results on dependency failure other than cached verdicts within their lease.
+- **Threshold**: Zero `mayProceed = true` results on dependency failure other than cached verdicts within their lease; 99.9% monthly availability of verification (provisional value, §13).
 - **Rationale**: An approval gate that fails open is no gate.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation
 
@@ -815,10 +842,20 @@ Verification **MUST** return `unavailable` with `mayProceed = false` whenever th
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-nfr-data-classification`
 
-Context attributes and justifications **MUST** be tenant-scoped, readable only by the requester, holders of the approve permission for the opportunity, and administrators of the scope, and retained no longer than the audit retention period. Opportunities **MUST NOT** declare secrets or payment card data as context attributes.
+Context attributes, justifications, decision reasons, approver identities, rule messages, and the verdicts and request events that carry them **MUST** be tenant-scoped and readable only by the requester, the gear that verifies or opened the request, holders of the approve permission for the opportunity, and administrators of the scope. They **MUST** be retained no longer than `cpt-cf-approval-service-nfr-data-retention` allows. Opportunities **MUST NOT** declare secrets or payment card data as context attributes.
 
-- **Threshold**: Zero reads of request data outside those roles in authorization tests.
-- **Rationale**: Requests carry business facts, such as amounts and vendors, that other tenants and users must not see.
+- **Threshold**: Zero reads of this data outside those roles in authorization tests.
+- **Rationale**: Requests carry business facts, such as amounts and vendors, and decisions name the people who approved and why; other tenants and users must not see either.
+- **Architecture Allocation**: See DESIGN.md § NFR Allocation
+
+#### Data Retention
+
+- [ ] `p1` - **ID**: `cpt-cf-approval-service-nfr-data-retention`
+
+Closed requests, decisions that are no longer `active`, and archived projections **MUST** be deleted once a retention period set in configuration has passed since they closed, stopped being active, or were archived. Audit records **MUST** be kept for the audit retention period set in configuration and deleted after it.
+
+- **Threshold**: Zero closed requests, inactive decisions, archived projections, or audit records older than their configured period; the default periods are an open question (§13).
+- **Rationale**: A projection per resource version and a request per attempt grow without bound, and business facts and identities must not be kept longer than governance needs them.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation
 
 ## 7. Public Library Interfaces
@@ -1086,7 +1123,9 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 - [ ] A tenant move or a change of a tenant's managed or self-managed mode reconciles the open requests of the affected tenants.
 - [ ] With a changed context fingerprint, `deny` and `not_required` rules still win; `context_changed` is returned only when approval is still required and unsatisfied.
 - [ ] An approver's new decision supersedes their own previous one; another approver's deny stays until revoked.
-- [ ] Verification sustains 1,000 calls/s from 8 parallel clients with 1,000,000 approval decisions stored, on PostgreSQL and on MariaDB.
+- [ ] Verification sustains 1,000 calls/s with 1,000,000 approval decisions stored, on PostgreSQL and on MariaDB.
+- [ ] Request data, decision reasons, approver identities, and rule messages are not readable outside the requester, the verifying gear, approvers of the opportunity, and administrators of the scope.
+- [ ] Closed requests, inactive decisions, archived projections, and audit records are deleted after their configured retention period.
 - [ ] Verification returns `unavailable` with `mayProceed = false` when a dependency fails.
 - [ ] Every governance change commits atomically with its audit record and durable event record, and its event reaches the Event Broker at least once after commit.
 - [ ] Every verdict that does not let the operation proceed carries a reason category, a reason code, and a message; refusals are logged without context attribute values.
@@ -1100,6 +1139,9 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 - [ ] (p2) An auto-approval rule of a descendant does not satisfy a `require_approval` selected by an ancestor's runtime rule unless that rule allows it, and does satisfy one selected from the configuration file or the gear default.
 - [ ] (p2) For an owner-only opportunity, an auto-approval rule outside the resource tenant and its ancestors does not apply.
 - [ ] (p2) Policy changes do not alter the policies fixed for an open request.
+- [ ] (p2) A verification with the register option beyond the per-subject request limit opens no request and returns `approval_required` with reason `request_limit_reached`.
+- [ ] (p2) After a user is deleted, stored requests and decisions no longer identify that user and stay linked to each other.
+- [ ] (p2) Every audit record reaches the platform Audit gear at least once after commit.
 - [ ] (p2) In a staged policy, an approval counts toward a stage only after the previous stage is satisfied.
 - [ ] (p2) Escalating a request publishes an event naming the escalation recipients and changes neither the verdict nor the request state.
 
@@ -1111,7 +1153,7 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 | Types Registry (GTS) | Opportunity, projection, subject, and event types; pattern matching | p1 |
 | Tenant Resolver | Tenant ancestry for verdict resolution; optional in flat deployments | p1 |
 | Resource Group gear | Group approver and subject group membership | p2 |
-| Platform audit infrastructure | Durable, append-only audit records | p1 |
+| Platform Audit gear | Receives forwarded audit records; the service's own audit trail is the system of record | p2 |
 | Event Broker gear | Change event delivery under the service's publishing identity | p1 |
 
 ## 11. Assumptions
@@ -1120,12 +1162,14 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 - Gears send stable resource IDs and change the version whenever an approval must not carry over for reasons not captured in context attributes.
 - The PDP can evaluate the approve permission per opportunity and projection, so per-resource approvers, such as repository reviewers, are modelled in authorization.
 - The Resource Group gear can serve membership lookups within the verification latency budget, with caching (p2).
+- The platform reports user deletion to this service, so that identifiers can be replaced (p2).
 
 ## 12. Risks
 
 | Risk | Impact | Mitigation |
 |------|--------|------------|
 | The service is on the hot path of every protected request | HIGH — an outage blocks all gated operations | Fail closed, SDK cache, availability target (§13) |
+| The named consumers do not adopt the service: Model Registry keeps its approval state locally, and Orders decision D-166 names Workflow's approval adapter as the approval policy owner | HIGH — the p1 scope is built without a consumer | Adoption questions (§13) settled with the owning teams before DESIGN approval; p1 scope reviewed against the confirmed consumers |
 | Rule, policy, and auto-approval precedence is misunderstood | MEDIUM — unexpected denials or approvals | Explainable verdicts naming what produced them; side-effect-free verdict preview |
 | A broad auto-approval rule approves too much | HIGH — governance bypassed | Ancestor restriction, reasons and audit on every change, immediate disable, explained verdicts |
 | A restrictive product default blocks gears after installation | MEDIUM — operations refused until administrators act | Gear defaults chosen by gear vendors; platform configuration reviewed per product |
@@ -1136,9 +1180,10 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 
 ## 13. Open Questions
 
-- What availability target must verification meet? (Owner: Approval Service owner; Resolve by: before DESIGN approval)
-- What default and maximum approval leases balance load and revocation delay? (Owner: Approval Service owner; Resolve by: before DESIGN approval)
-- What reconciliation bound must request reconciliation meet after a governance change? (Owner: Approval Service owner; Resolve by: before DESIGN approval)
+- Is 99.9% monthly availability the right target for verification? The value is provisional. (Owner: Approval Service owner; Resolve by: before DESIGN approval)
+- Do a 60-second default and a 10-minute maximum approval lease balance load and revocation delay? The values are provisional. (Owner: Approval Service owner; Resolve by: before DESIGN approval)
+- Is 60 seconds for up to 10,000 affected open requests the right reconciliation bound after a governance change? The value is provisional. (Owner: Approval Service owner; Resolve by: before DESIGN approval)
+- What default retention periods apply to closed requests, inactive decisions, archived projections, and audit records? (Owner: Approval Service owner; Resolve by: before DESIGN approval)
 - Can Tenant Resolver notify this service of tenant moves and of changes of a tenant's managed or self-managed mode, so that open requests are reconciled without waiting for their next verification? (Owner: Tenant Resolver team; Resolve by: before DESIGN approval)
 - Will Model Registry move its model approval state to this service? Its PRD currently keeps approval locally. (Owner: Model Registry team; Resolve by: before p1 implementation)
 - Can the Resource Group gear publish membership change events and accept GTS subject types as resource types? (Owner: Resource Group team; Resolve by: before p2 planning)

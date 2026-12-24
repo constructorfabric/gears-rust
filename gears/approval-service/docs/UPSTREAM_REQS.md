@@ -43,6 +43,8 @@ A centralized approval service is needed to manage approval decisions for gear o
 
 ### 2.1 Model Registry
 
+Model Registry's PRD currently keeps the approval state on the model itself (`cpt-cf-model-registry-fr-model-approval`). These asks apply if Model Registry moves that state to this gear ([PRD](./PRD.md) §13).
+
 #### Register Approvable Resource
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-upreq-register-resource`
@@ -157,6 +159,8 @@ The future gear **MUST** let the requester and the gear that opened a request re
 
 Orders Workflow's §9.2 expectations contract (`cpt-cf-bss-orders-workflow-contract-owf-approval-contract`) is registered here. Orders Changes uses the same path through Orders Workflow, with the delta TCV as context.
 
+These asks are provisional. Orders decision D-166 ([DECISIONS.md](../../bss/orders/docs/DECISIONS.md)) names Workflow's approval adapter as the approval policy owner, which may embed `cf-gears-bss-approval`, while the Orders Workflow PRD keeps this contract toward a Generic Approval service behind a stand-in. The asks apply if Orders Workflow adopts this gear ([PRD](./PRD.md) §13).
+
 #### Approval-Requirement Verdict
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-upreq-requirement-verdict`
@@ -267,5 +271,6 @@ Before it can replace `cf-gears-bss-approval`, the future gear **MUST** support 
 
 - [Orders Workflow PRD](../../bss/orders-workflow/docs/PRD.md) — §6.2 Approval Execution, §9.2 Approval Request/Decision Contract, §15 Open Questions
 - [Orders Changes PRD](../../bss/orders-changes/docs/PRD.md) — Generic Approval Service actor
+- [Orders decisions](../../bss/orders/docs/DECISIONS.md) — D-166, approval policy owner
 - [BSS approval library](../../bss/libs/approval/README.md) and [BSS Approvals Inbox PRD](../../bss/approvals/docs/PRD.md)
 - [Contracts PRD](../../bss/contracts/docs/PRD.md) — contract signature approval deferred
