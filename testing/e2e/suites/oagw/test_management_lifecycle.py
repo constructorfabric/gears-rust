@@ -357,8 +357,10 @@ async def test_conditional_writes(
         assert resp.status_code == 200, resp.text[:500]
         third = _assert_etag(resp)
         assert third not in (first, second)
-        assert (await delete(third)).status_code == 204
-        assert (await delete(third)).status_code == 404
+        deleted = await delete(third)
+        assert deleted.status_code == 204, deleted.text[:500]
+        missing = await delete(third)
+        assert missing.status_code == 404, missing.text[:500]
 
 
 @pytest.mark.asyncio
