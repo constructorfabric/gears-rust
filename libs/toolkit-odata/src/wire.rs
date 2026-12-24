@@ -24,7 +24,7 @@ use chrono::{Datelike as _, SecondsFormat};
 use serde::ser::{Error as _, SerializeMap as _};
 use serde::{Serialize, Serializer};
 
-use crate::ast::{CompareOperator, Expr, Value};
+use crate::ast::{CompareOperator, Expr, LogicalOperator, Value};
 use crate::{Error, ODataOrderBy, ODataQuery, SortDir};
 
 /// Encode a filter AST as `OData` `$filter` text.
@@ -112,18 +112,45 @@ fn unrepresentable(detail: String) -> Error {
 /// Write `expr`. `and` binds tighter than `or` and both are left-associative,
 /// so an operand is parenthesized exactly when the parser would otherwise
 /// group it differently.
+///
+/// A chain is written from left to right, after the parentheses that open before it.
 fn write_expr(out: &mut String, expr: &Expr) -> Result<(), Error> {
+    use LogicalOperator::{And, Or};
+
+    let (first, rest) = expr.split_chain();
+    // The left side of an `and` is a group when it ends in an `or`.
+    let groups = rest
+        .windows(2)
+        .filter(|pair| matches!(pair, [(Or, _), (And, _)]))
+        .count();
+    out.extend(std::iter::repeat_n('(', groups));
+
+    write_term(out, first)?;
+    let mut previous = None;
+    for (op, right) in rest {
+        let group_right = match op {
+            Or => {
+                out.push_str(" or ");
+                matches!(right, Expr::Or(..))
+            }
+            And => {
+                if previous == Some(Or) {
+                    out.push(')');
+                }
+                out.push_str(" and ");
+                matches!(right, Expr::Or(..) | Expr::And(..))
+            }
+        };
+        write_grouped_if(out, right, group_right)?;
+        previous = Some(op);
+    }
+    Ok(())
+}
+
+/// Write an expression that is not an `and` or an `or`.
+fn write_term(out: &mut String, expr: &Expr) -> Result<(), Error> {
     match expr {
-        Expr::Or(left, right) => {
-            write_expr(out, left)?;
-            out.push_str(" or ");
-            write_grouped_if(out, right, matches!(**right, Expr::Or(..)))?;
-        }
-        Expr::And(left, right) => {
-            write_grouped_if(out, left, matches!(**left, Expr::Or(..)))?;
-            out.push_str(" and ");
-            write_grouped_if(out, right, matches!(**right, Expr::Or(..) | Expr::And(..)))?;
-        }
+        Expr::Or(..) | Expr::And(..) => write_expr(out, expr)?,
         Expr::Not(inner) => {
             out.push_str("not (");
             write_expr(out, inner)?;

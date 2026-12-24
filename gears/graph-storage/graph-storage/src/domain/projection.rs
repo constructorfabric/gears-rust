@@ -194,9 +194,11 @@ fn expr_mentions_payload(expr: &Expr) -> bool {
         Expr::Identifier(name) => is_payload_name(name),
         Expr::Value(_) => false,
         Expr::Not(inner) => expr_mentions_payload(inner),
-        Expr::And(a, b) | Expr::Or(a, b) | Expr::Compare(a, _, b) => {
-            expr_mentions_payload(a) || expr_mentions_payload(b)
+        Expr::And(..) | Expr::Or(..) => {
+            let (first, rest) = expr.split_chain();
+            expr_mentions_payload(first) || rest.iter().any(|(_, e)| expr_mentions_payload(e))
         }
+        Expr::Compare(a, _, b) => expr_mentions_payload(a) || expr_mentions_payload(b),
         Expr::In(a, list) => expr_mentions_payload(a) || list.iter().any(expr_mentions_payload),
         Expr::Function(_, args) => args.iter().any(expr_mentions_payload),
     }
@@ -541,6 +543,21 @@ mod tests {
         let plan = plan(&q, None).expect("plans without a type set");
         assert!(!plan.references_payload());
         assert_eq!(plan.order.len(), 2);
+    }
+
+    #[test]
+    fn a_payload_path_is_found_anywhere_in_a_chain() {
+        for filter in [
+            "payload/score gt 5 and name eq 'a' and name ne 'b'",
+            "name eq 'a' and payload/score gt 5 and name ne 'b'",
+            "name eq 'a' and name ne 'b' and payload/score gt 5",
+            "name eq 'a' or payload/score gt 5",
+            "name eq 'a' and (name ne 'b' or payload/score gt 5)",
+        ] {
+            assert!(mentions_payload(&query(filter, &[])), "{filter}");
+        }
+        let columns = "name eq 'a' and (name ne 'b' or name eq 'c')";
+        assert!(!mentions_payload(&query(columns, &[])));
     }
 
     #[test]
