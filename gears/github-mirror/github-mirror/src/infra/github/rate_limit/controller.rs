@@ -941,12 +941,12 @@ mod tests {
             &ctrl,
             57,
             Duration::from_millis(1_500),
-            Duration::from_millis(59_800),
+            Duration::from_secs(58),
         )
         .await;
 
         let asked = Instant::now();
-        let parked = tokio::time::timeout(Duration::from_secs(5), ctrl.admit())
+        let parked = tokio::time::timeout(Duration::from_secs(30), ctrl.admit())
             .await
             .expect("admit must return once the old answers leave the window")
             .expect("admit");
@@ -957,7 +957,7 @@ mod tests {
         );
         assert!(
             asked.elapsed() >= Duration::from_millis(100),
-            "answers 59.8 s old leave the 60 s window after about 200 ms, got {:?}",
+            "answers 58 s old leave the 60 s window after about 2 s, got {:?}",
             asked.elapsed()
         );
     }

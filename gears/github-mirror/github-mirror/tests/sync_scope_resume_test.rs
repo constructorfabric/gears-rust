@@ -515,3 +515,53 @@ async fn a_run_status_policy_limited_to_one_repository_shows_and_resumes_only_it
         resumed.session_ids[0]
     );
 }
+
+#[tokio::test]
+async fn a_queued_sync_that_fails_to_start_stays_in_the_run_status_and_resumes() {
+    let db = common::inmem_db().await;
+    let tenant = Uuid::new_v4();
+    let ctx = common::caller_in(tenant);
+    let service = common::service_over(db.clone(), "http://unused");
+    let mut jobs = service.take_sync_receiver().await.unwrap();
+    service
+        .enqueue_sync(&ctx, OWNER, NAME, None, ForceMode::None, None)
+        .await
+        .unwrap();
+    let job = jobs.try_recv().unwrap();
+    let failed_id = job.session_id;
+
+    let denied = common::service_with_enforcer(
+        db.clone(),
+        "http://unused",
+        Arc::new(common::FakeGithub { result: None }),
+        common::deny_enforcer(),
+    );
+    let refused = denied
+        .run_sync_job(&job, &tokio_util::sync::CancellationToken::new())
+        .await;
+    assert!(
+        matches!(refused, Err(DomainError::Forbidden(_))),
+        "{refused:?}"
+    );
+    drop(job);
+
+    let session = sessions(&db)
+        .find_by_id(&AccessScope::for_tenant(tenant), failed_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.status, SessionStatus::Failed);
+
+    let status = run_status(&service, &ctx)
+        .await
+        .expect("a sync that failed to start must stay in the run status");
+    assert_eq!(status.status, RepoRunStatus::InProgress);
+    assert_eq!(status.last_session_id, Some(failed_id));
+
+    let resumed = service
+        .resume_incomplete_syncs(&ctx, Some(SLUG), ForceMode::None)
+        .await
+        .unwrap();
+    assert_eq!(resumed.session_ids.len(), 1);
+    assert_ne!(resumed.session_ids[0], failed_id);
+}

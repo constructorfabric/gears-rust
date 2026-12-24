@@ -708,8 +708,9 @@ async fn a_seeded_refinement_starts_while_its_index_task_still_runs() {
 
     assert!(report.failures.is_empty(), "{:?}", report.failures);
     assert_eq!(report.tasks_done, 3);
+    let events = { worker.events.lock().unwrap().clone() };
     assert_eq!(
-        *worker.events.lock().unwrap(),
+        events,
         ["refine started", "index ended after the refine started"],
         "the runner must claim the refinement as soon as it is seeded, not wait for \
          the Index task that seeded it to end"

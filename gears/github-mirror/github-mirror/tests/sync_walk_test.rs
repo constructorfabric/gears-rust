@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use github_mirror::domain::ports::github::{ForceMode, GithubPort};
-use github_mirror::domain::repo::{ListingFilter, PageWindow};
+use github_mirror::domain::repo::{ListingFilter, PageWindow, RepoRunStatus};
 use github_mirror::domain::scope::{CollectionMode, CollectionScope, ScopeConfig, SyncScope};
 use github_mirror::infra::github::client::GithubClient;
 use httpmock::MockServer;
@@ -327,11 +327,33 @@ impl Mirror {
     }
 
     async fn sync(&mut self, scope: ScopeConfig) {
+        self.sync_since(scope, None).await;
+    }
+
+    async fn sync_since(&mut self, scope: ScopeConfig, since: Option<&str>) {
         self.service
-            .enqueue_sync(&self.ctx, OWNER, NAME, Some(scope), ForceMode::None, None)
+            .enqueue_sync(
+                &self.ctx,
+                OWNER,
+                NAME,
+                Some(scope),
+                ForceMode::None,
+                since.map(common::instant),
+            )
             .await
             .expect("the sync must queue");
         assert_eq!(self.pump.drain(&self.service).await, 1);
+    }
+
+    async fn assert_last_sync_completed(&self) {
+        let statuses = self
+            .service
+            .list_repo_sync_status(&self.ctx, &ODataQuery::default(), None)
+            .await
+            .expect("the run status must list")
+            .items;
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].status, RepoRunStatus::Complete);
     }
 }
 
@@ -844,6 +866,10 @@ async fn mock_listed_pulls(server: &MockServer, numbers: impl Iterator<Item = i6
         })
         .await;
     mock_empty_list(server, "/repos/rust-lang/rust/pulls/comments").await;
+    mock_pull_files(server).await;
+}
+
+async fn mock_pull_files(server: &MockServer) {
     server
         .mock_async(|when, then| {
             when.method("GET")
@@ -877,6 +903,27 @@ impl Mirror {
             .get_pull_request(&self.ctx, OWNER, NAME, number)
             .await
             .expect("the pull request must be stored")
+    }
+
+    async fn pull_numbers(&self) -> Vec<i64> {
+        let mut numbers: Vec<i64> = self
+            .service
+            .list_pull_requests(
+                &self.ctx,
+                OWNER,
+                NAME,
+                PageWindow::first(50),
+                ListingFilter::default(),
+            )
+            .await
+            .expect("pull requests must list")
+            .0
+            .items
+            .iter()
+            .map(|pull| pull.number)
+            .collect();
+        numbers.sort_unstable();
+        numbers
     }
 
     async fn reviews(&self, number: i64) -> Vec<github_mirror_sdk::Review> {
@@ -1041,7 +1088,8 @@ async fn a_failed_batch_reads_its_pull_over_rest_and_halves_the_next_batch() {
 
     let mirror = sync_pulls(&server, ForceMode::None).await;
 
-    assert_eq!(*sizes.lock().unwrap(), [20, 10, 10, 4]);
+    let batch_sizes = { sizes.lock().unwrap().clone() };
+    assert_eq!(batch_sizes, [20, 10, 10, 4]);
     let mut from_rest = 0;
     for number in 101..=125 {
         match mirror.pull(number).await.lines_added {
@@ -1152,7 +1200,8 @@ async fn batches_stop_after_repeated_failures_and_every_pull_is_still_stored() {
 
     let mirror = sync_pulls(&server, ForceMode::None).await;
 
-    assert_eq!(*sizes.lock().unwrap(), [20, 10, 5, 2, 1]);
+    let batch_sizes = { sizes.lock().unwrap().clone() };
+    assert_eq!(batch_sizes, [20, 10, 5, 2, 1]);
     for number in 101..=125 {
         assert_eq!(mirror.pull(number).await.lines_added, 70);
         assert_eq!(mirror.reviews(number).await.len(), 2);
@@ -1176,4 +1225,312 @@ async fn a_forced_full_sync_reads_every_pull_over_rest() {
     }
     batch.assert_calls_async(0).await;
     rest.details.assert_calls_async(2).await;
+}
+
+async fn mock_numbered_page(
+    server: &MockServer,
+    path: &'static str,
+    page: &'static str,
+    next: Option<u32>,
+    body: serde_json::Value,
+) -> httpmock::Mock<'_> {
+    let next = next.map(|n| format!("<{}{path}?page={n}>; rel=\"next\"", server.base_url()));
+    server
+        .mock_async(move |when, then| {
+            when.method("GET").path(path).query_param("page", page);
+            let then = then.status(200);
+            let then = match next {
+                Some(next) => then.header("link", next),
+                None => then,
+            };
+            then.json_body(body);
+        })
+        .await
+}
+
+fn closed_pulls(pulls: &[(i64, &str)]) -> serde_json::Value {
+    pulls
+        .iter()
+        .map(|(number, updated_at)| pull(*number, *number, "closed", updated_at))
+        .collect()
+}
+
+async fn mock_pull_details(server: &MockServer, pulls: &'static [(i64, &'static str)]) {
+    mock_empty_list(server, "/repos/rust-lang/rust/pulls/comments").await;
+    mock_pull_files(server).await;
+    mock_batch(server, move |numbers| {
+        let asked = pulls.iter().filter(|(number, _)| numbers.contains(number));
+        batch_answer(
+            asked
+                .map(|(number, updated_at)| batched_pull(*number, updated_at))
+                .collect(),
+        )
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_sync_with_since_keeps_the_closed_pulls_older_than_it() {
+    const PULLS: &[(i64, &str)] = &[(101, "2026-08-25T00:00:00Z"), (102, "2026-08-01T00:00:00Z")];
+    let server = MockServer::start_async().await;
+    mock_repository(&server).await;
+    mock_pull_details(&server, PULLS).await;
+    let page = mock_numbered_page(
+        &server,
+        "/repos/rust-lang/rust/pulls",
+        "1",
+        None,
+        closed_pulls(PULLS),
+    )
+    .await;
+    let pulls = SyncScope {
+        pull_requests: true,
+        ..SyncScope::none()
+    };
+    let mut mirror = Mirror::over(&server, scope_of(pulls)).await;
+
+    mirror.sync(scope_of(pulls)).await;
+    mirror.assert_last_sync_completed().await;
+    assert_eq!(mirror.pull_numbers().await, [101, 102]);
+
+    mirror.sync_since(scope_of(pulls), Some(SINCE)).await;
+    mirror.assert_last_sync_completed().await;
+
+    page.assert_calls_async(2).await;
+    assert_eq!(
+        mirror.pull_numbers().await,
+        [101, 102],
+        "102 is older than `since`, so this sync skips it but must not delete it"
+    );
+}
+
+#[tokio::test]
+async fn a_repeat_sync_stops_the_pull_walk_at_the_last_finished_sync() {
+    const PATH: &str = "/repos/rust-lang/rust/pulls";
+    let server = MockServer::start_async().await;
+    mock_repository(&server).await;
+    mock_pull_details(
+        &server,
+        &[
+            (101, "2026-08-25T00:00:00Z"),
+            (102, "2026-08-15T00:00:00Z"),
+            (103, "2026-08-05T00:00:00Z"),
+            (104, "2026-08-26T00:00:00Z"),
+        ],
+    )
+    .await;
+    let first_page_one = mock_numbered_page(
+        &server,
+        PATH,
+        "1",
+        Some(2),
+        closed_pulls(&[(101, "2026-08-25T00:00:00Z")]),
+    )
+    .await;
+    let page_two = mock_numbered_page(
+        &server,
+        PATH,
+        "2",
+        Some(3),
+        closed_pulls(&[(102, "2026-08-15T00:00:00Z")]),
+    )
+    .await;
+    let page_three = mock_numbered_page(
+        &server,
+        PATH,
+        "3",
+        None,
+        closed_pulls(&[(103, "2026-08-05T00:00:00Z")]),
+    )
+    .await;
+    let pulls = SyncScope {
+        pull_requests: true,
+        ..SyncScope::none()
+    };
+    let mut mirror = Mirror::over(&server, scope_of(pulls)).await;
+
+    mirror.sync(scope_of(pulls)).await;
+    mirror.assert_last_sync_completed().await;
+    first_page_one.assert_calls_async(1).await;
+    page_two.assert_calls_async(1).await;
+    page_three.assert_calls_async(1).await;
+
+    first_page_one.delete_async().await;
+    let changed_page_one = mock_numbered_page(
+        &server,
+        PATH,
+        "1",
+        Some(2),
+        closed_pulls(&[(104, "2026-08-26T00:00:00Z"), (101, "2026-08-25T00:00:00Z")]),
+    )
+    .await;
+    mirror.sync(scope_of(pulls)).await;
+    mirror.assert_last_sync_completed().await;
+
+    changed_page_one.assert_calls_async(1).await;
+    page_two.assert_calls_async(2).await;
+    page_three.assert_calls_async(1).await;
+    assert_eq!(mirror.pull_numbers().await, [101, 102, 103, 104]);
+}
+
+#[tokio::test]
+async fn a_repeat_sync_stops_the_issue_events_walk_at_the_last_finished_sync() {
+    const PATH: &str = "/repos/rust-lang/rust/issues/events";
+    let server = MockServer::start_async().await;
+    mock_repository(&server).await;
+    mock_empty_list(&server, "/repos/rust-lang/rust/issues/comments").await;
+    server
+        .mock_async(|when, then| {
+            when.method("GET").path("/repos/rust-lang/rust/issues");
+            then.status(200).json_body(json!([{
+                "id": 1, "number": 11, "title": "an issue", "state": "closed",
+                "user": { "id": 71, "login": "alice", "type": "User" },
+                "created_at": "2026-08-01T00:00:00Z", "updated_at": "2026-08-20T00:00:00Z",
+                "closed_at": "2026-08-20T00:00:00Z",
+                "html_url": "https://github.com/rust-lang/rust/issues/11"
+            }]));
+        })
+        .await;
+    let event = |id: i64, created_at: &str| {
+        json!({
+            "id": id, "event": "labeled",
+            "actor": { "login": "grace" }, "label": { "name": "bug" },
+            "commit_id": null, "created_at": created_at, "issue": { "number": 11 }
+        })
+    };
+    let page_one = mock_numbered_page(
+        &server,
+        PATH,
+        "1",
+        Some(2),
+        json!([
+            event(1, "2026-08-25T00:00:00Z"),
+            event(2, "2026-08-18T00:00:00Z"),
+        ]),
+    )
+    .await;
+    let page_two = mock_numbered_page(
+        &server,
+        PATH,
+        "2",
+        Some(3),
+        json!([
+            event(3, "2026-08-15T00:00:00Z"),
+            event(4, "2026-08-12T00:00:00Z"),
+        ]),
+    )
+    .await;
+    let page_three = mock_numbered_page(
+        &server,
+        PATH,
+        "3",
+        None,
+        json!([event(5, "2026-08-05T00:00:00Z")]),
+    )
+    .await;
+    let issues = SyncScope {
+        issues: true,
+        ..SyncScope::none()
+    };
+    let mut mirror = Mirror::over(&server, scope_of(issues)).await;
+
+    mirror.sync(scope_of(issues)).await;
+    mirror.assert_last_sync_completed().await;
+    page_three.assert_calls_async(1).await;
+
+    mirror.sync(scope_of(issues)).await;
+    mirror.assert_last_sync_completed().await;
+
+    page_one.assert_calls_async(2).await;
+    page_two.assert_calls_async(2).await;
+    page_three.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn a_repeat_sync_after_a_force_push_stores_the_commits_of_every_page() {
+    const PATH: &str = "/repos/rust-lang/rust/commits";
+    let server = MockServer::start_async().await;
+    mock_repository(&server).await;
+    mock_empty_list(&server, "/repos/rust-lang/rust/comments").await;
+    server
+        .mock_async(|when, then| {
+            when.method("GET")
+                .path_matches(r"^/repos/rust-lang/rust/commits/[^/]+$");
+            then.respond_with(|request| {
+                let uri = request.uri();
+                let sha = uri.path().rsplit('/').next().unwrap_or_default();
+                json_response(&gh_commit(sha, "2026-08-19T00:00:00Z"))
+            });
+        })
+        .await;
+    let first_page_one = mock_numbered_page(
+        &server,
+        PATH,
+        "1",
+        None,
+        json!([gh_commit("c1", "2026-08-19T00:00:00Z")]),
+    )
+    .await;
+    let compare = server
+        .mock_async(|when, then| {
+            when.method("GET")
+                .path("/repos/rust-lang/rust/compare/c1...c4");
+            then.status(200).json_body(json!({
+                "status": "diverged",
+                "total_commits": 1,
+                "commits": [gh_commit("c4", "2026-08-22T00:00:00Z")]
+            }));
+        })
+        .await;
+    let commits = SyncScope {
+        commits: true,
+        ..SyncScope::none()
+    };
+    let mut mirror = Mirror::over(&server, scope_of(commits)).await;
+
+    mirror.sync(scope_of(commits)).await;
+    mirror.assert_last_sync_completed().await;
+
+    first_page_one.delete_async().await;
+    let page_one = mock_numbered_page(
+        &server,
+        PATH,
+        "1",
+        Some(2),
+        json!([
+            gh_commit("c4", "2026-08-22T00:00:00Z"),
+            gh_commit("c3", "2026-08-21T00:00:00Z"),
+        ]),
+    )
+    .await;
+    let page_two = mock_numbered_page(
+        &server,
+        PATH,
+        "2",
+        None,
+        json!([gh_commit("c2", "2026-08-18T00:00:00Z")]),
+    )
+    .await;
+    mirror.sync(scope_of(commits)).await;
+    mirror.assert_last_sync_completed().await;
+
+    compare.assert_calls_async(1).await;
+    page_one.assert_calls_async(1).await;
+    page_two.assert_calls_async(1).await;
+    let mut stored: Vec<String> = mirror
+        .service
+        .list_commits(&mirror.ctx, OWNER, NAME, PageWindow::first(50), None)
+        .await
+        .expect("commits must list")
+        .0
+        .items
+        .into_iter()
+        .map(|commit| commit.sha)
+        .collect();
+    stored.sort_unstable();
+    assert_eq!(
+        stored,
+        ["c2", "c3", "c4"],
+        "both pages are stored, and c1, which the force push dropped, is gone"
+    );
 }

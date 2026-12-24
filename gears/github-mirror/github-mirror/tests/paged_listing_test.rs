@@ -547,8 +547,9 @@ async fn issue_pages_are_fetched_one_at_a_time_along_next_url() {
         .expect("the sync must queue");
     assert_eq!(pump.drain(&service).await, 1);
 
+    let cursors_seen = { github.cursors_seen.lock().unwrap().clone() };
     assert_eq!(
-        *github.cursors_seen.lock().unwrap(),
+        cursors_seen,
         [
             None,
             Some(PAGE_TWO.to_owned()),
