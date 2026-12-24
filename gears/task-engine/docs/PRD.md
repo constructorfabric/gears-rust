@@ -1410,14 +1410,15 @@ The system **MUST** support **task domains** that send different task classes to
 
 - the claim response carries, per lease, the task's domain, and the session it belongs to (sessions are per domain), and every worker call is routed to the task's domain from the lease;
 - `GET /queues` and `GET /queues/{id}` return each queue's domain set, so the SDK knows when it would need one claim loop per domain;
-- the claim request accepts an optional `domain`; it is required only when a named queue has more than one domain, and a claim always stays in one domain;
-- dispatch order (§5.2) is promised within a domain only.
+- the claim request accepts an optional `domain`; it is required only when a named queue has more than one domain, and a claim always stays in one domain. A claim that leaves it out when it is required, or names a domain that is not in the domain set of every named queue, is rejected (`400`, `TASK_DOMAIN_MISMATCH`, naming the queues and their domains);
+- dispatch order (§5.2) is promised within a domain only;
+- a task ID is **opaque** to clients: a client **MUST NOT** read a time, a domain, or anything else from it. How a call that names only a task ID finds the task's domain is the engine's concern (with several domains it asks them in a fixed order; a later version may put a routing hint into new IDs), and it can change without changing the API.
 
 **One domain per atomic operation**: a claim, a parent with its children, and a predecessor with its successor **MUST** each stay in one domain; requests that cross domains are rejected (`400`).
 
 **Events per domain**: each domain keeps its own outgoing events (§5.10). An incoming event that satisfies waits in several domains **MUST** be applied exactly once in each, without a cross-database transaction.
 
-**Reads across domains**: a read filtered by queue covers that queue's domain set (one domain unless a move is in progress); a read filtered by a type that has a type rule uses that one domain. Any other read **SHOULD** cover all domains with consistent sorting and paging. DLQ inspection **MUST** cover all domains unless it is filtered by a source queue (§5.8).
+**Reads across domains**: a read filtered by queue covers that queue's domain set (one domain unless a move is in progress); a read filtered by a type that has a type rule uses that one domain. Any other read **SHOULD** cover all domains with consistent sorting and paging. DLQ inspection **MUST** cover all domains unless it is filtered by a source queue (§5.8). After a drained queue is routed to another domain (*Routing changes*), the finished tasks it left behind are no longer in its domain set: a read filtered by that queue does not return them. They stay readable by ID, and through reads without a queue filter, until retention removes them; dead-lettered tasks among them **SHOULD** be retried or cleared before the reroute, because a re-enqueue afterwards is rejected.
 
 - **Rationale**: Heavy system tasks can live apart from user-facing tasks, so they do not compete for I/O, and each class gets its own retention.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`

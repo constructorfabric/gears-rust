@@ -61,14 +61,14 @@ How it works:
 * **Type rules**: a type that matches a domain's type patterns (first matching domain wins) may only be placed in queues of that domain. This is checked on every create, bulk move, and re-enqueue; a violation is rejected `400` `TASK_DOMAIN_MISMATCH`.
 * **Dead-letter queues are not routed**: dead-lettering only sets the task's queue to the DLQ; the row stays in its source queue's database. One DLQ can serve queues in several domains.
 * Operations that need atomicity stay inside one domain: a claim may name only queues of one domain, and a parent and its children, or a predecessor and its successor, must be in the same domain. Cross-domain requests are rejected.
-* Reads filtered by queue, or by a type with a type rule, use one domain. Other reads, and DLQ inspection, fan out to all domains and merge the results.
+* Reads filtered by queue use that queue's domain set (one domain; two only while an online move would last), and reads filtered by a type with a type rule use one domain. Finished tasks that a rerouted queue left in its former domain are outside its domain set: they are read by ID or without a queue filter. Other reads, and DLQ inspection, fan out to all domains and merge the results.
 * Each domain has its own migrations, connection pool, counters, retention loop, event outbox, and event inbox. Outgoing events commit with the task's state; an incoming event is applied once per domain via its inbox, and the consumer offset is committed last.
 
 ### Consequences
 
 * Startup checks only queue routing: a change that would move a queue that still has live tasks in its old domain stops startup with a clear error.
 * Changing the domain of a live queue means draining its live tasks first. Rows are never moved between databases.
-* Forward compatibility for online moves (not designed yet): a task's domain is fixed at creation; a queue exposes a **domain set** (primary, plus the source domain while a move would last) in `GET /queues`; leases carry their domain and session; claims accept an optional `domain`; dispatch order is promised per domain. With no moves the set has one member, so this costs nothing now and lets a move be added later without breaking the API. Type rules can change at any time; they affect only new tasks.
+* Forward compatibility for online moves (not designed yet): a task's domain is fixed at creation; a queue exposes a **domain set** (primary, plus the source domain while a move would last) in `GET /queues`; leases carry their domain and session; claims accept an optional `domain`; dispatch order is promised per domain; task IDs are opaque to clients, so the way a call by task ID finds its domain can change later. With no moves the set has one member, so this costs nothing now and lets a move be added later without breaking the API. Type rules can change at any time; they affect only new tasks.
 * A re-enqueue into a queue that now routes to another domain is rejected.
 * The shipped queues work with any routing: `default` and `system` can live in different domains and still share the `dead_letter` queue.
 * Fan-out reads need a merged cursor across domains (DESIGN §4.6 Multi-Shard Search).
