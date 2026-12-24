@@ -443,12 +443,14 @@ test-no-macros: install-tools
 	$(call print_target_banner)
 	$(call nextest_run,test-no-macros,--workspace --exclude cf-gears-toolkit-macros-tests --exclude cf-gears-toolkit-db-macros)
 
-# Run the toolkit macro tests (cf-gears-toolkit-db-macros, cf-gears-toolkit-macros-tests)
+# Run the toolkit macro tests (cf-gears-toolkit-db-macros, cf-gears-toolkit-macros-tests), and the
+# examples of docs/toolkit_unified_system/17_data_classification.md: nextest does not run doctests.
 test-macros: install-tools
 	$(call print_target_banner)
 	$(call nextest_run,macros-db,-p cf-gears-toolkit-db-macros)
 	$(call nextest_run,macros-toolkit,-p cf-gears-toolkit-macros-tests)
 	$(call nextest_run,macros-gts-lto,-p cf-gears-toolkit-gts-macros --test release_lto --run-ignored ignored-only)
+	cargo test --doc -p cf-gears-toolkit-data-classification --all-features
 
 ## Run the graph-storage gear's database-free suites
 ## Unit tests, the in-memory conformance lane, the domain-service and REST

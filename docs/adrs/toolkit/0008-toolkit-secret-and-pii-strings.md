@@ -105,7 +105,7 @@ How a value that is not a text is protected:
 * Good, because a new field of these types is hidden in every log and in every answer, and has its class.
 * Good, because every place that writes a value can be found: search for `Exposed` and `.expose()`.
 * Bad, because **a value is lost if a struct is serialized into a database, an event, or a request, and somebody forgot `Exposed`**. A test must check the value. When it is read back into the type, there is an error.
-* Good, because no existing code changes.
+* Good, because no existing code must change.
 * Bad, because there are three types with the name `SecretString` until the one in `toolkit-utils` is replaced.
 * Bad, because a hidden number is the text `[REDACTED]`, which does not fit its schema. An answer needs `null` or `Exposed`.
 * Bad, because `Secret<T>` cannot hold a `serde_json::Value`, which is not `Zeroize`. A `SecretString` can hold it as text.
@@ -114,6 +114,7 @@ How a value that is not a text is protected:
 ### Confirmation
 
 * `cargo test -p cf-gears-toolkit-data-classification --all-features`: the behavior of the table, for all types. The types mean the same as the marks, and they are valid in a chain of GTS types that GTS resolves.
+* `cargo test -p cf-gears-toolkit-utils --all-features` and `-p cf-gears-toolkit-macros-tests`: `#[expand_vars]` and `#[api_dto]` with these types.
 
 ## Pros and Cons of the Options
 
