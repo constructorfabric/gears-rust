@@ -212,7 +212,7 @@ A mark adds the class to the JSON Schema and does nothing else. There are only t
 | Mark | When |
 |---|---|
 | `classify::opaque(&[..])` | A value with free content, and you know which parts are personal |
-| `classify::pii` | A personal field whose type you cannot change: in `overrides(...)` of a [GTS type](#gts-types), or in a public struct until its next breaking version |
+| `classify::pii` | A personal field whose type you cannot change yet, in a public struct until its next breaking version |
 
 There is no mark for a secret: use `SecretString` or `Secret<T>`.
 
@@ -400,7 +400,7 @@ In GTS, a type can be derived from a base type. Each type declares its own field
 ```rust,ignore
 use gts::store::GtsStore;
 use serde_json::{Value, json};
-use toolkit_data_classification::{DataClass, Exposed, PiiString, SchemaClassification, classify};
+use toolkit_data_classification::{DataClass, Exposed, PiiString, SchemaClassification};
 use toolkit_gts::{GtsInstanceId, GtsSchema, gts_type_schema_template};
 
 #[gts_type_schema_template(
@@ -424,10 +424,10 @@ pub struct AuditEventV1<P> {
     type_id = gts_id!("example.core.app.audit_event.v1~example.core.app.message_sent.v1~"),
     description = "A message was sent",
     properties = "template,recipient",
-    // In this event the label is the name of a person, so we make it stricter
+    // In this event the label is the name of a person. This describes the field again for
+    // the JSON Schema of this event. The Rust field stays the `String` of the base type.
     overrides(AuditEventV1 = {
-        #[schemars(transform = classify::pii)]
-        subject_label: String,
+        subject_label: PiiString,
     })
 )]
 pub struct MessageSentV1 {
@@ -470,7 +470,69 @@ Always use the **resolved** schema: the one that already contains the base types
 
 A real gear uses `#[gts_type_schema(...)]`, which also registers the type. The fields are the same.
 
-⚠️ **`overrides(...)` changes only the schema.** The Rust field is still the `String` of the base type, so `{:?}` and `Serialize` show the name. Audit hides it, a log does not. If you own the base type and the field can be personal in any derived type, use `Exposed<PiiString>` in the base type.
+**The generated JSON Schema.** The base type: `actor_email` has a class, `subject_label` has none, so it is public:
+
+```json
+{
+  "$id": "gts://gts.example.core.app.audit_event.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Base type of all audit events",
+  "type": "object",
+  "x-gts-abstract": true,
+  "properties": {
+    "id": {
+      "type": "string",
+      "title": "GTS Instance ID",
+      "description": "GTS instance identifier",
+      "x-gts-instance-ref": "gts.*"
+    },
+    "actor_email": { "type": "string", "x-cf-data-classification": "pii" },
+    "subject_label": { "type": "string" },
+    "payload": { "type": "object" }
+  },
+  "required": ["id", "actor_email", "subject_label", "payload"],
+  "additionalProperties": false
+}
+```
+
+The derived type: it refers to the base type and adds its own fields in `payload`. Because of `overrides(...)`, it also describes `subject_label` again, now with a class:
+
+```json
+{
+  "$id": "gts://gts.example.core.app.audit_event.v1~example.core.app.message_sent.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "A message was sent",
+  "type": "object",
+  "allOf": [
+    { "$ref": "gts://gts.example.core.app.audit_event.v1~" },
+    {
+      "type": "object",
+      "properties": {
+        "subject_label": { "type": "string", "x-cf-data-classification": "pii" },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "template": { "type": "string" },
+            "recipient": { "type": "string", "x-cf-data-classification": "pii" }
+          },
+          "required": ["template", "recipient"],
+          "additionalProperties": false
+        }
+      },
+      "required": ["subject_label"]
+    }
+  ]
+}
+```
+
+Both parts of the `allOf` describe `subject_label`. The strictest class wins, so it is `pii` in this event, and public in all other events.
+
+⚠️ **`overrides(...)` changes only the JSON Schema.** It cannot change the type of a field that belongs to the base type. In Rust, `subject_label` is still a `String`: Audit hides the name, but `{:?}` and `Serialize` show it. So do not log such an event with `{:?}`. Choose by the field:
+
+| The field is personal | In the base type | In the derived type |
+|---|---|---|
+| In most events, or you want the safest way | `Exposed<PiiString>`. It is then hidden in every log, and personal in every event | Nothing |
+| Only in a few events, such as `subject_label` | `String` | `PiiString` in `overrides(...)` |
 
 ⚠️ GTS ignores `#[serde(serialize_with = "...")]` in a derived type, without a warning. Use `Exposed` instead.
 

@@ -7,7 +7,7 @@
 
 use gts::store::GtsStore;
 use serde_json::{Value, json};
-use toolkit_data_classification::{DataClass, Exposed, PiiString, SchemaClassification, classify};
+use toolkit_data_classification::{DataClass, Exposed, PiiString, SchemaClassification};
 use toolkit_gts::{GtsInstanceId, GtsSchema, gts_type_schema_template};
 
 #[gts_type_schema_template(
@@ -31,10 +31,10 @@ pub struct AuditEventV1<P> {
     type_id = gts_id!("example.core.app.audit_event.v1~example.core.app.message_sent.v1~"),
     description = "A message was sent",
     properties = "template,recipient",
-    // In this event the label is the name of a person, so we make it stricter
+    // In this event the label is the name of a person. This describes the field again for
+    // the JSON Schema of this event. The Rust field stays the `String` of the base type.
     overrides(AuditEventV1 = {
-        #[schemars(transform = classify::pii)]
-        subject_label: String,
+        subject_label: PiiString,
     })
 )]
 pub struct MessageSentV1 {
@@ -91,4 +91,24 @@ fn the_guide_shows_this_example() {
 
     assert!(words(source).contains(&words(types)));
     assert!(words(source).contains(&words(code)));
+}
+
+#[test]
+fn the_guide_shows_the_generated_schemas() {
+    let guide = include_str!("../../../docs/toolkit_unified_system/17_data_classification.md");
+    let section = guide.split("\n## GTS types\n").nth(1).unwrap();
+    let section = section.split("\n## ").next().unwrap();
+    let shown: Vec<Value> = section
+        .split("```json\n")
+        .skip(1)
+        .map(|rest| serde_json::from_str(rest.split("```").next().unwrap()).unwrap())
+        .collect();
+
+    assert_eq!(
+        shown,
+        [
+            AuditEventV1::<()>::gts_schema_with_refs(),
+            MessageSentV1::gts_schema_with_refs()
+        ]
+    );
 }

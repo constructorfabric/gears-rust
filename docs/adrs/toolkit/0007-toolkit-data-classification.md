@@ -223,10 +223,11 @@ name of a person into it. This type marks the field as `pii`. All other event ty
 
 ```rust
 overrides(AuditEventV1 = {
-    #[schemars(transform = classify::pii)]
-    subject_label: Option<String>,
+    subject_label: Option<PiiString>,
 })
 ```
+
+This changes only the JSON Schema. The field of the Rust struct keeps the type of the base type.
 
 A field of the derived struct with the same name is not a problem. It is stored inside `payload`, so it
 is a different field.
@@ -236,7 +237,7 @@ is a different field.
 | Part | Purpose |
 |------|---------|
 | `SecretString`, `PiiString`, `Secret<T>`, `Pii<T>`, `Exposed` | Values that hide themselves and bring their class, see [ADR 0008](0008-toolkit-secret-and-pii-strings.md) |
-| `classify::{public, pii, opaque}` | Adds the class to a field whose type cannot hide itself: a value with free content, or a field in `overrides(...)`. It hides nothing by itself. There is no function for a secret, because a type is safer |
+| `classify::{public, pii, opaque}` | Adds the class to a field whose type cannot hide itself: a value with free content, or a public field whose type cannot change yet. It hides nothing by itself. There is no function for a secret, because a type is safer |
 | `SchemaClassification::of::<T>()` | Reads the classes of a Rust type |
 | `SchemaClassification::new(schema)` | Reads the classes of a JSON Schema. For a GTS type, this is the resolved schema |
 | `redact` | Hides everything that is stricter than the reader may see, and returns the paths of the hidden fields |
