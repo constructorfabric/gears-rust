@@ -1,20 +1,32 @@
-# The expense-reports example's E2E suite - self-managed, Docker.
+# The expense-reports example's E2E suite - self-managed, in two parts.
 #
-# The suite starts the example's whole Compose stack (Keycloak included) from a
-# per-run copy of examples/event-broker-expense-reports: it builds the example's
-# image through the example's own deploy/compose/compose.yaml, waits for every healthcheck,
-# tears everything down on the way out, a failed start included. It then drives
-# the page's own REST and SSE paths with full-body asserts, runs the auto demo
-# against the running stack, and checks the identity rows of the example's
-# realm. Expectations come from the example's contract and realm files, never
-# from the services' own sources.
+# The Compose tests (this folder, Docker) start the example's whole Compose
+# stack (Keycloak included) from a per-run copy of
+# examples/event-broker-expense-reports: the fixture builds the example's image
+# through the example's own deploy/compose/compose.yaml, waits for every
+# healthcheck, and tears everything down on the way out, a failed start included.
+# The tests drive the page's own REST and SSE paths with full-body asserts, run
+# the auto demo against the running stack, and check the identity rows of the
+# example's realm. Expectations come from the example's contract and realm files,
+# never from the services' own sources.
 #
-# The suite owns its own lifecycle (a Docker stack, not a shared server), so it
-# is NOT run by the shared make targets. Run it directly:
+# The process tests (processes/, no Docker) share one stack per pytest-xdist worker:
+# flight-control, the example's policy, the event broker, and the reports
+# service as api and as worker, all on loopback with SQLite files, signing in
+# against an OIDC provider that runs inside pytest. Each test gets tenants no
+# other test uses.
+#
+# The suite owns its own lifecycle (not a shared server): no shared make target
+# starts its stacks. Run the parts directly:
 #
 #   make e2e-event-broker-expense-reports
+#   make e2e-event-broker-expense-reports-processes
 #
 # Without EBXR_E2E=1 the Compose tests skip; test_manual_demo_text.py (the
-# printed guide's text) needs no Docker and always runs.
+# printed guide's text) needs no Docker and always runs. EBXR_BIN_DIR names the
+# folder of the four binaries: flight-control, cf-gears-event-broker-server,
+# expense-pdp-oop and reports-oop; the second make target builds them and sets
+# it. Without it the process tests skip, except two that only read committed
+# files; with it, a missing binary fails the run.
 suite: event-broker-expense-reports
 launcher: pytest

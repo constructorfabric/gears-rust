@@ -6,6 +6,7 @@
 //! error layer.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 mod entry_support;
+mod pg_support;
 
 use axum::{
     Extension, Router,
@@ -78,7 +79,10 @@ struct Census {
 }
 
 async fn census(quorum: u32) -> Census {
-    let f = Fixture::new(Arc::new(Script::default())).await;
+    census_on(Fixture::new(Arc::new(Script::default())).await, quorum).await
+}
+
+async fn census_on(f: Fixture, quorum: u32) -> Census {
     let tenant = f.ctx.subject_tenant_id();
     let (book, _) = f.book().await;
     let book = book["id"].as_str().unwrap().to_owned();
@@ -158,6 +162,16 @@ impl Census {
     }
     /// Units written straight through the gear's own store, `submitted_at` as given.
     async fn stored(&self, units: Vec<(&'static str, OffsetDateTime)>) -> Vec<Uuid> {
+        self.stored_with(
+            units
+                .into_iter()
+                .map(|(kind, at)| (kind, at, json!({"stored":true})))
+                .collect(),
+        )
+        .await
+    }
+    /// Units written straight through the gear's own store, `submitted_at` and snapshot as given.
+    async fn stored_with(&self, units: Vec<(&'static str, OffsetDateTime, Value)>) -> Vec<Uuid> {
         let tenant = self.f.ctx.subject_tenant_id();
         let store = PricingApprovalStore {
             scope: AccessScope::for_tenant(tenant),
@@ -165,7 +179,7 @@ impl Census {
         };
         let units: Vec<Unit> = units
             .into_iter()
-            .map(|(kind, at)| Unit {
+            .map(|(kind, at, snapshot)| Unit {
                 id: Uuid::new_v4(),
                 tenant_id: tenant,
                 kind: kind.to_owned(),
@@ -188,7 +202,7 @@ impl Census {
                 submit_note: Some("stored".into()),
                 decided_at: None,
                 decided_note: None,
-                snapshot: json!({"stored":true}),
+                snapshot,
                 snapshot_hash: "h".into(),
                 version: 1,
             })
@@ -316,6 +330,7 @@ fn narrowing(query: &[(&str, &str)]) -> SourceNarrowing {
         kind: get("kind"),
         ref_id: get("ref_id").map(|v| v.parse().unwrap()),
         book_id: get("book_id").map(|v| v.parse().unwrap()),
+        q: get("q"),
     }
 }
 
@@ -335,6 +350,7 @@ fn key_of(item: &Value) -> SortKey {
         )
         .unwrap(),
         id: item["id"].as_str().unwrap().parse().unwrap(),
+        escalates_at: None,
     }
 }
 
@@ -370,6 +386,7 @@ async fn walk(c: &Census, query: &[(&str, &str)], order: Order, impact: bool) ->
                 &c.f.ctx,
                 &SourcePageQuery {
                     narrowing: narrowing(query),
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
                     order,
                     limit: 2,
                     after,
@@ -443,6 +460,7 @@ async fn the_list_and_counts_refusals_are_the_doors() {
                         &c.f.ctx,
                         &SourcePageQuery {
                             narrowing: narrowing(&query),
+                            sort: bss_approvals_sdk::SortField::SubmittedAt,
                             order: Order::Asc,
                             limit: 2,
                             after: None,
@@ -470,6 +488,7 @@ async fn the_list_and_counts_refusals_are_the_doors() {
                     &c.f.ctx,
                     &SourcePageQuery {
                         narrowing: SourceNarrowing::default(),
+                        sort: bss_approvals_sdk::SortField::SubmittedAt,
                         order: Order::Asc,
                         limit: 2,
                         after: None,
@@ -512,6 +531,7 @@ async fn a_kind_pricing_does_not_record_is_empty_not_the_doors_400() {
                 &c.f.ctx,
                 &SourcePageQuery {
                     narrowing: n.clone(),
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
                     order: Order::Desc,
                     limit: 50,
                     after: None,
@@ -1010,6 +1030,7 @@ async fn the_page_and_the_counts_read_fixed_statements() {
                 &c.f.ctx,
                 &SourcePageQuery {
                     narrowing: SourceNarrowing::default(),
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
                     order: Order::Desc,
                     limit: 200,
                     after: None,
@@ -1036,6 +1057,35 @@ async fn the_page_and_the_counts_read_fixed_statements() {
             "the page reads in its transaction"
         );
         statements.push(reads.len());
+        // Searching must keep the page and the related rows in the same read transaction.
+        recorder.clear();
+        c.source
+            .page(
+                &c.f.ctx,
+                &SourcePageQuery {
+                    narrowing: SourceNarrowing {
+                        q: Some("absent".into()),
+                        ..SourceNarrowing::default()
+                    },
+                    sort: bss_approvals_sdk::SortField::SubmittedAt,
+                    order: Order::Desc,
+                    limit: 200,
+                    after: None,
+                    impact: true,
+                },
+            )
+            .await
+            .unwrap();
+        let events = recorder.events();
+        let searched: Vec<_> = events
+            .iter()
+            .filter(|q| {
+                q.table
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("pricing_"))
+            })
+            .collect();
+        assert!(!searched.is_empty() && searched.iter().all(|q| q.in_tx));
         recorder.clear();
         c.source
             .counts(&c.f.ctx, &SourceNarrowing::default())
@@ -1066,3 +1116,256 @@ async fn the_page_and_the_counts_read_fixed_statements() {
 /// The page's statements on pricing's tables (D-458): the page, its units' items, their
 /// decisions. These units carry no item, so their impact names no entry and no plan is read.
 const PAGE_STATEMENTS: usize = 3;
+
+/// The inbox's `q` (approvals AP-D-12) through the source: the ids of the page under `q` (none
+/// when `None`) in `sort` and `order`, read two at a time after each last key, and the counts'
+/// total.
+async fn searched(
+    c: &Census,
+    q: Option<&str>,
+    sort: bss_approvals_sdk::SortField,
+    order: Order,
+) -> (Vec<Uuid>, u64) {
+    let narrowing = SourceNarrowing {
+        q: q.map(str::to_owned),
+        ..SourceNarrowing::default()
+    };
+    let mut ids = Vec::new();
+    let mut after = None;
+    loop {
+        let page = c
+            .source
+            .page(
+                &c.f.ctx,
+                &SourcePageQuery {
+                    narrowing: narrowing.clone(),
+                    sort,
+                    order,
+                    limit: 2,
+                    after,
+                    impact: false,
+                },
+            )
+            .await
+            .unwrap();
+        for unit in &page.units {
+            assert_eq!(unit.escalates_at, None, "pricing has no escalation");
+        }
+        ids.extend(page.units.iter().map(|unit| unit.id));
+        if !page.has_more {
+            break;
+        }
+        after = page.units.last().map(SortKey::of);
+    }
+    let total = c.source.counts(&c.f.ctx, &narrowing).await.unwrap().total;
+    (ids, total)
+}
+
+#[tokio::test]
+async fn q_keeps_the_units_with_a_string_value_containing_it_in_the_page_and_the_counts() {
+    let c = census(1).await;
+    let base = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - time::Duration::days(1);
+    let at = |secs| base + time::Duration::seconds(secs);
+    let ids = c
+        .stored_with(vec![
+            ("prices", at(0), json!({"plan": {"name": "Gold Plan"}})),
+            (
+                "plan_revision",
+                at(1),
+                json!({"items": [{"label": "GOLDEN", "book_id": c.book}]}),
+            ),
+            // A key, a number and a boolean are not searched. The number has a point: the book id
+            // above is a random UUID and is searched, and digits alone are in some of them.
+            (
+                "prices",
+                at(2),
+                json!({"gold": 1, "rate": 42.5, "goldish": true}),
+            ),
+            ("prices", at(3), json!({"note": "save 100%_off \\ now"})),
+            ("prices", at(4), json!({"note": "save 1000 off"})),
+        ])
+        .await;
+    // The third unit (keys, a number and a boolean only) and the fifth (no `%`, `_` or `\`)
+    // match none of the searches below.
+    let (gold, plan_revision, literal) = (ids[0], ids[1], ids[3]);
+    for (q, expected) in [
+        ("gold", vec![gold, plan_revision]),
+        ("GoLd PLAN", vec![gold]),
+        ("StANDARD", vec![plan_revision]),
+        ("EUR", vec![plan_revision]),
+        ("42.5", vec![]),
+        // `%`, `_` and `\` are matched literally, never as wildcards.
+        ("100%", vec![literal]),
+        ("%_", vec![literal]),
+        ("_", vec![literal]),
+        ("\\", vec![literal]),
+        ("100%_off \\ now", vec![literal]),
+        ("nowhere", vec![]),
+    ] {
+        let (asc, total) = searched(
+            &c,
+            Some(q),
+            bss_approvals_sdk::SortField::SubmittedAt,
+            Order::Asc,
+        )
+        .await;
+        assert_eq!(asc, expected, "{q:?}");
+        assert_eq!(
+            total,
+            expected.len() as u64,
+            "{q:?}: the counts keep the page's units"
+        );
+        let (desc, _) = searched(
+            &c,
+            Some(q),
+            bss_approvals_sdk::SortField::SubmittedAt,
+            Order::Desc,
+        )
+        .await;
+        assert_eq!(
+            desc,
+            expected.iter().rev().copied().collect::<Vec<_>>(),
+            "{q:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn escalates_at_is_served_as_the_submitted_order_with_every_key_null() {
+    let c = census(1).await;
+    for from in ["2031-03-01", "2031-04-01"] {
+        c.unit(from).await;
+    }
+    let base = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap() - time::Duration::days(1);
+    c.stored(vec![
+        ("plan_revision", base),
+        ("prices", base + time::Duration::seconds(1)),
+        ("plan_revision", base + time::Duration::seconds(2)),
+    ])
+    .await;
+    for order in [Order::Asc, Order::Desc] {
+        let (submitted, n) =
+            searched(&c, None, bss_approvals_sdk::SortField::SubmittedAt, order).await;
+        let (escalating, _) =
+            searched(&c, None, bss_approvals_sdk::SortField::EscalatesAt, order).await;
+        assert_eq!(n, 5);
+        assert_eq!(submitted.len(), 5);
+        assert_eq!(escalating, submitted, "{order:?}");
+    }
+}
+
+/// PostgreSQL uses JSON path and native UUIDs for the same nested reference.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn postgres_search_matches_the_served_book() {
+    let pg = pg_support::Pg::applied().await;
+    let f = Fixture::on(
+        toolkit_db::DBProvider::<toolkit_db::DbError>::new(pg.db().await),
+        Uuid::new_v4(),
+        entry_support::TestDsn::of(pg.url(true)),
+        Arc::new(Script::default()),
+    )
+    .await;
+    let c = census_on(f, 1).await;
+    check_served_books(&c).await;
+}
+
+#[tokio::test]
+async fn sqlite_search_matches_the_served_book() {
+    check_served_books(&census(1).await).await;
+}
+
+/// A historical book label takes precedence. Walk nested references in all
+/// supported UUID spellings and ignore malformed or unrelated members.
+async fn check_served_books(c: &Census) {
+    let now = OffsetDateTime::now_utc().replace_nanosecond(0).unwrap();
+    let book = Uuid::parse_str(&c.book).unwrap();
+    let ids = c
+        .stored_with(vec![
+            (
+                "plan_revision",
+                now,
+                json!({"items":[{"book_id":c.book.to_uppercase()}]}),
+            ),
+            (
+                "plan_revision",
+                now,
+                json!({"book_id":book.simple().to_string()}),
+            ),
+            (
+                "plan_revision",
+                now,
+                json!({"book_id":book.braced().to_string()}),
+            ),
+            (
+                "plan_revision",
+                now,
+                json!({"book_id":book.urn().to_string()}),
+            ),
+            ("plan_revision", now, json!({"other_id":c.book})),
+            (
+                "plan_revision",
+                now,
+                json!({"book_id":c.book,"book":{"name":"Archived"}}),
+            ),
+            (
+                "plan_revision",
+                now,
+                json!({"book_id":"bad","nested":{"book_id":c.book,"book":null}}),
+            ),
+        ])
+        .await;
+    // Compare the Rust enrichment with both SQL paths (page and counts).
+    let page = c
+        .source
+        .page(
+            &c.f.ctx,
+            &SourcePageQuery {
+                narrowing: SourceNarrowing::default(),
+                sort: bss_approvals_sdk::SortField::SubmittedAt,
+                order: Order::Asc,
+                limit: 50,
+                after: None,
+                impact: false,
+            },
+        )
+        .await
+        .unwrap();
+    let snapshot = |i: usize| {
+        &page
+            .units
+            .iter()
+            .find(|unit| unit.id == ids[i])
+            .unwrap()
+            .snapshot
+    };
+    assert_eq!(snapshot(0)["items"][0]["book"]["currency"], "EUR");
+    for i in 1..4 {
+        assert_eq!(snapshot(i)["book"]["currency"], "EUR");
+    }
+    assert_eq!(snapshot(5)["book"]["name"], "Archived");
+    assert!(snapshot(6)["nested"]["book"].is_null());
+    for text in ["standARD", "EUR"] {
+        let (mut found, total) = searched(
+            c,
+            Some(text),
+            bss_approvals_sdk::SortField::SubmittedAt,
+            Order::Asc,
+        )
+        .await;
+        found.sort_unstable();
+        let mut expected = ids[..4].to_vec();
+        expected.sort_unstable();
+        assert_eq!((found, total), (expected, 4));
+    }
+    assert_eq!(
+        searched(
+            c,
+            Some("Archived"),
+            bss_approvals_sdk::SortField::SubmittedAt,
+            Order::Asc
+        )
+        .await,
+        (vec![ids[5]], 1)
+    );
+}

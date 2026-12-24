@@ -10,17 +10,18 @@ mod exclusions;
 #[cfg(feature = "grpc")]
 mod grpc;
 pub mod labels;
+mod scoped;
 
 pub use api::{
     DirectoryClient, DirectoryExpiredRegistrationSession, DirectoryInvalidArgument,
-    DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied,
-    DirectoryServiceNameConflict, GrpcServiceInfo, InstanceState, LabelSelector, RegisterAck,
-    RegisterInstanceInfo, RegistrationLease, ReportedState, ServiceEndpoint, ServiceInstanceInfo,
-    registration_session_expires_at,
+    DirectoryLeaseConflict, DirectoryNotFound, DirectoryPermissionDenied, DirectoryScopeRequired,
+    DirectoryServiceNameConflict, DirectoryUnavailable, DirectoryUnsupported, GrpcServiceInfo,
+    InstanceState, LabelSelector, RegisterAck, RegisterInstanceInfo, RegistrationLease,
+    ReportedState, ServiceEndpoint, ServiceInstanceInfo, registration_session_expires_at,
 };
 pub use exclusions::{
-    DirectoryExclusionsUnsupported, EndpointExclusions, MAX_EXCLUDED_ENDPOINTS,
-    MAX_EXCLUDED_URI_LEN,
+    DirectoryExclusionsUnsupported, EndpointExclusions, MAX_ENDPOINT_URI_LEN,
+    MAX_EXCLUDED_ENDPOINTS,
 };
 #[cfg(feature = "grpc")]
 pub use grpc::*;
@@ -28,3 +29,11 @@ pub use labels::{
     LabelValidationError, MAX_LABEL_KEY_LEN, MAX_LABEL_VALUE_LEN, MAX_LABELS, validate_labels,
     validate_selector,
 };
+pub use scoped::{
+    DirectoryAmbiguousTarget, SCOPED_CONTRACT_LABEL, SCOPED_SCOPE_LABEL, ScopedContract,
+    ScopedTarget, ScopedTransport, encode_scope,
+};
+// Shared by the directory implementations in this repository. Not part of the
+// supported SDK surface.
+#[doc(hidden)]
+pub use scoped::{validate_cross_gear_selector, validate_grpc_services};

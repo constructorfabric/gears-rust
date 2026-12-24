@@ -943,7 +943,7 @@ impl ApiGateway {
         ready.notify(); // Starting -> Running
 
         let main_server = axum::serve(
-            listener,
+            bootstrap::no_delay(listener),
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
         .with_graceful_shutdown(Self::shutdown_signal(cancel.clone(), "HTTP server"));

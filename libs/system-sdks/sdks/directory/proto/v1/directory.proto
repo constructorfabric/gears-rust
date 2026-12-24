@@ -14,7 +14,8 @@ service DirectoryService {
   rpc ResolveRestService(ResolveRestServiceRequest) returns (ResolveRestServiceResponse);
 
 
-  // List all instances of a specific gear
+  // List the instances of one gear, or the instances matching a label selector
+  // across every gear when `all_gears` is set (see ListInstancesRequest).
   rpc ListInstances(ListInstancesRequest) returns (ListInstancesResponse);
 
   // List all instances across every registered gear (edge/gateway discovery).
@@ -42,6 +43,7 @@ message ResolveGrpcServiceRequest {
   // URIs of endpoints that failed on this route, at most 16. When nonempty,
   // only a serving (Ready/Healthy) endpoint at another address is returned,
   // with no fallback to a non-serving instance. NOT_FOUND means there is none.
+  // UNAVAILABLE means the lookup could not be evaluated, so one may exist.
   repeated string exclude_uris = 2;
 }
 
@@ -68,8 +70,15 @@ message ResolveRestServiceResponse {
 }
 
 message ListInstancesRequest {
+  // Required unless `all_gears` is set, in which case it must be empty.
   string gear_name = 1;
+  // Label equalities, all of which must match. Optional for a named request,
+  // required when `all_gears` is set.
   map<string, string> match_labels = 2;
+  // Match across every gear. A directory that predates this field ignores it
+  // and rejects the empty `gear_name`, so the request fails instead of
+  // returning unfiltered results.
+  bool all_gears = 3;
 }
 
 enum InstanceState {
@@ -108,6 +117,12 @@ message InstanceInfo {
   // Remaining confirmed route lifetime. Consumers measure it from the start
   // of their request so network delay never extends the server cutoff.
   optional uint64 route_valid_for_ms = 10;
+  // Endpoint of each gRPC service the instance publishes. Returned by
+  // ListInstances and omitted from the ListAllInstances edge snapshot. The
+  // lifetime in `route_valid_for_ms` applies to these endpoints too. When the
+  // requested service is absent, never fall back to `endpoint_uri`: it can
+  // belong to another service or to REST.
+  repeated GrpcServiceEndpoint grpc_services = 11;
 }
 
 message ListInstancesResponse {

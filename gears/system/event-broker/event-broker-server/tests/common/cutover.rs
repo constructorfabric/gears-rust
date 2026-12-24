@@ -69,10 +69,6 @@ impl Process {
     }
 
     #[cfg(feature = "e2e-flight-control")]
-    #[allow(
-        dead_code,
-        reason = "standalone and rebalance check ownership before each probe"
-    )]
     pub(super) fn require_owned(&mut self) -> Result<()> {
         if let Some(status) = self.child.try_wait()? {
             anyhow::bail!("owned broker exited before readiness ({status})");
@@ -81,10 +77,6 @@ impl Process {
     }
 
     #[cfg(feature = "e2e-flight-control")]
-    #[allow(
-        dead_code,
-        reason = "standalone and rebalance report broker ownership and reuse Core"
-    )]
     pub(super) fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -187,10 +179,6 @@ impl Process {
     }
 
     #[cfg(feature = "e2e-flight-control")]
-    #[allow(
-        dead_code,
-        reason = "standalone and rebalance require a clean exit on completion"
-    )]
     pub(super) async fn finish(&mut self) -> Result<()> {
         #[cfg(unix)]
         {
@@ -259,10 +247,6 @@ struct Binaries {
 }
 
 #[cfg(feature = "e2e-flight-control")]
-#[allow(
-    dead_code,
-    reason = "explicit selection is used by standalone and rebalance targets"
-)]
 impl Binaries {
     fn selected() -> Result<Self> {
         let broker = Self::explicit("E2E_BINARY")?;
@@ -491,10 +475,6 @@ impl Pair {
     }
 
     #[cfg(feature = "e2e-flight-control")]
-    #[allow(
-        dead_code,
-        reason = "standalone and rebalance require explicit executable selection"
-    )]
     pub(super) async fn start_selected(documents: &[Value]) -> Result<Self> {
         let binaries = Binaries::selected()?;
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -575,10 +555,6 @@ impl Pair {
     }
 
     #[cfg(feature = "e2e-flight-control")]
-    #[allow(
-        dead_code,
-        reason = "standalone and rebalance retain the same Core through broker restarts"
-    )]
     pub(super) fn core_pid(&self) -> Result<u32> {
         self.core.verify_identity()?;
         Ok(self.core.child.id())
@@ -950,17 +926,6 @@ impl Pair {
         self.core.stop()?;
         self.core.safe_log(&self.workload)?;
         Ok(())
-    }
-
-    #[cfg(feature = "e2e-flight-control")]
-    #[allow(
-        dead_code,
-        reason = "standalone and rebalance require a clean exit on completion"
-    )]
-    pub(super) async fn finish_selected(&mut self) -> Result<()> {
-        let stopped = self.core.finish().await;
-        let output = self.core.safe_log(&self.workload)?;
-        stopped.with_context(|| format!("Core shutdown failed:\n{output}"))
     }
 }
 

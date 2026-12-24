@@ -234,19 +234,22 @@ async def test_sync_publish_times_out_to_202_when_the_backend_is_down(test_env, 
         _docker("stop", sidecar.container_id)
 
         tenant_id = OWNER_TENANT
-        # The 30-second client deadline includes the worker's full 20-second
-        # publish hold while storage is down.
+        # No append can finish while the backend is down, so the broker holds
+        # the answer for the whole requested wait.
         async with httpx.AsyncClient(timeout=30, headers=public_headers()) as client:
+            started = time.monotonic()
             resp = await client.post(
                 f"{base_url}/events",
-                headers={"Prefer": "wait=20"},
+                headers={"Prefer": "wait=2"},
                 json=_event(tenant_id),
             )
+            elapsed = time.monotonic() - started
         # Admitted and enqueued, but the backend append cannot complete while the
         # backend is down, so the wait elapses to 202.
         assert resp.status_code == 202
         assert resp.text == "", "202 Accepted must carry no body"
-        assert resp.headers.get("preference-applied") == "wait=20"
+        assert resp.headers.get("preference-applied") == "wait=2"
+        assert elapsed >= 2, f"202 after {elapsed:.3f} s, before the requested wait"
 
         # Bring the backend back so the container stops cleanly in teardown.
         _docker("start", sidecar.container_id)

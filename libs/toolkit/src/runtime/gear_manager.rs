@@ -8,12 +8,41 @@ use uuid::Uuid;
 
 use crate::directory::{
     DirectoryInvalidArgument, DirectoryLeaseConflict, DirectoryNotFound,
-    DirectoryServiceNameConflict, EndpointExclusions, RegisterAck, RegistrationLease,
+    DirectoryServiceNameConflict, DirectoryUnavailable, EndpointExclusions, LabelSelector,
+    RegisterAck, RegistrationLease,
 };
+use crate::runtime::{ScopedContractPolicy, ScopedServiceDenied};
 
 /// How many picks one filtered lookup may make. Each further pick requires that
 /// the previous one changed between its selection and its confirmation.
 const MAX_ALTERNATIVE_PICKS: usize = 4;
+
+/// What a filtered lookup resolves: the transport, and the name it selects by.
+#[derive(Debug, Clone, Copy)]
+enum FilteredTarget<'a> {
+    /// The REST endpoint of this gear.
+    Rest(&'a str),
+    /// The endpoint of this gRPC service, whichever gear offers it.
+    Grpc(&'a str),
+}
+
+impl FilteredTarget<'_> {
+    fn endpoint_of<'i>(&self, instance: &'i GearInstance) -> Option<&'i Endpoint> {
+        match self {
+            Self::Rest(_) => instance.rest_endpoint.as_ref(),
+            Self::Grpc(service_name) => instance.grpc_services.get(*service_name),
+        }
+    }
+}
+
+impl std::fmt::Display for FilteredTarget<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rest(gear) => write!(f, "gear {gear}"),
+            Self::Grpc(service_name) => write!(f, "service {service_name}"),
+        }
+    }
+}
 
 /// Represents an endpoint where a gear instance can be reached
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -436,6 +465,9 @@ pub struct GearManager {
     /// [`set_grpc_service_owners`](Self::set_grpc_service_owners)); names absent
     /// from the map fall back to first-registration ownership.
     service_owners: parking_lot::RwLock<HashMap<String, String>>,
+    /// Contracts that several gears may publish, each for its own scopes.
+    /// Empty unless the `service-discovery` gear configures it.
+    scoped_contracts: parking_lot::RwLock<Arc<ScopedContractPolicy>>,
 }
 
 /// Returned by [`GearManager::register_instance`] when an instance
@@ -469,6 +501,30 @@ impl std::fmt::Display for GrpcServiceNameConflict {
 
 impl std::error::Error for GrpcServiceNameConflict {}
 
+/// Why a gear may not advertise a gRPC service name.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum GrpcServiceClaimError {
+    /// Another gear owns the name.
+    #[error(transparent)]
+    NameConflict(#[from] GrpcServiceNameConflict),
+    /// The name is a scoped service and the gear is not one of its publishers.
+    #[error(transparent)]
+    NotPublisher(#[from] ScopedServiceDenied),
+}
+
+impl GrpcServiceClaimError {
+    /// The typed directory error a registrar receives. Registrars match on it
+    /// to decide whether to retry, so do not wrap `self` with `?` instead.
+    #[must_use]
+    pub fn into_directory_error(self) -> anyhow::Error {
+        match self {
+            Self::NameConflict(conflict) => DirectoryServiceNameConflict::from(conflict).into(),
+            Self::NotPublisher(denied) => denied.into_directory_error().into(),
+        }
+    }
+}
+
 impl std::fmt::Debug for GearManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let gears: Vec<String> = self.inner.iter().map(|e| e.key().clone()).collect();
@@ -499,7 +555,33 @@ impl GearManager {
             sessions: parking_lot::Mutex::new(HashMap::new()),
             next_generation: std::sync::atomic::AtomicU64::new(1),
             service_owners: parking_lot::RwLock::new(HashMap::new()),
+            scoped_contracts: parking_lot::RwLock::new(Arc::default()),
         }
+    }
+
+    /// Install the policy for contracts published by several gears.
+    ///
+    /// A gRPC service it names loses first-registration ownership: every
+    /// configured publisher may advertise it at the same time, no other gear
+    /// may, and it can no longer be resolved by name alone. A pin from
+    /// [`set_grpc_service_owners`](Self::set_grpc_service_owners) ends the
+    /// sharing: only the pinned gear may register the service. When it registers
+    /// directly with this manager, it also waits until no other publisher still
+    /// holds the service. A replicated deployment must set the same pins on
+    /// every replica: each one refuses and hides other publishers, but the
+    /// pinned gear does not wait for their records to leave shared storage.
+    ///
+    /// Install it before the first registration. Records already stored are
+    /// not checked again.
+    pub fn set_scoped_contracts(&self, policy: Arc<ScopedContractPolicy>) {
+        let _gate = self.reg_lock.lock();
+        *self.scoped_contracts.write() = policy;
+    }
+
+    /// The installed policy for contracts published by several gears.
+    #[must_use]
+    pub fn scoped_contracts(&self) -> Arc<ScopedContractPolicy> {
+        Arc::clone(&self.scoped_contracts.read())
     }
 
     /// Set the lease policy, builder-style. Equivalent to
@@ -560,10 +642,31 @@ impl GearManager {
     /// owner.
     ///
     /// Runs before each group's registration, under `reg_lock`.
-    pub fn merge_authoritative_grpc_service_owners(&self, authoritative: HashMap<String, String>) {
+    ///
+    /// # Errors
+    /// Returns [`ScopedServiceDenied`] when a scoped service is compiled in by a
+    /// gear that is not one of its configured publishers. The pin and the policy
+    /// would then exclude every gear, so the configuration is unusable. No owner
+    /// is merged.
+    pub fn merge_authoritative_grpc_service_owners(
+        &self,
+        authoritative: HashMap<String, String>,
+    ) -> Result<(), ScopedServiceDenied> {
         let _gate = self.reg_lock.lock();
         let mut owners = self.service_owners.write();
+        let scoped = self.scoped_contracts();
+        for (service_name, gear) in &authoritative {
+            scoped.check_service(service_name, gear)?;
+        }
         for (service_name, gear) in authoritative {
+            if scoped.service_publishers(&service_name).len() > 1 {
+                tracing::warn!(
+                    service = %service_name,
+                    compiled_owner = %gear,
+                    "grpc-service-owners: a scoped service is compiled into this process, so only \
+                     that gear can publish it; its other configured publishers will be refused"
+                );
+            }
             if let Some(configured) = owners.get(&service_name)
                 && configured != &gear
             {
@@ -577,6 +680,7 @@ impl GearManager {
             }
             owners.insert(service_name, gear);
         }
+        Ok(())
     }
 
     /// Register or update a gear instance, enforcing single-gear ownership of
@@ -602,12 +706,13 @@ impl GearManager {
     /// [`ReportedState::Starting`].
     ///
     /// # Errors
-    /// Returns [`GrpcServiceNameConflict`] if an advertised gRPC service name is
-    /// owned by, or currently advertised by, another gear.
+    /// Returns [`GrpcServiceClaimError`] if an advertised gRPC service name is
+    /// owned by, or currently advertised by, another gear, or is a scoped
+    /// service that `instance`'s gear may not publish.
     pub fn register_instance(
         &self,
         instance: Arc<GearInstance>,
-    ) -> Result<(), GrpcServiceNameConflict> {
+    ) -> Result<(), GrpcServiceClaimError> {
         let _gate = self.reg_lock.lock();
         self.check_grpc_service_ownership(&instance)?;
         self.store_instance(instance, StoreMode::Merge);
@@ -618,7 +723,8 @@ impl GearManager {
     ///
     /// # Errors
     /// Returns a typed error for a malformed lease, expired registration,
-    /// conflicting registration, or conflicting gRPC service owner.
+    /// conflicting registration, conflicting gRPC service owner, or a scoped
+    /// claim or scoped gRPC service the gear may not publish.
     pub fn register_leased(
         &self,
         instance: Arc<GearInstance>,
@@ -636,6 +742,10 @@ impl GearManager {
         }
 
         let _gate = self.reg_lock.lock();
+        self.scoped_contracts
+            .read()
+            .check_claim(&instance.gear, &instance.labels)
+            .map_err(|error| error.into_directory_error(&instance.labels))?;
         let now = Instant::now();
         let live = self.live_record(&instance.gear, instance.instance_id, now);
         let ttl = self.lease_ttl();
@@ -686,7 +796,7 @@ impl GearManager {
             }
         };
         self.check_grpc_service_ownership_at(&instance, now)
-            .map_err(DirectoryServiceNameConflict::from)?;
+            .map_err(GrpcServiceClaimError::into_directory_error)?;
         let mut instance = Arc::unwrap_or_clone(instance);
         instance.lease = Some(lease);
         self.store_instance_at(Arc::new(instance), StoreMode::Merge, now);
@@ -770,21 +880,25 @@ impl GearManager {
         Ok(())
     }
 
-    /// Reject `instance` if it advertises a gRPC service name pinned to a
-    /// different gear by the configured ownership map. The conflict is
+    /// Reject `instance` if it advertises a gRPC service name that the
+    /// configuration reserves for other gears: one pinned to a different gear,
+    /// or a scoped service it is not a publisher of. Either refusal is
     /// permanent: waiting cannot clear it.
     ///
-    /// With a shared store, this checks the configured pins before the store
+    /// With a shared store, this checks the configuration before the store
     /// enforces first-registration claims across replicas.
     ///
     /// # Errors
-    /// Returns a non-recoverable [`GrpcServiceNameConflict`] for a pinned name.
-    pub fn check_pinned_grpc_service_ownership(
+    /// Returns a non-recoverable [`GrpcServiceNameConflict`] for a pinned name
+    /// and [`ScopedServiceDenied`] for a scoped one.
+    pub fn check_configured_grpc_service_ownership(
         &self,
         instance: &GearInstance,
-    ) -> Result<(), GrpcServiceNameConflict> {
+    ) -> Result<(), GrpcServiceClaimError> {
         let declared = self.service_owners.read();
+        let scoped = self.scoped_contracts.read();
         for service_name in instance.grpc_services.keys() {
+            scoped.check_service(service_name, &instance.gear)?;
             if let Some(owner) = declared.get(service_name)
                 && owner != &instance.gear
             {
@@ -792,7 +906,8 @@ impl GearManager {
                     service_name: service_name.clone(),
                     owner: owner.clone(),
                     recoverable: false,
-                });
+                }
+                .into());
             }
         }
         Ok(())
@@ -801,19 +916,21 @@ impl GearManager {
     /// Store a complete record from an external authority (e.g. a replicated
     /// backend) with an absolute lease deadline. Unlike
     /// [`register_instance`](Self::register_instance), absent fields clear the
-    /// stored ones and only pinned ownership is checked. Ordering against the
-    /// stored copy is the caller's job.
+    /// stored ones and only
+    /// [configured ownership](Self::check_configured_grpc_service_ownership) is
+    /// checked. Ordering against the stored copy is the caller's job.
     ///
     /// # Errors
-    /// Returns [`GrpcServiceNameConflict`] if the record advertises a gRPC
-    /// service name pinned to a different gear; the store is unchanged.
+    /// Returns [`GrpcServiceClaimError`] if the record advertises a gRPC service
+    /// name pinned to a different gear, or a scoped service its gear may not
+    /// publish; the store is unchanged.
     pub fn upsert_record(
         &self,
         instance: Arc<GearInstance>,
         lease_expires_at: std::time::SystemTime,
-    ) -> Result<(), GrpcServiceNameConflict> {
+    ) -> Result<(), GrpcServiceClaimError> {
         let _gate = self.reg_lock.lock();
-        self.check_pinned_grpc_service_ownership(&instance)?;
+        self.check_configured_grpc_service_ownership(&instance)?;
         self.store_instance(instance, StoreMode::Replace { lease_expires_at });
         Ok(())
     }
@@ -822,8 +939,10 @@ impl GearManager {
     /// neither in `records` nor kept by `retain(gear, instance_id)`, then
     /// store each record as by [`upsert_record`](Self::upsert_record).
     ///
-    /// Records violating pinned ownership are skipped and logged, and treated
-    /// as absent; their `(gear, instance_id)` keys are returned.
+    /// Records violating
+    /// [configured ownership](Self::check_configured_grpc_service_ownership) are
+    /// skipped and logged, and treated as absent; their `(gear, instance_id)`
+    /// keys are returned.
     pub fn replace_all(
         &self,
         records: Vec<(Arc<GearInstance>, std::time::SystemTime)>,
@@ -833,14 +952,14 @@ impl GearManager {
         let mut rejected = Vec::new();
         let mut accepted = Vec::with_capacity(records.len());
         for (instance, lease_expires_at) in records {
-            match self.check_pinned_grpc_service_ownership(&instance) {
+            match self.check_configured_grpc_service_ownership(&instance) {
                 Ok(()) => accepted.push((instance, lease_expires_at)),
-                Err(conflict) => {
+                Err(error) => {
                     tracing::warn!(
                         gear = %instance.gear,
                         instance_id = %instance.instance_id,
-                        %conflict,
-                        "skipping record that violates pinned gRPC service ownership"
+                        %error,
+                        "skipping record that violates the configured gRPC service ownership"
                     );
                     rejected.push((instance.gear.clone(), instance.instance_id));
                 }
@@ -994,12 +1113,18 @@ impl GearManager {
     /// name held by the *same* gear is always fine (re-register / additional
     /// instance).
     ///
+    /// An undeclared scoped service (see
+    /// [`set_scoped_contracts`](Self::set_scoped_contracts)) is the exception:
+    /// its configured publishers do not conflict with each other. A holder that
+    /// is not a publisher still conflicts. A declared scoped service has one
+    /// owner like any other name, so its owner waits for the other publishers.
+    ///
     /// Must be called with `reg_lock` held so the check stays atomic with the
     /// caller's subsequent insert.
     fn check_grpc_service_ownership(
         &self,
         instance: &GearInstance,
-    ) -> Result<(), GrpcServiceNameConflict> {
+    ) -> Result<(), GrpcServiceClaimError> {
         self.check_grpc_service_ownership_at(instance, Instant::now())
     }
 
@@ -1007,11 +1132,13 @@ impl GearManager {
         &self,
         instance: &GearInstance,
         now: Instant,
-    ) -> Result<(), GrpcServiceNameConflict> {
-        self.check_pinned_grpc_service_ownership(instance)?;
+    ) -> Result<(), GrpcServiceClaimError> {
+        self.check_configured_grpc_service_ownership(instance)?;
         if instance.grpc_services.is_empty() {
             return Ok(());
         }
+        let scoped = self.scoped_contracts();
+        let declared = self.service_owners.read();
         for entry in &self.inner {
             if entry.key() == &instance.gear {
                 continue; // same gear: re-register / additional instance is fine
@@ -1020,18 +1147,19 @@ impl GearManager {
                 if existing.observed_state_at(now).is_none() {
                     continue; // dead record: releases its gRPC names
                 }
-                if let Some(name) = instance
-                    .grpc_services
-                    .keys()
-                    .find(|name| existing.grpc_services.contains_key(*name))
-                {
+                if let Some(name) = instance.grpc_services.keys().find(|name| {
+                    let shared =
+                        !declared.contains_key(*name) && scoped.allows_service(name, entry.key());
+                    existing.grpc_services.contains_key(*name) && !shared
+                }) {
                     // Tier 2: a *different* gear currently advertises the name —
                     // recoverable, it clears when that holder deregisters/expires.
                     return Err(GrpcServiceNameConflict {
                         service_name: name.clone(),
                         owner: entry.key().clone(),
                         recoverable: true,
-                    });
+                    }
+                    .into());
                 }
             }
         }
@@ -1147,67 +1275,135 @@ impl GearManager {
             .is_none_or(|check| check())
     }
 
+    /// [`directory_clock_is_usable`](Self::directory_clock_is_usable) for a
+    /// lookup that reports the condition instead of an empty result.
+    pub(crate) fn require_usable_directory_clock(&self) -> Result<(), DirectoryUnavailable> {
+        if self.directory_clock_is_usable() {
+            return Ok(());
+        }
+        Err(DirectoryUnavailable::new(
+            "the directory clock is not trusted, so leases cannot be evaluated",
+        ))
+    }
+
     /// Revalidate the clock after sampling endpoint validity. Bound the
     /// result by samples on both sides of the trust check.
     #[must_use]
     pub fn confirmed_route_cutoff(&self, instance: &GearInstance) -> Option<Instant> {
+        self.checked_route_cutoff(instance).ok().flatten()
+    }
+
+    /// [`confirmed_route_cutoff`](Self::confirmed_route_cutoff) that keeps an
+    /// untrusted clock distinct from a lapsed lease (`Ok(None)`).
+    fn checked_route_cutoff(
+        &self,
+        instance: &GearInstance,
+    ) -> Result<Option<Instant>, DirectoryUnavailable> {
         let before = instance.route_cutoff();
-        if !self.directory_clock_is_usable() {
-            return None;
-        }
+        self.require_usable_directory_clock()?;
         let cutoff = before.min(instance.route_cutoff());
-        (Instant::now() < cutoff).then_some(cutoff)
+        Ok((Instant::now() < cutoff).then_some(cutoff))
     }
 
     /// Resolve a gRPC service to a serving endpoint at an address that is not
-    /// in `excluded`, with its confirmed lease cutoff. Selects as
-    /// [`pick_service_excluding`](Self::pick_service_excluding) does.
-    #[must_use]
+    /// in `excluded`, with its confirmed lease cutoff.
+    ///
+    /// Never falls back to a non-serving instance, and rotates separately from
+    /// ordinary lookups. `Ok(None)` means that no serving instance offers the
+    /// service at another address. A scoped service is also `Ok(None)`, as in
+    /// [`pick_service_round_robin`](Self::pick_service_round_robin).
+    ///
+    /// # Errors
+    /// [`DirectoryUnavailable`] when the lookup could not be evaluated: the
+    /// directory clock is not trusted, or the alternatives kept changing. An
+    /// alternative may exist.
     pub fn resolve_service_excluding(
         &self,
         service_name: &str,
         excluded: &EndpointExclusions,
-    ) -> Option<(Endpoint, Instant)> {
-        self.first_confirmed_alternative(Some(service_name), || {
-            self.pick_service_excluding(service_name, excluded)
-                .map(|(_, instance, endpoint)| (instance, endpoint))
-        })
+    ) -> Result<Option<(Endpoint, Instant)>, DirectoryUnavailable> {
+        let target = FilteredTarget::Grpc(service_name);
+        self.first_confirmed_alternative(target, || self.pick_alternative(target, excluded))
     }
 
     /// Resolve a gear to a serving REST endpoint at an address that is not in
-    /// `excluded`, with its confirmed lease cutoff. Selects as
-    /// [`pick_rest_route_excluding`](Self::pick_rest_route_excluding) does.
-    #[must_use]
+    /// `excluded`, with its confirmed lease cutoff.
+    ///
+    /// Never falls back to a non-serving instance, and rotates separately from
+    /// ordinary lookups. `Ok(None)` means that no serving instance of the gear
+    /// has a REST endpoint at another address.
+    ///
+    /// # Errors
+    /// [`DirectoryUnavailable`] under the same conditions as
+    /// [`resolve_service_excluding`](Self::resolve_service_excluding).
     pub fn resolve_rest_route_excluding(
         &self,
         gear: &str,
         excluded: &EndpointExclusions,
-    ) -> Option<(Endpoint, Instant)> {
-        self.first_confirmed_alternative(None, || self.pick_rest_route_excluding(gear, excluded))
+    ) -> Result<Option<(Endpoint, Instant)>, DirectoryUnavailable> {
+        let target = FilteredTarget::Rest(gear);
+        self.first_confirmed_alternative(target, || self.pick_alternative(target, excluded))
     }
 
-    /// Return the first pick whose cutoff can be confirmed.
+    /// Select a serving endpoint of `target` that is not in `excluded`. The
+    /// caller checks the directory clock and confirms the pick.
+    fn pick_alternative(
+        &self,
+        target: FilteredTarget<'_>,
+        excluded: &EndpointExclusions,
+    ) -> Option<(Arc<GearInstance>, Endpoint)> {
+        match target {
+            FilteredTarget::Rest(gear) => self.select_rest_route(gear, Some(excluded)),
+            FilteredTarget::Grpc(service_name) => self
+                .select_service(service_name, Some(excluded))
+                .map(|(_, instance, endpoint)| (instance, endpoint)),
+        }
+    }
+
+    /// Return the first pick whose cutoff can be confirmed, or `Ok(None)` when
+    /// nothing is left to pick.
     ///
     /// The pick holds no guard, so its instance can drain, leave or move before
     /// the confirmation. Another instance may still serve, so select again from
     /// the current records rather than report that there is no alternative.
     fn first_confirmed_alternative(
         &self,
-        service_name: Option<&str>,
+        target: FilteredTarget<'_>,
         mut pick: impl FnMut() -> Option<(Arc<GearInstance>, Endpoint)>,
-    ) -> Option<(Endpoint, Instant)> {
+    ) -> Result<Option<(Endpoint, Instant)>, DirectoryUnavailable> {
+        // The clock state is not specific to this lookup and can last, so it
+        // does not deserve a warning for every one.
+        let log_clock = |error: &DirectoryUnavailable| {
+            tracing::debug!(%target, %error, "filtered directory lookup could not be evaluated");
+        };
         for _ in 0..MAX_ALTERNATIVE_PICKS {
-            let (instance, endpoint) = pick()?;
-            if let Some(cutoff) = self.confirmed_alternative_cutoff(&instance, service_name) {
-                return Some((endpoint, cutoff));
+            self.require_usable_directory_clock()
+                .inspect_err(log_clock)?;
+            let Some((instance, endpoint)) = pick() else {
+                // Leases read from an untrusted clock also leave nothing to pick.
+                self.require_usable_directory_clock()
+                    .inspect_err(log_clock)?;
+                return Ok(None);
+            };
+            if let Some(cutoff) = self
+                .confirmed_alternative_cutoff(target, &instance, &endpoint)
+                .inspect_err(log_clock)?
+            {
+                return Ok(Some((endpoint, cutoff)));
             }
         }
-        None
+        tracing::warn!(
+            %target,
+            picks = MAX_ALTERNATIVE_PICKS,
+            "filtered directory lookup gave up: every picked alternative changed before confirmation"
+        );
+        Err(DirectoryUnavailable::new(format!(
+            "the alternatives for {target} changed during each of {MAX_ALTERNATIVE_PICKS} picks"
+        )))
     }
 
-    /// Confirm the cutoff of a filtered pick, or `None` if the stored record no
-    /// longer serves the picked endpoint: that of gRPC service `service_name`,
-    /// or the REST endpoint when `None`.
+    /// Confirm the cutoff of a filtered pick, or `Ok(None)` if the stored
+    /// record no longer serves the picked `endpoint` for `target`.
     ///
     /// A merge that moves an endpoint shares its lease state with the record it
     /// supersedes, so a pick made before it would otherwise read the renewed
@@ -1216,21 +1412,22 @@ impl GearManager {
     /// endpoint, state and cutoff from one registration.
     fn confirmed_alternative_cutoff(
         &self,
+        target: FilteredTarget<'_>,
         picked: &GearInstance,
-        service_name: Option<&str>,
-    ) -> Option<Instant> {
-        let records = self.inner.get(&picked.gear)?;
-        let current = records
-            .iter()
-            .find(|inst| inst.instance_id == picked.instance_id)?;
-        let unchanged = match service_name {
-            Some(name) => current.grpc_services.get(name) == picked.grpc_services.get(name),
-            None => current.rest_endpoint == picked.rest_endpoint,
+        endpoint: &Endpoint,
+    ) -> Result<Option<Instant>, DirectoryUnavailable> {
+        let Some(records) = self.inner.get(&picked.gear) else {
+            return Ok(None);
         };
-        if !unchanged || !Self::is_serving_at(current, Instant::now()) {
-            return None;
+        let current = records.iter().find(|inst| {
+            inst.instance_id == picked.instance_id
+                && target.endpoint_of(inst) == Some(endpoint)
+                && Self::is_serving_at(inst, Instant::now())
+        });
+        match current {
+            Some(current) => self.checked_route_cutoff(current),
+            None => Ok(None),
         }
-        self.confirmed_route_cutoff(current)
     }
 
     fn is_serving_at(instance: &GearInstance, now: Instant) -> bool {
@@ -1280,6 +1477,40 @@ impl GearManager {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// Copy the currently-observable instances whose labels match `selector`,
+    /// across all gears.
+    ///
+    /// A merge shares its lease state with the record it supersedes, so a
+    /// record from [`all_instances`](Self::all_instances) can show old labels
+    /// with a renewed lease. Each copy here has its own lease state. Writers
+    /// replace a record and renew its lease under one write guard on the gear's
+    /// entry, and the copy is taken under the read guard, so its labels,
+    /// endpoints, state and cutoff belong together. No guard is held on return.
+    ///
+    /// # Errors
+    /// Returns [`DirectoryUnavailable`] while the clock is not usable: which
+    /// records are live is then unknown, which differs from none matching.
+    pub(crate) fn snapshot_matching(
+        &self,
+        selector: &LabelSelector,
+    ) -> Result<Vec<GearInstance>, DirectoryUnavailable> {
+        self.require_usable_directory_clock()?;
+        let now = Instant::now();
+        let mut matching = Vec::new();
+        for entry in &self.inner {
+            for instance in entry.value() {
+                if selector.matches(&instance.labels) {
+                    let state = instance.inner.read().clone();
+                    matching.push(instance.with_runtime(Arc::new(parking_lot::RwLock::new(state))));
+                }
+            }
+        }
+        matching.retain(|instance| instance.observed_state_at(now).is_some());
+        // A clock step since the first check can make live leases look lapsed.
+        self.require_usable_directory_clock()?;
+        Ok(matching)
     }
 
     /// Remove records whose lease expired more than `grace` ago, returning the
@@ -1394,10 +1625,21 @@ impl GearManager {
             return Self::prefer_serving(candidates, context);
         }
         let now = Instant::now();
-        candidates
+        let total = candidates.len();
+        let serving: Vec<_> = candidates
             .into_iter()
             .filter(|inst| Self::is_serving_at(inst, now))
-            .collect()
+            .collect();
+        let dropped = total - serving.len();
+        if dropped > 0 {
+            tracing::debug!(
+                context,
+                dropped,
+                serving = serving.len(),
+                "filtered lookup left out non-serving instances"
+            );
+        }
+        serving
     }
 
     fn allowed(endpoint: &Endpoint, excluded: Option<&EndpointExclusions>) -> bool {
@@ -1428,31 +1670,29 @@ impl GearManager {
 
     /// Pick a service endpoint using round-robin, returning (gear, instance, endpoint).
     /// Prefers healthy/ready instances and automatically rotates among them.
+    ///
+    /// Returns `None` for a scoped service: its name does not identify which
+    /// provider the caller needs.
     #[must_use]
     pub fn pick_service_round_robin(
         &self,
         service_name: &str,
     ) -> Option<(String, Arc<GearInstance>, Endpoint)> {
+        if !self.directory_clock_is_usable() {
+            return None;
+        }
         self.select_service(service_name, None)
     }
 
-    /// Pick a serving endpoint of a gRPC service at an address that is not in
-    /// `excluded`. Never falls back to a non-serving instance.
-    #[must_use]
-    pub fn pick_service_excluding(
-        &self,
-        service_name: &str,
-        excluded: &EndpointExclusions,
-    ) -> Option<(String, Arc<GearInstance>, Endpoint)> {
-        self.select_service(service_name, Some(excluded))
-    }
-
+    /// Every lookup by gRPC service name alone selects here, so refusing a
+    /// scoped service covers both ordinary and filtered lookups. The caller
+    /// checks the directory clock.
     fn select_service(
         &self,
         service_name: &str,
         excluded: Option<&EndpointExclusions>,
     ) -> Option<(String, Arc<GearInstance>, Endpoint)> {
-        if !self.directory_clock_is_usable() {
+        if self.scoped_contracts.read().is_scoped_service(service_name) {
             return None;
         }
         // Collect the `Arc` of every instance that provides this service, then
@@ -1501,6 +1741,22 @@ impl GearManager {
         Some((gear, inst, endpoint))
     }
 
+    /// Take the next index below `len`, which must not be zero.
+    ///
+    /// Filtered lookups with different exclusions share a counter. A lookup
+    /// with a single candidate leaves it alone, and the stored value is not
+    /// reduced by `len`, so neither resets the rotation of the others. Each
+    /// lookup still advances it for all, so the rotation is even only among
+    /// lookups with the same number of candidates.
+    fn advance(counter: &mut usize, len: usize) -> usize {
+        if len == 1 {
+            return 0;
+        }
+        let idx = *counter % len;
+        *counter = counter.wrapping_add(1);
+        idx
+    }
+
     /// Advance the filtered rotation of `service_name` over `candidates`, which
     /// must not be empty.
     ///
@@ -1524,9 +1780,7 @@ impl GearManager {
             .rr_counters
             .entry(format!("grpc-excluding:{service_name}"))
             .or_insert(0);
-        let idx = *counter % candidates.len();
-        *counter = (idx + 1) % candidates.len();
-        idx
+        Self::advance(&mut counter, candidates.len())
     }
 
     /// Resolve a REST endpoint for a gear using round-robin over instances that
@@ -1540,28 +1794,19 @@ impl GearManager {
     /// Resolve REST routing together with the selected record's lease cutoff.
     #[must_use]
     pub fn pick_rest_route_round_robin(&self, gear: &str) -> Option<(Arc<GearInstance>, Endpoint)> {
+        if !self.directory_clock_is_usable() {
+            return None;
+        }
         self.select_rest_route(gear, None)
     }
 
-    /// Pick a serving REST route of a gear at an address that is not in
-    /// `excluded`. Never falls back to a non-serving instance.
-    #[must_use]
-    pub fn pick_rest_route_excluding(
-        &self,
-        gear: &str,
-        excluded: &EndpointExclusions,
-    ) -> Option<(Arc<GearInstance>, Endpoint)> {
-        self.select_rest_route(gear, Some(excluded))
-    }
-
+    /// Select a REST route for an ordinary or filtered lookup. The caller
+    /// checks the directory clock.
     fn select_rest_route(
         &self,
         gear: &str,
         excluded: Option<&EndpointExclusions>,
     ) -> Option<(Arc<GearInstance>, Endpoint)> {
-        if !self.directory_clock_is_usable() {
-            return None;
-        }
         let instances_entry = self.inner.get(gear)?;
         let instances = instances_entry.value();
 
@@ -1592,8 +1837,7 @@ impl GearManager {
             format!("rest:{gear}")
         };
         let mut counter = self.rr_counters.entry(rr_key).or_insert(0);
-        let idx = *counter % len;
-        *counter = (*counter + 1) % len;
+        let idx = Self::advance(&mut counter, len);
 
         let inst = candidates.get(idx)?;
         Some((Arc::clone(inst), inst.rest_endpoint.clone()?))
@@ -1679,6 +1923,36 @@ mod tests {
         assert!(record.route_cutoff() <= Instant::now());
     }
 
+    /// The clock steps while the snapshot is taken, so live leases look lapsed.
+    #[test]
+    fn a_snapshot_overtaken_by_a_clock_step_is_not_an_empty_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let manager = GearManager::new();
+        let labels = LabelSelector::new().with("shard", "7");
+        let lapsed = SystemTime::now()
+            .checked_sub(Duration::from_mins(5))
+            .unwrap();
+        manager
+            .upsert_record(
+                Arc::new(
+                    GearInstance::new("worker", Uuid::new_v4())
+                        .with_labels([("shard".to_owned(), "7".to_owned())].into()),
+                ),
+                lapsed,
+            )
+            .unwrap();
+        assert!(manager.snapshot_matching(&labels).unwrap().is_empty());
+
+        let checks = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&checks);
+        manager
+            .set_directory_clock_check(Arc::new(move || seen.fetch_add(1, Ordering::SeqCst) == 0));
+        let error = manager.snapshot_matching(&labels).unwrap_err();
+        assert!(error.message.contains("clock"), "{error}");
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn test_register_and_retrieve_instances() {
         let dir = GearManager::new();
@@ -1696,6 +1970,18 @@ mod tests {
         assert_eq!(instances[0].instance_id, instance_id);
         assert_eq!(instances[0].gear, "test_gear");
         assert_eq!(instances[0].version, Some("1.0.0".to_owned()));
+    }
+
+    impl GrpcServiceClaimError {
+        #[track_caller]
+        fn conflict(self) -> GrpcServiceNameConflict {
+            match self {
+                Self::NameConflict(conflict) => conflict,
+                other @ Self::NotPublisher(_) => {
+                    panic!("expected an ownership conflict, got {other:?}")
+                }
+            }
+        }
     }
 
     /// Seed the registry in a test. The fixture is assumed to advertise no
@@ -2679,7 +2965,8 @@ mod tests {
                     Endpoint::http("127.0.0.1", 9001),
                 ),
             ))
-            .unwrap_err();
+            .unwrap_err()
+            .conflict();
         assert_eq!(conflict.owner, "authz-resolver");
     }
 
@@ -2748,7 +3035,8 @@ mod tests {
                 GearInstance::new("successor", Uuid::new_v4())
                     .with_grpc_service(service, Endpoint::http("127.0.0.1", 9001)),
             ))
-            .unwrap_err();
+            .unwrap_err()
+            .conflict();
         assert_eq!(
             conflict.owner, "authz-resolver",
             "a quarantined-but-observable owner still holds the name"
@@ -2841,7 +3129,8 @@ mod tests {
                 GearInstance::new("evil", Uuid::new_v4())
                     .with_grpc_service(service, Endpoint::http("127.0.0.1", 9001)),
             ))
-            .unwrap_err();
+            .unwrap_err()
+            .conflict();
         assert_eq!(conflict.service_name, service);
         assert_eq!(conflict.owner, "authz-resolver");
         assert!(mgr.instances_of("evil").is_empty());
@@ -2869,7 +3158,8 @@ mod tests {
                 GearInstance::new("evil", Uuid::new_v4())
                     .with_grpc_service(service, Endpoint::http("127.0.0.1", 9001)),
             ))
-            .unwrap_err();
+            .unwrap_err()
+            .conflict();
         assert_eq!(conflict.service_name, service);
         assert_eq!(conflict.owner, "authz");
         assert!(
@@ -2916,7 +3206,8 @@ mod tests {
                 GearInstance::new("authz", Uuid::new_v4())
                     .with_grpc_service(service, Endpoint::http("127.0.0.1", 9001)),
             ))
-            .unwrap_err();
+            .unwrap_err()
+            .conflict();
         assert_eq!(conflict.service_name, service);
         assert_eq!(
             conflict.owner, "first",
@@ -2959,7 +3250,8 @@ mod tests {
         mgr.merge_authoritative_grpc_service_owners(HashMap::from([(
             "cf.authz.v1.AuthzService".to_owned(),
             "authz-resolver".to_owned(),
-        )]));
+        )]))
+        .unwrap();
 
         // Compiled-in provider wins the conflict; the remote-only entry stays.
         let conflict = mgr
@@ -2969,7 +3261,8 @@ mod tests {
                     Endpoint::http("127.0.0.1", 9000),
                 ),
             ))
-            .unwrap_err();
+            .unwrap_err()
+            .conflict();
         assert_eq!(conflict.owner, "authz-resolver");
         assert!(
             !conflict.recoverable,
@@ -2990,7 +3283,8 @@ mod tests {
                 GearInstance::new("squatter", Uuid::new_v4())
                     .with_grpc_service("remote.only.Service", Endpoint::http("127.0.0.1", 9002)),
             ))
-            .unwrap_err();
+            .unwrap_err()
+            .conflict();
         assert_eq!(remote_conflict.owner, "remote-gear");
     }
 
@@ -3015,7 +3309,8 @@ mod tests {
                 GearInstance::new("worker-b", Uuid::new_v4())
                     .with_grpc_service(service, Endpoint::http("127.0.0.1", 9001)),
             ))
-            .unwrap_err();
+            .unwrap_err()
+            .conflict();
         assert_eq!(conflict.owner, "worker-a");
         assert!(
             conflict.recoverable,
@@ -3059,7 +3354,7 @@ mod tests {
             })
             .collect();
 
-        let results: Vec<(String, Result<(), GrpcServiceNameConflict>)> = handles
+        let results: Vec<(String, Result<(), GrpcServiceClaimError>)> = handles
             .into_iter()
             .map(|h| h.join().expect("registration thread must not panic"))
             .collect();
@@ -3086,8 +3381,9 @@ mod tests {
                 continue;
             }
             let conflict = result
-                .as_ref()
-                .expect_err("a losing registration must be rejected, not silently dropped");
+                .clone()
+                .expect_err("a losing registration must be rejected, not silently dropped")
+                .conflict();
             assert_eq!(conflict.service_name, service);
             assert_eq!(
                 conflict.owner.as_str(),
@@ -3102,5 +3398,294 @@ mod tests {
             Some(winner),
             "the contested name must resolve to the one gear that won"
         );
+    }
+
+    const SCOPED_SERVICE: &str = "billing.v1.Rates";
+
+    fn scoped_manager() -> GearManager {
+        let manager = GearManager::new();
+        let publishers = ["ecb", "bank"]
+            .map(|gear| (gear.to_owned(), vec![format!("gts:{gear}")]))
+            .into();
+        manager.set_scoped_contracts(Arc::new(
+            ScopedContractPolicy::default()
+                .with_contract("billing.Rates.v1", Some(SCOPED_SERVICE), &publishers)
+                .unwrap(),
+        ));
+        manager
+    }
+
+    fn scoped_provider(gear: &str) -> Arc<GearInstance> {
+        Arc::new(
+            GearInstance::new(gear, Uuid::now_v7())
+                .with_grpc_service(SCOPED_SERVICE, Endpoint::http(gear, 9000)),
+        )
+    }
+
+    fn scoped_labels(scope: &str) -> BTreeMap<String, String> {
+        cf_system_sdks::directory::ScopedContract::new("billing.Rates.v1", scope)
+            .unwrap()
+            .labels()
+    }
+
+    #[test]
+    fn scoped_service_is_shared_by_its_publishers_only() {
+        let manager = scoped_manager();
+        seed(&manager, scoped_provider("ecb"));
+        seed(&manager, scoped_provider("bank"));
+
+        let denied = manager
+            .scoped_contracts()
+            .check_service(SCOPED_SERVICE, "intruder")
+            .unwrap_err();
+        assert_eq!(denied.publishers, ["bank", "ecb"]);
+        let refused = GrpcServiceClaimError::NotPublisher(denied);
+        assert_eq!(
+            manager.register_instance(scoped_provider("intruder")),
+            Err(refused.clone())
+        );
+        assert_eq!(
+            manager.upsert_record(scoped_provider("intruder"), lease_in(60)),
+            Err(refused)
+        );
+        let rejected = manager
+            .replace_all(vec![(scoped_provider("intruder"), lease_in(60))], |_, _| {
+                true
+            });
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(manager.all_instances().len(), 2);
+
+        // Neither provider can be picked by the shared name.
+        assert!(manager.pick_service_round_robin(SCOPED_SERVICE).is_none());
+    }
+
+    /// The mistake `scoped_contract_policy` refuses in the configuration of
+    /// service-discovery, made by the binary instead.
+    #[test]
+    fn a_compiled_in_owner_outside_the_publishers_is_refused_and_merges_nothing() {
+        let manager = scoped_manager();
+        let owners = |gear: &str| {
+            HashMap::from([
+                (SCOPED_SERVICE.to_owned(), gear.to_owned()),
+                ("ordinary.Svc".to_owned(), "other".to_owned()),
+            ])
+        };
+        let denied = manager
+            .merge_authoritative_grpc_service_owners(owners("other"))
+            .unwrap_err();
+        assert_eq!(denied.service_name, SCOPED_SERVICE);
+        assert_eq!(denied.gear, "other");
+        assert_eq!(denied.publishers, ["bank", "ecb"]);
+        assert!(manager.service_owners.read().is_empty());
+
+        manager
+            .merge_authoritative_grpc_service_owners(owners("ecb"))
+            .unwrap();
+        assert_eq!(*manager.service_owners.read(), owners("ecb"));
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_skipped_scoped_record_is_logged_with_its_reason() {
+        let manager = scoped_manager();
+        manager.replace_all(vec![(scoped_provider("intruder"), lease_in(60))], |_, _| {
+            true
+        });
+        assert!(logs_contain(
+            "violates the configured gRPC service ownership"
+        ));
+        assert!(logs_contain("not a configured publisher"));
+        assert!(!logs_contain("already owned"));
+    }
+
+    #[test]
+    fn sharing_one_service_keeps_other_names_exclusive_and_pins_in_force() {
+        let manager = scoped_manager();
+        let with_ordinary = |gear: &str| {
+            Arc::new(
+                Arc::unwrap_or_clone(scoped_provider(gear))
+                    .with_grpc_service("ordinary.Svc", Endpoint::http(gear, 9001)),
+            )
+        };
+        seed(&manager, with_ordinary("ecb"));
+        let conflict = manager
+            .register_instance(with_ordinary("bank"))
+            .unwrap_err()
+            .conflict();
+        assert_eq!(conflict.service_name, "ordinary.Svc");
+        assert!(conflict.recoverable);
+
+        manager.set_grpc_service_owners(HashMap::from([(
+            SCOPED_SERVICE.to_owned(),
+            "ecb".to_owned(),
+        )]));
+        let pinned = manager
+            .register_instance(scoped_provider("bank"))
+            .unwrap_err()
+            .conflict();
+        assert_eq!((pinned.owner.as_str(), pinned.recoverable), ("ecb", false));
+    }
+
+    #[test]
+    fn a_pin_ends_sharing_once_the_other_publishers_leave() {
+        type Leave = fn(&GearManager, &GearInstance);
+        let deregister: Leave = |manager, held| manager.deregister("bank", held.instance_id);
+        let expire: Leave =
+            |_, held| expire_lease(held, Duration::from_secs(61), Duration::from_secs(30));
+
+        for leave in [deregister, expire] {
+            let manager = scoped_manager();
+            seed(&manager, scoped_provider("bank"));
+            let held = manager.instances_of("bank").remove(0);
+            manager.set_grpc_service_owners(HashMap::from([(
+                SCOPED_SERVICE.to_owned(),
+                "ecb".to_owned(),
+            )]));
+
+            let blocked = manager
+                .register_instance(scoped_provider("ecb"))
+                .unwrap_err()
+                .conflict();
+            assert_eq!(
+                (blocked.owner.as_str(), blocked.recoverable),
+                ("bank", true)
+            );
+            assert!(manager.instances_of("ecb").is_empty());
+            let refused = manager
+                .register_instance(scoped_provider("bank"))
+                .unwrap_err()
+                .conflict();
+            assert_eq!(
+                (refused.owner.as_str(), refused.recoverable),
+                ("ecb", false)
+            );
+
+            leave(&manager, &held);
+            seed(&manager, scoped_provider("ecb"));
+            seed(&manager, scoped_provider("ecb"));
+            assert_eq!(manager.instances_of("ecb").len(), 2);
+        }
+    }
+
+    /// Shared storage does not know the pins, so a live record of the former
+    /// publisher can remain there. The next snapshot removes it from the read
+    /// model of a pinned replica.
+    #[test]
+    fn a_pinned_replica_drops_the_other_publishers_of_a_scoped_service() {
+        let manager = scoped_manager();
+        let (ecb, bank) = (scoped_provider("ecb"), scoped_provider("bank"));
+        let stored = || {
+            [&ecb, &bank]
+                .map(|instance| (Arc::clone(instance), lease_in(60)))
+                .to_vec()
+        };
+        assert!(manager.replace_all(stored(), |_, _| false).is_empty());
+        assert_eq!(manager.all_instances().len(), 2);
+
+        manager.set_grpc_service_owners(HashMap::from([(
+            SCOPED_SERVICE.to_owned(),
+            "ecb".to_owned(),
+        )]));
+        assert!(
+            manager
+                .upsert_record(Arc::clone(&bank), lease_in(60))
+                .is_err()
+        );
+        let rejected = manager.replace_all(stored(), |_, _| false);
+        assert_eq!(rejected, [("bank".to_owned(), bank.instance_id)]);
+        assert!(manager.instances_of("bank").is_empty());
+        assert_eq!(manager.instances_of("ecb").len(), 1);
+    }
+
+    #[test]
+    fn an_unauthorized_holder_blocks_a_newly_scoped_service_until_it_leaves() {
+        let manager = GearManager::new();
+        let holder = scoped_provider("former-owner");
+        let holder_id = holder.instance_id;
+        seed(&manager, holder);
+        manager.set_scoped_contracts(scoped_manager().scoped_contracts());
+
+        let conflict = manager
+            .register_instance(scoped_provider("ecb"))
+            .unwrap_err()
+            .conflict();
+        assert!(conflict.recoverable);
+        assert_eq!(conflict.owner, "former-owner");
+        manager.deregister("former-owner", holder_id);
+        seed(&manager, scoped_provider("ecb"));
+    }
+
+    #[test]
+    fn concurrent_publishers_all_acquire_the_scoped_service() {
+        let manager = Arc::new(scoped_manager());
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for racer in 0..8 {
+                let (manager, barrier) = (&manager, &barrier);
+                scope.spawn(move || {
+                    let gear = if racer % 2 == 0 { "ecb" } else { "bank" };
+                    barrier.wait();
+                    manager.register_instance(scoped_provider(gear)).unwrap();
+                });
+            }
+        });
+        assert_eq!(manager.instances_of("ecb").len(), 4);
+        assert_eq!(manager.instances_of("bank").len(), 4);
+    }
+
+    #[test]
+    fn leased_registration_authorizes_the_claim_and_merges_both_halves() {
+        use crate::directory::DirectoryPermissionDenied;
+
+        for services_first in [true, false] {
+            let manager = scoped_manager();
+            let services = scoped_provider("ecb");
+            let id = services.instance_id;
+            let host = |scope: &str| {
+                Arc::new(
+                    GearInstance::new("ecb", id)
+                        .with_rest_endpoint(Endpoint::http("ecb", 8080))
+                        .with_labels(scoped_labels(scope)),
+                )
+            };
+            // Another publisher's scope is refused before anything is stored.
+            let session = Uuid::now_v7();
+            let denied = manager
+                .register_leased(host("gts:bank"), session, None)
+                .unwrap_err();
+            assert!(denied.is::<DirectoryPermissionDenied>());
+            // So is the shared service itself for a gear that is not listed.
+            let denied = manager
+                .register_leased(scoped_provider("intruder"), Uuid::now_v7(), None)
+                .unwrap_err();
+            let denied = denied.downcast_ref::<DirectoryPermissionDenied>().unwrap();
+            assert!(denied.message.contains("bank, ecb"), "{denied}");
+            assert!(manager.all_instances().is_empty());
+
+            let halves = if services_first {
+                [services, host("gts:ecb")]
+            } else {
+                [host("gts:ecb"), services]
+            };
+            let [first, second] = halves;
+            let lease = manager.register_leased(first, session, None).unwrap().lease;
+            manager
+                .register_leased(second, session, Some(lease))
+                .unwrap();
+            // An update cannot switch the instance to a foreign scope.
+            assert!(
+                manager
+                    .register_leased(host("gts:bank"), session, Some(lease))
+                    .is_err()
+            );
+            manager
+                .heartbeat_leased("ecb", id, lease, Some(ReportedState::Serving))
+                .unwrap();
+
+            let stored = &manager.instances_of("ecb")[0];
+            assert_eq!(stored.labels, scoped_labels("gts:ecb"));
+            assert!(stored.rest_endpoint.is_some());
+            assert!(stored.grpc_services.contains_key(SCOPED_SERVICE));
+        }
     }
 }

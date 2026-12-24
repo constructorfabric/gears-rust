@@ -13,7 +13,7 @@ use crate::{
         resolve::{self, ItemResolution, Pin, ResolveContext},
     },
     infra::{
-        reference_registry, reference_ticker, reference_work,
+        product_reads::Products,
         storage::{
             RepoError,
             entity::{plan_revision, price, price_book, price_book_entry},
@@ -186,10 +186,31 @@ pub async fn read_stored_at(
     today: Date,
 ) -> Result<ReadSnapshot, DoorError> {
     // @cpt-begin:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-2
-    let children = AccessScope::for_tenant(tenant);
     let revision = plan_revision_repo::find(tx, scope, tenant, id)
         .await?
         .ok_or_else(|| plan_missing("plan_revision"))?;
+    read_revision_at(tx, tenant, revision, item, date, today, &mut None).await
+}
+
+/// Cached only inside a single tenant's read transaction, including its retry boundary.
+pub type DimensionRows = Vec<crate::infra::storage::entity::dimension_key::Model>;
+
+/// Continue from the revision already read under the caller's scope. Assessment
+/// can treat an absent revision as a verdict without querying it a second time.
+pub(super) async fn read_revision_at(
+    tx: &impl DBRunner,
+    tenant: Uuid,
+    revision: plan_revision::Model,
+    item: Option<Uuid>,
+    date: Date,
+    today: Date,
+    dimensions_cache: &mut Option<DimensionRows>,
+) -> Result<ReadSnapshot, DoorError> {
+    if revision.tenant_id != tenant {
+        return Err(plan_missing("plan_revision").into());
+    }
+    let id = revision.id;
+    let children = AccessScope::for_tenant(tenant);
     let plan = plan_repo::find(tx, &children, tenant, revision.plan_id)
         .await?
         .ok_or_else(|| corrupt(format!("revision {id} has no plan")))?;
@@ -220,8 +241,11 @@ pub async fn read_stored_at(
         .await?
         .ok_or_else(|| corrupt(format!("revision {id} has no book")))?;
     let mut registry = BTreeMap::new();
-    let dimension_rows = dimension_repo::list(tx, &children, tenant).await?;
-    for d in &dimension_rows {
+    let dimension_rows = match dimensions_cache {
+        Some(rows) => rows,
+        None => dimensions_cache.insert(dimension_repo::list(tx, &children, tenant).await?),
+    };
+    for d in dimension_rows.iter() {
         let values: Vec<String> = serde_json::from_value(d.values.clone())
             .map_err(|_| corrupt(format!("dimension {} values", d.key)))?;
         registry.insert(d.key.clone(), values);
@@ -305,7 +329,7 @@ pub async fn read_stored_at(
             items: item_rows,
             entries: entry_rows,
             book: book.clone(),
-            dimensions: dimension_rows,
+            dimensions: dimension_rows.clone(),
         },
         policies,
         revision,
@@ -332,7 +356,8 @@ pub async fn read_stored_at(
 /// The caller's context is not forwarded: Products trusts this actor, not the consumer. A SKU
 /// Products does not know (404) has no version.
 /// # Errors
-/// Any other definite refusal as Products gave it; 503 `REGISTRY_UNAVAILABLE` when Products
+/// A system actor denial becomes an internal error. Other definite refusals pass
+/// through unchanged. Returns 503 `REGISTRY_UNAVAILABLE` when Products
 /// cannot answer.
 async fn versions_as_of(
     hub: &toolkit::ClientHub,
@@ -341,22 +366,12 @@ async fn versions_as_of(
     date: Date,
 ) -> Result<BTreeMap<Uuid, SkuVersion>, CanonicalError> {
     let wanted: BTreeSet<Uuid> = skus.into_iter().collect();
+    let keys: Vec<_> = wanted.into_iter().map(|id| (date, id)).collect();
+    let answers = Products::admission().versions(hub, tenant, &keys).await?;
     let mut found = BTreeMap::new();
-    if wanted.is_empty() {
-        return Ok(found);
-    }
-    let registry =
-        reference_registry::resolve(hub).map_err(|e| support::registry_unavailable(&e))?;
-    let actor = reference_ticker::system_actor(tenant)?;
-    for sku in wanted {
-        match registry.sku_version_as_of(&actor, tenant, sku, date).await {
-            Ok(Some(version)) => {
-                found.insert(sku, version);
-            }
-            Ok(None) => {}
-            Err(error) if error.status_code() == 404 => {}
-            Err(error) if reference_work::definite_refusal(&error) => return Err(error),
-            Err(error) => return Err(support::registry_unavailable(&error)),
+    for ((_, id), version) in answers {
+        if let Some(version) = version? {
+            found.insert(id, version);
         }
     }
     Ok(found)
@@ -490,7 +505,9 @@ async fn snapshot(
 /// system actor for `tenant` (D-424). `ctx` is the caller who already passed its plan gate in
 /// `tenant` (`plan:read`, or `plan:service_read` on the service read path, D-567). It is not the
 /// Products subject. Called outside any transaction: the Settings Service's reader cannot answer
-/// inside one (D-557).
+/// inside one (D-557). A purchase assessment takes the same steps itself
+/// ([`resolve_matrix`], then [`project_inputs`]), reading the settings once per call and each SKU
+/// version once per distinct SKU and day (D-568).
 pub async fn finish(
     state: &AuthoringState,
     stored: &mut ReadSnapshot,
@@ -500,20 +517,45 @@ pub async fn finish(
     item: Option<Uuid>,
     pins: &[Pin],
 ) -> Result<(), CanonicalError> {
-    stored.resolved = resolve::matrix(&stored.context, date, pins)
-        .map_err(|e| plan_invalid("pins", e.code))?
-        .into_iter()
-        .filter(|r| item.is_none_or(|id| r.item_id == id))
-        .collect();
+    resolve_matrix(stored, date, item, pins)?;
     let settings = state.tenant_settings(tenant).await?;
     // @cpt-begin:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-4
-    stored.versions = versions_as_of(
+    let versions = versions_as_of(
         &state.hub,
         tenant,
         stored.resolved.iter().map(|r| r.sku_id),
         date,
     )
     .await?;
+    project_inputs(stored, versions, &settings.defaults);
+    // @cpt-end:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-4
+    Ok(())
+}
+/// The first step of [`finish`]: the snapshot's price matrix on `date`, narrowed to `item` when
+/// one is named.
+/// # Errors
+/// 400 on `pins` when the matrix refuses the pins.
+pub fn resolve_matrix(
+    stored: &mut ReadSnapshot,
+    date: Date,
+    item: Option<Uuid>,
+    pins: &[Pin],
+) -> Result<(), CanonicalError> {
+    stored.resolved = resolve::matrix(&stored.context, date, pins)
+        .map_err(|e| plan_invalid("pins", e.code))?
+        .into_iter()
+        .filter(|r| item.is_none_or(|id| r.item_id == id))
+        .collect();
+    Ok(())
+}
+/// The last step of [`finish`]: the SKU versions the matrix's SKUs read as of its date, and each
+/// resolved item's invoice inputs from its entry, its SKU version and the tenant `defaults`.
+pub fn project_inputs(
+    stored: &mut ReadSnapshot,
+    versions: BTreeMap<Uuid, SkuVersion>,
+    defaults: &resolve::TenantDefaults,
+) {
+    stored.versions = versions;
     stored.inputs = stored
         .resolved
         .iter()
@@ -530,12 +572,10 @@ pub async fn finish(
                 resolve::invoice_inputs(
                     entry_override,
                     stored.versions.get(&item.sku_id),
-                    &settings.defaults,
+                    defaults,
                     item.charge_kind,
                 ),
             )
         })
         .collect();
-    // @cpt-end:cpt-cf-bss-pricing-flow-read-contract-events:p1:inst-read-contract-events-flow-4
-    Ok(())
 }

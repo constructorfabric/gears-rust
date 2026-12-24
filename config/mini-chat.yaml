@@ -30,10 +30,17 @@ logging:
     console_level: debug
     file: "logs/sql.log"
     file_level: debug
+  # Keys are log target prefixes: `<key>` and every `<key>::…` below it. A
+  # hyphen also matches an underscore, so `api-gateway` selects the
+  # `api_gateway` crate. The shared server-side HTTP layers log as
+  # `toolkit_http_middleware`; that section has no file of its own, so its
+  # file output follows `default`.
   api-gateway:
     console_level: debug
     file: "logs/api.log"
     file_level: debug
+  toolkit_http_middleware:
+    console_level: debug
   mini_chat:
     console_level: debug
     file: "logs/mini-chat.log"

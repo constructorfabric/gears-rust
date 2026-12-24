@@ -361,6 +361,12 @@ pub enum ConsoleFormat {
 
 /// Logging configuration - maps subsystem names to their logging settings.
 /// Key "default" is the catch-all for logs that don't match explicit subsystems.
+///
+/// Every other key is a log target prefix: it covers the target `<key>` and
+/// every `<key>::…` below it. Rust spells crate names with underscores, and a
+/// hyphen in a key also matches an underscore, so `api-gateway` and
+/// `api_gateway` both select the `api_gateway` crate. When both spellings are
+/// present, the underscore one applies to that crate.
 pub type LoggingConfig = HashMap<String, Section>;
 
 /// Per-vendor configuration bag: vendor name → arbitrary JSON/YAML value.

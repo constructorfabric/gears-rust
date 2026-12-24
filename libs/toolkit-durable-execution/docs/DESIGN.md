@@ -116,11 +116,28 @@ Repeated transaction attempts must not repeat an external call.
 
 - [ ] `p1` - **ID**: `cpt-cf-durable-execution-constraint-runtime-boundary`
 
-PostgreSQL is necessary for the full runtime.
-SQLite supports journal and storage tests.
+The full runtime runs on PostgreSQL or on SQLite.
+The scheme of the `QueueConfig` DSN selects the queue adapter: `apalis-postgres` or `apalis-sqlite`.
+Several engines on one journal need PostgreSQL.
+The SQLite queue serves a single process, because SQLite has neither `SKIP LOCKED` nor `LISTEN/NOTIFY`.
+The SQLite queue needs a database file of its own.
+`Engine::prepare` rejects an in-memory queue and a queue file that holds the journal tables.
+The adapter tables `Jobs`, `Workers`, and `_sqlx_migrations` have no prefix and can collide with gear tables.
+The adapter's workers also hold the single write lock often enough that journal writes in the same file miss their leases.
+The engine opens the queue file in WAL mode with `synchronous = FULL` and a five-second busy timeout.
+It applies the adapter migrations itself and does not call the adapter's `setup`, which sets `synchronous = OFF`.
+It inspects the file before it applies these settings, so a rejected file stays unchanged.
+A lock on the queue file that outlasts the busy timeout ends the Apalis worker, which stops on the first backend poll error.
+The engine treats `SQLITE_BUSY`, `SQLITE_LOCKED`, and a pool wait behind such a lock as transient.
+It starts a new worker after a pause that doubles from one second to thirty seconds, and `Runner::run` keeps running.
+Activities run as tasks of the queue, not of the worker that fetched them, so a worker restart does not interrupt them or cost them an attempt.
+The queue's concurrency limit covers these tasks across restarts.
+After eight consecutive workers lost to the lock, about two minutes, `Runner::run` returns the worker error and readiness turns `false`.
+A worker that ran for thirty seconds resets that count.
+Any other worker error fails `Runner::run` at once.
 Journal and catalog access uses scoped ToolKit DB operations.
-Direct SQLx access applies only to the official adapter's `apalis` schema.
-The adapter uses workspace SQLx and TLS settings.
+Direct SQLx access applies only to the official adapters' own tables: the `apalis` schema on PostgreSQL and the queue file on SQLite.
+The adapters use workspace SQLx and TLS settings.
 
 The library is experimental.
 The current storage format rejects unsupported versions.
@@ -393,7 +410,7 @@ Each phase consumes the previous one.
 1. `Engine::builder(db, authorizer)` and `EngineBuilder::build` validate settings without I/O.
    The built `Engine` supplies `client`, `registry`, `inspector`, `readiness`, and `shutdown_timeout`.
 2. `Engine::prepare` checks handler bindings.
-   With a queue, it connects Apalis to PostgreSQL and starts the delivery Outbox.
+   With a queue, it connects Apalis to the PostgreSQL or SQLite queue database and starts the delivery Outbox.
    It returns a `Runner`.
 3. `Runner::run(cancel)` serves until cancellation and then drains within the shutdown budget.
 
@@ -569,9 +586,10 @@ An unconstrained `cancel_definition` grant is necessary for `CancelAndRelease` i
 
 The journal uses the embedding gear's `Db`.
 The adapter connects with the `QueueConfig` DSN through a separate pool.
-Deployments normally point that DSN at the journal database.
+PostgreSQL deployments normally point that DSN at the journal database.
+SQLite deployments point it at a separate queue file beside the journal file.
 Named queues share the adapter pool.
-The adapter tables live in the shared `apalis` schema.
+On PostgreSQL the adapter tables live in the shared `apalis` schema.
 Queue names must therefore be unique across all engines that use that database.
 The current adapter pool has a maximum of four connections.
 Queue delivery uses one transport attempt.
@@ -677,7 +695,8 @@ Table names follow the [object namespacing ADR](../../../docs/arch/database/ADR/
 | `durable_execution__delivery_intents` | Run delivery-generation intent and delivery acknowledgment. |
 | `durable_execution__definitions` | Shared contract, registration revision, generation, and lifecycle state. |
 | `durable_execution__delivery_outbox*` | ToolKit publication commands and leased delivery records. |
-| `apalis.*` | Official queue adapter tables. |
+| `apalis.*` | Official queue adapter tables on PostgreSQL. |
+| `Jobs`, `Workers` | Official queue adapter tables in the SQLite queue file. |
 
 The prefix is fixed.
 One database or schema therefore hosts one engine.
@@ -713,6 +732,7 @@ Keep credentials in local provider clients.
 Store only necessary business input and receipts.
 
 `testing::TestRuntime` runs workflows in memory behind the `test-util` feature.
+The SQLite queue tests run in the default suite and need no container.
 The PostgreSQL suites run behind the `integration` feature with `make test-durable-execution-pg`.
 Compile-time fixtures are in [tests/ui](../tests/ui/).
 See the [examples](../examples/README.md), [Makefile](../../../Makefile), and [CI workflow](../../../.github/workflows/ci.yml).

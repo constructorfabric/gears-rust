@@ -71,13 +71,18 @@ impl WriteHarness {
     }
 
     /// A harness whose database records every statement.
+    ///
+    /// Its impact walk is given minutes instead of the real time budget. The
+    /// tests that use it count round trips over subtrees of a thousand
+    /// tenants; on a loaded machine such a walk can take longer than a
+    /// second, and a walk cut by time reports nothing scanned.
     async fn recorded() -> (Self, QueryRecorder) {
         let (base, recorder) = ResolutionHarness::recorded().await;
         let harness = Self::over(
             base,
             Arc::new(FixedStepUp::refusing(StepUpRefusal::NotConfigured)),
             Arc::new(NoSecretManager),
-            None,
+            Some(Duration::from_secs(300)),
         );
         (harness, recorder)
     }

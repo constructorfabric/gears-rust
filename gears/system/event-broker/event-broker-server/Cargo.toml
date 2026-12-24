@@ -1,7 +1,7 @@
 [package]
 name = "cf-gears-event-broker-server"
 description = "Standalone-mode deployment binary for the Event Broker gear"
-version = "0.5.2"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
@@ -14,16 +14,6 @@ publish = false
 [[bin]]
 name = "cf-gears-event-broker-server"
 path = "src/main.rs"
-
-[[test]]
-name = "standalone_integration_tests"
-path = "tests/standalone_integration_tests.rs"
-required-features = ["e2e-flight-control"]
-
-[[test]]
-name = "consumer_group_rebalance_integration_tests"
-path = "tests/consumer_group_rebalance_integration_tests.rs"
-required-features = ["e2e-flight-control"]
 
 [[test]]
 name = "process_cutover"
@@ -81,8 +71,7 @@ prost = { workspace = true }
 tonic-prost = { workspace = true }
 cf-gears-cluster-conformance = { workspace = true }
 cluster-sdk = { workspace = true, features = ["grpc-client"] }
-# The standalone and rebalance targets select separate broker and flight-control
-# executables. `test-utils` builds the event schemas the fixture Core admits.
+# `test-utils` gives the composition tests their platform registry fixtures.
 event-broker = { workspace = true, features = ["test-utils"] }
 event-broker-sdk = { workspace = true }
 reqwest = { workspace = true, features = ["json", "stream"] }
@@ -95,6 +84,3 @@ serde_json = { workspace = true }
 uuid = { workspace = true, features = ["v4", "serde"] }
 chrono = { workspace = true, features = ["clock", "serde"] }
 bytes = { workspace = true }
-# `consumer_group_rebalance_integration_tests.rs` recomputes the partition hash
-# (`murmur3_x86_32`) to predict which partition a subject lands on.
-toolkit-stable-hash = { workspace = true }

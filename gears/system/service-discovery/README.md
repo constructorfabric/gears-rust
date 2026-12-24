@@ -209,6 +209,8 @@ knob to keep in sync, and it never reads another gear's config:
   act on any gear while an honest per-gear token holder is bound to its own.
 - **Marker absent** (Profile 1 / in-process, enforcement disabled) —
   authorization is skipped (fails open); the process boundary is the trust root.
+  [Scoped contracts](#scoped_contracts) are the exception: they always need an
+  authenticated peer.
 
 ### `trusted_registrars`
 
@@ -247,6 +249,76 @@ startup against the same rule that advertised names must satisfy, so a malformed
 fails loudly rather than silently matching nothing. Empty by default; names absent
 everywhere keep first-registration ownership.
 
+### `scoped_contracts`
+
+Lets several gears publish the same contract, each for its own scopes, for
+example two rate-provider plugins with different GTS IDs. Empty by default: no
+gRPC service is shared and no gear may claim a scope.
+
+```yaml
+gears:
+  service-discovery:
+    config:
+      scoped_contracts:
+        bss.ledger.RateProvider.v1:            # versioned contract key
+          grpc_service: bss.ledger.v1.RateProvider  # omit for REST only
+          publishers:                          # gear -> complete scope strings
+            bss-rate-provider-ecb-plugin:
+              - "gts:gts.cf.toolkit.plugins.plugin.v1~cf.bss.rate_provider_source.plugin.v1~cf.bss.rate_provider_ecb.plugin.v1"
+            bss-rate-provider-http-json-plugin:
+              - "gts:gts.cf.toolkit.plugins.plugin.v1~cf.bss.rate_provider_source.plugin.v1~cf.bss.rate_provider_http_json.plugin.v1"
+```
+
+- A publisher advertises the labels from `ScopedContract::labels`. The
+  directory refuses a claim that this list does not allow.
+- A gear outside `publishers` cannot advertise `grpc_service`, and
+  `ResolveGrpcService` refuses that name because it does not say which publisher
+  to use. Consumers use `ScopedContract::resolve`.
+- These registrations need an authenticated platform peer even where the listener
+  does not enforce authentication. Use per-gear identities. A peer in
+  `trusted_registrars`, including a shared-secret peer, can claim every
+  configured scope. A publisher without credentials is answered
+  `UNAUTHENTICATED` and keeps retrying, because a rotated token can become
+  valid again.
+- A `grpc_service_owners` entry or a compiled-in provider still restricts the
+  service to that one gear. If that gear is not in `publishers`, startup fails,
+  because no gear could publish the service.
+- Two serving instances with the same scope leave no single target, and the lookup
+  fails. This includes two replicas of one provider that register separately,
+  and the old and new pod of a rolling update while both are serving. Run one
+  replica per scope and replace it with the `Recreate` strategy, or drain the
+  old instance before the new one reports serving.
+- A refusal is `PERMISSION_DENIED` and is logged with
+  `reason = "scoped_claim_denied"`. For a claim, `detail` has the contract key and
+  the encoded scope. The encoded scope is the UUIDv5 described in the design, so
+  compare it with `ScopedContract::labels` for the configured string. For a gear
+  that advertises `grpc_service` without being a publisher, `detail` has the
+  service, the gear and the configured publishers. `grpc_service_name_conflict`
+  means that another gear owns the name.
+- A replica without this setting refuses a service that other replicas share
+  while another gear has a stored registration that advertises it. It logs
+  `grpc_service_name_conflict` with that gear as the owner. Otherwise it takes
+  the service exclusively for the registering gear, and publishers on other
+  replicas can then be refused. The owner is
+  `several gears (shared under scoped_contracts)` only when another replica
+  starts sharing the service during the registration.
+- A lookup leaves out a stored instance whose claim the policy does not allow, and
+  logs the gear, instance ID and reason at `debug` level.
+- A lookup by scope fails with `UNAVAILABLE` while the directory cannot trust its
+  clock. It does not report that the scope has no provider. With the `k8s` store,
+  a clock step makes the replica distrust its clock until it restarts: restore
+  clock synchronization, then restart the replica.
+- Give every replica that shares storage the same value, and set it before the
+  publishers start. A publisher whose first registration is refused as
+  unauthorized stops registering until it restarts. If it already holds a lease
+  and only a later update is refused, for example one that adds the labels, it
+  keeps the lease and retries the update at each renewal. It then recovers once
+  the claim is allowed.
+- Before downgrading to a version without this setting, stop all but one publisher
+  of each service, remove the setting and wait for the janitor (30 seconds).
+
+See the [design](../../../docs/arch/toolkit-oop/DESIGN.md#cross-gear-discovery-for-scoped-contracts).
+
 ## Registration lifecycle
 
 A new registration receives a lease. An accepted heartbeat extends it, while
@@ -278,7 +350,10 @@ Upgrade directory replicas and callers together. See the
 `ResolveRestService` and `ResolveGrpcService` accept `exclude_uris`, the
 endpoints a caller saw fail. A request with exclusions returns only a serving
 instance at another address and sets `exclusions_applied`. It returns
-`NOT_FOUND` when there is none, without the fallback described above. More than
+`NOT_FOUND` when there is none, without the fallback described above. It returns
+`UNAVAILABLE` when it cannot tell, because the directory clock is not trusted or
+the alternatives kept changing during the lookup. Only the second case is logged
+as a warning. More than
 16 URIs or a malformed URI is `INVALID_ARGUMENT`. Exclusions apply to that
 request only. They change neither the registry nor the ordinary rotation.
 

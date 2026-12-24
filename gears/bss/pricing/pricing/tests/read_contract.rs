@@ -770,12 +770,11 @@ async fn resolve_needs_plan_read() {
     assert_eq!(denied.0, 403, "{denied:?}");
 }
 
-/// D-421 as D-424 leaves it: Products that cannot answer is 503, and a definite refusal of the
-/// read keeps Products' own status and code. Resolve reads as pricing's system actor (D-424), so
-/// the refusal a consumer can meet is one Products gives that actor: here Products bound its
-/// registry to another owner.
+/// Resolve checks the caller's plan grant before reading SKU versions as Pricing (D-424).
+/// A registry outage is retryable. A denial of Pricing's internal identity is an integration
+/// failure and must not expose the registry's owner check as a caller permission error.
 #[tokio::test]
-async fn products_unavailable_is_503_and_its_refusal_keeps_its_own_status_and_code() {
+async fn resolve_distinguishes_a_products_outage_from_denial_of_pricings_system_actor() {
     let w = world().await;
     let query = format!("plan_revision_id={}&date=2026-10-05", w.revision);
     w.catalog.down.store(true, SeqCst);
@@ -785,8 +784,12 @@ async fn products_unavailable_is_503_and_its_refusal_keeps_its_own_status_and_co
     w.catalog.down.store(false, SeqCst);
     w.catalog.foreign_owner.store(true, SeqCst);
     let (s, b) = resolve(&w.f, &query).await;
-    assert_eq!(s, 403, "{b}");
-    assert!(text(&b).contains("REFERENCE_OWNER_MISMATCH"), "{b}");
+    assert_eq!(s, 500, "{b}");
+    assert_eq!(
+        b["type"], "gts://gts.cf.core.errors.err.v1~cf.core.err.internal.v1~",
+        "{b}"
+    );
+    assert!(!text(&b).contains("REFERENCE_OWNER_MISMATCH"), "{b}");
     w.catalog.foreign_owner.store(false, SeqCst);
     let (s, b) = resolve(&w.f, &query).await;
     assert_eq!(s, 200, "{b}");
@@ -1394,11 +1397,11 @@ async fn exactly_the_reads_that_declare_an_etag_answer_one() {
         assert_eq!(!tag.is_empty(), declares, "{path}: ETag {tag:?}");
         measured += 1;
     }
-    // 26 without a settings read (D-558); 27 was with the currency table (D-537), which declares
-    // no ETag; 26 was run 9.7's batch checks read (D-482); 25 was run 9.8b's plans counts (D-485).
+    // 27 with the temporary settings read, which declares no ETag (D-573); 26 was without a
+    // settings read (D-558); 27 was with the currency table (D-537), which declares no ETag; 26 was run 9.7's batch checks read (D-482); 25 was run 9.8b's plans counts (D-485).
     // 24 was run 9.6's reservations read and effective-policy read (D-480, D-481), which declare
     // no ETag. 22 was run 9.3's unit counts (D-470).
-    assert_eq!(measured, 26, "every GET operation is measured");
+    assert_eq!(measured, 27, "every GET operation is measured");
 }
 
 // ------------------------------------------------------------------ phase 9 review R27: the writes' ETag
@@ -1769,7 +1772,7 @@ async fn exactly_the_writes_that_declare_an_etag_answer_one() {
         unmeasured.is_empty(),
         "every write op is measured: {unmeasured:?}"
     );
-    assert_eq!(measured.len(), 33, "the 33 write ops of the 59");
+    assert_eq!(measured.len(), 33, "the 33 write ops of the 60");
 }
 
 // ------------------------------------------------------------------ phase 4 review F1: what was refused

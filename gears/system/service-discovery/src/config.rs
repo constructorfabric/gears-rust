@@ -4,6 +4,9 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::time::Duration;
 
+use cf_system_sdks::directory::DIRECTORY_SERVICE_NAME;
+use toolkit::runtime::ScopedContractPolicy;
+
 /// Default lease TTL and grace: a crashed instance stops being
 /// preferred within `ttl` and becomes unobservable within `ttl + grace`.
 const DEFAULT_LEASE_TTL: Duration = Duration::from_secs(30);
@@ -139,9 +142,61 @@ pub struct ServiceDiscoveryConfig {
     /// caller authorization is checked separately.
     #[serde(default)]
     pub grpc_service_owners: HashMap<String, String>,
+    /// Contracts that several gears publish, each for its own scopes, keyed by
+    /// versioned contract key (e.g. `bss.ledger.RateProvider.v1`). Empty by
+    /// default: no gRPC service is shared and no gear may claim a scope.
+    /// Every replica sharing one store must have the same value.
+    #[serde(default)]
+    pub scoped_contracts: HashMap<String, ScopedContractConfig>,
     /// Instance-lease policy. Both `ttl` and `grace` default to 30s.
     #[serde(default)]
     pub lease: LeaseConfig,
+}
+
+/// Publishers of one scoped contract.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedContractConfig {
+    /// Fully-qualified gRPC service the publishers share. Omit it for a
+    /// contract served over REST only.
+    #[serde(default)]
+    pub grpc_service: Option<String>,
+    /// Gear name -> complete scope strings it may publish (`gts:<instance ID>`
+    /// for a GTS plugin instance).
+    pub publishers: HashMap<String, Vec<String>>,
+}
+
+impl ServiceDiscoveryConfig {
+    /// Build the policy described by
+    /// [`scoped_contracts`](Self::scoped_contracts).
+    ///
+    /// # Errors
+    /// Returns an error for a malformed contract, for the directory's own
+    /// service, and for a `grpc_service_owners` entry that pins a scoped
+    /// service to a gear outside its publishers, since no gear could then
+    /// publish the service.
+    pub fn scoped_contract_policy(&self) -> anyhow::Result<ScopedContractPolicy> {
+        let mut policy = ScopedContractPolicy::default();
+        for (contract, config) in &self.scoped_contracts {
+            policy = policy.with_contract(
+                contract,
+                config.grpc_service.as_deref(),
+                &config.publishers,
+            )?;
+        }
+        anyhow::ensure!(
+            !policy.is_scoped_service(DIRECTORY_SERVICE_NAME),
+            "scoped_contracts: '{DIRECTORY_SERVICE_NAME}' is the directory itself and cannot be shared"
+        );
+        for (service, owner) in &self.grpc_service_owners {
+            anyhow::ensure!(
+                !policy.is_scoped_service(service) || policy.allows_service(service, owner),
+                "grpc_service_owners pins the scoped service '{service}' to '{owner}', \
+                 which is not one of its publishers in scoped_contracts"
+            );
+        }
+        Ok(policy)
+    }
 }
 
 /// Shared cache plugin selection for service-discovery.
@@ -229,6 +284,67 @@ mod tests {
     fn omitted_storage_section_defaults_to_memory() {
         let cfg: ServiceDiscoveryConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(cfg.storage.backend, StorageBackend::Memory);
+    }
+
+    fn scoped_config(extra: &serde_json::Value) -> serde_json::Value {
+        let mut config = serde_json::json!({
+            "scoped_contracts": {
+                "bss.ledger.RateProvider.v1": {
+                    "grpc_service": "bss.ledger.v1.RateProvider",
+                    "publishers": { "ecb": ["gts:ecb"], "bank": ["gts:bank"] }
+                }
+            }
+        });
+        let fields = extra.as_object().unwrap().clone();
+        config.as_object_mut().unwrap().extend(fields);
+        config
+    }
+
+    fn scoped_policy(
+        config: serde_json::Value,
+    ) -> anyhow::Result<toolkit::runtime::ScopedContractPolicy> {
+        serde_json::from_value::<ServiceDiscoveryConfig>(config)?.scoped_contract_policy()
+    }
+
+    #[test]
+    fn scoped_contracts_build_the_publisher_policy() {
+        const SERVICE: &str = "bss.ledger.v1.RateProvider";
+        let empty = scoped_policy(serde_json::json!({})).unwrap();
+        assert!(!empty.is_scoped_service(SERVICE));
+
+        // A pin to one of the publishers narrows the service and is accepted.
+        let pin = serde_json::json!({ "grpc_service_owners": { SERVICE: "ecb" } });
+        for config in [scoped_config(&serde_json::json!({})), scoped_config(&pin)] {
+            let policy = scoped_policy(config).unwrap();
+            assert_eq!(policy.service_publishers(SERVICE), ["bank", "ecb"]);
+            let claim = |scope| {
+                toolkit::directory::ScopedContract::new("bss.ledger.RateProvider.v1", scope)
+                    .unwrap()
+                    .labels()
+            };
+            policy.check_claim("ecb", &claim("gts:ecb")).unwrap();
+            assert!(policy.check_claim("ecb", &claim("gts:bank")).is_err());
+        }
+    }
+
+    #[test]
+    fn unusable_scoped_contracts_fail_at_startup() {
+        let contract = |value: serde_json::Value| serde_json::json!({ "scoped_contracts": { "billing.Rates.v1": value } });
+        for config in [
+            contract(serde_json::json!({})),
+            contract(serde_json::json!({ "publishers": {} })),
+            contract(serde_json::json!({ "publishers": { "ecb": [] } })),
+            contract(serde_json::json!({ "publishers": { "ecb": ["gts:ecb"] }, "service": "x" })),
+            contract(serde_json::json!({
+                "grpc_service": cf_system_sdks::directory::DIRECTORY_SERVICE_NAME,
+                "publishers": { "ecb": ["gts:ecb"] }
+            })),
+            scoped_config(&serde_json::json!({
+                "grpc_service_owners": { "bss.ledger.v1.RateProvider": "other" }
+            })),
+        ] {
+            assert!(scoped_policy(config.clone()).is_err(), "{config}");
+        }
     }
 
     #[test]

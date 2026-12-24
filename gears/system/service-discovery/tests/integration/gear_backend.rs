@@ -25,7 +25,7 @@ async fn redis_directory_stops_plugin_when_consistency_is_rejected() -> anyhow::
             "backend": "redis",
             "redis": { "url": format!("redis://127.0.0.1:{port}") },
         }))?;
-        match build_selected_backend(config, Duration::from_secs(30)).await {
+        match build_selected_backend(config, Duration::from_secs(30), Arc::default()).await {
             Err(error) => anyhow::ensure!(
                 error.to_string().contains("requires a linearizable"),
                 "expected a directory consistency error, got {error:#}"

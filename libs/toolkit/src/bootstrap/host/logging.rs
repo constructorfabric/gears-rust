@@ -50,10 +50,25 @@ fn json_event_format<T>(
 
 // ================= level helpers =================
 
-/// Returns true if target == `crate_name` or target starts with "`crate_name::`"
+/// Returns true if target == `crate_name` or target starts with "`crate_name::`".
+///
+/// A hyphen in `crate_name` also matches an underscore in the target, so a
+/// `logging` key may be spelled like the gear or package (`api-gateway`) as
+/// well as like the Rust log target (`api_gateway`).
 fn matches_crate_prefix(target: &str, crate_name: &str) -> bool {
-    target == crate_name
-        || (target.starts_with(crate_name) && target[crate_name.len()..].starts_with("::"))
+    let (target, key) = (target.as_bytes(), crate_name.as_bytes());
+    target.len() >= key.len()
+        && target
+            .iter()
+            .zip(key)
+            .all(|(t, k)| t == k || (*k == b'-' && *t == b'_'))
+        && (target.len() == key.len() || target[key.len()..].starts_with(b"::"))
+}
+
+/// Number of hyphens in a `logging` key. A key with fewer hyphens is the more
+/// literal spelling of a target and wins a tie between equally long keys.
+fn hyphen_count(key: &str) -> usize {
+    key.bytes().filter(|b| *b == b'-').count()
 }
 
 // ================= rotating writer for files =================
@@ -130,7 +145,8 @@ impl Write for RoutedWriterHandle {
 }
 
 /// Route log records to different files by target prefix:
-/// keys are *full* prefixes like "`cf-gears::api_gateway`"
+/// keys are *full* prefixes like "`api_gateway::middleware`"; see
+/// [`matches_crate_prefix`] for the hyphen rule.
 #[derive(Clone)]
 struct MultiFileRouter {
     default: Option<RotWriter>, // default file (from "default" section), optional
@@ -170,6 +186,25 @@ impl<'a> fmt::MakeWriter<'a> for MultiFileRouter {
 struct ConfigData<'a> {
     default_section: Option<&'a Section>,
     crate_sections: Vec<(String, &'a Section)>,
+}
+
+impl ConfigData<'_> {
+    /// Adds the level rule of one `logging` section to `targets`.
+    ///
+    /// A key with hyphens is also registered with underscores, because that is
+    /// how Rust spells the crate in a log target. A section that names the
+    /// underscore spelling itself keeps priority over that alias.
+    fn with_section_target(&self, targets: Targets, key: &str, level: LevelFilter) -> Targets {
+        let targets = targets.with_target(key.to_owned(), level);
+        if !key.contains('-') {
+            return targets;
+        }
+        let alias = key.replace('-', "_");
+        if self.crate_sections.iter().any(|(k, _)| *k == alias) {
+            return targets;
+        }
+        targets.with_target(alias, level)
+    }
 }
 
 fn extract_config_data(cfg: &LoggingConfig) -> ConfigData<'_> {
@@ -295,7 +330,7 @@ fn build_target_console(config: &ConfigData) -> Targets {
     // per-crate rules (console sink is always "active")
     for (crate_name, section) in &config.crate_sections {
         if let Some(level) = section.console_level.map(LevelFilter::from_level) {
-            targets = targets.with_target(crate_name.clone(), level);
+            targets = config.with_section_target(targets, crate_name, level);
         }
     }
 
@@ -318,7 +353,7 @@ fn build_target_file(config: &ConfigData, has_default_file: bool) -> Targets {
     // per-crate rules: file sink is "active" only when path is present
     for (crate_name, section) in &config.crate_sections {
         if let Some(level) = section.file_level().map(LevelFilter::from_level) {
-            targets = targets.with_target(crate_name.clone(), level);
+            targets = config.with_section_target(targets, crate_name, level);
         }
     }
 
@@ -344,10 +379,15 @@ fn build_file_router(config: &ConfigData, base_dir: &Path) -> MultiFileRouter {
     }
 
     // Sort by descending prefix length so longest (most specific) match wins.
-    // Ties broken lexicographically for determinism.
-    router
-        .by_prefix
-        .sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    // Between equally long keys the one with fewer hyphens goes first, so a key
+    // spelled exactly like the target beats its hyphenated twin. Remaining ties
+    // are broken lexicographically for determinism.
+    router.by_prefix.sort_by(|a, b| {
+        b.0.len()
+            .cmp(&a.0.len())
+            .then_with(|| hyphen_count(&a.0).cmp(&hyphen_count(&b.0)))
+            .then_with(|| a.0.cmp(&b.0))
+    });
 
     router
 }
@@ -810,5 +850,113 @@ mod tests {
             content.contains("fallback"),
             "expected write to land in default log, got: {content:?}"
         );
+    }
+
+    fn section(console_level: Option<tracing::Level>, file: Option<&str>) -> Section {
+        use crate::bootstrap::config::SectionFile;
+
+        Section {
+            console_format: ConsoleFormat::default(),
+            console_level,
+            section_file: file.map(|file| SectionFile {
+                file: file.to_owned(),
+                file_level: Some(tracing::Level::DEBUG),
+            }),
+            max_age_days: None,
+            max_backups: Some(1),
+            max_size_mb: None,
+        }
+    }
+
+    #[test]
+    fn hyphen_in_key_matches_underscore_in_target() {
+        assert!(matches_crate_prefix("api_gateway", "api-gateway"));
+        assert!(matches_crate_prefix(
+            "api_gateway::middleware::auth",
+            "api-gateway"
+        ));
+        assert!(matches_crate_prefix(
+            "api_gateway::middleware::auth",
+            "api-gateway::middleware"
+        ));
+        // A target that really contains a hyphen still matches the same key.
+        assert!(matches_crate_prefix("api-gateway::x", "api-gateway"));
+        // The module boundary is still required.
+        assert!(!matches_crate_prefix("api_gateway_extra", "api-gateway"));
+        assert!(!matches_crate_prefix("api_gatewa", "api-gateway"));
+        // The rule is one-way: an underscore in the key is literal.
+        assert!(!matches_crate_prefix("api-gateway", "api_gateway"));
+        // Only hyphen and underscore are interchangeable.
+        assert!(!matches_crate_prefix("api.gateway", "api-gateway"));
+    }
+
+    #[test]
+    fn hyphenated_section_sets_levels_for_the_rust_target() {
+        let gateway = section(Some(tracing::Level::DEBUG), Some("api.log"));
+        let config = ConfigData {
+            default_section: None,
+            crate_sections: vec![("api-gateway".to_owned(), &gateway)],
+        };
+
+        let console = build_target_console(&config);
+        assert!(console.would_enable("api_gateway::middleware::auth", &tracing::Level::DEBUG));
+        assert!(!console.would_enable("other_crate", &tracing::Level::DEBUG));
+
+        // No default file: only the section's own target reaches the file sink.
+        let file = build_target_file(&config, false);
+        assert!(file.would_enable("api_gateway::gear", &tracing::Level::DEBUG));
+        assert!(!file.would_enable("other_crate", &tracing::Level::ERROR));
+    }
+
+    #[test]
+    fn underscore_section_wins_over_its_hyphenated_twin() {
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        let hyphen = section(Some(tracing::Level::TRACE), Some("hyphen.log"));
+        let underscore = section(Some(tracing::Level::WARN), Some("underscore.log"));
+        let config = ConfigData {
+            default_section: None,
+            crate_sections: vec![
+                ("api-gateway".to_owned(), &hyphen),
+                ("api_gateway".to_owned(), &underscore),
+            ],
+        };
+
+        let console = build_target_console(&config);
+        assert!(console.would_enable("api_gateway", &tracing::Level::WARN));
+        assert!(!console.would_enable("api_gateway", &tracing::Level::INFO));
+
+        let router = build_file_router(&config, dir.path());
+        let mut handle = router
+            .resolve_for("api_gateway::gear")
+            .expect("should resolve");
+        handle.write_all(b"routed\n").unwrap();
+        handle.flush().unwrap();
+
+        let underscore_log = std::fs::read_to_string(dir.path().join("underscore.log")).unwrap();
+        assert!(
+            underscore_log.contains("routed"),
+            "expected write to land in underscore.log, got: {underscore_log:?}"
+        );
+    }
+
+    #[test]
+    fn hyphenated_section_routes_the_rust_target_to_its_file() {
+        let dir = tempfile::tempdir().expect("failed to create temp dir");
+        let gateway = section(None, Some("api.log"));
+        let config = ConfigData {
+            default_section: None,
+            crate_sections: vec![("api-gateway".to_owned(), &gateway)],
+        };
+
+        let router = build_file_router(&config, dir.path());
+        let mut handle = router
+            .resolve_for("api_gateway::middleware::auth")
+            .expect("should resolve");
+        handle.write_all(b"routed\n").unwrap();
+        handle.flush().unwrap();
+
+        let content = std::fs::read_to_string(dir.path().join("api.log")).unwrap();
+        assert!(content.contains("routed"), "got: {content:?}");
+        assert!(router.resolve_for("api_gateway_extra").is_none());
     }
 }
