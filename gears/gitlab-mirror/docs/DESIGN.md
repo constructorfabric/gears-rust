@@ -68,7 +68,7 @@ The numbers in this document were measured without a token on the public project
 | `cpt-cf-gitlab-mirror-fr-sync-deadline` | `sync_deadline_minutes` cancels the run in order |
 | `cpt-cf-gitlab-mirror-fr-idempotent` | Every write is an upsert on tenant, connection and GitLab id |
 | `cpt-cf-gitlab-mirror-fr-sync-scope` | `ScopeConfig`: object kinds, plus `jobs`, `reactions` and `activity` as `all`, `open` or `none` |
-| `cpt-cf-gitlab-mirror-fr-project-discovery` | Discovery reads `/projects/:id` by path and stores the numeric id; later syncs use the id; one path leads to one project, see [3.8.3](#383-item-identity) |
+| `cpt-cf-gitlab-mirror-fr-project-discovery` | Discovery reads `/projects/:id` by path and stores the numeric id and the ids of all groups above the project; later syncs use the id; one path leads to one project, see [3.8.3](#383-item-identity) |
 | `cpt-cf-gitlab-mirror-fr-issue-refinement` | Issue batches of 50 through GraphQL; see [3.8.1](#381-reading-comments-in-batches) |
 | `cpt-cf-gitlab-mirror-fr-mr-refinement` | Merge request batches of 20 through GraphQL, and REST for the diffs, 100 files per call |
 | `cpt-cf-gitlab-mirror-fr-commit-ci-refinement` | Commits through REST, their authors' accounts through GraphQL; see [3.8.2](#382-change-detection) |
@@ -163,7 +163,7 @@ No function, key, column or CLI option takes an `iid` without the item's type. I
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-principle-filter-before-store`
 
-Data that must not be kept is removed before the first write, raw responses included. Nothing relies on a filter at read time, with one exception: a project that is gone from GitLab is hidden for `gone_project_hours` before its data is deleted, see [3.8.4](#384-full-listing-and-removed-items).
+Data that must not be kept is removed before the first write, raw responses included. Nothing relies on a filter at read time, with one exception: a project that is gone from GitLab is hidden for at least `gone_project_hours` before its data is deleted, see [3.8.4](#384-full-listing-and-removed-items).
 
 #### Everything Is Resumable
 
@@ -183,7 +183,7 @@ The framework starts and stops the gear. `stop()` cancels the pool and waits for
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-constraint-credentials`
 
-A connection holds the name of a secret, never the token. The secret is read for every sync, as the caller, so a changed token is used from the next sync on. A secret that is private to one user is refused, because everyone in the tenant can read what it brings in.
+A connection holds the name of a secret, never the token. The secret is read for every sync, as the caller, so a changed token is used from the next sync on. One check runs without a caller, the last question before a project that is gone is deleted; it reads the secret as the gear's own service account, see [3.8.4](#384-full-listing-and-removed-items). A secret that is private to one user is refused, because everyone in the tenant can read what it brings in.
 
 #### Tenant Isolation in Storage
 
@@ -271,7 +271,7 @@ Owns authorization, connections, sessions, the queue, resume, deletion and all r
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-component-sync-pool-runner`
 
-Takes queued syncs, keeps one queue per tenant, serves tenants in turn and runs up to `max_concurrent_syncs` at once. It also deletes projects that are gone from GitLab, see [3.8.4](#384-full-listing-and-removed-items).
+Takes queued syncs, keeps one queue per tenant, serves tenants in turn and runs up to `max_concurrent_syncs` at once. It also asks once more for projects that are gone from GitLab and deletes them, see [3.8.4](#384-full-listing-and-removed-items).
 
 #### ProjectPhaseRunner
 
@@ -341,6 +341,7 @@ Keeps raw responses, compressed, in `gitlab_mirror__responses` or in files, alwa
 The endpoint families are listed in `cpt-cf-gitlab-mirror-fr-gitlab-api`. Rules for all of them:
 
 - `{id}` accepts `278964` and `group%2Fsubgroup%2Fproject`. The route matches the encoded path as one segment, so a proxy in front of the gear must not decode `%2F`.
+- `/groups/{id}/...` accepts the id or the path of any group above a mirrored project, not only of the nearest one, and covers all groups inside it, as in GitLab. Both are looked up in `gitlab_mirror__project_groups`.
 - Paging takes `page` and `per_page` (at most 100) and answers with `Link`, `x-page`, `x-per-page`, `x-next-page`, `x-prev-page`, `x-total` and `x-total-pages`.
 - Errors of the gear have GitLab's body, for example `{"message":"404 Project Not Found"}`. Errors that the API gateway gives before the request reaches the gear, such as `401` for a missing login or `429` for too many requests, have the platform's body.
 - An unknown or unsupported query parameter answers `400` with its name.
@@ -414,8 +415,8 @@ First version: `list_connections`, `list_projects`, `sync_project`, `sync_status
 
 | Dependency | Interface Used | Purpose |
 |---|---|---|
-| credstore | `credstore-sdk` | Reads the token of a connection, and the key for the list of erased people, as the caller |
-| authn-resolver, authz-resolver, tenant-resolver | SDK clients | Who calls, what they may do, which tenants they see |
+| credstore | `credstore-sdk` | Reads the token of a connection, and the key for the list of erased people, as the caller; without a caller, as the gear's service account |
+| authn-resolver, authz-resolver, tenant-resolver | SDK clients | Who calls, what they may do, which tenants they see; the identity of the gear's service account |
 | toolkit-db | Secure ORM, advisory locks, migrations | Storage |
 | toolkit | `OperationBuilder`, canonical errors, `ClientHub` | Routes, OpenAPI, errors, SDK |
 
@@ -453,6 +454,8 @@ sequenceDiagram
     G-->>W: scopes, version
     W->>G: GET /projects/group%2Fsubgroup%2Fproject
     G-->>W: id 278964
+    W->>G: GET /projects/278964/groups
+    G-->>W: ids and paths of all groups above it
     loop every 100 merge requests, then every 100 issues
         W->>G: GET /projects/278964/merge_requests?page=n
         W->>W: store rows, queue batches
@@ -538,8 +541,28 @@ All keys start with `tenant_id`. `connection_id` is a UUID of the gear; all othe
 | `tenant_id`, `connection_id`, `project_id` | Primary key |
 | `path_with_namespace` | Current full path; unique inside the connection; empty when another project took it and this one is gone |
 | `state`, `gone_at` | `active` or `gone`, and since when; a `gone` project cannot be read, see [3.8.4](#384-full-listing-and-removed-items) |
-| `namespace_id`, `namespace_path` | For lists by group |
 | `visibility`, `default_branch`, `data_json` | From GitLab; `data_json` holds the REST object with only the fields that `ContentFilter` keeps |
+
+#### Table: gitlab_mirror__project_groups
+
+**ID**: `cpt-cf-gitlab-mirror-dbtable-project-groups`
+
+| Column | Description |
+|---|---|
+| `tenant_id`, `connection_id`, `project_id`, `group_id` | Primary key |
+| `group_path` | Full path of the group |
+
+One row for each group above a project. The project itself names only its nearest group, so a list by the id of a higher group would find nothing. **Example**: project 24075172 is `gitlab-org/security-products/analyzers/semgrep`:
+
+| `project_id` | `group_id` | `group_path` |
+|---|---|---|
+| 24075172 | 9970 | `gitlab-org` |
+| 24075172 | 2452873 | `gitlab-org/security-products` |
+| 24075172 | 2564205 | `gitlab-org/security-products/analyzers` |
+
+`/groups/9970/merge_requests` and `/groups/gitlab-org/merge_requests` both find the project through the first row.
+
+`GET /projects/:id/groups?per_page=100` returns all of them in one request, also groups that the token could not read by themselves. Each sync asks for them in Discovery and replaces the project's rows in the transaction that stores its path, so they are right after a move or after a group was renamed. A personal project has no groups and no rows.
 
 #### Table: gitlab_mirror__issues and gitlab_mirror__merge_requests
 
@@ -863,12 +886,23 @@ Removing an item deletes in one transaction its row, its comments, reactions, ev
 | 2. Confirm | The `404` counts only with GitLab's own body, `{"message":"404 Project Not Found"}`, because a proxy in front of GitLab can answer `404` too, and only when GitLab accepted the token in this sync. After 60 seconds the project is asked for once more |
 | 3. Hide | After the second `404` the project's `state` becomes `gone`. From then on every read answers `404`, as for an unknown project: by path, by id, in lists of a group or of all projects, in the SDK and in the CLI |
 | 4. End the sync | The session ends as `failed` with the reason "GitLab no longer shows this project". `resume` leaves out projects that are `gone` |
-| 5. Delete | When `gone_at` is older than `gone_project_hours` (default 24), everything stored for the project is deleted, as with `DELETE /connections/{connection}/projects/{id}`. `SyncPoolRunner` checks this at its start and then once an hour, so no sync is needed |
+| 5. Ask again | When `gone_at` is older than `gone_project_hours` (default 24), GitLab is asked for the project once more by its id. `SyncPoolRunner` looks for such projects at its start and then once an hour, so no sync is needed |
+| 6. Delete | Only when the answer is still a `404`, everything stored for the project is deleted, as with `DELETE /connections/{connection}/projects/{id}` |
 
-- **Why not delete at once**: a wrong token can hide many projects from the gear. When the token is corrected within the 24 hours, the next sync finds the project again, sets it to `active`, and does a full listing instead of a first sync.
+**Example for step 5.** On Monday at 10:00 the connection has a wrong token, and a sync hides project 7. At 11:00 somebody corrects the token, but nobody starts a sync. Without step 5, the data of project 7 would be deleted on Tuesday at 10:00, although the project still exists.
+
+| Answer in step 5 | What happens |
+|---|---|
+| `404` with GitLab's own body and an accepted token | The data is deleted |
+| The project | Nothing is deleted. The project stays hidden until the next sync brings it back, and `gone_at` is set to the current time |
+| The token is refused or cannot be read, `5xx`, a timeout | Nothing is deleted, a warning is logged, and the question is asked again an hour later. The data can always be deleted by hand |
+
+- **No sync in between**: the project's row in `gitlab_mirror__active_syncs` is taken before step 5 and given back after step 6. A sync cannot bring the project back while it is being deleted. When a sync holds the row, the project is left for the next hour.
+- **No caller**: steps 5 and 6 run without a user. The token is read as the gear's own service account, for the tenant of the connection.
+- **Why not delete at once**: a wrong token can hide many projects from the gear. When the token is corrected, the next sync finds the project again, sets it to `active`, and does a full listing instead of a first sync.
 - **During a sync**: when a list answers `404` or a batch returns `project: null` in the middle of a sync, the sync stops reading and starts at step 1. It deletes no items, because no list was read to its end.
 - **Other errors**: `401`, `403`, `5xx` and timeouts never set a project to `gone`.
-- **Limit**: the gear asks GitLab only during a sync. A project that nobody syncs any more stays readable until its next sync or until it is deleted by hand. `GET /sync-status` shows how old its data is.
+- **Limit**: for a project that is not `gone`, the gear asks GitLab only during a sync. A project that nobody syncs any more stays readable until its next sync or until it is deleted by hand. `GET /sync-status` shows how old its data is.
 
 #### 3.8.5 Rate Limits
 
@@ -987,7 +1021,7 @@ What still differs is stored as `gaps` in the session's summary: the item, the k
 
 | Phase | Tasks | Share of progress |
 |---|---|---|
-| 1. Check and Discovery | token scopes, server version, project | 2% |
+| 1. Check and Discovery | token scopes, server version, project and its groups | 2% |
 | 2. Listing | changed items, or the full listing when it is due | 13% |
 | 3. Details | batches, diffs, commits, jobs | 80% |
 | 4. Verification | counts, repairs, contributors | 5% |
@@ -1009,15 +1043,15 @@ Estimated requests for a project with 10,000 issues (1,500 open), 5,000 merge re
 
 | | First sync | Repeat sync, nothing changed | Daily sync with full listing and refresh |
 |---|---|---|---|
-| Token, version, project | 3 | 3 | 3 |
+| Token, version, project, its groups | 4 | 4 | 4 |
 | Issue and merge request lists, confidential numbers | 151 | 3 | 103 |
 | Details in batches | 450 | 0 | about 60 |
 | Diffs of merge requests | 5,000 | 0 | 0 |
 | Reactions, for open items that have any | about 250 | 0 | 0 |
 | Other lists, default branch, comment events | about 35 | 9 | about 35 |
-| **Total** | **about 5,900** | **about 15** | **about 200** |
+| **Total** | **about 5,900** | **about 16** | **about 200** |
 
-- The repeat sync meets the 90% of `cpt-cf-gitlab-mirror-fr-cost-efficiency` by far, also at 1,000 merge requests: 15 requests against more than 1,000.
+- The repeat sync meets the 90% of `cpt-cf-gitlab-mirror-fr-cost-efficiency` by far, also at 1,000 merge requests: 16 requests against more than 1,000.
 - The daily sync needs about 3% here. It is not part of that promise, because in a project with few merge requests and very many issues it can reach a third of the first sync.
 - With REST only, the first sync would need about 35,000 requests: one per issue for its comments, and five per merge request.
 
@@ -1067,6 +1101,7 @@ The CLI starts the gear in its own process and calls the same `Service` as the R
 - Batch time with a token, and on a self-hosted server
 - The batches on a CE server; the fields were checked in GitLab's source, not on a running server
 - That deleting a comment and adding a reaction leave `updated_at` unchanged; both are read from GitLab's source, not measured
+- That the platform's access rules let the gear's service account read the secret of a tenant
 - The first version in which GitLab's REST list of branches can be sorted by date; 18.4 sorts by name only
 
 ## 5. Traceability

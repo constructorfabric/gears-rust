@@ -452,7 +452,8 @@ The same holds for a whole project. When a sync finds that GitLab no longer show
 - make sure that the project did not only move, and that the answer is not a passing error
 - stop returning the project and its data through any interface, in the same sync
 - delete the project's data after a configurable time, with a default of 24 hours, without waiting for another sync of that project
-- show the project again, without a new first sync, when GitLab shows it again before that time is over
+- ask GitLab for the project once more right before the deletion, and delete nothing unless GitLab still does not show it
+- show the project again, without a new first sync, when GitLab shows it again before its data is deleted
 
 A refused token or a server that does not answer **MUST NOT** hide or delete a project.
 
@@ -530,6 +531,8 @@ These endpoint families **MUST** be served:
 - `/projects/:id/pipelines` and `/projects/:id/pipelines/:pipeline_id`, with `/jobs`
 - `/projects/:id/deployments`
 - Across the mirrored projects of the connection: `/issues`, `/merge_requests`, `/groups/:id/issues` and `/groups/:id/merge_requests`
+
+A list of a group **MUST** cover the mirrored projects of that group and of all groups inside it. It **MUST** give the same result for the id and for the path of the group.
 
 Where the mirror cannot answer as GitLab does, it **MUST** say so instead of giving a wrong answer:
 
@@ -1019,7 +1022,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 | GitLab REST API v4 | Source of lists and item details | p1 |
 | GitLab GraphQL API | Source of comments in bulk and of commit authors' accounts | p1 |
 | Credential Store gear | Holds the GitLab tokens | p1 |
-| AuthN Resolver gear | Checks the caller's platform token | p1 |
+| AuthN Resolver gear | Checks the caller's platform token, and gives the gear its own identity for work without a caller | p1 |
 | AuthZ Resolver gear | Decides what the caller is allowed to do | p1 |
 | Tenant Resolver gear | Tenant hierarchy for access decisions | p1 |
 | Event Broker gear | Carries state change events once they are built | p3 |
