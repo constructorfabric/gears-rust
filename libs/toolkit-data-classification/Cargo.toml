@@ -1,0 +1,39 @@
+[package]
+name = "cf-gears-toolkit-data-classification"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Marks personal and secret fields of Rust and JSON Schema types, and hides their values"
+readme = "README.md"
+keywords = ["constructorfabric", "cf-gears", "privacy", "redaction"]
+categories = ["data-structures"]
+metadata.docs.rs.all-features = true
+
+[lib]
+name = "toolkit_data_classification"
+
+[lints]
+workspace = true
+
+[features]
+# OpenAPI schema of the types that hide themselves, so they can be fields of a REST DTO.
+utoipa = ["dep:utoipa"]
+
+[dependencies]
+percent-encoding = { workspace = true }
+regex = { workspace = true }
+schemars = { workspace = true, features = ["derive"] }
+secrecy = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+strsim = { workspace = true }
+utoipa = { workspace = true, optional = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+gts = { workspace = true }
+# Path-only: this crate can be published before it, see docs/RELEASING.md.
+toolkit-gts = { package = "cf-gears-toolkit-gts", path = "../toolkit-gts" }

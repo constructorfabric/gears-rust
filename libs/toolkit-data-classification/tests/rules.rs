@@ -1,0 +1,614 @@
+#![allow(clippy::unwrap_used)]
+// The helpers take `json!` literals.
+#![allow(clippy::needless_pass_by_value)]
+//! The rules, on small schemas.
+
+use serde_json::{Value, json};
+use toolkit_data_classification::{
+    DataClass, Issue, IssueKind, KEYWORD, SchemaClassification, lint_schema,
+};
+
+fn object(properties: Value) -> Value {
+    json!({ "type": "object", "properties": properties })
+}
+
+fn field(class: impl Into<Value>) -> Value {
+    json!({ "type": "string", KEYWORD: class.into() })
+}
+
+/// `value` as a reader who may only see public data gets it.
+fn redacted(schema: Value, mut value: Value) -> Value {
+    SchemaClassification::new(schema).redact("", &mut value, DataClass::Public, &Value::Null);
+    value
+}
+
+fn unclassified(schema: Value) -> Vec<String> {
+    SchemaClassification::new(schema).inspect("").unclassified
+}
+
+fn issues(schema: Value) -> Vec<(String, IssueKind)> {
+    into_pairs(SchemaClassification::new(schema).inspect("").issues)
+}
+
+fn into_pairs(issues: Vec<Issue>) -> Vec<(String, IssueKind)> {
+    issues
+        .into_iter()
+        .map(|issue| (issue.location, issue.kind))
+        .collect()
+}
+
+#[test]
+fn a_field_without_a_class_is_public() {
+    let schema = object(json!({ "a": field("public"), "b": { "type": "string" } }));
+    let value = json!({ "a": "x", "b": "y", "undeclared": { "c": "z" } });
+
+    assert_eq!(redacted(schema.clone(), value.clone()), value);
+    assert_eq!(unclassified(schema), ["/b"]);
+}
+
+#[test]
+fn a_reader_sees_every_class_up_to_the_given_one() {
+    let classification = SchemaClassification::new(object(json!({
+        "public": field("public"), "pii": field("pii"), "secret": field("secret")
+    })));
+    let cases = [
+        (DataClass::Public, vec!["/pii", "/secret"]),
+        (DataClass::Pii, vec!["/secret"]),
+        (DataClass::Secret, vec![]),
+    ];
+
+    for (visible, expected) in cases {
+        let mut value = json!({ "public": "a", "pii": "b", "secret": "c" });
+        let hidden = classification.redact("", &mut value, visible, &json!("***"));
+        assert_eq!(hidden, expected);
+        for path in expected {
+            assert_eq!(value.pointer(path), Some(&json!("***")));
+        }
+    }
+}
+
+#[test]
+fn a_mark_that_cannot_be_understood_counts_as_secret() {
+    let invalid = [
+        json!("PII"),
+        json!("internal"),
+        json!(true),
+        json!({ "class": "pii", "pii": ["/a"] }),
+        json!({ "class": "opaque" }),
+        json!({ "class": "opaque", "pii": [] }),
+        json!({ "class": "opaque", "pii": ["a"] }),
+        json!({ "class": "opaque", "pii": ["/a//b"] }),
+        json!({ "class": "opaque", "pii": ["/a~2"] }),
+        json!({ "class": "opaque", "pii": ["/a/*/b"] }),
+        json!({ "class": "opaque", "pii": ["/a/-"] }),
+        json!({ "class": "opaque", "pii": ["/a"], "secret": ["/b"] }),
+    ];
+    let invalid = invalid.into_iter().map(|mark| {
+        (
+            json!({ KEYWORD: mark }),
+            IssueKind::InvalidMark(mark.to_string()),
+        )
+    });
+    let other = [
+        (
+            json!({ "x-cf-data-clasification": "public" }),
+            IssueKind::MisspelledKeyword("x-cf-data-clasification".to_owned()),
+        ),
+        (
+            json!({ "x-cf-pii": true }),
+            IssueKind::UnknownKeyword("x-cf-pii".to_owned()),
+        ),
+        (
+            json!({ "$ref": "gts://other" }),
+            IssueKind::UnresolvedRef("gts://other".to_owned()),
+        ),
+        (
+            json!({ "$dynamicRef": "#a" }),
+            IssueKind::UnresolvedRef("#a".to_owned()),
+        ),
+        (
+            json!({ "$recursiveRef": "#" }),
+            IssueKind::UnresolvedRef("#".to_owned()),
+        ),
+        (
+            json!({ "properties": { KEYWORD: "pii" } }),
+            IssueKind::MarkAmongProperties(KEYWORD.to_owned()),
+        ),
+        (
+            json!({ "properties": { "x-cf-data-clasification": { "class": "opaque", "pii": ["/a"] } } }),
+            IssueKind::MarkAmongProperties("x-cf-data-clasification".to_owned()),
+        ),
+    ];
+
+    for (broken, issue) in invalid.chain(other) {
+        // Another level says `public`.
+        let schema = object(json!({ "a": { "allOf": [field("public"), broken] } }));
+        let classification = SchemaClassification::new(schema.clone());
+        let mut value = json!({ "a": "x" });
+
+        assert_eq!(classification.inspect("").strictest, DataClass::Secret);
+        assert_eq!(issues(schema), [("/a".to_owned(), issue)]);
+        classification.redact("", &mut value, DataClass::Pii, &Value::Null);
+        assert_eq!(value, json!({ "a": null }));
+    }
+}
+
+#[test]
+fn a_mistake_above_the_root_counts_for_the_root() {
+    let mut schema = object(json!({ "data": object(json!({ "a": field("public") })) }));
+    schema[KEYWORD] = json!("typo");
+    let classification = SchemaClassification::new(schema);
+    let mut data = json!({ "a": "x" });
+
+    classification.redact("/data", &mut data, DataClass::Pii, &Value::Null);
+
+    assert_eq!(classification.inspect("/data").issues.len(), 1);
+    assert_eq!(data, Value::Null);
+}
+
+#[test]
+fn a_root_that_the_schema_does_not_declare_is_hidden() {
+    let mut schema = object(json!({ "a": field("public") }));
+    schema["additionalProperties"] = json!(false);
+    let classification = SchemaClassification::new(schema);
+
+    for root in ["/b", "a"] {
+        let mut value = json!("x");
+        classification.redact(root, &mut value, DataClass::Public, &Value::Null);
+        assert_eq!(value, Value::Null);
+        assert_eq!(
+            into_pairs(classification.inspect(root).issues),
+            [(String::new(), IssueKind::RootNotFound)]
+        );
+    }
+}
+
+#[test]
+fn a_class_counts_for_everything_inside() {
+    let mut inner = object(json!({ "a": { "type": "string" }, "b": field("pii") }));
+    inner[KEYWORD] = json!("public");
+    let mut hidden = object(json!({ "a": field("public") }));
+    hidden[KEYWORD] = json!("pii");
+    let schema = object(json!({ "inner": inner, "hidden": hidden }));
+
+    // `public` on `inner` does not hide that `a` can be forgotten.
+    assert_eq!(unclassified(schema.clone()), ["/inner/a"]);
+    assert_eq!(
+        redacted(
+            schema,
+            json!({ "inner": { "a": "x", "b": "y" }, "hidden": { "a": "z" } })
+        ),
+        json!({ "inner": { "a": "x", "b": null }, "hidden": null })
+    );
+}
+
+#[test]
+fn every_branch_of_a_union_counts() {
+    let schema = object(json!({
+        "a": { "anyOf": [field("public"), field("pii")] },
+        "b": { "oneOf": [object(json!({ "c": field("pii") })), { "type": "string" }] },
+        "c": { "if": { "type": "string" }, "then": field("pii"), "else": field("public") }
+    }));
+
+    assert_eq!(
+        redacted(
+            schema.clone(),
+            json!({ "a": "x", "b": { "c": "y" }, "c": "z" })
+        ),
+        json!({ "a": null, "b": { "c": null }, "c": null })
+    );
+    assert_eq!(redacted(schema, json!({ "b": "x" })), json!({ "b": "x" }));
+}
+
+#[test]
+fn maps_follow_the_schema_of_their_values() {
+    let schema = object(json!({
+        "open": { "type": "object", "additionalProperties": field("pii") },
+        "pattern": { "type": "object", "patternProperties": { "^p_": field("pii") } },
+        // Rust cannot compile a look-around, so the pattern matches every name.
+        "lookahead": {
+            "type": "object",
+            "properties": { "a": field("public") },
+            "patternProperties": { "^(?=x)": field("pii") }
+        }
+    }));
+
+    assert_eq!(
+        redacted(
+            schema,
+            json!({
+                "open": { "k": "x" },
+                "pattern": { "p_1": "x", "other": "z" },
+                "lookahead": { "a": "x" }
+            })
+        ),
+        json!({
+            "open": { "k": null },
+            "pattern": { "p_1": null, "other": "z" },
+            "lookahead": { "a": null }
+        })
+    );
+}
+
+#[test]
+fn lists_and_tuples_follow_the_schema_of_their_elements() {
+    let schema = object(json!({
+        "list": { "type": "array", "items": field("pii") },
+        "tuple": { "type": "array", "items": [field("public"), field("pii")], "additionalItems": field("public") },
+        "prefix": { "type": "array", "prefixItems": [field("pii")], "items": field("public") },
+        "any": { "type": "array", "items": true }
+    }));
+
+    assert_eq!(unclassified(schema.clone()), ["/any/*"]);
+    assert_eq!(
+        redacted(
+            schema,
+            json!({ "list": ["a"], "tuple": ["a", "b", "c"], "prefix": ["a", "b"], "any": ["a"] })
+        ),
+        json!({ "list": [null], "tuple": ["a", null, "c"], "prefix": [null, "b"], "any": ["a"] })
+    );
+}
+
+#[test]
+fn a_recursive_type_ends() {
+    let schema = json!({
+        "$ref": "#/definitions/Node",
+        "definitions": { "Node": object(json!({
+            "name": field("pii"),
+            "note": { "type": "string" },
+            "children": { "type": "array", "items": { "$ref": "#/definitions/Node" } }
+        })) }
+    });
+
+    assert_eq!(unclassified(schema.clone()), ["/children/*/note", "/note"]);
+    assert_eq!(
+        redacted(
+            schema,
+            json!({ "name": "a", "children": [{ "name": "b", "children": [] }] })
+        ),
+        json!({ "name": null, "children": [{ "name": null, "children": [] }] })
+    );
+}
+
+#[test]
+fn an_opaque_value_is_hidden_where_its_structure_ends() {
+    let schema = object(json!({
+        "blob": { KEYWORD: { "class": "opaque", "pii": ["/user/email", "/a~1b"] } }
+    }));
+    let cases = [
+        (json!({ "x": 1 }), json!({ "x": 1 })),
+        (json!({ "a/b": 1 }), json!({ "a/b": null })),
+        (json!({ "user": null }), json!({ "user": null })),
+        (
+            json!({ "user": { "email": { "v": 1 }, "id": 2 } }),
+            json!({ "user": { "email": null, "id": 2 } }),
+        ),
+        (json!({ "user": "maria" }), json!({ "user": null })),
+        (
+            json!({ "user": [{ "email": "m", "id": 1 }, "maria"] }),
+            json!({ "user": [{ "email": null, "id": 1 }, null] }),
+        ),
+        (json!("{\"user\":1}"), json!(null)),
+    ];
+
+    assert_eq!(issues(schema.clone()), []);
+    for (value, expected) in cases {
+        assert_eq!(
+            redacted(schema.clone(), json!({ "blob": value })),
+            json!({ "blob": expected })
+        );
+    }
+}
+
+#[test]
+fn an_opaque_path_can_name_a_list_element() {
+    let hide = |path: &str, value: Value| {
+        redacted(
+            json!({ KEYWORD: { "class": "opaque", "pii": [path] } }),
+            value,
+        )
+    };
+
+    assert_eq!(
+        hide("/a/0/b", json!({ "a": [{ "b": 1 }, { "b": 2 }, "x"] })),
+        json!({ "a": [{ "b": null }, { "b": 2 }, "x"] })
+    );
+    assert_eq!(hide("/1", json!(["x", "y"])), json!(["x", null]));
+    // A number can be a key, also in a list of maps.
+    assert_eq!(
+        hide("/7/b", json!([{ "7": { "b": 1 }, "8": 2 }])),
+        json!([{ "7": { "b": null }, "8": 2 }])
+    );
+    assert_eq!(hide("/7/b", json!({ "7": "x" })), json!({ "7": null }));
+}
+
+#[test]
+fn a_path_above_the_root_counts_below_it() {
+    let mut data = object(json!({ "payload": object(json!({ "user": {}, "ip": {} })) }));
+    data[KEYWORD] = json!({ "class": "opaque", "pii": ["/payload/user/email", "/payload/ip"] });
+    let classification = SchemaClassification::new(object(json!({ "data": data })));
+    let full = json!({ "payload": { "user": { "email": "m", "id": 1 }, "ip": "1.2.3.4" } });
+    let expected = json!({ "payload": { "user": { "email": null, "id": 1 }, "ip": null } });
+
+    for root in [
+        "/data",
+        "/data/payload",
+        "/data/payload/user",
+        "/data/payload/ip",
+    ] {
+        let path = root.trim_start_matches("/data");
+        let mut value = full.pointer(path).unwrap().clone();
+
+        classification.redact(root, &mut value, DataClass::Public, &Value::Null);
+
+        assert_eq!(Some(&value), expected.pointer(path), "{root}");
+        assert_eq!(classification.inspect(root).strictest, DataClass::Pii);
+    }
+}
+
+#[test]
+fn unevaluated_parts_have_a_class() {
+    let base = object(json!({ "a": field("public") }));
+    let schema = json!({
+        "$defs": { "Base": base },
+        "allOf": [{ "$ref": "#/$defs/Base" }],
+        "anyOf": [object(json!({ "maybe": field("public") })), {}],
+        "properties": {
+            "list": { "prefixItems": [field("public")], "unevaluatedItems": field("pii") }
+        },
+        "unevaluatedProperties": field("pii")
+    });
+
+    assert_eq!(
+        redacted(
+            schema.clone(),
+            json!({ "a": 1, "maybe": 2, "other": 3, "list": [4, 5] })
+        ),
+        json!({ "a": 1, "maybe": null, "other": null, "list": [4, null] })
+    );
+    assert_eq!(unclassified(schema), [""; 0]);
+}
+
+#[test]
+fn a_ref_can_be_percent_encoded() {
+    let schema = json!({
+        "$defs": { "A b/\u{e9}%": field("pii"), "Plain": field("public") },
+        "properties": {
+            "a": { "$ref": "#/$defs/A%20b~1%C3%A9%25" },
+            "b": { "$ref": "#/%24defs/Plain" },
+            "c": { "$ref": "#/$defs/%FF" }
+        }
+    });
+
+    assert_eq!(
+        issues(schema.clone()),
+        [(
+            "/c".to_owned(),
+            IssueKind::UnresolvedRef("#/$defs/%FF".to_owned())
+        )]
+    );
+    assert_eq!(
+        redacted(schema, json!({ "a": 1, "b": 2, "c": 3 })),
+        json!({ "a": null, "b": 2, "c": null })
+    );
+}
+
+#[test]
+fn a_described_opaque_value_follows_its_paths_and_its_fields() {
+    let opaque = json!({ KEYWORD: { "class": "opaque", "pii": ["/email"] } });
+    let described = object(json!({ "email": field("public"), "phone": field("pii") }));
+
+    assert_eq!(
+        redacted(
+            json!({ "allOf": [opaque, described] }),
+            json!({ "email": "x", "phone": "y", "note": "z" })
+        ),
+        json!({ "email": null, "phone": null, "note": "z" })
+    );
+}
+
+#[test]
+fn the_strictest_class_can_be_compared_with_the_class_of_a_whole_value() {
+    let strictest = |schema: Value| {
+        SchemaClassification::new(object(json!({ "value": schema })))
+            .inspect("/value")
+            .strictest
+    };
+
+    assert_eq!(strictest(json!({ "type": "string" })), DataClass::Public);
+    assert_eq!(
+        strictest(json!({ KEYWORD: { "class": "opaque", "pii": ["/a"] } })),
+        DataClass::Pii
+    );
+    assert_eq!(
+        strictest(object(json!({ "a": field("pii"), "b": field("secret") }))),
+        DataClass::Secret
+    );
+}
+
+#[test]
+fn misprints_of_the_keyword_are_found() {
+    for misprint in [
+        "x-cf-data-clasification",
+        "x-cf-data-classificaton",
+        "x-cf-data_classification",
+        "X-CF-Data-Classification",
+        "x-data-classification",
+        "cf-data-classification",
+        "x-cf-classification",
+        "dataClassification",
+    ] {
+        let schema = object(json!({ "a": { "type": "array", "items": { misprint: "pii" } } }));
+        assert_eq!(
+            into_pairs(lint_schema(&schema)),
+            [(
+                "/properties/a/items".to_owned(),
+                IssueKind::MisspelledKeyword(misprint.to_owned())
+            )]
+        );
+    }
+}
+
+#[test]
+fn names_that_are_not_keywords_are_not_misprints() {
+    let schema = json!({
+        "type": "object",
+        "properties": { "data_classification": { "type": "string", "x-enum-descriptions": [] } },
+        "x-gts-traits": { "data_classification": "pii" },
+        "x-gts-traits-schema": { "properties": { "data_classification": { "type": "string" } } },
+        "classification": 1
+    });
+
+    assert_eq!(lint_schema(&schema), []);
+    assert_eq!(issues(schema), []);
+}
+
+#[test]
+fn lint_finds_what_a_document_loses_or_misstates() {
+    let schema = json!({
+        "allOf": [object(json!({ "a": { "$ref": "#/definitions/A", KEYWORD: "pii" } }))],
+        "definitions": { "A": field("PII"), "B": { "x-cf-pii": true, "x-other-pii": true } },
+        "properties": { KEYWORD: "pii", "data_classification": { "type": "string" } }
+    });
+
+    assert_eq!(
+        into_pairs(lint_schema(&schema)),
+        [
+            (
+                String::new(),
+                IssueKind::MarkAmongProperties(KEYWORD.to_owned())
+            ),
+            ("/allOf/0/properties/a".to_owned(), IssueKind::BesideRef),
+            (
+                "/definitions/A".to_owned(),
+                IssueKind::InvalidMark("\"PII\"".to_owned())
+            ),
+            (
+                "/definitions/B".to_owned(),
+                IssueKind::UnknownKeyword("x-cf-pii".to_owned())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn a_class_has_one_spelling() {
+    for class in [DataClass::Public, DataClass::Pii, DataClass::Secret] {
+        assert_eq!(class.as_str().parse(), Ok(class));
+        assert_eq!(serde_json::to_value(class).unwrap(), class.as_str());
+        assert_eq!(class.to_string(), class.as_str());
+    }
+    assert_eq!(
+        "Pii".parse::<DataClass>().unwrap_err().to_string(),
+        "unknown data class `Pii`"
+    );
+    assert!(DataClass::Public < DataClass::Pii && DataClass::Pii < DataClass::Secret);
+}
+
+#[test]
+fn an_issue_says_where_and_what() {
+    let issue = Issue {
+        location: String::new(),
+        kind: IssueKind::InvalidMark("\"PII\"".to_owned()),
+    };
+
+    assert_eq!(
+        issue.to_string(),
+        "/: invalid `x-cf-data-classification`: \"PII\""
+    );
+}
+
+/// It is not known if the pattern matches, so both classes count.
+#[test]
+fn a_pattern_that_cannot_be_compiled_does_not_replace_the_class_of_other_names() {
+    let schema = json!({
+        "type": "object",
+        "patternProperties": { "^(?!x-)": { "type": "string" } },
+        "additionalProperties": field("pii")
+    });
+
+    assert_eq!(
+        redacted(schema, json!({ "x-email": "maria" })),
+        json!({ "x-email": null })
+    );
+}
+
+#[test]
+fn a_value_of_another_type_than_the_schema_is_hidden_if_a_part_has_a_class() {
+    let schema = object(json!({
+        "user": object(json!({ "email": field("pii") })),
+        "untyped": { "properties": { "email": field("pii") } },
+        "list": { "type": "array", "items": field("pii") },
+        "deep": object(json!({ "a": object(json!({ "b": field("pii") })) })),
+        "opaque_part": object(json!({
+            "a": { KEYWORD: { "class": "opaque", "pii": ["/b"] } }
+        })),
+        "harmless": object(json!({ "a": { "type": "string" } }))
+    }));
+    let cases = [
+        (json!({ "user": "maria" }), json!({ "user": null })),
+        (
+            json!({ "user": [{ "email": "maria" }] }),
+            json!({ "user": null }),
+        ),
+        (json!({ "untyped": "maria" }), json!({ "untyped": null })),
+        (json!({ "list": "maria" }), json!({ "list": null })),
+        (json!({ "list": { "0": "m" } }), json!({ "list": null })),
+        (json!({ "deep": "maria" }), json!({ "deep": null })),
+        (json!({ "opaque_part": 1 }), json!({ "opaque_part": null })),
+        // Nothing in it has a class.
+        (json!({ "harmless": "x" }), json!({ "harmless": "x" })),
+    ];
+
+    for (value, expected) in cases {
+        assert_eq!(redacted(schema.clone(), value), expected);
+    }
+
+    // The reader may see every class that is in it.
+    let mut value = json!({ "user": "maria" });
+    let hidden =
+        SchemaClassification::new(schema).redact("", &mut value, DataClass::Pii, &Value::Null);
+    assert_eq!((value, hidden), (json!({ "user": "maria" }), vec![]));
+}
+
+#[test]
+fn a_value_that_the_schema_allows_beside_an_object_stays_visible() {
+    let user = object(json!({ "email": field("pii") }));
+    for other in [
+        json!({ "type": "string" }),
+        json!({ "const": "nobody" }),
+        json!({ "enum": ["nobody", 1] }),
+    ] {
+        let schema = object(json!({ "user": { "anyOf": [user, other] } }));
+        let value = json!({ "user": "nobody" });
+        assert_eq!(redacted(schema, value.clone()), value);
+    }
+    let several = json!({
+        "type": ["object", "integer", "null"], "properties": { "email": field("pii") }
+    });
+    for value in [json!(1), Value::Null, json!({ "id": 1 })] {
+        assert_eq!(redacted(several.clone(), value.clone()), value);
+    }
+}
+
+#[test]
+fn a_property_that_the_schema_forbids_is_hidden() {
+    let mut schema = object(json!({ "a": { "type": "string" } }));
+    let value = json!({ "a": "x", "new": "y" });
+    assert_eq!(redacted(schema.clone(), value.clone()), value);
+
+    schema["additionalProperties"] = json!(false);
+
+    assert_eq!(
+        redacted(schema.clone(), value.clone()),
+        json!({ "a": "x", "new": null })
+    );
+    let mut for_everything = value.clone();
+    SchemaClassification::new(schema).redact(
+        "",
+        &mut for_everything,
+        DataClass::Secret,
+        &Value::Null,
+    );
+    assert_eq!(for_everything, value);
+}

@@ -30,6 +30,7 @@ fn validate_password(password: &str) -> Result<(), ValidationError> {
 - **Never commit secrets** to version control
 - **Use environment variables** for configuration
 - **Rotate secrets regularly**
+- **Hold a secret as `SecretString` and a personal text as `PiiString` from `toolkit-data-classification`**, never as `String`. For other types, use `Secret<T>` and `Pii<T>`. Existing code can keep `toolkit_utils::SecretString` or `secrecy::SecretString`, but not in a type with a JSON Schema. See [Data Classification](../docs/toolkit_unified_system/17_data_classification.md)
 - **Use secure random generation** for tokens
 
 ```rust

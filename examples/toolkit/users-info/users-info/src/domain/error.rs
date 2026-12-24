@@ -1,4 +1,5 @@
 use thiserror::Error;
+use toolkit_data_classification::PiiString;
 use toolkit_db::DbError;
 use toolkit_db::secure::InfraError;
 use toolkit_db::secure::ScopeError;
@@ -12,11 +13,12 @@ pub enum DomainError {
     #[error("User not found: {id}")]
     UserNotFound { id: Uuid },
 
-    #[error("User with email '{email}' already exists")]
-    EmailAlreadyExists { email: String },
+    // The texts of errors get into logs and answers, so they do not contain the email.
+    #[error("User with this email already exists")]
+    EmailAlreadyExists { email: PiiString },
 
-    #[error("Invalid email format: '{email}'")]
-    InvalidEmail { email: String },
+    #[error("Invalid email format")]
+    InvalidEmail { email: PiiString },
 
     #[error("Display name cannot be empty")]
     EmptyDisplayName,
@@ -47,13 +49,17 @@ impl DomainError {
     }
 
     #[must_use]
-    pub fn email_already_exists(email: String) -> Self {
-        Self::EmailAlreadyExists { email }
+    pub fn email_already_exists(email: impl Into<PiiString>) -> Self {
+        Self::EmailAlreadyExists {
+            email: email.into(),
+        }
     }
 
     #[must_use]
-    pub fn invalid_email(email: String) -> Self {
-        Self::InvalidEmail { email }
+    pub fn invalid_email(email: impl Into<PiiString>) -> Self {
+        Self::InvalidEmail {
+            email: email.into(),
+        }
     }
 
     #[must_use]

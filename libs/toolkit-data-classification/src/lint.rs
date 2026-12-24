@@ -1,0 +1,143 @@
+//! Finds misprints in one schema document.
+
+use serde_json::{Map, Value};
+
+use crate::{
+    DataClass, Issue, IssueKind, KEYWORD, Mark, REDACTED, is_mark_among_properties, join_pointer,
+    parse_mark,
+};
+
+/// Keywords whose value is a map of names to schemas.
+const SCHEMA_MAPS: [&str; 6] = [
+    "properties",
+    "patternProperties",
+    "definitions",
+    "$defs",
+    "dependencies",
+    "dependentSchemas",
+];
+
+/// Keywords whose value is a schema or a list of schemas.
+const SCHEMAS: [&str; 15] = [
+    "additionalItems",
+    "additionalProperties",
+    "allOf",
+    "anyOf",
+    "contains",
+    "else",
+    "if",
+    "items",
+    "not",
+    "oneOf",
+    "prefixItems",
+    "propertyNames",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+];
+
+/// [`KEYWORD`] and its likely short forms, normalized.
+const KEYWORD_FORMS: [&str; 3] = [
+    "xcfdataclassification",
+    "xdataclassification",
+    "dataclassification",
+];
+
+/// The prefix of the keywords of the platform.
+const PLATFORM_PREFIX: &str = "x-cf-";
+
+/// How similar a keyword must be to count as a misprint.
+const MISPRINT_SIMILARITY: f64 = 0.8;
+
+/// Finds misspelled keywords, invalid marks, and marks that can get lost, in a
+/// schema document as it is written.
+///
+/// Run it on schemas that are written by hand. For a GTS type, run it on the
+/// document before GTS resolves it: a mark that got lost cannot be found later,
+/// and its field is then public.
+#[must_use]
+pub fn lint_schema(schema: &Value) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    lint_node(schema, "", &mut issues);
+    issues
+}
+
+fn lint_node(schema: &Value, location: &str, issues: &mut Vec<Issue>) {
+    let Value::Object(node) = schema else {
+        return;
+    };
+    lint_marks(node, location, issues);
+    for (keyword, value) in node {
+        let location = join_pointer(location, keyword);
+        match value {
+            Value::Object(schemas) if SCHEMA_MAPS.contains(&keyword.as_str()) => {
+                for (name, schema) in schemas {
+                    lint_node(schema, &join_pointer(&location, name), issues);
+                }
+            }
+            Value::Array(schemas) if SCHEMAS.contains(&keyword.as_str()) => {
+                for (index, schema) in schemas.iter().enumerate() {
+                    lint_node(schema, &join_pointer(&location, &index.to_string()), issues);
+                }
+            }
+            _ if SCHEMAS.contains(&keyword.as_str()) => lint_node(value, &location, issues),
+            _ => {}
+        }
+    }
+}
+
+fn lint_marks(node: &Map<String, Value>, location: &str, issues: &mut Vec<Issue>) {
+    let mut report = |kind| {
+        issues.push(Issue {
+            location: location.to_owned(),
+            kind,
+        });
+    };
+    if let Some(mark) = node.get(KEYWORD) {
+        if let Err(found) = parse_mark(mark) {
+            report(IssueKind::InvalidMark(found));
+        }
+        if node.contains_key("$ref") {
+            report(IssueKind::BesideRef);
+        }
+        let is_public = matches!(parse_mark(mark), Ok(Mark::Class(DataClass::Public)));
+        let default = node.get("default").and_then(Value::as_str);
+        if !is_public && default.is_some_and(|text| !matches!(text, "" | REDACTED)) {
+            report(IssueKind::DefaultWithValue);
+        }
+    }
+    for keyword in node.keys().filter(|keyword| *keyword != KEYWORD) {
+        if is_misprint(keyword) {
+            report(IssueKind::MisspelledKeyword(keyword.clone()));
+        } else if is_unknown_platform_keyword(keyword) {
+            report(IssueKind::UnknownKeyword(keyword.clone()));
+        }
+    }
+    let properties = node.get("properties").and_then(Value::as_object);
+    for (name, entry) in properties.into_iter().flatten() {
+        if (name == KEYWORD || is_misprint(name)) && is_mark_among_properties(entry) {
+            report(IssueKind::MarkAmongProperties(name.clone()));
+        }
+    }
+}
+
+/// Whether the keyword belongs to the platform, but is neither [`KEYWORD`] nor a
+/// misprint of it.
+pub fn is_unknown_platform_keyword(keyword: &str) -> bool {
+    keyword.starts_with(PLATFORM_PREFIX) && keyword != KEYWORD && !is_misprint(keyword)
+}
+
+/// Whether the keyword looks like [`KEYWORD`] but is written differently.
+pub fn is_misprint(keyword: &str) -> bool {
+    if keyword == KEYWORD {
+        return false;
+    }
+    let normalized: String = keyword
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    KEYWORD_FORMS
+        .iter()
+        .any(|form| strsim::normalized_levenshtein(&normalized, form) >= MISPRINT_SIMILARITY)
+}

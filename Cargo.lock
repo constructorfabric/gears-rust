@@ -5068,6 +5068,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "cf-gears-toolkit-data-classification"
+version = "0.1.0"
+dependencies = [
+ "cf-gears-toolkit-gts",
+ "gts",
+ "percent-encoding",
+ "regex",
+ "schemars 1.2.3",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "strsim",
+ "utoipa",
+ "zeroize",
+]
+
+[[package]]
 name = "cf-gears-toolkit-db"
 version = "0.20.0"
 dependencies = [
@@ -13600,6 +13617,7 @@ dependencies = [
  "cf-gears-authz-resolver-sdk",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-data-classification",
  "cf-gears-toolkit-db",
  "cf-gears-toolkit-db-macros",
  "cf-gears-toolkit-http",

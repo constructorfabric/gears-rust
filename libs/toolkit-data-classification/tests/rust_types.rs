@@ -1,0 +1,739 @@
+//! Marks on normal Rust types.
+
+use std::collections::HashMap;
+
+use schemars::JsonSchema;
+use serde::ser::Error;
+use serde::{Serialize, Serializer};
+use serde_json::{Value, json};
+use toolkit_data_classification::{
+    DataClass, Exposed, Issue, IssueKind, KEYWORD, Pii, PiiString, Redacted, SchemaClassification,
+    Secret, SecretString, classify, lint_schema,
+};
+
+#[derive(Serialize, JsonSchema)]
+struct Contact {
+    #[schemars(transform = classify::pii)]
+    email: String,
+    role: String,
+}
+
+fn contact() -> Contact {
+    Contact {
+        email: "maria@example.com".to_owned(),
+        role: "admin".to_owned(),
+    }
+}
+
+fn printed<T: Serialize + JsonSchema + 'static>(value: &T) -> Value {
+    let display = Redacted::new(value).to_string();
+    assert_eq!(display, format!("{:?}", Redacted::new(value)));
+    serde_json::from_str(&display).unwrap_or(Value::String(display))
+}
+
+#[test]
+fn a_log_shows_only_public_fields() {
+    #[derive(Serialize, JsonSchema)]
+    struct Account {
+        id: u32,
+        token: Exposed<SecretString>,
+        owner: Contact,
+        backup: Option<Exposed<Pii<Contact>>>,
+        members: Vec<Contact>,
+        by_name: HashMap<String, Contact>,
+    }
+
+    assert_eq!(
+        printed(&Account {
+            id: 1,
+            token: "t-1".into(),
+            owner: contact(),
+            backup: Some(contact().into()),
+            members: vec![contact()],
+            by_name: HashMap::from([("a".to_owned(), contact())]),
+        }),
+        json!({
+            "id": 1,
+            "token": "[REDACTED]",
+            "owner": { "email": "[REDACTED]", "role": "admin" },
+            "backup": "[REDACTED]",
+            "members": [{ "email": "[REDACTED]", "role": "admin" }],
+            "by_name": { "a": { "email": "[REDACTED]", "role": "admin" } }
+        })
+    );
+}
+
+#[test]
+fn fields_are_found_under_the_names_that_are_written() {
+    #[derive(Serialize, serde::Deserialize, JsonSchema)]
+    #[serde(rename_all = "camelCase")]
+    struct Login {
+        #[schemars(transform = classify::pii)]
+        pass_word: String,
+        #[serde(rename(serialize = "out", deserialize = "in"))]
+        #[schemars(transform = classify::pii)]
+        renamed: String,
+        #[serde(skip_deserializing)]
+        #[schemars(transform = classify::pii)]
+        only_written: String,
+    }
+
+    assert_eq!(
+        printed(&Login {
+            pass_word: "a".to_owned(),
+            renamed: "b".to_owned(),
+            only_written: "c".to_owned(),
+        }),
+        json!({ "passWord": "[REDACTED]", "out": "[REDACTED]", "onlyWritten": "[REDACTED]" })
+    );
+}
+
+#[test]
+fn enums_and_wrappers_keep_their_marks() {
+    #[derive(Serialize, JsonSchema)]
+    enum Target {
+        Person {
+            #[schemars(transform = classify::pii)]
+            email: String,
+        },
+        Server(String),
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(transform = classify::pii)]
+    struct Phone(String);
+
+    assert_eq!(
+        printed(&vec![
+            Target::Person {
+                email: "a".to_owned()
+            },
+            Target::Server("s-1".to_owned())
+        ]),
+        json!([{ "Person": { "email": "[REDACTED]" } }, { "Server": "s-1" }])
+    );
+    assert_eq!(printed(&vec![Phone("1".to_owned())]), json!(["[REDACTED]"]));
+}
+
+/// The schema of an inlined type stands in the field itself, together with its
+/// mark.
+#[test]
+fn a_field_cannot_weaken_the_class_of_its_type() {
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(inline)]
+    struct Key(Exposed<SecretString>);
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(inline, transform = classify::opaque(&["/a"]))]
+    struct Blob(Value);
+    #[derive(Serialize, JsonSchema)]
+    struct Holder {
+        #[schemars(transform = classify::public)]
+        public_key: Key,
+        #[schemars(transform = classify::pii)]
+        pii_key: Option<Key>,
+        #[schemars(transform = classify::opaque(&["/a"]))]
+        opaque_key: Key,
+        #[schemars(transform = classify::public)]
+        public_blob: Blob,
+        #[schemars(transform = classify::opaque(&["/b"]))]
+        blob: Blob,
+        #[schemars(transform = classify::pii)]
+        pii_blob: Blob,
+    }
+    let key = || Key("k".into());
+    let blob = || Blob(json!({ "a": 1, "b": 2, "c": 3 }));
+    let mut value = serde_json::to_value(Holder {
+        public_key: key(),
+        pii_key: Some(key()),
+        opaque_key: key(),
+        public_blob: blob(),
+        blob: blob(),
+        pii_blob: blob(),
+    })
+    .unwrap();
+    let classification = SchemaClassification::of::<Holder>();
+
+    classification.redact("", &mut value, DataClass::Pii, &Value::Null);
+    assert_eq!(
+        [
+            &value["public_key"],
+            &value["pii_key"],
+            &value["opaque_key"]
+        ],
+        [&Value::Null; 3]
+    );
+
+    classification.redact("", &mut value, DataClass::Public, &Value::Null);
+    assert_eq!(value["public_blob"], json!({ "a": null, "b": 2, "c": 3 }));
+    assert_eq!(value["blob"], json!({ "a": null, "b": null, "c": 3 }));
+    assert_eq!(value["pii_blob"], Value::Null);
+}
+
+/// This documents a limit of `schemars`, see the README. If the test fails, the
+/// limit is gone.
+#[test]
+fn a_mark_on_a_flattened_field_is_lost() {
+    #[derive(Serialize, JsonSchema)]
+    struct Plain {
+        name: String,
+    }
+    #[derive(Serialize, JsonSchema)]
+    struct Marked {
+        #[serde(flatten)]
+        #[schemars(transform = classify::pii)]
+        lost: Plain,
+        #[serde(flatten)]
+        kept: Contact,
+    }
+
+    assert_eq!(
+        printed(&Marked {
+            lost: Plain {
+                name: "Maria".to_owned()
+            },
+            kept: contact(),
+        }),
+        json!({ "name": "Maria", "email": "[REDACTED]", "role": "admin" })
+    );
+}
+
+#[test]
+fn a_value_that_cannot_be_serialized_does_not_reach_the_log() {
+    #[derive(JsonSchema)]
+    struct Broken;
+    impl Serialize for Broken {
+        fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(S::Error::custom("the value hunter2 is wrong"))
+        }
+    }
+
+    let printed = Redacted::new(&Broken).to_string();
+
+    assert!(printed.ends_with("Broken cannot be serialized>"));
+    assert!(!printed.contains("hunter2"));
+}
+
+#[test]
+fn a_mark_never_stands_next_to_a_ref() {
+    #[derive(Serialize, JsonSchema)]
+    struct Holder {
+        /// `schemars` writes this text next to the `$ref`.
+        #[schemars(transform = classify::pii)]
+        marked: Contact,
+        /// The same.
+        typed: Pii<Contact>,
+    }
+    let schema = schemars::schema_for!(Holder).to_value();
+
+    assert_eq!(lint_schema(&schema), []);
+    for field in ["marked", "typed"] {
+        assert_eq!(schema["properties"][field][KEYWORD], "pii");
+        assert_eq!(
+            schema["properties"][field]["allOf"],
+            json!([{ "$ref": "#/$defs/Contact" }, { KEYWORD: "pii" }])
+        );
+    }
+}
+
+#[test]
+fn types_do_not_share_a_classification() {
+    #[derive(Serialize, JsonSchema)]
+    struct Other {
+        email: String,
+    }
+
+    for _ in 0..2 {
+        assert_eq!(
+            SchemaClassification::of::<Contact>().inspect("").strictest,
+            DataClass::Pii
+        );
+        assert_eq!(
+            SchemaClassification::of::<Other>().inspect("").strictest,
+            DataClass::Public
+        );
+    }
+}
+
+/// `schemars` keeps only one keyword when it merges flattened types.
+#[test]
+fn flattened_types_with_different_classes_keep_the_strictest() {
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(transform = classify::public)]
+    struct Label {
+        label: String,
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(transform = classify::pii)]
+    struct Person {
+        name: String,
+    }
+    #[derive(Serialize, JsonSchema, zeroize::Zeroize)]
+    struct Token {
+        token: String,
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(transform = classify::opaque(&["/email"]))]
+    struct Extra(Value);
+    #[derive(Serialize, JsonSchema)]
+    struct Two<A, B> {
+        #[serde(flatten)]
+        a: A,
+        #[serde(flatten)]
+        b: B,
+    }
+    fn shown<A, B>(a: A, b: B, visible: DataClass) -> String
+    where
+        A: Serialize + JsonSchema + 'static,
+        B: Serialize + JsonSchema + 'static,
+    {
+        let mut value = serde_json::to_value(Two { a, b }).unwrap();
+        let classification = SchemaClassification::of::<Two<A, B>>();
+        classification.redact("", &mut value, visible, &Value::Null);
+        value.to_string()
+    }
+    let label = || Label {
+        label: "l".to_owned(),
+    };
+    let person = || Person {
+        name: "maria".to_owned(),
+    };
+    let token = || {
+        Exposed::<Secret<Token>>::from(Token {
+            token: "t-1".to_owned(),
+        })
+    };
+    let typed_person = || Exposed::<Pii<Person>>::from(person());
+    let extra = || Extra(json!({ "email": "maria" }));
+
+    for text in [
+        shown(label(), person(), DataClass::Public),
+        shown(person(), label(), DataClass::Public),
+        shown(label(), extra(), DataClass::Public),
+        shown(extra(), label(), DataClass::Public),
+        shown(person(), token(), DataClass::Pii),
+        shown(token(), person(), DataClass::Pii),
+        shown(label(), token(), DataClass::Pii),
+        shown(typed_person(), token(), DataClass::Pii),
+        shown(typed_person(), label(), DataClass::Public),
+    ] {
+        assert!(!text.contains("maria") && !text.contains("t-1"), "{text}");
+    }
+}
+
+/// It fails and does not lose the fields without a warning.
+#[test]
+fn a_hidden_struct_cannot_be_flattened() {
+    #[derive(Serialize)]
+    struct Outer {
+        #[serde(flatten)]
+        contact: Pii<Contact>,
+    }
+
+    let error = serde_json::to_value(Outer {
+        contact: contact().into(),
+    })
+    .unwrap_err();
+
+    assert!(!error.to_string().contains("maria"), "{error}");
+}
+
+#[test]
+fn the_types_mean_the_same_as_the_marks() {
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct Typed {
+        email: PiiString,
+        old_email: Option<PiiString>,
+        phones: Vec<PiiString>,
+        birth_year: Option<Pii<u16>>,
+        contact: Pii<Contact>,
+        details: Exposed<Pii<Value>>,
+    }
+    #[derive(JsonSchema)]
+    #[schemars(rename = "Typed")]
+    #[allow(dead_code)]
+    struct Marked {
+        #[schemars(transform = classify::pii)]
+        email: String,
+        #[schemars(transform = classify::pii)]
+        old_email: Option<String>,
+        phones: Vec<Phone>,
+        #[schemars(transform = classify::pii)]
+        birth_year: Option<u16>,
+        #[schemars(transform = classify::pii)]
+        contact: Contact,
+        #[schemars(transform = classify::pii)]
+        details: Value,
+    }
+    #[derive(JsonSchema)]
+    #[schemars(inline, transform = classify::pii)]
+    #[allow(dead_code)]
+    struct Phone(String);
+
+    let typed = schemars::schema_for!(Typed).to_value();
+
+    assert_eq!(typed, schemars::schema_for!(Marked).to_value());
+    assert_eq!(lint_schema(&typed), []);
+    let inspection = SchemaClassification::of::<Typed>().inspect("");
+    assert_eq!(inspection.unclassified, [""; 0]);
+    assert_eq!(inspection.strictest, DataClass::Pii);
+}
+
+#[test]
+fn a_mark_cannot_make_a_type_weaker() {
+    #[derive(JsonSchema)]
+    #[allow(dead_code)]
+    struct Holder {
+        #[schemars(transform = classify::public)]
+        token: SecretString,
+        #[schemars(transform = classify::pii)]
+        key: Secret<Vec<u8>>,
+    }
+    let schema = schemars::schema_for!(Holder).to_value();
+
+    assert_eq!(schema["properties"]["token"][KEYWORD], "secret");
+    assert_eq!(schema["properties"]["key"][KEYWORD], "secret");
+}
+
+#[derive(Serialize, JsonSchema)]
+struct Profile {
+    id: u32,
+    email: Exposed<PiiString>,
+    /// Nobody asked to expose it.
+    phone: PiiString,
+    birth_year: Exposed<Pii<u16>>,
+    token: SecretString,
+}
+
+fn profile() -> Profile {
+    Profile {
+        id: 1,
+        email: "maria@example.com".into(),
+        phone: "+1".into(),
+        birth_year: 1990.into(),
+        token: "t-1".into(),
+    }
+}
+
+#[test]
+fn an_answer_shows_what_the_reader_may_see() {
+    let cases = [
+        (
+            DataClass::Public,
+            json!({ "id": 1, "email": null, "phone": null, "birth_year": null, "token": null }),
+        ),
+        (
+            DataClass::Pii,
+            json!({
+                "id": 1,
+                "email": "maria@example.com",
+                "phone": "[REDACTED]",
+                "birth_year": 1990,
+                "token": null
+            }),
+        ),
+        // The type of a secret hides it, whatever the reader may see.
+        (
+            DataClass::Secret,
+            json!({
+                "id": 1,
+                "email": "maria@example.com",
+                "phone": "[REDACTED]",
+                "birth_year": 1990,
+                "token": "[REDACTED]"
+            }),
+        ),
+    ];
+
+    for (visible, expected) in cases {
+        let profile = profile();
+        let answer = Redacted::new(&profile)
+            .visible_to(visible)
+            .mask(Value::Null);
+        assert_eq!(serde_json::to_value(answer).unwrap(), expected, "{visible}");
+    }
+}
+
+#[test]
+fn a_redacted_value_can_be_a_part_of_a_larger_one() {
+    let error = json!({ "code": "conflict", "existing": Redacted::new(&contact()) });
+
+    assert_eq!(
+        error,
+        json!({ "code": "conflict", "existing": { "email": "[REDACTED]", "role": "admin" } })
+    );
+}
+
+/// `inspect` cannot list such a field, so nobody notices that it has no class.
+#[test]
+fn a_field_that_is_not_in_the_schema_is_hidden() {
+    #[derive(Serialize, JsonSchema)]
+    struct Account {
+        id: u32,
+        #[schemars(skip)]
+        internal_note: String,
+        nested: Nested,
+    }
+    #[derive(Serialize, JsonSchema)]
+    struct Nested {
+        #[schemars(skip)]
+        owner: String,
+        name: String,
+    }
+    let account = Account {
+        id: 1,
+        internal_note: "call maria".to_owned(),
+        nested: Nested {
+            owner: "maria".to_owned(),
+            name: "n".to_owned(),
+        },
+    };
+
+    assert_eq!(
+        printed(&account),
+        json!({
+            "id": 1,
+            "internal_note": "[REDACTED]",
+            "nested": { "owner": "[REDACTED]", "name": "n" }
+        })
+    );
+}
+
+#[test]
+fn a_field_with_free_content_is_not_hidden_as_undeclared() {
+    #[derive(Serialize, JsonSchema)]
+    struct Event {
+        kind: String,
+        details: Value,
+        labels: HashMap<String, String>,
+        #[serde(flatten)]
+        extra: HashMap<String, Value>,
+    }
+    let extra = json!({ "more": { "b": 2 } });
+    let event = Event {
+        kind: "k".to_owned(),
+        details: json!({ "a": 1 }),
+        labels: HashMap::from([("env".to_owned(), "dev".to_owned())]),
+        extra: serde_json::from_value(extra).unwrap(),
+    };
+
+    assert_eq!(
+        printed(&event),
+        json!({ "kind": "k", "details": { "a": 1 }, "labels": { "env": "dev" }, "more": { "b": 2 } })
+    );
+}
+
+#[test]
+fn the_error_of_a_failed_serialization_does_not_contain_the_value() {
+    #[derive(JsonSchema)]
+    struct Broken;
+    impl Serialize for Broken {
+        fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(S::Error::custom("the value hunter2 is wrong"))
+        }
+    }
+
+    let error = serde_json::to_value(Redacted::new(&Broken)).unwrap_err();
+
+    assert!(error.to_string().ends_with("Broken cannot be serialized"));
+}
+
+/// The table in the section "What happens to a value" of the guide
+/// `docs/toolkit_unified_system/17_data_classification.md`.
+#[test]
+fn the_table_of_the_guide_is_right() {
+    #[derive(Debug, Serialize, JsonSchema)]
+    struct Fields {
+        plain: String,
+        #[schemars(transform = classify::pii)]
+        pii_mark: String,
+        pii: PiiString,
+        pii_exposed: Exposed<PiiString>,
+        pii_value: Pii<Value>,
+        pii_value_exposed: Exposed<Pii<Value>>,
+        secret: SecretString,
+        secret_exposed: Exposed<SecretString>,
+        secret_value: Secret<Vec<String>>,
+        secret_value_exposed: Exposed<Secret<Vec<String>>>,
+        #[schemars(transform = classify::opaque(&["/listed"]))]
+        opaque: Value,
+    }
+    let fields = Fields {
+        plain: "v".to_owned(),
+        pii_mark: "v".to_owned(),
+        pii: "v".into(),
+        pii_exposed: "v".into(),
+        pii_value: json!("v").into(),
+        pii_value_exposed: json!("v").into(),
+        secret: "v".into(),
+        secret_exposed: "v".into(),
+        secret_value: vec!["v".to_owned()].into(),
+        secret_value_exposed: vec!["v".to_owned()].into(),
+        opaque: json!({ "listed": "v" }),
+    };
+    let shown = |value: Value| {
+        let mut names: Vec<_> = value
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, value)| value.to_string().contains("\"v\""))
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort_unstable();
+        names
+    };
+
+    assert_eq!(
+        format!("{fields:?}"),
+        "Fields { plain: \"v\", pii_mark: \"v\", pii: [REDACTED], pii_exposed: [REDACTED], \
+         pii_value: [REDACTED], pii_value_exposed: [REDACTED], \
+         secret: [REDACTED], secret_exposed: [REDACTED], \
+         secret_value: [REDACTED], secret_value_exposed: [REDACTED], \
+         opaque: Object {\"listed\": String(\"v\")} }"
+    );
+    assert_eq!(
+        shown(serde_json::to_value(&fields).unwrap()),
+        [
+            "opaque",
+            "pii_exposed",
+            "pii_mark",
+            "pii_value_exposed",
+            "plain",
+            "secret_exposed",
+            "secret_value_exposed"
+        ]
+    );
+    let redacted = Redacted::new(&fields);
+    assert_eq!(shown(serde_json::to_value(&redacted).unwrap()), ["plain"]);
+    assert_eq!(
+        shown(serde_json::to_value(redacted.visible_to(DataClass::Pii)).unwrap()),
+        [
+            "opaque",
+            "pii_exposed",
+            "pii_mark",
+            "pii_value_exposed",
+            "plain"
+        ]
+    );
+}
+
+/// `serde` leaves the element out, so the others have another index than in the
+/// schema.
+#[test]
+fn a_tuple_with_a_missing_element_is_hidden() {
+    #[derive(Serialize, JsonSchema)]
+    struct Pair(
+        #[serde(skip_serializing_if = "Option::is_none")] Option<u32>,
+        #[schemars(transform = classify::pii)] String,
+    );
+    #[derive(Serialize, JsonSchema)]
+    struct Skipped(#[schemars(skip)] String, String);
+    #[derive(Serialize, JsonSchema)]
+    enum Variant {
+        Token(
+            #[serde(skip_serializing_if = "Option::is_none")] Option<u32>,
+            Exposed<SecretString>,
+        ),
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[serde(untagged)]
+    enum Untagged {
+        Pair(Pair),
+        #[allow(dead_code)]
+        One((u32,)),
+    }
+
+    assert_eq!(
+        printed(&Pair(Some(1), "maria".to_owned())),
+        json!([1, "[REDACTED]"])
+    );
+    assert_eq!(
+        printed(&Pair(None, "maria".to_owned())),
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        printed(&Skipped("maria".to_owned(), "b".to_owned())),
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        printed(&Variant::Token(None, "t-1".into())),
+        json!({ "Token": "[REDACTED]" })
+    );
+    assert_eq!(
+        printed(&Untagged::Pair(Pair(None, "maria".to_owned()))),
+        json!("[REDACTED]")
+    );
+}
+
+#[test]
+fn a_value_that_differs_from_the_schema_is_hidden() {
+    #[derive(Serialize, JsonSchema)]
+    struct OnlySkipped {
+        #[schemars(skip)]
+        token: String,
+    }
+    #[derive(Serialize, JsonSchema)]
+    #[allow(dead_code)]
+    enum State {
+        On,
+        Off,
+        #[schemars(skip)]
+        By {
+            email: String,
+        },
+    }
+    #[derive(Serialize, JsonSchema)]
+    struct Replaced {
+        #[schemars(with = "String")]
+        owner: Contact,
+    }
+
+    assert_eq!(
+        printed(&OnlySkipped {
+            token: "t-1".to_owned()
+        }),
+        json!({ "token": "[REDACTED]" })
+    );
+    assert_eq!(printed(&State::On), json!("On"));
+    assert_eq!(
+        printed(&State::By {
+            email: "maria".to_owned()
+        }),
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        printed(&Replaced { owner: contact() }),
+        json!({ "owner": "[REDACTED]" })
+    );
+}
+
+#[test]
+fn lint_finds_a_value_in_the_default_of_a_hidden_field() {
+    #[derive(Serialize, JsonSchema)]
+    #[serde(default)]
+    struct Config {
+        host: String,
+        password: Exposed<SecretString>,
+        empty: Exposed<SecretString>,
+        hidden: SecretString,
+    }
+    impl Default for Config {
+        fn default() -> Self {
+            Self {
+                host: "localhost".to_owned(),
+                password: "p-123".into(),
+                empty: "".into(),
+                hidden: "p-123".into(),
+            }
+        }
+    }
+
+    let issues = lint_schema(&schemars::schema_for!(Config).to_value());
+
+    assert_eq!(
+        issues,
+        [Issue {
+            location: "/properties/password".to_owned(),
+            kind: IssueKind::DefaultWithValue
+        }]
+    );
+}
