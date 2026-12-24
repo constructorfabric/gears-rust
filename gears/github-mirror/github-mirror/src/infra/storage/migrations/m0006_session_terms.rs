@@ -82,6 +82,16 @@ impl MigrationTrait for Migration {
         for (column, column_type) in session_columns(manager.get_database_backend())? {
             add_column(manager, SESSIONS, column, column_type).await?;
         }
+        manager
+            .get_connection()
+            .execute_unprepared(&format!(
+                "UPDATE {SESSIONS} SET repo_id = (\
+                     SELECT r.repo_id FROM {RUN_STATUS} r \
+                     WHERE r.tenant_id = {SESSIONS}.tenant_id \
+                     AND r.repo_full_name = {SESSIONS}.repo_full_name) \
+                 WHERE repo_id IS NULL"
+            ))
+            .await?;
         if manager.has_column(RUN_STATUS, "credential_key").await? {
             manager
                 .get_connection()

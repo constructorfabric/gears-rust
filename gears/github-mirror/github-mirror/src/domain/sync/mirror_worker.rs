@@ -10,7 +10,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -37,13 +37,6 @@ use crate::domain::repo::{
 use crate::domain::scope::{CollectionMode, ScopeConfig};
 
 const PULLS_PER_BATCH: usize = 20;
-
-#[domain_model]
-#[derive(Debug)]
-struct PullBatch {
-    size: usize,
-    entries: HashMap<i64, PullBatchEntry>,
-}
 
 /// What a family's walk leaves for the next run once it reached its end.
 #[domain_model]
@@ -328,7 +321,8 @@ pub struct MirrorWorker {
     run: Arc<RunState>,
     configured_scope: ScopeConfig,
     session: Option<JobSession>,
-    pull_batch: tokio::sync::Mutex<PullBatch>,
+    pull_batch_size: tokio::sync::Mutex<usize>,
+    batched_pulls: Mutex<HashMap<i64, PullBatchEntry>>,
 }
 
 impl MirrorWorker {
@@ -351,10 +345,8 @@ impl MirrorWorker {
             run,
             configured_scope,
             session: None,
-            pull_batch: tokio::sync::Mutex::new(PullBatch {
-                size: PULLS_PER_BATCH,
-                entries: HashMap::new(),
-            }),
+            pull_batch_size: tokio::sync::Mutex::new(PULLS_PER_BATCH),
+            batched_pulls: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1040,44 +1032,58 @@ impl MirrorWorker {
         number: i64,
     ) -> Result<Option<PullBatchEntry>, DomainError> {
         let run = &self.run;
-        let mut batch = self.pull_batch.lock().await;
-        if let Some(entry) = batch.entries.remove(&number) {
-            return Ok(Some(entry));
+        let already_read = self.batched_pulls().remove(&number);
+        if already_read.is_some() {
+            return Ok(already_read);
         }
-        if batch.size == 0 {
-            return Ok(None);
+        let mut batch_size = self.pull_batch_size.lock().await;
+        let read_while_waiting = self.batched_pulls().remove(&number);
+        if read_while_waiting.is_some() || *batch_size == 0 {
+            return Ok(read_while_waiting);
         }
+        let numbers = self.next_batch_numbers(ctx, number, *batch_size);
+        match self
+            .github
+            .get_pull_request_batch(run.repo_ref()?, &numbers, &run.options)
+            .await
+        {
+            Ok(entries) => self.batched_pulls().extend(entries),
+            Err(DomainError::Cancelled) => return Err(DomainError::Cancelled),
+            Err(e) => {
+                *batch_size /= 2;
+                tracing::warn!(
+                    pulls = numbers.len(),
+                    next_size = *batch_size,
+                    error = %e.public_text(),
+                    "a batched pull request read failed; reading this pull over REST"
+                );
+            }
+        }
+        Ok(self.batched_pulls().remove(&number))
+    }
+
+    fn batched_pulls(&self) -> MutexGuard<'_, HashMap<i64, PullBatchEntry>> {
+        self.batched_pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn next_batch_numbers(&self, ctx: &WorkerContext, number: i64, batch_size: usize) -> Vec<i64> {
+        let batched = self.batched_pulls();
         let waiting = ctx.queue.next_pending_entity_ids(
-            run.session_id,
+            self.run.session_id,
             TaskKind::Refine(Entity::PullRequest),
-            batch.size + batch.entries.len(),
+            batch_size + batched.len(),
         );
         let mut numbers = vec![number];
         numbers.extend(
             waiting
                 .iter()
                 .filter_map(|id| id.parse::<i64>().ok())
-                .filter(|waiting| !batch.entries.contains_key(waiting))
-                .take(batch.size - 1),
+                .filter(|waiting| !batched.contains_key(waiting))
+                .take(batch_size - 1),
         );
-        match self
-            .github
-            .get_pull_request_batch(run.repo_ref()?, &numbers, &run.options)
-            .await
-        {
-            Ok(entries) => batch.entries.extend(entries),
-            Err(DomainError::Cancelled) => return Err(DomainError::Cancelled),
-            Err(e) => {
-                batch.size /= 2;
-                tracing::warn!(
-                    pulls = numbers.len(),
-                    next_size = batch.size,
-                    error = %e.public_text(),
-                    "a batched pull request read failed; reading this pull over REST"
-                );
-            }
-        }
-        Ok(batch.entries.remove(&number))
+        numbers
     }
 
     async fn fetch_pull_detail(&self, number: i64) -> Result<PullDetail, DomainError> {
