@@ -616,14 +616,13 @@ impl MirrorWorker {
             high = high_water(&seen, high);
 
             let candidates = self.issue_candidates(&listing.issues, start.updated_after);
-            self.seed_refinements(ctx, Entity::Issue, candidates)
-                .await?;
-
             run.absorb_contributors(std::mem::take(&mut listing.contributors));
             let issues = count(&listing.issues);
             next_url = listing.next_url.take();
             self.writer
                 .write_issue_listing(&run.scope, run.tenant_id, repo_id, listing)
+                .await?;
+            self.seed_refinements(ctx, Entity::Issue, candidates)
                 .await?;
             run.tally(|s| s.issues_synced += issues);
             if next_url.is_none() {

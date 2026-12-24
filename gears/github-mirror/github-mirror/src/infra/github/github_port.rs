@@ -701,7 +701,7 @@ impl GithubPort for GithubClient {
                 options,
             )
             .await?;
-        Ok(pull_batch_entries(repo.repo_id, numbers.len(), &answer))
+        pull_batch_entries(repo.repo_id, numbers.len(), &answer)
     }
 
     async fn get_pull_request_files(

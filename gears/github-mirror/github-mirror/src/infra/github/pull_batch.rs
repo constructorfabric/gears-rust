@@ -2,10 +2,12 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Deserialize;
 
+use crate::domain::error::DomainError;
 use crate::domain::ports::github::{DeclaredCounts, PullBatchEntry};
 use crate::domain::repo::PullRequestCommitRecord;
 
 use super::github_json::{GhActor, GhReview, review_records, review_thread_record};
+use super::graphql_refused;
 
 const WEB_FLOW_LOGIN: &str = "web-flow";
 
@@ -270,11 +272,15 @@ pub(super) fn pull_batch_entries(
     repo_id: i64,
     pulls: usize,
     answer: &serde_json::Value,
-) -> HashMap<i64, PullBatchEntry> {
+) -> Result<HashMap<i64, PullBatchEntry>, DomainError> {
+    let errors = answer["errors"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut refused: HashSet<&str> = HashSet::new();
-    for error in answer["errors"].as_array().into_iter().flatten() {
+    for error in errors {
         let Some(alias) = error["path"][1].as_str() else {
-            return HashMap::new();
+            return Err(graphql_refused(errors));
         };
         refused.insert(alias);
     }
@@ -294,5 +300,5 @@ pub(super) fn pull_batch_entries(
             }
         }
     }
-    entries
+    Ok(entries)
 }
