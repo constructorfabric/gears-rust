@@ -517,7 +517,7 @@ knows both.
 6. Returns the handle. By the time it resolves, the pool is connected, the scripts
    are loaded, and the subscriber is live — no readiness gate for callers to reason
    about. A failure at any step tears down whatever the earlier steps started: past
-   the connect, every error path closes the pool on the way out, and a subscriber
+   the connect, every error path closes the pools on the way out, and a subscriber
    that fails to subscribe is quit rather than left half-open.
 
 `stop`: §11.
@@ -527,9 +527,11 @@ knows both.
 | Connection | Purpose | Owned by |
 |---|---|---|
 | Command pool (`fred::clients::Pool`, default 4 connections) | Every cache read/write, every lock command, every `EVALSHA`, every `SCAN` | The plugin (combined or standalone) |
+| Write pool (the same size, Redis Cluster with `wait_replicas` set only) | The cache's conditional writes, each pinned to one primary together with its `WAIT` (§3.6). Its clients follow no redirections | The combined plugin |
 | Subscriber client (1, outside the pool) | All `SUBSCRIBE`/`PSUBSCRIBE` traffic: plugin-published cache events, lock-release events, and Redis `expired`/`evicted` keyspace notifications | The plugin |
 
-Two shapes, and deliberately no more. There is no liveness-tracking connection (a
+Two shapes, plus one that exists only in a single configuration, and deliberately no
+more. There is no liveness-tracking connection (a
 lease that stops being renewed expires by itself) and no TTL-sweep task (Redis expires
 keys natively), so the plugin owns no connection whose purpose is to prove something
 about itself. A held lock consumes **no connection at all** — not a pooled one, and
@@ -548,9 +550,17 @@ blocked acquisition onto the jittered heartbeat. What `disabled` saves is the
 watcher registry, the cache's subscriptions, and the in-script `PUBLISH` on the
 write path (§4.3); what it does not save is the connection.
 
+**The write pool is separate because a redirection limit belongs to a client, not to
+a command.** A pinned write must not be resent by `fred` (§3.6), so its client runs
+with `max_redirections: 0`. On the shared pool that would fail every other command on
+its first `MOVED`, and it cannot be set per command: `fred` reads a zero in a
+command's own options as "not set". The lock takes no part in it, and neither do
+`put` and `delete`, which carry no `WAIT`.
+
 Steady-state connection count is therefore `pool_size + 1` for the combined plugin
 and `pool_size + 1` for the standalone lock plugin, independent of how many locks
-are held or keys are watched. Redis connections cost ~20 KB each (ADR-001), so there is
+are held or keys are watched. In Redis Cluster each pool client holds a connection to
+every primary, and the write pool adds up to `pool_size` more per primary. Redis connections cost ~20 KB each (ADR-001), so there is
 no pressure to keep the pool small; the default of 4 is about pipelining headroom,
 not resource thrift.
 
@@ -748,6 +758,23 @@ Three properties of this mechanism matter more than the table:
   pool client. In Redis Cluster they also share the primary selected for the
   key's slot. If the client reconnects during the operation, the cache reports
   a connection error because the write's replication is unconfirmed.
+
+  **A pinned write that Redis Cluster redirects is sent again, a bounded number of
+  times.** The pin comes from the client's slot map, so a slot that moved since the
+  map was read sends the script to its old primary, which answers `MOVED` without
+  running it. The write pool (§3.3) returns that refusal instead of following it, and
+  `fred` has refreshed the client's map by then. The cache pins the write to the new
+  owner, on the same client, and tries again: five attempts in total, 300 ms of
+  pauses at most. `ASK`, which a primary answers while the slot is still migrating,
+  is handled the same way. When the budget runs out the write fails with
+  `Provider { Other }`, and the message says it was never executed.
+
+  Nothing else is retried, because no other failure proves the script did not run. A
+  timeout or a lost connection leaves the outcome unknown, and a second attempt could
+  apply the write twice. `WAIT` runs after the last attempt, so a short count cannot
+  repeat a write either. Outside Redis Cluster, or without `wait_replicas`, there is
+  no pin and `fred` follows redirections itself.
+
   Unconditional `put` and `delete` carry no decision about the old value. On
   the lock it is **acquisition only**, not `renew` and not `release`: losing an
   acquisition to a promotion is the failure `WAIT` exists for, since the new primary
@@ -1619,7 +1646,8 @@ pub struct RedisClusterConfig {
 
     /// Append `WAIT <n> <wait_timeout_ms>` to lock and CAS writes. Narrows the
     /// Sentinel failover window; per ADR-009 it does NOT upgrade the declared
-    /// consistency (§3.6). Default: none.
+    /// consistency (§3.6). In Redis Cluster it also opens a second pool of
+    /// `pool_size` clients for conditional writes (§3.3). Default: none.
     #[serde(default)]
     pub wait_replicas: Option<u32>,
 
@@ -1769,7 +1797,7 @@ non-breaking per ADR-004):
 | `cluster_redis_subscriber_resubscribes_total{provider}` | counter | Subscriber reconnect-and-replay cycles. Pairs with `cluster_watch_resets_total` to separate "the subscriber flapped once" from "every watcher reset". **Combined plugin only** — it lives on the reconnect observer, which the standalone lock plugin does not spawn (§3.5); spawning a task purely to count was not worth it, so the gap is named rather than filled |
 | `cluster_redis_script_reloads_total{provider}` | counter | `NOSCRIPT` recoveries (§6). A steady stream means something is flushing the script cache under the plugin; a burst at startup in cluster mode is just each shard being reached for the first time |
 | `cluster_redis_evictions_observed_total{provider, primitive}` | counter | Evictions of this plugin's own keys (§3.7). `primitive` is `cache` or `lock`, and it is what makes the counter actionable rather than merely present: an evicted entry costs a re-read, an evicted lease means two holders believe they hold one lock, and an alert that cannot separate them has to treat every eviction as one or the other. **Never throttled**, unlike the WARN beside it: an alert has to see every eviction, while an operator reading the log needs one line naming a key plus how many others it stands for |
-| `cluster_redis_connection_state{provider}` | gauge, 0/1 | Whether every connection in the command pool believes it is connected. The cheapest "is Redis reachable" panel |
+| `cluster_redis_connection_state{provider}` | gauge, 0/1 | Whether every connection in the command pool, and in the write pool when there is one (§3.3), believes it is connected. The cheapest "is Redis reachable" panel |
 
 **The gauge is sampled by a cancellable task, not reported by an OpenTelemetry
 *observable* gauge.** The observable form is the obvious fit and the wrong one: its
@@ -1876,6 +1904,14 @@ are left to `Other` on purpose**: `fred` follows redirections and re-resolves th
 slot map itself, so one surfacing to a caller means the redirection could not be
 followed, which no retry at this layer improves.
 
+The cache's pinned conditional writes are the one exception. Their clients follow no
+redirections, so `MOVED` and `ASK` come back at once as `ErrorKind::Routing` with the
+text `Too many redirections.`, and `is_unexecuted_redirect` matches exactly that pair
+to allow the bounded retry of §3.6. `Too many failed write attempts.` looks similar
+and must never be added to it: `fred` reports that for a redirected command with no
+attempts left, but also for one that was in flight on a connection it dropped, and
+that one may have run.
+
 **The reconnect policy is this plugin's, not `fred`'s.** `fred` supplies none at all — `Builder::from_config` leaves it
 unset — and everything above and in §4.3 about recovery presumes one: the
 subscription replay, the `Reset` a watcher receives afterwards, and the terminal
@@ -1929,7 +1965,8 @@ to register a watch for it to reach.
    only thing that can delay one is an in-flight command, which
    `command_timeout_ms` already bounds client-side.
 4. Await the remaining task handles, then quit the subscriber client, then the
-   command pool under a bounded `POOL_CLOSE_TIMEOUT` (10 s). `fred`'s `quit` drains
+   command pool and any write pool, side by side, under a bounded
+   `POOL_CLOSE_TIMEOUT` (10 s). `fred`'s `quit` drains
    in-flight commands, which is the behaviour worth having — severing the socket
    mid-command would turn an orderly shutdown into a spurious `ConnectionLost` — but
    that drain is only as fast as the server, so a supervisor's shutdown budget must

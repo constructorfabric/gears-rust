@@ -56,6 +56,23 @@ pub fn is_noscript(err: &Error) -> bool {
     server_error_code(err.details()) == NOSCRIPT
 }
 
+/// Returns `true` when `err` proves the server refused a command with `MOVED`
+/// or `ASK` and never ran it.
+///
+/// Meaningful only for a client whose `max_redirections` is zero (the write
+/// pool, DESIGN.md §3.3): there `fred` checks the redirection budget as soon as
+/// the refusal arrives, before it can resend anything, and this kind and text
+/// come from that check alone. On any other client the same error means `fred`
+/// already followed several redirections.
+///
+/// The match is exact because the neighbouring failure is not proof:
+/// `"Too many failed write attempts."` is also what `fred` reports for a command
+/// that was in flight on a connection it dropped, and that command may have run.
+#[must_use]
+pub fn is_unexecuted_redirect(err: &Error) -> bool {
+    matches!(err.kind(), ErrorKind::Routing) && err.details() == "Too many redirections."
+}
+
 /// Maps a `fred` error to a [`ClusterError`] per DESIGN.md §10.
 ///
 /// | `fred` error / server reply | Result |
@@ -137,7 +154,9 @@ fn server_reply_kind(details: &str) -> Option<ProviderErrorKind> {
 /// `ErrorKind::Cluster` (`MOVED`/`ASK`) is intentionally left to the `Other`
 /// catch-all: `fred` follows redirections and re-resolves the slot map itself,
 /// so one surfacing to a caller means the redirection could not be followed,
-/// which is not something a retry at this layer improves.
+/// which is not something a retry at this layer improves. The cache's pinned
+/// writes are the exception, and they check [`is_unexecuted_redirect`] before
+/// the error gets here.
 fn client_error_kind(kind: &ErrorKind) -> ProviderErrorKind {
     match kind {
         ErrorKind::IO => ProviderErrorKind::ConnectionLost,

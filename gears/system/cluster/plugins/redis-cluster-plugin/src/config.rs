@@ -209,6 +209,10 @@ pub struct RedisClusterConfig {
     /// Sentinel failover window; per ADR-009 it does **not** upgrade the
     /// declared consistency (DESIGN.md §3.6). Default: none.
     ///
+    /// In Redis Cluster this also opens a second pool of `pool_size` clients
+    /// for conditional writes (DESIGN.md §3.3), so each primary holds up to
+    /// `pool_size` more connections.
+    ///
     /// `Some(0)` is accepted and means what Redis means by it — `WAIT 0`
     /// returns immediately — so it is a no-op rather than an error.
     #[serde(default)]
