@@ -444,7 +444,7 @@ Auth plugins do not store credentials directly. At proxy request time, the auth 
 | Identity provider unreachable, timing out or answering 408, 429 or 5xx | 503 `service_unavailable`, reason `IDENTITY_PROVIDER_UNAVAILABLE`, `retry_after_seconds: 5` |
 | Identity provider rejects the client (400, 401, 403 to the token request) | 401, reason `AUTH_PLUGIN_FAILED` |
 | Identity provider answers with an invalid response (discovery 400, 401 and 403 included; zero lifetime; unusable access token) | 502 `service_unavailable`, reason `REQUEST_NOT_SENT` |
-| Plugin misconfiguration (`PluginError::InvalidConfig`, e.g. an endpoint scheme the HTTP client cannot use, or a `private_key_jwt` key that does not parse or does not match `signing_alg`) | 500 `internal` |
+| Plugin misconfiguration (`PluginError::InvalidConfig`, e.g. an endpoint scheme the HTTP client cannot use, a `private_key_jwt` key that does not parse or does not match `signing_alg`, or a `basic` user name with a `:`) | 500 `internal` |
 | Other plugin failure (`PluginError::Internal`, e.g. a secret value that is not UTF-8 or not a header value) | 401, reason `AUTH_PLUGIN_INTERNAL` |
 
 Errors and logs name the auth config key, never the reference. These failures do not count toward the upstream's circuit breaker.
@@ -452,6 +452,21 @@ Errors and logs name the auth config key, never the reference. These failures do
 The `oauth2_client_cred_private_key_jwt` plugin reads its signing key the same way, from the `cred_store` secret under `private_key_ref` (PKCS#8 PEM), as the caller; the key never appears in the config, errors or logs. Its config (exactly one of `token_endpoint` and `issuer_url`, `private_key_ref`, `signing_alg` one of `ES256` / `RS256` / `PS256`, optional `kid`, optional `audience` for the assertion's `aud`, no `client_secret_ref`) is checked on upstream create and update ([ADR-0016](../ADR/0016-oauth2-client-credentials-auth-plugin.md)).
 
 In `authenticate`, an auth plugin does not see the outbound headers: it returns the headers to set, and the proxy sets them on the request, each replacing the lines of that name. The client's other headers reach the upstream as sent, repeated and non-UTF-8 ones included. A header the plugin returns that is not a valid name or value fails the request.
+
+### HTTP Basic Auth Plugin
+
+The `basic` plugin sets `Authorization: Basic base64(username ":" password)` ([RFC 7617](https://www.rfc-editor.org/rfc/rfc7617)) in `authenticate`. The client's own `Authorization` is never forwarded.
+
+| Config key | Required | Meaning |
+|---|---|---|
+| `username_ref` | yes | CredStore reference of the user name. |
+| `password_ref` | yes | CredStore reference of the password. |
+
+- **On write**: a missing key is a 400 field violation with reason `REQUIRED`, a malformed reference one with reason `VALIDATION`, and a reference the writer cannot read a 400 `failed_precondition`; each names `auth.config.<key>`. What the secrets hold is not checked.
+- **On each request**: both secrets are read as the caller and are not cached, so a rotated password is used from the next request.
+- **Encoding**: the bytes as stored, UTF-8, without Unicode normalization, in standard base64 with padding. Either value may be empty.
+- **Unusable values**: a `:` in the user name, or a control character in either value (a trailing newline included), is a plugin misconfiguration (500). A value that is not UTF-8 is 401 `AUTH_PLUGIN_INTERNAL`. Nothing is sent upstream.
+- `X-OAGW-Secret-Ref` does not select the password: per-request references belong to the API-key plugin ([ADR-0022](../ADR/0022-request-secret-refs.md)), so a request that carries it gets 400 `SECRET_REF_NOT_ALLOWED`.
 
 ### Auth Plugin Request Signing
 

@@ -14,8 +14,8 @@
   "auth": {
     "type": "gts.cf.core.oagw.auth_plugin.v1~cf.core.oagw.basic.v1",
     "config": {
-      "username_ref": "cred://legacy/basic/username",
-      "password_ref": "cred://legacy/basic/password"
+      "username_ref": "cred://legacy-basic-username",
+      "password_ref": "cred://legacy-basic-password"
     }
   }
 }
@@ -31,5 +31,21 @@ Authorization: Bearer <tenant-token>
 
 ## Expected outbound request
 
-- `Authorization: Basic <base64(user:pass)>` is present.
+- `Authorization: Basic <base64(user:pass)>` (RFC 7617, UTF-8, padded standard base64) replaces the client's `Authorization`. A `:` in the password is allowed.
 - No credentials appear in logs.
+
+## Invalid configuration
+
+Expected on create or update of the upstream, without the reference in the response:
+
+- `username_ref` or `password_ref` missing: `400` `...invalid_argument...`, field `auth.config.<key>`, reason `REQUIRED`.
+- A malformed reference (for example `cred://legacy/basic`): the same with reason `VALIDATION`.
+- A reference that does not resolve for the caller: `400` `...failed_precondition...`, violation `type` = `STATE`, `subject` = `auth.config.<key>`.
+
+## Unusable credentials
+
+What the secrets hold is checked at request time; the upstream receives nothing:
+
+- A user name with a `:`, or a control character in either value: `500`, logged as a plugin misconfiguration naming `auth.config.<key>`.
+- A value that is not UTF-8: `401`, `context.reason` = `AUTH_PLUGIN_INTERNAL`.
+- A missing secret or an unavailable credential store: as in [9.7](negative-9.7-secret-access-control-cred-store.md).

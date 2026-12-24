@@ -180,7 +180,7 @@ Call your external service through OAGW's proxy endpoint: `{METHOD} /api/oagw/v1
 
 #### Basic auth injection
 - **Scenario**: [positive-9.3-basic-auth-injection.md](proxy-api/authentication/positive-9.3-basic-auth-injection.md)
-- **Mechanism**: Correct `Authorization: Basic ...` formatting from secret.
+- **Mechanism**: `Authorization: Basic base64(username:password)` (RFC 7617) from the secrets under `username_ref` and `password_ref`, read on every request. A missing, malformed or unreachable reference is a `400` naming the key on write; a user name with a `:` or a value with a control character is a `500` at request time.
 
 #### Bearer token passthrough/injection
 - **Scenario**: [positive-9.4-bearer-token-passthrough-injection.md](proxy-api/authentication/positive-9.4-bearer-token-passthrough-injection.md)
