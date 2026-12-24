@@ -107,7 +107,7 @@ If the changed code adds any migration, the release bumps at least the minor ver
 - **`0.y.z`.** Every migration takes the next minor. Cargo has only two meaningful numbers below `1.0.0`, so a compatible migration cannot be told apart from a breaking one by the version. The `Schema:` line in the release notes tells them apart. The minor bump keeps patch versions free of migrations for every crate, and the manifest edit makes a schema change a deliberate step for the application that depends on the crate.
 - **Heavy is a minor, not a major.** The code stays compatible and rollback stays safe, so Cargo needs no major. The `Schema: heavy` line in the release notes, not the version, says what makes the upgrade slow or what it needs. A major per heavy migration would also force unplanned majors, because a heavy change often cannot wait.
 - **Contract is breaking** for operators even when the Rust API is unchanged. Grouping contract migrations into a planned major is recommended ([ADR 0004](0004-crate-versions.md#grouping-breaking-changes-into-a-planned-major)).
-- **Who sets the bump.** release-plz cannot see a migration. `cargo gears` raises the proposed bump to the minimum this table requires when the release adds a migration, and never lowers it ([ToDo](../../../guidelines/VERSIONING.md#42-cargo-gears)). A Contract change also carries the breaking-change marker that release-plz reads: `!` after the commit type, or a `BREAKING CHANGE: Schema: contract` footer.
+- **Who sets the bump.** release-plz cannot see a migration. `cargo gears` raises the proposed bump to the minimum this table requires when the release adds a migration, and never lowers it ([planned work](../../../guidelines/VERSIONING.md#42-cargo-gears)). A Contract change also carries the breaking-change marker that release-plz reads: `!` after the commit type, or a `BREAKING CHANGE: Schema: contract` footer.
 
 ### Expand, then contract
 
@@ -224,7 +224,7 @@ Where this ADR differs:
 - Schema-breaking changes cost three releases: expand, stop using the old shape, contract. This is the price of zero-downtime rolling deploys, and `0.0.z` crates can skip it.
 - SDK crates and API contracts are unaffected by internal schema changes, in line with [ADR 0006](0006-gear-sdk-plugin-compatibility.md).
 - A gear on an LTS line cannot receive a fix that needs a migration. The fix ships on a newer line.
-- `cargo gears` must implement the bump floor for migrations, the migration-in-patch check and the immutability check ([ToDo](../../../guidelines/VERSIONING.md#42-cargo-gears)). Until then the class, the bump, the floor and the release-notes line are reviewed by hand.
+- `cargo gears` must implement the bump floor for migrations, the migration-in-patch check and the immutability check ([planned work](../../../guidelines/VERSIONING.md#42-cargo-gears)). Until then the class, the bump, the floor and the release-notes line are reviewed by hand.
 - The ToolKit work above is needed before the guard and the lock are enforced.
 
 ### Confirmation

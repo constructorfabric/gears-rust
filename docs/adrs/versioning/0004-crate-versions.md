@@ -258,7 +258,7 @@ The window applies to `x.y.z` crates. In a `0.y.z` crate a new minor is already 
 
 For any target, **alpha** invites early testing, **beta** means the planned scope is set, and **RC** is a build the team intends to ship if testing finds no blocker. Stages are optional. Maintainers explicitly select the target and change the label. An application lockfile records its selected versions. Shared SDKs also need [integration checks](0006-gear-sdk-plugin-compatibility.md).
 
-Breaking changes should wait for a planned major. `cargo gears` must warn about a major bump of an `x.y.z` crate that has no open major window ([ToDo](../../../guidelines/VERSIONING.md#42-cargo-gears)).
+Breaking changes should wait for a planned major. `cargo gears` must warn about a major bump of an `x.y.z` crate that has no open major window ([planned work](../../../guidelines/VERSIONING.md#42-cargo-gears)).
 
 ### Confirmation
 

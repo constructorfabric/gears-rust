@@ -35,7 +35,7 @@ status: proposed
   - [3.1 Before you push](#31-before-you-push)
   - [3.2 On the pull request](#32-on-the-pull-request)
   - [3.3 Is the change backward compatible?](#33-is-the-change-backward-compatible)
-- [4. ToDo: work needed to support the process (this section to be converted to tasks once document approved and merged)](#4-todo-work-needed-to-support-the-process-this-section-to-be-converted-to-tasks-once-document-approved-and-merged)
+- [4. Planned work needed to support the process (this section to be converted to tasks once document approved and merged)](#4-planned-work-needed-to-support-the-process-this-section-to-be-converted-to-tasks-once-document-approved-and-merged)
   - [4.1 ToolKit](#41-toolkit)
   - [4.2 cargo gears](#42-cargo-gears)
   - [4.3 CI](#43-ci)
@@ -747,7 +747,7 @@ Two cases look different and are still fine:
 
 If it is not backward compatible, the final version is a major in `x.y.z` (`1.2.3 → 2.0.0`) or a minor in `0.y.z` (`0.1.2 → 0.2.0`). Follow chapter 2.3, 2.4, 2.8 or 2.11. Changes to Alpha APIs never count, because only builds that opt in see them.
 
-## 4. ToDo: work needed to support the process (this section to be converted to tasks once document approved and merged)
+## 4. Planned work needed to support the process (this section to be converted to tasks once document approved and merged)
 
 Until an item is done, reviewers apply its rule by hand. Items marked **FUTURE** in this page point here.
 

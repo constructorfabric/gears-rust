@@ -61,7 +61,7 @@ Use the [release-line support record](0014-release-line-support.md) to decide wh
 
 Each 0.0.x snapshot is its own compatibility line. Ship the next snapshot for a fix.
 
-A release from a maintenance branch is always a patch. `cargo gears` must fail it when it adds a migration or carries a breaking change ([ToDo](../../../guidelines/VERSIONING.md#42-cargo-gears)).
+A release from a maintenance branch is always a patch. `cargo gears` must fail it when it adds a migration or carries a breaking change ([planned work](../../../guidelines/VERSIONING.md#42-cargo-gears)).
 
 ### Confirmation
 

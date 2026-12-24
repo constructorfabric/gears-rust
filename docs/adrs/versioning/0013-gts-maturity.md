@@ -57,7 +57,7 @@ A Stable schema cannot derive from or refer, even indirectly, to an Unstable man
 
 Major zero is refused on managed registered Instance IDs. Externally managed entities follow their source's rules. A project-wide maturity label would lose both distinctions.
 
-A compatible schema change bumps the crate that registers the schema: a patch in `0.y.z` and a minor in `x.y.z`. A breaking schema change registers a new major identifier (`v1~` to `v2~`), which is a new type for consumers and takes the same bump. When generated or hand-written Rust types change, the Rust API rules ([ADR 0006](0006-gear-sdk-plugin-compatibility.md)) apply as well, and the larger bump wins. release-plz cannot see a schema, so `cargo gears` raises the bump ([ADR 0005](0005-maturity-version-constraints.md), [ToDo](../../../guidelines/VERSIONING.md#42-cargo-gears)). A `0.0.z` crate takes the next snapshot.
+A compatible schema change bumps the crate that registers the schema: a patch in `0.y.z` and a minor in `x.y.z`. A breaking schema change registers a new major identifier (`v1~` to `v2~`), which is a new type for consumers and takes the same bump. When generated or hand-written Rust types change, the Rust API rules ([ADR 0006](0006-gear-sdk-plugin-compatibility.md)) apply as well, and the larger bump wins. release-plz cannot see a schema, so `cargo gears` raises the bump ([ADR 0005](0005-maturity-version-constraints.md), [planned work](../../../guidelines/VERSIONING.md#42-cargo-gears)). A `0.0.z` crate takes the next snapshot.
 
 ### Confirmation
 

@@ -119,7 +119,7 @@ No new source of truth is added. The check only reads values that the other ADRs
 - Every existing contract defaults to Stable (ADR 0010). Before this check is enabled, any publishable SDK still on `0.0.z` with a contract must either move to `0.1.0` or mark its contracts Alpha.
 - Gears are free to follow or ignore the recommended versions per project level. The README should explain a deliberate difference, for example a Graduated gear with a `0.y` SDK.
 - The check runs in CI on pull requests that touch a publishable crate or `gear.gdl`, and again in the release-plz job before publishing. The second run is the one that matters, because publication cannot be undone.
-- `cargo gears` must implement this check ([ToDo](../../../guidelines/VERSIONING.md#42-cargo-gears)). Where an ADR asks for a bigger bump than release-plz proposes, for example for a GTS change ([ADR 0013](0013-gts-maturity.md)) or a database migration ([ADR 0016](0016-db-migration-versioning.md)), `cargo gears` raises the bump. It never lowers a bump below what Cargo and `cargo-semver-checks` require, so its result always follows Cargo's rules.
+- `cargo gears` must implement this check ([planned work](../../../guidelines/VERSIONING.md#42-cargo-gears)). Where an ADR asks for a bigger bump than release-plz proposes, for example for a GTS change ([ADR 0013](0013-gts-maturity.md)) or a database migration ([ADR 0016](0016-db-migration-versioning.md)), `cargo gears` raises the bump. It never lowers a bump below what Cargo and `cargo-semver-checks` require, so its result always follows Cargo's rules.
 
 ### Confirmation
 
