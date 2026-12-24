@@ -102,7 +102,7 @@ Sub-states are expressed through flags on top of a coarse status.
 
 ### Option 3: Explicit 11-state machine with a transition matrix
 
-States: `scheduled`, `blocked`, `queued`, `claimed`, `running`, `waiting` (non-terminal) and `completed`, `failed`, `cancelled`, `dead_lettered` (terminal). Each transition is a guarded `UPDATE ... WHERE state_code = <expected>` that also performs its side effects in the same transaction.
+States: `scheduled`, `blocked`, `queued`, `paused`, `claimed`, `running`, `waiting` (non-terminal) and `completed`, `failed`, `cancelled`, `dead_lettered` (terminal). Each transition is a guarded `UPDATE ... WHERE state_code = <expected>` that also performs its side effects in the same transaction.
 
 * Good, because every legal path is enumerated and reviewable.
 * Good, because a single indexed `state_code` drives dispatch, search, and retention.
@@ -147,7 +147,7 @@ The full diagram and the per-transition side effects are in DESIGN §3.1 Task St
 This decision supports these requirements and design elements:
 
 * `cpt-cf-task-engine-fr-state-result-enums` — stable `TaskState` and `TaskResultCode` enums.
-* `cpt-cf-task-engine-fr-task-create` — initial state is `queued`, `scheduled`, or `blocked`.
+* `cpt-cf-task-engine-fr-task-create` — initial state is `queued`, `scheduled`, or `blocked`; `paused` for a child created under a paused parent that would otherwise start `queued` (ADR-0018).
 * `cpt-cf-task-engine-fr-task-cancel` — cancellation is a terminal lifecycle state.
 * `cpt-cf-task-engine-fr-retry` — retryable failures go to `scheduled`, never `failed`.
 * `cpt-cf-task-engine-fr-dead-letter` — `dead_lettered` and `failed` are terminal, with manual retry (`cpt-cf-task-engine-fr-task-retry`).

@@ -55,6 +55,7 @@ This changes ADR-0002: the state machine now has eleven states. `paused` is a ne
 * `paused` counts toward the deferred limit, like `scheduled`, `blocked`, and `waiting`. Pausing a `queued` task is an admission and can fail with `429` when the limit is full. Resume, and engine moves into `paused` (including each step of a pause cascade to children, which moves a `queued` child to `paused`), never fail.
 * An owner-only policy needs a PDP plugin that can check subject constraints. With the bundled plugins, which check only the tenant, every holder of `pause` can pause any task in the tenant.
 * A client that does not know `paused` shows it as `Unknown` (enum evolution, PRD §5.12).
+* Each paused task records its pause root (`pause_root_id`): itself, or the paused ancestor whose cascade reached it. Resume and its cascade clear only the flags of their own root, so a child paused on its own is not resumed with its parent.
 
 ### Confirmation
 
@@ -62,7 +63,8 @@ Tests MUST check that:
 
 * no worker can claim a paused task, and a resumed task keeps its priority and age;
 * a leased task keeps its lease and shows `pause_requested`;
-* while a task is paused, every move into `queued` goes to `paused`;
+* while a task is paused, every move into `queued` goes to `paused`, including the admit of a held child and the create of a child under a paused parent;
+* resuming a parent leaves a child that was paused on its own paused, and resume on a child paused through its parent changes nothing and names the root;
 * pausing a `queued` task when the deferred limit is full fails and changes nothing;
 * the creator, the owner subject, and a tenant administrator can pause, and another subject of the tenant without `pause` cannot.
 
@@ -72,7 +74,7 @@ Tests MUST check that:
 
 * Good, because dispatch indexes and claims do not change.
 * Good, because leased, waiting, and scheduled tasks need only the flag, with no extra transitions.
-* Bad, because it adds a state, an enum value, and two transitions.
+* Bad, because it adds a state, an enum value, and transitions into and out of it: pause and resume, create under a paused parent, and every move that would enter `queued` while the flag is set.
 
 ### Pause flag only
 
