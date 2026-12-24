@@ -223,11 +223,14 @@ async fn a_consumer_gets_personal_data_and_can_hide_it() {
             "answer": { "status": 250, "client_ip": "10.0.0.1" }
         })
     );
-    // A typed consumer has the types that hide themselves, so its log is safe.
+    // In a typed event, the fields hide themselves whose type does it. A mark only
+    // changes the schema: the address in `answer` is visible here. To log all of the
+    // event, hide it with the schema, as below.
     let typed = event.decode::<InvitedV1>().unwrap().into_data().unwrap();
     assert_eq!(typed.contact.email.expose(), "maria@example.com");
     let log = format!("{typed:?}");
     assert!(!log.contains("maria") && !log.contains("1990"), "{log}");
+    assert!(log.contains("10.0.0.1"), "{log}");
 
     let expected = json!({
         "team": "support",

@@ -606,7 +606,7 @@ Both work with classified types without a change. They store and transport the k
 
 - **`EventType::data_schema` of Event Broker also works**, but it describes only `data`: use the root `""`. A class on the whole event type or on another field of the event is not in it. Use the resolved schema if a type has one.
 - **Do not use `effective_properties()` of the old `TypesRegistryClient`.** There the field of the derived type replaces the one of the base type, with its class.
-- **You can add a class later.** Publish the type again with the same identifier. Types Registry also resolves the derived types again, so data that is already stored is hidden there too. Read the schema again, because a `SchemaClassification` that you keep does not change.
+- **You can add a class later.** Publish the type again with the same identifier. Types Registry also resolves the derived types again, so data that is already stored is hidden there too. A `SchemaClassification` that you keep does not change, so read the schema again and build a new one. Set `fresh: true` in the `ReadOptions` for this: without it, the client can answer from its cache with the old schema.
 - ⚠️ **Types Registry also accepts a new revision without the class, and a class with a misprint.** The first one makes the field visible, so a review must find it. The second one hides the field. `lint_schema` finds it before you publish.
 - ⚠️ **Do not forget `Exposed` in an event.** Without it, the event contains `[REDACTED]`. If the field is a number or a list, the event is refused, because this text does not fit the schema. If the field is a text, the event is accepted, but the value is lost, and a consumer with the same Rust type cannot read the event.
 
