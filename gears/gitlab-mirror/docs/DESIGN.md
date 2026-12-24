@@ -81,7 +81,7 @@ The numbers in this document were measured without a token on the public project
 | `cpt-cf-gitlab-mirror-fr-parallel-fetch` | `max_concurrent_syncs`, `max_concurrent_tasks`, `max_concurrent_requests` |
 | `cpt-cf-gitlab-mirror-fr-stale-refresh` | A refresh interval per kind and state; see [3.8.2](#382-change-detection) |
 | `cpt-cf-gitlab-mirror-fr-completeness-check` | Counts against stored rows, at most 3 repairs, a list of gaps in the summary; see [3.8.9](#389-verification) |
-| `cpt-cf-gitlab-mirror-fr-removed-items` | The full listing of [3.8.4](#384-full-listing-and-removed-items) |
+| `cpt-cf-gitlab-mirror-fr-removed-items` | The full listing, and the rule for a project that is gone, of [3.8.4](#384-full-listing-and-removed-items) |
 | `cpt-cf-gitlab-mirror-fr-raw-storage` | `ResponseStore`, always per tenant and connection |
 | `cpt-cf-gitlab-mirror-fr-normalized-storage` | One table per kind; see [3.8.3](#383-item-identity) |
 | `cpt-cf-gitlab-mirror-fr-multi-db` | SeaORM with migrations for PostgreSQL, MariaDB and SQLite |
@@ -123,7 +123,7 @@ The numbers in this document were measured without a token on the public project
 
 | ADR ID | Decision Summary |
 |---|---|
-| `cpt-cf-gitlab-mirror-adr-gitlab-shaped-routes` | The GitLab-shaped routes keep GitLab's paths and error bodies, as an exception to two platform rules |
+| `cpt-cf-gitlab-mirror-adr-gitlab-shaped-routes` | The GitLab-shaped routes keep GitLab's paths, and GitLab's body for the gear's own errors, as an exception to two platform rules |
 
 ### 1.3 Architecture Layers
 
@@ -163,7 +163,7 @@ No function, key, column or CLI option takes an `iid` without the item's type. I
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-principle-filter-before-store`
 
-Data that must not be kept is removed before the first write, raw responses included. Nothing relies on a filter at read time.
+Data that must not be kept is removed before the first write, raw responses included. Nothing relies on a filter at read time, with one exception: a project that is gone from GitLab is hidden for `gone_project_hours` before its data is deleted, see [3.8.4](#384-full-listing-and-removed-items).
 
 #### Everything Is Resumable
 
@@ -266,7 +266,7 @@ Owns authorization, connections, sessions, the queue, resume, deletion and all r
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-component-sync-pool-runner`
 
-Takes queued syncs, keeps one queue per tenant, serves tenants in turn and runs up to `max_concurrent_syncs` at once.
+Takes queued syncs, keeps one queue per tenant, serves tenants in turn and runs up to `max_concurrent_syncs` at once. It also deletes projects that are gone from GitLab, see [3.8.4](#384-full-listing-and-removed-items).
 
 #### ProjectPhaseRunner
 
@@ -337,7 +337,7 @@ The endpoint families are listed in `cpt-cf-gitlab-mirror-fr-gitlab-api`. Rules 
 
 - `{id}` accepts `278964` and `group%2Fsubgroup%2Fproject`. The route matches the encoded path as one segment, so a proxy in front of the gear must not decode `%2F`.
 - Paging takes `page` and `per_page` (at most 100) and answers with `Link`, `x-page`, `x-per-page`, `x-next-page`, `x-prev-page`, `x-total` and `x-total-pages`.
-- Errors have GitLab's body, for example `{"message":"404 Project Not Found"}`.
+- Errors of the gear have GitLab's body, for example `{"message":"404 Project Not Found"}`. Errors that the API gateway gives before the request reaches the gear, such as `401` for a missing login or `429` for too many requests, have the platform's body.
 - An unknown or unsupported query parameter answers `400` with its name.
 - The paths and error bodies are an exception to platform rules, recorded in `cpt-cf-gitlab-mirror-adr-gitlab-shaped-routes`.
 
@@ -393,8 +393,8 @@ The fields of a merge request's commit come from the batch too. What GraphQL nam
 | `POST /connections/{connection}/projects/{id}/sync` | Queue a sync; `202` with the session id. The same request again joins the running sync; one with other settings gets `409` |
 | `DELETE /connections/{connection}/projects/{id}` | Delete everything stored for a project; `409` while a sync of it is queued or running |
 | `DELETE /data` | Delete everything the caller's tenant has in the gear, except the list of erased people |
-| `POST /sync/resume` | Queue every project that is still `in_progress` |
-| `GET /sync-status` | Per project: last run, result, time |
+| `POST /sync/resume` | Queue every project that is still `in_progress` and not `gone` |
+| `GET /sync-status` | Per project: last run, result, time; for a project that is `gone`, only its id, the state and since when |
 | `GET /sessions`, `GET /sessions/{id}` | Sessions with progress, summary and telemetry totals |
 | `POST /people/erase` | Erase one person by GitLab account or user id, in all connections to the same server |
 
@@ -531,7 +531,8 @@ All keys start with `tenant_id`. `connection_id` is a UUID of the gear; all othe
 | Column | Description |
 |---|---|
 | `tenant_id`, `connection_id`, `project_id` | Primary key |
-| `path_with_namespace` | Current full path; unique inside the connection; empty when another project took it and GitLab no longer shows this one |
+| `path_with_namespace` | Current full path; unique inside the connection; empty when another project took it and this one is gone |
+| `state`, `gone_at` | `active` or `gone`, and since when; a `gone` project cannot be read, see [3.8.4](#384-full-listing-and-removed-items) |
 | `namespace_id`, `namespace_path` | For lists by group |
 | `visibility`, `default_branch`, `data_json` | From GitLab; `data_json` holds the REST object with only the fields that `ContentFilter` keeps |
 
@@ -702,7 +703,7 @@ Rules:
 4. **Fallback**: when one item alone still fails, its comments are read through REST, `/merge_requests/:iid/discussions` or `/issues/:iid/discussions`.
 5. **Replace, do not only add**: when an inner list was read to its end, the stored rows of that item that were not in it are deleted in the same transaction. If comments 901 and 902 are stored and GitLab returns only 901, then 902 goes. A list that was not read to its end deletes nothing.
 6. **Completeness**: an item is `complete` only when every inner list was read to its end.
-7. **Right project**: GraphQL finds the project by its path, so the answer's project `id` is compared with the stored one. If it differs, the project has moved: the answer is dropped and Discovery runs again.
+7. **Right project**: GraphQL finds the project by its path, so the answer's project `id` is compared with the stored one. If it differs, or `project` is `null`, the answer is dropped and Discovery runs again. `null` does not mean that the project was deleted: GraphQL also returns it for the old path of a moved project.
 8. **Diffs**: changed files are read through REST, `/merge_requests/:iid/diffs`, 100 files per page until there is no next page, and only when `diffHeadSha` differs from the stored one.
 9. **Reactions**: GraphQL gives the emoji and the user of a reaction but not its `id`, which the mirror has to serve. So the batch is compared with the stored reactions, and only an item where they differ is read through REST, `/award_emoji`. In the measured data 7 of 50 issues had reactions.
 10. **Edition**: `approvalsRequired` and `approvalsLeft` exist only in GitLab's Enterprise Edition (EE). On the Community Edition (CE) GitLab would refuse the whole query for them, and the comments and commits would be lost too. `GET /metadata` at the start of each sync returns `enterprise`. Only when it is `true` does the query contain these two fields; otherwise it is written without them, and the summary names them as not available. An `@include` directive does not help, because GraphQL checks every field before it looks at directives. All other fields of the batches are in CE's source of 18.4.
@@ -796,7 +797,7 @@ A caller who gives a path is answered through `glm_projects.path_with_namespace`
 **A path that changed hands.** Project 7 moves from `a/b` to `c/b`, and a new project 8 is created at `a/b`. When a sync finds project 8 at a path that is stored for project 7, it first reads project 7 by its id:
 
 - GitLab returns it: project 7 gets its new path `c/b`, then project 8 gets `a/b`, in one transaction.
-- GitLab does not return it: the path of project 7 becomes empty. Its data can still be read by id.
+- GitLab does not return it: the path of project 7 becomes empty, project 8 gets `a/b`, and project 7 is checked as in "A project that is gone" in [3.8.4](#384-full-listing-and-removed-items).
 
 `path_with_namespace` is unique inside a connection, so two projects can never answer to one path.
 
@@ -825,6 +826,21 @@ What else the full listing covers:
 
 Removing an item deletes in one transaction its row, its comments, reactions, events, approvals and marks. The raw responses of its family and project are deleted too, because GitLab may have hidden the item and not deleted it. This costs no requests later: a stored response saves only bandwidth.
 
+**A project that is gone.** Project 7 is deleted in GitLab, or the token loses access to it. GitLab answers `404` in both cases, so a sync cannot get to its lists, and the rules above never run. This happens instead:
+
+| Step | What happens |
+|---|---|
+| 1. Ask by id | A `404` for a path is never enough. The project is asked for by its stored id, `GET /projects/7`. When it only moved, GitLab returns it, and the sync goes on |
+| 2. Confirm | The `404` counts only with GitLab's own body, `{"message":"404 Project Not Found"}`, because a proxy in front of GitLab can answer `404` too, and only when GitLab accepted the token in this sync. After 60 seconds the project is asked for once more |
+| 3. Hide | After the second `404` the project's `state` becomes `gone`. From then on every read answers `404`, as for an unknown project: by path, by id, in lists of a group or of all projects, in the SDK and in the CLI |
+| 4. End the sync | The session ends as `failed` with the reason "GitLab no longer shows this project". `resume` leaves out projects that are `gone` |
+| 5. Delete | When `gone_at` is older than `gone_project_hours` (default 24), everything stored for the project is deleted, as with `DELETE /connections/{connection}/projects/{id}`. `SyncPoolRunner` checks this at its start and then once an hour, so no sync is needed |
+
+- **Why not delete at once**: a wrong token can hide many projects from the gear. When the token is corrected within the 24 hours, the next sync finds the project again, sets it to `active`, and does a full listing instead of a first sync.
+- **During a sync**: when a list answers `404` or a batch returns `project: null` in the middle of a sync, the sync stops reading and starts at step 1. It deletes no items, because no list was read to its end.
+- **Other errors**: `401`, `403`, `5xx` and timeouts never set a project to `gone`.
+- **Limit**: the gear asks GitLab only during a sync. A project that nobody syncs any more stays readable until its next sync or until it is deleted by hand. `GET /sync-status` shows how old its data is.
+
 #### 3.8.5 Rate Limits
 
 `RateController` keeps one budget for each value of `RateLimit-Name`, because GitLab can apply several limits to one user, for example one per minute and one per hour. An answer names only the strictest one at that moment. Nothing about plans or numbers is built in.
@@ -836,6 +852,8 @@ Removing an item deletes in one transaction its row, its comments, reactions, ev
 | `429` | All requests for that server and user wait for `Retry-After`, or 60 seconds when it is missing. The number of parallel requests is halved and grows back slowly |
 | `401` | The session stops at once as `failed` with the reason "GitLab refused the token". What was stored stays, the project stays `in_progress`, and the next sync reads the token again and continues |
 | `403` on one kind of data | That kind is skipped and named in the summary, because the plan or the token does not allow it |
+| `403` on the project itself | The session stops as `failed` with GitLab's message, and what was stored stays |
+| `404` on the project itself | See "A project that is gone" in [3.8.4](#384-full-listing-and-removed-items) |
 | `5xx`, timeout, broken connection | 3 retries, starting at 2 seconds; 10 seconds to connect, 60 seconds per request |
 
 GitLab also has limits that no header shows, for example for some project endpoints. They are noticed only by their `429`, and the sync waits and continues.
@@ -981,6 +999,7 @@ The CLI starts the gear in its own process and calls the same `Service` as the R
 | `issue_batch_size`, `merge_request_batch_size` | 50, 20 |
 | `full_listing_hours` | 24 |
 | `full_listing_hours_by_kind` | none; for example `{ releases = 12, labels = 168 }` |
+| `gone_project_hours` | 24 |
 | `refresh_open_hours`, `refresh_finished_days` | 24, 30 |
 | `sync_deadline_minutes` | 360 |
 | `response_compression` | `gzip` |

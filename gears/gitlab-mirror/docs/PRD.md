@@ -447,12 +447,21 @@ After a sync the system **MUST** check that nothing is missing, read missing par
 
 An item that was deleted in GitLab, or that the token can no longer see, **MUST** be removed from the mirror no later than the next full listing. The time between two full listings of a project **MUST** be configurable, with a default of 24 hours. A list that was not read to its end **MUST NOT** remove anything. Everything that belongs to a removed item, such as its comments, **MUST** go with it.
 
+The same holds for a whole project. When a sync finds that GitLab no longer shows a mirrored project, because it was deleted or the token lost access to it, the system **MUST**:
+
+- make sure that the project did not only move, and that the answer is not a passing error
+- stop returning the project and its data through any interface, in the same sync
+- delete the project's data after a configurable time, with a default of 24 hours, without waiting for another sync of that project
+- show the project again, without a new first sync, when GitLab shows it again before that time is over
+
+A refused token or a server that does not answer **MUST NOT** hide or delete a project.
+
 Two kinds of data are kept longer:
 
 - **Pipelines**: the full listing covers the newest 1,000 of a project. An older pipeline stays until the project is deleted from the mirror.
 - **Commits**: a commit that a force push took out of the branch stays, because merge requests and comments still refer to it.
 
-- **Rationale**: A list of changed items never shows what is gone. Without a regular full listing, a deleted issue, or one that became confidential, would stay readable in the mirror forever.
+- **Rationale**: A list of changed items never shows what is gone. Without a regular full listing, a deleted issue, or one that became confidential, would stay readable in the mirror forever. The same is true for a deleted project.
 - **Actors**: `cpt-cf-gitlab-mirror-actor-gitlab-rest`
 
 ### 5.6 Storage and Persistence
@@ -501,7 +510,7 @@ Raw responses **MUST** be storable either in the database or in files, chosen in
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-fr-gitlab-api`
 
-The gear **MUST** serve mirrored data through GitLab's own REST API v4: the same paths, field names, ids, states, page parameters, page headers and error bodies. The base URL **MUST** name the connection:
+The gear **MUST** serve mirrored data through GitLab's own REST API v4: the same paths, field names, ids, states, page parameters, page headers and, for errors of the gear itself, error bodies. Errors that the platform's API gateway gives before a request reaches the gear, such as a missing login, keep the platform's format. The base URL **MUST** name the connection:
 
 | | URL |
 |---|---|
@@ -938,6 +947,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 - **No token**: the CLI prints how to provide one and makes no request
 - **Token refused, scope missing or version too old**: the session ends as `failed` and names which of the three it is
 - **Rate limit nearly used up**: the system waits and continues by itself
+- **Project gone**: the session ends as `failed` with that reason, and the project can no longer be read (`cpt-cf-gitlab-mirror-fr-removed-items`)
 - **Stopped**: the next `sync` or `resume` continues
 
 ### Repeat Sync
@@ -993,6 +1003,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 - [ ] The same GitLab client program reads a merge request from GitLab and from the mirror with only the base URL and the credentials changed, and gets the same `id`, `iid` and fields
 - [ ] A sync works against a server that reports no rate limit, and the cap on requests in flight still holds
 - [ ] A connection to a server that is not allowed is refused, and a token never reaches another host
+- [ ] After a mirrored project is deleted in GitLab, the next sync makes it unreadable in the mirror, and its data is gone from the database and the raw responses after the configured time
 - [ ] A project that takes the old path of a moved project does not mix with it
 - [ ] A sync with a date limit followed by a full one leaves the same data as a full one alone
 - [ ] The gear writes no token to any log, file, database record, telemetry or error message

@@ -45,26 +45,28 @@ A program written for GitLab's REST API must be able to read from the mirror by 
 
 Chosen option: "GitLab's paths and errors on the GitLab-shaped routes only", because it is the only one that lets an existing client work unchanged.
 
-The exception covers every route under `/gitlab-mirror/{connection}/api/v4/` and nothing else. The gear's own API under `/gitlab-mirror/v1/` follows both rules. The maintainer of the gitlab-mirror gear owns the exception.
+The exception covers every route under `/gitlab-mirror/{connection}/api/v4/` and nothing else. For errors it covers only those that the gear's own code gives. The API gateway checks the login and the platform's limits before a request reaches the gear, and its errors keep the platform's problem body on these routes too. The gear's own API under `/gitlab-mirror/v1/` follows both rules. The maintainer of the gitlab-mirror gear owns the exception.
 
 ### Consequences
 
 * The GitLab-shaped routes are registered in one module, and the exception to DE0801 is written there once, as GitHub Mirror does for its GitHub-shaped routes
-* That module turns every error into GitLab's body and status, also errors of authentication and authorization that happen before the handler runs
-* The OpenAPI document describes GitLab's error body for these routes
+* That module turns every error of the gear's own code into GitLab's body and status: an unknown project, a project the caller may not read, an unsupported filter, an internal error
+* An error of the gateway, such as `401` for a missing login or `429` for too many requests, has the right status but not GitLab's body. A client that looks at the status works; one that reads `message` finds nothing
+* The OpenAPI document describes GitLab's error body for these routes, and says that errors of the gateway have the platform's body
 * The name `v1` cannot be used for a connection, because the gear's own API has it
 
 ### Confirmation
 
-Tests call each GitLab-shaped route without a login, without the right to read, with an unknown project and with an unsupported filter, and compare status and body with GitLab's. A test checks that every other route of the gear answers with the platform's problem body.
+Tests call each GitLab-shaped route without the right to read, with an unknown project and with an unsupported filter, and compare status and body with GitLab's. A test through the gateway calls one of these routes without a login and expects `401` with the platform's problem body. A test checks that every other route of the gear answers with the platform's problem body.
 
 ## Pros and Cons of the Options
 
 ### GitLab's paths and errors on the GitLab-shaped routes only
 
-* Good, because existing GitLab clients can read both data and errors
-* Good, because GitHub Mirror already works this way
-* Bad, because the gear has two error formats
+* Good, because existing GitLab clients can read the data and the errors of the gear
+* Good, because GitHub Mirror already keeps GitHub's paths in the same way
+* Neutral, because GitHub Mirror answers errors with the platform's problem body, so for errors there is no example to follow
+* Bad, because the gear has two error formats, and a GitLab-shaped route can answer with either, depending on who refused the request
 
 ### The platform's paths and errors everywhere
 
@@ -79,6 +81,8 @@ Tests call each GitLab-shaped route without a login, without the right to read, 
 ## More Information
 
 `guidelines/DESIGN_REVIEW.md` asks for an accepted ADR for each exception to a platform rule. This one is proposed and needs the approval of a maintainer.
+
+The gateway could give GitLab's body on these routes as well. This was left out, because all gears share the gateway and it would have to know the error format of one of them.
 
 ## Traceability
 
