@@ -121,5 +121,9 @@ event-broker-expense-reports-test-idp = { path = "../../testing/test-idp" }
 oidc-authn-plugin = { package = "cf-gears-oidc-authn-plugin", path = "../../../../gears/system/authn-resolver/plugins/oidc-authn-plugin" }
 # The shipped OIDC plugin's metrics handle needs a meter.
 opentelemetry = { workspace = true }
+# `tests/report_results.rs` runs the worker on a real in-process broker. Only
+# that target names this crate: linking it registers the broker's gear and its
+# GTS types in the binary.
+event-broker = { workspace = true, features = ["test-utils"] }
 # The consumer supervisor's tests run on the paused clock.
 tokio = { workspace = true, features = ["test-util"] }

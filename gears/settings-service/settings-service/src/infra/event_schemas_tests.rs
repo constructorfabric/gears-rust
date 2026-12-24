@@ -279,3 +279,150 @@ fn the_notification_type_is_derived_on_the_activation_topic_with_the_subject_typ
 fn the_activation_topic_instance_is_named_by_its_id() {
     assert_eq!(activation_topic_instance()["id"], ACTIVATION_TOPIC_ID);
 }
+
+// ---------------------------------------------------------------------------
+// Domain events
+// ---------------------------------------------------------------------------
+
+use settings_service_sdk::gts::{
+    DECLARATION_REACTIVATED_EVENT_TYPE, DECLARATION_REGISTERED_EVENT_TYPE,
+    DECLARATION_RETIRED_EVENT_TYPE, DECLARATION_SCHEMA, DECLARATION_UPDATED_EVENT_TYPE,
+    EVENTS_TOPIC_ID, SECRET_USED_EVENT_TYPE, VALUE_CHANGE_FAILED_EVENT_TYPE,
+    VALUE_CHANGED_EVENT_TYPE,
+};
+
+use super::{
+    DOMAIN_EVENT_TYPES, DeclarationChanged, SecretUsed, ValueChangeFailed, ValueChanged,
+    events_topic_instance,
+};
+
+/// Every domain event type with its built schema.
+fn domain_event_type_schemas() -> Vec<(&'static str, serde_json::Value)> {
+    DOMAIN_EVENT_TYPES
+        .into_iter()
+        .map(|(id, build)| (id, build()))
+        .collect()
+}
+
+/// The `data` member of the registered schema of `type_id`.
+fn domain_data_schema(type_id: &str) -> serde_json::Value {
+    let (_, schema) = domain_event_type_schemas()
+        .into_iter()
+        .find(|(id, _)| *id == type_id)
+        .expect("the type is registered");
+    schema["allOf"][1]["properties"]["data"].clone()
+}
+
+fn admits(type_id: &str, body: &impl serde::Serialize) -> bool {
+    let validator =
+        jsonschema::validator_for(&domain_data_schema(type_id)).expect("a valid schema");
+    validator.is_valid(&serde_json::to_value(body).expect("serializes"))
+}
+
+#[test]
+fn the_domain_event_ids_are_the_seven_the_design_lists_on_the_events_topic() {
+    assert_eq!(
+        EVENTS_TOPIC_ID,
+        "gts.cf.core.events.topic.v1~cf.core.settings.events.v1"
+    );
+    let ids: Vec<&str> = domain_event_type_schemas()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            "gts.cf.core.events.event.v1~cf.core.settings.value_changed.v1~",
+            "gts.cf.core.events.event.v1~cf.core.settings.value_change_failed.v1~",
+            "gts.cf.core.events.event.v1~cf.core.settings.declaration_registered.v1~",
+            "gts.cf.core.events.event.v1~cf.core.settings.declaration_updated.v1~",
+            "gts.cf.core.events.event.v1~cf.core.settings.declaration_retired.v1~",
+            "gts.cf.core.events.event.v1~cf.core.settings.declaration_reactivated.v1~",
+            "gts.cf.core.events.event.v1~cf.core.settings.secret_used.v1~",
+        ]
+    );
+    assert_eq!(events_topic_instance()["id"], EVENTS_TOPIC_ID);
+}
+
+#[test]
+fn every_domain_event_type_is_derived_on_the_events_topic_about_a_declaration() {
+    for (type_id, schema) in domain_event_type_schemas() {
+        assert_eq!(schema["$id"], format!("gts://{type_id}"));
+        let traits = &schema["x-gts-traits"];
+        assert_eq!(traits["topic"], EVENTS_TOPIC_ID, "{type_id}");
+        assert_eq!(
+            traits["allowed_subject_types"],
+            json!([DECLARATION_SCHEMA]),
+            "{type_id}"
+        );
+        assert_eq!(traits["partition_key"], "/subject_tenant", "{type_id}");
+    }
+}
+
+#[test]
+fn each_domain_event_schema_admits_its_body_and_requires_its_identifiers() {
+    let changed = ValueChanged {
+        key: "k".to_owned(),
+        tenant: "t".to_owned(),
+        actor: Some("a".to_owned()),
+        actor_withheld: false,
+        change_set_id: Uuid::from_u128(1),
+    };
+    assert!(admits(VALUE_CHANGED_EVENT_TYPE, &changed));
+    let failed = ValueChangeFailed {
+        key: "k".to_owned(),
+        tenant: "t".to_owned(),
+        actor: Some("a".to_owned()),
+        actor_withheld: false,
+        reason: "r".to_owned(),
+        change_set_id: Uuid::from_u128(1),
+    };
+    assert!(admits(VALUE_CHANGE_FAILED_EVENT_TYPE, &failed));
+    // A withheld actor is absent from the body, and the schema admits that.
+    let withheld = ValueChanged {
+        actor: None,
+        actor_withheld: true,
+        ..changed
+    };
+    assert!(admits(VALUE_CHANGED_EVENT_TYPE, &withheld));
+    let withheld = ValueChangeFailed {
+        actor: None,
+        actor_withheld: true,
+        ..failed
+    };
+    assert!(admits(VALUE_CHANGE_FAILED_EVENT_TYPE, &withheld));
+    let declaration = DeclarationChanged {
+        key: "k".to_owned(),
+        actor: "m".to_owned(),
+    };
+    for type_id in [
+        DECLARATION_REGISTERED_EVENT_TYPE,
+        DECLARATION_UPDATED_EVENT_TYPE,
+        DECLARATION_RETIRED_EVENT_TYPE,
+        DECLARATION_REACTIVATED_EVENT_TYPE,
+    ] {
+        assert!(admits(type_id, &declaration), "{type_id}");
+    }
+    let secret = SecretUsed {
+        key: "k".to_owned(),
+        tenant: "t".to_owned(),
+        resolving_service: "s".to_owned(),
+        request_id: "r".to_owned(),
+    };
+    assert!(admits(SECRET_USED_EVENT_TYPE, &secret));
+
+    // A missing identifier, a change set that is not a string, and an added
+    // attribute.
+    assert!(!admits(
+        VALUE_CHANGED_EVENT_TYPE,
+        &json!({ "key": "k", "tenant": "t", "actor": "a" })
+    ));
+    assert!(!admits(
+        VALUE_CHANGED_EVENT_TYPE,
+        &json!({ "key": "k", "tenant": "t", "actor": "a", "change_set_id": 7 })
+    ));
+    assert!(admits(
+        DECLARATION_RETIRED_EVENT_TYPE,
+        &json!({ "key": "k", "actor": "m", "added_later": 1 })
+    ));
+}

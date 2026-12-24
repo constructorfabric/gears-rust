@@ -162,6 +162,27 @@ async fn a_write_on_one_replica_converges_the_other_within_the_poll_deadline() {
         "each broadcast reached both replicas"
     );
 
+    // Each write is also announced as a `value_changed` domain event, by the
+    // background delivery: under the written tenant, about its key, in the
+    // order of the writes, identifiers only.
+    let announced = platform
+        .broker
+        .await_domain_events(settings_service_sdk::gts::VALUE_CHANGED_EVENT_TYPE, 2)
+        .await;
+    assert_eq!(announced.len(), 2, "one value_changed per write");
+    for (event, key) in announced.iter().zip([&cascading, &local]) {
+        assert_eq!(event.subject_tenant(), ROOT);
+        assert_eq!(event.subject(), key.as_str());
+        assert_eq!(
+            *event.subject_type(),
+            settings_service_sdk::gts::DECLARATION_SCHEMA
+        );
+        assert!(
+            event.data().unwrap().get("value").is_none(),
+            "identifiers only"
+        );
+    }
+
     assert_clean_stop(&platform, &[&a, &b]).await;
 }
 
@@ -244,9 +265,9 @@ async fn a_restriction_set_and_cleared_over_rest_publishes_no_broadcast() {
     );
 
     assert!(
-        platform.broker.published().is_empty(),
-        "neither the set nor the clear published anything: {:?}",
-        platform.broker.published()
+        platform.broker.signals().is_empty(),
+        "neither the set nor the clear published a signal: {:?}",
+        platform.broker.signals()
     );
 
     assert_clean_stop(&platform, &[&a]).await;

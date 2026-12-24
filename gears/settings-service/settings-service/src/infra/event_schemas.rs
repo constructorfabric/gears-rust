@@ -29,7 +29,10 @@ use uuid::Uuid;
 
 use settings_service_sdk::gts::{
     ACTIVATION_SUBJECT_TYPE, ACTIVATION_TOPIC_ID, CACHE_INVALIDATE_EVENT_TYPE, CACHE_TOPIC_ID,
-    CHANGE_NOTIFICATION_EVENT_TYPE,
+    CHANGE_NOTIFICATION_EVENT_TYPE, DECLARATION_REACTIVATED_EVENT_TYPE,
+    DECLARATION_REGISTERED_EVENT_TYPE, DECLARATION_RETIRED_EVENT_TYPE, DECLARATION_SCHEMA,
+    DECLARATION_UPDATED_EVENT_TYPE, EVENTS_TOPIC_ID, SECRET_USED_EVENT_TYPE,
+    VALUE_CHANGE_FAILED_EVENT_TYPE, VALUE_CHANGED_EVENT_TYPE,
 };
 
 /// The `data` of a `cache_invalidate` event.
@@ -195,6 +198,169 @@ pub fn activation_topic_instance() -> Value {
     json!({
         "id": ACTIVATION_TOPIC_ID,
         "description": "Settings Service consumer activation: filtered change_notification events for the gears that subscribed to a setting",
+    })
+}
+
+// The domain events' bodies are the SDK's (`settings_service_sdk::events`): the
+// publishing service and a consuming gear read and write one definition.
+pub use settings_service_sdk::events::{
+    DeclarationChanged, SecretUsed, ValueChangeFailed, ValueChanged,
+};
+
+/// A `data` schema of string properties, each required. Unknown properties are
+/// allowed, so attributes can be added within a major version.
+fn strings_schema(required: &[&str], uuids: &[&str]) -> Value {
+    let mut properties = serde_json::Map::new();
+    for name in required {
+        let schema = if uuids.contains(name) {
+            json!({ "type": "string", "format": "uuid" })
+        } else {
+            json!({ "type": "string" })
+        };
+        properties.insert((*name).to_owned(), schema);
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+    })
+}
+
+/// [`strings_schema`] for a value event: `actor` is a string that may be
+/// absent, and `actor_withheld` says it was withheld — the actor acted from
+/// another tenant than the event's (`settings_service_sdk::events`).
+fn actor_event_schema(required: &[&str]) -> Value {
+    let mut schema = strings_schema(required, &["change_set_id"]);
+    if let Some(properties) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.insert("actor".to_owned(), json!({ "type": "string" }));
+        properties.insert("actor_withheld".to_owned(), json!({ "type": "boolean" }));
+    }
+    schema
+}
+
+/// The `data` schema of [`ValueChanged`].
+fn value_changed_data_schema() -> Value {
+    actor_event_schema(&["key", "tenant", "change_set_id"])
+}
+
+/// The `data` schema of [`ValueChangeFailed`].
+fn value_change_failed_data_schema() -> Value {
+    actor_event_schema(&["key", "tenant", "reason", "change_set_id"])
+}
+
+/// The `data` schema of [`DeclarationChanged`].
+fn declaration_changed_data_schema() -> Value {
+    strings_schema(&["key", "actor"], &[])
+}
+
+/// The `data` schema of [`SecretUsed`].
+fn secret_used_data_schema() -> Value {
+    strings_schema(&["key", "tenant", "resolving_service", "request_id"], &[])
+}
+
+/// The derived event-type schema of a domain event type on [`EVENTS_TOPIC_ID`]:
+/// the broker's default partition key (`/subject_tenant`) and the setting
+/// declaration ([`DECLARATION_SCHEMA`]) as its only allowed subject type — a
+/// domain event is about one setting, its `subject` the setting key.
+fn domain_event_type_schema(type_id: &str, data_schema: Value) -> Value {
+    derived_event_type_schema(type_id, EVENTS_TOPIC_ID, data_schema, &[DECLARATION_SCHEMA])
+}
+
+/// The derived event-type schema of [`VALUE_CHANGED_EVENT_TYPE`].
+#[must_use]
+pub fn value_changed_event_type_schema() -> Value {
+    domain_event_type_schema(VALUE_CHANGED_EVENT_TYPE, value_changed_data_schema())
+}
+
+/// The derived event-type schema of [`VALUE_CHANGE_FAILED_EVENT_TYPE`].
+#[must_use]
+pub fn value_change_failed_event_type_schema() -> Value {
+    domain_event_type_schema(
+        VALUE_CHANGE_FAILED_EVENT_TYPE,
+        value_change_failed_data_schema(),
+    )
+}
+
+/// The derived event-type schema of [`DECLARATION_REGISTERED_EVENT_TYPE`].
+#[must_use]
+pub fn declaration_registered_event_type_schema() -> Value {
+    domain_event_type_schema(
+        DECLARATION_REGISTERED_EVENT_TYPE,
+        declaration_changed_data_schema(),
+    )
+}
+
+/// The derived event-type schema of [`DECLARATION_UPDATED_EVENT_TYPE`].
+#[must_use]
+pub fn declaration_updated_event_type_schema() -> Value {
+    domain_event_type_schema(
+        DECLARATION_UPDATED_EVENT_TYPE,
+        declaration_changed_data_schema(),
+    )
+}
+
+/// The derived event-type schema of [`DECLARATION_RETIRED_EVENT_TYPE`].
+#[must_use]
+pub fn declaration_retired_event_type_schema() -> Value {
+    domain_event_type_schema(
+        DECLARATION_RETIRED_EVENT_TYPE,
+        declaration_changed_data_schema(),
+    )
+}
+
+/// The derived event-type schema of [`DECLARATION_REACTIVATED_EVENT_TYPE`].
+#[must_use]
+pub fn declaration_reactivated_event_type_schema() -> Value {
+    domain_event_type_schema(
+        DECLARATION_REACTIVATED_EVENT_TYPE,
+        declaration_changed_data_schema(),
+    )
+}
+
+/// The derived event-type schema of [`SECRET_USED_EVENT_TYPE`].
+#[must_use]
+pub fn secret_used_event_type_schema() -> Value {
+    domain_event_type_schema(SECRET_USED_EVENT_TYPE, secret_used_data_schema())
+}
+
+/// A builder of one event-type schema.
+pub type SchemaBuilder = fn() -> Value;
+
+/// Every domain event type on [`EVENTS_TOPIC_ID`] with the builder of its
+/// schema, in the order the design lists them.
+pub const DOMAIN_EVENT_TYPES: [(&str, SchemaBuilder); 7] = [
+    (VALUE_CHANGED_EVENT_TYPE, value_changed_event_type_schema),
+    (
+        VALUE_CHANGE_FAILED_EVENT_TYPE,
+        value_change_failed_event_type_schema,
+    ),
+    (
+        DECLARATION_REGISTERED_EVENT_TYPE,
+        declaration_registered_event_type_schema,
+    ),
+    (
+        DECLARATION_UPDATED_EVENT_TYPE,
+        declaration_updated_event_type_schema,
+    ),
+    (
+        DECLARATION_RETIRED_EVENT_TYPE,
+        declaration_retired_event_type_schema,
+    ),
+    (
+        DECLARATION_REACTIVATED_EVENT_TYPE,
+        declaration_reactivated_event_type_schema,
+    ),
+    (SECRET_USED_EVENT_TYPE, secret_used_event_type_schema),
+];
+
+/// The domain events topic as an instance of the broker's topic base, as the
+/// gear's manifest carries it. Retention is left to the broker's configured
+/// default.
+#[must_use]
+pub fn events_topic_instance() -> Value {
+    json!({
+        "id": EVENTS_TOPIC_ID,
+        "description": "Settings Service domain events: values changed or refused, declarations registered, updated, retired or reactivated, and machine secret uses; identifiers only, never a value",
     })
 }
 

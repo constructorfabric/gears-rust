@@ -4419,7 +4419,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-settings-service"
-version = "0.4.10"
+version = "0.4.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4478,7 +4478,7 @@ dependencies = [
 
 [[package]]
 name = "cf-gears-settings-service-sdk"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "async-trait",
  "cf-gears-toolkit-canonical-errors",
@@ -10879,6 +10879,7 @@ dependencies = [
  "cf-gears-authn-resolver",
  "cf-gears-authn-resolver-sdk",
  "cf-gears-authz-resolver-sdk",
+ "cf-gears-event-broker",
  "cf-gears-event-broker-sdk",
  "cf-gears-oidc-authn-plugin",
  "cf-gears-toolkit",
