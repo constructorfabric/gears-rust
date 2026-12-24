@@ -4205,6 +4205,7 @@ impl Service {
     /// run rather than a second one, so calling resume twice is harmless.
     ///
     /// # Errors
+    /// `Validation` when `only` is not a well-formed `owner/name`,
     /// `Forbidden`/`Database` as usual, and, when `only` names one
     /// repository, the error that kept it from being queued. Otherwise a
     /// repository that cannot be queued is listed in `refused`, so one full
@@ -4215,6 +4216,15 @@ impl Service {
         only: Option<&str>,
         force: ForceMode,
     ) -> Result<ResumeOutcome, DomainError> {
+        if let Some(slug) = only {
+            let (owner, name) = slug
+                .split_once('/')
+                .ok_or_else(|| DomainError::Validation {
+                    field: "repo".to_owned(),
+                    message: "must be `owner/name`".to_owned(),
+                })?;
+            validate_repo_path(owner, name)?;
+        }
         let pending = self.repos_awaiting_resume(ctx, only).await?;
         let scopes = self.enqueue_scopes(ctx).await?;
 
@@ -4281,6 +4291,7 @@ impl Service {
             force,
             session.since,
             credential,
+            Some(session.id),
         )
         .await
         .map(Some)
@@ -4356,6 +4367,7 @@ impl Service {
             request.force,
             request.since,
             request.credential,
+            None,
         )
         .await
     }
@@ -4388,10 +4400,19 @@ impl Service {
         force: ForceMode,
         since: Option<DateTime<Utc>>,
         credential: Option<String>,
+        resumed_session: Option<Uuid>,
     ) -> Result<QueuedSync, DomainError> {
         let (job, session) = match self
             .prepare_sync(
-                ctx, scopes, owner, name, sync_scope, force, since, credential,
+                ctx,
+                scopes,
+                owner,
+                name,
+                sync_scope,
+                force,
+                since,
+                credential,
+                resumed_session,
             )
             .await?
         {
@@ -4498,6 +4519,7 @@ impl Service {
                 request.force,
                 request.since,
                 request.credential,
+                None,
             )
             .await?
         {
@@ -4529,6 +4551,7 @@ impl Service {
         force: ForceMode,
         since: Option<DateTime<Utc>>,
         credential: Option<String>,
+        resumed_session: Option<Uuid>,
     ) -> Result<PreparedSync, DomainError> {
         let sync_scope = sync_scope.unwrap_or(self.config.scope);
         sync_scope.validate()?;
@@ -4604,6 +4627,9 @@ impl Service {
                     key.1
                 )));
             }
+            if let Some(resumed) = resumed_session {
+                self.refuse_outdated_resume(scope, &key.1, resumed).await?;
+            }
             session.created_at = now_rfc3339();
             session.updated_at = Some(session.created_at.clone());
             self.sync_sessions
@@ -4631,6 +4657,24 @@ impl Service {
             job: Box::new(job),
             session: Box::new(session),
         })
+    }
+
+    async fn refuse_outdated_resume(
+        &self,
+        scope: &AccessScope,
+        repo_full_name: &str,
+        resumed: Uuid,
+    ) -> Result<(), DomainError> {
+        let newest = self
+            .sync_sessions
+            .find_latest_accepted(scope, repo_full_name)
+            .await?;
+        if newest.is_some_and(|newest| newest.id == resumed) {
+            return Ok(());
+        }
+        Err(DomainError::Conflict(format!(
+            "another sync of {repo_full_name} ran while this resume was read; try again"
+        )))
     }
 
     /// Close a queued session out as failed, so a caller polling it is not

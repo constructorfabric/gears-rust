@@ -481,6 +481,63 @@ async fn a_sync_stopped_before_discovery_resumes_with_the_credential_it_named() 
 }
 
 #[tokio::test]
+async fn a_resume_does_not_replace_a_binding_written_after_it_picked_its_credential() {
+    let tenant = Uuid::new_v4();
+    let credentials = Arc::new(HeldCredentials {
+        inner: FakeCredentials::default()
+            .with(tenant, "old", github_seeing("old"))
+            .with(tenant, "new", github_seeing("new")),
+        ..HeldCredentials::default()
+    });
+    let service = Arc::new(
+        common::build_service(
+            common::inmem_db().await,
+            "https://api.github.com",
+            github_seeing("anonymous"),
+            common::enforcer(),
+            std::time::Duration::from_mins(5),
+        )
+        .with_credentials(Arc::clone(&credentials) as Arc<dyn GithubCredentials>),
+    );
+    let mut pump = common::SyncPump::take(&service).await;
+    let ctx = common::caller_in(tenant);
+    service
+        .enqueue_sync_with(&ctx, OWNER, NAME, with_credential("old"))
+        .await
+        .unwrap();
+    assert_eq!(pump.interrupt(&service).await, 1);
+
+    credentials.hold_next("old");
+    let resume = {
+        let (service, ctx) = (Arc::clone(&service), ctx.clone());
+        tokio::spawn(async move {
+            service
+                .resume_incomplete_syncs(&ctx, Some("rust-lang/rust"), ForceMode::None)
+                .await
+        })
+    };
+    credentials.reached.notified().await;
+    service
+        .sync_now(&ctx, OWNER, NAME, None, with_credential("new"))
+        .await
+        .unwrap();
+    assert_eq!(bound_key(&service, &ctx).await.as_deref(), Some("new"));
+    credentials.release.notify_one();
+
+    let resume = resume.await.unwrap();
+    assert!(
+        matches!(resume, Err(DomainError::Conflict(_))),
+        "the resume that picked `old` before `new` was bound must be refused, got {resume:?}"
+    );
+    assert_eq!(pump.drain(&service).await, 0, "the resume queued nothing");
+    assert_eq!(
+        bound_key(&service, &ctx).await.as_deref(),
+        Some("new"),
+        "the refused resume must not put `old` back over the newer binding"
+    );
+}
+
+#[tokio::test]
 async fn a_switch_of_credential_stopped_before_discovery_resumes_with_the_new_one() {
     let tenant = Uuid::new_v4();
     let credentials = Arc::new(

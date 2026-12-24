@@ -5,6 +5,11 @@ mod common;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use authz_resolver_sdk::{
+    AuthZResolverApi, PolicyEnforcer,
+    constraints::{InPredicate, Predicate},
+    models::{EvaluationRequest, EvaluationResponse, EvaluationResponseContext},
+};
 use github_mirror::domain::error::DomainError;
 use github_mirror::domain::ports::credentials::GithubCredentials;
 use github_mirror::domain::ports::github::{ForceMode, GithubPort};
@@ -20,10 +25,11 @@ use github_mirror::infra::storage::sea_orm_repo::{
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait};
+use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit_db::secure::SecureUpdateExt;
 use toolkit_db::{DBProvider, Db, DbError};
 use toolkit_odata::ODataQuery;
-use toolkit_security::{AccessScope, SecurityContext};
+use toolkit_security::{AccessScope, PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
 
 const OWNER: &str = "rust-lang";
@@ -138,6 +144,68 @@ async fn fill_the_queue(service: &Service, ctx: &SecurityContext) {
         }
     }
     panic!("the sync queue never filled up");
+}
+
+struct RunStatusPolicy {
+    listable: Option<&'static str>,
+}
+
+#[async_trait]
+impl AuthZResolverApi for RunStatusPolicy {
+    async fn evaluate(
+        &self,
+        ctx: PlatformSecurityContext,
+        request: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        let lists_run_status = request.resource.resource_type == "github_mirror.repo_sync_status"
+            && request.action.name == "list";
+        let mut response = common::MockAuthZResolver.evaluate(ctx, request).await?;
+        if !lists_run_status {
+            return Ok(response);
+        }
+        let Some(repository) = self.listable else {
+            return Ok(EvaluationResponse {
+                decision: false,
+                context: EvaluationResponseContext::default(),
+            });
+        };
+        for constraint in &mut response.context.constraints {
+            constraint.predicates.push(Predicate::In(InPredicate::new(
+                pep_properties::RESOURCE_ID,
+                [repository],
+            )));
+        }
+        Ok(response)
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+fn service_under(db: Db, policy: RunStatusPolicy) -> Arc<Service> {
+    common::service_with_enforcer(
+        db,
+        "http://unused",
+        Arc::new(common::FakeGithub { result: None }),
+        PolicyEnforcer::new(Arc::new(policy)),
+    )
+}
+
+async fn interrupted_syncs(db: &Db, ctx: &SecurityContext, repositories: &[(&str, &str)]) {
+    let service = common::service_over(db.clone(), "http://unused");
+    let mut pump = common::SyncPump::take(&service).await;
+    for (owner, name) in repositories {
+        service
+            .enqueue_sync(ctx, owner, name, None, ForceMode::None, None)
+            .await
+            .unwrap();
+    }
+    assert_eq!(pump.interrupt(&service).await, repositories.len());
 }
 
 async fn run_status(service: &Service, ctx: &SecurityContext) -> Option<RepoSyncStatusView> {
@@ -379,5 +447,71 @@ async fn a_resume_keeps_the_since_the_interrupted_sync_started_with() {
             .await
             .since,
         Some(since)
+    );
+}
+
+#[tokio::test]
+async fn a_resume_without_the_run_status_list_permission_is_forbidden() {
+    let db = common::inmem_db().await;
+    let ctx = common::caller();
+    interrupted_syncs(&db, &ctx, &[(OWNER, NAME)]).await;
+    let service = service_under(db, RunStatusPolicy { listable: None });
+    let _pump = common::SyncPump::take(&service).await;
+
+    for only in [Some(SLUG), None] {
+        let refused = service
+            .resume_incomplete_syncs(&ctx, only, ForceMode::None)
+            .await
+            .map(|outcome| outcome.session_ids);
+        assert!(
+            matches!(refused, Err(DomainError::Forbidden(_))),
+            "only={only:?}: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_run_status_policy_limited_to_one_repository_shows_and_resumes_only_it() {
+    let db = common::inmem_db().await;
+    let tenant = Uuid::new_v4();
+    let ctx = common::caller_in(tenant);
+    interrupted_syncs(&db, &ctx, &[(OWNER, NAME), ("tokio-rs", "bytes")]).await;
+    let service = service_under(
+        db.clone(),
+        RunStatusPolicy {
+            listable: Some(SLUG),
+        },
+    );
+    let _pump = common::SyncPump::take(&service).await;
+
+    let listed: Vec<String> = service
+        .list_repo_sync_status(&ctx, &ODataQuery::default(), None)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|status| status.repo_full_name)
+        .collect();
+    assert_eq!(listed, [SLUG]);
+
+    let hidden = service
+        .resume_incomplete_syncs(&ctx, Some("tokio-rs/bytes"), ForceMode::None)
+        .await
+        .unwrap();
+    assert!(
+        hidden.session_ids.is_empty(),
+        "a repository the policy does not name has nothing to resume"
+    );
+
+    let resumed = service
+        .resume_incomplete_syncs(&ctx, None, ForceMode::None)
+        .await
+        .unwrap();
+    assert_eq!(resumed.session_ids.len(), 1);
+    assert_eq!(
+        queued_sync(&db, &AccessScope::for_tenant(tenant))
+            .await
+            .session_id,
+        resumed.session_ids[0]
     );
 }

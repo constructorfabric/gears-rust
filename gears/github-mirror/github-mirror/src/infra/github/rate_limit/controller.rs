@@ -998,6 +998,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_without_an_answer_is_charged_but_sets_no_round_trip() {
+        let ctrl = RateLimitController::new();
+        ctrl.record_answer_time(Duration::from_millis(150)).await;
+        ctrl.record_unanswered_time(Duration::from_millis(1)).await;
+        let fastest = { ctrl.inner.lock().await.fastest_answer };
+        assert_eq!(fastest, Some(Duration::from_millis(150)));
+
+        for _ in 0..3 {
+            ctrl.record_unanswered_time(Duration::from_secs(30)).await;
+        }
+        assert!(
+            ctrl.answer_room_wait(1).await.is_some(),
+            "three 30 s timeouts over a 150 ms round trip charge 89.55 s"
+        );
+    }
+
+    #[tokio::test]
     async fn answers_older_than_the_window_are_dropped() {
         let ctrl = RateLimitController::new();
         answered(

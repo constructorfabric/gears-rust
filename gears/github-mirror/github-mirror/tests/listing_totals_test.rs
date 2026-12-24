@@ -145,6 +145,59 @@ async fn a_pull_listing_write_keeps_the_refined_line_totals() {
 }
 
 #[tokio::test]
+async fn a_pull_listing_write_keeps_the_refined_comment_count() {
+    let ctx = common::caller_in(Uuid::new_v4());
+    let tenant = ctx.subject_tenant_id();
+    let scope = AccessScope::for_tenant(tenant);
+    let (service, writer) = mirror(&ctx).await;
+
+    writer
+        .write_pull_detail(
+            &scope,
+            tenant,
+            REPO_ID,
+            PullDetail {
+                pull_request: PullRequestRecord {
+                    comments_count: Some(5),
+                    ..pull("Add widgets", 120, 30)
+                },
+                reviews: Vec::new(),
+                files: Vec::new(),
+                commits: Vec::new(),
+                review_threads: Vec::new(),
+                review_threads_complete: true,
+                declared: DeclaredCounts::default(),
+                contributors: Vec::new(),
+            },
+        )
+        .await
+        .expect("the detail write must succeed");
+    writer
+        .write_pull_listing(
+            &scope,
+            tenant,
+            REPO_ID,
+            PullListing {
+                pull_requests: vec![pull("Add more widgets", 0, 0)],
+                ..PullListing::default()
+            },
+        )
+        .await
+        .expect("the listing write must succeed");
+
+    let stored = service
+        .get_pull_request(&ctx, "acme", "widget", 7)
+        .await
+        .expect("the pull must be stored");
+    assert_eq!(stored.title, "Add more widgets", "the listing write landed");
+    assert_eq!(
+        stored.comments_count,
+        Some(5),
+        "a listing carries no comment count, so it must keep the refined one"
+    );
+}
+
+#[tokio::test]
 async fn a_commit_listing_write_keeps_the_refined_line_totals() {
     let ctx = common::caller_in(Uuid::new_v4());
     let tenant = ctx.subject_tenant_id();

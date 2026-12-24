@@ -1093,3 +1093,18 @@ async fn open_actions_scope_fetches_jobs_only_for_runs_on_an_open_pull_head() {
         "only run 82 sits on the head of open pull 12; run 81 is on c2"
     );
 }
+
+#[tokio::test]
+async fn a_resume_of_a_malformed_repository_name_is_refused() {
+    let service = common::service("https://api.github.com").await;
+    let router = router_for(service, common::caller());
+
+    for repo in ["widget", "acme/widget/x", "acme/wid%20get"] {
+        let response = post(
+            router.clone(),
+            &format!("/github-mirror/v1/sync/resume?repo={repo}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "repo={repo}");
+    }
+}
