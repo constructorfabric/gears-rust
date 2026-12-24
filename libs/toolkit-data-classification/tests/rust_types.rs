@@ -7,8 +7,8 @@ use serde::ser::Error;
 use serde::{Serialize, Serializer};
 use serde_json::{Value, json};
 use toolkit_data_classification::{
-    DataClass, Exposed, Issue, IssueKind, KEYWORD, Pii, PiiString, Redacted, SchemaClassification,
-    Secret, SecretString, classify, lint_schema,
+    DataClass, Exposed, Issue, IssueKind, IssueLocation, KEYWORD, Pii, PiiString, Redacted,
+    SchemaClassification, Secret, SecretString, classify, lint_schema,
 };
 
 #[derive(Serialize, JsonSchema)]
@@ -152,7 +152,9 @@ fn a_field_cannot_weaken_the_class_of_its_type() {
     .unwrap();
     let classification = SchemaClassification::of::<Holder>();
 
-    classification.redact("", &mut value, DataClass::Pii, &Value::Null);
+    classification
+        .redact("", &mut value, DataClass::Pii, &Value::Null)
+        .unwrap();
     assert_eq!(
         [
             &value["public_key"],
@@ -162,7 +164,9 @@ fn a_field_cannot_weaken_the_class_of_its_type() {
         [&Value::Null; 3]
     );
 
-    classification.redact("", &mut value, DataClass::Public, &Value::Null);
+    classification
+        .redact("", &mut value, DataClass::Public, &Value::Null)
+        .unwrap();
     assert_eq!(value["public_blob"], json!({ "a": null, "b": 2, "c": 3 }));
     assert_eq!(value["blob"], json!({ "a": null, "b": null, "c": 3 }));
     assert_eq!(value["pii_blob"], Value::Null);
@@ -287,7 +291,9 @@ fn flattened_types_with_different_classes_keep_the_strictest() {
     {
         let mut value = serde_json::to_value(Two { a, b }).unwrap();
         let classification = SchemaClassification::of::<Two<A, B>>();
-        classification.redact("", &mut value, visible, &Value::Null);
+        classification
+            .redact("", &mut value, visible, &Value::Null)
+            .unwrap();
         value.to_string()
     }
     let label = || Label {
@@ -339,7 +345,7 @@ fn a_hidden_struct_cannot_be_flattened() {
 #[test]
 fn the_types_mean_the_same_as_the_marks() {
     #[derive(JsonSchema)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     struct Typed {
         email: PiiString,
         old_email: Option<PiiString>,
@@ -350,7 +356,7 @@ fn the_types_mean_the_same_as_the_marks() {
     }
     #[derive(JsonSchema)]
     #[schemars(rename = "Typed")]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     struct Marked {
         #[schemars(transform = classify::pii)]
         email: String,
@@ -366,7 +372,7 @@ fn the_types_mean_the_same_as_the_marks() {
     }
     #[derive(JsonSchema)]
     #[schemars(inline, transform = classify::pii)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     struct Phone(String);
 
     let typed = schemars::schema_for!(Typed).to_value();
@@ -381,7 +387,7 @@ fn the_types_mean_the_same_as_the_marks() {
 #[test]
 fn a_mark_cannot_make_a_type_weaker() {
     #[derive(JsonSchema)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     struct Holder {
         #[schemars(transform = classify::public)]
         token: SecretString,
@@ -535,6 +541,7 @@ fn the_error_of_a_failed_serialization_does_not_contain_the_value() {
     let error = serde_json::to_value(Redacted::new(&Broken)).unwrap_err();
 
     assert!(error.to_string().ends_with("Broken cannot be serialized"));
+    assert!(!error.to_string().contains("hunter2"));
 }
 
 /// The table in the section "What happens to a value" of the guide
@@ -582,14 +589,20 @@ fn the_table_of_the_guide_is_right() {
         names
     };
 
-    assert_eq!(
-        format!("{fields:?}"),
-        "Fields { plain: \"v\", pii_mark: \"v\", pii: [REDACTED], pii_exposed: [REDACTED], \
-         pii_value: [REDACTED], pii_value_exposed: [REDACTED], \
-         secret: [REDACTED], secret_exposed: [REDACTED], \
-         secret_value: [REDACTED], secret_value_exposed: [REDACTED], \
-         opaque: Object {\"listed\": String(\"v\")} }"
-    );
+    // Each field for itself: the text of a whole struct is not a stable format.
+    let hidden = [
+        format!("{:?}", fields.pii),
+        format!("{:?}", fields.pii_exposed),
+        format!("{:?}", fields.pii_value),
+        format!("{:?}", fields.pii_value_exposed),
+        format!("{:?}", fields.secret),
+        format!("{:?}", fields.secret_exposed),
+        format!("{:?}", fields.secret_value),
+        format!("{:?}", fields.secret_value_exposed),
+    ];
+    assert!(hidden.iter().all(|text| text == "[REDACTED]"), "{hidden:?}");
+    assert_eq!(format!("{fields:?}").matches("[REDACTED]").count(), 8);
+    assert_eq!(format!("{:?}", fields.pii_mark), "\"v\"");
     assert_eq!(
         shown(serde_json::to_value(&fields).unwrap()),
         [
@@ -638,7 +651,7 @@ fn a_tuple_with_a_missing_element_is_hidden() {
     #[serde(untagged)]
     enum Untagged {
         Pair(Pair),
-        #[allow(dead_code)]
+        #[expect(dead_code, reason = "only the schema is used")]
         One((u32,)),
     }
 
@@ -672,7 +685,7 @@ fn a_value_that_differs_from_the_schema_is_hidden() {
         token: String,
     }
     #[derive(Serialize, JsonSchema)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     enum State {
         On,
         Off,
@@ -732,7 +745,7 @@ fn lint_finds_a_value_in_the_default_of_a_hidden_field() {
     assert_eq!(
         issues,
         [Issue {
-            location: "/properties/password".to_owned(),
+            location: IssueLocation::Schema("/properties/password".to_owned()),
             kind: IssueKind::DefaultWithValue
         }]
     );
@@ -822,7 +835,7 @@ fn redacted_shows_a_public_variant_with_free_content() {
     }
     #[derive(Serialize, JsonSchema)]
     #[serde(tag = "type", content = "value")]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     enum Content {
         Empty,
         Yes(bool),

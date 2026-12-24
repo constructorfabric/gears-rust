@@ -138,3 +138,18 @@ impl From<authz_resolver_sdk::EnforcerError> for DomainError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::DomainError;
+
+    #[test]
+    fn the_text_of_an_error_does_not_contain_the_email() {
+        for error in [
+            DomainError::email_already_exists("maria@example.com"),
+            DomainError::invalid_email("maria@example.com"),
+        ] {
+            assert!(!format!("{error} {error:?}").contains("maria"));
+        }
+    }
+}

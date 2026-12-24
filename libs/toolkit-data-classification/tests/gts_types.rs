@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "a test fails if a value is missing")]
 //! Marks on GTS types, resolved by GTS itself.
 
 use gts::store::GtsStore;
@@ -154,7 +154,9 @@ fn a_type_can_check_which_fields_have_no_class() {
 fn personal_data_of_every_level_is_hidden() {
     let mut data = sent_data();
 
-    let hidden = sent_classification().redact("/data", &mut data, DataClass::Public, &Value::Null);
+    let hidden = sent_classification()
+        .redact("/data", &mut data, DataClass::Public, &Value::Null)
+        .unwrap();
 
     assert_eq!(
         data,
@@ -188,7 +190,9 @@ fn personal_data_of_every_level_is_hidden() {
 fn a_reader_of_personal_data_sees_everything() {
     let mut data = sent_data();
 
-    let hidden = sent_classification().redact("/data", &mut data, DataClass::Pii, &Value::Null);
+    let hidden = sent_classification()
+        .redact("/data", &mut data, DataClass::Pii, &Value::Null)
+        .unwrap();
 
     assert_eq!(data, sent_data());
     assert_eq!(hidden, [""; 0]);
@@ -199,7 +203,9 @@ fn a_type_that_is_not_resolved_shows_nothing() {
     let unresolved = SchemaClassification::new(SentV1::gts_schema_with_refs());
     let mut data = sent_data();
 
-    unresolved.redact("/data", &mut data, DataClass::Pii, &Value::Null);
+    unresolved
+        .redact("/data", &mut data, DataClass::Pii, &Value::Null)
+        .unwrap();
 
     assert_eq!(data, Value::Null);
     assert!(
@@ -236,12 +242,9 @@ fn shown_labels(label: &Value, derived_data: &Value, derived_type_class: &Value)
     }
     resolve([&base, &derived]).map(|schema| {
         let mut data = json!({ "label": "x" });
-        SchemaClassification::new(schema).redact(
-            "/data",
-            &mut data,
-            DataClass::Public,
-            &Value::Null,
-        );
+        SchemaClassification::new(schema)
+            .redact("/data", &mut data, DataClass::Public, &Value::Null)
+            .unwrap();
         data.get("label").cloned().unwrap_or_default()
     })
 }
@@ -345,12 +348,14 @@ fn the_string_types_are_valid_in_a_gts_type() {
             "key": "[REDACTED]"
         })
     );
-    classification.redact(
-        "/data/payload",
-        &mut payload,
-        DataClass::Public,
-        &Value::Null,
-    );
+    classification
+        .redact(
+            "/data/payload",
+            &mut payload,
+            DataClass::Public,
+            &Value::Null,
+        )
+        .unwrap();
     assert_eq!(
         payload,
         json!({

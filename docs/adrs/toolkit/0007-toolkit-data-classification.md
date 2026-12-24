@@ -254,7 +254,8 @@ Service.
 
 `lint_schema` reports keywords that look like the right one, and every unknown keyword that starts with
 `x-cf-`, because this prefix belongs to the platform. It does not report other unknown keywords, because
-other vendors can have their own.
+other vendors can have their own. It also reports a pattern of `patternProperties` that Rust cannot use as a
+JSON Schema means it, because the class of such a pattern counts for every property of the object.
 
 ### Logs and Error Responses
 
@@ -344,8 +345,9 @@ No gear must change anything now. Types without classes work as before.
 * A gear should keep a `SchemaClassification` for each GTS type and not build it for each value.
 * Good, because the library reads each schema once, in linear time and without recursion over its references. A
   schema with very many combinations cannot stop a gear. `inspect` stops after 10,000 fields and reports it. A
-  pattern that needs too much memory is not used, and `redact` hides the whole document if the paths that it
-  returns need more than 64 MiB.
+  pattern that needs too much memory is not used, and `lint_schema` reports it. `redact` hides the whole
+  document and returns an error if the paths that it returns need more than 64 MiB, or if the schema does not
+  declare the root.
 
 ### Confirmation
 

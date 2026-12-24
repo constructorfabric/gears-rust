@@ -9,6 +9,9 @@ use regex::Regex;
 #[derive(Debug)]
 pub enum ExpandVarsError {
     /// An environment variable referenced by the input is missing or contains invalid Unicode.
+    ///
+    /// The value of a variable can be a secret, so a `NotUnicode` source is always empty and
+    /// does not hold the value.
     Var {
         name: String,
         source: std::env::VarError,
@@ -20,6 +23,12 @@ pub enum ExpandVarsError {
 impl std::fmt::Display for ExpandVarsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            // The text of `std` quotes the value, which is left out here: it would
+            // read as an empty variable.
+            Self::Var {
+                name,
+                source: std::env::VarError::NotUnicode(_),
+            } => write!(f, "environment variable '{name}' is not valid unicode"),
             Self::Var { name, source } => {
                 write!(f, "environment variable '{name}': {source}")
             }
@@ -206,6 +215,22 @@ mod tests {
                 assert_eq!(result, "localhost:5432");
             },
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_that_is_not_unicode_is_reported_without_its_value() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let value = std::ffi::OsString::from_vec(b"s3cr3t\xff".to_vec());
+        temp_env::with_vars([("EXPAND_NOT_UNICODE", Some(value))], || {
+            let err = expand_env_vars("${EXPAND_NOT_UNICODE}").unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "environment variable 'EXPAND_NOT_UNICODE' is not valid unicode"
+            );
+            assert!(!format!("{err:?}").contains("s3cr3t"));
+        });
     }
 
     #[test]

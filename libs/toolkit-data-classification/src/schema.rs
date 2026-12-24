@@ -19,8 +19,8 @@ use serde_json::{Map, Value};
 
 use crate::lint::{is_misplaced_mark, is_misprint, is_unknown_platform_keyword};
 use crate::{
-    DataClass, Issue, IssueKind, KEYWORD, Mark, escape_segment, is_mark_among_properties,
-    join_pointer, parse_mark, pointer_segments,
+    DataClass, Issue, IssueKind, IssueLocation, KEYWORD, Mark, RedactError, escape_segment,
+    is_mark_among_properties, join_pointer, parse_mark, pointer_segments,
 };
 
 type Node = Map<String, Value>;
@@ -31,6 +31,7 @@ static RUST_TYPES: LazyLock<RwLock<HashMap<TypeId, Arc<SchemaClassification>>>> 
 
 /// The result of [`SchemaClassification::inspect`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Inspection {
     /// Marks that cannot be used. Their fields count as `secret`.
     pub issues: Vec<Issue>,
@@ -53,11 +54,14 @@ pub struct Inspection {
 pub struct SchemaClassification {
     /// In an `Arc`, so that the addresses of the nodes stay the same in a clone.
     schema: Arc<Value>,
-    /// Compiled `patternProperties`; `None` if Rust cannot compile the pattern, or if
-    /// it needs too much memory.
-    patterns: HashMap<String, Option<Regex>>,
+    /// Compiled `patternProperties`; `None` if Rust cannot compile the pattern, reads
+    /// it differently than a JSON Schema does, or needs too much memory for it.
+    patterns: HashMap<String, Option<Pattern>>,
     /// Names in the schema that are misprints when they are used as a keyword.
     misprints: HashSet<String>,
+    /// Names in the schema that are unknown keywords of the platform when they are
+    /// used as a keyword.
+    unknown_keywords: HashSet<String>,
     /// Where the document starts that a `$ref` belongs to, for each node inside an
     /// embedded document with its own `$id`.
     bases: HashMap<usize, String>,
@@ -95,6 +99,7 @@ impl SchemaClassification {
             schema: Arc::clone(&schema),
             patterns: HashMap::new(),
             misprints: HashSet::new(),
+            unknown_keywords: HashSet::new(),
             bases: HashMap::new(),
             strictest: HashMap::new(),
             strictest_part: HashMap::new(),
@@ -152,28 +157,35 @@ impl SchemaClassification {
     /// `mask`. Returns the paths of the replaced parts, sorted and relative to
     /// `value`. The paths contain the keys of maps, which can be personal.
     ///
-    /// If the paths would need more than 64 MiB, all of `value` is replaced and the
-    /// only path is empty. This needs a document with very long keys.
+    /// `value` is the part of the instance at `root`.
     ///
-    /// `value` is the part of the instance at `root`. If the schema does not
-    /// declare `root`, the call is wrong and all of `value` is replaced.
+    /// # Errors
+    ///
+    /// All of `value` is replaced in both cases, so it is safe to show it.
+    ///
+    /// - [`RedactError::RootNotFound`]: the schema does not declare `root`, so the
+    ///   call is wrong. A root that is hidden as a whole is no error: the only
+    ///   path is then empty.
+    /// - [`RedactError::TooManyPaths`]: the paths would need more than 64 MiB. This
+    ///   needs a document with very long keys.
     pub fn redact(
         &self,
         root: &str,
         value: &mut Value,
         visible: DataClass,
         mask: &Value,
-    ) -> Vec<String> {
+    ) -> Result<Vec<String>, RedactError> {
+        let Some(place) = self.locate(root) else {
+            *value = mask.clone();
+            return Err(RedactError::RootNotFound);
+        };
         let mut redactor = Redactor::new(self, visible, mask, Mode::Document);
-        match self.locate(root) {
-            Some(place) => redactor.visit(&place, value, &Location::Root),
-            None => redactor.hide(value, &Location::Root),
-        }
+        redactor.visit(&place, value, &Location::Root);
         if redactor.has_too_many_paths {
             *value = mask.clone();
-            return vec![String::new()];
+            return Err(RedactError::TooManyPaths);
         }
-        redactor.hidden.into_iter().collect()
+        Ok(redactor.hidden.into_iter().collect())
     }
 
     /// The same as [`redact`](Self::redact) for a whole value that has just been
@@ -203,6 +215,54 @@ impl SchemaClassification {
     /// The document, whose nodes the other methods refer to.
     pub(crate) fn schema(&self) -> &Value {
         &self.schema
+    }
+
+    /// The mistakes in the marks of `node`. The linter and the redactor both ask
+    /// here, so they cannot disagree about what a valid mark is.
+    pub(crate) fn mark_issues(&self, node: &Node) -> Vec<IssueKind> {
+        let mut issues = Vec::new();
+        if let Some(Err(found)) = node.get(KEYWORD).map(parse_mark) {
+            issues.push(IssueKind::InvalidMark(found));
+        }
+        for keyword in malformed_keywords(node) {
+            issues.push(IssueKind::MalformedKeyword(keyword.to_owned()));
+        }
+        if !self.misprints.is_empty() || !self.unknown_keywords.is_empty() {
+            for keyword in node.keys() {
+                if self.misprints.contains(keyword) {
+                    issues.push(IssueKind::MisspelledKeyword(keyword.clone()));
+                } else if self.unknown_keywords.contains(keyword) {
+                    issues.push(IssueKind::UnknownKeyword(keyword.clone()));
+                }
+            }
+        }
+        if let Some(properties) = object(node, "properties") {
+            let is_mark = |name: &str| properties.get(name).is_some_and(is_mark_among_properties);
+            if self.misprints.is_empty() {
+                if is_mark(KEYWORD) {
+                    issues.push(IssueKind::MarkAmongProperties(KEYWORD.to_owned()));
+                }
+            } else {
+                for name in properties.keys() {
+                    if (name == KEYWORD || self.misprints.contains(name)) && is_mark(name) {
+                        issues.push(IssueKind::MarkAmongProperties(name.clone()));
+                    }
+                }
+            }
+        }
+        issues
+    }
+
+    /// The `patternProperties` of `node` whose class counts for every property,
+    /// because the pattern cannot be used.
+    pub(crate) fn unusable_patterns<'a>(
+        &'a self,
+        node: &'a Node,
+    ) -> impl Iterator<Item = &'a String> {
+        object(node, "patternProperties")
+            .into_iter()
+            .flat_map(Map::keys)
+            .filter(|pattern| matches!(self.patterns.get(*pattern), Some(None)))
     }
 
     /// Finds the names and all nodes of the document. `base` is the location of the
@@ -239,6 +299,8 @@ impl SchemaClassification {
                 for (name, value) in map {
                     if is_misprint(name) {
                         self.misprints.insert(name.clone());
+                    } else if is_unknown_platform_keyword(name) {
+                        self.unknown_keywords.insert(name.clone());
                     }
                     let length = location.len();
                     *location = join_pointer(location, name);
@@ -283,7 +345,7 @@ impl SchemaClassification {
             }
             own.push((address(node), place.strictest()));
         }
-        for class in [DataClass::Secret, DataClass::Pii] {
+        for class in classes_that_hide() {
             let of_class = own.iter().filter(|(_, own)| *own == class);
             for node in with_users(of_class.map(|(node, _)| *node), &users) {
                 self.strictest.entry(node).or_insert(class);
@@ -340,7 +402,9 @@ impl SchemaClassification {
                         any.entry(address(used)).or_default().push(choices.len());
                         choices.push((owner, 1));
                     }
-                    _ => {}
+                    // An `if` decides nothing about the field, and an alternative
+                    // always has a choice.
+                    (Relation::If | Relation::Alternative(_), None) => {}
                 }
             }
         }
@@ -427,7 +491,12 @@ impl SchemaClassification {
                 .iter()
                 .filter_map(|schema| schema.as_object())
                 .any(|node| self.closed.contains(&address(node))),
-            ..Place::default()
+            // All fields are listed, so that a new one cannot be forgotten here.
+            nodes: Vec::new(),
+            opaque_paths: Vec::new(),
+            issues: Vec::new(),
+            allows_anything: false,
+            always_used_by: Users::new(),
         };
         // Several schemas can come from several alternatives.
         let mut queue: Vec<(&Value, bool)> = schemas.into_iter().map(|s| (s, true)).collect();
@@ -540,50 +609,27 @@ impl SchemaClassification {
     /// Whether `name` matches `pattern`. `None` if this is not certain, because Rust
     /// cannot compile the pattern, or reads it differently than a JSON Schema does.
     fn matches(&self, pattern: &str, name: &str) -> Option<bool> {
-        let regex = self.patterns.get(pattern)?.as_ref()?;
+        let pattern = self.patterns.get(pattern)?.as_ref()?;
         // Only in Rust, `\w` and the like can know more than ASCII ...
-        let depends_on_unicode = !name.is_ascii()
-            && ["\\w", "\\d", "\\s", "\\b"]
-                .iter()
-                .any(|class| pattern.to_ascii_lowercase().contains(class));
+        let depends_on_unicode = pattern.has_classes && !name.is_ascii();
         // ... and `.` matches these.
-        let has_line_end = name.contains(['\r', '\u{2028}', '\u{2029}']) && pattern.contains('.');
-        (!depends_on_unicode && !has_line_end && !has_rust_syntax(pattern))
-            .then(|| regex.is_match(name))
+        let has_line_end = pattern.has_dot && name.contains(['\r', '\u{2028}', '\u{2029}']);
+        (!depends_on_unicode && !has_line_end).then(|| pattern.regex.is_match(name))
     }
 
     fn read_marks(&self, node: &Node, place: &mut Place<'_>) {
         match node.get(KEYWORD).map(parse_mark) {
-            None => {}
             Some(Ok(Mark::Class(class))) => place.class = place.class.max(Some(class)),
             Some(Ok(Mark::Opaque(paths))) => place.opaque_paths.extend(
                 paths
                     .into_iter()
                     .map(|path| pointer_segments(path).collect::<Vec<_>>()),
             ),
-            Some(Err(found)) => place.add_issue(IssueKind::InvalidMark(found)),
+            // `mark_issues` reports a mark that cannot be read.
+            None | Some(Err(_)) => {}
         }
-        if !self.misprints.is_empty() {
-            for keyword in node.keys().filter(|k| self.misprints.contains(*k)) {
-                place.add_issue(IssueKind::MisspelledKeyword(keyword.clone()));
-            }
-        }
-        for keyword in node.keys().filter(|k| is_unknown_platform_keyword(k)) {
-            place.add_issue(IssueKind::UnknownKeyword(keyword.clone()));
-        }
-        for keyword in malformed_keywords(node) {
-            place.add_issue(IssueKind::MalformedKeyword(keyword.to_owned()));
-        }
-        if let Some(properties) = object(node, "properties") {
-            for name in self
-                .misprints
-                .iter()
-                .map(String::as_str)
-                .chain([KEYWORD])
-                .filter(|name| properties.get(*name).is_some_and(is_mark_among_properties))
-            {
-                place.add_issue(IssueKind::MarkAmongProperties(name.to_owned()));
-            }
+        for issue in self.mark_issues(node) {
+            place.add_issue(issue);
         }
     }
 
@@ -669,6 +715,15 @@ enum Relation {
     Conditional,
 }
 
+/// The classes that hide a value, the strictest first. A new class does not compile
+/// here until it is added.
+const fn classes_that_hide() -> [DataClass; 2] {
+    match DataClass::Public {
+        DataClass::Public | DataClass::Pii | DataClass::Secret => {}
+    }
+    [DataClass::Secret, DataClass::Pii]
+}
+
 /// The nodes that use a node, by address.
 type Users = HashMap<usize, Vec<usize>>;
 
@@ -684,16 +739,39 @@ fn with_users(nodes: impl Iterator<Item = usize>, users: &Users) -> HashSet<usiz
     found
 }
 
+/// One of the `patternProperties`, and what decides whether Rust reads it for a
+/// name as a JSON Schema does. This depends only on the pattern, so it is found once.
+#[derive(Debug, Clone)]
+struct Pattern {
+    regex: Regex,
+    /// It has `\w`, `\d`, `\s` or `\b`, which know more than ASCII only in Rust.
+    has_classes: bool,
+    /// It has a `.`, which matches other line ends in Rust.
+    has_dot: bool,
+}
+
 /// Without Unicode, `\w` means the same as in a JSON Schema and needs little memory.
-/// Rust refuses this for some patterns, such as `[^a]`.
-fn compile(pattern: &str) -> Option<Regex> {
-    [false, true].into_iter().find_map(|unicode| {
+/// Rust refuses this for some patterns, such as `[^a]`. `None` if Rust cannot compile
+/// the pattern, or reads it differently than a JSON Schema does.
+fn compile(pattern: &str) -> Option<Pattern> {
+    if has_rust_syntax(pattern) {
+        return None;
+    }
+    let regex = [false, true].into_iter().find_map(|unicode| {
         RegexBuilder::new(pattern)
             .unicode(unicode)
             .size_limit(MAX_PATTERN_SIZE)
             .dfa_size_limit(MAX_PATTERN_SIZE)
             .build()
             .ok()
+    })?;
+    let lowercase = pattern.to_ascii_lowercase();
+    Some(Pattern {
+        regex,
+        has_classes: ["\\w", "\\d", "\\s", "\\b"]
+            .iter()
+            .any(|class| lowercase.contains(class)),
+        has_dot: pattern.contains('.'),
     })
 }
 
@@ -1055,7 +1133,7 @@ impl<'a> Inspector<'a> {
 
     fn report(&mut self, location: &str, kind: IssueKind) {
         self.result.issues.push(Issue {
-            location: location.to_owned(),
+            location: IssueLocation::Field(location.to_owned()),
             kind,
         });
     }
@@ -1261,10 +1339,16 @@ impl<'a> Redactor<'a> {
             self.hide(value, location);
             return;
         }
+        // Once for each property: the patterns of the schema are tried for its name.
+        let properties = value.as_object().into_iter().flat_map(Map::keys);
+        let property_schemas: Vec<Vec<&'a Value>> = properties
+            .map(|name| self.classification.property_schemas(place, name))
+            .collect();
         let is_instance = self.mode == Mode::Instance && self.visible < DataClass::Secret;
         if is_instance
             && !place.allows_anything
-            && (self.differs_from_schema(place, value) || self.is_unknown_variant(place, value))
+            && (self.differs_from_schema(place, value)
+                || Self::is_unknown_variant(place, value, &property_schemas))
         {
             self.hide(value, location);
             return;
@@ -1279,9 +1363,8 @@ impl<'a> Redactor<'a> {
                 } else {
                     place.is_closed && self.visible < DataClass::Secret
                 };
-                for (name, value) in map {
+                for ((name, value), schemas) in map.iter_mut().zip(property_schemas) {
                     let location = Location::Name(location, name);
-                    let schemas = self.classification.property_schemas(place, name);
                     if hides_undeclared && schemas.is_empty() {
                         self.hide(value, &location);
                         continue;
@@ -1292,10 +1375,27 @@ impl<'a> Redactor<'a> {
                 }
             }
             Value::Array(elements) => {
-                for (index, value) in elements.iter_mut().enumerate() {
+                // After the tuples, every element has the same schemas, and a list
+                // can be long.
+                let tuples = place.nodes.iter().filter_map(|node| tuple_and_rest(node).0);
+                let longest_tuple = tuples.map(Vec::len).max().unwrap_or(0);
+                let classification = self.classification;
+                let place_of = |index| {
                     let schemas = SchemaClassification::element_schemas(place, index);
-                    let child = self.classification.place(schemas, place.class);
-                    self.visit(&child, value, &Location::Index(location, index));
+                    classification.place(schemas, place.class)
+                };
+                let mut rest = None;
+                for (index, value) in elements.iter_mut().enumerate() {
+                    let location = Location::Index(location, index);
+                    if index < longest_tuple {
+                        self.visit(&place_of(index), value, &location);
+                    } else {
+                        self.visit(
+                            rest.get_or_insert_with(|| place_of(index)),
+                            value,
+                            &location,
+                        );
+                    }
                 }
             }
             _ => {}
@@ -1310,17 +1410,22 @@ impl<'a> Redactor<'a> {
 
     /// Whether `value` is a variant of an enum that is not in the schema: a property
     /// has a fixed value in all variants, and this one has another value.
-    fn is_unknown_variant(&self, place: &Place<'a>, value: &Value) -> bool {
+    fn is_unknown_variant(
+        place: &Place<'a>,
+        value: &Value,
+        property_schemas: &[Vec<&'a Value>],
+    ) -> bool {
         value.as_object().is_some_and(|map| {
-            map.iter().any(|(name, value)| {
-                let schemas = self.classification.property_schemas(place, name);
-                let is_other = |tag| !is_equal(tag, value);
-                !schemas.is_empty()
-                    && !SchemaClassification::allows_any_value(place, name)
-                    && schemas
-                        .iter()
-                        .all(|schema| schema.get("const").is_some_and(is_other))
-            })
+            map.iter()
+                .zip(property_schemas)
+                .any(|((name, value), schemas)| {
+                    let is_other = |tag| !is_equal(tag, value);
+                    !schemas.is_empty()
+                        && !SchemaClassification::allows_any_value(place, name)
+                        && schemas
+                            .iter()
+                            .all(|schema| schema.get("const").is_some_and(is_other))
+                })
         })
     }
 

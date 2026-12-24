@@ -102,7 +102,8 @@ macro_rules! redacted_value {
         }
 
         // `#[derive(ToSchema)]` cannot add an extension to a wrapper. The code that
-        // it generates for a field with a generic type calls this trait.
+        // it generates for a field with a generic type calls this trait. The trait is
+        // hidden in `utoipa`, so `Cargo.toml` accepts only patch releases of it.
         #[cfg(feature = "utoipa")]
         impl<T: utoipa::__dev::ComposeSchema $(+ $bound)?> utoipa::__dev::ComposeSchema
             for $name<T>

@@ -2,10 +2,9 @@
 
 use serde_json::{Map, Value};
 
-use crate::schema::malformed_keywords;
 use crate::{
-    Issue, IssueKind, KEYWORD, REDACTED, SchemaClassification, is_mark_among_properties,
-    join_pointer, parse_mark,
+    Issue, IssueKind, IssueLocation, KEYWORD, REDACTED, SchemaClassification,
+    is_mark_among_properties, join_pointer,
 };
 
 /// Keywords whose value is a map of names to schemas.
@@ -76,20 +75,20 @@ fn lint_node(
         Value::Bool(_) => return,
         _ => {
             issues.push(Issue {
-                location: location.to_owned(),
+                location: IssueLocation::Schema(location.to_owned()),
                 kind: IssueKind::NotASchema(schema.to_string()),
             });
             return;
         }
     };
-    lint_marks(node, location, issues);
+    lint_marks(classification, node, location, issues);
     let has_value = node.get("default").is_some_and(|default| {
         let hidden = classification.hidden_in_default(schema, default);
         !hidden.iter().all(is_empty)
     });
     if has_value {
         issues.push(Issue {
-            location: location.to_owned(),
+            location: IssueLocation::Schema(location.to_owned()),
             kind: IssueKind::DefaultWithValue,
         });
     }
@@ -132,37 +131,27 @@ fn lint_node(
     }
 }
 
-fn lint_marks(node: &Map<String, Value>, location: &str, issues: &mut Vec<Issue>) {
-    let mut report = |kind| {
-        issues.push(Issue {
-            location: location.to_owned(),
-            kind,
-        });
-    };
-    if let Some(mark) = node.get(KEYWORD) {
-        if let Err(found) = parse_mark(mark) {
-            report(IssueKind::InvalidMark(found));
-        }
-        if node.contains_key("$ref") {
-            report(IssueKind::BesideRef);
-        }
+/// The mistakes that the redactor also knows, see
+/// [`SchemaClassification::mark_issues`], and the ones that only matter in a
+/// document as it is written.
+fn lint_marks(
+    classification: &SchemaClassification,
+    node: &Map<String, Value>,
+    location: &str,
+    issues: &mut Vec<Issue>,
+) {
+    let mut kinds = classification.mark_issues(node);
+    if node.contains_key(KEYWORD) && node.contains_key("$ref") {
+        // After the issue of the mark itself.
+        let position = usize::from(matches!(kinds.first(), Some(IssueKind::InvalidMark(_))));
+        kinds.insert(position, IssueKind::BesideRef);
     }
-    for keyword in malformed_keywords(node) {
-        report(IssueKind::MalformedKeyword(keyword.to_owned()));
-    }
-    for keyword in node.keys().filter(|keyword| *keyword != KEYWORD) {
-        if is_misprint(keyword) {
-            report(IssueKind::MisspelledKeyword(keyword.clone()));
-        } else if is_unknown_platform_keyword(keyword) {
-            report(IssueKind::UnknownKeyword(keyword.clone()));
-        }
-    }
-    let properties = node.get("properties").and_then(Value::as_object);
-    for (name, entry) in properties.into_iter().flatten() {
-        if (name == KEYWORD || is_misprint(name)) && is_mark_among_properties(entry) {
-            report(IssueKind::MarkAmongProperties(name.clone()));
-        }
-    }
+    let patterns = classification.unusable_patterns(node);
+    kinds.extend(patterns.map(|pattern| IssueKind::UnusablePattern(pattern.clone())));
+    issues.extend(kinds.into_iter().map(|kind| Issue {
+        location: IssueLocation::Schema(location.to_owned()),
+        kind,
+    }));
 }
 
 /// Whether an entry of `properties` is a class that must stand next to `properties`.

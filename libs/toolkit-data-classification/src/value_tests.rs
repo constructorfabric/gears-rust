@@ -141,12 +141,12 @@ fn the_json_schema_has_the_class() {
     use crate::{Exposed, SecretString};
 
     #[derive(schemars::JsonSchema)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     struct Address {
         city: String,
     }
     #[derive(schemars::JsonSchema)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     struct Holder {
         year: Option<Pii<u16>>,
         address: Pii<Address>,
@@ -197,12 +197,12 @@ fn the_openapi_schema_has_the_class() {
     use crate::Exposed;
 
     #[derive(ToSchema)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     struct Address {
         city: String,
     }
     #[derive(ToSchema)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     struct Dto {
         year: Pii<u16>,
         shown_year: Exposed<Pii<u16>>,

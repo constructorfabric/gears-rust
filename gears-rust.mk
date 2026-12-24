@@ -445,12 +445,13 @@ test-no-macros: install-tools
 
 # Run the toolkit macro tests (cf-gears-toolkit-db-macros, cf-gears-toolkit-macros-tests), and the
 # examples of docs/toolkit_unified_system/17_data_classification.md: nextest does not run doctests.
+# The same line runs the tests of the `utoipa` feature, which no other crate of `test-no-macros` enables.
 test-macros: install-tools
 	$(call print_target_banner)
 	$(call nextest_run,macros-db,-p cf-gears-toolkit-db-macros)
 	$(call nextest_run,macros-toolkit,-p cf-gears-toolkit-macros-tests)
 	$(call nextest_run,macros-gts-lto,-p cf-gears-toolkit-gts-macros --test release_lto --run-ignored ignored-only)
-	cargo test --doc -p cf-gears-toolkit-data-classification --all-features
+	cargo test -p cf-gears-toolkit-data-classification --all-features
 
 ## Run the graph-storage gear's database-free suites
 ## Unit tests, the in-memory conformance lane, the domain-service and REST

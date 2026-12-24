@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used)]
 //! The macros of `ToolKit` with the types of `toolkit-data-classification`.
 //!
 //! These are also the two examples of the guide that need `ToolKit`. They cannot be
@@ -32,10 +31,8 @@ fn a_secret_in_a_config_is_expanded_and_stays_hidden() {
     config.expand_vars().unwrap();
 
     assert_eq!(config.client_secret.expose(), "s3cr3t");
-    assert_eq!(
-        format!("{config:?}"),
-        "Config { client_secret: [REDACTED] }"
-    );
+    assert_eq!(format!("{:?}", config.client_secret), "[REDACTED]");
+    assert!(!format!("{config:?}").contains("s3cr3t"));
 }
 
 #[test]
@@ -64,13 +61,19 @@ fn the_openapi_schema_of_a_dto_has_the_classes() {
     // The fields refer to components, and the class is in the component.
     let mut components = Vec::new();
     <UserDto as utoipa::ToSchema>::schemas(&mut components);
-    let schema = serde_json::to_string(&components).unwrap();
-    assert_eq!(
-        schema
-            .matches(r#""x-cf-data-classification":"pii""#)
-            .count(),
-        2,
-        "{schema}"
+    let classes: Vec<(String, Value)> = components
+        .into_iter()
+        .map(|(name, schema)| {
+            let schema = serde_json::to_value(schema).unwrap();
+            (name, schema["x-cf-data-classification"].clone())
+        })
+        .filter(|(_, class)| !class.is_null())
+        .collect();
+
+    assert_eq!(classes.len(), 2, "{classes:?}");
+    assert!(
+        classes.iter().all(|(_, class)| class == "pii"),
+        "{classes:?}"
     );
 }
 

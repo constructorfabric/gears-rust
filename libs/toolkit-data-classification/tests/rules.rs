@@ -1,11 +1,14 @@
-#![allow(clippy::unwrap_used)]
-// The helpers take `json!` literals.
-#![allow(clippy::needless_pass_by_value)]
+#![expect(clippy::unwrap_used, reason = "a test fails if a value is missing")]
+#![expect(
+    clippy::needless_pass_by_value,
+    reason = "the helpers take `json!` literals"
+)]
 //! The rules, on small schemas.
 
 use serde_json::{Value, json};
 use toolkit_data_classification::{
-    DataClass, Issue, IssueKind, KEYWORD, SchemaClassification, lint_schema,
+    DataClass, Issue, IssueKind, IssueLocation, KEYWORD, RedactError, SchemaClassification,
+    lint_schema,
 };
 
 fn object(properties: Value) -> Value {
@@ -18,7 +21,9 @@ fn field(class: impl Into<Value>) -> Value {
 
 /// `value` as a reader who may only see public data gets it.
 fn redacted(schema: Value, mut value: Value) -> Value {
-    SchemaClassification::new(schema).redact("", &mut value, DataClass::Public, &Value::Null);
+    SchemaClassification::new(schema)
+        .redact("", &mut value, DataClass::Public, &Value::Null)
+        .unwrap();
     value
 }
 
@@ -33,7 +38,7 @@ fn issues(schema: Value) -> Vec<(String, IssueKind)> {
 fn into_pairs(issues: Vec<Issue>) -> Vec<(String, IssueKind)> {
     issues
         .into_iter()
-        .map(|issue| (issue.location, issue.kind))
+        .map(|issue| (issue.location.as_str().to_owned(), issue.kind))
         .collect()
 }
 
@@ -59,7 +64,9 @@ fn a_reader_sees_every_class_up_to_the_given_one() {
 
     for (visible, expected) in cases {
         let mut value = json!({ "public": "a", "pii": "b", "secret": "c" });
-        let hidden = classification.redact("", &mut value, visible, &json!("***"));
+        let hidden = classification
+            .redact("", &mut value, visible, &json!("***"))
+            .unwrap();
         assert_eq!(hidden, expected);
         for path in expected {
             assert_eq!(value.pointer(path), Some(&json!("***")));
@@ -128,7 +135,9 @@ fn a_mark_that_cannot_be_understood_counts_as_secret() {
 
         assert_eq!(classification.inspect("").strictest, DataClass::Secret);
         assert_eq!(issues(schema), [("/a".to_owned(), issue)]);
-        classification.redact("", &mut value, DataClass::Pii, &Value::Null);
+        classification
+            .redact("", &mut value, DataClass::Pii, &Value::Null)
+            .unwrap();
         assert_eq!(value, json!({ "a": null }));
     }
 }
@@ -140,7 +149,9 @@ fn a_mistake_above_the_root_counts_for_the_root() {
     let classification = SchemaClassification::new(schema);
     let mut data = json!({ "a": "x" });
 
-    classification.redact("/data", &mut data, DataClass::Pii, &Value::Null);
+    classification
+        .redact("/data", &mut data, DataClass::Pii, &Value::Null)
+        .unwrap();
 
     assert_eq!(classification.inspect("/data").issues.len(), 1);
     assert_eq!(data, Value::Null);
@@ -154,7 +165,8 @@ fn a_root_that_the_schema_does_not_declare_is_hidden() {
 
     for root in ["/b", "a"] {
         let mut value = json!("x");
-        classification.redact(root, &mut value, DataClass::Public, &Value::Null);
+        let result = classification.redact(root, &mut value, DataClass::Public, &Value::Null);
+        assert_eq!(result, Err(RedactError::RootNotFound));
         assert_eq!(value, Value::Null);
         assert_eq!(
             into_pairs(classification.inspect(root).issues),
@@ -339,7 +351,9 @@ fn a_path_above_the_root_counts_below_it() {
         let path = root.trim_start_matches("/data");
         let mut value = full.pointer(path).unwrap().clone();
 
-        classification.redact(root, &mut value, DataClass::Public, &Value::Null);
+        classification
+            .redact(root, &mut value, DataClass::Public, &Value::Null)
+            .unwrap();
 
         assert_eq!(Some(&value), expected.pointer(path), "{root}");
         assert_eq!(classification.inspect(root).strictest, DataClass::Pii);
@@ -508,7 +522,7 @@ fn a_class_has_one_spelling() {
 #[test]
 fn an_issue_says_where_and_what() {
     let issue = Issue {
-        location: String::new(),
+        location: IssueLocation::Schema(String::new()),
         kind: IssueKind::InvalidMark("\"PII\"".to_owned()),
     };
 
@@ -566,8 +580,9 @@ fn a_value_of_another_type_than_the_schema_is_hidden_if_a_part_has_a_class() {
 
     // The reader may see every class that is in it.
     let mut value = json!({ "user": "maria" });
-    let hidden =
-        SchemaClassification::new(schema).redact("", &mut value, DataClass::Pii, &Value::Null);
+    let hidden = SchemaClassification::new(schema)
+        .redact("", &mut value, DataClass::Pii, &Value::Null)
+        .unwrap();
     assert_eq!((value, hidden), (json!({ "user": "maria" }), vec![]));
 }
 
@@ -604,12 +619,9 @@ fn a_property_that_the_schema_forbids_is_hidden() {
         json!({ "a": "x", "new": null })
     );
     let mut for_everything = value.clone();
-    SchemaClassification::new(schema).redact(
-        "",
-        &mut for_everything,
-        DataClass::Secret,
-        &Value::Null,
-    );
+    SchemaClassification::new(schema)
+        .redact("", &mut for_everything, DataClass::Secret, &Value::Null)
+        .unwrap();
     assert_eq!(for_everything, value);
 }
 
@@ -631,7 +643,9 @@ fn many_combinations(count: usize) -> Value {
 fn assert_ends_and_hides(schema: Value) {
     let classification = SchemaClassification::new(schema);
     let mut value = json!("maria");
-    classification.redact("", &mut value, DataClass::Public, &Value::Null);
+    classification
+        .redact("", &mut value, DataClass::Public, &Value::Null)
+        .unwrap();
     assert_eq!(value, Value::Null);
 
     let inspection = classification.inspect("");
@@ -666,8 +680,12 @@ fn many_values_of_an_unexpected_type_do_not_take_long() {
     let mut value = json!(vec![1; 100_000]);
     let start = std::time::Instant::now();
 
-    SchemaClassification::new(schema).redact("", &mut value, DataClass::Public, &Value::Null);
+    let hidden = SchemaClassification::new(schema)
+        .redact("", &mut value, DataClass::Public, &Value::Null)
+        .unwrap();
 
+    assert!(hidden.is_empty());
+    assert_eq!(value, json!(vec![1; 100_000]));
     // It took minutes without the precomputed classes.
     assert!(start.elapsed().as_secs() < 10);
 }
@@ -681,8 +699,9 @@ fn a_path_with_many_indexes_does_not_take_long() {
     let schema = json!({ KEYWORD: { "class": "opaque", "pii": ["/0".repeat(100)] } });
     let start = std::time::Instant::now();
 
-    redacted(schema, value);
+    let shown = redacted(schema, value);
 
+    assert!(!shown.to_string().contains("maria"));
     assert!(start.elapsed().as_secs() < 10);
 }
 
@@ -988,8 +1007,9 @@ fn a_value_that_is_not_a_schema_counts_as_secret() {
 fn a_part_that_is_forbidden_is_also_hidden_as_the_root() {
     let schema = object(json!({ "data": false }));
     let mut value = json!({ "a": 1 });
-    let hidden =
-        SchemaClassification::new(schema).redact("/data", &mut value, DataClass::Pii, &Value::Null);
+    let hidden = SchemaClassification::new(schema)
+        .redact("/data", &mut value, DataClass::Pii, &Value::Null)
+        .unwrap();
     assert_eq!((value, hidden), (Value::Null, vec![String::new()]));
 }
 
@@ -1047,8 +1067,8 @@ fn a_document_with_long_keys_does_not_use_all_memory() {
         (value, hidden)
     };
 
-    assert_eq!(redact(10).1.len(), 10);
-    assert_eq!(redact(100), (json!("*"), vec![String::new()]));
+    assert_eq!(redact(10).1.unwrap().len(), 10);
+    assert_eq!(redact(100), (json!("*"), Err(RedactError::TooManyPaths)));
 }
 
 #[test]
@@ -1080,4 +1100,86 @@ fn a_default_below_an_unresolved_ref_is_no_mistake() {
             [(String::new(), IssueKind::DefaultWithValue)]
         );
     }
+}
+
+#[test]
+fn a_hidden_path_escapes_the_name_of_a_field() {
+    let schema = object(json!({ "a/b~c": field("pii") }));
+    let mut value = json!({ "a/b~c": "maria" });
+
+    let hidden = SchemaClassification::new(schema)
+        .redact("", &mut value, DataClass::Public, &Value::Null)
+        .unwrap();
+
+    assert_eq!(hidden, ["/a~1b~0c"]);
+    assert_eq!(value, json!({ "a/b~c": null }));
+}
+
+#[test]
+fn a_pattern_after_the_limit_counts_for_every_name() {
+    let mut patterns: serde_json::Map<_, _> = (0..1_000)
+        .map(|index| (format!("^p{index:04}$"), json!({ "type": "string" })))
+        .collect();
+    // The names are sorted, so this pattern is the last one.
+    patterns.insert("^z$".to_owned(), field("pii"));
+    let schema = json!({ "type": "object", "patternProperties": patterns });
+
+    let shown = redacted(schema, json!({ "other": "maria" }));
+
+    assert_eq!(shown, json!({ "other": null }));
+}
+
+#[test]
+fn the_linter_reports_a_pattern_that_cannot_be_used() {
+    // Rust cannot compile a look-around, and reads `(?i)` differently.
+    let schema = json!({
+        "type": "object",
+        "patternProperties": {
+            "^(?=x)": field("pii"),
+            "(?i)^a": field("pii"),
+            "^p_": field("pii")
+        }
+    });
+
+    assert_eq!(
+        into_pairs(lint_schema(&schema)),
+        [
+            (
+                String::new(),
+                IssueKind::UnusablePattern("(?i)^a".to_owned())
+            ),
+            (
+                String::new(),
+                IssueKind::UnusablePattern("^(?=x)".to_owned())
+            ),
+        ]
+    );
+    assert_eq!(
+        Issue {
+            location: IssueLocation::Schema(String::new()),
+            kind: IssueKind::UnusablePattern("^(?=x)".to_owned()),
+        }
+        .to_string(),
+        "/: the pattern `^(?=x)` cannot be used, so its class counts for every property"
+    );
+    // The redactor uses the class for every name, and does not count it as a mistake.
+    assert!(issues(schema.clone()).is_empty());
+    assert_eq!(
+        redacted(schema, json!({ "other": "maria" })),
+        json!({ "other": null })
+    );
+}
+
+#[test]
+fn an_issue_says_which_kind_of_path_it_has() {
+    let schema = object(json!({ "a": field("PII") }));
+
+    let linted = lint_schema(&schema);
+    let inspected = SchemaClassification::new(schema).inspect("").issues;
+
+    assert_eq!(
+        linted[0].location,
+        IssueLocation::Schema("/properties/a".to_owned())
+    );
+    assert_eq!(inspected[0].location, IssueLocation::Field("/a".to_owned()));
 }

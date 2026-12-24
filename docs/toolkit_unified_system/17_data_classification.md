@@ -407,12 +407,12 @@ let stored = json!({ "action": "login", "actor_email": "maria@example.com" });
 let classification = SchemaClassification::new(schema); // keep it, do not build it for each event
 
 let mut for_auditor = stored.clone();
-let hidden = classification.redact("/data", &mut for_auditor, DataClass::Pii, &Value::Null);
+let hidden = classification.redact("/data", &mut for_auditor, DataClass::Pii, &Value::Null).unwrap();
 assert_eq!(for_auditor, stored);
 assert!(hidden.is_empty());
 
 let mut for_others = stored;
-let hidden = classification.redact("/data", &mut for_others, DataClass::Public, &Value::Null);
+let hidden = classification.redact("/data", &mut for_others, DataClass::Public, &Value::Null).unwrap();
 assert_eq!(for_others, json!({ "action": "login", "actor_email": null }));
 assert_eq!(hidden, ["/actor_email"]);
 ```
@@ -500,7 +500,9 @@ let mut event = json!({
     "subject_label": "Maria Keller",
     "payload": { "template": "welcome", "recipient": "maria@example.com" }
 });
-classification.redact("", &mut event, DataClass::Public, &Value::Null);
+classification
+    .redact("", &mut event, DataClass::Public, &Value::Null)
+    .unwrap();
 
 assert_eq!(
     event,
@@ -654,7 +656,7 @@ This test only knows the fields that are in the schema. A field with `#[schemars
 - **A value of another type than the schema says is hidden if a part of it has a class.** For example, `user` is an object with a `pii` field `email`, but the value is the text `"maria@example.com"`. This can happen with old data. If the schema also allows a text, the text is visible.
 - **`Redacted` hides a value that does not fit its schema, even without a class.** Then the type keeps something out of the schema, for example a skipped variant of an enum, and nobody could classify it. It cannot find this in an enum that also has a variant with a `serde_json::Value`, because this variant allows everything. The `tag` of a struct (`#[serde(tag = "...")]` on a struct, not on an enum) is hidden, because `schemars` does not describe it.
 - **A part that the schema forbids is hidden**, such as a third element in a list of two (`"items": false`). If the schema has alternatives (`anyOf`, `oneOf`), an undeclared property is hidden only if all of them forbid it.
-- **`redact` hides the whole document if the paths that it returns need more than 64 MiB.** Only a document with extremely long keys reaches this limit.
+- **`redact` hides the whole document and returns an error in two cases.** `RedactError::RootNotFound` means that the schema does not declare the root, for example `/dat` instead of `/data`: the call is wrong. `RedactError::TooManyPaths` means that the paths that it returns need more than 64 MiB. Only a document with extremely long keys reaches this limit. The document is safe to show in both cases, but do not ignore the error: it is not what the reader should get.
 - **Only values are hidden, not the names of fields.** In a schema that is written by hand, a class in `propertyNames` hides the whole object, and one in `contentSchema` the whole text. If the keys of a map are personal, put the whole map into `Pii`. `redact` returns the paths of the hidden values, and these paths contain the keys. Do not log them if the keys can be personal.
 - **`Redacted` shows all of a `serde_json::Value`**, because its type has no schema. If you know the schema of the document, use `SchemaClassification`, see [API answers](#api-answers). If you do not, do not log the document.
 - **In a list, a path in `opaque` applies to every element.** `/users/email` hides the email address of all users, `/users/0/email` only the one of the first user. `*` is not supported.

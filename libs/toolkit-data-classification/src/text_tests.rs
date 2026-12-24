@@ -158,7 +158,7 @@ fn every_type_can_be_a_field_of_a_dto() {
     use utoipa::{PartialSchema, ToSchema};
 
     #[derive(ToSchema)]
-    #[allow(dead_code)]
+    #[expect(dead_code, reason = "only the schema is used")]
     struct Dto {
         token: SecretString,
         email: PiiString,

@@ -30,11 +30,17 @@ secrecy = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 strsim = { workspace = true }
-utoipa = { workspace = true, optional = true }
+# Not from the workspace: `Pii<T>` and `Secret<T>` implement `utoipa::__dev::ComposeSchema`, which
+# the code of `#[derive(ToSchema)]` calls for a field with a generic type. It is a hidden trait
+# without a promise of compatibility, so only patch releases are accepted. The test
+# `the_openapi_schema_of_a_dto_has_the_classes` in `toolkit-macros-tests` shows whether a new minor
+# release still works.
+utoipa = { version = "~5.5", optional = true, features = ["macros"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]
 gts = { workspace = true }
+proptest = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 # Path-only: this crate can be published before it, see docs/RELEASING.md.

@@ -78,7 +78,7 @@
 //! // A document, for example one that is stored as JSON
 //! let mut document = json!({ "id": 1, "email": "maria@example.com", "api_key": "k-123" });
 //! let hidden = SchemaClassification::of::<User>()
-//!     .redact("", &mut document, DataClass::Pii, &Value::Null);
+//!     .redact("", &mut document, DataClass::Pii, &Value::Null).unwrap();
 //! assert_eq!(document, json!({ "id": 1, "email": "maria@example.com", "api_key": null }));
 //! assert_eq!(hidden, ["/api_key"]);
 //! # Ok::<(), serde_json::Error>(())
@@ -185,15 +185,56 @@ impl FromStr for DataClass {
     }
 }
 
+/// Why [`SchemaClassification::redact`] replaced the whole value instead of its
+/// hidden parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RedactError {
+    /// The schema does not declare the root, so the call is wrong.
+    RootNotFound,
+    /// The paths of the hidden parts need more than 64 MiB.
+    TooManyPaths,
+}
+
+impl fmt::Display for RedactError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::RootNotFound => "the schema does not declare the root, so everything is hidden",
+            Self::TooManyPaths => "too many paths of hidden parts, so everything is hidden",
+        })
+    }
+}
+
+impl std::error::Error for RedactError {}
+
 /// A mistake in the marks of a schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issue {
-    /// Where the mistake is. [`lint_schema`] gives a JSON Pointer into the
-    /// schema document. [`SchemaClassification::inspect`] gives the path of the
-    /// field from the inspected root, with `*` for any list element or map key.
-    pub location: String,
+    /// Where the mistake is.
+    pub location: IssueLocation,
     /// What is wrong.
     pub kind: IssueKind,
+}
+
+/// Where an [`Issue`] is. The two kinds of paths look alike, and `/properties/a`
+/// is valid as both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IssueLocation {
+    /// A JSON Pointer into the schema document, from [`lint_schema`].
+    Schema(String),
+    /// The path of the field from the inspected root, with `*` for any list
+    /// element or map key, from [`SchemaClassification::inspect`].
+    Field(String),
+}
+
+impl IssueLocation {
+    /// The path, without its kind.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Schema(path) | Self::Field(path) => path,
+        }
+    }
 }
 
 /// What is wrong with a mark.
@@ -229,14 +270,18 @@ pub enum IssueKind {
     TooManyFields,
     /// The schema does not declare the inspected root.
     RootNotFound,
+    /// Rust cannot compile this pattern of `patternProperties`, or reads it
+    /// differently than a JSON Schema does, or the schema has too many patterns.
+    /// Its class counts for every property of the object. Only [`lint_schema`]
+    /// reports it.
+    UnusablePattern(String),
 }
 
 impl fmt::Display for Issue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let location = if self.location.is_empty() {
-            "/"
-        } else {
-            &self.location
+        let location = match self.location.as_str() {
+            "" => "/",
+            location => location,
         };
         write!(f, "{location}: ")?;
         match &self.kind {
@@ -265,6 +310,10 @@ impl fmt::Display for Issue {
             IssueKind::NotASchema(found) => write!(f, "`{found}` is not a schema"),
             IssueKind::TooManyFields => f.write_str("the schema has too many fields to inspect"),
             IssueKind::RootNotFound => f.write_str("the schema does not declare this path"),
+            IssueKind::UnusablePattern(found) => write!(
+                f,
+                "the pattern `{found}` cannot be used, so its class counts for every property"
+            ),
         }
     }
 }

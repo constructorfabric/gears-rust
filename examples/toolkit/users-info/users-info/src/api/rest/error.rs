@@ -88,3 +88,19 @@ impl From<DomainError> for CanonicalError {
         ce
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CanonicalError, DomainError};
+
+    #[test]
+    fn the_answer_to_a_wrong_email_does_not_contain_it() {
+        for error in [
+            DomainError::email_already_exists("maria@example.com"),
+            DomainError::invalid_email("maria@example.com"),
+        ] {
+            let answer = CanonicalError::from(error);
+            assert!(!format!("{answer} {answer:?}").contains("maria"));
+        }
+    }
+}

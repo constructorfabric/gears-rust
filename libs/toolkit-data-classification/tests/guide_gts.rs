@@ -1,4 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::needless_raw_string_hashes)]
 //! The GTS example of the guide.
 //!
 //! It is not a documentation test, because those sometimes fail to link the
@@ -67,7 +66,9 @@ fn the_example_works() -> Result<(), Box<dyn std::error::Error>> {
         "subject_label": "Maria Keller",
         "payload": { "template": "welcome", "recipient": "maria@example.com" }
     });
-    classification.redact("", &mut event, DataClass::Public, &Value::Null);
+    classification
+        .redact("", &mut event, DataClass::Public, &Value::Null)
+        .unwrap();
 
     assert_eq!(
         event,

@@ -5074,6 +5074,7 @@ dependencies = [
  "cf-gears-toolkit-gts",
  "gts",
  "percent-encoding",
+ "proptest",
  "regex",
  "schemars 1.2.3",
  "secrecy",
