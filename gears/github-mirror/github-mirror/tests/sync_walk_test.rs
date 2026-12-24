@@ -10,6 +10,7 @@ use github_mirror::domain::scope::{CollectionMode, CollectionScope, ScopeConfig,
 use github_mirror::infra::github::client::GithubClient;
 use httpmock::MockServer;
 use serde_json::json;
+use toolkit_odata::ODataQuery;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -625,4 +626,554 @@ async fn a_repeat_sync_reads_only_the_commits_pushed_since_the_head_it_saw() {
 
     compare.assert_calls_async(1).await;
     page_two.assert_calls_async(1).await;
+}
+
+const LISTED_AT: &str = "2026-08-25T10:00:00Z";
+const CHANGED_AT: &str = "2026-08-25T10:05:00Z";
+
+fn batched_pull(number: i64, updated_at: &str) -> serde_json::Value {
+    json!({
+        "number": number,
+        "updatedAt": updated_at,
+        "additions": 40,
+        "deletions": 7,
+        "changedFiles": 1,
+        "comments": { "totalCount": 3 },
+        "reviews": {
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [{
+                "fullDatabaseId": (number * 10).to_string(),
+                "author": {
+                    "__typename": "Bot", "login": "reviewer", "databaseId": 76,
+                    "avatarUrl": null, "url": null
+                },
+                "state": "APPROVED",
+                "body": "from the batch",
+                "commit": { "oid": "h1" },
+                "submittedAt": "2026-08-24T00:00:00Z",
+                "url": null
+            }]
+        },
+        "commits": {
+            "totalCount": 1,
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [{
+                "commit": {
+                    "oid": format!("sha-{number}"),
+                    "message": "from the batch",
+                    "url": null,
+                    "authoredDate": "2026-08-23T00:00:00Z",
+                    "committedDate": "2026-08-23T00:00:00Z",
+                    "author": {
+                        "name": "Erin", "email": "erin@example.com",
+                        "user": { "login": "erin" }
+                    },
+                    "committer": {
+                        "name": "GitHub", "email": "noreply@github.com", "user": null
+                    }
+                }
+            }]
+        },
+        "reviewThreads": {
+            "pageInfo": { "hasNextPage": false },
+            "nodes": [{
+                "id": format!("thread-{number}"),
+                "isResolved": true,
+                "isOutdated": false,
+                "path": "src/lib.rs",
+                "line": 12,
+                "resolvedBy": { "login": "erin" },
+                "comments": { "totalCount": 2 }
+            }]
+        }
+    })
+}
+
+fn asked_numbers(request: &httpmock::HttpMockRequest) -> Vec<i64> {
+    let body: serde_json::Value =
+        serde_json::from_str(&request.body_string()).expect("the request must be JSON");
+    (0..)
+        .map_while(|i| body["variables"][format!("n{i}")].as_i64())
+        .collect()
+}
+
+fn asked_pull(request: &httpmock::HttpMockRequest) -> i64 {
+    request
+        .uri()
+        .path()
+        .split('/')
+        .nth(5)
+        .and_then(|number| number.parse().ok())
+        .expect("the path must name a pull number")
+}
+
+fn json_response(body: &serde_json::Value) -> httpmock::HttpMockResponse {
+    httpmock::HttpMockResponse::builder()
+        .status(200)
+        .header("content-type", "application/json")
+        .body(body.to_string())
+        .build()
+}
+
+fn whole_batch(numbers: &[i64]) -> serde_json::Value {
+    batch_answer(
+        numbers
+            .iter()
+            .map(|number| batched_pull(*number, LISTED_AT))
+            .collect(),
+    )
+}
+
+fn failed_batch() -> serde_json::Value {
+    json!({
+        "data": null,
+        "errors": [{ "message": "Something went wrong while executing your query" }]
+    })
+}
+
+fn batch_answer(pulls: Vec<serde_json::Value>) -> serde_json::Value {
+    let repository: serde_json::Map<String, serde_json::Value> = pulls
+        .into_iter()
+        .enumerate()
+        .map(|(i, pull)| (format!("p{i}"), pull))
+        .collect();
+    json!({ "data": { "rateLimit": { "cost": 1 }, "repository": repository } })
+}
+
+async fn mock_batch<'a>(
+    server: &'a MockServer,
+    answer: impl Fn(&[i64]) -> serde_json::Value + Send + Sync + 'static,
+) -> httpmock::Mock<'a> {
+    server
+        .mock_async(move |when, then| {
+            when.method("POST").path("/graphql").body_includes("$n0");
+            then.respond_with(move |request| json_response(&answer(&asked_numbers(request))));
+        })
+        .await
+}
+
+struct RestReads<'a> {
+    details: httpmock::Mock<'a>,
+    reviews: httpmock::Mock<'a>,
+    commits: httpmock::Mock<'a>,
+    threads: httpmock::Mock<'a>,
+}
+
+impl<'a> RestReads<'a> {
+    async fn mock(server: &'a MockServer, updated_at: &'static str) -> Self {
+        let details = server
+            .mock_async(|when, then| {
+                when.method("GET")
+                    .path_matches(r"^/repos/rust-lang/rust/pulls/\d+$");
+                then.respond_with(move |request| {
+                    let number = asked_pull(request);
+                    let mut detail = pull(number, number, "closed", updated_at);
+                    detail["additions"] = json!(70);
+                    detail["deletions"] = json!(9);
+                    json_response(&detail)
+                });
+            })
+            .await;
+        let reviews = server
+            .mock_async(|when, then| {
+                when.method("GET")
+                    .path_matches(r"^/repos/rust-lang/rust/pulls/\d+/reviews$");
+                then.respond_with(|request| {
+                    let id = asked_pull(request) * 10;
+                    json_response(&json!([
+                        { "id": id + 1, "state": "COMMENTED", "body": "from REST" },
+                        { "id": id + 2, "state": "APPROVED", "body": "from REST" }
+                    ]))
+                });
+            })
+            .await;
+        let commits = server
+            .mock_async(|when, then| {
+                when.method("GET")
+                    .path_matches(r"^/repos/rust-lang/rust/pulls/\d+/commits$");
+                then.respond_with(|request| {
+                    let number = asked_pull(request);
+                    let commit = |sha: String| {
+                        json!({
+                            "sha": sha,
+                            "commit": {
+                                "message": "from REST",
+                                "author": { "date": "2026-08-23T00:00:00Z" },
+                                "committer": { "date": "2026-08-23T00:00:00Z" }
+                            },
+                            "author": null,
+                            "committer": { "login": "web-flow" }
+                        })
+                    };
+                    json_response(&json!([
+                        commit(format!("sha-{number}")),
+                        commit(format!("sha-{number}-second"))
+                    ]))
+                });
+            })
+            .await;
+        let threads = server
+            .mock_async(|when, then| {
+                when.method("POST").path("/graphql").body_includes("$after");
+                then.status(200).json_body(json!({
+                    "data": { "repository": { "pullRequest": { "reviewThreads": {
+                        "pageInfo": { "hasNextPage": false, "endCursor": null },
+                        "nodes": []
+                    } } } }
+                }));
+            })
+            .await;
+        Self {
+            details,
+            reviews,
+            commits,
+            threads,
+        }
+    }
+}
+
+async fn mock_listed_pulls(server: &MockServer, numbers: impl Iterator<Item = i64>) {
+    mock_repository(server).await;
+    let listed: Vec<serde_json::Value> = numbers
+        .map(|number| pull(number, number, "closed", LISTED_AT))
+        .collect();
+    server
+        .mock_async(move |when, then| {
+            when.method("GET").path("/repos/rust-lang/rust/pulls");
+            then.status(200).json_body(json!(listed));
+        })
+        .await;
+    mock_empty_list(server, "/repos/rust-lang/rust/pulls/comments").await;
+    server
+        .mock_async(|when, then| {
+            when.method("GET")
+                .path_matches(r"^/repos/rust-lang/rust/pulls/\d+/files$");
+            then.status(200).json_body(json!([{
+                "filename": "src/lib.rs", "status": "modified",
+                "additions": 1, "deletions": 1, "changes": 2, "sha": "blob1"
+            }]));
+        })
+        .await;
+}
+
+async fn sync_pulls(server: &MockServer, force: ForceMode) -> Mirror {
+    let pulls = SyncScope {
+        pull_requests: true,
+        ..SyncScope::none()
+    };
+    let mut mirror = Mirror::over(server, scope_of(pulls)).await;
+    mirror
+        .service
+        .enqueue_sync(&mirror.ctx, OWNER, NAME, Some(scope_of(pulls)), force, None)
+        .await
+        .expect("the sync must queue");
+    assert_eq!(mirror.pump.drain(&mirror.service).await, 1);
+    mirror
+}
+
+impl Mirror {
+    async fn pull(&self, number: i64) -> github_mirror_sdk::PullRequest {
+        self.service
+            .get_pull_request(&self.ctx, OWNER, NAME, number)
+            .await
+            .expect("the pull request must be stored")
+    }
+
+    async fn reviews(&self, number: i64) -> Vec<github_mirror_sdk::Review> {
+        self.service
+            .list_reviews(&self.ctx, OWNER, NAME, number, PageWindow::first(50))
+            .await
+            .expect("reviews must list")
+            .items
+    }
+
+    async fn commits(&self, number: i64) -> Vec<github_mirror_sdk::PullRequestCommit> {
+        self.service
+            .list_pull_request_commits(&self.ctx, OWNER, NAME, number, PageWindow::first(50))
+            .await
+            .expect("commits must list")
+            .items
+    }
+
+    async fn commit_shas(&self, number: i64) -> Vec<String> {
+        let mut shas: Vec<String> = self
+            .commits(number)
+            .await
+            .into_iter()
+            .map(|commit| commit.sha)
+            .collect();
+        shas.sort_unstable();
+        shas
+    }
+
+    async fn threads(&self, number: i64) -> Vec<github_mirror_sdk::ReviewThread> {
+        self.service
+            .list_review_threads(&self.ctx, OWNER, NAME, number, &ODataQuery::default(), None)
+            .await
+            .expect("review threads must list")
+            .items
+    }
+}
+
+#[tokio::test]
+async fn a_full_batch_stores_pull_details_without_reading_them_over_rest() {
+    let server = MockServer::start_async().await;
+    mock_listed_pulls(&server, 101..=102).await;
+    let rest = RestReads::mock(&server, LISTED_AT).await;
+    let batch = mock_batch(&server, whole_batch).await;
+
+    let mirror = sync_pulls(&server, ForceMode::None).await;
+
+    for number in [101, 102] {
+        let pull = mirror.pull(number).await;
+        assert_eq!((pull.lines_added, pull.lines_removed), (40, 7));
+
+        let reviews = mirror.reviews(number).await;
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].id, number * 10);
+        assert_eq!(reviews[0].author_login.as_deref(), Some("reviewer[bot]"));
+        assert_eq!(reviews[0].state, "APPROVED");
+        assert_eq!(reviews[0].commit_id.as_deref(), Some("h1"));
+
+        let commits = mirror.commits(number).await;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].sha, format!("sha-{number}"));
+        assert_eq!(commits[0].author_login.as_deref(), Some("erin"));
+        assert_eq!(commits[0].committer_login.as_deref(), Some("web-flow"));
+
+        let threads = mirror.threads(number).await;
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].id, format!("thread-{number}"));
+        assert!(threads[0].is_resolved);
+        assert_eq!(threads[0].resolved_by.as_deref(), Some("erin"));
+        assert_eq!(threads[0].comments_count, 2);
+    }
+    batch.assert_calls_async(1).await;
+    rest.details.assert_calls_async(0).await;
+    rest.reviews.assert_calls_async(0).await;
+    rest.commits.assert_calls_async(0).await;
+    rest.threads.assert_calls_async(0).await;
+}
+
+#[tokio::test]
+async fn a_pull_changed_after_the_listing_is_read_over_rest() {
+    let server = MockServer::start_async().await;
+    mock_listed_pulls(&server, 101..=102).await;
+    let rest = RestReads::mock(&server, CHANGED_AT).await;
+    let batch = mock_batch(&server, |numbers| {
+        batch_answer(
+            numbers
+                .iter()
+                .map(|number| {
+                    let updated_at = if *number == 101 {
+                        CHANGED_AT
+                    } else {
+                        LISTED_AT
+                    };
+                    batched_pull(*number, updated_at)
+                })
+                .collect(),
+        )
+    })
+    .await;
+
+    let mirror = sync_pulls(&server, ForceMode::None).await;
+
+    let changed = mirror.pull(101).await;
+    assert_eq!((changed.lines_added, changed.lines_removed), (70, 9));
+    assert_eq!(mirror.reviews(101).await.len(), 2);
+    let unchanged = mirror.pull(102).await;
+    assert_eq!((unchanged.lines_added, unchanged.lines_removed), (40, 7));
+    assert_eq!(mirror.reviews(102).await.len(), 1);
+    batch.assert_calls_async(1).await;
+    rest.details.assert_calls_async(1).await;
+    rest.reviews.assert_calls_async(1).await;
+    rest.commits.assert_calls_async(1).await;
+    rest.threads.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn only_the_part_that_does_not_fit_the_batch_is_read_over_rest() {
+    let server = MockServer::start_async().await;
+    mock_listed_pulls(&server, 101..=101).await;
+    let rest = RestReads::mock(&server, LISTED_AT).await;
+    let batch = mock_batch(&server, |_| {
+        let mut pull = batched_pull(101, LISTED_AT);
+        pull["reviews"]["pageInfo"]["hasNextPage"] = json!(true);
+        batch_answer(vec![pull])
+    })
+    .await;
+
+    let mirror = sync_pulls(&server, ForceMode::None).await;
+
+    let mut reviews: Vec<i64> = mirror.reviews(101).await.iter().map(|r| r.id).collect();
+    reviews.sort_unstable();
+    assert_eq!(reviews, [1011, 1012], "the reviews must come from REST");
+    assert_eq!(mirror.commits(101).await[0].sha, "sha-101");
+    assert_eq!(mirror.threads(101).await[0].id, "thread-101");
+    batch.assert_calls_async(1).await;
+    rest.reviews.assert_calls_async(1).await;
+    rest.details.assert_calls_async(0).await;
+    rest.commits.assert_calls_async(0).await;
+    rest.threads.assert_calls_async(0).await;
+}
+
+#[tokio::test]
+async fn a_failed_batch_reads_its_pull_over_rest_and_halves_the_next_batch() {
+    let server = MockServer::start_async().await;
+    mock_listed_pulls(&server, 101..=125).await;
+    let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asked = Arc::clone(&sizes);
+    mock_batch(&server, move |numbers| {
+        let first = {
+            let mut asked = asked.lock().unwrap();
+            asked.push(numbers.len());
+            asked.len() == 1
+        };
+        if first {
+            failed_batch()
+        } else {
+            whole_batch(numbers)
+        }
+    })
+    .await;
+    let rest = RestReads::mock(&server, LISTED_AT).await;
+
+    let mirror = sync_pulls(&server, ForceMode::None).await;
+
+    assert_eq!(*sizes.lock().unwrap(), [20, 10, 10, 4]);
+    let mut from_rest = 0;
+    for number in 101..=125 {
+        match mirror.pull(number).await.lines_added {
+            70 => from_rest += 1,
+            lines => assert_eq!(lines, 40, "pull {number} must come from a batch"),
+        }
+    }
+    assert_eq!(from_rest, 1);
+    rest.details.assert_calls_async(1).await;
+    rest.reviews.assert_calls_async(1).await;
+    rest.commits.assert_calls_async(1).await;
+    rest.threads.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn commits_by_an_author_without_a_github_account_are_read_over_rest() {
+    let server = MockServer::start_async().await;
+    mock_listed_pulls(&server, 101..=101).await;
+    let rest = RestReads::mock(&server, LISTED_AT).await;
+    let batch = mock_batch(&server, |_| {
+        let mut pull = batched_pull(101, LISTED_AT);
+        pull["commits"]["nodes"][0]["commit"]["author"]["user"] = json!(null);
+        batch_answer(vec![pull])
+    })
+    .await;
+
+    let mirror = sync_pulls(&server, ForceMode::None).await;
+
+    assert_eq!(
+        mirror.commit_shas(101).await,
+        ["sha-101", "sha-101-second"],
+        "the commits must come from REST"
+    );
+    assert_eq!(mirror.pull(101).await.lines_added, 40);
+    assert_eq!(mirror.reviews(101).await[0].id, 1010);
+    assert_eq!(mirror.threads(101).await[0].id, "thread-101");
+    batch.assert_calls_async(1).await;
+    rest.commits.assert_calls_async(1).await;
+    rest.details.assert_calls_async(0).await;
+    rest.reviews.assert_calls_async(0).await;
+    rest.threads.assert_calls_async(0).await;
+}
+
+#[tokio::test]
+async fn a_pull_github_refuses_in_a_batch_is_read_over_rest() {
+    let server = MockServer::start_async().await;
+    mock_listed_pulls(&server, 101..=102).await;
+    let rest = RestReads::mock(&server, LISTED_AT).await;
+    mock_batch(&server, |numbers| {
+        let mut answer = whole_batch(numbers);
+        if let Some(i) = numbers.iter().position(|number| *number == 101) {
+            let alias = format!("p{i}");
+            answer["data"]["repository"][&alias] = json!(null);
+            answer["errors"] = json!([{
+                "type": "NOT_FOUND",
+                "path": ["repository", alias],
+                "message": "Could not resolve to a PullRequest"
+            }]);
+        }
+        answer
+    })
+    .await;
+
+    let mirror = sync_pulls(&server, ForceMode::None).await;
+
+    assert_eq!(mirror.pull(101).await.lines_added, 70);
+    assert_eq!(mirror.reviews(101).await.len(), 2);
+    assert_eq!(mirror.pull(102).await.lines_added, 40);
+    assert_eq!(mirror.reviews(102).await.len(), 1);
+    rest.details.assert_calls_async(1).await;
+    rest.reviews.assert_calls_async(1).await;
+    rest.commits.assert_calls_async(1).await;
+    rest.threads.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn a_batch_short_of_commits_is_repaired_over_rest() {
+    let server = MockServer::start_async().await;
+    mock_listed_pulls(&server, 101..=101).await;
+    let rest = RestReads::mock(&server, LISTED_AT).await;
+    let batch = mock_batch(&server, |_| {
+        let mut pull = batched_pull(101, LISTED_AT);
+        pull["commits"]["totalCount"] = json!(2);
+        batch_answer(vec![pull])
+    })
+    .await;
+
+    let mirror = sync_pulls(&server, ForceMode::None).await;
+
+    assert_eq!(mirror.commit_shas(101).await, ["sha-101", "sha-101-second"]);
+    batch.assert_calls_async(1).await;
+    rest.details.assert_calls_async(1).await;
+    rest.commits.assert_calls_async(1).await;
+}
+
+#[tokio::test]
+async fn batches_stop_after_repeated_failures_and_every_pull_is_still_stored() {
+    let server = MockServer::start_async().await;
+    mock_listed_pulls(&server, 101..=125).await;
+    let rest = RestReads::mock(&server, LISTED_AT).await;
+    let sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asked = Arc::clone(&sizes);
+    mock_batch(&server, move |numbers| {
+        asked.lock().unwrap().push(numbers.len());
+        failed_batch()
+    })
+    .await;
+
+    let mirror = sync_pulls(&server, ForceMode::None).await;
+
+    assert_eq!(*sizes.lock().unwrap(), [20, 10, 5, 2, 1]);
+    for number in 101..=125 {
+        assert_eq!(mirror.pull(number).await.lines_added, 70);
+        assert_eq!(mirror.reviews(number).await.len(), 2);
+        assert_eq!(mirror.commits(number).await.len(), 2);
+    }
+    rest.details.assert_calls_async(25).await;
+}
+
+#[tokio::test]
+async fn a_forced_full_sync_reads_every_pull_over_rest() {
+    let server = MockServer::start_async().await;
+    mock_listed_pulls(&server, 101..=102).await;
+    let rest = RestReads::mock(&server, LISTED_AT).await;
+    let batch = mock_batch(&server, whole_batch).await;
+
+    let mirror = sync_pulls(&server, ForceMode::Full).await;
+
+    for number in [101, 102] {
+        assert_eq!(mirror.pull(number).await.lines_added, 70);
+        assert_eq!(mirror.reviews(number).await.len(), 2);
+    }
+    batch.assert_calls_async(0).await;
+    rest.details.assert_calls_async(2).await;
 }
