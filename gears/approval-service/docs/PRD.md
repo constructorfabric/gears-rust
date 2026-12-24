@@ -85,6 +85,7 @@ Platform vendors assemble gears into products and must decide which gear operati
 | Requester | The authenticated identity on whose behalf the client gear made the verification call that opened a request. It can differ from the subject, for example when the subject is a tenant. |
 | Subject Tenant | The tenant of the subject. Verdict resolution walks the tenant hierarchy from the subject tenant upward. |
 | Scope Tenant | The tenant at which a rule, policy, auto-approval rule, or decision is recorded. Rules, policies, and auto-approval rules apply to that tenant and its descendants; a decision applies to its subject. |
+| Top Tenant | The highest tenant whose governance applies to a subject: the root tenant, or the nearest self-managed tenant at or above the subject tenant. Verdict resolution walks from the subject tenant up to the top tenant. |
 | Context Attributes | Values the gear passes on a verification call, as declared by the opportunity, for example an order amount or a list of changed paths. Used in conditions and shown to approvers. |
 | Context Fingerprint | A digest of the context attributes of a verification call. A request and the approve decisions recorded against it are bound to the fingerprint of the request. |
 | Rule | A firewall-style statement that maps an opportunity pattern and a resource selector to an action: `deny`, `require_approval`, or `not_required`. |
@@ -274,7 +275,7 @@ Administrators **MUST** be able to create, change, and delete runtime rules. Eve
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-rule-layers`
 
-The root tenant has three rule layers: runtime rules, approval service configuration file rules, and gear defaults (from opportunity registration). Descendant tenants **MUST** have runtime rules only.
+The top tenant of a subject's path has three rule layers: runtime rules, approval service configuration file rules, and gear defaults (from opportunity registration). The top tenant is the root tenant, or the nearest self-managed tenant at or above the subject tenant (`cpt-cf-approval-service-fr-tenant-barriers`). Every tenant below the top tenant **MUST** have runtime rules only.
 
 The system **MUST** apply the layers one by one, in this order:
 
@@ -423,7 +424,7 @@ The system **MUST** let any user who holds the approve permission for the opport
 The scope tenant of a decision **MUST** follow the opportunity's decision authority:
 
 - **Subject tenant** (default): the subject tenant or one of its ancestors.
-- **Resource tenant** (owner-only): for approve decisions, the resource tenant or one of its ancestors only, and only when the resource tenant is the subject tenant or one of its ancestors; otherwise approval cannot be granted (cross-branch sharing is future scope). Deny decisions remain possible at the subject tenant or its ancestors, because restricting is always allowed within a tenant's own scope.
+- **Resource tenant** (owner-only): for approve decisions, the resource tenant or one of its ancestors only, and only when the resource tenant is the subject tenant or one of its ancestors up to the top tenant; otherwise approval cannot be granted (cross-branch sharing is future scope). Deny decisions remain possible at the subject tenant or its ancestors, because restricting is always allowed within a tenant's own scope.
 
 Every decision **MUST** record the approver, the scope tenant, the time, and a mandatory reason.
 
@@ -561,9 +562,9 @@ A lease is not a grant: changes take effect in the service when committed, and o
 The system **MUST** resolve a verdict as follows:
 
 1. **Validate**: an unknown opportunity, an unaccepted type, or invalid context attributes return `invalid`.
-2. **Effective action**: for each tenant from the subject tenant up to the root, select one rule at that level, checking layers one by one (`cpt-cf-approval-service-fr-rule-layers`): runtime rules first; at the root, configuration rules only if no runtime rule matches, then the gear default. A descendant level without a matching runtime rule selects nothing. Within a layer, the most specific matching rule wins: the resource selector is compared first, then the opportunity pattern; a specific projection is more specific than any type pattern, and a narrower GTS pattern is more specific than a wider one. On a tie, the stricter action wins. Across tenant levels, the strictest selected action wins: `deny`, then `require_approval`, then `not_required`.
+2. **Effective action**: for each tenant from the subject tenant up to the top tenant of its path (the root, or the nearest self-managed tenant at or above the subject tenant), select one rule at that level, checking layers one by one (`cpt-cf-approval-service-fr-rule-layers`): runtime rules first; at the top tenant, configuration rules only if no runtime rule matches, then the gear default. A level below the top tenant without a matching runtime rule selects nothing. Tenants above the top tenant take no part. Within a layer, the most specific matching rule wins: the resource selector is compared first, then the opportunity pattern; a specific projection is more specific than any type pattern, and a narrower GTS pattern is more specific than a wider one. On a tie, the stricter action wins. Across tenant levels, the strictest selected action wins: `deny`, then `require_approval`, then `not_required`.
 3. **Action**: `deny` returns `denied`; `not_required` returns `not_required`.
-4. For `require_approval`, using the applicable decisions (those on the subject itself and those on any tenant subject on the subject tenant's path to the root):
+4. For `require_approval`, using the applicable decisions (those on the subject itself and those on any tenant subject on the subject tenant's path to the top tenant):
    1. Any applicable active deny decision returns `denied`.
    2. An approve decision bound to a request counts only with that request's context fingerprint; a standing approval counts only if the opportunity allows standing approvals.
    3. When policies apply: `approved` when every applicable policy is satisfied, by applicable approve decisions or by an auto-approval rule allowed to satisfy it (§5.2). When no policy applies: `approved` when an applicable active approve decision or a matching auto-approval rule exists.
@@ -579,7 +580,7 @@ A context mismatch **MUST NOT** change this order. An approval recorded at the s
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-tenant-hierarchy`
 
-The system **MUST** apply the tenant hierarchy on every verification: ancestor rules, policies, auto-approval restrictions, and deny decisions bind descendants, and a decision on a tenant subject applies to every subject in that tenant and its descendants. The system **MUST** also work in a flat deployment with a single tenant level.
+The system **MUST** apply the tenant hierarchy on every verification: ancestor rules, policies, auto-approval restrictions, and deny decisions bind descendants, and a decision on a tenant subject applies to every subject in that tenant and its descendants. The hierarchy of a subject ends at its top tenant (`cpt-cf-approval-service-fr-tenant-barriers`). The system **MUST** also work in a flat deployment with a single tenant level.
 
 - **Rationale**: Multi-tenant platforms govern centrally while allowing local approvals within ancestor limits.
 - **Actors**: `cpt-cf-approval-service-actor-platform-vendor`, `cpt-cf-approval-service-actor-admin`
@@ -589,9 +590,13 @@ The system **MUST** apply the tenant hierarchy on every verification: ancestor r
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-tenant-barriers`
 
-Ancestor runtime rules, policies, auto-approval restrictions, decisions on tenant subjects, and decision authority **MUST NOT** reach across a self-managed tenant barrier. Configuration file rules and policies **MUST** apply to every tenant, including self-managed ones. Administrators and approvers of an ancestor **MUST NOT** see or decide the requests of a tenant behind a barrier. A change of a tenant's managed or self-managed mode **MUST** take effect from the next verification.
+For a subject at or below a self-managed tenant, that tenant is the top tenant of the subject's path, and verdict resolution (`cpt-cf-approval-service-fr-verdict-resolution`) **MUST** end there. Runtime rules, runtime policies, auto-approval rules and restrictions, decisions on tenant subjects, and decision authority of the tenants above the barrier **MUST NOT** apply to that subject.
 
-- **Rationale**: A self-managed tenant operates independently of its parent; only platform-wide rules apply everywhere.
+Configuration file rules and policies **MUST** apply to every tenant, including self-managed ones. Configuration file rules and gear defaults are layers of the top tenant (`cpt-cf-approval-service-fr-rule-layers`), so a runtime rule of the self-managed tenant takes precedence over them exactly as a root runtime rule does at the root. Configuration file policies **MUST** be satisfied whenever approval is required.
+
+For an owner-only opportunity whose resource tenant is above the barrier, an approve decision cannot be recorded (`cpt-cf-approval-service-fr-submit-decision`). Administrators and approvers of an ancestor **MUST NOT** see or decide the requests of a tenant behind a barrier. A change of a tenant's managed or self-managed mode **MUST** take effect from the next verification.
+
+- **Rationale**: A self-managed tenant operates independently of its parent and governs like a root; only platform-wide configuration applies everywhere. Ending the walk at the barrier keeps a verdict defined for every subject: without it, a gear default of `deny` could never be changed for a self-managed tenant.
 - **Actors**: `cpt-cf-approval-service-actor-platform-vendor`, `cpt-cf-approval-service-actor-admin`
 
 ### 5.5 Administration and Audit
@@ -1046,7 +1051,8 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 - [ ] (p2) A rule or policy change saved as a draft does not affect verdicts; a version put into effect applies from the next verification; a rollback restores the earlier behaviour in one action and appears in the history.
 - [ ] (p3) A rule or policy in trial mode never changes a verdict, and its would-be outcome is reported to administrators.
 - [ ] (p2) A person named in an excluding context attribute cannot approve the request.
-- [ ] Ancestor runtime rules, policies, and decisions do not apply behind a self-managed barrier, while configuration file rules apply to every tenant.
+- [ ] For a subject behind a self-managed barrier, verdict resolution ends at the self-managed tenant: runtime rules, runtime policies, and decisions of the tenants above it do not apply.
+- [ ] Behind a barrier, a configuration file rule or the gear default decides when the self-managed tenant has no matching runtime rule, and a runtime rule of the self-managed tenant takes precedence over both; configuration file policies still have to be satisfied.
 - [ ] (p2) An auto-approval never overrides a `deny` rule or a deny decision, and never satisfies a policy of an ancestor of its scope tenant.
 - [ ] (p2) Policy changes do not alter the policies fixed for an open request.
 - [ ] (p2) In a staged policy, an approval counts toward a stage only after the previous stage is satisfied.
@@ -1078,6 +1084,7 @@ Context attributes and justifications **MUST** be tenant-scoped, readable only b
 | Rule, policy, and auto-approval precedence is misunderstood | MEDIUM — unexpected denials or approvals | Explainable verdicts naming what produced them; side-effect-free verdict preview |
 | A broad auto-approval rule approves too much | HIGH — governance bypassed | Ancestor restriction, reasons and audit on every change, immediate disable, explained verdicts |
 | A restrictive product default blocks gears after installation | MEDIUM — operations refused until administrators act | Gear defaults chosen by gear vendors; platform configuration reviewed per product |
+| A self-managed tenant administrator overrides a product configuration rule with a runtime rule | MEDIUM — a product default does not hold in that tenant | Same power as the root administrator has; every runtime rule change records a reason and is audited; configuration file policies cannot be overridden |
 | Approve permissions are granted too broadly | HIGH — unintended users approve | Separate check and approve permissions per opportunity; audit names every approver; access review report (p2) |
 | A broad governance change affects many open requests | MEDIUM — inboxes and waiting gears see settled requests until reconciled | Live verdicts at verification; idempotent, resumable reconciliation within a configured bound |
 | Group membership changes are not propagated as events | MEDIUM — a removed member keeps a group approval until caches expire | Bounded membership cache lifetime; request membership change events from Resource Group |
