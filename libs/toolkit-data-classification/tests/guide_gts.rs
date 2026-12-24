@@ -36,6 +36,11 @@ pub struct AuditEventV1<P> {
     overrides(AuditEventV1 = {
         subject_label: PiiString,
     })
+    // Alternative with the same JSON Schema: keep the Rust type and add only the mark.
+    // overrides(AuditEventV1 = {
+    //     #[schemars(transform = toolkit_data_classification::classify::pii)]
+    //     subject_label: String,
+    // })
 )]
 pub struct MessageSentV1 {
     pub template: String,

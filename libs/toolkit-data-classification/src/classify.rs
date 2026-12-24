@@ -57,7 +57,8 @@ pub fn public(schema: &mut Schema) {
 ///
 /// Use the types [`PiiString`](crate::PiiString) and [`Pii`](crate::Pii) instead.
 /// This function is for a field whose type you cannot change yet, in a public struct
-/// until its next breaking version.
+/// until its next breaking version. In `overrides(...)` of a derived GTS type, it is an
+/// alternative to `PiiString`, with the same JSON Schema.
 pub fn pii(schema: &mut Schema) {
     mark_class(schema, DataClass::Pii);
 }

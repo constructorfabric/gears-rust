@@ -101,7 +101,7 @@ them; link it in the suggestion.
   why: a mark hides nothing by itself.
 - `format!("Bearer {token}")` or another `{}` on a `toolkit_utils::SecretString`
   why: it has a `Display`, so this compiles and sends `Bearer [REDACTED]`.
-- [MEDIUM] `classify::pii` on a field whose type could be `PiiString` or `Pii<T>`. It is right only in a public struct whose field type cannot change yet
+- [MEDIUM] `classify::pii` on a field whose type could be `PiiString` or `Pii<T>`. It is right in a public struct whose field type cannot change yet, and in `overrides(...)` of a derived GTS type
 - [MEDIUM] `toolkit_utils::SecretString` or `secrecy::SecretString` in a new type, unless the crate already uses it or an external API needs it
 
 Negative guardrail: do not report an internal id such as the UUID of a user or a tenant, a column of a
