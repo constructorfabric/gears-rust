@@ -1277,11 +1277,11 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 
 | Method | Path | Description | Auth Action |
 |---|---|---|---|
-| `GET` | `/admin/dlq` | List dead-letter queue tasks | `admin` |
+| `GET` | `/admin/dlq` | List dead-letter queue tasks. Paged like search: keyset cursor, `$top` ≤ `search_max_top`, newest dead-lettered first; filters `dead_lettered_from` (source queue), type, and tenant. No creation-time window: a dead-lettered task needs attention at any age, and the list is bounded by retention | `admin` |
 | `POST` | `/admin/config` | Save a new runtime configuration version into `te_runtime_config` in the default domain database, and publish `configUpdated` in the same transaction — one event per queue whose effective settings change (a task-type-pattern override or global default fans out to every affected queue), all carrying the saved `config_version`. Returns `202 Accepted` with the version number. Because each task domain has its own database, the limits cannot update everywhere in one transaction. Instead, each domain's background maintenance job reads new versions and updates its local counter limits and sampled ceilings, records the applied version locally, and retries if a step fails | `configure` on queues (`queue_configure`) |
 | `GET` | `/admin/config/{version}` | Check if a config version has been applied across all domains, showing which domains are updated and which are still pending | `configure` on queues (`queue_configure`) |
 
-**DLQ inspection task-domain scope** (PRD §5.8/§5.19): `GET /admin/dlq` is a read/inspection path. Dead-letter queues are not routed (§3.8), so it **fans out across all task domains** and merges results (§4.6 Multi-Shard Search), unless it is filtered by a source queue (`dead_lettered_from`), which names one domain. `configUpdated` (from `/admin/config`) is written to the local event log/outbox like other events.
+**DLQ inspection task-domain scope** (PRD §5.8/§5.19): `GET /admin/dlq` is a read/inspection path. Dead-letter queues are not routed (§3.8), so it **fans out across all task domains** and merges results (§4.6 Multi-Shard Search), unless it is filtered by a source queue (`dead_lettered_from`), which names one domain. That is why it is its own endpoint and not a search on `state = dead_lettered`: a search filtered by a queue reads that queue's domain, and a dead-letter queue has none. `configUpdated` (from `/admin/config`) is written to the local event log/outbox like other events.
 
 #### Search Parameters
 
@@ -2369,7 +2369,7 @@ gears:
 
       claim_scan_limit: 32                # page size of each fifo keyset read in the claim (§4.6, ADR-0008)
       claim_scan_rows_max: 1024           # max index rows ONE CLAIM reads, shared by all its fifo streams; bounds the walk past saturated scopes (§4.6)
-      claim_max_queues: 16                # max distinct queues in one claim request (more → 400 invalid_argument); bounds the critical probes and the rotation (§4.6)
+      claim_max_queues: 16                # max distinct queues in one claim request (more → 400 invalid_argument); bounds the critical pass (≤ claim_max_queues + max_tasks reads, outside the two scan budgets) and the rotation (§4.6)
       claim_candidate_budget: 256         # max round_robin "next tenant" probes ONE CLAIM makes, shared by all its queues; a probe counts whether skipped or not (§4.6)
       claim_max_batch: 32                 # max tasks per claim (max_tasks) and per coalesced claim (§4.6)
       claim_saturation_ttl_ms: 250        # how long a node remembers a full scope; cleared early by a local slotReleased (§4.6)
@@ -2718,6 +2718,12 @@ try_claim_once(queues, want, waiters, scope):
     .across_queues(                                                         # replaces the k-way merge by (urgency, created_at, task_id)
         # a) critical first: one index read per named queue for queued `critical` tasks
         #    (ix_te_task_state_queue_dispatch, urgency_code = critical), taken oldest first across queues
+        #    Cost: critical_head() is one read per stream — the oldest queued `critical` task of the queue that is
+        #    in scope and not in `ex`, for a fifo and a round_robin queue alike (a critical task goes before other
+        #    tenants' work, so this pass does no tenant rotation and makes no "next tenant" probe). The pass reads
+        #    at most claim_max_queues heads plus one next head per task it takes (≤ claim_max_queues + want reads).
+        #    These reads have this bound of their own: they count against neither claim_candidate_budget nor
+        #    claim_scan_rows_max, so critical work that cannot be taken never uses up the budgets of rotation.
         critical = merge_by((created_at, task_id), [s.critical_head() for s in streams])
         # b) rotation for normal work: start at the queue after the one the previous claim of this waiter
         #    group started at (node-memory cursor per waiter group, like the tenant cursor); take tasks in that

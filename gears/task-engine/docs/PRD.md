@@ -1382,7 +1382,7 @@ The system **MUST** provide paged search over tasks with:
 
 **Bounded responses**: no read **MUST** return a list that can grow without limit. At `full` level, and in a single-task read, each embedded list is capped: the most recent events (default 50), the most recent entries (default 50), the current wait group (bounded by the conditions-per-group limit, §5.4), and the predecessors (bounded, §5.9). The complete lists are read from paged endpoints: the task's event history (cursor paging, a page-size limit, filters by event type and time), its entries, and search filtered by `parent_task_id` (children) or `predecessor_id` (unfinished successors). Search inside payloads is out of scope (§4.2); large-scale analytics belongs to other gears fed by lifecycle events (§4.3).
 
-- **Rationale**: Dashboards, debugging, and bulk management need rich search. Fixed sort orders, a time window, and capped counts keep every search on an index and its cost independent of the total number of stored tasks. Capping embedded history keeps response sizes predictable.
+- **Rationale**: Dashboards, debugging, and bulk management need rich search. Fixed sort orders, a time window, and capped counts keep every search on an index, and its cost bounded by the tenant's tasks in the window and by the window's width, not by the total number of stored tasks. The widest window has its own latency threshold (§6.1 Search Latency), so the limit of 90 days is a tested value, not only a configured one. Capping embedded history keeps response sizes predictable.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
 
 ### 5.18 Bulk Operations
@@ -1536,7 +1536,7 @@ Stored payloads (input, context, output, entry payloads, event payloads) larger 
 
 Search **MUST** stay fast at every detail level, including the cost of decompressing payloads at `long` and `full`.
 
-- **Threshold**: Over 5 minutes at the capacity profile (900 million tasks, 100,000 active) on PostgreSQL, page size 50 (20 at `full`), within the search bounds (§5.17: supported sort keys, default time window, count cap), for a tenant with up to 1 million tasks in the window: `tiny`, `short`, and count p95 ≤ 100 ms; `long` p95 ≤ 300 ms; `full` p95 ≤ 500 ms.
+- **Threshold**: Over 5 minutes at the capacity profile (900 million tasks, 100,000 active) on PostgreSQL, page size 50 (20 at `full`), within the search bounds (§5.17: supported sort keys, default time window, count cap), for a tenant with up to 1 million tasks in the window: `tiny`, `short`, and count p95 ≤ 100 ms; `long` p95 ≤ 300 ms; `full` p95 ≤ 500 ms. The widest window is measured too: with an explicit range of `search_max_window_days` (90 days, about half of the stored tasks at this profile) and the same tenant (up to 1 million tasks in the range), every p95 above **MUST** stay within twice its value (200 ms, 600 ms, and 1 s). A wider window reads more partitions, not more of the tenant's rows, so the cost per page must not grow with the number of stored tasks.
 
 #### Capacity Planning
 
@@ -1759,6 +1759,7 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] Cross-domain claims, parent/child links, and dependencies are rejected (`400`)
 - [ ] A type with a type rule is rejected (`400`, `TASK_DOMAIN_MISMATCH`) in a queue of another domain, also when the type was registered after startup; one dead-letter queue serves queues of several domains
 - [ ] Cursor paging stays stable while tasks are being added
+- [ ] A search over the widest window (`search_max_window_days`) at the capacity profile meets the widest-window thresholds of the search latency requirement
 - [ ] A search with an unsupported sort key or a time range over the window is rejected (`400`); a search without a time range covers the default window; a count over the cap is returned as capped
 - [ ] A duplicate key returns `409` with the existing task (in any state, including after it checkpointed, was moved or dead-lettered, or finished); the same key with a request different from the original returns `400`; a missing key returns `428`; after the key window, the key of a finished task creates a new task, while the key of an unfinished task is never released
 - [ ] Two subjects in one tenant using the same key get two independent tasks; neither receives the other's task
