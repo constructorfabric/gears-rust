@@ -42,7 +42,7 @@ Existing downstream code may fail to compile or a stable contract is violated â€
 
 ## Database migrations and GTS schemas
 
-- A release that adds any **database migration** bumps at least the MINOR version (the next snapshot in `0.0.z`). A patch never includes a migration. A Contract migration, which the previous release cannot run against, needs a MAJOR (a MINOR in `0.y.z`) and an upgrade floor. Every release with migrations has a `Schema:` line in its changelog.
+- A release that adds any **database migration** bumps at least the MINOR version (the next snapshot in `0.0.z`). A patch never includes a migration. A Contract migration, which the previous release cannot run against, needs a MAJOR (a MINOR in `0.y.z`) and, from Incubating on, an upgrade floor. A Sandbox gear has no upgrade promise and may require a fresh database instead. Every release with migrations has a `Schema:` line in its changelog.
 - A compatible **GTS schema** change bumps the crate that registers it: a PATCH in `0.y.z`, a MINOR in `x.y.z`.
 
 ## Deprecation

@@ -19,7 +19,7 @@ date: 2026-12-15
   - [Heavy migrations](#heavy-migrations)
   - [Shipped migrations are immutable](#shipped-migrations-are-immutable)
   - [Backports and LTS lines](#backports-and-lts-lines)
-  - [Rules per version form](#rules-per-version-form)
+  - [Rules per gear level and version form](#rules-per-gear-level-and-version-form)
   - [Release notes](#release-notes)
   - [ToolKit changes](#toolkit-changes)
   - [Industry practice](#industry-practice)
@@ -104,6 +104,8 @@ If the changed code adds any migration, the release bumps at least the minor ver
 | Heavy | next snapshot | next minor, plus the [impact in the release notes](#heavy-migrations) | minor, plus the impact in the release notes |
 | Contract | next snapshot; a fresh database may be required | next minor, plus an [upgrade floor](#expand-then-contract) | major, `1.2.3 → 2.0.0`, plus an upgrade floor |
 
+The table sets the version bump for every gear. The upgrade floor applies only where there is an upgrade promise: a Sandbox gear states "requires a fresh database" instead ([Rules per gear level and version form](#rules-per-gear-level-and-version-form)).
+
 - **`0.y.z`.** Every migration takes the next minor. Cargo has only two meaningful numbers below `1.0.0`, so a compatible migration cannot be told apart from a breaking one by the version. The `Schema:` line in the release notes tells them apart. The minor bump keeps patch versions free of migrations for every crate, and the manifest edit makes a schema change a deliberate step for the application that depends on the crate.
 - **Heavy is a minor, not a major.** The code stays compatible and rollback stays safe, so Cargo needs no major. The `Schema: heavy` line in the release notes, not the version, says what makes the upgrade slow or what it needs. A major per heavy migration would also force unplanned majors, because a heavy change often cannot wait.
 - **Contract is breaking** for operators even when the Rust API is unchanged. Grouping contract migrations into a planned major is recommended ([ADR 0004](0004-crate-versions.md#grouping-breaking-changes-into-a-planned-major)).
@@ -129,7 +131,7 @@ A Contract change is split across three releases. [TRADEOFFS](../../arch/databas
 - Publish the floor in the release notes and as a note on the line in the [support table](0014-release-line-support.md).
 - The Contract migration checks its own precondition, for example that no row still lacks `new_col`. It fails with a message that names the floor, instead of corrupting data.
 - The Contract step is never urgent. It can wait for the next planned major.
-- For `0.0.z` crates the split is optional, because every snapshot is its own line with no upgrade promise ([ADR 0004](0004-crate-versions.md)).
+- The split is required only where there is an upgrade promise: an Incubating or Graduated gear whose crate is at `0.1.0` or later. For a Sandbox gear at any crate version, and for any `0.0.z` crate, it is optional ([Rules per gear level and version form](#rules-per-gear-level-and-version-form)).
 
 ### Heavy migrations
 
@@ -150,7 +152,7 @@ Rules:
 
 - A shipped migration is never edited, renamed or deleted. [R9](../../toolkit_unified_system/14_db_behavior_testing.md#r9-a-shipped-migrations-up-is-never-edited) states the rule. Fix a mistake with a new migration.
 - A migration is shipped once it is in a published release. For a crate with `publish = false` there is no published release, so a migration is shipped once it is merged to `main`.
-- Exception: a `0.0.z` crate promises no upgrade path, so it may squash or reset its migrations between snapshots. Its release notes then say "requires a fresh database".
+- Exception: a Sandbox gear at any crate version, and any `0.0.z` crate, promises no upgrade path, so it may squash or reset its migrations between releases. Its release notes then say "requires a fresh database".
 - Names keep the existing `mYYYYMMDD_NNNNNN_<description>` form, so the runner's order by name stays chronological.
 - A migration must not depend on a later migration being present.
 
@@ -159,14 +161,23 @@ Rules:
 - A backport never includes a migration, because a maintenance line publishes patch versions only. A fix that needs a migration ships on a newer line.
 - An LTS line's commitment ([ADR 0014](0014-release-line-support.md)) covers its schema. The schema of a line is fixed by its first release.
 
-### Rules per version form
+### Rules per gear level and version form
 
-The rules follow the crate version, like the rest of this ADR. Project maturity does not change them ([ADR 0005](0005-maturity-version-constraints.md)), except that a Graduated gear also runs the compatibility job below.
+Two things are decided separately:
 
-| Version | Migration rule |
+- **The version bump follows the crate version**, because Cargo reads it. The [bump table](#version-bump-per-class) applies to every gear at every level.
+- **The upgrade promise follows the gear's project level** ([ADR 0001](0001-project-maturity-levels.md)), because it is made to the operators who run a database, and the level says who they are. A Sandbox gear is run only by its developing team or its vendor, so an upgrade path protects nobody.
+
+The promise cannot follow the version. Most existing gears were published at `0.1.0` or later before this policy, and a version does not go back to `0.0.z` ([ADR 0004](0004-crate-versions.md)). An exploratory gear at `0.4.x` would then owe three releases and an upgrade floor for every dropped column.
+
+| Gear level and crate version | Migration rule |
 |---|---|
-| `0.0.z` | No upgrade promise. Migrations may be squashed or reset between snapshots. Say so in the release notes ("requires a fresh database"). |
-| `0.y.z`, `x.y.z` | Forward-only, never squash. Contract changes follow expand, stop using, then contract, with a documented floor. |
+| **Sandbox** gear at any crate version, and any `0.0.z` crate | No upgrade promise. Migrations may be squashed or reset between releases. The three-release split and the upgrade floor are optional. Say so in the release notes ("requires a fresh database"). |
+| **Incubating** or **Graduated** gear, `0.y.z` or `x.y.z` | Forward-only, never squash. Contract changes follow expand, stop using, then contract, with a documented floor. |
+
+- **ToolKit libraries** (`libs/**`) have no `gear.gdl`. Their level follows their crate version ([ADR 0002](0002-maturity-names.md)), so a library with migrations is exempt only in `0.0.z`.
+- **Promotion from Sandbox to Incubating freezes the migrations.** The owner may squash or reset them before the promotion pull request. From the first release after it, a shipped migration is immutable.
+- **A published Sandbox crate at `0.1.0` or later** says in its README that it has no database upgrade path, because its version does not say so.
 
 A Graduated gear also runs a CI job that applies the previous release's tests to the schema migrated by the candidate.
 
@@ -188,7 +199,7 @@ The runner needs three additions, in order of value.
 
    Only binaries built after this change perform the check. A history entry recorded before this change has no class. The guard treats it as Contract.
 2. **Migration lock.** Replicas of one gear start at the same time during a rolling deploy. The runner takes a per-gear lock before it reads the history and holds it until the last pending migration is recorded, so that one replica migrates and the others wait and then skip. `toolkit-db` already provides advisory locks (`advisory_locks`) for PostgreSQL, MySQL and SQLite. Today `run_migrations_for_gear` takes no lock, so two replicas can both try to apply the same migration and one fails at start-up.
-3. **Immutability check.** `cargo gears` compares the migration sources of each crate with its baseline (the latest published tag, or `main` for `publish = false` crates) and fails if a shipped migration was changed, renamed or deleted. `0.0.z` crates are exempt. A content checksum in the history table could add the same check at runtime later.
+3. **Immutability check.** `cargo gears` compares the migration sources of each crate with its baseline (the latest published tag, or `main` for `publish = false` crates) and fails if a shipped migration was changed, renamed or deleted. Sandbox gears and `0.0.z` crates are exempt; the check reads the level from `gear.gdl`. A content checksum in the history table could add the same check at runtime later.
 
 ### Industry practice
 
@@ -221,7 +232,8 @@ Where this ADR differs:
 
 - Any patch release can be taken without a schema change. A minor can be rolled back. A major with `Schema: contract` cannot.
 - In `0.y.z` the version shows that a migration exists, not its class. The `Schema:` line shows the class.
-- Schema-breaking changes cost three releases: expand, stop using the old shape, contract. This is the price of zero-downtime rolling deploys, and `0.0.z` crates can skip it.
+- Schema-breaking changes cost three releases: expand, stop using the old shape, contract. This is the price of zero-downtime rolling deploys. Sandbox gears and `0.0.z` crates can skip it.
+- A Sandbox gear published at `0.y.z` or `x.y.z` can require a fresh database in a minor or major release. The version does not show this; the `Schema:` line and the README do.
 - SDK crates and API contracts are unaffected by internal schema changes, in line with [ADR 0006](0006-gear-sdk-plugin-compatibility.md).
 - A gear on an LTS line cannot receive a fix that needs a migration. The fix ships on a newer line.
 - `cargo gears` must implement the bump floor for migrations, the migration-in-patch check and the immutability check ([planned work](../../../guidelines/VERSIONING.md#42-cargo-gears)). Until then the class, the bump, the floor and the release-notes line are reviewed by hand.

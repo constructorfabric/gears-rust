@@ -8,6 +8,7 @@ status: proposed
 
 <!-- toc -->
 
+- [What applies today](#what-applies-today)
 - [1. How versioning works](#1-how-versioning-works)
   - [1.1 Maturity](#11-maturity)
   - [1.2 Publishing](#12-publishing)
@@ -45,6 +46,25 @@ status: proposed
 <!-- /toc -->
 
 This page is the developer guide to the sixteen proposed versioning ADRs, listed in the [ADR index](../docs/adrs/versioning/README.md). The ADRs are the source of truth and hold the reasons behind each rule; this page states only the rules. [docs/MATURITY.md](../docs/MATURITY.md) defines the gear maturity levels, their obligations and how a gear is promoted; this page covers versions, API levels and releases. The [overview deck](../docs/adrs/versioning/gears-release-policy-overview.pptx) presents the same content as slides (decisions on slide 3, cheat sheet on slide 30). Section 1 explains how versioning works, grouped by topic. Section 2 has one chapter per kind of change, split into what a developer does and what the tools do automatically. Section 3 shows how to check a change and its PR, and section 4 the work still needed. What `cargo gears` will check is listed in section 4.2.
+
+## What applies today
+
+The policy is proposed, and most of its tooling is planned. A rule marked "in force" binds a change today. For a rule marked "not available", do not write the attributes or configuration this page shows: they do not exist yet and the code will not compile.
+
+| Rule | Today | Waits for |
+|---|---|---|
+| Crate bump from conventional commits and `cargo-semver-checks` (chapters 2.1–2.3) | In force. `cf-gears-file-parser` is opted out of the SemVer check | - |
+| REST breaking changes | In force, without levels: `oasdiff` fails a break in any operation unless the PR has the `breaking-api-acknowledged` label | The level-aware gate ([4.3](#43-ci)) |
+| Major-only API identifier (`/v1`, never `/v1beta1`) | In force, by review | The macro check ([4.1](#41-toolkit)) |
+| API levels, markers and opt-in (chapters 2.5–2.9) | Not available. Every API is checked as in the row above | [4.1](#41-toolkit), [4.3](#43-ci) |
+| Deprecation (chapter 2.4) | Rust `#[deprecated]` and a changelog entry work today | `#[toolkit::deprecated]`, the OpenAPI flag and the response headers ([4.1](#41-toolkit)) |
+| Gear levels in `gear.gdl` | Not recorded yet: `gear.gdl` holds `experimental` or `preview` | Gearbox values and the classification of every gear ([4.4](#44-gearbox-and-geargdl)) |
+| A shipped migration is never edited | In force, by review. The Sandbox exemption starts once gears are classified | The `cargo gears` check ([4.2](#42-cargo-gears)) |
+| A migration bumps at least the minor | In force, raised by hand in the release PR (chapter 2.11) | The bump floor ([4.2](#42-cargo-gears)) |
+| Migration class and `Schema:` line | By hand: in the PR description and the changelog | `MigrationClass`, the start-up guard and the lock ([4.1](#41-toolkit)) |
+| GTS schema compatibility | In force: the Types Registry check runs in CI. The crate bump is raised by hand | The bump floor ([4.2](#42-cargo-gears)) |
+| Support entries, LTS lines and backports | No line is declared, so no line gets a backport | The GDL schema ([4.4](#44-gearbox-and-geargdl)) |
+| `cargo gears` release checks | Not available. Reviewers apply the rules by hand | [4.2](#42-cargo-gears) |
 
 ## 1. How versioning works
 
@@ -207,7 +227,7 @@ Sources: [ADR 0016](../docs/adrs/versioning/0016-db-migration-versioning.md).
   | `0.y.z` | next minor | next minor + impact in release notes | next minor + upgrade floor |
   | `x.y.z` | minor | minor + impact in release notes | major + upgrade floor |
 
-- A breaking change goes expand → stop using → contract over three releases. The Contract release names the stop-use release as its upgrade floor. In `0.0.z` the split is optional.
+- A breaking change goes expand → stop using → contract over three releases. The Contract release names the stop-use release as its upgrade floor. The split and the floor are required from **Incubating** on. A **Sandbox** gear at any crate version, and any `0.0.z` crate, may skip them and say "requires a fresh database".
 - Every release with migrations has a `Schema:` line in its changelog. A backport never includes a migration.
 
 ## 2. What to do when you change a crate
@@ -234,7 +254,7 @@ Five tools take part:
 - **`oasdiff`** checks the OpenAPI document by level in CI.
 - **FUTURE: `cargo gears`** release checks raise the bump when an ADR asks for more than release-plz proposes, never lowers it, and fails releases that break the rules ([section 4.2](#42-cargo-gears)).
 
-A developer never edits the crate version by hand, except to open or close a planned major (chapter 2.3) or to take a recommended version after a gear promotion (chapter 2.13).
+A developer never edits the crate version by hand, except to open or close a planned major (chapter 2.3) or to take a recommended version after a gear promotion (chapter 2.13). Until `cargo gears` exists there is one more case: raising a bump that release-plz cannot see, in the release PR (chapter 2.11).
 
 ### 2.1 Fix a bug with no public change
 
@@ -284,6 +304,8 @@ A developer never edits the crate version by hand, except to open or close a pla
 
 ### 2.4 Break a Stable REST contract
 
+> **Partly available.** Adding `/v2` next to `/v1` works today. `#[toolkit::deprecated]`, the OpenAPI `deprecated` flag and the response headers need the ToolKit work in [section 4.1](#41-toolkit). Until it lands, put Rust's `#[deprecated(since, note)]` on the SDK item and add a `Deprecated` entry to the changelog.
+
 Not applicable to the unlevelled APIs of a **Sandbox** gear: change or remove them in any release with a changelog note (chapter 2 intro). It applies only to APIs marked Stable.
 
 **You do:**
@@ -298,6 +320,8 @@ Not applicable to the unlevelled APIs of a **Sandbox** gear: change or remove th
 - `/v1` stays served for as long as the line's support entry in `gear.gdl` supports it.
 
 ### 2.5 Add a new Alpha API (Rust or REST)
+
+> **Not available yet.** The attributes, the builder method, the `cfg` and the `api:` configuration in this chapter need the ToolKit work in [section 4.1](#41-toolkit). Until it lands, do not write them: the code will not compile. Every REST operation is checked as it is today ([What applies today](#what-applies-today)).
 
 **Why and when.** Alpha is optional. It is recommended from **Incubating** on, for a new API that is still unstable and comes with no guarantee. In a **Sandbox** gear, every unlevelled API already has no promise, so Alpha adds no protection there, yet a gear owner can still try it to learn how it works before promotion.
 
@@ -447,6 +471,8 @@ For a whole new contract major, set the level once on the contract: `#[toolkit::
 
 ### 2.6 Add a new Beta API (Rust or REST)
 
+> **Not available yet.** The attributes, the builder method, the `cfg` and the `api:` configuration in this chapter need the ToolKit work in [section 4.1](#41-toolkit). Until it lands, do not write them: the code will not compile. Every REST operation is checked as it is today ([What applies today](#what-applies-today)).
+
 **Why and when.** Beta is optional. It makes sense when an API's shape is settled but not yet proven in production, and you want integrators to build on it now. Beta is a frozen preview, likely replaced by a Stable contract in the next major. It is recommended from **Incubating** on; in a **Sandbox** gear it adds little, yet a gear owner can try it to learn how it works.
 
 What it gives you as the gear developer:
@@ -560,6 +586,8 @@ For a whole new contract major, set the level once on the contract: `#[toolkit::
 
 ### 2.7 Change an Alpha API (Rust or REST)
 
+> **Not available yet.** The attributes, the builder method, the `cfg` and the `api:` configuration in this chapter need the ToolKit work in [section 4.1](#41-toolkit). Until it lands, do not write them: the code will not compile. Every REST operation is checked as it is today ([What applies today](#what-applies-today)).
+
 **You do:**
 - Change or remove it. Alpha has no guarantees.
 - Commit with `fix:` or `feat:`, without the breaking marker. An Alpha break is not a crate break, and the marker would force a needless major.
@@ -570,6 +598,8 @@ For a whole new contract major, set the level once on the contract: `#[toolkit::
 - release-plz proposes `0.0.5 → 0.0.6`, `0.1.2 → 0.1.3`, or `1.2.3 → 1.2.4` (`fix:`) / `1.3.0` (`feat:`), and lists the change in the changelog.
 
 ### 2.8 Change or remove a Beta API (Rust or REST)
+
+> **Not available yet.** The attributes, the builder method, the `cfg` and the `api:` configuration in this chapter need the ToolKit work in [section 4.1](#41-toolkit). Until it lands, do not write them: the code will not compile. Every REST operation is checked as it is today ([What applies today](#what-applies-today)).
 
 Applies to **Incubating** and **Graduated** gears, and to an API a **Sandbox** gear chose to mark Beta. Unlevelled Sandbox APIs change freely (chapter 2 intro).
 
@@ -582,6 +612,8 @@ Applies to **Incubating** and **Graduated** gears, and to an API a **Sandbox** g
 - `cargo-semver-checks` detects the removed Rust item, and release-plz proposes `0.0.5 → 0.0.6`, `0.1.2 → 0.2.0` or `1.2.3 → 2.0.0`.
 
 ### 2.9 Promote an API to Beta or Stable
+
+> **Not available yet.** The attributes, the builder method, the `cfg` and the `api:` configuration in this chapter need the ToolKit work in [section 4.1](#41-toolkit). Until it lands, do not write them: the code will not compile. Every REST operation is checked as it is today ([What applies today](#what-applies-today)).
 
 **You do:**
 - Change the level in every place chapter 2.5 or 2.6 marked: `#[toolkit::maturity(..)]` (set `beta`, or remove it for Stable), the contract's `maturity` argument, and `.maturity(..)` on the `OperationBuilder`. From Alpha, also drop the `gear` argument, the Alpha module and the `#[cfg]` on the registration call. Nothing else changes: not the path, the trait name or the `operationId` ([ADR 0007](../docs/adrs/versioning/0007-api-maturity-levels.md), [ADR 0008](../docs/adrs/versioning/0008-api-version-identifier.md)).
@@ -632,9 +664,9 @@ If the changed code adds any database migration, the release bumps at least the 
    ```
 
    Until ToolKit has it, state the class in the PR description and in the `Schema:` changelog line (step 3).
-3. **Add the changelog line:** `Schema: light | heavy (impact; requires) | contract (upgrade from >= X.Y.Z)`. For Heavy, the impact says how long it may take on a large data volume, and `requires` names any manual step or prerequisite. In `0.0.z`, say if a fresh database is required.
-4. **For Contract**, ship three releases: expand (a minor), then stop using the old shape (a minor), then contract (a major in `x.y.z`, a minor in `0.y.z`). The contract release names the stop-use release as its upgrade floor and carries the breaking-change marker (`!` or `BREAKING CHANGE:`). In `0.0.z` the split is optional: ship the next snapshot and say if a fresh database is required.
-5. **Never edit a shipped migration.** A `0.0.z` crate may squash or reset its migrations.
+3. **Add the changelog line:** `Schema: light | heavy (impact; requires) | contract (upgrade from >= X.Y.Z)`. For Heavy, the impact says how long it may take on a large data volume, and `requires` names any manual step or prerequisite. In a **Sandbox** gear or a `0.0.z` crate, say if a fresh database is required.
+4. **For Contract**, ship three releases: expand (a minor), then stop using the old shape (a minor), then contract (a major in `x.y.z`, a minor in `0.y.z`). The contract release names the stop-use release as its upgrade floor and carries the breaking-change marker (`!` or `BREAKING CHANGE:`). In a **Sandbox** gear at any crate version, and in any `0.0.z` crate, the split is optional: ship the release with its usual bump and say if a fresh database is required.
+5. **Never edit a shipped migration** in an **Incubating** or **Graduated** gear. A **Sandbox** gear at any crate version, and any `0.0.z` crate, may squash or reset its migrations.
 
 **Done automatically:**
 - **FUTURE: `cargo gears`** raises the bump:
@@ -642,6 +674,11 @@ If the changed code adds any database migration, the release bumps at least the 
   - `0.y.z`: any migration takes the next minor (`0.1.2 → 0.2.0`).
   - `x.y.z`: Light or Heavy takes a minor (`1.2.3 → 1.3.0`). Contract takes a major (`1.2.3 → 2.0.0`), best in the planned major.
 - **FUTURE: `cargo gears`** fails a release that adds a migration in a patch, lacks a matching `Schema:` line, changes a shipped migration, or has a Contract migration without the breaking-change marker.
+
+**Until `cargo gears` exists:** release-plz cannot see a migration. For a `fix:` commit, and for a `feat:` commit in `0.y.z`, it proposes a patch, which the rule above forbids. Nothing raises it, so two people do:
+- **You:** write `Schema: <class>` in the PR description and say that the release needs at least a minor.
+- **Whoever merges the release PR:** for each crate with a new file under `migrations/`, check the proposed version. If it is a patch, run `release-plz set-version <crate>@<next minor>` in the release PR before merging ([RELEASING.md](../docs/RELEASING.md)).
+- Do not mark a Light or Heavy migration with `!`. It would list a compatible change as breaking in the changelog.
 
 ### 2.12 Ship a fix to an older line
 
@@ -662,7 +699,8 @@ The full procedure and the obligations of the target level are in [docs/MATURITY
 1. Open a pull request that changes the level in `gear.gdl` and shows, with evidence, that the gear meets the target level ([docs/MATURITY.md](../docs/MATURITY.md#41-how-a-gear-is-promoted), [ADR 0001](../docs/adrs/versioning/0001-project-maturity-levels.md), [ADR 0002](../docs/adrs/versioning/0002-maturity-names.md)).
 2. The Gears Steering Committee reviews it. The level changes when they approve and the pull request is merged.
 3. **From Sandbox to Incubating:** in the same pull request or before it, mark every API that is not ready as Alpha or Beta. After promotion, an API without an Alpha or Beta marker is Stable, so its crate needs `≥ 0.1.0`. A published crate still on `0.0.z` with such an API moves to `0.1.0`, or marks that API Alpha or Beta.
-4. Optionally take the recommended version (`0.0.9 → 0.1.0` for **Incubating**, `0.9.3 → 1.0.0` for **Graduated**). `1.0.0` follows the planned-major steps of chapter 2.3. `0.1.0` is an ordinary version change.
+4. **From Sandbox to Incubating:** squash or reset the migrations before the promotion if you need to. From the first release after it, a shipped migration is never edited, and a Contract change takes three releases with an upgrade floor (chapter 2.11).
+5. Optionally take the recommended version (`0.0.9 → 0.1.0` for **Incubating**, `0.9.3 → 1.0.0` for **Graduated**). `1.0.0` follows the planned-major steps of chapter 2.3. `0.1.0` is an ordinary version change.
 
 **Done automatically:**
 - Promotion does not itself change a version. The `≥ 0.1.0` rule of step 3 applies to the promoted gear's crates, as ADR 0005 requires ([ADR 0005](../docs/adrs/versioning/0005-maturity-version-constraints.md)).
@@ -675,7 +713,7 @@ The full procedure and the obligations of the target level are in [docs/MATURITY
 - A published crate with a Stable API needs `≥ 0.1.0`. In **Incubating** and **Graduated** gears an unmarked API is Stable. Alpha and Beta work in any version.
 - A new Alpha or Beta API carries its marker in code: on the SDK trait method and on the REST route, and for Alpha also on the `impl`, DTOs and handler (chapters 2.5 and 2.6). An API without a marker is Stable, or unlevelled in a Sandbox gear.
 - A fix for an LTS line goes to `main` first.
-- A shipped migration is never edited, renamed or deleted, except in `0.0.z` crates.
+- A shipped migration is never edited, renamed or deleted, except in **Sandbox** gears and `0.0.z` crates.
 - Breaking changes are best grouped into a planned major.
 - No tool ever lowers a bump below what Cargo requires.
 
@@ -723,7 +761,7 @@ Two checks need extra work before the command can run them on a laptop. **REST:*
 | Did I break the Rust API? | `cargo semver-checks check-release --package <crate>` | It compares with the last published version and names the bump it requires. Alpha items are not checked |
 | Did I break the REST API? | `make openapi`, then `git show origin/main:docs/api/api.json > /tmp/api.base.json` and `oasdiff breaking /tmp/api.base.json docs/api/api.json` | No output means no break. Changes to Alpha operations are not reported |
 | Does it build with and without Alpha? | `cargo check --package <crate>` and `RUSTFLAGS='--cfg gears_alpha_api="<gear>"' cargo check --package <crate>` | Both pass. A failure without the `cfg` means an Alpha item is used from unmarked code |
-| Did I add or change a migration? | `git diff --stat origin/main -- '**/migrations/**'` | Any new file means at least a minor, or the next snapshot in `0.0.z` (chapter 2.11). Any change to a shipped file is an error, except in `0.0.z` |
+| Did I add or change a migration? | `git diff --stat origin/main -- '**/migrations/**'` | Any new file means at least a minor, or the next snapshot in `0.0.z` (chapter 2.11). Any change to a shipped file is an error, except in a **Sandbox** gear or a `0.0.z` crate |
 | Did I change a GTS schema? | `cargo run --release -p gts-analyze -- <gear-dir>` lists the GTS types the gear defines (`#[gts_type_schema]`, `struct_to_gts_schema!`, `*.schema.json`). Compare it with your diff | A changed type means at least a patch in `0.y.z` or a minor in `x.y.z` (chapter 2.10). Types Registry checks compatibility in CI |
 
 ### 3.2 On the pull request
@@ -770,7 +808,7 @@ Until an item is done, reviewers apply its rule by hand. Items marked **FUTURE**
 - [ ] Write the `cargo gears` design, in the tool's own repository: the checks listed here, the rule that it may raise a bump or fail a release but never goes below what Cargo requires, where each fact comes from (`cargo metadata`, the release-plz PR, `oasdiff`, rustdoc JSON, `gear.gdl`), and where it runs.
 - [ ] `cargo gears check release`: the one command from section 3.1. It runs all the checks above and prints, per crate, the current, proposed and final version with the Rust, REST, API, DB and GTS reasons.
 - [ ] The bump floor for GTS changes and migrations, and the release-PR step that commits a raised version ([ADR 0013](../docs/adrs/versioning/0013-gts-maturity.md), [ADR 0016](../docs/adrs/versioning/0016-db-migration-versioning.md)).
-- [ ] Migration checks: no migration in a patch, no edit to a shipped migration, a `Schema:` changelog line that matches the classes, and the breaking-change marker on a Contract migration ([ADR 0016](../docs/adrs/versioning/0016-db-migration-versioning.md)).
+- [ ] Migration checks: no migration in a patch, no edit to a shipped migration (Sandbox gears and `0.0.z` crates are exempt, by the level in `gear.gdl`), a `Schema:` changelog line that matches the classes, and the breaking-change marker on a Contract migration ([ADR 0016](../docs/adrs/versioning/0016-db-migration-versioning.md)).
 - [ ] Planned-major warning, and the failure for a break on a maintenance branch ([ADR 0004](../docs/adrs/versioning/0004-crate-versions.md), [ADR 0015](../docs/adrs/versioning/0015-branching-backports.md)).
 - [ ] Read each gear's project level from `gear.gdl`, so an API without a marker counts as Stable in Incubating and Graduated gears and as unlevelled in Sandbox gears ([ADR 0007](../docs/adrs/versioning/0007-api-maturity-levels.md#recommendation-api-levels-start-at-incubating)).
 - [ ] REST per crate: map OpenAPI paths to the gear that owns them, so `oasdiff` results are reported per crate.
