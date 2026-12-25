@@ -82,7 +82,7 @@ Platform vendors assemble gears into products and must decide which gear operati
 | Resource Projection | A presentation of an external resource with a stable contract specifically for the Approval Service. It doesn't contain internal resource fields the Approval Service doesn't need to have access to. It has the following attributes: Resource Projection Type (GTS), resource tenant, resource ID, and version (string, empty by default), display name.
 | Resource Tenant | The tenant that owns the resource. Part of the projection identity. |
 | Subject | Who needs the approval: subject type (GTS), subject tenant, and subject ID. Examples: a user, a service account, a tenant. |
-| Requester | The authenticated identity on whose behalf the client gear made the verification call that opened a request. It can differ from the subject, for example when the subject is a tenant. |
+| Requester | The identity on whose behalf the calling gear made the verification call that opened a request, as named by that gear in the call. It can differ from the subject, for example when the subject is a tenant. |
 | Subject Tenant | The tenant of the subject. Verdict resolution walks the tenant hierarchy from the subject tenant upward. |
 | Scope Tenant | The tenant at which a rule, policy, auto-approval rule, or decision is recorded. Rules, policies, and auto-approval rules apply to that tenant and its descendants; a decision applies to its subject. |
 | Top Tenant | The highest tenant whose governance applies to a subject: the root tenant, or the nearest self-managed tenant at or above the subject tenant. Verdict resolution walks from the subject tenant up to the top tenant. |
@@ -638,17 +638,19 @@ The system **MUST** authorize every operation through the platform PDP, with dis
 |-----------|------------|---------------|----|
 | Register, update, or deregister an opportunity | register | The calling gear's service identity | The opportunity GTS type |
 | Register, update, or deregister a projection | register | The calling gear's service identity | The projection GTS type |
-| Verify and batch-verify | check | The calling gear's service identity | The opportunity GTS type |
-| Open a request through the register option; escalate it (p2) | request | The requester: the identity on whose behalf the gear calls, or the gear's own service identity when it acts for itself | The opportunity GTS type, in the subject tenant |
-| Read or withdraw a request | None beyond identity | The requester and the gear that opened it | That request |
+| Verify and batch-verify | check | The calling gear's service identity | The opportunity GTS type, for the subject the gear names |
+| Open a request through the register option | request | The calling gear's service identity | The opportunity GTS type, for the subject and the requester the gear names, in the subject tenant |
+| Read, withdraw, or escalate (p2) a request | None beyond identity | The requester and the gear that opened it | That request |
 | Record decisions, singly or in bulk; withdraw one's own decision; see the approver inbox | approve | The approver | The opportunity GTS type and projection, in the scope tenant |
 | Record or revoke a decision on behalf of a user (p2) | on-behalf for the gear, approve for the named user | The calling gear's service identity and the named user | The opportunity GTS type and projection, in the scope tenant |
 | Manage rules, policies, and auto-approval rules; revoke decisions; withdraw requests | administer | The administrator | The opportunity GTS type, in the tenants the administrator manages |
 | Browse opportunities, projections, requests, decisions, and governance; preview a verdict; read audit | administer | The administrator | The tenants the administrator manages |
 
+A verification call has one authenticated caller: the calling gear's service identity. The subject and the requester are values the gear names in the call. The system **MUST** pass them to the PDP together with the caller, so that policy decides for which subjects and requesters a gear may ask for verdicts and open requests. The system **MUST** record the requester as named by the gear, together with that gear's identity. People act under their own identity: an approver, an administrator, and a requester who reads, withdraws, or escalates a request.
+
 No permission **MUST** imply another; in particular the check permission **MUST NOT** imply the approve permission. Reports, campaigns, governance versions, and trial mode (p2, p3) **MUST** require the administer permission.
 
-- **Rationale**: Approval governance is meaningful only when its own operations are authorized. Separating check from approve lets every gear ask for verdicts while only designated users decide. Checking the gear, not the end user, for the check permission keeps a gate to one call without granting every user a permission per opportunity; the request permission still decides which users may raise requests.
+- **Rationale**: Approval governance is meaningful only when its own operations are authorized. Separating check from approve lets every gear ask for verdicts while only designated users decide. A platform call carries one identity, so the gear is the caller and names the subject and the requester, as Quota Enforcement does for the subjects it charges. This keeps a gate to one call without granting every user a permission per opportunity, and the PDP, which sees the gear and the named values, still decides for which users a gear may raise requests.
 - **Actors**: `cpt-cf-approval-service-actor-admin`, `cpt-cf-approval-service-actor-approver`, `cpt-cf-approval-service-actor-integrated-gear`
 
 #### Audit Trail
@@ -1091,7 +1093,7 @@ Closed requests, decisions that are no longer `active`, and archived projections
 - [ ] Within one tenant level, layers are checked one by one (runtime, configuration, gear default) and the first layer with a matching rule decides, by its most specific rule; across levels, the strictest action wins.
 - [ ] Deleting a runtime rule restores the configuration or gear default result.
 - [ ] The check permission does not allow deciding; any holder of the approve permission for the opportunity can decide.
-- [ ] Verification is authorized by the calling gear's check permission; opening a request is authorized by the requester's request permission.
+- [ ] Verification and opening a request are authorized for the calling gear's service identity, by its check and request permissions, with the named subject and requester passed to the PDP; a gear cannot open a request for a subject or requester outside its grant.
 - [ ] A policy is satisfied only with the minimum number of distinct counting approvals and every mandatory approver.
 - [ ] Every applicable policy of the subject tenant and its ancestors must be satisfied.
 - [ ] For an owner-only opportunity, approve decisions outside the resource tenant and its ancestors are rejected.
