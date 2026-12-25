@@ -5,8 +5,9 @@
 #   `gears/<gear>/...`, `gears/*/<gear>/...`, or `libs/<gear>/...` — it runs a
 #   scoped Makefile fast path;
 # - both executable gear scopes under `gears/` and library scopes under `libs/`
-#   run `make gear-ci GEAR=<gear>` (fmt + clippy + test, no extra tools)
-#   so the Makefile limits scoped work to that gear and its dependency graph;
+#   run `make gear-ci GEAR=<gear>` (fmt + clippy + test) without the per-feature
+#   clippy pass, so no extra tool is needed, and the Makefile limits scoped work
+#   to that gear and its dependency graph;
 # - if the diff touches multiple supported scopes, workspace files, docs, CI, or any
 #   non-gear path, this workflow intentionally does not run tests and leaves a summary
 #   note that full CI should be run without `GEAR=...`.
@@ -129,7 +130,8 @@ jobs:
               # Scope to every package under the gear's directory: the default
               # GEAR_NAME_REGEXP matches only <gear> and <gear>-sdk, which would
               # skip plugins nested in the gear (e.g. account-management/plugins/*).
-              cmd = f"make GEAR={gear} GEAR_PKG_DIRS={scope_rel} GEAR_NAME_REGEXP='.*' gear-ci"
+              # The clippy-features jobs of ci.yml run the per-feature pass on the same pull request.
+              cmd = f"make GEAR={gear} GEAR_PKG_DIRS={scope_rel} GEAR_NAME_REGEXP='.*' CLIPPY_HACK_SELECT= gear-ci"
 
               return scope_kind, gear, gear_pkg, cmd
 

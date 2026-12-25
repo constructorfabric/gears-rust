@@ -429,7 +429,7 @@ python tools/scripts/ci.py all            # check + toolkit-db SQLite integratio
 python tools/scripts/ci.py check          # fmt, cfs-validate, docker-pins, clippy, test, gts-docs, audit, deny
 python tools/scripts/ci.py fmt            # check formatting
 python tools/scripts/ci.py fmt --fix      # auto-format code
-python tools/scripts/ci.py clippy         # run linter
+python tools/scripts/ci.py clippy         # run linter (one pass, default features)
 python tools/scripts/ci.py clippy --fix   # attempt to fix warnings
 python tools/scripts/ci.py audit          # security audit
 python tools/scripts/ci.py deny           # license & dependency checks
@@ -473,7 +473,7 @@ make build      # whole-project example server release binary
 make run        # default example server
 make fmt        # formatting check (cargo fmt --all --check)
 make dev-fmt    # auto-format (cargo fmt --all)
-make clippy     # linting (clippy --workspace --all-targets --all-features)
+make clippy     # linting: the workspace with all features, then the changed packages feature by feature
 make lint       # compile with -D warnings
 make dylint     # custom architectural lints (cargo gears lint --dylint)
 make deny       # cargo deny check
@@ -481,7 +481,7 @@ make kani       # Kani formal verification (optional, not run in CI)
 make safety     # clippy + kani + lint + dylint
 ```
 
-Common gear-scoped targets accept `GEAR=<name>` for focused local iteration. `make build GEAR=<name>` selects the gear crate plus its SDK crate; `make test GEAR=<name>` also adds the crates that depend on them (3.2). `make run GEAR=<name>` composes `cf-gears-example-server` with the gear feature and the static local development core gears. E2E accepts `GEAR=<name>` (every shared-server suite that includes the gear) or `SUITE=<name>` (5.2): `make e2e-local SUITE=<name>` maps kebab-case suite names to `testing/e2e/suites/<name_with_underscores>` (a suite is often, but not always, a gear).
+Common gear-scoped targets accept `GEAR=<name>` for focused local iteration. `make build GEAR=<name>` selects the gear crate plus its SDK crate; `make test GEAR=<name>` also adds the crates that depend on them (3.2). `make clippy GEAR=<name>` lints the gear's packages with all features and then feature by feature, changed or not. `make run GEAR=<name>` composes `cf-gears-example-server` with the gear feature and the static local development core gears. E2E accepts `GEAR=<name>` (every shared-server suite that includes the gear) or `SUITE=<name>` (5.2): `make e2e-local SUITE=<name>` maps kebab-case suite names to `testing/e2e/suites/<name_with_underscores>` (a suite is often, but not always, a gear).
 
 Gear runtime settings are YAML-driven under `gears:<gear_name>:` with a `config` section and optional gear-owned `database` section. Build-time Cargo features decide which gear code is present in the server binary; runtime YAML decides how those gears are configured.
 
@@ -490,7 +490,10 @@ Gear runtime settings are YAML-driven under `gears:<gear_name>:` with a `config`
 ```
 PR opened / updated
   ├── ci.yml
-  │     ├── clippy        — make clippy, test-container pin check
+  │     ├── clippy        - make clippy without the per-feature pass, test-container pin check
+  │     ├── clippy-features-plan - selects the affected packages and the number of runners
+  │     ├── clippy-features - make clippy-features, a part of the commands on each runner
+  │     ├── clippy-features-report - one list of the failures of all runners
   │     ├── repo-checks   — repo file checks (gear names, release config)
   │     ├── test          — unit tests (Ubuntu; test-suite.yml)
   │     ├── integration   — DB integration lanes and macro UI tests (Ubuntu)
@@ -520,13 +523,16 @@ Additional quality workflows
 Nightly (schedule)
   ├── macos-windows-tests.yml — unit tests on macOS and Windows (auto-creates issue on failure)
   ├── e2e.yml              — full E2E + specialized E2E lanes (auto-creates issue on failure)
-  ├── clippy-nightly.yml, shear-nightly.yml — make clippy-deep, make shear
+  ├── clippy-nightly.yml   - the per-feature Clippy pass on the whole workspace, on 8 runners, with one list of failures
+  ├── shear-nightly.yml    - make shear
   └── codeql.yml           — scheduled code scanning
 
 Other schedules
   ├── pr-governance.yml    — governance / follow-up automation (08:00 and 13:00 UTC)
   └── pr-reviewer-check.yml — reviewer assignment checks (every 10 minutes)
 ```
+
+**Clippy, feature by feature.** A package can build with all features and break with some of them off. So a pull request lints every package that it affects once per feature: the changed packages, those that a changed dependency in the root `Cargo.toml` or in `Cargo.lock` reaches, and all workspace packages that depend on any of these, directly or not. A change of a `clippy.toml` or `.clippy.toml` selects every package below its directory and the packages that depend on them; for the root file, that is every package. A change of `rust-toolchain.toml`, `.cargo/config.toml` or a build-wide setting in the root `Cargo.toml` (for example its lints) selects every package. A change of any other file outside a package's directory, for example one that its build script reads, selects that package only when it depends on the package that holds the file; the nightly run checks every package. The commands are split over one or more runners, and a runner continues after a failure. The job "Clippy features" joins the results into one list in its job summary, with a command to repeat each failure. It is also red when a runner gave no complete result. Cargo stops at the first broken target of a command, so a fixed command can show another error. A manual run of `ci.yml` checks every package of the workspace. `clippy-nightly.yml` runs the same pass on the whole workspace, on 8 runners, and ends with the same list of failures; `make clippy-deep` is its local command. For the local commands see [CONTRIBUTING.md](../../CONTRIBUTING.md#24-run-code-quality-checks).
 
 ### 7.4 CI build cache
 
@@ -560,7 +566,7 @@ The CI `lint` job runs `make dylint` on every PR. Lint settings (for example DE1
 
 | Tool | Purpose | Command | CI job |
 |------|---------|---------|--------|
-| **clippy** | Lint for correctness and performance | `make clippy` | `clippy` |
+| **clippy** | Lint for correctness and performance, with all features and feature by feature (7.3) | `make clippy` | `clippy`, `clippy-features`; nightly `clippy-deep` |
 | **rustfmt** | Formatting enforcement | `make fmt` | `fmt.yml` |
 | **cargo gears lint** | Project-specific architectural lints (layer separation, DTO placement, test file placement) | `make dylint` | `lint` |
 | **cargo-deny** | License compliance, advisories, banned crates | `make deny` | `security` |
