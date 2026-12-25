@@ -16,7 +16,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait, QueryFilter};
 use toolkit_db::secure::{
-    DbTx, ScopeError, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureOnConflict,
+    DBRunner, DbTx, ScopeError, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureOnConflict,
 };
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -45,6 +45,23 @@ fn key(tenant_id: Uuid, user_id: Uuid) -> Condition {
     Condition::all()
         .add(pending_user_deprovisions::Column::TenantId.eq(tenant_id))
         .add(pending_user_deprovisions::Column::UserId.eq(user_id))
+}
+
+/// Whether a deletion of the user is recorded. Under the write row of the
+/// tenant the answer holds until the transaction ends.
+pub(super) async fn deletion_recorded(
+    runner: &impl DBRunner,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> Result<bool, TxError> {
+    let row = pending_user_deprovisions::Entity::find()
+        .filter(key(tenant_id, user_id))
+        .secure()
+        .scope_with(&AccessScope::allow_all())
+        .one(runner)
+        .await
+        .map_err(map_scope_to_tx)?;
+    Ok(row.is_some())
 }
 
 async fn record_tx(tx: &DbTx<'_>, tenant_id: Uuid, user_id: Uuid) -> Result<(), TxError> {
@@ -86,14 +103,9 @@ impl PendingDeprovisionRepo for PendingDeprovisionRepoImpl {
 
     async fn is_recorded(&self, tenant_id: Uuid, user_id: Uuid) -> Result<bool, DomainError> {
         let conn = self.db.conn()?;
-        let row = pending_user_deprovisions::Entity::find()
-            .filter(key(tenant_id, user_id))
-            .secure()
-            .scope_with(&AccessScope::allow_all())
-            .one(&conn)
+        deletion_recorded(&conn, tenant_id, user_id)
             .await
-            .map_err(map_scope_err)?;
-        Ok(row.is_some())
+            .map_err(TxError::into_domain)
     }
 
     async fn clear(&self, tenant_id: Uuid, user_id: Uuid) -> Result<(), DomainError> {

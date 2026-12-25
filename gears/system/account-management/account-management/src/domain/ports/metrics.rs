@@ -200,6 +200,8 @@ pub enum DependencyTarget {
     Gts,
     TypesRegistry,
     MetadataUpsert,
+    /// The grant guard of user groups, which another gear implements.
+    GrantGuard,
 }
 
 impl DependencyTarget {
@@ -211,6 +213,7 @@ impl DependencyTarget {
             Self::Gts => "gts",
             Self::TypesRegistry => "types_registry",
             Self::MetadataUpsert => "metadata_upsert",
+            Self::GrantGuard => "grant_guard",
         }
     }
 }
@@ -234,6 +237,8 @@ pub enum DependencyOp {
     UserCleanupListGroups,
     UserCleanupMemberships,
     UserCleanupRemoveMembership,
+    CheckMemberAddition,
+    HasBlockingAssignments,
 }
 
 impl DependencyOp {
@@ -255,6 +260,8 @@ impl DependencyOp {
             Self::UserCleanupListGroups => "user_cleanup_list_groups",
             Self::UserCleanupMemberships => "user_cleanup_memberships",
             Self::UserCleanupRemoveMembership => "user_cleanup_remove_membership",
+            Self::CheckMemberAddition => "check_member_addition",
+            Self::HasBlockingAssignments => "has_blocking_assignments",
         }
     }
 }
@@ -282,6 +289,15 @@ impl DependencyOutcome {
     pub const BUDGET_EXCEEDED: Self = Self("budget_exceeded");
     pub const REGISTERED_NEW: Self = Self("registered_new");
     pub const RETRIES_EXHAUSTED: Self = Self("retries_exhausted");
+    /// The dependency allowed what it was asked about.
+    pub const ADMITTED: Self = Self("admitted");
+    /// The dependency refused it.
+    pub const REFUSED: Self = Self("refused");
+    /// The dependency answered a question that has no yes or no.
+    pub const ANSWERED: Self = Self("answered");
+    /// The dependency said that it cannot decide.
+    pub const UNAVAILABLE: Self = Self("unavailable");
+    pub const PANICKED: Self = Self("panicked");
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -534,7 +550,8 @@ pub trait ConversionMetricsPort: Send + Sync + 'static {
 }
 
 /// `am.dependency_health` — outbound dependency-call health
-/// (`IdP` / Resource Group / GTS / `AuthZ` / Types Registry / metadata upsert).
+/// (`IdP` / Resource Group / GTS / `AuthZ` / Types Registry / metadata upsert /
+/// grant guard).
 ///
 /// See [`crate::domain::metrics::AM_DEPENDENCY_HEALTH`]. `outcome` is
 /// optional because one call site (`infra/types_registry/checker.rs`)

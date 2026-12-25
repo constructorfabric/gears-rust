@@ -62,7 +62,11 @@ use crate::domain::tenant::hooks::TenantHardDeleteHook;
 use crate::domain::tenant::resource_checker::{AllOwnershipCheckers, ResourceOwnershipChecker};
 use crate::domain::tenant::service::TenantService;
 use crate::domain::tenant_type::TenantTypeChecker;
+use crate::domain::user::point_read::UserPointRead;
 use crate::domain::user::service::UserService;
+use crate::domain::user_group::membership::model::AdmissionLimits;
+use crate::domain::user_group::membership::service::UserGroupMembershipService;
+use crate::domain::user_group::repo::UserGroupRepo;
 use crate::domain::user_group::service::UserGroupService;
 use crate::infra::idp::LazyIdpProvider;
 use crate::infra::metrics::build_default_adapter;
@@ -71,7 +75,7 @@ use crate::infra::storage::integrity::coordinator::IntegrityCoordinator;
 use crate::infra::storage::migrations::Migrator;
 use crate::infra::storage::repo_impl::{
     AmDbProvider, ConversionRepoImpl, GrantModeRepoImpl, MetadataRepoImpl,
-    TenantHierarchyReadAdapter, TenantRepoImpl, UserGroupRepoImpl,
+    TenantHierarchyReadAdapter, TenantRepoImpl, UserGroupMembershipRepoImpl, UserGroupRepoImpl,
 };
 use crate::infra::tenant_lifecycle::TenantLifecycleDispatcher;
 use crate::infra::types_registry::root_type::desired_root_schema;
@@ -148,6 +152,9 @@ pub struct AccountManagementGear {
     /// `/tenants/{id}/user-groups`. Wired during [`Gear::init`]; remains
     /// unset until init runs.
     user_group_service: OnceLock<Arc<UserGroupService>>,
+    /// The domain service for the members of user groups. Wired during
+    /// [`Gear::init`]; remains unset until init runs.
+    user_group_membership_service: OnceLock<Arc<UserGroupMembershipService>>,
     /// The grant authority of user groups. [`Gear::init`] collects the guards
     /// that were published and [`Gear::post_init`] starts it.
     user_group_grants: OnceLock<Arc<PublishedGrantGuard>>,
@@ -185,6 +192,7 @@ impl Default for AccountManagementGear {
             user_service: OnceLock::new(),
             service_account_service: OnceLock::new(),
             user_group_service: OnceLock::new(),
+            user_group_membership_service: OnceLock::new(),
             user_group_grants: OnceLock::new(),
             user_group_outbox: Mutex::new(None),
             metadata_service: OnceLock::new(),
@@ -579,9 +587,8 @@ impl AccountManagementGear {
     }
 }
 
-/// Delete one batch of the stored answers of user-group requests that have
-/// expired. An expired answer no longer counts, so a failure can wait for the
-/// next tick.
+/// Delete the stored answers of user-group requests that have expired. An
+/// expired answer no longer counts, so a failure can wait for the next tick.
 async fn delete_expired_user_group_answers(groups: &UserGroupService) {
     match groups.delete_expired_operations().await {
         Ok(0) => {}
@@ -684,7 +691,8 @@ impl Gear for AccountManagementGear {
         // harness sharing the global meter provider, or an AM re-init
         // after a provider swap. The branch is informational, not an
         // error.
-        if !install_facade_bridge(build_default_adapter()) {
+        let metrics = build_default_adapter();
+        if !install_facade_bridge(Arc::clone(&metrics) as _) {
             info!(
                 target: "am.lifecycle",
                 kind = "metrics_bridge_replaced",
@@ -975,6 +983,7 @@ impl Gear for AccountManagementGear {
         let user_enforcer = enforcer.clone();
         let service_account_enforcer = enforcer.clone();
         let user_group_enforcer = enforcer.clone();
+        let user_group_membership_enforcer = enforcer.clone();
         let metadata_enforcer = enforcer.clone();
         let conversion_enforcer = enforcer.clone();
         // Snapshot `cfg.listing.max_top` before `cfg` moves into
@@ -1130,25 +1139,46 @@ impl Gear for AccountManagementGear {
         // The gears of this process published their grant guards before this
         // `init`. Their clients are looked up in `post_init`, once every gear
         // has bound them.
-        let user_group_grants = Arc::new(PublishedGrantGuard::new(
-            user_groups_cfg.grants.mode,
-            std::time::Duration::from_millis(user_groups_cfg.grants.guard_timeout_ms),
-            ctx.admitted_plugin_instances::<UserGroupGrantGuardSpecV1>(),
-        ));
+        let user_group_grants = Arc::new(
+            PublishedGrantGuard::new(
+                user_groups_cfg.grants.mode,
+                std::time::Duration::from_millis(user_groups_cfg.grants.guard_timeout_ms),
+                ctx.admitted_plugin_instances::<UserGroupGrantGuardSpecV1>(),
+            )
+            .with_metrics(metrics),
+        );
 
         // Audit events of user groups leave the database through this
         // pipeline. If `init` fails below, dropping the handle stops it.
         let user_group_outbox = crate::infra::user_group::outbox::start(db.db())
             .await
             .map_err(|e| anyhow::anyhow!("user group outbox failed to start: {e}"))?;
+        let user_group_repo: Arc<dyn UserGroupRepo> = Arc::new(UserGroupRepoImpl::new(
+            Arc::clone(&db),
+            Arc::clone(user_group_outbox.outbox()),
+        ));
         let user_group_service = Arc::new(UserGroupService::new(
             Arc::clone(&repo) as Arc<dyn TenantRepo>,
-            Arc::new(UserGroupRepoImpl::new(
-                Arc::clone(&db),
-                Arc::clone(user_group_outbox.outbox()),
-            )),
+            Arc::clone(&user_group_repo),
             user_group_enforcer,
             listing_max_top,
+            user_groups_cfg.enabled,
+        ));
+        let user_group_membership_service = Arc::new(UserGroupMembershipService::new(
+            Arc::clone(&repo) as Arc<dyn TenantRepo>,
+            user_group_repo,
+            Arc::new(UserGroupMembershipRepoImpl::new(
+                Arc::clone(&db),
+                Arc::clone(user_group_outbox.outbox()),
+                AdmissionLimits::new(user_groups_cfg.max_groups_per_user),
+            )),
+            UserPointRead::new(
+                Arc::clone(&repo) as Arc<dyn TenantRepo>,
+                Arc::clone(&idp),
+                Arc::clone(&request_registry),
+            ),
+            Arc::clone(&user_group_grants) as _,
+            user_group_membership_enforcer,
             user_groups_cfg.enabled,
         ));
 
@@ -1172,7 +1202,7 @@ impl Gear for AccountManagementGear {
             .with_listing_max_top(listing_max_top),
         );
 
-        // Atomic publish of all six `OnceLock` handles together,
+        // Atomic publish of all seven `OnceLock` handles together,
         // ordered so a half-published state is unobservable:
         //
         // 1. Acquire the pre-init hook buffer lock and drain it into
@@ -1183,9 +1213,10 @@ impl Gear for AccountManagementGear {
         //    == Some(_)` and forwards directly).
         // 2. Publish primary `self.service` first so any caller that
         //    observes one of the secondary handles (conversion / user /
-        //    service-account / user-group / metadata) and then probes the primary sees a
-        //    published state (or the same `init` failure path on a re-entry).
-        // 3. Publish the five secondary handles after the primary.
+        //    service-account / user-group / user-group members / metadata) and then
+        //    probes the primary sees a published state (or the same `init` failure
+        //    path on a re-entry).
+        // 3. Publish the six secondary handles after the primary.
         //    Failure to set any of them (init re-entered) returns
         //    `Err` with no rollback of the already-set primary; the
         //    second `init` is supposed to fail closed anyway per the
@@ -1230,6 +1261,14 @@ impl Gear for AccountManagementGear {
             .map_err(|_| {
                 anyhow::anyhow!(
                     "{} gear already initialized (user-group service)",
+                    Self::MODULE_NAME
+                )
+            })?;
+        self.user_group_membership_service
+            .set(user_group_membership_service)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "{} gear already initialized (user-group membership service)",
                     Self::MODULE_NAME
                 )
             })?;

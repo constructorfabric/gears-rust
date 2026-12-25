@@ -356,8 +356,14 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `PermissionDenied` / `NotFound` -- as on
     ///   [`Self::create_user`].
     /// * `InvalidArgument` -- tenant inactive.
-    /// * `ServiceUnavailable` / `Unimplemented` -- as on
-    ///   [`Self::create_user`].
+    /// * `Aborted` (HTTP 409, `SERIALIZATION_CONFLICT`) -- other changes in
+    ///   the tenant kept the database busy, so the start of the deletion could
+    ///   not be recorded. The `IdP` was not asked to delete the user, and the
+    ///   request can be repeated.
+    /// * `ServiceUnavailable` (HTTP 503) -- as on [`Self::create_user`], or too
+    ///   many changes in the tenant are waiting. In the second case the `IdP`
+    ///   was not asked to delete the user either. The request can be repeated.
+    /// * `Unimplemented` -- as on [`Self::create_user`].
     async fn delete_user(
         &self,
         ctx: &SecurityContext,

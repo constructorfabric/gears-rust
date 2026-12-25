@@ -52,6 +52,8 @@ pub mod domain;
 pub mod gear;
 pub(crate) mod gts;
 pub mod infra;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) mod tr_plugin;
 
 pub use domain::error::DomainError;

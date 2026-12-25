@@ -41,9 +41,9 @@ lookups.
 
 Implements PRD §5.6 under `principle-delegation-to-rg` and
 `adr-resource-group-tenant-hierarchy-source`. Consumers use `ResourceGroupClient`
-for groups and memberships and check user existence through
-`GET /tenants/{tenant_id}/users?user_id=<id>`
-(`feature-idp-user-operations-contract`). AM publishes its declarations
+for groups and memberships and check that a user exists with AM's read of one
+user, `AccountManagementClient::get_user`
+(`feature-idp-user-operations-contract`). The user list is no proof of absence. AM publishes its declarations
 under `fr-user-group-rg-type` and triggers cleanup to remove the tenant's
 user-group subtree.
 
@@ -56,7 +56,7 @@ user-group subtree.
 | Actor | Role in Feature |
 |-------|-----------------|
 | `cpt-cf-account-management-actor-platform-admin` | Operator of startup publication (admits AM’s RG type declarations before application initialization) and of tenant hard-deletion (triggers the cascade cleanup through `tenant-hierarchy-management`); never invokes user-group operations directly — those go through `ResourceGroupClient`. |
-| `cpt-cf-account-management-actor-tenant-admin` | Consumer of the delegated user-group surface; calls `ResourceGroupClient` directly for group CRUD, membership, and nested-group operations within their authorized tenant scope; combines that surface with AM's `GET /tenants/{tenant_id}/users` for user-existence checks. |
+| `cpt-cf-account-management-actor-tenant-admin` | Consumer of the delegated user-group surface; calls `ResourceGroupClient` directly for group CRUD, membership, and nested-group operations within their authorized tenant scope; combines that surface with AM's `AccountManagementClient::get_user` for user-existence checks. |
 
 ### 1.4 References
 
@@ -65,7 +65,7 @@ user-group subtree.
 - **DECOMPOSITION**: [DECOMPOSITION.md](../DECOMPOSITION.md) §2.6 User Groups (via Resource Group delegation).
 - **Dependencies**:
   - `cpt-cf-account-management-feature-tenant-hierarchy-management` — invokes this feature's cascade-cleanup trigger inside its hard-delete flow before the `tenants` row is removed.
-  - `cpt-cf-account-management-feature-idp-user-operations-contract` — provides the `GET /tenants/{tenant_id}/users` surface consumers combine with `ResourceGroupClient` membership operations to verify user existence.
+  - `cpt-cf-account-management-feature-idp-user-operations-contract` — provides the read of one user (`AccountManagementClient::get_user`) that consumers combine with `ResourceGroupClient` membership operations to verify user existence.
 
 ## 2. Actor Flows (CDSL)
 
@@ -218,7 +218,7 @@ The system **MUST NOT** expose any AM-side REST endpoint for user-group CRUD, me
 
 - [ ] `p1` - **ID**: `cpt-cf-account-management-dod-user-groups-membership-user-existence-pattern`
 
-Membership-write callers **MUST** combine AM's `GET /tenants/{tenant_id}/users` (owned by `feature-idp-user-operations-contract`, with `?user_id=<id>` for point checks) with `ResourceGroupClient` membership operations: caller verifies user existence via AM's user-list surface first, then invokes `ResourceGroupClient` to add the user to a group. AM **MUST NOT** introduce any composite or convenience endpoint that wraps these two steps — the delegation principle requires consumers to call both surfaces directly so the authoritative user-existence signal and the authoritative membership write stay with their respective owners. RG validates the member's type against the bound membership schema, which admits the AM user type family. User existence remains the caller’s separate AM check.
+Membership-write callers **MUST** combine AM's `AccountManagementClient::get_user` (owned by `feature-idp-user-operations-contract`) with `ResourceGroupClient` membership operations: caller verifies that the user exists with this read of one user first, then invokes `ResourceGroupClient` to add the user to a group. AM **MUST NOT** introduce any composite or convenience endpoint that wraps these two steps — the delegation principle requires consumers to call both surfaces directly so the authoritative user-existence signal and the authoritative membership write stay with their respective owners. RG validates the member's type against the bound membership schema, which admits the AM user type family. User existence remains the caller’s separate AM check.
 
 **Implements**:
 
@@ -226,7 +226,7 @@ Membership-write callers **MUST** combine AM's `GET /tenants/{tenant_id}/users` 
 
 **Touches**:
 
-- Sibling integration: `feature-idp-user-operations-contract` (`GET /tenants/{tenant_id}/users` surface); `ResourceGroupClient` (membership operations)
+- Sibling integration: `feature-idp-user-operations-contract` (`AccountManagementClient::get_user`); `ResourceGroupClient` (membership operations)
 
 ## 6. Acceptance Criteria
 
@@ -235,7 +235,7 @@ Membership-write callers **MUST** combine AM's `GET /tenants/{tenant_id}/users` 
 - [ ] If publication is rejected, cancelled or cannot complete within its startup budget, application `init` does not run; diagnostics identify the publisher, affected identifiers and underlying cause. No RG type-management API or RG-local type table is used. Fingerprints `dod-user-groups-rg-type-schema-idempotent-registration`.
 - [ ] During tenant hard-deletion invoked by the retention job in `feature-tenant-hierarchy-management`, AM calls `ResourceGroupTenantCleanup` to delete the tenant's user-group subtree before the `tenants` row is removed; if the RG cleanup call fails transport-level, the hard-delete flow aborts with `code=service_unavailable` via the `feature-errors-observability` envelope and the `tenants` row is NOT removed. On the next retry, the hard-delete flow re-attempts cleanup. Fingerprints `dod-user-groups-cascade-cleanup-trigger`.
 - [ ] The AM OpenAPI spec contains NO `/user-groups` family of endpoints and NO `/memberships` family — user-group CRUD, membership add/remove, and nested-group operations are not part of AM's REST surface. The AM gear contains no `user_group_*` or `user_group_membership_*` tables, no adapter tables, and no in-memory group-hierarchy cache; RG is the single storage owner. Fingerprints `dod-user-groups-delegation-boundary`.
-- [ ] A membership-write consumer checks `GET /tenants/{tenant_id}/users?user_id=<id>` before adding the AM user via `ResourceGroupClient`. RG validates the member's type against the bound membership schema. Fingerprints `dod-user-groups-membership-user-existence-pattern`, `dod-user-groups-delegation-boundary`.
+- [ ] A membership-write consumer reads the user with `AccountManagementClient::get_user` before adding the AM user via `ResourceGroupClient`. RG validates the member's type against the bound membership schema. Fingerprints `dod-user-groups-membership-user-existence-pattern`, `dod-user-groups-delegation-boundary`.
 - [ ] Resource Group forest invariants reject nested user-group cycles at the `ResourceGroupClient` boundary, including cycles between groups of the same AM user-group type. Fingerprints `dod-user-groups-delegation-boundary`.
 
 ## 7. Deliberate Omissions
@@ -244,7 +244,7 @@ Membership-write callers **MUST** combine AM's `GET /tenants/{tenant_id}/users` 
 - **The Resource Group engine itself (generic RG CRUD, cascade engine, forest invariants, cycle detection, tenant-scoped isolation enforcement)** — *Owned by the Resource Group gear.* AM only delegates to it via `ResourceGroupClient`.
 - **Type storage, revisions and admission** — *Owned by Types Registry.* AM supplies its declarations through the shared startup publisher; RG reads their definitions for write validation.
 - **REST endpoints for group create / update / delete, membership add / remove, nested-group traversal** — *Not part of the AM OpenAPI surface* (DECOMPOSITION §2.6 API: _none_). Consumers call `ResourceGroupClient` directly per `principle-delegation-to-rg`.
-- **User identity operations (provisioning, deprovisioning, existence checks)** — *Owned by `cpt-cf-account-management-feature-idp-user-operations-contract`* (DECOMPOSITION §2.5). This feature consumes that feature's `GET /tenants/{tenant_id}/users` surface for documented user-existence combination patterns but does not reimplement it.
+- **User identity operations (provisioning, deprovisioning, existence checks)** — *Owned by `cpt-cf-account-management-feature-idp-user-operations-contract`* (DECOMPOSITION §2.5). This feature consumes that feature's read of one user for documented user-existence combination patterns but does not reimplement it.
 - **Tenant lifecycle, tenant hierarchy, and tenant-closure ownership** — *Owned by `cpt-cf-account-management-feature-tenant-hierarchy-management`* (DECOMPOSITION §2.2). This feature is invoked from that feature's hard-delete flow but does not participate in tenant CRUD or closure maintenance itself.
 - **AuthZ policy evaluation for user-group and membership operations** — *Inherited from `PolicyEnforcer` at the RG REST layer* (DESIGN §4.2; RG-side concern). AM makes no authorization decisions at the user-group boundary.
 - **Cross-cutting error taxonomy, RFC 9457 envelope, audit pipeline, metric catalog** — *Owned by `cpt-cf-account-management-feature-errors-observability`* (DECOMPOSITION §2.8). Runtime cleanup errors defer envelope formatting, HTTP status mapping, audit emission, and metric sample naming to that feature. Startup publication failures use the shared publisher’s diagnostics and preserve the registry cause.

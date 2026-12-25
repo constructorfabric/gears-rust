@@ -620,7 +620,12 @@ fn metadata_version_mismatch_maps_to_aborted_409_with_reason() {
 
 #[test]
 fn user_group_conflict_maps_to_aborted_409_with_its_reason() {
-    for reason in ["GROUP_DELETING", "GROUP_NAME_TAKEN"] {
+    for reason in [
+        "GROUP_DELETING",
+        "GROUP_NAME_TAKEN",
+        "GROUP_CHANGED",
+        "USER_DELETION_PENDING",
+    ] {
         let canonical = round_trip(DomainError::UserGroupConflict {
             reason,
             detail: "refused".to_owned(),
@@ -1005,6 +1010,21 @@ fn service_account_quota_exceeded_maps_to_429_with_service_accounts_subject() {
         ctx.violations[0].description,
         crate::domain::service_account::SA_QUOTA_MESSAGE
     );
+}
+
+#[test]
+fn a_user_in_too_many_groups_maps_to_429_with_its_own_subject() {
+    let canonical = round_trip(DomainError::UserGroupMembershipQuotaExceeded { max: 200 });
+    assert_eq!(canonical.status_code(), 429);
+    assert_eq!(canonical.resource_type(), Some(USER_GROUP_RESOURCE_TYPE));
+    let CanonicalError::ResourceExhausted { ctx, .. } = canonical else {
+        panic!("expected ResourceExhausted variant");
+    };
+    let [violation] = ctx.violations.as_slice() else {
+        panic!("expected one violation, got {:?}", ctx.violations);
+    };
+    assert_eq!(violation.subject, "user_group_memberships");
+    assert!(violation.description.contains("200"), "{violation:?}");
 }
 
 // ---------------------------------------------------------------------------

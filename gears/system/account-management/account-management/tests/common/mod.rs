@@ -40,9 +40,14 @@
     clippy::duration_suboptimal_units,
     clippy::double_must_use,
     clippy::module_name_repetitions,
+    unused_macros,
 )]
 
+#[path = "../../src/test_support/event_lines.rs"]
+pub mod event_lines;
 pub mod grant_authority;
+#[macro_use]
+pub mod membership;
 
 use std::sync::Arc;
 use toolkit_gts::gts_id;
@@ -1779,7 +1784,7 @@ pub mod groups {
         }
     }
 
-    /// Store a link past every check. No operation of AM adds members yet.
+    /// Store a link past every check.
     pub async fn insert_membership(
         provider: &AmDbProvider,
         tenant_id: Uuid,
@@ -2270,6 +2275,18 @@ pub mod pg {
         pub outbox: Arc<toolkit_db::outbox::Outbox>,
         pub ddl_conn: sea_orm::DatabaseConnection,
         _container: testcontainers::ContainerAsync<Postgres>,
+    }
+
+    impl PgHarness {
+        /// The same handles in the type that both databases share.
+        #[must_use]
+        pub fn harness(&self) -> super::Harness {
+            super::Harness {
+                repo: Arc::clone(&self.repo),
+                provider: Arc::clone(&self.provider),
+                outbox: Arc::clone(&self.outbox),
+            }
+        }
     }
 
     /// Spin up a fresh Postgres container, run the AM migrations

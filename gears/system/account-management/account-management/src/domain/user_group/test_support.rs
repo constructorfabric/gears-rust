@@ -1,26 +1,127 @@
-//! In-memory [`UserGroupRepo`] for the service tests.
+//! Fakes for the tests of the services: a policy and an in-memory
+//! [`UserGroupRepo`].
 //!
-//! It records every call and applies the rules the service relies on: the
-//! scope, the version, and nothing else. Unique names, replay and the tenant
-//! write transaction are covered by the tests of the real adapter.
+//! The repository records every call and applies the rules the service relies
+//! on: the scope, the version, and nothing else. Unique names, replay and the
+//! tenant write transaction are covered by the tests of the real adapter.
 
 #![allow(clippy::expect_used, clippy::missing_panics_doc)]
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use authz_resolver_sdk::constraints::{Constraint, EqPredicate, InPredicate, Predicate};
+use authz_resolver_sdk::models::{
+    Capability, EvaluationRequest, EvaluationResponse, EvaluationResponseContext,
+};
+use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
 use time::OffsetDateTime;
+use toolkit::api::canonical_prelude::CanonicalError;
+use toolkit_gts::gts_id;
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page, PageInfo};
-use toolkit_security::{AccessScope, ScopeFilter, pep_properties};
+use toolkit_security::{AccessScope, PlatformSecurityContext, ScopeFilter, pep_properties};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
+use crate::domain::tenant::model::{TenantModel, TenantStatus};
+use crate::domain::tenant::test_support::FakeTenantRepo;
 use crate::domain::user_group::model::{
     NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState,
 };
 use crate::domain::user_group::replay::{RequestIdentity, StoredAnswer, Written};
 use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
+
+/// Grants the listed actions with the same constraints and records what it is
+/// asked.
+#[domain_model]
+pub struct Policy {
+    actions: Vec<&'static str>,
+    pub constraints: Mutex<Vec<Constraint>>,
+    pub asked: Mutex<Vec<EvaluationRequest>>,
+}
+
+impl Policy {
+    /// Grants `actions` in these tenants.
+    pub fn granting(actions: &[&'static str], tenants: &[Uuid]) -> Arc<Self> {
+        Arc::new(Self {
+            actions: actions.to_vec(),
+            constraints: Mutex::new(vec![all_of(vec![owner_in(tenants)])]),
+            asked: Mutex::default(),
+        })
+    }
+
+    pub fn enforcer(self: &Arc<Self>) -> PolicyEnforcer {
+        PolicyEnforcer::new(Arc::clone(self) as Arc<dyn AuthZResolverApi>)
+            .with_capabilities(vec![Capability::TenantHierarchy])
+    }
+}
+
+#[async_trait]
+impl AuthZResolverApi for Policy {
+    async fn evaluate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        request: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        let decision = self.actions.contains(&request.action.name.as_str());
+        self.asked.lock().expect("lock").push(request);
+        Ok(EvaluationResponse {
+            decision,
+            context: EvaluationResponseContext {
+                constraints: if decision {
+                    self.constraints.lock().expect("lock").clone()
+                } else {
+                    Vec::new()
+                },
+                deny_reason: None,
+            },
+        })
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
+pub fn all_of(predicates: Vec<Predicate>) -> Constraint {
+    Constraint { predicates }
+}
+
+pub fn owner_in(tenants: &[Uuid]) -> Predicate {
+    Predicate::In(InPredicate::new(
+        pep_properties::OWNER_TENANT_ID,
+        tenants.iter().copied(),
+    ))
+}
+
+pub fn group_is(group_id: Uuid) -> Predicate {
+    Predicate::Eq(EqPredicate::new(pep_properties::RESOURCE_ID, group_id))
+}
+
+/// The type of every seeded tenant.
+pub const TENANT_TYPE: &str = gts_id!("cf.core.am.tenant_type.v1~cf.core.am.customer.v1~");
+
+pub fn seed_tenant(tenants: &FakeTenantRepo, id: Uuid, status: TenantStatus) {
+    tenants.insert_tenant_raw(TenantModel {
+        id,
+        parent_id: None,
+        name: "tenant".to_owned(),
+        status,
+        self_managed: false,
+        tenant_type_uuid: gts::GtsId::try_new(TENANT_TYPE)
+            .expect("a type id")
+            .to_uuid(),
+        depth: 0,
+        created_at: OffsetDateTime::UNIX_EPOCH,
+        updated_at: OffsetDateTime::UNIX_EPOCH,
+        deleted_at: None,
+    });
+}
 
 /// One call of the service to the repository.
 #[domain_model]
@@ -31,6 +132,7 @@ pub enum RepoCall {
     Find,
     List(ODataQuery),
     Update(Uuid, i64, UserGroupPatch, ChangeRecord),
+    DeleteExpired(u64),
 }
 
 #[domain_model]
@@ -40,6 +142,8 @@ pub struct FakeUserGroupRepo {
     calls: Mutex<Vec<RepoCall>>,
     /// The stored answer to every request with a key.
     pub answer: Mutex<Option<StoredAnswer>>,
+    /// How many expired answers there are.
+    pub expired: Mutex<u64>,
 }
 
 impl FakeUserGroupRepo {
@@ -192,7 +296,11 @@ impl UserGroupRepo for FakeUserGroupRepo {
         Ok(Written::Fresh(group.clone()))
     }
 
-    async fn delete_expired_operations(&self) -> Result<u64, DomainError> {
-        Ok(0)
+    async fn delete_expired_operations(&self, limit: u64) -> Result<u64, DomainError> {
+        self.record(RepoCall::DeleteExpired(limit));
+        let mut expired = self.expired.lock().expect("lock");
+        let deleted = limit.min(*expired);
+        *expired -= deleted;
+        Ok(deleted)
     }
 }

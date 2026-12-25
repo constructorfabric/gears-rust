@@ -24,6 +24,10 @@ use crate::domain::error::DomainError;
 pub const CREATE: &str = "user_group_create";
 /// Operation: rename a user group.
 pub const UPDATE: &str = "user_group_update";
+/// Operation: add a user to a user group.
+pub const ADD_MEMBER: &str = "member_added";
+/// Operation: remove a user from a user group.
+pub const REMOVE_MEMBER: &str = "member_removed";
 
 /// Outcome: the change was committed.
 const OK: &str = "ok";
@@ -104,6 +108,15 @@ impl GroupAuditEvent {
         }
     }
 
+    /// The same request, about the membership of this user.
+    #[must_use]
+    pub fn with_user(self, user_id: Uuid) -> Self {
+        Self {
+            user_id: Some(user_id),
+            ..self
+        }
+    }
+
     /// The same request, not carried out because of `err`. The text of the
     /// error stays out of the event, because it can contain input.
     #[must_use]
@@ -126,6 +139,15 @@ impl GroupAuditEvent {
                 return self.denied(reason.clone());
             }
             DomainError::UserGroupsDisabled => (DENIED, precondition::USER_GROUPS_DISABLED_TYPE),
+            DomainError::UserNotFound { .. } => (DENIED, "USER_NOT_FOUND"),
+            DomainError::UserGroupMembershipQuotaExceeded { .. } => {
+                (DENIED, "MEMBERSHIP_QUOTA_EXCEEDED")
+            }
+            // The registry did not accept the credential of the caller.
+            DomainError::RegistryRefusedCaller(_) => (DENIED, "REGISTRY_REFUSED_CALLER"),
+            DomainError::IdpUnavailable { .. } => (FAILED, "IDP_UNAVAILABLE"),
+            // The identity provider cannot read a single user.
+            DomainError::UnsupportedOperation { .. } => (FAILED, "UNSUPPORTED_OPERATION"),
             DomainError::Aborted { .. } => (FAILED, reason::aborted::SERIALIZATION_CONFLICT),
             DomainError::ServiceUnavailable { .. } => (FAILED, "SERVICE_UNAVAILABLE"),
             // Besides an internal error these are the errors that no operation
@@ -142,7 +164,6 @@ impl GroupAuditEvent {
             | DomainError::IdpFieldNotWritable { .. }
             | DomainError::ServiceAccountInvalidInput { .. }
             | DomainError::ServiceAccountAmbiguous { .. }
-            | DomainError::UserNotFound { .. }
             | DomainError::ServiceAccountNotFound { .. }
             | DomainError::ConversionRequestNotFound { .. }
             | DomainError::MetadataEntryNotFound { .. }
@@ -158,9 +179,6 @@ impl GroupAuditEvent {
             | DomainError::AlreadyResolved
             | DomainError::Conflict { .. }
             | DomainError::FeatureDisabled { .. }
-            | DomainError::RegistryRefusedCaller(_)
-            | DomainError::IdpUnavailable { .. }
-            | DomainError::UnsupportedOperation { .. }
             | DomainError::IntegrityCheckInProgress
             | DomainError::IntegrityCheckLeaseLost
             | DomainError::ServiceAccountQuotaExceeded { .. }

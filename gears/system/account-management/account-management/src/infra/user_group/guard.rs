@@ -18,7 +18,7 @@
 //! Every call to the guard is contained: it has a time limit, and an error, a
 //! timeout and a panic are the same to the caller. The reason is in the log: as
 //! an error for a panic, which is a defect of the guard, and as a warning for
-//! the others.
+//! the others. Every question is counted with its outcome.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -29,6 +29,7 @@ use account_management_sdk::{
 };
 use async_trait::async_trait;
 use serde_json::Value;
+use thiserror::Error;
 use toolkit::ClientHub;
 use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
@@ -38,9 +39,14 @@ use types_registry_sdk::GtsInstanceId;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
+use crate::domain::ports::metrics::{
+    DependencyMetricsPort, DependencyOp, DependencyOutcome, DependencyTarget, NoopMetrics,
+};
 use crate::domain::user_group::grants::{
     AssignmentCheck, GrantAuthority, GrantMode, GrantModeRepo, settle_mode,
 };
+
+const NO_ANSWER: &str = "grant guard gave no answer";
 
 /// The grant authority of this process. See the module docs.
 pub struct PublishedGrantGuard {
@@ -49,6 +55,7 @@ pub struct PublishedGrantGuard {
     /// Every published guard with its document. Only one can be used, but a
     /// second one must be noticed.
     published: Vec<(GtsInstanceId, Value)>,
+    metrics: Arc<dyn DependencyMetricsPort>,
     /// Set once by [`Self::start`].
     accepted: OnceLock<Accepted>,
 }
@@ -74,8 +81,16 @@ impl PublishedGrantGuard {
             mode,
             call_timeout,
             published,
+            metrics: Arc::new(NoopMetrics),
             accepted: OnceLock::new(),
         }
+    }
+
+    /// Count the questions to the guard here.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<dyn DependencyMetricsPort>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Find the guard in `hub`, check it, and compare the configured mode with
@@ -141,6 +156,7 @@ impl PublishedGrantGuard {
             policy: declared_policy(document),
             client,
             call_timeout: self.call_timeout,
+            metrics: Arc::clone(&self.metrics),
         })
     }
 
@@ -193,12 +209,31 @@ struct BoundGuard {
     policy: Result<AssignmentPolicy, String>,
     client: Arc<dyn UserGroupGrantGuard>,
     call_timeout: Duration,
+    metrics: Arc<dyn DependencyMetricsPort>,
 }
 
-/// What a guard said in time.
-enum Answer<T> {
-    Given(T),
+/// Why a question has no answer that can be used.
+#[derive(Debug, Error)]
+enum Failure {
+    #[error("refused ({reason}): {detail}")]
     Refused { reason: String, detail: String },
+    #[error("{0}")]
+    Undecided(UserGroupGrantGuardError),
+    #[error("no answer within {0:?}; cancelled")]
+    TimedOut(Duration),
+    #[error("panicked")]
+    Panicked,
+}
+
+impl Failure {
+    fn outcome(&self) -> DependencyOutcome {
+        match self {
+            Self::Refused { .. } => DependencyOutcome::REFUSED,
+            Self::Undecided(_) => DependencyOutcome::UNAVAILABLE,
+            Self::TimedOut(_) => DependencyOutcome::TIMEOUT,
+            Self::Panicked => DependencyOutcome::PANICKED,
+        }
+    }
 }
 
 impl BoundGuard {
@@ -233,9 +268,10 @@ impl BoundGuard {
             ..
         } = *addition;
         let call = async { self.client.check_member_addition(ctx, addition).await };
-        match self.ask(tenant_id, group_id, call).await? {
-            Answer::Given(()) => Ok(()),
-            Answer::Refused { reason, detail } => {
+        let question = DependencyOp::CheckMemberAddition;
+        match self.ask(question, DependencyOutcome::ADMITTED, call).await {
+            Ok(()) => Ok(()),
+            Err(Failure::Refused { reason, detail }) => {
                 tracing::warn!(
                     guard = %self.id,
                     %tenant_id,
@@ -246,57 +282,45 @@ impl BoundGuard {
                 );
                 Err(DomainError::UserGroupGrantRefused { reason, detail })
             }
+            Err(failure) => Err(self.no_answer(tenant_id, group_id, &failure)),
         }
     }
 
-    /// Run one call to the guard. `call` must not touch the guard before it is
-    /// polled, so that a panic is caught wherever it happens.
+    /// Run one call to the guard and count it. `given` is the outcome of an
+    /// answer. `call` must not touch the guard before it is polled, so that a
+    /// panic is caught wherever it happens.
     async fn ask<T>(
         &self,
-        tenant_id: Uuid,
-        group_id: Uuid,
+        question: DependencyOp,
+        given: DependencyOutcome,
         call: impl Future<Output = Result<T, UserGroupGrantGuardError>>,
-    ) -> Result<Answer<T>, DomainError> {
-        let failure = match call_contained(self.call_timeout, call).await {
-            Ok(Ok(answer)) => return Ok(Answer::Given(answer)),
+    ) -> Result<T, Failure> {
+        let answer = match call_contained(self.call_timeout, call).await {
+            Ok(Ok(answer)) => Ok(answer),
             Ok(Err(UserGroupGrantGuardError::Refused { reason, detail })) => {
-                return Ok(Answer::Refused { reason, detail });
+                Err(Failure::Refused { reason, detail })
             }
             // The error is non-exhaustive: a kind that this build does not know
             // is no answer either.
-            Ok(Err(other)) => other.to_string(),
-            Err(ContainedFailure::Elapsed) => {
-                format!("no answer within {:?}; cancelled", self.call_timeout)
-            }
-            Err(ContainedFailure::Panicked) => {
-                tracing::error!(
-                    guard = %self.id,
-                    %tenant_id,
-                    %group_id,
-                    failure = "panicked",
-                    "grant guard gave no answer"
-                );
-                return Err(undecided());
-            }
+            Ok(Err(other)) => Err(Failure::Undecided(other)),
+            Err(ContainedFailure::Elapsed) => Err(Failure::TimedOut(self.call_timeout)),
+            Err(ContainedFailure::Panicked) => Err(Failure::Panicked),
         };
-        Err(self.no_answer(tenant_id, group_id, &failure))
+        let outcome = answer.as_ref().map_or_else(Failure::outcome, |_| given);
+        self.metrics
+            .dependency_health(question, DependencyTarget::GrantGuard, Some(outcome));
+        answer
     }
 
-    fn no_answer(&self, tenant_id: Uuid, group_id: Uuid, failure: &str) -> DomainError {
-        tracing::warn!(
-            guard = %self.id,
-            %tenant_id,
-            %group_id,
-            failure,
-            "grant guard gave no answer"
-        );
-        undecided()
+    /// The client learns only that there is no answer. The log has the reason.
+    fn no_answer(&self, tenant_id: Uuid, group_id: Uuid, failure: &Failure) -> DomainError {
+        if matches!(failure, Failure::Panicked) {
+            tracing::error!(guard = %self.id, %tenant_id, %group_id, %failure, "{NO_ANSWER}");
+        } else {
+            tracing::warn!(guard = %self.id, %tenant_id, %group_id, %failure, "{NO_ANSWER}");
+        }
+        DomainError::service_unavailable("the grant authority could not decide")
     }
-}
-
-/// The client learns only that there is no answer. The log has the reason.
-fn undecided() -> DomainError {
-    DomainError::service_unavailable("the grant authority could not decide")
 }
 
 #[async_trait]
@@ -307,14 +331,14 @@ impl AssignmentCheck for BoundGuard {
                 .has_blocking_assignments(tenant_id, group_id)
                 .await
         };
-        match self.ask(tenant_id, group_id, call).await? {
-            Answer::Given(assigned) => Ok(assigned),
-            // Nobody is refused here, so this is not an answer to the question.
-            Answer::Refused { reason, detail } => {
-                let failure = format!("refused ({reason}): {detail}");
-                Err(self.no_answer(tenant_id, group_id, &failure))
-            }
-        }
+        // Nobody is refused here, so a refusal is no answer to the question.
+        self.ask(
+            DependencyOp::HasBlockingAssignments,
+            DependencyOutcome::ANSWERED,
+            call,
+        )
+        .await
+        .map_err(|failure| self.no_answer(tenant_id, group_id, &failure))
     }
 }
 

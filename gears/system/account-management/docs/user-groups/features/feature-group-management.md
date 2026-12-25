@@ -164,19 +164,20 @@ The switch comes after authorization and the tenant check, so a caller without t
 
 **Input**: Tenant, the change to apply
 
-**Output**: The result of the change, or a conflict after bounded retries
+**Output**: The result of the change, a conflict after bounded retries, or unavailable after a bounded wait
 
 **Steps**:
-1. [x] - `p1` - Open a transaction on the AM primary database - `inst-tx-open`
-2. [x] - `p1` - DB: UPSERT user_group_write_state (tenant, revision plus one) before any check, so that two writers of one tenant take turns - `inst-tx-lock`
-3. [x] - `p1` - DB: SELECT tenants (tenant) in the same transaction and require it to be active - `inst-tx-tenant`
-4. [x] - `p1` - Run every check and every write of the change on this connection - `inst-tx-change`
-5. [x] - `p1` - **IF** the database reports transient contention - `inst-tx-if-contention`
-   1. [x] - `p1` - Start again from the first step, up to the attempt limit AM already uses - `inst-tx-retry`
+1. [x] - `p1` - Wait without a connection until fewer than two writers of the tenant are inside a transaction in this process. **RETURN** unavailable after ten seconds - `inst-tx-turn`
+2. [x] - `p1` - Open a transaction on the AM primary database - `inst-tx-open`
+3. [x] - `p1` - DB: UPSERT user_group_write_state (tenant, revision plus one) before any check, so that two writers of one tenant take turns - `inst-tx-lock`
+4. [x] - `p1` - DB: SELECT tenants (tenant) in the same transaction and require it to be active - `inst-tx-tenant`
+5. [x] - `p1` - Run every check and every write of the change on this connection - `inst-tx-change`
+6. [x] - `p1` - **IF** the database reports transient contention - `inst-tx-if-contention`
+   1. [x] - `p1` - Start again with a new transaction, up to the attempt limit AM already uses - `inst-tx-retry`
    2. [x] - `p1` - **RETURN** a conflict when the attempts are used up - `inst-tx-exhausted`
-6. [x] - `p1` - Commit and **RETURN** the result - `inst-tx-commit`
+7. [x] - `p1` - Commit and **RETURN** the result - `inst-tx-commit`
 
-No IdP, guard or policy call runs inside this transaction.
+No IdP, guard or policy call runs inside this transaction. The first step keeps a bulk change of one tenant from taking the connections of all others.
 
 ### Name Check
 

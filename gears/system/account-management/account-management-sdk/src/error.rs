@@ -29,7 +29,7 @@
 //! | cross-tenant denied, or the grant authority refused a new group member — inspect `reason` ([`reason::permission`]) | [`AccountManagementError::PermissionDenied`] | 403 |
 //! | `IdP` operation unsupported | [`AccountManagementError::Unimplemented`] | 501 |
 //! | transient outage (infra / `IdP` transport), retry hint | [`AccountManagementError::Unavailable`] | 503 |
-//! | integrity-check single-flight gate held, or the tenant service-account limit reached — inspect `subject` ([`quota`]) | [`AccountManagementError::ResourceExhausted`] | 429 |
+//! | integrity-check single-flight gate held, the tenant service-account limit reached, or a user in too many user groups — inspect `subject` ([`quota`]) | [`AccountManagementError::ResourceExhausted`] | 429 |
 //! | internal error | [`AccountManagementError::Internal`] | 500 |
 //! | anything else (forward-compat) | [`AccountManagementError::Other`] | — |
 //!

@@ -9,9 +9,9 @@
 //! * `created_at` `TIMESTAMPTZ` / `TEXT` NOT NULL DEFAULT now — forensic.
 //!
 //! `Scopable(no_tenant, ...)`: the row is AM's own bookkeeping for an
-//! operation the caller was already authorized for, read and written only
-//! by `UserService::delete_user` under its system scope. It is never
-//! surfaced through the SDK.
+//! operation the caller was already authorized for, written only by
+//! `UserService::delete_user` under its system scope. An addition to a user
+//! group reads it too. It is never surfaced through the SDK.
 
 use sea_orm::entity::prelude::*;
 use time::OffsetDateTime;

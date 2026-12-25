@@ -181,4 +181,5 @@ user_groups:
 
     # How long one call to the guard may take, in milliseconds. A call that
     # takes longer is no permission: the request fails with 503.
+    # Range: [1, 59_999], because a new member must be stored within 60 seconds.
     guard_timeout_ms: 10000

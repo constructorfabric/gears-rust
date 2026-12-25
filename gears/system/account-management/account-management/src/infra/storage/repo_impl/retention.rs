@@ -30,9 +30,6 @@ use crate::infra::storage::entity::{tenants, user_group_operations};
 use super::helpers::{RETENTION_CLAIM_TTL, map_scope_err};
 use super::{AmDbProvider, TenantRepoImpl};
 
-/// The rows that one call of [`delete_expired_operations`] deletes at most.
-const OPERATIONS_BATCH: u64 = 256;
-
 /// Apply the leaf-first ORDER BY chain used by `scan_retention_due`:
 /// `(depth DESC, deleted_at ASC, id ASC)`.
 ///
@@ -408,19 +405,20 @@ pub(super) async fn clear_retention_claim(
     Ok(())
 }
 
-/// Delete up to [`OPERATIONS_BATCH`] rows of `user_group_operations` that
+/// Delete up to `limit` rows of `user_group_operations` that
 /// expired at `now` or before. An unfinished operation has no expiry, so it
 /// is never among them.
 pub(super) async fn delete_expired_operations(
     db: &AmDbProvider,
     now: OffsetDateTime,
+    limit: u64,
 ) -> Result<u64, DomainError> {
     let expired = Query::select()
         .column(user_group_operations::Column::OperationId)
         .from(user_group_operations::Entity)
         .and_where(user_group_operations::Column::ExpiresAt.lte(now))
         .order_by(user_group_operations::Column::ExpiresAt, Order::Asc)
-        .limit(OPERATIONS_BATCH)
+        .limit(limit)
         .to_owned();
     let conn = db.conn()?;
     let deleted = user_group_operations::Entity::delete_many()

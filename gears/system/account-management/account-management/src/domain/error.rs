@@ -260,9 +260,11 @@ pub enum DomainError {
     UserGroupPreconditionRequired { detail: String },
 
     // ---- Aborted / user-group state (HTTP 409) ----
-    /// The stored groups of the tenant refuse the change. `reason` is
-    /// `GROUP_DELETING` or `GROUP_NAME_TAKEN` from
-    /// [`account_management_sdk::reason::aborted`].
+    /// What is stored about the groups of the tenant refuses the request.
+    /// `reason` is one of the tokens for user groups from
+    /// [`account_management_sdk::reason::aborted`]: `GROUP_DELETING`,
+    /// `GROUP_NAME_TAKEN`, `GROUP_CHANGED`, `USER_DELETION_PENDING` or
+    /// `IDEMPOTENCY_KEY_REUSED`.
     #[error("user group conflict ({reason}): {detail}")]
     UserGroupConflict {
         reason: &'static str,
@@ -464,6 +466,13 @@ pub enum DomainError {
     /// never provider diagnostics.
     #[error("service-account quota reached: {detail}")]
     ServiceAccountQuotaExceeded { detail: String },
+
+    /// The user is already in `max` user groups of the tenant and cannot join
+    /// another one. Maps to HTTP 429 with the quota subject
+    /// `user_group_memberships`. The groups that count include those that the
+    /// caller cannot see.
+    #[error("the user is already in {max} user groups")]
+    UserGroupMembershipQuotaExceeded { max: u32 },
 
     // ---- Internal (HTTP 500) ----
     /// The durable platform-root row disagrees with the configured root ID or

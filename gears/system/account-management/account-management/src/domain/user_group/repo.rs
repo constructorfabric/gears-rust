@@ -131,11 +131,11 @@ pub trait UserGroupRepo: Send + Sync {
         record: &ChangeRecord,
     ) -> Result<Written<UserGroupModel>, DomainError>;
 
-    /// Delete stored answers that have expired, at most one batch. Returns
-    /// their number.
+    /// Delete stored answers that have expired, at most `limit` of them.
+    /// Returns their number.
     ///
     /// # Errors
     ///
     /// [`DomainError`] when the store cannot be written.
-    async fn delete_expired_operations(&self) -> Result<u64, DomainError>;
+    async fn delete_expired_operations(&self, limit: u64) -> Result<u64, DomainError>;
 }

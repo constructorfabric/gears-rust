@@ -555,6 +555,10 @@ impl UserService {
     ///   post-deprovision membership cleanup (the call returns `Err`
     ///   so a retry re-enters; `IdP` returns `Ok(())` idempotently,
     ///   cleanup retries).
+    /// * [`DomainError::Aborted`] or [`DomainError::ServiceUnavailable`] --
+    ///   the deletion could not be recorded, because too many changes in the
+    ///   tenant were in progress. The `IdP` was not asked to delete the user.
+    ///   The request can be repeated.
     /// * [`DomainError::IdpUnavailable`] -- transport failure or
     ///   timeout on the `IdP` call.
     /// * [`DomainError::UnsupportedOperation`] -- provider declined

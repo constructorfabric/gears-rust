@@ -579,3 +579,22 @@ fn user_group_limits_out_of_range_are_refused() {
         .expect_err("no guard could answer");
     assert!(err.contains("user_groups.grants.guard_timeout_ms"), "{err}");
 }
+
+/// The guard answers inside the time of an addition, so a longer time limit
+/// could only end in an addition that is out of date.
+#[test]
+fn a_guard_timeout_that_outlasts_an_addition_is_refused() {
+    let timeout =
+        |ms: u64| user_groups(&serde_json::json!({ "grants": { "guard_timeout_ms": ms } }));
+    timeout(59_999).expect("shorter than an addition");
+    for refused in [60_000, u64::MAX] {
+        let err = timeout(refused).expect_err("as long as an addition");
+        for named in [
+            "user_groups.grants.guard_timeout_ms",
+            &refused.to_string(),
+            "60000 ms",
+        ] {
+            assert!(err.contains(named), "{named}: {err}");
+        }
+    }
+}

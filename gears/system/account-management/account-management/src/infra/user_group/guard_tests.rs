@@ -19,6 +19,9 @@ use uuid::Uuid;
 
 use super::PublishedGrantGuard;
 use crate::domain::error::DomainError;
+use crate::domain::ports::metrics::{
+    DependencyMetricsPort, DependencyOp, DependencyOutcome, DependencyTarget,
+};
 use crate::domain::user_group::grants::{GrantAuthority, GrantMode, GrantModeRepo, GroupRef};
 
 const TENANT: Uuid = Uuid::from_u128(0xA);
@@ -538,6 +541,59 @@ async fn nothing_is_permitted_after_a_start_without_a_store() {
 
         started.expect_err("no database");
         assert_unavailable(&add(&authority).await.expect_err("not started"));
+    }
+}
+
+/// The labels of every question that was counted.
+#[derive(Default)]
+struct Counted(Mutex<Vec<[String; 3]>>);
+
+impl DependencyMetricsPort for Counted {
+    fn dependency_health(
+        &self,
+        op: DependencyOp,
+        target: DependencyTarget,
+        outcome: Option<DependencyOutcome>,
+    ) {
+        let outcome = outcome.expect("an outcome").as_str();
+        let labels = [target.as_str(), op.as_str(), outcome].map(ToOwned::to_owned);
+        self.0.lock().unwrap().push(labels);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_question_is_counted_with_its_outcome() {
+    for (behavior, addition, assignments) in [
+        (Behavior::Allow, "admitted", "answered"),
+        (Behavior::Assigned, "admitted", "answered"),
+        (Behavior::Refuse, "refused", "refused"),
+        (Behavior::Fail, "unavailable", "unavailable"),
+        (Behavior::AnswerLate, "timeout", "timeout"),
+        (Behavior::Panic, "panicked", "panicked"),
+        (Behavior::PanicAtOnce, "panicked", "panicked"),
+    ] {
+        let counted = Arc::new(Counted::default());
+        let hub = ClientHub::new();
+        bind(&hub, "guard", &Guard::new(behavior));
+        let authority = authority(GrantMode::Required, vec![sound("guard")])
+            .with_metrics(Arc::clone(&counted) as _);
+        authority
+            .start(&hub, &Modes::stored(None))
+            .await
+            .expect("start");
+
+        drop(add(&authority).await);
+        drop(authority.blocks_deletion(TENANT, GROUP).await);
+
+        let counted = counted.0.lock().unwrap();
+        assert_eq!(
+            *counted,
+            [
+                ["grant_guard", "check_member_addition", addition],
+                ["grant_guard", "has_blocking_assignments", assignments],
+            ],
+            "{behavior:?}"
+        );
     }
 }
 

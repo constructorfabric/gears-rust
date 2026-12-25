@@ -31,8 +31,8 @@ pub struct RequestIdentity {
     /// stored for information.
     pub caller: AuditActor,
     pub method: &'static str,
-    /// From [`collection_path`] or [`group_path`], so that REST and the SDK
-    /// name the same request.
+    /// From [`collection_path`], [`group_path`] or [`member_path`], so that
+    /// REST and the SDK name the same request.
     pub target_path: String,
     pub key: String,
     /// SHA-256 over the method, the path, the body and the expected version.
@@ -104,6 +104,12 @@ pub fn group_path(tenant_id: Uuid, group_id: Uuid) -> String {
     format!("{}/{group_id}", collection_path(tenant_id))
 }
 
+/// The path of one member of a user group.
+#[must_use]
+pub fn member_path(tenant_id: Uuid, group_id: Uuid, user_id: Uuid) -> String {
+    format!("{}/members/{user_id}", group_path(tenant_id, group_id))
+}
+
 /// The `ETag` of a group with this version.
 #[must_use]
 pub fn group_etag(version: i64) -> String {
@@ -151,6 +157,18 @@ impl StoredAnswer {
             location: None,
             body: Some(body),
         })
+    }
+
+    /// The answer to a change of a member. It does not say whether the member
+    /// was there before.
+    #[must_use]
+    pub const fn no_content() -> Self {
+        Self {
+            status: 204,
+            etag: None,
+            location: None,
+            body: None,
+        }
     }
 
     /// The group that the answer describes.

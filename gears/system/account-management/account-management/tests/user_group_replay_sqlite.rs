@@ -36,7 +36,7 @@ use common::*;
 /// How often a race is repeated.
 const ROUNDS: usize = 10;
 
-/// The rows that one sweep deletes at most.
+/// The rows that one statement of the sweep deletes at most.
 const SWEEP_BATCH: u64 = 256;
 
 struct Fixture {
@@ -885,19 +885,17 @@ async fn the_sweep_deletes_expired_rows_and_keeps_unfinished_ones() {
 }
 
 #[tokio::test]
-async fn one_sweep_deletes_one_batch() {
+async fn one_sweep_deletes_more_than_one_batch() {
     let f = fixture().await;
     let past = OffsetDateTime::now_utc() - Duration::hours(1);
     for _ in 0..=SWEEP_BATCH {
         f.insert_operation(f.tenant, 1, Some(past)).await;
     }
 
-    let mut sweeps = Vec::new();
-    for _ in 0..3 {
-        sweeps.push(f.service.delete_expired_operations().await.expect("sweep"));
-    }
+    let deleted = f.service.delete_expired_operations().await.expect("sweep");
 
-    assert_eq!(sweeps, [SWEEP_BATCH, 1, 0]);
+    assert_eq!(deleted, SWEEP_BATCH + 1);
+    assert!(f.operations().await.is_empty());
 }
 
 #[tokio::test]

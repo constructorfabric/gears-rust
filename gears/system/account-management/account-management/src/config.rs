@@ -17,6 +17,7 @@ use crate::domain::bootstrap::BootstrapConfig;
 use crate::domain::integrity_check::IntegrityCheckConfig;
 use crate::domain::root_type::RootTypeConfig;
 use crate::domain::user_group::grants::GrantMode;
+use crate::domain::user_group::membership::model::ADMISSION_LIFETIME;
 
 /// Gear configuration for `cf-gears-account-management`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -531,6 +532,14 @@ impl UserGroupsConfig {
                     .to_owned(),
             );
         }
+        let deadline = ADMISSION_LIFETIME.whole_milliseconds();
+        if i128::from(self.grants.guard_timeout_ms) >= deadline {
+            bad.push(format!(
+                "user_groups.grants.guard_timeout_ms (must be below {deadline} ms, the time that \
+                 an addition has from its snapshot to its commit; got {})",
+                self.grants.guard_timeout_ms
+            ));
+        }
         if bad.is_empty() {
             Ok(())
         } else {
@@ -553,6 +562,7 @@ pub struct GrantsConfig {
 
     /// How long one call to the guard may take, in milliseconds. A call that
     /// takes longer counts as no answer and fails the request (HTTP 503).
+    /// Below 60,000, because a new member must be stored within 60 seconds.
     pub guard_timeout_ms: u64,
 }
 
@@ -666,7 +676,7 @@ impl AccountManagementConfig {
     ///   the saga's `parent.depth + 1` arithmetic against silent
     ///   saturation.
     /// * `user_groups.max_groups_per_user` outside `1..=10_000`, and
-    ///   `user_groups.grants.guard_timeout_ms == 0`.
+    ///   `user_groups.grants.guard_timeout_ms` outside `1..60_000`.
     ///
     /// # Errors
     ///

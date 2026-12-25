@@ -545,12 +545,7 @@ async fn m0010_up_down_up_roundtrip() {
 
 /// The production service over the harness.
 fn service(h: &PgHarness) -> Arc<UserGroupService> {
-    let harness = Harness {
-        repo: Arc::clone(&h.repo),
-        provider: Arc::clone(&h.provider),
-        outbox: Arc::clone(&h.outbox),
-    };
-    groups::service(&harness, mock_enforcer())
+    groups::service(&h.harness(), mock_enforcer())
 }
 
 /// Create a group with a key that follows from its name.

@@ -31,7 +31,13 @@ pub trait PendingDeprovisionRepo: Send + Sync {
     /// * [`DomainError::Validation`] when the tenant is not active.
     /// * [`DomainError::Aborted`] when database contention outlasts the
     ///   retries.
-    /// * [`DomainError`] when the store cannot be reached.
+    /// * [`DomainError::ServiceUnavailable`] when too many changes in the
+    ///   tenant are waiting, or when the database is not available.
+    /// * [`DomainError`] when the store cannot be read or written.
+    ///
+    /// After an error the caller must not ask the `IdP` to delete the user. A
+    /// deletion that failed with `Aborted` or `ServiceUnavailable` can be
+    /// repeated.
     async fn record(&self, tenant_id: Uuid, user_id: Uuid) -> Result<(), DomainError>;
 
     /// Whether a deletion of `user_id` from `tenant_id` is recorded.

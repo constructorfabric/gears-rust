@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use time::macros::datetime;
 use uuid::Uuid;
 
-use super::{RequestIdentity, StoredAnswer, Written, collection_path, group_path};
+use super::{RequestIdentity, StoredAnswer, Written, collection_path, group_path, member_path};
 use crate::domain::error::DomainError;
 use crate::domain::user_group::audit::AuditActor;
 
@@ -128,13 +128,18 @@ fn a_key_has_1_to_255_visible_ascii_characters() {
 }
 
 #[test]
-fn a_target_path_is_the_rest_path_of_the_collection_or_the_group() {
+fn a_target_path_is_the_rest_path_of_the_collection_the_group_or_the_member() {
     let tenant = "00000000-0000-0000-0000-00000000000a";
     let group = "00000000-0000-0000-0000-000000000001";
     let collection = format!("/account-management/v1/tenants/{tenant}/user-groups");
 
     assert_eq!(collection_path(TENANT), collection);
     assert_eq!(group_path(TENANT, GROUP), format!("{collection}/{group}"));
+    let user = Uuid::from_u128(0x2);
+    assert_eq!(
+        member_path(TENANT, GROUP, user),
+        format!("{collection}/{group}/members/{user}")
+    );
 }
 
 // ---- Answer ---------------------------------------------------------------

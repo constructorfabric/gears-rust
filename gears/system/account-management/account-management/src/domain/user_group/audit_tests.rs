@@ -1,11 +1,13 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use serde_json::json;
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::{AuditActor, CREATE, GroupAuditEvent, UPDATE};
-use crate::domain::error::DomainError;
+use crate::domain::error::{DomainError, UnsupportedResource};
+use crate::test_support::event_lines::{contains_all, only_event_line};
 
 const CALLER: Uuid = Uuid::from_u128(0xCAFE);
 const HOME: Uuid = Uuid::from_u128(0x40);
@@ -22,25 +24,6 @@ fn ctx(subject_type: Option<&str>) -> SecurityContext {
     }
     .build()
     .expect("ctx")
-}
-
-/// The one `am.events` line among `lines`.
-fn only_event<'a>(lines: &[&'a str]) -> Result<&'a str, String> {
-    let events: Vec<_> = lines
-        .iter()
-        .filter(|line| line.contains("am.events"))
-        .collect();
-    match events.as_slice() {
-        [line] => Ok(line),
-        other => Err(format!("expected one am.events line, got {other:?}")),
-    }
-}
-
-fn contains_all(line: &str, parts: &[String]) -> Result<(), String> {
-    match parts.iter().find(|part| !line.contains(part.as_str())) {
-        Some(missing) => Err(format!("no `{missing}` in: {line}")),
-        None => Ok(()),
-    }
 }
 
 #[test]
@@ -135,8 +118,8 @@ async fn a_line_carries_every_field_of_the_event() {
 
     logs_assert(|lines| {
         contains_all(
-            only_event(lines)?,
-            &[
+            only_event_line(lines)?,
+            [
                 format!("event=\"{CREATE}\""),
                 format!("event_id={}", event.event_id),
                 "outcome=\"ok\"".to_owned(),
@@ -167,8 +150,8 @@ fn a_line_without_a_caller_names_the_system() {
 
     logs_assert(|lines| {
         contains_all(
-            only_event(lines)?,
-            &[
+            only_event_line(lines)?,
+            [
                 "actor=\"system\"".to_owned(),
                 "outcome=\"denied\"".to_owned(),
                 "reason=\"GUARD_REFUSED\"".to_owned(),
@@ -241,6 +224,49 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
             DomainError::UserGroupsDisabled,
             "denied",
             "USER_GROUPS_DISABLED",
+        ),
+        (
+            DomainError::UserGroupConflict {
+                reason: "USER_DELETION_PENDING",
+                detail: detail(),
+            },
+            "denied",
+            "USER_DELETION_PENDING",
+        ),
+        (
+            DomainError::UserNotFound {
+                detail: detail(),
+                resource: resource(),
+            },
+            "denied",
+            "USER_NOT_FOUND",
+        ),
+        (
+            DomainError::UserGroupMembershipQuotaExceeded { max: 200 },
+            "denied",
+            "MEMBERSHIP_QUOTA_EXCEEDED",
+        ),
+        (
+            DomainError::RegistryRefusedCaller(
+                CanonicalError::unauthenticated()
+                    .with_reason("EXPIRED")
+                    .create(),
+            ),
+            "denied",
+            "REGISTRY_REFUSED_CALLER",
+        ),
+        (
+            DomainError::IdpUnavailable { detail: detail() },
+            "failed",
+            "IDP_UNAVAILABLE",
+        ),
+        (
+            DomainError::UnsupportedOperation {
+                detail: detail(),
+                resource: UnsupportedResource::User,
+            },
+            "failed",
+            "UNSUPPORTED_OPERATION",
         ),
         (
             DomainError::Aborted {
