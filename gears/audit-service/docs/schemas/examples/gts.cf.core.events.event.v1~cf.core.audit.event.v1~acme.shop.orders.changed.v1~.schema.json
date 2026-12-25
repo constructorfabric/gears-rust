@@ -1,0 +1,46 @@
+{
+  "$id": "gts://gts.cf.core.events.event.v1~cf.core.audit.event.v1~acme.shop.orders.changed.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Example of an audit event type of another vendor: the status of an order was changed.",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.events.event.v1~cf.core.audit.event.v1~"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "old_status": {
+                  "description": "The status before the change.",
+                  "type": "string"
+                },
+                "new_status": {
+                  "description": "The status after the change, or the requested status if the change was not done.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "old_status",
+                "new_status"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "x-gts-traits": {
+    "topic": "gts.cf.core.events.topic.v1~cf.core.audit.raw.v1",
+    "allowed_subject_types": [
+      "gts.acme.shop.orders.order.v1~"
+    ],
+    "partition_key": "/id"
+  }
+}

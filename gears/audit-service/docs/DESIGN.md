@@ -236,6 +236,8 @@ In Event Broker, an event type belongs to exactly one topic. Original events and
 
 **Location**: `gears/audit-service/audit-service-sdk`
 
+**Schemas**: [schemas/](./schemas/), described in the section GTS Schemas below
+
 **Core Entities**:
 
 - [x] `p1` - **ID**: `cpt-cf-audit-entity-model`
@@ -261,6 +263,26 @@ In Event Broker, an event type belongs to exactly one topic. Original events and
 - Base audit event → Gear audit event: one base type has many gear types
 - Gear audit event → Enricher type: one event has zero or one enrichment from each enricher
 - Storage plugin → Search capability (`p2`): one plugin has zero or more capabilities
+
+#### GTS Schemas
+
+The folder [schemas/](./schemas/) has the JSON Schemas of these types. Start with the [base audit event](<./schemas/types/gts.cf.core.events.event.v1~cf.core.audit.event.v1~.schema.json>). It is derived from the [base event of Event Broker](<../../system/event-broker/docs/schemas/gts.cf.core.events.event.v1~.schema.json>), which defines the event header.
+
+| Folder | Content |
+|--------|---------|
+| [types/](./schemas/types/) | Types of the gear: the base audit event, the base enrichment, the access event, the settings event, and the storage plugin |
+| [instances/](./schemas/instances/) | The raw topic and the enrichment topic |
+| [examples/](./schemas/examples/) | Derived types, only as illustrations. The gear does not register them |
+| [examples/events/](./schemas/examples/events/) | One event of each example type, as the sender publishes it |
+
+| Example type | Shows | Example event |
+|--------------|-------|---------------|
+| [Setting changed](<./schemas/examples/gts.cf.core.events.event.v1~cf.core.audit.event.v1~cf.core.settings.setting_changed.v1~.schema.json>) | Audit event type of a platform gear | [A successful change](./schemas/examples/events/setting_changed.json) |
+| [Order changed](<./schemas/examples/gts.cf.core.events.event.v1~cf.core.audit.event.v1~acme.shop.orders.changed.v1~.schema.json>) | Audit event type of another vendor | [A denied change](./schemas/examples/events/order_change_denied.json) |
+| [Risk score](<./schemas/examples/gts.cf.core.events.event.v1~cf.core.audit.enrichment.v1~acme.security.risk.score.v1~.schema.json>) | Enricher type | [A finished enrichment](./schemas/examples/events/risk_score_done.json) |
+| [IP location](<./schemas/examples/gts.cf.core.events.event.v1~cf.core.audit.enrichment.v1~acme.network.ip.location.v1~.schema.json>) | Enricher type | [A failed enrichment](./schemas/examples/events/ip_location_failed.json) |
+
+The schemas are generated from the Rust types, and a test of the SDK compares them. The audit record, the audit query, and the audit settings have only a GTS ID and no schema: they name the object of an event or of a permission.
 
 #### Original Event
 
@@ -1731,3 +1753,4 @@ This does not weaken `cpt-cf-audit-fr-no-secret-types`: the SDK still does not a
 
 - **PRD**: [PRD.md](./PRD.md)
 - **ADRs**: [ADR/](./ADR/)
+- **GTS schemas**: [schemas/](./schemas/)
