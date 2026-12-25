@@ -15,6 +15,7 @@ pub mod engine;
 #[cfg(any(test, feature = "test-support"))]
 pub mod fake_store;
 pub mod metrics;
+pub mod pool_metrics;
 pub(crate) mod projections;
 pub mod storage;
 pub mod store;

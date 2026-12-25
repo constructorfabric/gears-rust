@@ -46,6 +46,32 @@ defaults: `offboarding_batch` (rows per transaction, default 1 000),
 `offboarding_step_timeout_secs` (how long one step may take before it counts
 as failed, default 60).
 
+### Sizing the connection pool
+
+The pool is the platform's per-gear database pool (`database.pool`:
+`max_conns`, `acquire_timeout`, ...). Every store call holds one pooled
+connection while its statement runs, and a write holds one for its whole
+transaction: an ingest, a scope replacement, a purge batch. A read takes its
+snapshot by revision, not by holding a connection, so a traversal's hops
+acquire one at a time. The background holds one more while an offboarding
+step runs. Advisory locks use a session of their own, outside the pool.
+
+So a replica needs about one connection per graph call it serves at once,
+plus one for the background: `max_conns` of 8 serves seven concurrent calls.
+Large ingest batches hold theirs longest; if producers write in parallel,
+count their writers first. Keep `max_conns` times the number of replicas
+under the server's `max_connections`, with room for every other client of
+that server. Keep `acquire_timeout` well under the operation deadlines
+(`deadline_*_secs`), so a saturated pool answers `unavailable` while the
+caller still has time to retry, rather than eating the whole deadline.
+
+Two gauges show whether the pool is the limit:
+`graph_storage_db_pool_connections{state="in_use"|"idle"}` and
+`graph_storage_db_pool_max_connections`. `in_use` pinned at the maximum with
+no idle connections while calls slow down means calls queue for a
+connection: raise `max_conns` (or the replica count) before looking at
+query plans.
+
 One deployment runs one embedding provider. The gear records the provider's
 embedding-space identity on first use and, on a later boot with a different
 provider, blocks the vector arm until the graph is re-embedded — lexical search,
