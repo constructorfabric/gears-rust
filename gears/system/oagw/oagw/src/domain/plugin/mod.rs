@@ -237,6 +237,10 @@ impl std::fmt::Debug for QueryChange {
 #[async_trait]
 pub trait AuthPlugin: Send + Sync {
     /// Apply authentication to the outbound request context.
+    ///
+    /// Runs under the request deadline: the future may be dropped at any
+    /// await, so an implementation must not leave shared state (a cached
+    /// token) half-updated across one.
     async fn authenticate(&self, ctx: &mut AuthContext) -> Result<(), PluginError>;
 
     /// Whether the plugin has a signing phase. Only then does the gateway

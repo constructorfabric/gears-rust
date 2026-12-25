@@ -442,7 +442,7 @@ The breaker is shared by every tenant that resolves to the upstream: it describe
 | Any other upstream status (`500`, `4xx`, `101` included) | success |
 | DNS failure or no address where the engine resolves the host (a single-endpoint upstream; a multi-endpoint upstream resolves in endpoint selection, whose errors are not counted), connection refused, no route, connect error or timeout, TLS handshake or certificate error, peer closed, invalid response, HTTP/2 or stream error before the response head, the engine's read or write timeout | failure |
 | Request deadline hit during target resolution or the exchange, which started with at least 90 % of the request timeout left | failure |
-| The same, when the gateway's own steps (the `request_ref` CredStore read, endpoint selection, an auth plugin's signing phase) used more than 10 % | not counted |
+| The same, when the gateway's own steps (the auth plugin or the `request_ref` CredStore read, guards, endpoint selection, an auth plugin's signing phase) used more than 10 % | not counted |
 | A timeout or a broken exchange while the client is still sending a streamed request body (a failure to connect still counts) | not counted |
 | Any outcome of a request pinned with `X-OAGW-Target-Host` to one endpoint of an upstream with several (still rejected while open) | not counted |
 | The SSRF policy refuses every resolved address | not counted |
@@ -868,7 +868,7 @@ Every gateway 502, 503 or 504 from the upstream exchange carries a dispatch reas
 | `REQUEST_NOT_SENT` | Connection refused; TLS handshake failure or timeout; invalid certificate | 502 | Any method |
 | | DNS failure, SSRF refusal of every resolved address, no route, other connect error | 503, `Retry-After: 10` | |
 | | Circuit breaker open | 503, `Retry-After` until the probe | |
-| | Connect timeout; endpoint selection, resolution or signing timed out | 504 | |
+| | Connect timeout; an auth plugin, endpoint selection, resolution or signing timed out | 504 | |
 | | Upstream without endpoints; outbound request that cannot be built | 502 | |
 | `REQUEST_MAY_HAVE_BEEN_SENT` | Connection closed by the upstream, read or write error, HTTP/2 error, invalid response (`Protocol`), any engine error kind added later (a refused WebSocket upgrade is the upstream's answer, not a gateway error: [ADR-0019](ADR/0019-upstream-proxy-engine.md#websocket)) | 502 | Idempotent requests only |
 | | Read or write timeout; request timeout; WebSocket upgrade timeout | 504 | |
@@ -884,12 +884,14 @@ The two backends an auth plugin depends on have their own reasons: `CREDENTIAL_S
 | Failure | Status | `context.reason` |
 |---|---|---|
 | Secret missing or not accessible to the tenant | 401 `unauthenticated` | `AUTH_CREDENTIAL_NOT_FOUND` |
-| Credential store unavailable | 503 `service_unavailable`, the store's retry hint (default 5 s) | `CREDENTIAL_STORE_UNAVAILABLE` |
-| Identity provider unreachable, timing out or answering 408, 429 or 5xx (discovery or token request), or the connection dropped while reading its answer | 503 `service_unavailable`, `retry_after_seconds: 5` | `IDENTITY_PROVIDER_UNAVAILABLE` |
+| Credential store unavailable, or no answer to `authenticate` or a `request_ref` read before the request deadline | 503 `service_unavailable`, the store's retry hint (default 5 s) | `CREDENTIAL_STORE_UNAVAILABLE` |
+| Identity provider unreachable, timing out or answering 408, 429 or 5xx (discovery or token request), the connection dropped while reading its answer, or no complete answer before the request deadline | 503 `service_unavailable`, `retry_after_seconds: 5` | `IDENTITY_PROVIDER_UNAVAILABLE` |
 | Identity provider rejects the client: 400, 401 or 403 to the token request | 401 `unauthenticated` | `AUTH_PLUGIN_FAILED` |
 | Identity provider answers with an invalid response: any other status (discovery 400, 401 and 403 included), unparseable body, unsupported token type, invalid or zero lifetime, an access token that is empty or not a valid header value | 502 `service_unavailable` | `REQUEST_NOT_SENT` |
 | Plugin misconfiguration (bad config, an endpoint URL or scheme the HTTP client cannot use, a `private_key_jwt` key that is not a PKCS#8 PEM key of the type `signing_alg` needs, header the gateway cannot set, signing output the gateway cannot send) | 500 `internal` | |
 | Other plugin failure (secret value not UTF-8 or not a header value, in `config` and `request_ref` mode alike; an `aws_sigv4` secret that is not an access key id, an empty secret key or a session token that is not visible ASCII; unexpected credential store error) | 401 `unauthenticated` | `AUTH_PLUGIN_INTERNAL` |
+
+**Request deadline.** The request timeout (`proxy_timeout_secs`) starts before the auth plugin, or before the rate limits in `request_ref` mode, and covers the credential step, the guards, endpoint selection, target resolution and the exchange together. An in-process SDK call has no other limit, and the OAuth2 token client's own timeout covers one attempt up to the response head, not its retries or the body. When the deadline passes in `authenticate`, the proxy drops the plugin and names the backend it was waiting on, as in the table; a plugin waiting on neither is 504 `deadline_exceeded`, reason `REQUEST_NOT_SENT`. Nothing is sent to the upstream. A deadline hit in the signing phase stays 504 `REQUEST_NOT_SENT` ([ADR-0023](./ADR/0023-request-signing.md)). A slow credential step leaves less time for the exchange; if it used more than a tenth of the timeout, a later deadline hit does not count toward the circuit breaker.
 
 A signer that has a valid config but cannot sign the request as the caller sent it (`PluginError::InvalidRequest`: a client `X-Amz-Security-Token` without `session_token_ref`, an S3 path the gateway rewrote) is not a credential failure: 400 `invalid_argument`, reason `VALIDATION`, on the field the plugin names.
 

@@ -440,14 +440,17 @@ Auth plugins do not store credentials directly. At proxy request time, the auth 
 | Failure | Response |
 |---|---|
 | Secret missing or not accessible to the tenant | 401 `unauthenticated`, reason `AUTH_CREDENTIAL_NOT_FOUND` |
-| Credential store unavailable | 503 `service_unavailable`, reason `CREDENTIAL_STORE_UNAVAILABLE`, the store's retry hint (default 5 s) |
-| Identity provider unreachable, timing out or answering 408, 429 or 5xx | 503 `service_unavailable`, reason `IDENTITY_PROVIDER_UNAVAILABLE`, `retry_after_seconds: 5` |
+| Credential store unavailable, or no answer to `authenticate` before the request deadline | 503 `service_unavailable`, reason `CREDENTIAL_STORE_UNAVAILABLE`, the store's retry hint (default 5 s) |
+| Identity provider unreachable, timing out (the request deadline included) or answering 408, 429 or 5xx | 503 `service_unavailable`, reason `IDENTITY_PROVIDER_UNAVAILABLE`, `retry_after_seconds: 5` |
 | Identity provider rejects the client (400, 401, 403 to the token request) | 401, reason `AUTH_PLUGIN_FAILED` |
 | Identity provider answers with an invalid response (discovery 400, 401 and 403 included; zero lifetime; unusable access token) | 502 `service_unavailable`, reason `REQUEST_NOT_SENT` |
 | Plugin misconfiguration (`PluginError::InvalidConfig`, e.g. an endpoint scheme the HTTP client cannot use, or a `private_key_jwt` key that does not parse or does not match `signing_alg`) | 500 `internal` |
 | Other plugin failure (`PluginError::Internal`, e.g. a secret value that is not UTF-8 or not a header value) | 401, reason `AUTH_PLUGIN_INTERNAL` |
+| Plugin not finished at the request deadline, waiting on neither backend | 504 `deadline_exceeded`, reason `REQUEST_NOT_SENT` |
 
 Errors and logs name the auth config key, never the reference. These failures do not count toward the upstream's circuit breaker.
+
+`authenticate` runs under the request deadline (`proxy_timeout_secs`), which it shares with the steps after it, so a backend that never answers cannot hold a request, also one made through the in-process SDK. The proxy applies the limit to every auth plugin; a plugin needs no timeout of its own. The future may be dropped at any await, so a plugin must not leave shared state half-updated across one.
 
 The `oauth2_client_cred_private_key_jwt` plugin reads its signing key the same way, from the `cred_store` secret under `private_key_ref` (PKCS#8 PEM), as the caller; the key never appears in the config, errors or logs. Its config (exactly one of `token_endpoint` and `issuer_url`, `private_key_ref`, `signing_alg` one of `ES256` / `RS256` / `PS256`, optional `kid`, optional `audience` for the assertion's `aud`, no `client_secret_ref`) is checked on upstream create and update ([ADR-0016](../ADR/0016-oauth2-client-credentials-auth-plugin.md)).
 
