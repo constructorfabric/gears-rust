@@ -101,11 +101,11 @@ proptest! {
 
         let (for_public, hidden_for_public) = redact(DataClass::Public, document.clone());
         let (for_pii, hidden_for_pii) = redact(DataClass::Pii, document.clone());
-        let (_, hidden_for_secret) = redact(DataClass::Secret, document.clone());
+        let (for_secret, hidden_for_secret) = redact(DataClass::Secret, document.clone());
 
-        for path in &hidden_for_secret {
-            prop_assert!(is_covered(path, &hidden_for_pii), "{path} in {hidden_for_pii:?}");
-        }
+        // A reader of secrets sees everything.
+        prop_assert_eq!(&for_secret, &document);
+        prop_assert!(hidden_for_secret.is_empty(), "{hidden_for_secret:?}");
         for path in &hidden_for_pii {
             prop_assert!(is_covered(path, &hidden_for_public), "{path} in {hidden_for_public:?}");
         }
