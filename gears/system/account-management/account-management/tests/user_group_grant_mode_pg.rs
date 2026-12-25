@@ -15,7 +15,7 @@ mod common;
 use std::sync::Arc;
 
 use account_management::Migrator;
-use account_management::domain::user_group::grants::{GrantMode, GrantModeRepo, GroupRef};
+use account_management::domain::user_group::grants::{GrantModeRepo, GroupRef};
 use account_management::domain::user_group::model::NewUserGroup;
 use account_management::infra::storage::repo_impl::GrantModeRepoImpl;
 use sea_orm::ConnectionTrait;
@@ -23,8 +23,10 @@ use sea_orm_migration::{MigratorTrait, SchemaManager};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use GrantMode::{Disabled, Required};
-use common::grant_authority::assert_one_mode_is_left;
+use common::grant_authority::{
+    Race, assert_a_group_without_a_mode_is_checked, assert_one_mode_is_left,
+    assert_the_mode_changes_only_from_what_was_read, races,
+};
 use common::groups::{UnkeyedGroups, insert_membership, stored_members};
 use common::pg::{PgHarness, bring_up_postgres};
 use common::*;
@@ -73,13 +75,12 @@ async fn two_processes_that_change_the_mode_at_once_end_with_one_mode() {
             .await
             .expect("clear");
     };
-    for _ in 0..10 {
-        for (stored, configured) in [
-            (None, [Required, Disabled]),
-            (None, [Required, Required]),
-            (Some(Disabled), [Required, Required]),
-            (Some(Required), [Disabled, Disabled]),
-        ] {
+    let without_group = races().filter(|race| !race.with_group);
+    let with_group = races().filter(|race| race.with_group);
+    let run = async |Race {
+                         stored, configured, ..
+                     }| {
+        for _ in 0..10 {
             clear().await;
             if let Some(mode) = stored {
                 modes.store_first(mode).await.expect("store");
@@ -87,20 +88,21 @@ async fn two_processes_that_change_the_mode_at_once_end_with_one_mode() {
 
             assert_one_mode_is_left(&h.provider, stored, configured).await;
         }
+    };
+    for race in without_group {
+        run(race).await;
+    }
+    let tenant = seed_tenant(&h).await;
+    create_group(&h, tenant, "Group").await;
+    for race in with_group {
+        run(race).await;
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_mode_changes_only_from_the_expected_one() {
     let (_h, modes) = setup().await;
-    assert_eq!(modes.load().await.expect("load"), None);
-
-    assert_eq!(modes.store_first(Disabled).await.expect("store"), Disabled);
-    assert_eq!(modes.store_first(Required).await.expect("store"), Disabled);
-
-    assert!(!modes.change(Required, Disabled).await.expect("change"));
-    assert!(modes.change(Disabled, Required).await.expect("change"));
-    assert_eq!(modes.load().await.expect("load"), Some(Required));
+    assert_the_mode_changes_only_from_what_was_read(&modes).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -122,7 +124,7 @@ async fn the_groups_are_read_in_the_order_of_postgres() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn m0012_checks_links_and_mode_and_survives_a_round_trip() {
-    let (h, modes) = setup().await;
+    let (h, _modes) = setup().await;
     let tenant = seed_tenant(&h).await;
     let group = create_group(&h, tenant, "Group").await.group_id;
     let user = Uuid::new_v4();
@@ -144,7 +146,7 @@ async fn m0012_checks_links_and_mode_and_survives_a_round_trip() {
         ),
         (
             "an unknown mode",
-            "INSERT INTO user_group_grant_mode (id, mode) VALUES (1, 2)".to_owned(),
+            "INSERT INTO user_group_grant_mode (id, mode) VALUES (1, 3)".to_owned(),
         ),
     ] {
         let refused = h.ddl_conn.execute_unprepared(&sql).await;
@@ -166,5 +168,5 @@ async fn m0012_checks_links_and_mode_and_survives_a_round_trip() {
     assert!(has_index.expect("probe"), "the index for a user is back");
     insert_membership(&h.provider, tenant, group, user).await;
     assert_eq!(stored_members(&h.provider, tenant).await, [user]);
-    assert_eq!(modes.store_first(Required).await.expect("store"), Required);
+    assert_a_group_without_a_mode_is_checked(&h.provider, tenant, group).await;
 }

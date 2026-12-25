@@ -1,10 +1,15 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use account_management_sdk::IdpUserOperationFailure;
+use account_management_sdk::{
+    IdpUserOperationFailure, MembershipSelector, USER_GROUP_RESOURCE_TYPE, USER_RESOURCE_TYPE,
+    UserGroupMember, UserGroupMembership,
+};
 use serde_json::json;
 use toolkit_macros::domain_model;
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
@@ -15,8 +20,8 @@ use crate::domain::tenant::model::TenantStatus;
 use crate::domain::tenant::test_support::FakeTenantRepo;
 use crate::domain::user::point_read::UserPointRead;
 use crate::domain::user_group::grants::GrantMode::Required;
-use crate::domain::user_group::membership::model::AdditionOutcome;
-use crate::domain::user_group::membership::test_support::{Step, Surroundings, snapshot};
+use crate::domain::user_group::membership::model::{LinkFilter, MembershipLink};
+use crate::domain::user_group::membership::test_support::{SNAPSHOT, Step, Surroundings};
 use crate::domain::user_group::replay::{StoredAnswer, Written, member_path};
 use crate::domain::user_group::test_support::{
     FakeUserGroupRepo, Policy, RepoCall, TENANT_TYPE, all_of, group_is, owner_in, seed_tenant,
@@ -41,14 +46,19 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    fixture_with(&["add", "remove"], true)
+    fixture_with(&["add", "remove", "list"], true)
 }
 
 fn fixture_with(actions: &[&'static str], enabled: bool) -> Fixture {
+    fixture_paged(actions, enabled, 200)
+}
+
+fn fixture_paged(actions: &[&'static str], enabled: bool, listing_max_top: u32) -> Fixture {
     let policy = Policy::granting(actions, &[TENANT]);
     let tenants = Arc::new(FakeTenantRepo::new());
     seed_tenant(&tenants, TENANT, TenantStatus::Active);
     let groups = Arc::new(FakeUserGroupRepo::default());
+    groups.seed_as(TENANT, GROUP, "Admins");
     let around = Arc::new(Surroundings::default());
     let registry = MockTypesRegistry::new();
     registry.seed(TENANT_TYPE, json!({ "type": "object" }));
@@ -64,6 +74,7 @@ fn fixture_with(actions: &[&'static str], enabled: bool) -> Fixture {
         users,
         Arc::clone(&around) as _,
         policy.enforcer(),
+        listing_max_top,
         enabled,
     );
     Fixture {
@@ -84,6 +95,7 @@ fn ctx() -> SecurityContext {
 }
 
 type Changed = Result<Written<()>, DomainError>;
+type Links = Result<Page<UserGroupMembership>, DomainError>;
 
 impl Fixture {
     async fn add(&self) -> Changed {
@@ -107,25 +119,48 @@ impl Fixture {
                     .remove(&ctx, tenant_id, GROUP, USER, None)
                     .await
             }
+            "list" => {
+                let lookup = self.lookup_in(tenant_id, MembershipSelector::Group(GROUP));
+                lookup.await.map(|_| Written::Fresh(()))
+            }
             other => panic!("no operation needs {other}"),
         }
     }
 
-    /// Let the next commits find their snapshot out of date.
-    fn outdate(&self, commits: usize) {
-        let mut results = self.around.commits.lock().unwrap();
-        results.extend((0..commits).map(|_| Ok(AdditionOutcome::OutOfDate)));
+    async fn lookup_in(&self, tenant_id: Uuid, selector: MembershipSelector) -> Links {
+        self.lookup_page(tenant_id, selector, None).await
+    }
+
+    async fn lookup_page(
+        &self,
+        tenant_id: Uuid,
+        selector: MembershipSelector,
+        limit: Option<u64>,
+    ) -> Links {
+        let mut query = ODataQuery::new();
+        query.limit = limit;
+        self.service
+            .list_memberships(&ctx(), tenant_id, selector, query)
+            .await
+    }
+
+    /// The selection and the page size of the one lookup that reached the store.
+    fn listed(&self) -> (LinkFilter, Option<u64>) {
+        let steps = self.around.take_steps();
+        let [Step::List(TENANT, filter, query)] = steps.as_slice() else {
+            panic!("expected one lookup, got {steps:?}");
+        };
+        (filter.clone(), query.limit)
     }
 }
 
-/// The steps of one attempt that is committed or found out of date. `number`
-/// counts the snapshots of the addition.
-fn attempt(number: i64) -> Vec<Step> {
-    vec![
+/// The steps of an addition up to its commit.
+fn addition() -> [Step; 4] {
+    [
         Step::Snapshot(LINK, Required),
         Step::ReadUser([TENANT, USER]),
         Step::AskAuthority([TENANT, GROUP, USER, CALLER]),
-        Step::Commit(LINK, Required, snapshot(number)),
+        Step::Commit(LINK, Required, SNAPSHOT),
     ]
 }
 
@@ -147,10 +182,10 @@ async fn a_link_is_committed_after_a_yes_from_both() {
     let written = f.add().await.expect("added");
 
     assert_eq!(written, Written::Fresh(()));
-    assert_eq!(f.around.take_steps(), attempt(1));
-    let given = f.around.given.lock().unwrap();
-    assert_eq!(given.len(), 2, "the snapshot and the commit");
-    for (_, record) in given.iter() {
+    assert_eq!(f.around.take_steps(), addition());
+    let records = f.around.records.lock().unwrap();
+    assert_eq!(records.len(), 2, "the snapshot and the commit");
+    for record in records.iter() {
         let request = record.replay.as_ref().expect("the key is looked up");
         assert_eq!(
             (request.method, &*request.target_path, &*request.key),
@@ -179,7 +214,7 @@ async fn a_refused_snapshot_asks_nobody() {
         matches!(err, DomainError::UserGroupNotFound { .. }),
         "{err:?}"
     );
-    assert_eq!(f.around.take_steps(), attempt(1)[..1]);
+    assert_eq!(f.around.take_steps(), addition()[..1]);
 }
 
 #[tokio::test]
@@ -212,7 +247,7 @@ async fn without_a_yes_from_the_identity_provider_the_authority_is_not_asked() {
 
         assert!(expected(&err), "{err:?}");
         assert!(!format!("{err:?}").contains("secret host"), "{err:?}");
-        assert_eq!(f.around.take_steps(), attempt(1)[..2]);
+        assert_eq!(f.around.take_steps(), addition()[..2]);
     }
 }
 
@@ -262,70 +297,31 @@ async fn without_a_yes_from_the_authority_nothing_is_committed() {
         let err = f.add().await.expect_err("no yes");
 
         assert!(expected(&err), "{err:?}");
-        assert_eq!(f.around.take_steps(), attempt(1)[..3]);
+        assert_eq!(f.around.take_steps(), addition()[..3]);
     }
 }
 
-#[tokio::test]
-async fn an_outdated_addition_asks_both_again_and_commits_the_new_snapshot() {
-    let f = fixture();
-    f.outdate(1);
-
-    f.add().await.expect("the second attempt succeeds");
-
-    assert_eq!(f.around.take_steps(), [attempt(1), attempt(2)].concat());
-}
-
-#[tokio::test]
-async fn an_addition_that_is_outdated_twice_is_a_conflict() {
-    let f = fixture();
-    f.outdate(2);
-
-    let err = f.add().await.expect_err("no third attempt");
-
-    let DomainError::UserGroupConflict { reason, .. } = err else {
-        panic!("expected UserGroupConflict, got {err:?}");
-    };
-    assert_eq!(reason, "GROUP_CHANGED");
-    assert_eq!(f.around.take_steps(), [attempt(1), attempt(2)].concat());
-}
-
-/// A yes for the first snapshot says nothing about the second one.
-#[tokio::test]
-async fn a_second_attempt_needs_a_new_yes() {
-    let f = fixture();
-    f.outdate(1);
-    let asked = std::sync::atomic::AtomicUsize::new(0);
-    *f.around.authority.lock().unwrap() =
-        Box::new(
-            move || match asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
-                0 => Ok(()),
-                _ => Err(DomainError::service_unavailable("no answer")),
-            },
-        );
-
-    f.add().await.expect_err("no second yes");
-
-    let steps = [attempt(1), attempt(2)].concat();
-    assert_eq!(f.around.take_steps(), steps[..7], "no second commit");
-}
-
+/// Not even when the snapshot was out of date: whoever was told in the meantime
+/// that the user is removed must be able to rely on it.
 #[tokio::test]
 async fn a_refused_commit_is_not_tried_again() {
-    let f = fixture();
-    let refusal = DomainError::UserGroupMembershipQuotaExceeded { max: 3 };
-    f.around.commits.lock().unwrap().push_back(Err(refusal));
+    type Refusal = fn() -> DomainError;
+    let refusals: [Refusal; 2] = [
+        || DomainError::UserGroupMembershipQuotaExceeded { max: 3 },
+        || DomainError::UserGroupConflict {
+            reason: "GROUP_CHANGED",
+            detail: "out of date".to_owned(),
+        },
+    ];
+    for refusal in refusals {
+        let f = fixture();
+        f.around.commits.lock().unwrap().push_back(Err(refusal()));
 
-    let err = f.add().await.expect_err("too many groups");
+        let err = f.add().await.expect_err("refused");
 
-    assert!(
-        matches!(
-            err,
-            DomainError::UserGroupMembershipQuotaExceeded { max: 3 }
-        ),
-        "{err:?}"
-    );
-    assert_eq!(f.around.take_steps(), attempt(1));
+        assert_eq!(err.to_string(), refusal().to_string());
+        assert_eq!(f.around.take_steps(), addition());
+    }
 }
 
 #[tokio::test]
@@ -336,19 +332,19 @@ async fn a_repeated_addition_gets_the_first_answer_and_asks_nobody() {
     let written = f.add().await.expect("answered");
 
     assert_eq!(written, Written::Replayed(stored_answer()));
-    assert_eq!(f.around.take_steps(), attempt(1)[..1]);
+    assert_eq!(f.around.take_steps(), addition()[..1]);
 }
 
 #[tokio::test]
 async fn an_addition_that_was_carried_out_in_the_meantime_gets_that_answer() {
     let f = fixture();
-    let replayed = Ok(AdditionOutcome::Replayed(stored_answer()));
+    let replayed = Ok(Written::Replayed(stored_answer()));
     f.around.commits.lock().unwrap().push_back(replayed);
 
     let written = f.add().await.expect("answered");
 
     assert_eq!(written, Written::Replayed(stored_answer()));
-    assert_eq!(f.around.take_steps(), attempt(1));
+    assert_eq!(f.around.take_steps(), addition());
 }
 
 // ---- Removal --------------------------------------------------------------
@@ -362,9 +358,9 @@ async fn a_removal_asks_nobody() {
 
         assert_eq!(written, Written::Fresh(()));
         assert_eq!(f.around.take_steps(), [Step::Remove(LINK)]);
-        let given = f.around.given.lock().unwrap();
-        let [(_, record)] = given.as_slice() else {
-            panic!("expected one call, got {given:?}");
+        let records = f.around.records.lock().unwrap();
+        let [record] = records.as_slice() else {
+            panic!("expected one call, got {records:?}");
         };
         let request = record.replay.as_ref();
         assert_eq!(request.map(|request| &*request.key), key);
@@ -377,6 +373,198 @@ async fn a_removal_asks_nobody() {
         let event = &record.event;
         assert_eq!((event.operation, event.outcome), ("member_removed", "ok"));
         assert_eq!((event.group_id, event.user_id), (Some(GROUP), Some(USER)));
+    }
+}
+
+// ---- Lookups --------------------------------------------------------------
+
+fn users(count: u128) -> Vec<Uuid> {
+    (1..=count).map(Uuid::from_u128).collect()
+}
+
+/// The two lookups of a group ask the store for the same links.
+#[tokio::test]
+async fn a_lookup_reaches_the_store_with_one_selection() {
+    let f = fixture();
+    let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let ctx = ctx();
+
+    f.service
+        .list_members(&ctx, TENANT, GROUP, ODataQuery::new())
+        .await
+        .expect("members");
+    assert_eq!(f.listed(), (LinkFilter::Group(GROUP), Some(50)));
+    f.lookup_in(TENANT, MembershipSelector::Group(GROUP))
+        .await
+        .expect("links of a group");
+    assert_eq!(f.listed(), (LinkFilter::Group(GROUP), Some(50)));
+    f.lookup_in(TENANT, MembershipSelector::Users(vec![two, one, two]))
+        .await
+        .expect("links of users");
+    let both = LinkFilter::Users([one, two].into());
+    assert_eq!(f.listed(), (both, Some(50)));
+}
+
+#[tokio::test]
+async fn a_lookup_takes_1_to_100_users() {
+    let f = fixture();
+    // The bound is on what the caller sends.
+    let mut repeated = users(100);
+    repeated.push(Uuid::from_u128(1));
+
+    for bad in [Vec::new(), users(101), repeated] {
+        let count = bad.len();
+        let refused = f.lookup_in(TENANT, MembershipSelector::Users(bad)).await;
+        let err = refused.expect_err("out of range");
+        assert!(
+            matches!(err, DomainError::Validation { .. }),
+            "{count}: {err:?}"
+        );
+        assert!(f.around.take_steps().is_empty());
+    }
+    for good in [users(1), users(100)] {
+        let selection = LinkFilter::Users(good.iter().copied().collect());
+        f.lookup_in(TENANT, MembershipSelector::Users(good))
+            .await
+            .expect("in range");
+        assert_eq!(f.listed().0, selection);
+    }
+}
+
+#[tokio::test]
+async fn a_page_has_1_to_100_links_and_a_deployment_can_lower_it() {
+    let one = || MembershipSelector::Users(users(1));
+    for (listing_max_top, asked, applied) in [
+        (200, None, 50),
+        (200, Some(1), 1),
+        (200, Some(100), 100),
+        (20, None, 20),
+        (20, Some(100), 20),
+    ] {
+        let f = fixture_paged(&["list"], true, listing_max_top);
+        f.lookup_page(TENANT, one(), asked).await.expect("in range");
+        assert_eq!(f.listed().1, Some(applied), "{listing_max_top} {asked:?}");
+    }
+    let f = fixture();
+    for bad in [0, 101, u64::MAX] {
+        let refused = f.lookup_page(TENANT, one(), Some(bad)).await;
+        let err = refused.expect_err("out of range");
+        assert!(matches!(err, DomainError::Validation { .. }), "{err:?}");
+        assert!(f.around.take_steps().is_empty());
+    }
+}
+
+/// A group that the caller cannot see is not found, and the store of the links
+/// is not even asked.
+#[tokio::test]
+async fn the_group_of_a_lookup_must_be_visible() {
+    let f = fixture();
+    let (other, absent) = (Uuid::from_u128(0xE), Uuid::from_u128(0xF));
+    f.groups.seed_as(TENANT, other, "Other");
+    *f.policy.constraints.lock().unwrap() =
+        vec![all_of(vec![owner_in(&[TENANT]), group_is(GROUP)])];
+    let ctx = ctx();
+
+    for hidden in [other, absent] {
+        let members = f
+            .service
+            .list_members(&ctx, TENANT, hidden, ODataQuery::new())
+            .await
+            .err();
+        let links = f
+            .lookup_in(TENANT, MembershipSelector::Group(hidden))
+            .await
+            .err();
+        for err in [members, links] {
+            let Some(DomainError::UserGroupNotFound { detail, .. }) = err else {
+                panic!("expected UserGroupNotFound, got {err:?}");
+            };
+            assert_eq!(detail, format!("user group {hidden} not found"));
+        }
+    }
+    assert!(f.around.take_steps().is_empty());
+}
+
+/// A provider that takes a request and never answers must not take the links
+/// with it.
+#[tokio::test(start_paused = true)]
+async fn a_hanging_identity_provider_leaves_the_links_without_names() {
+    let f = fixture();
+    // The policy of the platform names users by their tenant.
+    *f.policy.constraints.lock().unwrap() = vec![
+        all_of(vec![owner_in(&[TENANT])]),
+        all_of(vec![group_is(TENANT)]),
+    ];
+    f.around.hangs.store(true, Ordering::SeqCst);
+    let link = |user_id| MembershipLink {
+        user_id,
+        group_id: GROUP,
+    };
+    *f.around.links.lock().unwrap() = users(100).into_iter().map(link).collect();
+    let limit = std::time::Duration::from_secs(3);
+    let ctx = ctx();
+
+    let members = f
+        .service
+        .list_members(&ctx, TENANT, GROUP, ODataQuery::new());
+    let members = tokio::time::timeout(limit, members).await;
+    let links = f.lookup_in(TENANT, MembershipSelector::Group(GROUP));
+    let links = tokio::time::timeout(limit, links).await;
+
+    let members = members.expect("in time").expect("members").items;
+    let nameless = |user_id| UserGroupMember::new(user_id, None, None);
+    assert_eq!(
+        members,
+        users(100).into_iter().map(nameless).collect::<Vec<_>>()
+    );
+    let links = links.expect("in time").expect("links").items;
+    let nameless = |user_id| UserGroupMembership::new(user_id, GROUP, None, None);
+    assert_eq!(
+        links,
+        users(100).into_iter().map(nameless).collect::<Vec<_>>()
+    );
+}
+
+/// Nothing that a page waits for has a budget of its own, or the caller would
+/// wait for one after the other.
+#[tokio::test(start_paused = true)]
+async fn all_names_of_a_page_share_two_seconds() {
+    let budget = std::time::Duration::from_secs(2);
+    let ctx = ctx();
+    for (case, silent) in [
+        (
+            "the policy",
+            vec![USER_RESOURCE_TYPE, USER_GROUP_RESOURCE_TYPE],
+        ),
+        ("the policy about groups", vec![USER_GROUP_RESOURCE_TYPE]),
+        ("the identity provider", vec![]),
+    ] {
+        let f = fixture_with(&["list", "read"], true);
+        *f.policy.constraints.lock().unwrap() = vec![
+            all_of(vec![owner_in(&[TENANT])]),
+            all_of(vec![group_is(TENANT)]),
+        ];
+        *f.policy.hangs_about.lock().unwrap() = silent;
+        f.around.hangs.store(true, Ordering::SeqCst);
+        *f.around.links.lock().unwrap() = vec![MembershipLink {
+            user_id: USER,
+            group_id: GROUP,
+        }];
+        let limit = std::time::Duration::from_mins(1);
+
+        let start = tokio::time::Instant::now();
+        let links = f.lookup_in(TENANT, MembershipSelector::Group(GROUP));
+        let links = tokio::time::timeout(limit, links).await;
+        assert_eq!(start.elapsed(), budget, "links, silent: {case}");
+        assert_eq!(links.expect("in time").expect("links").items.len(), 1);
+
+        let start = tokio::time::Instant::now();
+        let members = f
+            .service
+            .list_members(&ctx, TENANT, GROUP, ODataQuery::new());
+        let members = tokio::time::timeout(limit, members).await;
+        assert_eq!(start.elapsed(), budget, "members, silent: {case}");
+        assert_eq!(members.expect("in time").expect("members").items.len(), 1);
     }
 }
 
@@ -403,8 +591,8 @@ async fn an_unusable_key_is_refused_first() {
 
 #[tokio::test]
 async fn each_operation_needs_its_own_permission_before_any_read() {
-    for granted in [pep::actions::ADD, pep::actions::REMOVE] {
-        for action in [pep::actions::ADD, pep::actions::REMOVE] {
+    for granted in pep::actions::ALL {
+        for action in pep::actions::ALL {
             let f = fixture_with(&[granted], true);
             if action == granted {
                 f.call(action, TENANT).await.expect(action);
@@ -427,7 +615,7 @@ async fn each_operation_needs_its_own_permission_before_any_read() {
 
 #[tokio::test]
 async fn the_policy_is_asked_about_the_tenant_and_the_group() {
-    for action in [pep::actions::ADD, pep::actions::REMOVE] {
+    for action in pep::actions::ALL {
         let f = fixture();
 
         f.call(action, TENANT).await.expect(action);
@@ -436,7 +624,7 @@ async fn the_policy_is_asked_about_the_tenant_and_the_group() {
         let [asked] = asked.as_slice() else {
             panic!("expected one question, got {asked:?}");
         };
-        assert_eq!(asked.action.name, action);
+        assert_eq!(asked.action.name, *action);
         assert_eq!(
             asked.resource.resource_type,
             "gts.cf.core.am.user_group_membership.v1~"
@@ -452,16 +640,16 @@ async fn the_policy_is_asked_about_the_tenant_and_the_group() {
 /// the restriction.
 #[tokio::test]
 async fn a_grant_for_one_group_reaches_the_store() {
-    for action in [pep::actions::ADD, pep::actions::REMOVE] {
+    for action in pep::actions::ALL {
         let f = fixture();
         *f.policy.constraints.lock().unwrap() =
             vec![all_of(vec![owner_in(&[TENANT]), group_is(GROUP)])];
 
         f.call(action, TENANT).await.expect(action);
 
-        let given = f.around.given.lock().unwrap();
-        assert!(!given.is_empty(), "{action}");
-        for (scope, _) in given.iter() {
+        let scopes = f.around.scopes.lock().unwrap();
+        assert!(!scopes.is_empty(), "{action}");
+        for scope in scopes.iter() {
             let [constraint] = scope.constraints() else {
                 panic!("{action}: {scope:?}");
             };
@@ -477,7 +665,7 @@ async fn a_grant_for_one_group_reaches_the_store() {
 #[tokio::test]
 async fn the_tenant_must_be_visible_and_active() {
     let (hidden, suspended) = (Uuid::from_u128(0x10), Uuid::from_u128(0x11));
-    for action in [pep::actions::ADD, pep::actions::REMOVE] {
+    for action in pep::actions::ALL {
         let f = fixture();
         seed_tenant(&f.tenants, hidden, TenantStatus::Active);
         seed_tenant(&f.tenants, suspended, TenantStatus::Suspended);
@@ -526,12 +714,14 @@ async fn a_repeated_addition_keeps_its_answer_while_user_groups_are_off() {
 }
 
 #[tokio::test]
-async fn a_removal_works_while_user_groups_are_off() {
-    let f = fixture_with(&["remove"], false);
+async fn removals_and_lookups_work_while_user_groups_are_off() {
+    let f = fixture_with(&["remove", "list"], false);
 
     f.remove(None).await.expect("removed");
-
     assert_eq!(f.around.take_steps(), [Step::Remove(LINK)]);
+
+    f.call("list", TENANT).await.expect("listed");
+    assert_eq!(f.listed().0, LinkFilter::Group(GROUP));
 }
 
 // ---- Audit ----------------------------------------------------------------

@@ -47,8 +47,10 @@ pub mod aborted {
 
     /// The new member of a user group was checked, but the checks were out of
     /// date when the member was to be stored: somebody removed a member of the
-    /// group in the meantime, for example. AM has already checked twice. The
-    /// same request, with the same idempotency key, can be sent again.
+    /// group in the meantime, or the checks took too long. Nothing was changed.
+    /// The same request, with the same idempotency key, can be sent again. AM
+    /// does not do it by itself, because the removal can have been the one of
+    /// this user.
     pub const GROUP_CHANGED: &str = "GROUP_CHANGED";
 
     /// The deletion of the user has started and is not finished, so the user

@@ -172,11 +172,22 @@ user_groups:
     #            member.
     #
     # Every replica needs the same value. AM stores the accepted mode. To change
-    # it, stop all replicas and start them with the new value. They can start at
-    # the same moment. A replica that finds that another one has just stored a
-    # different mode does not start. The change from `required` to `disabled`
-    # also needs the guard: AM starts only if it reports no role assignment for
-    # any group.
+    # it, restart the replicas with the new value. They need not stop at the
+    # same time. The first one that starts stores the new mode. From then on
+    # every replica that still runs with the old value refuses to add members
+    # with 503, until it is restarted too. Nothing else is refused. A replica
+    # that starts with the old value in between brings the old mode back.
+    #
+    # If additions stay refused with 503 although every replica has the same
+    # value, restart one replica: each start settles the mode.
+    #
+    # The change from `required` to `disabled` also needs the guard, so keep its
+    # gear until the change is done. The first replica that starts asks it about
+    # every group. Meanwhile no replica adds members, and no role can be
+    # assigned to a group. If the guard reports a role assignment or gives no
+    # answer, or if the replica is stopped meanwhile, it does not start and
+    # `required` stays. If the replica dies in between, additions stay refused
+    # until one replica is started again, with either value.
     mode: disabled
 
     # How long one call to the guard may take, in milliseconds. A call that

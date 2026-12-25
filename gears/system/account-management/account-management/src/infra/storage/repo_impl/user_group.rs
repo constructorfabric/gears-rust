@@ -36,6 +36,7 @@ use toolkit_db::secure::{
     DBRunner, DbTx, ScopeError, SecureDeleteExt, SecureEntityExt, SecureInsertExt,
     SecureOnConflict, SecureUpdateExt, TxConfig, TxIsolationLevel, is_unique_violation,
 };
+use toolkit_odata::filter::{FilterOp, ODataValue};
 use toolkit_odata::{ODataOrderBy, ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -49,7 +50,7 @@ use super::tenant_writers;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::user_group::model::{
-    NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState, group_name_key,
+    NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState, compose, group_name_key,
 };
 use crate::domain::user_group::replay::{ANSWER_LIFETIME, RequestIdentity, StoredAnswer, Written};
 use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
@@ -201,7 +202,7 @@ impl UserGroupRepo for UserGroupRepoImpl {
 
 /// The page sizes of the contract. The service checks the limit of the caller,
 /// so they only bound a query that did not go through it.
-const LIST_LIMITS: LimitCfg = LimitCfg {
+pub(super) const LIST_LIMITS: LimitCfg = LimitCfg {
     default: 50,
     max: 100,
 };
@@ -217,6 +218,20 @@ impl FieldToColumn<UserGroupFilterField> for UserGroupODataMapper {
             UserGroupFilterField::Id => user_groups::Column::Id,
             UserGroupFilterField::Name => user_groups::Column::Name,
         }
+    }
+
+    /// Bring the text that a name is compared with into the form of the stored
+    /// names, for every operator. It is not trimmed: a part of a name can start
+    /// or end with a space.
+    fn map_value(
+        _field: UserGroupFilterField,
+        _op: FilterOp,
+        value: &ODataValue,
+    ) -> Result<ODataValue, String> {
+        Ok(match value {
+            ODataValue::String(text) => ODataValue::String(compose(text)),
+            other => other.clone(),
+        })
     }
 }
 

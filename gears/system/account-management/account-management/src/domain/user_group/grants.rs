@@ -8,15 +8,19 @@
 //! A deployment without such assignments runs in [`GrantMode::Disabled`], and
 //! nobody is asked. A wrong mode would hand out roles without a check, so the
 //! mode is not only configuration. The database keeps the mode that the
-//! deployment last accepted, and [`settle_mode`] compares both at startup.
+//! deployment last accepted, and [`settle_mode`] compares both at startup. A
+//! process adds members only while the stored mode is its own.
 //!
 //! Contract: `docs/user-groups/features/feature-direct-membership.md`.
 
 use std::fmt;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::stream::{self, StreamExt, TryStreamExt};
 use serde::Deserialize;
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -36,34 +40,78 @@ pub enum GrantMode {
     Disabled,
 }
 
-impl GrantMode {
+impl fmt::Display for GrantMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        StoredGrantMode::from(*self).fmt(f)
+    }
+}
+
+/// The mode in the database. It has one value more than [`GrantMode`], and
+/// nobody can configure that one.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoredGrantMode {
+    /// See [`GrantMode::Disabled`].
+    Disabled,
+    /// See [`GrantMode::Required`].
+    Required,
+    /// Grants are being switched off: a process asks the guard whether a group
+    /// still has an assignment. It is the mode of no process, so nobody adds a
+    /// member. No reservation may become an assignment either. So what the
+    /// guard has said about a group stays true until the switch is over.
+    Closing,
+}
+
+impl StoredGrantMode {
     /// The `SMALLINT` encoding of the `user_group_grant_mode.mode` column.
     #[must_use]
     pub const fn as_smallint(self) -> i16 {
         match self {
             Self::Disabled => 0,
             Self::Required => 1,
+            Self::Closing => 2,
         }
     }
 
-    /// Decode `user_group_grant_mode.mode`. `None` for a value outside `{0, 1}`.
+    /// Decode `user_group_grant_mode.mode`. `None` for a value outside
+    /// `{0, 1, 2}`.
     #[must_use]
     pub const fn from_smallint(value: i16) -> Option<Self> {
         match value {
             0 => Some(Self::Disabled),
             1 => Some(Self::Required),
+            2 => Some(Self::Closing),
             _ => None,
         }
     }
 }
 
-impl fmt::Display for GrantMode {
+impl From<GrantMode> for StoredGrantMode {
+    fn from(mode: GrantMode) -> Self {
+        match mode {
+            GrantMode::Disabled => Self::Disabled,
+            GrantMode::Required => Self::Required,
+        }
+    }
+}
+
+impl fmt::Display for StoredGrantMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Required => "required",
             Self::Disabled => "disabled",
+            Self::Required => "required",
+            Self::Closing => "closing",
         })
     }
+}
+
+/// The stored mode as a process has read it.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GrantModeRecord {
+    pub mode: StoredGrantMode,
+    /// Goes up with every change, so it tells `closing` from a later `closing`.
+    pub revision: i64,
 }
 
 /// Decides about the roles of user groups. No database connection may be held
@@ -72,6 +120,15 @@ impl fmt::Display for GrantMode {
 pub trait GrantAuthority: Send + Sync {
     /// The mode of this process.
     fn mode(&self) -> GrantMode;
+
+    /// Whether the check of the mode at startup has passed, see
+    /// [`settle_mode`]. Until then nothing that depends on the mode may be
+    /// answered.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::ServiceUnavailable`] when it has not passed.
+    fn demand_accepted(&self) -> Result<(), DomainError>;
 
     /// Allow the caller in `ctx` to add the user to the group, which hands out
     /// every role of the group. Only `Ok` is a permission.
@@ -126,22 +183,28 @@ pub trait GrantModeRepo: Send + Sync {
     /// # Errors
     ///
     /// [`DomainError`] when the store cannot be read.
-    async fn load(&self) -> Result<Option<GrantMode>, DomainError>;
+    async fn load(&self) -> Result<Option<GrantModeRecord>, DomainError>;
 
     /// Store the first mode. If another process has stored one in the meantime,
-    /// it stays. Returns the mode that is stored now.
+    /// it stays. Returns what is stored now.
     ///
     /// # Errors
     ///
     /// [`DomainError`] when the store cannot be written.
-    async fn store_first(&self, mode: GrantMode) -> Result<GrantMode, DomainError>;
+    async fn store_first(&self, mode: StoredGrantMode) -> Result<GrantModeRecord, DomainError>;
 
-    /// Change the stored mode if it still is `from`. `false` when it is not.
+    /// Change the stored mode if nobody has changed it since `from` was read.
+    /// Returns what is stored now, or `None` when somebody has. That holds also
+    /// when the mode went away from `from` and came back.
     ///
     /// # Errors
     ///
     /// [`DomainError`] when the store cannot be written.
-    async fn change(&self, from: GrantMode, to: GrantMode) -> Result<bool, DomainError>;
+    async fn change(
+        &self,
+        from: GrantModeRecord,
+        to: StoredGrantMode,
+    ) -> Result<Option<GrantModeRecord>, DomainError>;
 
     /// One page of the user groups of all tenants in any state, in the order of
     /// their ids. `after` is the last group of the page before. An empty page
@@ -159,19 +222,16 @@ pub trait GrantModeRepo: Send + Sync {
 pub enum GrantModeError {
     /// Only a guard can tell that no assignment is left, and there is none to
     /// ask.
-    #[error(
-        "the stored grant mode is `required`, and the change to `disabled` needs the grant guard: \
-         {reason}"
-    )]
+    #[error("the grant mode cannot change to `disabled` without the grant guard: {reason}")]
     NoGuard { reason: String },
     #[error(
-        "the stored grant mode is `required` and cannot change to `disabled`: user group \
-         {group_id} of tenant {tenant_id} still has a role assignment or a reservation"
+        "the grant mode cannot change to `disabled`: user group {group_id} of tenant {tenant_id} \
+         still has a role assignment or a reservation"
     )]
     AssignmentLeft { tenant_id: Uuid, group_id: Uuid },
     #[error(
-        "the stored grant mode is `required` and cannot change to `disabled`: the grant guard \
-         gave no answer about user group {group_id} of tenant {tenant_id}"
+        "the grant mode cannot change to `disabled`: the grant guard gave no answer about user \
+         group {group_id} of tenant {tenant_id}"
     )]
     NoAnswer {
         tenant_id: Uuid,
@@ -183,29 +243,44 @@ pub enum GrantModeError {
     /// that this process is configured with.
     #[error("another process stored another grant mode at the same moment; start again")]
     Overtaken,
+    #[error("the start was cancelled before the grant mode was settled")]
+    Cancelled,
     #[error("the stored grant mode cannot be read or written: {0}")]
     Store(#[from] DomainError),
 }
+
+/// The groups that the guard is asked about at the same time, at most.
+const PARALLEL_QUESTIONS: usize = 8;
+
+/// How long the database may still take when the start is cancelled.
+const TIME_AFTER_CANCEL: Duration = Duration::from_secs(5);
 
 /// Compare the configured mode with the stored one, and store the change if it
 /// is allowed.
 ///
 /// * The first start stores the configured mode.
-/// * `disabled` can become `required` at any time.
-/// * `required` becomes `disabled` only after `guard` has said for every group
+/// * `required` can replace any stored mode at once.
+/// * `disabled` replaces `required` only after `guard` has said for every group
 ///   of every tenant that it has no assignment. Without that check the roles of
-///   a group would go to new members without a permission.
+///   a group would go to new members without a permission. The same holds for a
+///   database with groups and no stored mode.
 ///
-/// The stored mode changes only if it still is the one that was read. A process
-/// that loses this race reads the mode again and goes on if it is the
-/// configured one, so that replicas with one configuration can start together.
-/// That is safe for `disabled` too, because each process has finished its own
-/// check before it tries to store the change.
+/// For that check `closing` is stored first. From then on no process adds a
+/// member and no reservation becomes an assignment, so an answer of the guard
+/// cannot get old. An assignment that was reserved before is seen by the guard.
+/// If one is left, the guard gives no answer or `cancel` is cancelled, the mode
+/// goes back to `required`. A process that dies in between leaves `closing`,
+/// and additions stay refused until the next start settles it.
+///
+/// So do not drop the future to give up. Cancel `cancel` instead, and it ends
+/// within seconds.
+///
+/// Every change is stored only if nobody has changed the mode since it was
+/// read. A process that loses such a race reads the mode again and goes on if
+/// it is the configured one, so that replicas with one configuration can start
+/// together. Several of them can make the check at the same time.
 ///
 /// `guard` is the one to ask, or the reason why there is none.
-///
-/// A new assignment or a new group during the check would go unnoticed. That is
-/// why the mode changes in a restart of all replicas while nothing writes.
 ///
 /// # Errors
 ///
@@ -214,69 +289,192 @@ pub async fn settle_mode(
     configured: GrantMode,
     modes: &dyn GrantModeRepo,
     guard: Result<&dyn AssignmentCheck, String>,
+    cancel: &CancellationToken,
 ) -> Result<(), GrantModeError> {
-    let Some(stored) = modes.load().await? else {
-        let stored = modes.store_first(configured).await?;
-        // Replicas of a new installation may all be the first.
-        return if stored == configured {
-            Ok(())
-        } else {
-            Err(GrantModeError::Overtaken)
-        };
-    };
-    match (stored, configured) {
-        (GrantMode::Required, GrantMode::Required) | (GrantMode::Disabled, GrantMode::Disabled) => {
-            return Ok(());
-        }
-        (GrantMode::Disabled, GrantMode::Required) => {}
-        (GrantMode::Required, GrantMode::Disabled) => {
-            let guard = guard.map_err(|reason| GrantModeError::NoGuard { reason })?;
-            demand_no_assignment(modes, guard).await?;
-        }
+    match configured {
+        GrantMode::Required => finish(cancel, switch_on(modes)).await,
+        GrantMode::Disabled => switch_off(modes, guard, cancel).await,
     }
-    if !modes.change(stored, configured).await? {
-        return if modes.load().await? == Some(configured) {
-            Ok(())
-        } else {
-            Err(GrantModeError::Overtaken)
-        };
-    }
-    tracing::info!(from = %stored, to = %configured, "user group grant mode changed");
-    Ok(())
 }
 
-/// Ask `guard` about every group of every tenant, one after the other.
+/// Run a step that writes. When the start is cancelled the step may still end,
+/// because nobody can tell whether a write that was given up is carried out.
+/// But the process is about to end, so it has [`TIME_AFTER_CANCEL`] at most.
+async fn finish<T, E: Into<GrantModeError>>(
+    cancel: &CancellationToken,
+    step: impl Future<Output = Result<T, E>>,
+) -> Result<T, GrantModeError> {
+    tokio::select! {
+        biased;
+        done = step => done.map_err(Into::into),
+        () = async {
+            cancel.cancelled().await;
+            tokio::time::sleep(TIME_AFTER_CANCEL).await;
+        } => Err(GrantModeError::Cancelled),
+    }
+}
+
+async fn switch_on(modes: &dyn GrantModeRepo) -> Result<(), GrantModeError> {
+    match modes.load().await? {
+        None => store_first(modes, StoredGrantMode::Required).await,
+        Some(stored) if stored.mode == StoredGrantMode::Required => Ok(()),
+        Some(stored) => replace(modes, stored, StoredGrantMode::Required).await,
+    }
+}
+
+async fn switch_off(
+    modes: &dyn GrantModeRepo,
+    guard: Result<&dyn AssignmentCheck, String>,
+    cancel: &CancellationToken,
+) -> Result<(), GrantModeError> {
+    let Some((closing, guard)) = finish(cancel, begin_closing(modes, guard)).await? else {
+        return Ok(());
+    };
+    let checked = tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(GrantModeError::Cancelled),
+        checked = demand_no_assignment(modes, guard) => checked,
+    };
+    if let Err(err) = checked {
+        reopen(modes, closing, cancel).await;
+        return Err(err);
+    }
+    finish(cancel, replace(modes, closing, StoredGrantMode::Disabled)).await
+}
+
+/// Store `closing` if a check is needed before `disabled` can be stored. Returns
+/// it with the guard to ask, or `None` when `disabled` is stored already.
+async fn begin_closing<'a>(
+    modes: &dyn GrantModeRepo,
+    guard: Result<&'a dyn AssignmentCheck, String>,
+) -> Result<Option<(GrantModeRecord, &'a dyn AssignmentCheck)>, GrantModeError> {
+    let stored = modes.load().await?;
+    if stored.is_some_and(|stored| stored.mode == StoredGrantMode::Disabled) {
+        return Ok(None);
+    }
+    if stored.is_none() && modes.groups_after(None).await?.is_empty() {
+        // A group that appears now gets no assignment either: without a stored
+        // mode no reservation becomes one.
+        store_first(modes, StoredGrantMode::Disabled).await?;
+        return Ok(None);
+    }
+    let guard = guard.map_err(|reason| GrantModeError::NoGuard { reason })?;
+    let found = match stored {
+        Some(stored) if stored.mode == StoredGrantMode::Closing => stored,
+        Some(stored) => match change(modes, stored, StoredGrantMode::Closing).await? {
+            Some(closing) => closing,
+            None => modes.load().await?.ok_or(GrantModeError::Overtaken)?,
+        },
+        None => modes.store_first(StoredGrantMode::Closing).await?,
+    };
+    match found.mode {
+        StoredGrantMode::Closing => Ok(Some((found, guard))),
+        // Another process has settled it in the meantime.
+        StoredGrantMode::Disabled => Ok(None),
+        StoredGrantMode::Required => Err(GrantModeError::Overtaken),
+    }
+}
+
+/// Store the first mode. Replicas of a new installation may all be the first.
+async fn store_first(
+    modes: &dyn GrantModeRepo,
+    mode: StoredGrantMode,
+) -> Result<(), GrantModeError> {
+    if modes.store_first(mode).await?.mode == mode {
+        Ok(())
+    } else {
+        Err(GrantModeError::Overtaken)
+    }
+}
+
+/// Change the mode to `to`, or find that another process has done it.
+async fn replace(
+    modes: &dyn GrantModeRepo,
+    from: GrantModeRecord,
+    to: StoredGrantMode,
+) -> Result<(), GrantModeError> {
+    if change(modes, from, to).await?.is_some()
+        || modes.load().await?.is_some_and(|stored| stored.mode == to)
+    {
+        Ok(())
+    } else {
+        Err(GrantModeError::Overtaken)
+    }
+}
+
+async fn change(
+    modes: &dyn GrantModeRepo,
+    from: GrantModeRecord,
+    to: StoredGrantMode,
+) -> Result<Option<GrantModeRecord>, DomainError> {
+    let changed = modes.change(from, to).await?;
+    if changed.is_some() {
+        tracing::info!(from = %from.mode, %to, "user group grant mode changed");
+    }
+    Ok(changed)
+}
+
+/// Go back from `closing` to `required` after a check that did not succeed. The
+/// start fails for the reason of the check, whatever happens here.
+async fn reopen(modes: &dyn GrantModeRepo, closing: GrantModeRecord, cancel: &CancellationToken) {
+    match finish(cancel, change(modes, closing, StoredGrantMode::Required)).await {
+        Ok(Some(_)) => {}
+        Ok(None) => tracing::info!(
+            "another process has changed the user group grant mode in the meantime; it stays"
+        ),
+        Err(err) => tracing::error!(
+            error = %err,
+            "the user group grant mode stays `closing`; no member can be added until a start of \
+             account management settles it"
+        ),
+    }
+}
+
+/// Ask `guard` about every group of every tenant.
 async fn demand_no_assignment(
     modes: &dyn GrantModeRepo,
     guard: &dyn AssignmentCheck,
 ) -> Result<(), GrantModeError> {
     let mut last = None;
+    let mut asked = 0;
     loop {
         let page = modes.groups_after(last).await?;
         let Some(end) = page.last() else {
             return Ok(());
         };
         last = Some(end.group_id);
-        for GroupRef {
+        asked += page.len();
+        stream::iter(page)
+            .map(Ok)
+            .try_for_each_concurrent(PARALLEL_QUESTIONS, |group| {
+                demand_no_assignment_on(guard, group)
+            })
+            .await?;
+        tracing::info!(
+            groups = asked,
+            "no role assignment on the user groups asked about so far"
+        );
+    }
+}
+
+async fn demand_no_assignment_on(
+    guard: &dyn AssignmentCheck,
+    GroupRef {
+        tenant_id,
+        group_id,
+    }: GroupRef,
+) -> Result<(), GrantModeError> {
+    match guard.has_assignment(tenant_id, group_id).await {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(GrantModeError::AssignmentLeft {
             tenant_id,
             group_id,
-        } in page
-        {
-            let assigned = guard
-                .has_assignment(tenant_id, group_id)
-                .await
-                .map_err(|cause| GrantModeError::NoAnswer {
-                    tenant_id,
-                    group_id,
-                    cause: Box::new(cause),
-                })?;
-            if assigned {
-                return Err(GrantModeError::AssignmentLeft {
-                    tenant_id,
-                    group_id,
-                });
-            }
-        }
+        }),
+        Err(cause) => Err(GrantModeError::NoAnswer {
+            tenant_id,
+            group_id,
+            cause: Box::new(cause),
+        }),
     }
 }
 

@@ -1,7 +1,8 @@
 //! Newtype adapter that implements
 //! [`account_management_sdk::AccountManagementClient`] by delegating to
 //! the impl-side [`TenantService`], [`UserService`], [`ServiceAccountService`],
-//! [`UserGroupService`], and [`MetadataService`].
+//! [`UserGroupService`], [`UserGroupMembershipService`], and
+//! [`MetadataService`].
 //!
 //! Construction happens once in
 //! [`crate::gear::AccountManagementGear::init`] (or its bootstrap
@@ -42,6 +43,9 @@ use account_management_sdk::tenant::{CreateTenantRequest, Tenant, UpdateTenantRe
 use account_management_sdk::user_group::{
     CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupWriteOptions,
 };
+use account_management_sdk::user_group_membership::{
+    MembershipSelector, UserGroupMember, UserGroupMembership,
+};
 use async_trait::async_trait;
 use gts::GtsTypeId;
 use toolkit_canonical_errors::CanonicalError;
@@ -54,6 +58,7 @@ use crate::domain::service_account::service::ServiceAccountService;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::service::TenantService;
 use crate::domain::user::service::UserService;
+use crate::domain::user_group::membership::service::UserGroupMembershipService;
 use crate::domain::user_group::replay::Written;
 use crate::domain::user_group::service::UserGroupService;
 
@@ -73,11 +78,12 @@ pub struct AccountManagementClientImpl<R: TenantRepo> {
     user_service: Arc<UserService>,
     service_account_service: Arc<ServiceAccountService>,
     user_group_service: Arc<UserGroupService>,
+    user_group_membership_service: Arc<UserGroupMembershipService>,
     metadata_service: Arc<MetadataService>,
 }
 
 impl<R: TenantRepo> AccountManagementClientImpl<R> {
-    /// Build the adapter from the five already-constructed services.
+    /// Build the adapter from the six already-constructed services.
     /// `gear.rs` owns the wiring; this constructor just hooks them
     /// up behind the SDK trait.
     #[must_use]
@@ -86,6 +92,7 @@ impl<R: TenantRepo> AccountManagementClientImpl<R> {
         user_service: Arc<UserService>,
         service_account_service: Arc<ServiceAccountService>,
         user_group_service: Arc<UserGroupService>,
+        user_group_membership_service: Arc<UserGroupMembershipService>,
         metadata_service: Arc<MetadataService>,
     ) -> Self {
         Self {
@@ -93,6 +100,7 @@ impl<R: TenantRepo> AccountManagementClientImpl<R> {
             user_service,
             service_account_service,
             user_group_service,
+            user_group_membership_service,
             metadata_service,
         }
     }
@@ -356,6 +364,67 @@ where
             .update(ctx, tenant_id, group_id, expected_version, input, options)
             .await
             .and_then(Written::into_group)
+            .map_err(CanonicalError::from)
+    }
+
+    // -----------------------------------------------------------------
+    // Members of user groups
+    // -----------------------------------------------------------------
+
+    async fn add_user_group_member(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+        idempotency_key: String,
+    ) -> Result<(), CanonicalError> {
+        self.user_group_membership_service
+            .add(ctx, tenant_id, group_id, user_id, &idempotency_key)
+            .await
+            .map(drop)
+            .map_err(CanonicalError::from)
+    }
+
+    async fn remove_user_group_member(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+        options: UserGroupWriteOptions,
+    ) -> Result<(), CanonicalError> {
+        let key = options.idempotency_key.as_deref();
+        self.user_group_membership_service
+            .remove(ctx, tenant_id, group_id, user_id, key)
+            .await
+            .map(drop)
+            .map_err(CanonicalError::from)
+    }
+
+    async fn list_user_group_members(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        query: ODataQuery,
+    ) -> Result<Page<UserGroupMember>, CanonicalError> {
+        self.user_group_membership_service
+            .list_members(ctx, tenant_id, group_id, query)
+            .await
+            .map_err(CanonicalError::from)
+    }
+
+    async fn list_user_group_memberships(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        selector: MembershipSelector,
+        query: ODataQuery,
+    ) -> Result<Page<UserGroupMembership>, CanonicalError> {
+        self.user_group_membership_service
+            .list_memberships(ctx, tenant_id, selector, query)
+            .await
             .map_err(CanonicalError::from)
     }
 

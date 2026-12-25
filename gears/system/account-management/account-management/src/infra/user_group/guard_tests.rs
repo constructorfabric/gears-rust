@@ -10,6 +10,7 @@ use account_management_sdk::{
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
 use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
@@ -22,7 +23,9 @@ use crate::domain::error::DomainError;
 use crate::domain::ports::metrics::{
     DependencyMetricsPort, DependencyOp, DependencyOutcome, DependencyTarget,
 };
-use crate::domain::user_group::grants::{GrantAuthority, GrantMode, GrantModeRepo, GroupRef};
+use crate::domain::user_group::grants::{
+    GrantAuthority, GrantMode, GrantModeRecord, GrantModeRepo, GroupRef, StoredGrantMode,
+};
 
 const TENANT: Uuid = Uuid::from_u128(0xA);
 const GROUP: Uuid = Uuid::from_u128(0xB);
@@ -38,6 +41,8 @@ enum Behavior {
     /// Yes to an addition, and an assignment on the group.
     Assigned,
     Refuse,
+    /// Refuse with this reason.
+    RefuseWith(&'static str),
     Fail,
     /// It would say yes, but one moment after the time limit.
     AnswerLate,
@@ -70,10 +75,8 @@ impl Guard {
         match self.behavior {
             Behavior::Allow => Ok(false),
             Behavior::Assigned => Ok(true),
-            Behavior::Refuse => Err(UserGroupGrantGuardError::Refused {
-                reason: "ROLE_NOT_ASSIGNABLE".to_owned(),
-                detail: "secret role".to_owned(),
-            }),
+            Behavior::Refuse => refusal("ROLE_NOT_ASSIGNABLE"),
+            Behavior::RefuseWith(reason) => refusal(reason),
             Behavior::Fail => Err(UserGroupGrantGuardError::Unavailable {
                 detail: "secret host".to_owned(),
             }),
@@ -84,6 +87,13 @@ impl Guard {
             Behavior::Panic | Behavior::PanicAtOnce => panic!("the guard is broken"),
         }
     }
+}
+
+fn refusal(reason: &str) -> Result<bool, UserGroupGrantGuardError> {
+    Err(UserGroupGrantGuardError::Refused {
+        reason: reason.to_owned(),
+        detail: "secret role".to_owned(),
+    })
 }
 
 type Answer<'a, T> =
@@ -128,31 +138,40 @@ impl UserGroupGrantGuard for Guard {
 }
 
 /// A store with one group.
-struct Modes(Mutex<Option<GrantMode>>);
+struct Modes(Mutex<Option<GrantModeRecord>>);
 
 impl Modes {
-    fn stored(mode: impl Into<Option<GrantMode>>) -> Self {
-        Self(Mutex::new(mode.into()))
+    fn stored(mode: impl Into<Option<StoredGrantMode>>) -> Self {
+        let record = |mode| GrantModeRecord { mode, revision: 1 };
+        Self(Mutex::new(mode.into().map(record)))
     }
 
-    fn now(&self) -> Option<GrantMode> {
-        *self.0.lock().unwrap()
+    fn now(&self) -> Option<StoredGrantMode> {
+        self.0.lock().unwrap().map(|record| record.mode)
     }
 }
 
 #[async_trait]
 impl GrantModeRepo for Modes {
-    async fn load(&self) -> Result<Option<GrantMode>, DomainError> {
-        Ok(self.now())
+    async fn load(&self) -> Result<Option<GrantModeRecord>, DomainError> {
+        Ok(*self.0.lock().unwrap())
     }
 
-    async fn store_first(&self, mode: GrantMode) -> Result<GrantMode, DomainError> {
-        Ok(*self.0.lock().unwrap().get_or_insert(mode))
+    async fn store_first(&self, mode: StoredGrantMode) -> Result<GrantModeRecord, DomainError> {
+        let first = GrantModeRecord { mode, revision: 1 };
+        Ok(*self.0.lock().unwrap().get_or_insert(first))
     }
 
-    async fn change(&self, _from: GrantMode, to: GrantMode) -> Result<bool, DomainError> {
-        *self.0.lock().unwrap() = Some(to);
-        Ok(true)
+    async fn change(
+        &self,
+        from: GrantModeRecord,
+        to: StoredGrantMode,
+    ) -> Result<Option<GrantModeRecord>, DomainError> {
+        let changed = GrantModeRecord {
+            mode: to,
+            revision: from.revision + 1,
+        };
+        Ok(self.0.lock().unwrap().replace(changed).and(Some(changed)))
     }
 
     async fn groups_after(&self, after: Option<Uuid>) -> Result<Vec<GroupRef>, DomainError> {
@@ -199,7 +218,7 @@ async fn required(guard: &Arc<Guard>) -> PublishedGrantGuard {
     bind(&hub, "guard", guard);
     let authority = authority(GrantMode::Required, vec![sound("guard")]);
     authority
-        .start(&hub, &Modes::stored(None))
+        .start(&hub, &Modes::stored(None), &CancellationToken::new())
         .await
         .expect("start");
     authority
@@ -235,7 +254,7 @@ async fn refused_start(hub: &ClientHub, published: Vec<(GtsInstanceId, Value)>) 
     let authority = authority(GrantMode::Required, published);
 
     let err = authority
-        .start(hub, &modes)
+        .start(hub, &modes, &CancellationToken::new())
         .await
         .expect_err("the start is refused");
 
@@ -253,11 +272,15 @@ async fn required_starts_with_one_bound_roster_independent_guard() {
     bind(&hub, "guard", &guard);
     let authority = authority(GrantMode::Required, vec![sound("guard")]);
 
-    authority.start(&hub, &modes).await.expect("start");
+    authority
+        .start(&hub, &modes, &CancellationToken::new())
+        .await
+        .expect("start");
 
-    assert_eq!(modes.now(), Some(GrantMode::Required));
+    assert_eq!(modes.now(), Some(StoredGrantMode::Required));
     assert_eq!(authority.mode(), GrantMode::Required);
     assert_eq!(guard.calls(), 0, "a start asks nothing");
+    authority.demand_accepted().expect("the check has passed");
     add(&authority).await.expect("allowed");
     assert_eq!(guard.calls(), 1);
 }
@@ -343,7 +366,11 @@ async fn disabled_never_asks_the_guard() {
     for published in [Vec::new(), vec![sound("guard")]] {
         let authority = authority(GrantMode::Disabled, published);
         authority
-            .start(&hub, &Modes::stored(None))
+            .start(
+                &hub,
+                &Modes::stored(StoredGrantMode::Disabled),
+                &CancellationToken::new(),
+            )
             .await
             .expect("start");
 
@@ -362,10 +389,44 @@ async fn disabled_starts_whatever_is_published() {
     let dependent = published("other", AssignmentPolicy::RosterDependent);
     for published in [vec![sound("guard")], vec![sound("guard"), dependent]] {
         authority(GrantMode::Disabled, published)
-            .start(&ClientHub::new(), &Modes::stored(GrantMode::Disabled))
+            .start(
+                &ClientHub::new(),
+                &Modes::stored(StoredGrantMode::Disabled),
+                &CancellationToken::new(),
+            )
             .await
             .expect("start");
     }
+}
+
+/// Whoever installed the guard believes that roles of groups are checked.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_guard_that_is_not_used_is_reported() {
+    let modes = Modes::stored(StoredGrantMode::Disabled);
+    let start = async |published| {
+        let started = authority(GrantMode::Disabled, published);
+        let started = started
+            .start(&ClientHub::new(), &modes, &CancellationToken::new())
+            .await;
+        started.expect("start");
+    };
+    let warnings = |lines: &[&str]| {
+        let warnings = lines.iter().filter(|line| line.contains(" WARN "));
+        warnings.map(ToString::to_string).collect::<Vec<_>>()
+    };
+
+    start(Vec::new()).await;
+    logs_assert(|lines| match warnings(lines).as_slice() {
+        [] => Ok(()),
+        other => Err(format!("nothing to report, got {other:?}")),
+    });
+
+    start(vec![sound("guard")]).await;
+    logs_assert(|lines| match warnings(lines).as_slice() {
+        [line] if line.contains("guard.v1") && line.contains("`disabled`") => Ok(()),
+        other => Err(format!("expected one warning, got {other:?}")),
+    });
 }
 
 // ── the change from `required` to `disabled` ─────────────────────────
@@ -373,11 +434,14 @@ async fn disabled_starts_whatever_is_published() {
 async fn switch_off(
     hub: &ClientHub,
     published: Vec<(GtsInstanceId, Value)>,
-) -> (Result<(), String>, Option<GrantMode>) {
-    let modes = Modes::stored(GrantMode::Required);
+) -> (Result<(), String>, Option<StoredGrantMode>) {
+    let modes = Modes::stored(StoredGrantMode::Required);
     let authority = authority(GrantMode::Disabled, published);
-    let started = authority.start(hub, &modes).await;
+    let started = authority
+        .start(hub, &modes, &CancellationToken::new())
+        .await;
     if started.is_err() {
+        assert_unavailable(&authority.demand_accepted().expect_err("not accepted"));
         assert_unavailable(&add(&authority).await.expect_err("no permission"));
     }
     (started.map_err(|err| format!("{err:#}")), modes.now())
@@ -392,7 +456,7 @@ async fn grants_are_switched_off_when_the_guard_reports_no_assignment() {
     let (started, stored) = switch_off(&hub, vec![sound("guard")]).await;
 
     started.expect("start");
-    assert_eq!(stored, Some(GrantMode::Disabled));
+    assert_eq!(stored, Some(StoredGrantMode::Disabled));
     assert_eq!(guard.calls(), 1);
 }
 
@@ -413,7 +477,7 @@ async fn grants_stay_on_unless_the_guard_clearly_reports_no_assignment() {
 
         let message = started.expect_err("the start is refused");
         assert!(message.contains(&GROUP.to_string()), "{message}");
-        assert_eq!(stored, Some(GrantMode::Required), "{behavior:?}");
+        assert_eq!(stored, Some(StoredGrantMode::Required), "{behavior:?}");
     }
 }
 
@@ -430,7 +494,7 @@ async fn grants_stay_on_without_exactly_one_bound_guard() {
 
         let message = started.expect_err("the start is refused");
         assert!(message.contains(reason), "{reason}: {message}");
-        assert_eq!(stored, Some(GrantMode::Required));
+        assert_eq!(stored, Some(StoredGrantMode::Required));
     }
 }
 
@@ -460,6 +524,68 @@ async fn a_refusal_carries_the_reason_of_the_guard() {
         panic!("expected UserGroupGrantRefused, got {err:?}");
     };
     assert_eq!((&*reason, &*detail), ("ROLE_NOT_ASSIGNABLE", "secret role"));
+}
+
+/// The reason goes to the client and into the audit line, so the guard cannot
+/// put any text there, and no reason that says something else in AM.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn only_a_reason_in_the_documented_form_is_passed_on() {
+    const LONGEST: &str = "A234567890B234567890C234567890D234567890E234567890F234567890_234";
+    const TOO_LONG: &str = "A234567890B234567890C234567890D234567890E234567890F234567890_2345";
+    assert_eq!((LONGEST.len(), TOO_LONG.len()), (64, 65));
+    let reason_for = async |given| {
+        let authority = required(&Guard::new(Behavior::RefuseWith(given))).await;
+        let err = add(&authority).await.expect_err("refused");
+        let DomainError::UserGroupGrantRefused { reason, .. } = err else {
+            panic!("expected UserGroupGrantRefused, got {err:?}");
+        };
+        // The other question must not bring it into the log either.
+        let blocked = authority.blocks_deletion(TENANT, GROUP).await;
+        blocked.expect_err("no answer");
+        reason
+    };
+
+    for good in ["R", "ROLE_2_NOT_ASSIGNABLE", LONGEST] {
+        assert_eq!(reason_for(good).await, good);
+    }
+    assert!(!logs_contain(" ERROR "));
+
+    let bad = [
+        "",
+        "role_not_assignable",
+        "Role",
+        "2_ROLES",
+        "_ROLE",
+        "ROLE NOT ASSIGNABLE",
+        "ROLE-NOT-ASSIGNABLE",
+        "R\u{d6}LE",
+        "ROLE\nam.events: ok",
+        TOO_LONG,
+        "CROSS_TENANT_DENIED",
+        "GROUP_DELETING",
+        "USER_NOT_FOUND",
+        "REFUSED_BY_GRANT_AUTHORITY",
+    ];
+    for bad in bad {
+        assert_eq!(
+            reason_for(bad).await,
+            "REFUSED_BY_GRANT_AUTHORITY",
+            "{bad:?}"
+        );
+    }
+    logs_assert(|lines| {
+        let errors = lines.iter().filter(|line| line.contains(" ERROR "));
+        let errors = errors.count();
+        // One for each of the two questions.
+        if errors != 2 * bad.len() {
+            return Err(format!("{errors} errors"));
+        }
+        let known = ["REFUSED_BY_GRANT_AUTHORITY", "", "Role"];
+        let mut unusable = bad.iter().filter(|bad| !known.contains(bad));
+        let leak = unusable.find(|bad| lines.iter().any(|line| line.contains(**bad)));
+        leak.map_or(Ok(()), |leak| Err(format!("{leak} is in the log")))
+    });
 }
 
 #[tokio::test(start_paused = true)]
@@ -515,15 +641,19 @@ async fn nothing_is_permitted_after_a_start_without_a_store() {
 
     #[async_trait]
     impl GrantModeRepo for NoStore {
-        async fn load(&self) -> Result<Option<GrantMode>, DomainError> {
+        async fn load(&self) -> Result<Option<GrantModeRecord>, DomainError> {
             Err(DomainError::service_unavailable("no database"))
         }
 
-        async fn store_first(&self, _: GrantMode) -> Result<GrantMode, DomainError> {
+        async fn store_first(&self, _: StoredGrantMode) -> Result<GrantModeRecord, DomainError> {
             unreachable!("nothing was loaded")
         }
 
-        async fn change(&self, _: GrantMode, _: GrantMode) -> Result<bool, DomainError> {
+        async fn change(
+            &self,
+            _: GrantModeRecord,
+            _: StoredGrantMode,
+        ) -> Result<Option<GrantModeRecord>, DomainError> {
             unreachable!("nothing was loaded")
         }
 
@@ -537,7 +667,9 @@ async fn nothing_is_permitted_after_a_start_without_a_store() {
     for mode in [GrantMode::Required, GrantMode::Disabled] {
         let authority = authority(mode, vec![sound("guard")]);
 
-        let started = authority.start(&hub, &NoStore).await;
+        let started = authority
+            .start(&hub, &NoStore, &CancellationToken::new())
+            .await;
 
         started.expect_err("no database");
         assert_unavailable(&add(&authority).await.expect_err("not started"));
@@ -578,7 +710,7 @@ async fn every_question_is_counted_with_its_outcome() {
         let authority = authority(GrantMode::Required, vec![sound("guard")])
             .with_metrics(Arc::clone(&counted) as _);
         authority
-            .start(&hub, &Modes::stored(None))
+            .start(&hub, &Modes::stored(None), &CancellationToken::new())
             .await
             .expect("start");
 
@@ -630,6 +762,7 @@ async fn nothing_is_permitted_before_the_start() {
     for mode in [GrantMode::Required, GrantMode::Disabled] {
         let authority = authority(mode, vec![sound("guard")]);
 
+        assert_unavailable(&authority.demand_accepted().expect_err("not started"));
         assert_unavailable(&add(&authority).await.expect_err("not started"));
         let err = authority.blocks_deletion(TENANT, GROUP).await;
         assert_unavailable(&err.expect_err("not started"));

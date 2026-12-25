@@ -10,14 +10,14 @@ use toolkit::api::operation_builder::{
 
 use crate::api::rest::{dto, handlers};
 
-const API_TAG: &str = "User Groups";
+pub(super) const API_TAG: &str = "User Groups";
 
 const COLLECTION_PATH: &str = "/account-management/v1/tenants/{tenant_id}/user-groups";
 const ENTRY_PATH: &str = "/account-management/v1/tenants/{tenant_id}/user-groups/{group_id}";
 
-const TENANT_PARAM: &str = "UUID of the tenant that owns the user groups";
-const GROUP_PARAM: &str = "User group UUID";
-const UNAVAILABLE: &str = "Policy service or database unavailable";
+pub(super) const TENANT_PARAM: &str = "UUID of the tenant that owns the user groups";
+pub(super) const GROUP_PARAM: &str = "User group UUID";
+pub(super) const UNAVAILABLE: &str = "Policy service or database unavailable";
 const TOO_LARGE: &str = "The request body is over the size limit";
 const NOT_JSON: &str = "The `Content-Type` of the request is not `application/json`";
 
@@ -45,7 +45,7 @@ fn if_match() -> ParamSpec {
     )
 }
 
-fn idempotency_key() -> ParamSpec {
+pub(super) fn idempotency_key() -> ParamSpec {
     ParamSpec::header("Idempotency-Key").description(
         "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is \
          400. For 24 hours a repeated request with the same key gets the first successful answer \
@@ -53,7 +53,7 @@ fn idempotency_key() -> ParamSpec {
     )
 }
 
-fn idempotency_replayed() -> ResponseHeaderSpec {
+pub(super) fn idempotency_replayed() -> ResponseHeaderSpec {
     ResponseHeaderSpec::new(
         "Idempotency-Replayed",
         "`true` when this is the stored answer to a repeated request. Absent otherwise.",
@@ -105,9 +105,10 @@ pub(super) fn register_user_groups_routes(
         .description(
             "List the user groups of the tenant that the caller may see, also the ones that are \
              being deleted. The default order is by `name` and then by `id`. `$filter` and \
-             `$orderby` accept `id` and `name`. On `name`, `eq`, `ne` and `in` regard letter \
-             case. `contains`, `startswith` and `endswith` regard it on PostgreSQL, and ignore \
-             it for ASCII letters on SQLite. \
+             `$orderby` accept `id` and `name`. A text that is compared with `name` is composed \
+             (Unicode NFC) like the stored names. `eq`, `ne` and `in` regard letter case. \
+             `contains`, `startswith` and `endswith` regard it on PostgreSQL, and ignore it for \
+             ASCII letters on SQLite. `$select` is 400. \
              `limit` is 1 to 100, anything else is 400. A cursor continues only the list it was \
              issued for: with another `$filter`, tenant, caller or visibility of the caller it \
              is 400 `FILTER_MISMATCH`.",

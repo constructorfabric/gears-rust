@@ -1447,6 +1447,8 @@ dependencies = [
  "cf-gears-account-management-sdk",
  "cf-gears-authz-resolver",
  "cf-gears-authz-resolver-sdk",
+ "cf-gears-credstore-sdk",
+ "cf-gears-keycloak-idp-plugin",
  "cf-gears-resource-group",
  "cf-gears-resource-group-sdk",
  "cf-gears-static-idp-plugin",
@@ -1496,6 +1498,7 @@ dependencies = [
  "unicode-normalization",
  "utoipa",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]

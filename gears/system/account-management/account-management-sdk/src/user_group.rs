@@ -121,8 +121,8 @@ pub struct UserGroupWriteOptions {
     ///
     /// A repeated request with the same key gets the first answer again and
     /// changes nothing, for 24 hours. The key belongs to the caller, the
-    /// tenant, the operation and the group. AM refuses the key when the rest
-    /// of the request differs
+    /// tenant, the operation, the group and, for a member, the user. AM refuses
+    /// the key when the rest of the request differs
     /// ([`IDEMPOTENCY_KEY_REUSED`](crate::reason::aborted::IDEMPOTENCY_KEY_REUSED)).
     /// Only successful answers are kept. REST carries the key in the
     /// `Idempotency-Key` header.

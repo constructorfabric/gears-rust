@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use account_management_sdk::{
     IdpGetUserRequest, IdpPluginClient, IdpUser, IdpUserOperationFailure,
@@ -15,10 +16,11 @@ use account_management_sdk::{
 use async_trait::async_trait;
 use time::OffsetDateTime;
 use toolkit_macros::domain_model;
+use toolkit_odata::{ODataQuery, Page, PageInfo};
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
-use super::model::{AdditionOutcome, AdmissionSnapshot};
+use super::model::{AdmissionSnapshot, LinkFilter, MembershipLink};
 use super::repo::UserGroupMembershipRepo;
 use crate::domain::error::DomainError;
 use crate::domain::user_group::grants::{GrantAuthority, GrantMode};
@@ -27,7 +29,7 @@ use crate::domain::user_group::repo::ChangeRecord;
 
 /// A question of the service, with the ids of tenant, group and user.
 #[domain_model]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Step {
     Snapshot([Uuid; 3], GrantMode),
     /// Tenant and user.
@@ -36,6 +38,8 @@ pub enum Step {
     AskAuthority([Uuid; 4]),
     Commit([Uuid; 3], GrantMode, AdmissionSnapshot),
     Remove([Uuid; 3]),
+    /// Tenant, selection and page.
+    List(Uuid, LinkFilter, ODataQuery),
 }
 
 type Answer<T> = Box<dyn Fn() -> Result<T, DomainError> + Send + Sync>;
@@ -44,36 +48,43 @@ type Answer<T> = Box<dyn Fn() -> Result<T, DomainError> + Send + Sync>;
 #[domain_model]
 pub struct Surroundings {
     steps: Mutex<Vec<Step>>,
-    /// What the store was given with each call.
-    pub given: Mutex<Vec<(AccessScope, ChangeRecord)>>,
-    /// `Ok(None)` is a new snapshot. Each one has another revision.
+    /// The scope of each call to the store.
+    pub scopes: Mutex<Vec<AccessScope>>,
+    /// The record of each write to the store and of each snapshot.
+    pub records: Mutex<Vec<ChangeRecord>>,
+    /// `Ok(None)` is a new snapshot.
     pub snapshot: Mutex<Answer<Option<StoredAnswer>>>,
     pub user: Mutex<Result<(), IdpUserOperationFailure>>,
     pub authority: Mutex<Answer<()>>,
     /// The results of the next commits. Then every commit succeeds.
-    pub commits: Mutex<VecDeque<Result<AdditionOutcome, DomainError>>>,
+    pub commits: Mutex<VecDeque<Result<Written<()>, DomainError>>>,
+    /// The rows of every lookup.
+    pub links: Mutex<Vec<MembershipLink>>,
+    /// Whether the identity provider never answers.
+    pub hangs: AtomicBool,
 }
 
 impl Default for Surroundings {
     fn default() -> Self {
         Self {
             steps: Mutex::default(),
-            given: Mutex::default(),
+            scopes: Mutex::default(),
+            records: Mutex::default(),
             snapshot: Mutex::new(Box::new(|| Ok(None))),
             user: Mutex::new(Ok(())),
             authority: Mutex::new(Box::new(|| Ok(()))),
             commits: Mutex::default(),
+            links: Mutex::default(),
+            hangs: AtomicBool::default(),
         }
     }
 }
 
-/// The `number`th snapshot of a test, counted from 1.
-pub fn snapshot(number: i64) -> AdmissionSnapshot {
-    AdmissionSnapshot {
-        membership_revision: number,
-        deadline: OffsetDateTime::UNIX_EPOCH,
-    }
-}
+/// Every new snapshot.
+pub const SNAPSHOT: AdmissionSnapshot = AdmissionSnapshot {
+    membership_revision: 7,
+    deadline: OffsetDateTime::UNIX_EPOCH,
+};
 
 impl Surroundings {
     /// The questions since the last time this was asked.
@@ -86,8 +97,8 @@ impl Surroundings {
     }
 
     fn give(&self, scope: &AccessScope, record: &ChangeRecord) {
-        let given = (scope.clone(), record.clone());
-        self.given.lock().expect("lock").push(given);
+        self.scopes.lock().expect("lock").push(scope.clone());
+        self.records.lock().expect("lock").push(record.clone());
     }
 }
 
@@ -105,13 +116,7 @@ impl UserGroupMembershipRepo for Surroundings {
         self.step(Step::Snapshot([tenant_id, group_id, user_id], mode));
         self.give(scope, record);
         let answer = (*self.snapshot.lock().expect("lock"))()?;
-        let steps = self.steps.lock().expect("lock");
-        let snapshots = steps
-            .iter()
-            .filter(|step| matches!(step, Step::Snapshot(..)))
-            .count();
-        let number = i64::try_from(snapshots).expect("a small number");
-        Ok(answer.map_or_else(|| Written::Fresh(snapshot(number)), Written::Replayed))
+        Ok(answer.map_or(Written::Fresh(SNAPSHOT), Written::Replayed))
     }
 
     async fn commit_addition(
@@ -123,7 +128,7 @@ impl UserGroupMembershipRepo for Surroundings {
         mode: GrantMode,
         snapshot: &AdmissionSnapshot,
         record: &ChangeRecord,
-    ) -> Result<AdditionOutcome, DomainError> {
+    ) -> Result<Written<()>, DomainError> {
         self.step(Step::Commit(
             [tenant_id, group_id, user_id],
             mode,
@@ -131,7 +136,7 @@ impl UserGroupMembershipRepo for Surroundings {
         ));
         self.give(scope, record);
         let next = self.commits.lock().expect("lock").pop_front();
-        next.unwrap_or(Ok(AdditionOutcome::Committed))
+        next.unwrap_or(Ok(Written::Fresh(())))
     }
 
     async fn remove(
@@ -146,12 +151,35 @@ impl UserGroupMembershipRepo for Surroundings {
         self.give(scope, record);
         Ok(Written::Fresh(()))
     }
+
+    /// Answers with [`Surroundings::links`], whatever is asked.
+    async fn list(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        filter: &LinkFilter,
+        query: &ODataQuery,
+    ) -> Result<Page<MembershipLink>, DomainError> {
+        self.step(Step::List(tenant_id, filter.clone(), query.clone()));
+        self.scopes.lock().expect("lock").push(scope.clone());
+        let items = self.links.lock().expect("lock").clone();
+        let page_info = PageInfo {
+            next_cursor: None,
+            prev_cursor: None,
+            limit: query.limit.expect("the service sets the page size"),
+        };
+        Ok(Page { items, page_info })
+    }
 }
 
 #[async_trait]
 impl GrantAuthority for Surroundings {
     fn mode(&self) -> GrantMode {
         GrantMode::Required
+    }
+
+    fn demand_accepted(&self) -> Result<(), DomainError> {
+        Ok(())
     }
 
     async fn admit_addition(
@@ -183,6 +211,9 @@ impl IdpPluginClient for Surroundings {
         req: &IdpGetUserRequest,
     ) -> Result<IdpUser, IdpUserOperationFailure> {
         self.step(Step::ReadUser([req.tenant_context.tenant_id, req.user_id]));
+        if self.hangs.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         let answer = self.user.lock().expect("lock").clone();
         answer.map(|()| IdpUser::new(req.user_id, "user"))
     }

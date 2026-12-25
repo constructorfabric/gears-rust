@@ -85,6 +85,16 @@ pub const SERVICE_ACCOUNT_RESOURCE_TYPE: &str = gts_id!("cf.core.am.service_acco
 /// groups that Resource Group stores.
 pub const USER_GROUP_RESOURCE_TYPE: &str = gts_id!("cf.core.am.user_group.v1~");
 
+/// AM **user group membership** resource: the links between users and the
+/// groups of [`USER_GROUP_RESOURCE_TYPE`]. RBAC/PEP authorizes add / remove /
+/// list against it. A right to change a group is no right to change its
+/// members.
+///
+/// Errors about a member do not carry it. They are about the group
+/// ([`USER_GROUP_RESOURCE_TYPE`]) or the user ([`USER_RESOURCE_TYPE`]).
+pub const USER_GROUP_MEMBERSHIP_RESOURCE_TYPE: &str =
+    gts_id!("cf.core.am.user_group_membership.v1~");
+
 /// Registry-owned RG type identifier for the AM user-group **container** type.
 ///
 /// Used by:
@@ -125,6 +135,8 @@ pub const USER_GROUP_RG_TYPE_CODE: &str = gts_id!("cf.core.rg.group.v2~cf.core.a
 //     with an id-only body.
 //   * `user_group.v1~` -- registered via [`UserGroupV1`] below, with an
 //     id-only body.
+//   * `user_group_membership.v1~` -- registered via [`UserGroupMembershipV1`]
+//     below, with an id-only body.
 
 // ---------------------------------------------------------------------------
 // AM resource type schema mirrors
@@ -419,6 +431,22 @@ pub struct UserGroupV1 {
     pub id: gts::GtsInstanceId,
 }
 
+/// GTS type-schema mirror for the AM **user group membership** PEP resource
+/// (`gts.cf.core.am.user_group_membership.v1~`, enforced by
+/// `UserGroupMembershipService`'s `pep::USER_GROUP_MEMBERSHIP`). See
+/// [`TenantV1`] for the RBAC-authorizability rationale.
+#[gts_type_schema(
+    dir_path = "schemas",
+    type_id = gts_id!("cf.core.am.user_group_membership.v1~"),
+    description = "Account Management user group membership — links between users and tenant-owned user groups, RBAC/PEP target type",
+    properties = "id",
+    base = true
+)]
+pub struct UserGroupMembershipV1 {
+    /// Required by the `gts-macros` base-struct contract; inert for authorization.
+    pub id: gts::GtsInstanceId,
+}
+
 /// GTS type-schema mirror for the AM **conversion request** PEP resource
 /// (`gts.cf.core.am.conversion_request.v1~`, enforced by `ConversionService`'s
 /// `pep::CONVERSION`). See [`TenantV1`] for the RBAC-authorizability rationale.
@@ -689,6 +717,10 @@ mod resource_type_tests {
             blob.contains(&format!("gts://{}\"", super::USER_GROUP_RESOURCE_TYPE)),
             "user_group.v1~ type schema not registered in inventory"
         );
+        assert!(
+            blob.contains(super::USER_GROUP_MEMBERSHIP_RESOURCE_TYPE),
+            "user_group_membership.v1~ type schema not registered in inventory"
+        );
     }
 
     /// The generated `TYPE_ID` const is the source-of-truth tie between the
@@ -706,6 +738,10 @@ mod resource_type_tests {
             super::SERVICE_ACCOUNT_RESOURCE_TYPE
         );
         assert_eq!(super::UserGroupV1::TYPE_ID, super::USER_GROUP_RESOURCE_TYPE);
+        assert_eq!(
+            super::UserGroupMembershipV1::TYPE_ID,
+            super::USER_GROUP_MEMBERSHIP_RESOURCE_TYPE
+        );
     }
 }
 

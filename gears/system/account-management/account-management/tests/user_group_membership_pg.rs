@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use common::Harness;
-use common::membership::{Members, Settings, assert_fresh};
+use common::membership::{Members, Settings, assert_conflict, assert_fresh};
 use common::pg::{PgHarness, bring_up_postgres};
 
 async fn database() -> (Harness, PgHarness) {
@@ -66,7 +66,7 @@ async fn hold_write_row(postgres: &PgHarness, tenant: Uuid) -> sea_orm::Database
 /// The time of the commit is taken after the wait for the lock. The start of
 /// the transaction would be before the deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_addition_that_waits_for_the_lock_past_its_deadline_starts_again() {
+async fn an_addition_that_waits_for_the_lock_past_its_deadline_is_refused() {
     const LIFETIME: Duration = Duration::from_secs(3);
     let (harness, postgres) = database().await;
     let settings = Settings {
@@ -89,9 +89,9 @@ async fn an_addition_that_waits_for_the_lock_past_its_deadline_starts_again() {
     tokio::time::sleep(LIFETIME).await;
     holder.commit().await.expect("commit");
 
-    assert_fresh(addition.await.expect("join"));
-    assert_eq!(m.asked(), (2, 2), "both were asked again");
-    assert_eq!(m.of(group).await, [user]);
+    assert_conflict(addition.await.expect("join"), "GROUP_CHANGED");
+    assert_eq!(m.asked(), (1, 1));
+    assert!(m.of(group).await.is_empty());
 }
 
 /// An addition has seen that no deletion of the user is recorded, and has not

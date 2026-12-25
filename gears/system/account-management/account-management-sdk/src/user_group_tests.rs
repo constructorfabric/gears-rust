@@ -12,8 +12,8 @@ use super::{
 };
 use crate::{
     AccountManagementClient, CreateTenantRequest, IdpNewUser, IdpServiceAccountCredentials,
-    IdpServiceAccountSummary, IdpUser, IdpUserPatch, ListUsersQuery, MetadataEntry, Tenant,
-    USER_GROUP_RESOURCE_TYPE, UpdateTenantRequest, UpsertMetadataRequest,
+    IdpServiceAccountSummary, IdpUser, IdpUserPatch, ListUsersQuery, MembershipSelector,
+    MetadataEntry, Tenant, USER_GROUP_RESOURCE_TYPE, UpdateTenantRequest, UpsertMetadataRequest,
 };
 
 #[test]
@@ -54,7 +54,7 @@ fn a_state_has_a_stable_spelling() {
 async fn a_client_without_user_groups_answers_unimplemented() {
     let client: &dyn AccountManagementClient = &ClientWithoutUserGroups;
     let ctx = SecurityContext::anonymous();
-    let (tenant, group) = (Uuid::new_v4(), Uuid::new_v4());
+    let (tenant, group, user) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 
     let answers = [
         client
@@ -79,6 +79,27 @@ async fn a_client_without_user_groups_answers_unimplemented() {
                 1,
                 UpdateUserGroupRequest::new(),
                 UserGroupWriteOptions::default(),
+            )
+            .await
+            .err(),
+        client
+            .add_user_group_member(&ctx, tenant, group, user, "k".to_owned())
+            .await
+            .err(),
+        client
+            .remove_user_group_member(&ctx, tenant, group, user, UserGroupWriteOptions::default())
+            .await
+            .err(),
+        client
+            .list_user_group_members(&ctx, tenant, group, ODataQuery::new())
+            .await
+            .err(),
+        client
+            .list_user_group_memberships(
+                &ctx,
+                tenant,
+                MembershipSelector::Group(group),
+                ODataQuery::new(),
             )
             .await
             .err(),

@@ -8,7 +8,8 @@
 //!    the deletion of the group from then on.
 //! 2. [`TestGrantAuthority::activate`] asks AM whether the group can get a role.
 //!    Only a yes turns the reservation into an assignment. A no removes it, and
-//!    without an answer it stays a reservation.
+//!    without an answer it stays a reservation. For the answer of a real AM see
+//!    [`TestGrantAuthority::over`].
 //!
 //! [`TestGrantAuthority::assign`] does both. A test that needs something to
 //! happen in between calls them one by one.
@@ -21,9 +22,11 @@ use std::sync::{Arc, Mutex};
 
 use account_management::domain::error::DomainError;
 use account_management::domain::user_group::grants::{
-    AssignmentCheck, GrantMode, GrantModeError, GrantModeRepo, GroupRef, settle_mode,
+    AssignmentCheck, GrantMode, GrantModeError, GrantModeRecord, GrantModeRepo, GroupRef,
+    StoredGrantMode, settle_mode,
 };
 use account_management::infra::storage::repo_impl::{AmDbProvider, GrantModeRepoImpl};
+use account_management::infra::user_group::guard::PublishedGrantGuard;
 use account_management_sdk::{
     AssignmentPolicy, MemberAddition, UserGroupGrantGuard, UserGroupGrantGuardError,
     UserGroupGrantGuardSpecV1,
@@ -31,6 +34,7 @@ use account_management_sdk::{
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::Barrier;
+use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
 use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
@@ -98,6 +102,10 @@ struct State {
     /// Every decision with its group, in order.
     decisions: Vec<(Uuid, Decision)>,
     meanwhile: VecDeque<Meanwhile>,
+    /// As `meanwhile`, for the question about assignments.
+    during_check: VecDeque<Meanwhile>,
+    /// As `meanwhile`, for the answer of AM about a group.
+    before_activation: VecDeque<Meanwhile>,
 }
 
 pub struct TestGrantAuthority {
@@ -125,6 +133,16 @@ impl TestGrantAuthority {
     pub fn for_every_group() -> Arc<Self> {
         Self::new(AssignmentPolicy::RosterIndependent, |_, _| async {
             Ok(true)
+        })
+    }
+
+    /// A sound authority in which every group can get a role as long as the AM
+    /// with this database lets groups have roles at all.
+    pub fn over(db: &Arc<AmDbProvider>) -> Arc<Self> {
+        let db = Arc::clone(db);
+        Self::new(AssignmentPolicy::RosterIndependent, move |_, _| {
+            let modes = GrantModeRepoImpl::new(Arc::clone(&db));
+            async move { grants_are_on(&modes).await }
         })
     }
 
@@ -169,7 +187,12 @@ impl TestGrantAuthority {
             let reserved = reserved.expect("the reservation exists");
             (reserved.tenant_id, reserved.group_id)
         };
-        match (self.eligible)(tenant_id, group_id).await {
+        let answer = (self.eligible)(tenant_id, group_id).await;
+        let meanwhile = self.state.lock().unwrap().before_activation.pop_front();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile.await;
+        }
+        match answer {
             Ok(true) => {
                 let mut state = self.state.lock().unwrap();
                 let reserved = state.assignments.iter_mut().find(|a| a.id == reservation);
@@ -227,6 +250,20 @@ impl TestGrantAuthority {
     pub fn meanwhile(&self, happens: impl Future<Output = ()> + Send + 'static) {
         let mut state = self.state.lock().unwrap();
         state.meanwhile.push_back(Box::pin(happens));
+    }
+
+    /// Let this happen after the next answer about the assignments of a group
+    /// that has none yet, before AM gets it.
+    pub fn during_check(&self, happens: impl Future<Output = ()> + Send + 'static) {
+        let mut state = self.state.lock().unwrap();
+        state.during_check.push_back(Box::pin(happens));
+    }
+
+    /// Let this happen after the next answer of AM about a group that has none
+    /// yet, before the authority acts on it.
+    pub fn before_activation(&self, happens: impl Future<Output = ()> + Send + 'static) {
+        let mut state = self.state.lock().unwrap();
+        state.before_activation.push_back(Box::pin(happens));
     }
 
     /// Count a question and behave as told.
@@ -321,12 +358,151 @@ impl UserGroupGrantGuard for TestGrantAuthority {
         group_id: Uuid,
     ) -> Result<bool, UserGroupGrantGuardError> {
         self.take_question().await?;
-        let state = self.state.lock().unwrap();
-        Ok(state
-            .assignments
-            .iter()
-            .any(|a| (a.tenant_id, a.group_id) == (tenant_id, group_id)))
+        let (blocked, during_check) = {
+            let mut state = self.state.lock().unwrap();
+            let blocked = state
+                .assignments
+                .iter()
+                .any(|a| (a.tenant_id, a.group_id) == (tenant_id, group_id));
+            (blocked, state.during_check.pop_front())
+        };
+        if let Some(during_check) = during_check {
+            during_check.await;
+        }
+        Ok(blocked)
     }
+}
+
+/// What AM answers about an active group. While grants are being switched off
+/// it gives no answer, because its processes have another mode.
+async fn grants_are_on(modes: &dyn GrantModeRepo) -> Result<bool, String> {
+    let stored = modes.load().await.map_err(|err| err.to_string())?;
+    match stored.map(|stored| stored.mode) {
+        Some(StoredGrantMode::Required) => Ok(true),
+        Some(StoredGrantMode::Disabled) => Ok(false),
+        other => Err(format!("the stored mode is {other:?}")),
+    }
+}
+
+// ── Starts of AM ─────────────────────────────────────────────────────
+
+/// Start a process of AM with this mode beside the authority. The error is the
+/// reason why it does not start.
+pub async fn start_beside(
+    authority: &Arc<TestGrantAuthority>,
+    db: &Arc<AmDbProvider>,
+    mode: GrantMode,
+) -> Result<PublishedGrantGuard, String> {
+    start_unless(&CancellationToken::new(), authority, db, mode).await
+}
+
+/// As [`start_beside`], for a start that can be cancelled.
+pub async fn start_unless(
+    cancelled: &CancellationToken,
+    authority: &Arc<TestGrantAuthority>,
+    db: &Arc<AmDbProvider>,
+    mode: GrantMode,
+) -> Result<PublishedGrantGuard, String> {
+    let hub = ClientHub::new();
+    authority.bind(&hub, "guard");
+    let published = vec![authority.instance("guard")];
+    let grants = PublishedGrantGuard::new(mode, std::time::Duration::from_secs(30), published);
+    let modes = GrantModeRepoImpl::new(Arc::clone(db));
+    let started = grants.start(&hub, &modes, cancelled).await;
+    started.map(|()| grants).map_err(|err| format!("{err:#}"))
+}
+
+pub async fn stored_mode(db: &Arc<AmDbProvider>) -> Option<StoredGrantMode> {
+    let modes = GrantModeRepoImpl::new(Arc::clone(db));
+    let stored = modes.load().await.expect("load");
+    stored.map(|stored| stored.mode)
+}
+
+/// Store this mode, whatever is stored now, as another process would.
+pub async fn store_mode(db: &Arc<AmDbProvider>, mode: StoredGrantMode) {
+    let modes = GrantModeRepoImpl::new(Arc::clone(db));
+    let stored = modes.store_first(mode).await.expect("store");
+    if stored.mode != mode {
+        changed(&modes, stored, mode).await;
+    }
+}
+
+/// On a database without a mode.
+pub async fn assert_the_mode_changes_only_from_what_was_read(modes: &GrantModeRepoImpl) {
+    use StoredGrantMode::{Closing, Disabled, Required};
+    let nothing = GrantModeRecord {
+        mode: Required,
+        revision: 1,
+    };
+    assert_unchanged(modes, None, nothing).await;
+
+    let first = modes.store_first(Required).await.expect("store");
+    let second = modes.store_first(Disabled).await.expect("store");
+    assert_eq!((first.mode, second), (Required, first), "the first stays");
+
+    let closing = changed(modes, first, Closing).await;
+    assert_unchanged(modes, Some(closing), first).await;
+    let another_mode = GrantModeRecord {
+        mode: Disabled,
+        ..closing
+    };
+    assert_unchanged(modes, Some(closing), another_mode).await;
+
+    // The mode goes away and comes back. What was read before is out of date.
+    let required = changed(modes, closing, Required).await;
+    let closing_again = changed(modes, required, Closing).await;
+    assert_unchanged(modes, Some(closing_again), closing).await;
+    changed(modes, closing_again, Disabled).await;
+}
+
+/// Change the mode from what was read, and find the change in the database.
+async fn changed(
+    modes: &GrantModeRepoImpl,
+    from: GrantModeRecord,
+    to: StoredGrantMode,
+) -> GrantModeRecord {
+    let changed = modes.change(from, to).await.expect("change");
+    let changed = changed.expect("nobody else changes it");
+    assert_eq!(changed.mode, to);
+    assert_eq!(modes.load().await.expect("load"), Some(changed));
+    changed
+}
+
+/// A change from `outdated` leaves what is stored.
+async fn assert_unchanged(
+    modes: &GrantModeRepoImpl,
+    stored: Option<GrantModeRecord>,
+    outdated: GrantModeRecord,
+) {
+    let changed = modes.change(outdated, StoredGrantMode::Disabled).await;
+    assert_eq!(changed.expect("change"), None, "{outdated:?}");
+    assert_eq!(modes.load().await.expect("load"), stored);
+}
+
+/// A database that has this group of the tenant and no mode, as after a
+/// repeated migration. `disabled` must not be stored without a check.
+pub async fn assert_a_group_without_a_mode_is_checked(
+    db: &Arc<AmDbProvider>,
+    tenant: Uuid,
+    group: Uuid,
+) {
+    const ADMIN: Uuid = Uuid::from_u128(0xCAFE);
+    assert_eq!(stored_mode(db).await, None);
+    let authority = TestGrantAuthority::for_every_group();
+    authority.allow(ADMIN, "owner");
+    let assigned = authority.assign(ADMIN, tenant, group, "owner").await;
+    let assignment = assigned.expect("assign");
+
+    let refused = start_beside(&authority, db, GrantMode::Disabled).await;
+
+    let refused = refused.err().expect("a role is left");
+    assert!(refused.contains(&group.to_string()), "{refused}");
+    assert_eq!(stored_mode(db).await, Some(StoredGrantMode::Required));
+
+    authority.revoke(assignment);
+    let started = start_beside(&authority, db, GrantMode::Disabled).await;
+    started.map(drop).expect("start");
+    assert_eq!(stored_mode(db).await, Some(StoredGrantMode::Disabled));
 }
 
 // ── Two processes that store a grant mode at the same moment ─────────
@@ -341,7 +517,7 @@ struct BothReadFirst {
 
 #[async_trait]
 impl GrantModeRepo for BothReadFirst {
-    async fn load(&self) -> Result<Option<GrantMode>, DomainError> {
+    async fn load(&self) -> Result<Option<GrantModeRecord>, DomainError> {
         let mode = self.modes.load().await;
         if !self.has_read.swap(true, Ordering::SeqCst) {
             self.read.wait().await;
@@ -349,11 +525,15 @@ impl GrantModeRepo for BothReadFirst {
         mode
     }
 
-    async fn store_first(&self, mode: GrantMode) -> Result<GrantMode, DomainError> {
+    async fn store_first(&self, mode: StoredGrantMode) -> Result<GrantModeRecord, DomainError> {
         self.modes.store_first(mode).await
     }
 
-    async fn change(&self, from: GrantMode, to: GrantMode) -> Result<bool, DomainError> {
+    async fn change(
+        &self,
+        from: GrantModeRecord,
+        to: StoredGrantMode,
+    ) -> Result<Option<GrantModeRecord>, DomainError> {
         self.modes.change(from, to).await
     }
 
@@ -385,9 +565,43 @@ async fn start_at_once(
             read: Arc::clone(&read),
             has_read: AtomicBool::new(false),
         };
-        tokio::spawn(async move { settle_mode(mode, &modes, Ok(&NothingAssigned)).await })
+        tokio::spawn(async move {
+            let never = CancellationToken::new();
+            settle_mode(mode, &modes, Ok(&NothingAssigned), &never).await
+        })
     });
     [one.await.expect("join"), two.await.expect("join")]
+}
+
+/// What two processes that start at the same moment find and want.
+pub struct Race {
+    pub stored: Option<StoredGrantMode>,
+    /// Whether there is a group already.
+    pub with_group: bool,
+    pub configured: [GrantMode; 2],
+}
+
+/// Every race that ends with one mode and the processes that want it.
+pub fn races() -> impl Iterator<Item = Race> {
+    use GrantMode::{Disabled, Required};
+    let race = |stored, with_group, configured| Race {
+        stored,
+        with_group,
+        configured,
+    };
+    let closing = Some(StoredGrantMode::Closing);
+    [
+        race(None, false, [Required, Disabled]),
+        race(None, false, [Required, Required]),
+        race(None, true, [Required, Disabled]),
+        race(None, true, [Disabled, Disabled]),
+        race(Some(StoredGrantMode::Disabled), true, [Required, Required]),
+        race(Some(StoredGrantMode::Required), true, [Disabled, Disabled]),
+        race(closing, true, [Required, Disabled]),
+        race(closing, true, [Required, Required]),
+        race(closing, true, [Disabled, Disabled]),
+    ]
+    .into_iter()
 }
 
 /// Whatever two processes with these configured modes do at the same moment,
@@ -395,21 +609,25 @@ async fn start_at_once(
 /// start. `stored` is the mode before.
 pub async fn assert_one_mode_is_left(
     db: &Arc<AmDbProvider>,
-    stored: Option<GrantMode>,
+    stored: Option<StoredGrantMode>,
     configured: [GrantMode; 2],
 ) {
-    let modes = GrantModeRepoImpl::new(Arc::clone(db));
-    assert_eq!(modes.load().await.expect("load"), stored);
+    assert_eq!(stored_mode(db).await, stored);
 
     let results = start_at_once(db, configured).await;
 
-    let left = modes.load().await.expect("load").expect("a stored mode");
-    for (result, mode) in results.iter().zip(configured) {
+    let left = stored_mode(db).await.expect("a stored mode");
+    let race = format!("{stored:?}, {configured:?}: {results:?}");
+    for (result, mode) in results.iter().zip(configured.map(StoredGrantMode::from)) {
         match result {
-            Ok(()) => assert_eq!(mode, left, "{configured:?}: {results:?}"),
-            Err(GrantModeError::Overtaken) => assert_ne!(mode, left, "{configured:?}: {results:?}"),
-            Err(other) => panic!("{configured:?}: {other:?}"),
+            Ok(()) => assert_eq!(mode, left, "{race}"),
+            Err(GrantModeError::Overtaken) => assert_ne!(mode, left, "{race}"),
+            Err(other) => panic!("{other}: {race}"),
         }
     }
-    assert!(configured.contains(&left));
+    assert!(
+        configured.contains(&GrantMode::Required) && left == StoredGrantMode::Required
+            || configured.contains(&GrantMode::Disabled) && left == StoredGrantMode::Disabled,
+        "{race}"
+    );
 }

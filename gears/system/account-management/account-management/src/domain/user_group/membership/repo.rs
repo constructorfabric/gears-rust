@@ -16,12 +16,13 @@
 //! [`crate::domain::user_group::repo`].
 
 use async_trait::async_trait;
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::user_group::grants::GrantMode;
-use crate::domain::user_group::membership::model::{AdditionOutcome, AdmissionSnapshot};
+use crate::domain::user_group::membership::model::{AdmissionSnapshot, LinkFilter, MembershipLink};
 use crate::domain::user_group::replay::Written;
 use crate::domain::user_group::repo::ChangeRecord;
 
@@ -62,12 +63,16 @@ pub trait UserGroupMembershipRepo: Send + Sync {
     /// A link that is already there is no change: it leaves no audit event and
     /// is not counted against the limit.
     ///
+    /// An error is not stored as the answer of the request.
+    ///
     /// # Errors
     ///
     /// * [`DomainError::UserGroupNotFound`] when the group is absent or outside
     ///   `scope`.
     /// * [`DomainError::UserGroupConflict`] when the group or the user is being
-    ///   deleted.
+    ///   deleted. With `GROUP_CHANGED` when a member was removed since the
+    ///   snapshot or its deadline has passed.
+    /// * [`DomainError::ServiceUnavailable`] when `mode` is not the stored one.
     /// * [`DomainError::UserGroupMembershipQuotaExceeded`] when the user is in
     ///   too many groups of the tenant, visible to the caller or not.
     /// * The errors shared by all writes, see the module docs.
@@ -80,7 +85,7 @@ pub trait UserGroupMembershipRepo: Send + Sync {
         mode: GrantMode,
         snapshot: &AdmissionSnapshot,
         record: &ChangeRecord,
-    ) -> Result<AdditionOutcome, DomainError>;
+    ) -> Result<Written<()>, DomainError>;
 
     /// Delete the link and invalidate every addition to the group that is in
     /// progress. It does the second also when there is no link, because the
@@ -99,4 +104,25 @@ pub trait UserGroupMembershipRepo: Send + Sync {
         user_id: Uuid,
         record: &ChangeRecord,
     ) -> Result<Written<()>, DomainError>;
+
+    /// Read one page of the links that `filter` selects, ordered by user and
+    /// then by group.
+    ///
+    /// A link outside `scope` is left out, and nothing in the result tells that
+    /// there is one. That a group exists is for the caller to check.
+    ///
+    /// The caller sets the limit of `query` and checks its cursor. `query` has
+    /// no filter and no order of its own.
+    ///
+    /// # Errors
+    ///
+    /// * [`DomainError::Validation`] when the cursor cannot be read.
+    /// * [`DomainError`] when the store cannot be read.
+    async fn list(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        filter: &LinkFilter,
+        query: &ODataQuery,
+    ) -> Result<Page<MembershipLink>, DomainError>;
 }

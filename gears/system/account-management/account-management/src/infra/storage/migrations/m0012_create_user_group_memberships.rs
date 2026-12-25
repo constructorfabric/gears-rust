@@ -11,7 +11,9 @@
 //! * The index on `(user_id, tenant_id, group_id)` serves the groups of a user.
 //!
 //! `user_group_grant_mode` holds the mode that the deployment last accepted, in
-//! the single row `id = 1`. See [`crate::domain::user_group::grants`].
+//! the single row `id = 1`, or `closing` while a process switches grants off.
+//! Every change adds one to `revision`. See
+//! [`crate::domain::user_group::grants`].
 
 use sea_orm_migration::prelude::*;
 use sea_orm_migration::sea_orm::ConnectionTrait;
@@ -44,7 +46,8 @@ CREATE TABLE IF NOT EXISTS user_group_memberships (
                 r"
 CREATE TABLE IF NOT EXISTS user_group_grant_mode (
     id SMALLINT PRIMARY KEY CHECK (id = 1),
-    mode SMALLINT NOT NULL CHECK (mode IN (0, 1)),
+    mode SMALLINT NOT NULL CHECK (mode IN (0, 1, 2)),
+    revision BIGINT NOT NULL DEFAULT 1,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
                 ",
@@ -64,7 +67,8 @@ CREATE TABLE IF NOT EXISTS user_group_memberships (
                 r"
 CREATE TABLE IF NOT EXISTS user_group_grant_mode (
     id SMALLINT PRIMARY KEY NOT NULL CHECK (id = 1),
-    mode SMALLINT NOT NULL CHECK (mode IN (0, 1)),
+    mode SMALLINT NOT NULL CHECK (mode IN (0, 1, 2)),
+    revision BIGINT NOT NULL DEFAULT 1,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
                 ",

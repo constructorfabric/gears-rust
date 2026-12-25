@@ -155,6 +155,35 @@ pub(crate) mod pep {
     }
 }
 
+/// The question of [`UserService::authorize`], also for the names of users in
+/// the answers of another service: whoever cannot list the users of a tenant
+/// gets no name from anywhere.
+///
+/// Delegates to [`crate::domain::authz::authz_scope`] for the uniform
+/// PEP-gate shape. `User` keys both `OWNER_TENANT_ID` and `RESOURCE_ID` on
+/// the `IdP` user's owning tenant.
+///
+/// # Errors
+///
+/// The errors of [`crate::domain::authz::authz_scope`].
+pub(crate) async fn authorize(
+    enforcer: &PolicyEnforcer,
+    ctx: &SecurityContext,
+    action: &str,
+    tenant_id: Uuid,
+) -> Result<AccessScope, DomainError> {
+    crate::domain::authz::authz_scope(
+        enforcer,
+        ctx,
+        &pep::USER,
+        action,
+        tenant_id,
+        Some(tenant_id),
+        |req| req,
+    )
+    .await
+}
+
 /// Central AM domain service for the `IdP` user-operations contract.
 /// Pass-through service: no clock seam, no batch-size knobs — the
 /// contract has no AM-side lifecycle state.
@@ -294,19 +323,7 @@ impl UserService {
         action: &str,
         tenant_id: Uuid,
     ) -> Result<AccessScope, DomainError> {
-        // Delegates to [`crate::domain::authz::authz_scope`] for the
-        // uniform PEP-gate shape. `User` keys both `OWNER_TENANT_ID`
-        // and `RESOURCE_ID` on the IdP user's owning tenant.
-        crate::domain::authz::authz_scope(
-            &self.enforcer,
-            ctx,
-            &pep::USER,
-            action,
-            tenant_id,
-            Some(tenant_id),
-            |req| req,
-        )
-        .await
+        authorize(&self.enforcer, ctx, action, tenant_id).await
     }
 
     /// Wire the [`ResourceGroupClient`] used by

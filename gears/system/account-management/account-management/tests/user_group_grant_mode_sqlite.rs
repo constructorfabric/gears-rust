@@ -15,16 +15,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use account_management::AccountManagementGear;
 use account_management::domain::error::DomainError;
 use account_management::domain::user_group::grants::{
-    GrantAuthority, GrantMode, GrantModeRepo, GroupRef,
+    GrantAuthority, GrantMode, GrantModeRepo, GroupRef, StoredGrantMode,
 };
 use account_management::domain::user_group::model::NewUserGroup;
 use account_management::infra::storage::repo_impl::{
     AmDbProvider, GrantModeRepoImpl, TenantRepoImpl,
 };
 use account_management::infra::user_group::guard::PublishedGrantGuard;
+use account_management::{AccountManagementGear, Migrator};
 use account_management_sdk::{
     AccountManagementClient, AssignmentPolicy, UserGroupGrantGuard, UserGroupGrantGuardSpecV1,
 };
@@ -33,7 +33,9 @@ use authz_resolver_sdk::AuthZResolverApi;
 use figment::Figment;
 use figment::providers::Serialized;
 use resource_group::ResourceGroup;
+use sea_orm_migration::{MigratorTrait, SchemaManager};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use toolkit::config::ConfigProvider;
 use toolkit::contracts::DatabaseCapability;
@@ -48,10 +50,12 @@ use types_registry_sdk::GtsId;
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
-use GrantMode::{Disabled, Required};
+use StoredGrantMode::{Closing, Disabled, Required};
 use common::grant_authority::{
-    AssignError, Behavior, ROLE_NOT_ASSIGNABLE, TestGrantAuthority, assert_one_mode_is_left,
-    guard_instance,
+    AssignError, Behavior, ROLE_NOT_ASSIGNABLE, Race, TestGrantAuthority,
+    assert_a_group_without_a_mode_is_checked, assert_one_mode_is_left,
+    assert_the_mode_changes_only_from_what_was_read, guard_instance, races, start_beside,
+    store_mode, stored_mode,
 };
 use common::groups::UnkeyedGroups;
 use common::*;
@@ -83,20 +87,7 @@ async fn create_group(harness: &Harness, tenant_id: Uuid, name: &str) -> GroupRe
 async fn the_mode_changes_only_from_the_expected_one() {
     let harness = setup_sqlite().await.expect("setup_sqlite");
     let modes = GrantModeRepoImpl::new(Arc::clone(&harness.provider));
-    assert_eq!(modes.load().await.expect("load"), None);
-    assert!(
-        !modes.change(Required, Disabled).await.expect("change"),
-        "there is no mode to change yet"
-    );
-
-    let first = modes.store_first(Disabled).await.expect("store");
-    let second = modes.store_first(Required).await.expect("store");
-    assert_eq!((first, second), (Disabled, Disabled), "the first one stays");
-
-    assert!(!modes.change(Required, Disabled).await.expect("change"));
-    assert_eq!(modes.load().await.expect("load"), Some(Disabled));
-    assert!(modes.change(Disabled, Required).await.expect("change"));
-    assert_eq!(modes.load().await.expect("load"), Some(Required));
+    assert_the_mode_changes_only_from_what_was_read(&modes).await;
 }
 
 #[tokio::test]
@@ -133,21 +124,205 @@ async fn the_groups_of_all_tenants_are_read_page_by_page() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_processes_that_change_the_mode_at_once_end_with_one_mode() {
-    for (stored, configured) in [
-        (None, [Required, Disabled]),
-        (None, [Required, Required]),
-        (Some(Disabled), [Required, Required]),
-        (Some(Required), [Disabled, Disabled]),
-    ] {
+    for Race {
+        stored,
+        with_group,
+        configured,
+    } in races()
+    {
         let dir = tempfile::tempdir().expect("temp dir");
         let harness = setup_sqlite_file(&dir).await.expect("setup_sqlite_file");
+        if with_group {
+            let tenant = Uuid::new_v4();
+            seed_root(&harness, tenant).await;
+            create_group(&harness, tenant, "Group").await;
+        }
         if let Some(mode) = stored {
-            let modes = GrantModeRepoImpl::new(Arc::clone(&harness.provider));
-            modes.store_first(mode).await.expect("store");
+            store_mode(&harness.provider, mode).await;
         }
 
         assert_one_mode_is_left(&harness.provider, stored, configured).await;
     }
+}
+
+// ---------------------------------------------------------------------
+// The change from `required` to `disabled`
+// ---------------------------------------------------------------------
+
+/// Processes of AM and an authority that asks them before it activates a role.
+/// `required` is stored, and there is one group.
+struct Deployment {
+    harness: Harness,
+    authority: Arc<TestGrantAuthority>,
+    tenant: Uuid,
+    group: Uuid,
+}
+
+impl Deployment {
+    async fn new() -> Arc<Self> {
+        let harness = setup_sqlite().await.expect("setup_sqlite");
+        let tenant = Uuid::new_v4();
+        seed_root(&harness, tenant).await;
+        let group = create_group(&harness, tenant, "Group").await.group_id;
+        let authority = TestGrantAuthority::over(&harness.provider);
+        authority.allow(ADMIN, OWNER);
+        let deployment = Self {
+            harness,
+            authority,
+            tenant,
+            group,
+        };
+        deployment.start(GrantMode::Required).await.expect("start");
+        Arc::new(deployment)
+    }
+
+    async fn start(&self, mode: GrantMode) -> Result<(), String> {
+        let started = start_beside(&self.authority, &self.harness.provider, mode);
+        started.await.map(drop)
+    }
+
+    async fn stored_mode(&self) -> Option<StoredGrantMode> {
+        stored_mode(&self.harness.provider).await
+    }
+
+    fn reserve(&self) -> Uuid {
+        let reserved = self
+            .authority
+            .reserve(ADMIN, self.tenant, self.group, OWNER);
+        reserved.expect("reserve")
+    }
+
+    fn roles(&self) -> Vec<String> {
+        self.authority.roles_of(self.tenant, self.group)
+    }
+
+    /// A start with `disabled` that ends for the assignment on the group.
+    async fn assert_switch_is_refused(&self) {
+        let refused = self.start(GrantMode::Disabled).await;
+        let refused = refused.expect_err("an assignment is left");
+        assert!(refused.contains(&self.group.to_string()), "{refused}");
+        assert_eq!(self.stored_mode().await, Some(Required));
+    }
+}
+
+/// AM has said yes to the authority, and the switch begins before the authority
+/// activates the role.
+#[tokio::test]
+async fn an_assignment_that_was_reserved_before_closing_is_found() {
+    let d = Deployment::new().await;
+    let reservation = d.reserve();
+    let switching = Arc::clone(&d);
+    d.authority
+        .before_activation(async move { switching.assert_switch_is_refused().await });
+
+    let activated = d.authority.activate(reservation).await;
+
+    activated.expect("grants are on again");
+    assert_eq!(d.roles(), [OWNER]);
+    d.assert_switch_is_refused().await;
+}
+
+/// The guard has already said that the group has no assignment. What is reserved
+/// now would not be found any more.
+#[tokio::test]
+async fn an_assignment_that_was_reserved_after_closing_never_becomes_active() {
+    let d = Deployment::new().await;
+    let (reserved, reservation) = oneshot::channel();
+    let assigning = Arc::clone(&d);
+    d.authority.during_check(async move {
+        let d = assigning;
+        assert_eq!(d.stored_mode().await, Some(Closing));
+        let reservation = d.reserve();
+        let refused = d.authority.activate(reservation).await;
+        assert!(
+            matches!(refused, Err(AssignError::NoAnswer(_))),
+            "{refused:?}"
+        );
+        assert!(d.roles().is_empty());
+        reserved.send(reservation).expect("the test waits for it");
+    });
+
+    d.start(GrantMode::Disabled).await.expect("start");
+
+    assert_eq!(d.stored_mode().await, Some(Disabled));
+    let reservation = reservation.await.expect("reserved");
+    let refused = d.authority.activate(reservation).await;
+    assert_eq!(refused, Err(AssignError::GroupNotEligible));
+    assert!(d.roles().is_empty());
+}
+
+/// Somebody starts a process with `required` during the check, a role is
+/// assigned, and another process begins to switch grants off. The first check
+/// knows nothing of the role, although `closing` is stored as before.
+#[tokio::test]
+async fn a_check_does_not_count_when_grants_came_back_in_between() {
+    let d = Deployment::new().await;
+    let elsewhere = Arc::clone(&d);
+    d.authority.during_check(async move {
+        let d = elsewhere;
+        d.start(GrantMode::Required).await.expect("start");
+        let assigned = d.authority.assign(ADMIN, d.tenant, d.group, OWNER).await;
+        assigned.expect("assign");
+        store_mode(&d.harness.provider, Closing).await;
+    });
+
+    let started = d.start(GrantMode::Disabled).await;
+
+    let err = started.expect_err("the check is out of date");
+    assert!(err.contains("start again"), "{err}");
+    assert_eq!(d.stored_mode().await, Some(Closing));
+    d.assert_switch_is_refused().await;
+}
+
+/// The process dies while it waits for the guard.
+#[tokio::test]
+async fn a_start_after_a_death_during_the_switch_settles_the_mode() {
+    for (configured, left) in [
+        (GrantMode::Required, Required),
+        (GrantMode::Disabled, Disabled),
+    ] {
+        let d = Deployment::new().await;
+        let (asked, was_asked) = oneshot::channel();
+        d.authority.during_check(async move {
+            asked.send(()).expect("the test waits for it");
+            std::future::pending::<()>().await;
+        });
+        let dying = Arc::clone(&d);
+        let process = tokio::spawn(async move { dying.start(GrantMode::Disabled).await });
+        was_asked.await.expect("the guard was asked");
+        process.abort();
+        assert!(process.await.expect_err("aborted").is_cancelled());
+        assert_eq!(d.stored_mode().await, Some(Closing));
+
+        d.start(configured).await.expect("start");
+
+        assert_eq!(d.stored_mode().await, Some(left));
+        let assigned = d.authority.assign(ADMIN, d.tenant, d.group, OWNER).await;
+        assert_eq!(assigned.is_ok(), left == Required, "{assigned:?}");
+    }
+}
+
+/// The migration was rolled back and repeated, so the mode is gone and the
+/// groups are not.
+#[tokio::test]
+async fn groups_are_checked_after_m0012_was_repeated() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let harness = setup_sqlite_file(&dir).await.expect("setup_sqlite_file");
+    let tenant = Uuid::new_v4();
+    seed_root(&harness, tenant).await;
+    let group = create_group(&harness, tenant, "Group").await.group_id;
+    store_mode(&harness.provider, Required).await;
+
+    let dsn = format!("sqlite://{}", dir.path().join("am.db").display());
+    let conn = sea_orm::Database::connect(&dsn).await.expect("connect");
+    let manager = SchemaManager::new(&conn);
+    let m0012 = Migrator::migrations().remove(11);
+    assert_eq!(m0012.name(), "m0012_create_user_group_memberships");
+    m0012.down(&manager).await.expect("down");
+    m0012.up(&manager).await.expect("up again");
+    conn.close().await.expect("close");
+
+    assert_a_group_without_a_mode_is_checked(&harness.provider, tenant, group).await;
 }
 
 // ---------------------------------------------------------------------
@@ -165,11 +340,12 @@ async fn admitting(authority: &Arc<TestGrantAuthority>) -> PublishedGrantGuard {
     let hub = ClientHub::new();
     authority.bind(&hub, "guard");
     let grants = PublishedGrantGuard::new(
-        Required,
+        GrantMode::Required,
         Duration::from_millis(100),
         vec![authority.instance("guard")],
     );
-    grants.start(&hub, &modes).await.expect("start");
+    let never = CancellationToken::new();
+    grants.start(&hub, &modes, &never).await.expect("start");
     grants
 }
 
@@ -364,6 +540,8 @@ struct Process {
     authority: Option<Arc<AuthorityGear>>,
     policy: AssignmentPolicy,
     second_authority: bool,
+    /// Stops the process at any time.
+    stop: CancellationToken,
 }
 
 impl Process {
@@ -374,6 +552,7 @@ impl Process {
             authority: None,
             policy: AssignmentPolicy::RosterIndependent,
             second_authority: false,
+            stop: CancellationToken::new(),
         }
     }
 
@@ -422,9 +601,8 @@ impl Data {
         }
     }
 
-    async fn stored_mode(&self) -> Option<GrantMode> {
-        let modes = GrantModeRepoImpl::new(self.am().await.provider);
-        modes.load().await.expect("load")
+    async fn stored_mode(&self) -> Option<StoredGrantMode> {
+        stored_mode(&self.am().await.provider).await
     }
 
     /// Run the process until it is ready, and stop it. `Err` is the reason why
@@ -457,7 +635,7 @@ impl Data {
             (AUTHORITY, json!({ "config": { "policy": process.policy } })),
         ]));
 
-        let cancel = CancellationToken::new();
+        let cancel = process.stop.child_token();
         let runtime = HostRuntime::new(
             gears(process),
             Arc::new(config),
@@ -635,5 +813,30 @@ async fn assert_a_live_assignment_keeps_grants_on(am_first: bool) {
         .await
         .expect("start");
     data.run(&with_authority("required")).await.expect("start");
+    assert_eq!(data.stored_mode().await, Some(Required));
+}
+
+/// The operator stops the process while it asks about the groups.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_startup_that_is_stopped_while_it_switches_grants_off_leaves_them_on() {
+    let data = Data::new();
+    let authority = TestGrantAuthority::for_every_group();
+    let required = Process::with_authority("required", Some(&authority));
+    data.run(&required).await.expect("start");
+    let harness = data.am().await;
+    let tenant = Uuid::new_v4();
+    seed_root(&harness, tenant).await;
+    create_group(&harness, tenant, "Group").await;
+    let disabled = Process::with_authority("disabled", Some(&authority));
+    let stop = disabled.stop.clone();
+    authority.during_check(async move {
+        stop.cancel();
+        std::future::pending::<()>().await;
+    });
+
+    let stopped = data.run(&disabled).await;
+
+    let err = stopped.expect_err("it did not start");
+    assert!(err.contains("cancelled"), "{err}");
     assert_eq!(data.stored_mode().await, Some(Required));
 }

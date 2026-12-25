@@ -126,7 +126,13 @@ pub(super) fn register_users_routes(mut router: Router, openapi: &dyn OpenApiReg
              but does not manage it, for example the platform administrator bound at \
              bootstrap; delete such a user in the IdP. 500 (`code=internal`): the provider \
              has a record with this id but cannot verify its tenant or type; a retry does \
-             not help until the record is repaired in the IdP.",
+             not help until the record is repaired in the IdP. AM records the start of the \
+             deletion first, and takes turns for that with the changes of user groups in the \
+             tenant. If they keep the database busy, the answer is 409 \
+             (`context.reason = SERIALIZATION_CONFLICT`), and if too many of them wait, it is \
+             503. The IdP was not asked to delete the user then, and the request can be \
+             repeated. Both can happen also in a deployment that does not use user groups, \
+             when many users are deleted at once.",
         )
         .tag(API_TAG)
         .authenticated()
@@ -143,8 +149,16 @@ pub(super) fn register_users_routes(mut router: Router, openapi: &dyn OpenApiReg
         )
         .problem_response(
             openapi,
+            http::StatusCode::CONFLICT,
+            "Other changes in the tenant kept the database busy; the IdP was not asked to \
+             delete the user, and the request can be repeated",
+        )
+        .problem_response(
+            openapi,
             http::StatusCode::SERVICE_UNAVAILABLE,
-            "IdP unavailable (transport failure or timeout)",
+            "IdP unavailable (transport failure or timeout), or too many changes in the tenant \
+             are waiting; in the second case the IdP was not asked to delete the user, and the \
+             request can be repeated",
         )
         .register(router, openapi);
 

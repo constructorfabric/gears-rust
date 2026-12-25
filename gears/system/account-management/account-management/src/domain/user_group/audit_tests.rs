@@ -5,7 +5,7 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use super::{AuditActor, CREATE, GroupAuditEvent, UPDATE};
+use super::{AuditActor, CREATE, GroupAuditEvent, UPDATE, is_own_reason};
 use crate::domain::error::{DomainError, UnsupportedResource};
 use crate::test_support::event_lines::{contains_all, only_event_line};
 
@@ -233,6 +233,15 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
             "denied",
             "USER_DELETION_PENDING",
         ),
+        // Nobody refused anything. The checks were out of date.
+        (
+            DomainError::UserGroupConflict {
+                reason: "GROUP_CHANGED",
+                detail: detail(),
+            },
+            "failed",
+            "GROUP_CHANGED",
+        ),
         (
             DomainError::UserNotFound {
                 detail: detail(),
@@ -300,5 +309,9 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
             (outcome, Some(reason))
         );
         assert!(!format!("{event:?}").contains("Night shift"));
+        // Only the grant authority gives a reason of its own. It cannot give
+        // one of the others.
+        let of_authority = matches!(err, DomainError::UserGroupGrantRefused { .. });
+        assert_eq!(is_own_reason(reason), !of_authority, "{reason}");
     }
 }

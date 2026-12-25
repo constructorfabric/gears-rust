@@ -381,7 +381,8 @@ pub enum DomainError {
 
     /// The grant authority refused a new member of a user group, because the
     /// caller may not hand out a role of the group. `reason` is the stable
-    /// token of the authority and goes to the client. `detail` is for logs only.
+    /// token of the authority, or `REFUSED_BY_GRANT_AUTHORITY`, and goes to the
+    /// client. `detail` is for logs only.
     #[error("user group grant refused ({reason}): {detail}")]
     UserGroupGrantRefused { reason: String, detail: String },
 

@@ -16,7 +16,8 @@ use uuid::Uuid;
 use account_management_sdk::{
     CreateTenantRequest, CreateUserGroupRequest, IdpNewUser, IdpServiceAccountCredentials,
     IdpServiceAccountSummary, IdpUser, IdpUserPatch, MetadataEntry, Tenant, TenantNode,
-    TenantStatus, UpdateTenantRequest, UpdateUserGroupRequest, UserGroup, UserGroupState,
+    TenantStatus, UpdateTenantRequest, UpdateUserGroupRequest, UserGroup, UserGroupMember,
+    UserGroupMembership, UserGroupState,
 };
 use secrecy::ExposeSecret as _;
 use toolkit_security::SecurityContext;
@@ -534,6 +535,56 @@ impl From<UserGroupUpdateRequestDto> for UpdateUserGroupRequest {
     fn from(body: UserGroupUpdateRequestDto) -> Self {
         body.name
             .map_or_else(Self::new, |name| Self::new().with_name(name))
+    }
+}
+
+/// A member of a user group. A name that the caller may not read, or that
+/// cannot be read at the moment, is absent.
+#[derive(Debug, Clone)]
+#[toolkit_macros::api_dto(response)]
+pub struct UserGroupMemberDto {
+    pub user_id: Uuid,
+    /// Needs the permission to list users.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Needs the permission to list users.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+impl From<UserGroupMember> for UserGroupMemberDto {
+    fn from(member: UserGroupMember) -> Self {
+        Self {
+            user_id: member.user_id,
+            display_name: member.display_name,
+            username: member.username,
+        }
+    }
+}
+
+/// The link between a user and a user group. A name that the caller may not
+/// read, or that cannot be read at the moment, is absent.
+#[derive(Debug, Clone)]
+#[toolkit_macros::api_dto(response)]
+pub struct UserGroupMembershipDto {
+    pub user_id: Uuid,
+    pub group_id: Uuid,
+    /// Needs the permission to read this user group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    /// Needs the permission to list users.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_display_name: Option<String>,
+}
+
+impl From<UserGroupMembership> for UserGroupMembershipDto {
+    fn from(link: UserGroupMembership) -> Self {
+        Self {
+            user_id: link.user_id,
+            group_id: link.group_id,
+            group_name: link.group_name,
+            user_display_name: link.user_display_name,
+        }
     }
 }
 

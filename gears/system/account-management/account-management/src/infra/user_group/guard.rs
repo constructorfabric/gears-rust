@@ -18,18 +18,21 @@
 //! Every call to the guard is contained: it has a time limit, and an error, a
 //! timeout and a panic are the same to the caller. The reason is in the log: as
 //! an error for a panic, which is a defect of the guard, and as a warning for
-//! the others. Every question is counted with its outcome.
+//! the others. The reason of a refusal reaches the client and the audit, but
+//! only in the form that the SDK documents. Every question is counted with its
+//! outcome.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use account_management_sdk::{
     AssignmentPolicy, MemberAddition, UserGroupGrantGuard, UserGroupGrantGuardError,
-    UserGroupGrantGuardSpecV1,
+    UserGroupGrantGuardSpecV1, reason,
 };
 use async_trait::async_trait;
 use serde_json::Value;
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
 use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
@@ -42,11 +45,15 @@ use crate::domain::error::DomainError;
 use crate::domain::ports::metrics::{
     DependencyMetricsPort, DependencyOp, DependencyOutcome, DependencyTarget, NoopMetrics,
 };
+use crate::domain::user_group::audit;
 use crate::domain::user_group::grants::{
     AssignmentCheck, GrantAuthority, GrantMode, GrantModeRepo, settle_mode,
 };
 
 const NO_ANSWER: &str = "grant guard gave no answer";
+
+/// The longest reason of a refusal that is passed on, in characters.
+const LONGEST_REASON: usize = 64;
 
 /// The grant authority of this process. See the module docs.
 pub struct PublishedGrantGuard {
@@ -95,13 +102,18 @@ impl PublishedGrantGuard {
 
     /// Find the guard in `hub`, check it, and compare the configured mode with
     /// the one in `modes`, see [`settle_mode`]. Call it once, after every gear
-    /// has bound its clients.
+    /// has bound its clients. To give up, cancel `cancel` and wait for the end.
     ///
     /// # Errors
     ///
     /// The mode of this process is not acceptable, and the message says why.
     /// The process must not start then. There is no fallback to `disabled`.
-    pub async fn start(&self, hub: &ClientHub, modes: &dyn GrantModeRepo) -> anyhow::Result<()> {
+    pub async fn start(
+        &self,
+        hub: &ClientHub,
+        modes: &dyn GrantModeRepo,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<()> {
         let guard = self.find_guard(hub);
         let accepted = match self.mode {
             GrantMode::Disabled => Accepted::WithoutGuard,
@@ -117,7 +129,7 @@ impl PublishedGrantGuard {
             .as_ref()
             .map(|guard| guard as &dyn AssignmentCheck)
             .map_err(Clone::clone);
-        settle_mode(self.mode, modes, check).await?;
+        settle_mode(self.mode, modes, check, cancel).await?;
         self.accepted
             .set(accepted)
             .map_err(|_| anyhow::anyhow!("the grant mode is already accepted"))?;
@@ -126,6 +138,14 @@ impl PublishedGrantGuard {
             guards = ?self.ids(),
             "user group grant mode accepted"
         );
+        if self.mode == GrantMode::Disabled && !self.published.is_empty() {
+            tracing::warn!(
+                guards = ?self.ids(),
+                "a grant guard is published and not used, because user_groups.grants.mode is \
+                 `disabled`: roles cannot be assigned to user groups, and new members are not \
+                 checked"
+            );
+        }
         Ok(())
     }
 
@@ -175,6 +195,10 @@ impl PublishedGrantGuard {
 impl GrantAuthority for PublishedGrantGuard {
     fn mode(&self) -> GrantMode {
         self.mode
+    }
+
+    fn demand_accepted(&self) -> Result<(), DomainError> {
+        self.accepted().map(|_| ())
     }
 
     async fn admit_addition(
@@ -298,6 +322,7 @@ impl BoundGuard {
         let answer = match call_contained(self.call_timeout, call).await {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(UserGroupGrantGuardError::Refused { reason, detail })) => {
+                let reason = self.reason_to_pass_on(reason);
                 Err(Failure::Refused { reason, detail })
             }
             // The error is non-exhaustive: a kind that this build does not know
@@ -310,6 +335,23 @@ impl BoundGuard {
         self.metrics
             .dependency_health(question, DependencyTarget::GrantGuard, Some(outcome));
         answer
+    }
+
+    /// The reason that the guard gave for a refusal, if it has the documented
+    /// form. The client and the audit get it, so nothing else may pass here, and
+    /// not into the log either.
+    fn reason_to_pass_on(&self, reason: String) -> String {
+        if is_documented_reason(&reason) {
+            return reason;
+        }
+        let replacement = reason::permission::REFUSED_BY_GRANT_AUTHORITY;
+        tracing::error!(
+            guard = %self.id,
+            replacement,
+            "grant guard gave a reason that is not an UPPER_SNAKE token of at most \
+             {LONGEST_REASON} characters, or that belongs to account management"
+        );
+        replacement.to_owned()
     }
 
     /// The client learns only that there is no answer. The log has the reason.
@@ -340,6 +382,15 @@ impl AssignmentCheck for BoundGuard {
         .await
         .map_err(|failure| self.no_answer(tenant_id, group_id, &failure))
     }
+}
+
+/// See [`UserGroupGrantGuardError::Refused`].
+fn is_documented_reason(reason: &str) -> bool {
+    let is_token_byte = |b: u8| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_';
+    reason.starts_with(|c: char| c.is_ascii_uppercase())
+        && reason.len() <= LONGEST_REASON
+        && reason.bytes().all(is_token_byte)
+        && !audit::is_own_reason(reason)
 }
 
 /// The policy that a guard declared in its published document.

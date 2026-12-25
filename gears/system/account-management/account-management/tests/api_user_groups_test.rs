@@ -19,18 +19,18 @@ use account_management_sdk::{
 use authz_resolver_sdk::PolicyEnforcer;
 use axum::Router;
 use axum::body::Body;
-use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
+use axum::http::{HeaderValue, Request, StatusCode, header};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
 use toolkit_db::secure::SecureUpdateExt;
 use toolkit_odata::ODataQuery;
 use toolkit_security::SecurityContext;
-use tower::ServiceExt;
 use uuid::Uuid;
 
 use common::event_lines::{contains_all, event_lines};
 use common::groups::{Granted, one_group, whole_tenant};
+use common::rest::{Answer, REPLAYED, encoded, keyed, send};
 use common::*;
 
 /// The API over a database with an active root tenant. The caller acts in the
@@ -41,38 +41,17 @@ struct Api {
     root: Uuid,
 }
 
-struct Answer {
-    status: StatusCode,
-    headers: HeaderMap,
-    body: Value,
-}
-
 impl Answer {
-    fn header(&self, name: &header::HeaderName) -> &str {
-        self.headers
-            .get(name)
-            .unwrap_or_else(|| panic!("no {name} in {:?}", self.headers))
-            .to_str()
-            .expect("ASCII")
-    }
-
     fn id(&self) -> Uuid {
         self.body["id"].as_str().expect("id").parse().expect("uuid")
     }
 
+    #[track_caller]
     fn names(&self) -> Vec<&str> {
-        self.body["items"]
-            .as_array()
-            .unwrap_or_else(|| panic!("no page: {} {}", self.status, self.body))
+        self.items()
             .iter()
             .map(|item| item["name"].as_str().expect("name"))
             .collect()
-    }
-
-    #[track_caller]
-    fn expect(self, status: StatusCode) -> Self {
-        assert_eq!(self.status, status, "{}", self.body);
-        self
     }
 }
 
@@ -94,15 +73,6 @@ fn collection(tenant: Uuid) -> String {
 
 fn item(tenant: Uuid, group: Uuid) -> String {
     format!("{}/{group}", collection(tenant))
-}
-
-async fn send(router: &Router, request: Request<Body>) -> Answer {
-    let response = router.clone().oneshot(request).await.expect("router");
-    Answer {
-        status: response.status(),
-        headers: response.headers().clone(),
-        body: response_body(response).await,
-    }
 }
 
 impl Api {
@@ -502,7 +472,7 @@ async fn walk(api: &Api, tenant: Uuid, query: &str) -> Vec<Vec<String>> {
     loop {
         let page = api.get(&uri).await.expect(StatusCode::OK);
         pages.push(page.names().into_iter().map(ToOwned::to_owned).collect());
-        let Some(cursor) = page.body["page_info"]["next_cursor"].as_str() else {
+        let Some(cursor) = page.next_cursor() else {
             return pages;
         };
         assert!(pages.len() < 10, "the walk does not end");
@@ -573,6 +543,51 @@ async fn a_list_is_filtered_by_id_and_name() {
         .expect(StatusCode::BAD_REQUEST);
 }
 
+/// The answer always has all fields, so a selection would be ignored.
+#[tokio::test]
+async fn a_selection_of_fields_is_refused() {
+    let api = api().await;
+    api.create(api.root, "alpha").await;
+    let uri = format!("{}?%24select=name", collection(api.root));
+
+    let over_rest = api.get(&uri).await.expect(StatusCode::BAD_REQUEST);
+    let query = ODataQuery::new().with_select(vec!["name".to_owned()]);
+    let over_sdk = sdk_client(&api)
+        .list_user_groups(&ctx_for(api.root), api.root, query)
+        .await
+        .expect_err("a selection");
+
+    let text = over_rest.body.to_string();
+    assert!(text.contains("$select"), "{text}");
+    assert_eq!(over_sdk.status_code(), 400);
+}
+
+/// The stored name is composed. A client that writes `\u{c4}` as two characters
+/// must find it all the same, with every operator that `name` has.
+#[tokio::test]
+async fn a_decomposed_value_in_a_filter_finds_the_composed_name() {
+    let api = api().await;
+    api.create(api.root, COMPOSED).await;
+    api.create(api.root, "Nurses").await;
+    // One letter of the name in two characters.
+    let (whole, start, end) = (DECOMPOSED, "A\u{308}rz", "rzte");
+    let part = "A\u{308}";
+
+    for (filter, found) in [
+        (format!("name eq '{whole}'"), &[COMPOSED][..]),
+        (format!("name ne '{whole}'"), &["Nurses"]),
+        (format!("name in ('Nobody', '{whole}')"), &[COMPOSED]),
+        (format!("contains(name,'{part}')"), &[COMPOSED]),
+        (format!("startswith(name,'{start}')"), &[COMPOSED]),
+        (format!("endswith(name,'{part}{end}')"), &[COMPOSED]),
+        (format!("not (name eq '{whole}')"), &["Nurses"]),
+    ] {
+        let uri = format!("{}?%24filter={}", collection(api.root), encoded(&filter));
+        let list = api.get(&uri).await.expect(StatusCode::OK);
+        assert_eq!(list.names(), found, "{filter}");
+    }
+}
+
 #[tokio::test]
 async fn a_cursor_of_one_tenant_is_refused_for_another() {
     let api = api().await;
@@ -587,9 +602,7 @@ async fn a_cursor_of_one_tenant_is_refused_for_another() {
         .get(&format!("{}?limit=1", collection(api.root)))
         .await
         .expect(StatusCode::OK);
-    let cursor = page.body["page_info"]["next_cursor"]
-        .as_str()
-        .expect("next_cursor");
+    let cursor = page.next_cursor().expect("next_cursor");
     let next = |tenant: Uuid| format!("{}?limit=1&cursor={cursor}", collection(tenant));
 
     let refused = api.get(&next(other)).await.expect(StatusCode::BAD_REQUEST);
@@ -619,12 +632,6 @@ async fn a_page_size_outside_1_to_100_is_400() {
 
 // ---- Visibility ---------------------------------------------------------
 
-/// The body with every occurrence of the id the caller sent replaced, so that
-/// two refusals can be compared.
-fn shape(answer: &Answer, id: Uuid) -> String {
-    answer.body.to_string().replace(&id.to_string(), "<id>")
-}
-
 #[tokio::test]
 async fn a_group_of_another_tenant_is_answered_like_an_unknown_one() {
     let api = api().await;
@@ -650,7 +657,7 @@ async fn a_group_of_another_tenant_is_answered_like_an_unknown_one() {
     for [hidden, absent] in [reads, renames] {
         let hidden = hidden.expect(StatusCode::NOT_FOUND);
         let absent = absent.expect(StatusCode::NOT_FOUND);
-        assert_eq!(shape(&hidden, foreign), shape(&absent, unknown));
+        assert_eq!(hidden.shape(foreign), absent.shape(unknown));
     }
     let list = api.get(&collection(api.root)).await;
     assert!(list.names().is_empty(), "{:?}", list.names());
@@ -698,7 +705,7 @@ async fn a_hidden_tenant_is_answered_like_an_unknown_one_whatever_its_state() {
     for [hidden, absent] in [creates, renames, reads, lists] {
         let hidden = hidden.expect(StatusCode::NOT_FOUND);
         let absent = absent.expect(StatusCode::NOT_FOUND);
-        assert_eq!(shape(&hidden, suspended), shape(&absent, unknown));
+        assert_eq!(hidden.shape(suspended), absent.shape(unknown));
     }
 }
 
@@ -742,7 +749,7 @@ async fn a_scope_limited_to_one_group_filters_every_answer() {
     };
     let refused = post(api.root).await.expect(StatusCode::NOT_FOUND);
     let absent = post(unknown).await.expect(StatusCode::NOT_FOUND);
-    assert_eq!(shape(&refused, api.root), shape(&absent, unknown));
+    assert_eq!(refused.shape(api.root), absent.shape(unknown));
     let stored = api.get(&collection(api.root)).await;
     assert_eq!(stored.names(), ["Hidden", "Renamed"]);
 }
@@ -816,17 +823,6 @@ async fn each_permission_opens_its_own_operation_only() {
 }
 
 // ---- Idempotency-Key ----------------------------------------------------
-
-const REPLAYED: header::HeaderName = header::HeaderName::from_static("idempotency-replayed");
-
-/// `request` with one `Idempotency-Key` header line per value.
-fn keyed(mut request: Request<Body>, keys: &[&[u8]]) -> Request<Body> {
-    for key in keys {
-        let key = HeaderValue::from_bytes(key).expect("header value");
-        request.headers_mut().append("Idempotency-Key", key);
-    }
-    request
-}
 
 impl Api {
     async fn post_keyed(&self, body: Value, keys: &[&[u8]]) -> Answer {
@@ -1104,6 +1100,7 @@ fn sdk_client(api: &Api) -> Arc<dyn AccountManagementClient> {
         services.user_service,
         services.service_account_service,
         services.user_group_service,
+        services.user_group_membership_service,
         services.metadata_service,
     ))
 }

@@ -1,9 +1,13 @@
-//! Value types of an addition to a user group.
+//! Value types of an addition to a user group and of the lookups.
 
+use std::collections::BTreeSet;
+
+use account_management_sdk::MembershipSelector;
 use time::{Duration, OffsetDateTime};
 use toolkit_macros::domain_model;
+use uuid::Uuid;
 
-use crate::domain::user_group::replay::StoredAnswer;
+use crate::domain::error::DomainError;
 
 /// How long after its snapshot an addition may commit.
 pub const ADMISSION_LIFETIME: Duration = Duration::seconds(60);
@@ -38,16 +42,50 @@ pub struct AdmissionSnapshot {
     pub deadline: OffsetDateTime,
 }
 
-/// The result of the commit of an addition that was not refused.
+/// The most users that one lookup can ask for.
+const MAX_SELECTED_USERS: usize = 100;
+
+/// Whose links a lookup reads. No value of it stands for all links of a tenant.
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AdditionOutcome {
-    /// The user is a member now, whether or not the user was one before.
-    Committed,
-    /// The same request was carried out in the meantime. This is the answer it
-    /// got.
-    Replayed(StoredAnswer),
-    /// The snapshot is not true any more. Nothing was written. The addition
-    /// needs a new snapshot and new checks.
-    OutOfDate,
+pub enum LinkFilter {
+    /// Without repeated ids, in order. An empty set selects nothing.
+    Users(BTreeSet<Uuid>),
+    Group(Uuid),
+}
+
+impl TryFrom<MembershipSelector> for LinkFilter {
+    type Error = DomainError;
+
+    /// The bound is on the ids that the caller sends, repeated ones included.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::Validation`] when the selector has no user or more than
+    /// 100, or is of a kind that this version does not know.
+    fn try_from(selector: MembershipSelector) -> Result<Self, DomainError> {
+        match selector {
+            MembershipSelector::Users(users) if (1..=MAX_SELECTED_USERS).contains(&users.len()) => {
+                Ok(Self::Users(users.into_iter().collect()))
+            }
+            MembershipSelector::Users(users) => Err(DomainError::Validation {
+                detail: format!(
+                    "a lookup takes 1 to {MAX_SELECTED_USERS} user ids, got {}",
+                    users.len()
+                ),
+            }),
+            MembershipSelector::Group(group_id) => Ok(Self::Group(group_id)),
+            _ => Err(DomainError::Validation {
+                detail: "this lookup of links is not supported".to_owned(),
+            }),
+        }
+    }
+}
+
+/// A user in a group.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MembershipLink {
+    pub user_id: Uuid,
+    pub group_id: Uuid,
 }

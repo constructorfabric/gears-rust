@@ -1183,6 +1183,7 @@ impl Gear for AccountManagementGear {
             ),
             Arc::clone(&user_group_grants) as _,
             user_group_membership_enforcer,
+            listing_max_top,
             user_groups_cfg.enabled,
         ));
 
@@ -1269,7 +1270,7 @@ impl Gear for AccountManagementGear {
                 )
             })?;
         self.user_group_membership_service
-            .set(user_group_membership_service)
+            .set(Arc::clone(&user_group_membership_service))
             .map_err(|_| {
                 anyhow::anyhow!(
                     "{} gear already initialized (user-group membership service)",
@@ -1323,6 +1324,7 @@ impl Gear for AccountManagementGear {
                 Arc::clone(&user_service),
                 Arc::clone(&service_account_service),
                 Arc::clone(&user_group_service),
+                Arc::clone(&user_group_membership_service),
                 Arc::clone(&metadata_service),
             ));
         ctx.client_hub()
@@ -1339,15 +1341,11 @@ impl Gear for AccountManagementGear {
             anyhow::anyhow!("{} user-group grants not initialized", Self::MODULE_NAME)
         })?;
         let modes = GrantModeRepoImpl::new(Arc::new(AmDbProvider::new(ctx.db_required()?.db())));
-        let hub = ctx.client_hub();
-        tokio::select! {
-            () = ctx.cancellation_token().cancelled() => {
-                Err(anyhow::anyhow!("account-management: the grant mode check was cancelled"))
-            }
-            accepted = grants.start(&hub, &modes) => {
-                accepted.map_err(|err| err.context("account-management: user group grants"))
-            }
-        }
+        // It hears of a cancel itself, because it may have a mode to put back.
+        grants
+            .start(&ctx.client_hub(), &modes, ctx.cancellation_token())
+            .await
+            .map_err(|err| err.context("account-management: user group grants"))
     }
 }
 
@@ -1467,6 +1465,11 @@ impl RestApiCapability for AccountManagementGear {
             .get()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("UserGroupService not initialized"))?;
+        let user_group_membership_service = self
+            .user_group_membership_service
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("UserGroupMembershipService not initialized"))?;
         let conversion_service = self
             .conversion_service
             .get()
@@ -1481,6 +1484,7 @@ impl RestApiCapability for AccountManagementGear {
             user_service,
             service_account_service,
             user_group_service,
+            user_group_membership_service,
             conversion_service,
         );
 

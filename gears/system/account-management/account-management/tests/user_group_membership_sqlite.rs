@@ -8,6 +8,9 @@
 #[macro_use]
 mod common;
 
+use account_management::domain::user_group::grants::StoredGrantMode;
+
+use common::membership::Members;
 use common::{Harness, setup_sqlite, setup_sqlite_file};
 
 /// With one connection a change during an addition can only succeed if the
@@ -33,4 +36,36 @@ mod with_many_connections {
     }
 
     membership_scenarios!(database);
+}
+
+/// The operator has to find out which replica runs with which setting. The mode
+/// differs once before the checks of an addition and once after them.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_mode_that_differs_is_logged_with_both_modes() {
+    let m = Members::new(setup_sqlite().await.expect("setup_sqlite")).await;
+    let (group, user) = (m.group().await, m.user());
+    let elsewhere = m.clone();
+    m.idp
+        .meanwhile(async move { elsewhere.store_mode(StoredGrantMode::Closing).await });
+
+    for _ in 0..2 {
+        m.add(group, user).await.expect_err("another mode");
+    }
+
+    assert_eq!(m.asked(), (1, 1));
+    logs_assert(|lines| {
+        let errors: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains(" ERROR "))
+            .collect();
+        let both =
+            |line: &&&str| line.contains("process=required") && line.contains("stored=closing");
+        match errors.iter().filter(|line| both(line)).count() {
+            2 if errors.len() == 2 => Ok(()),
+            _ => Err(format!(
+                "expected two lines with both modes, got {errors:?}"
+            )),
+        }
+    });
 }

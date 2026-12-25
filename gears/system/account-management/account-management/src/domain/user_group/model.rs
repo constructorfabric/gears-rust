@@ -100,20 +100,29 @@ pub struct UserGroupPatch {
     pub name: Option<String>,
 }
 
-/// Bring a group name into the form that is stored: composed (Unicode NFC) and
-/// trimmed. Check that it then has 1 to [`MAX_NAME_CHARS`] characters and no
-/// control character. `PostgreSQL` cannot store U+0000.
+/// The composed form (Unicode NFC) of a text.
 ///
 /// Unicode can write a letter like `Ä` as one character or as two that look the
-/// same. Without the composed form a tenant could have two groups with names
-/// that nobody can tell apart.
+/// same. Every name is stored in the composed form, so whatever is compared
+/// with a name must have it too.
+#[must_use]
+pub fn compose(text: &str) -> String {
+    text.nfc().collect()
+}
+
+/// Bring a group name into the form that is stored: composed and trimmed. Check
+/// that it then has 1 to [`MAX_NAME_CHARS`] characters and no control character.
+/// `PostgreSQL` cannot store U+0000.
+///
+/// Without the composed form a tenant could have two groups with names that
+/// nobody can tell apart.
 ///
 /// # Errors
 ///
 /// [`DomainError::Validation`] when the name is blank, too long or has a
 /// control character. The detail does not repeat the name.
 pub fn normalize_group_name(raw: &str) -> Result<String, DomainError> {
-    let composed: String = raw.nfc().collect();
+    let composed = compose(raw);
     let name = composed.trim();
     if name.is_empty() {
         return Err(DomainError::Validation {
@@ -143,7 +152,7 @@ pub fn normalize_group_name(raw: &str) -> Result<String, DomainError> {
 /// that function covers only ASCII on `SQLite`.
 #[must_use]
 pub fn group_name_key(name: &str) -> String {
-    name.to_lowercase().nfc().collect()
+    compose(&name.to_lowercase())
 }
 
 #[cfg(test)]

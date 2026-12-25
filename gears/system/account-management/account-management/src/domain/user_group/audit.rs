@@ -39,6 +39,55 @@ const FAILED: &str = "failed";
 /// The `actor` of a line that no caller stands behind.
 const SYSTEM: &str = "system";
 
+/// Whether AM gives this reason itself, in an answer or in an audit line. A
+/// grant authority must not give it: the answer and the line would then say
+/// that something else has happened.
+#[must_use]
+pub fn is_own_reason(reason: &str) -> bool {
+    use account_management_sdk::reason::{aborted, permission};
+    matches!(
+        reason,
+        permission::CROSS_TENANT_DENIED
+            | permission::REFUSED_BY_GRANT_AUTHORITY
+            | aborted::METADATA_VERSION_MISMATCH
+            | aborted::SERIALIZATION_CONFLICT
+            | aborted::AMBIGUOUS_OUTCOME
+            | aborted::GROUP_DELETING
+            | aborted::GROUP_NAME_TAKEN
+            | aborted::GROUP_CHANGED
+            | aborted::USER_DELETION_PENDING
+            | aborted::IDEMPOTENCY_KEY_REUSED
+            | precondition::TYPE_NOT_ALLOWED_TYPE
+            | precondition::TENANT_DEPTH_EXCEEDED_TYPE
+            | precondition::TENANT_HAS_CHILDREN_TYPE
+            | precondition::TENANT_HAS_RESOURCES_TYPE
+            | precondition::PRECONDITION_FAILED_TYPE
+            | precondition::PRECONDITION_REQUIRED_TYPE
+            | precondition::FEATURE_DISABLED_TYPE
+            | precondition::USER_GROUPS_DISABLED_TYPE
+            | precondition::INVALID_ACTOR_FOR_TRANSITION_TYPE
+            | precondition::ALREADY_RESOLVED_TYPE
+            | field::INVALID_TENANT_TYPE
+            | field::VALIDATION
+            | field::ROOT_TENANT_CANNOT_DELETE
+            | field::ROOT_TENANT_CANNOT_CONVERT
+            | field::ROOT_TENANT_CANNOT_CHANGE_STATUS
+            | field::IDP_INVALID_INPUT
+            | field::PASSWORD_POLICY
+            | field::IDP_MANAGED_FIELD
+            // Only in an audit line, see `GroupAuditEvent::refused`.
+            | "TENANT_NOT_FOUND"
+            | "USER_GROUP_NOT_FOUND"
+            | "SERVICE_UNAVAILABLE"
+            | "INTERNAL"
+            | "USER_NOT_FOUND"
+            | "MEMBERSHIP_QUOTA_EXCEEDED"
+            | "REGISTRY_REFUSED_CALLER"
+            | "IDP_UNAVAILABLE"
+            | "UNSUPPORTED_OPERATION"
+    )
+}
+
 /// The verified caller. The home tenant is not always the tenant of the group.
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +183,11 @@ impl GroupAuditEvent {
             DomainError::UserGroupPreconditionRequired { .. } => {
                 (DENIED, precondition::PRECONDITION_REQUIRED_TYPE)
             }
+            // Nobody refused it. The checks were out of date at the commit.
+            DomainError::UserGroupConflict {
+                reason: reason::aborted::GROUP_CHANGED,
+                ..
+            } => (FAILED, reason::aborted::GROUP_CHANGED),
             DomainError::UserGroupConflict { reason, .. } => (DENIED, *reason),
             DomainError::UserGroupGrantRefused { reason, .. } => {
                 return self.denied(reason.clone());
