@@ -414,10 +414,11 @@ A request **MUST** close when its verdict is no longer `pending`, when the reque
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-request-reconciliation`
 
-After every committed change that can alter verdicts (decision, runtime or configuration file rule or policy, auto-approval rule, opportunity update or deregistration, projection deregistration, tenant move, change of a tenant's managed or self-managed mode), the system **MUST** close each affected open request whose verdict is no longer `pending`, with the outcome, cause, audit event, and request event.
+After every committed change that can alter verdicts (decision, runtime or configuration file rule or policy, auto-approval rule, opportunity update or deregistration, projection deregistration), the system **MUST** close each affected open request whose verdict is no longer `pending`, with the outcome, cause, audit event, and request event.
 
 - The request of a decision's own (opportunity, projection, subject) **MUST** be re-evaluated in the decision's transaction; other affected requests after commit, within `cpt-cf-approval-service-nfr-reconciliation-delay`.
 - Reconciliation **MUST** be idempotent and resumable, and close each request at most once.
+- A change of a tenant's managed or self-managed mode is committed outside this service, and no event reports it today. The system **MUST** therefore also re-evaluate open requests in a periodic pass, with the period set in configuration, so that a request such a change affects closes without waiting for its next verification with the register option.
 - Verification without the register option **MUST** stay read-only and return the live verdict, reconciled or not.
 
 - **Rationale**: One broad change can affect thousands of open requests; asynchronous reconciliation keeps changes small and verification read-only.
@@ -595,7 +596,7 @@ A context mismatch **MUST NOT** change this order. An approval recorded at the s
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-tenant-hierarchy`
 
-The system **MUST** apply the tenant hierarchy on every verification: ancestor rules, policies, auto-approval restrictions, and deny decisions bind descendants, and a decision on a tenant subject applies to every subject in that tenant and its descendants. The hierarchy of a subject ends at its top tenant (`cpt-cf-approval-service-fr-tenant-barriers`). The system **MUST** also work in a flat deployment with a single tenant level.
+The system **MUST** apply the tenant hierarchy on every verification: ancestor rules, policies, auto-approval restrictions, and deny decisions bind descendants, and a decision on a tenant subject applies to every subject in that tenant and its descendants. The hierarchy of a subject ends at its top tenant (`cpt-cf-approval-service-fr-tenant-barriers`). The system **MUST** take the tenant hierarchy and each tenant's managed or self-managed mode from Tenant Resolver at verification time, so that a change of either applies from the next verification. The system **MUST** also work in a flat deployment with a single tenant level.
 
 - **Rationale**: Multi-tenant platforms govern centrally while allowing local approvals within ancestor limits.
 - **Actors**: `cpt-cf-approval-service-actor-platform-vendor`, `cpt-cf-approval-service-actor-admin`
@@ -609,7 +610,7 @@ For a subject at or below a self-managed tenant, that tenant is the top tenant o
 
 Configuration file rules and policies **MUST** apply to every tenant, including self-managed ones. Configuration file rules and gear defaults are layers of the top tenant (`cpt-cf-approval-service-fr-rule-layers`), so a runtime rule of the self-managed tenant takes precedence over them exactly as a root runtime rule does at the root. Configuration file policies **MUST** be satisfied whenever approval is required.
 
-For an owner-only opportunity whose resource tenant is above the barrier, an approve decision cannot be recorded (`cpt-cf-approval-service-fr-submit-decision`), and verification returns `denied` with reason `no_eligible_approver`. Administrators and approvers of an ancestor **MUST NOT** see or decide the requests of a tenant behind a barrier. A change of a tenant's managed or self-managed mode **MUST** take effect from the next verification and **MUST** trigger request reconciliation (`cpt-cf-approval-service-fr-request-reconciliation`).
+For an owner-only opportunity whose resource tenant is above the barrier, an approve decision cannot be recorded (`cpt-cf-approval-service-fr-submit-decision`), and verification returns `denied` with reason `no_eligible_approver`. Administrators and approvers of an ancestor **MUST NOT** see or decide the requests of a tenant behind a barrier. A change of a tenant's managed or self-managed mode **MUST** take effect from the next verification; the open requests it affects close at the periodic pass of request reconciliation (`cpt-cf-approval-service-fr-request-reconciliation`).
 
 - **Rationale**: A self-managed tenant operates independently of its parent and governs like a root; only platform-wide configuration applies everywhere. Ending the walk at the barrier keeps a verdict defined for every subject: without it, a gear default of `deny` could never be changed for a self-managed tenant.
 - **Actors**: `cpt-cf-approval-service-actor-platform-vendor`, `cpt-cf-approval-service-actor-admin`
@@ -668,7 +669,7 @@ Requests and decisions are the service's own records. The service **MUST** show 
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-event-notifications`
 
-The system **MUST** publish an event for every change that can alter a verdict: decision recorded or revoked; runtime or configuration file rule or policy change; auto-approval change; request opened or closed; projection or opportunity deregistered; tenant move or change of a tenant's managed or self-managed mode. Events **MUST** carry the affected opportunity, projection or pattern, subject when applicable, scope tenant, verdict version, and a deduplication key. Events **MUST** be recorded durably with their change (`cpt-cf-approval-service-nfr-atomicity`) and delivered to the Event Broker at least once after commit; consumers deduplicate by the key.
+The system **MUST** publish an event for every change that can alter a verdict: decision recorded or revoked; runtime or configuration file rule or policy change; auto-approval change; request opened or closed; projection or opportunity deregistered. Events **MUST** carry the affected opportunity, projection or pattern, subject when applicable, scope tenant, verdict version, and a deduplication key. Events **MUST** be recorded durably with their change (`cpt-cf-approval-service-nfr-atomicity`) and delivered to the Event Broker at least once after commit; consumers deduplicate by the key.
 
 The system **MUST** publish request events, of GTS event types, when a request opens, receives a decision, is escalated (p2), and closes, whatever the cause of closing. Each request event **MUST** be published in the subject tenant and, when different, in the requester's tenant, with the opportunity GTS type as event subject type and the request ID as event subject ID, and **MUST** carry the request's current outcome, the correlation ID, and the caller reference. Decision and closed events **MUST** also carry the scope tenant of each decision that produced the outcome, as the deciding authority, and closed events a closing reason code. Events **MUST NOT** carry approver identities, decision reason text, justifications, or context attribute values; a consumer reads them by request ID (`cpt-cf-approval-service-fr-create-request`). A gear holding the request ID can therefore wait for its approval by event type, subject type, and subject ID, for example with a Task Engine event wait, and read the outcome, the approvers, and the decision reasons by request ID.
 
@@ -1115,7 +1116,7 @@ Closed requests, decisions that are no longer `active`, and archived projections
 - [ ] An owner-only opportunity whose resource tenant is outside the subject's path, or above a self-managed barrier, returns `denied` with reason `no_eligible_approver` and opens no request.
 - [ ] A request whose policy names the subject or the requester as a mandatory approver stays `pending`, is marked as blocked by separation of duties, and appears in the administrators' list of blocked requests.
 - [ ] A decision stays valid after its approver loses the approve permission; an approver removed from a policy's approver list stops counting toward that policy.
-- [ ] A tenant move or a change of a tenant's managed or self-managed mode reconciles the open requests of the affected tenants.
+- [ ] A change of a tenant's managed or self-managed mode applies from the next verification, and the open requests it affects close at the next periodic reconciliation pass.
 - [ ] With a changed context fingerprint, `deny` and `not_required` rules still win; `context_changed` is returned only when approval is still required and unsatisfied.
 - [ ] An approver's new decision supersedes their own previous one; another approver's deny stays until revoked.
 - [ ] Verification sustains 1,000 calls/s with 1,000,000 approval decisions stored, on PostgreSQL and on MariaDB.
@@ -1146,7 +1147,7 @@ Closed requests, decisions that are no longer `active`, and archived projections
 |------------|-------------|-------------|
 | Platform AuthN and AuthZ (PDP) | Authentication and authorization of all service operations | p1 |
 | Types Registry (GTS) | Opportunity, projection, subject, and event types; pattern matching | p1 |
-| Tenant Resolver | Tenant ancestry for verdict resolution; optional in flat deployments | p1 |
+| Tenant Resolver | Tenant ancestry and managed or self-managed mode, read at verification time; optional in flat deployments | p1 |
 | Resource Group gear | Group approver and subject group membership | p2 |
 | Platform Audit gear | Stores, searches, and retains the audit events of this service, recorded through its SDK. It is not merged yet, so its delivery is a tracked dependency of p1 | p1 |
 | Event Broker gear | Change event delivery under the service's publishing identity | p1 |
@@ -1180,7 +1181,7 @@ Closed requests, decisions that are no longer `active`, and archived projections
 - Do a 60-second default and a 10-minute maximum approval lease balance load and revocation delay? The values are provisional. (Owner: Approval Service owner; Resolve by: before DESIGN approval)
 - Is 60 seconds for up to 10,000 affected open requests the right reconciliation bound after a governance change? The value is provisional. (Owner: Approval Service owner; Resolve by: before DESIGN approval)
 - What default retention periods apply to closed requests, inactive decisions, and archived projections? (Owner: Approval Service owner; Resolve by: before DESIGN approval)
-- Can Tenant Resolver notify this service of tenant moves and of changes of a tenant's managed or self-managed mode, so that open requests are reconciled without waiting for their next verification? (Owner: Tenant Resolver team; Resolve by: before DESIGN approval)
+- Will Account Management publish events for changes of a tenant's managed or self-managed mode and, once it supports them, for tenant moves? It publishes none today; with them, affected open requests are reconciled at once instead of at the periodic pass. (Owner: Account Management team; Resolve by: before p2 planning)
 - Will Model Registry move its model approval state to this service? Its PRD currently keeps approval locally. (Owner: Model Registry team; Resolve by: before p1 implementation)
 - Can the Resource Group gear publish membership change events and accept GTS subject types as resource types? (Owner: Resource Group team; Resolve by: before p2 planning)
 - Will Orders Workflow replace its stand-in with this service, and does [UPSTREAM_REQS.md](./UPSTREAM_REQS.md) §2.3 replace its §9.2 expectations contract as the normative home? (Owner: BSS team; Resolve by: before p2 planning)
