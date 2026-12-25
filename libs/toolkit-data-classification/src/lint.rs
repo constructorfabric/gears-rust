@@ -151,7 +151,11 @@ fn lint_marks(
         let position = usize::from(matches!(kinds.first(), Some(IssueKind::InvalidMark(_))));
         kinds.insert(position, IssueKind::BesideRef);
     }
-    let patterns = classification.unusable_patterns(node);
+    // Sorted: the order of a map depends on the feature `preserve_order` of
+    // `serde_json`, which another crate of the build can turn on.
+    let mut patterns: Vec<_> = classification.unusable_patterns(node).collect();
+    patterns.sort_unstable();
+    let patterns = patterns.into_iter();
     kinds.extend(patterns.map(|pattern| IssueKind::UnusablePattern(pattern.clone())));
     issues.extend(kinds.into_iter().map(|kind| Issue {
         location: IssueLocation::Schema(location.to_owned()),
