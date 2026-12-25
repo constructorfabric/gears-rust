@@ -19,7 +19,6 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::api::operation_builder::OperationBuilder;
 
 use api_contracts_sdk::contract::PaymentApi;
-use api_contracts_sdk::contract_v2::PaymentApiV2;
 use api_contracts_sdk::models::PaymentSummary;
 
 use super::handlers;
@@ -35,8 +34,9 @@ const API_TAG: &str = "API Contracts \u{2014} Payments";
 /// 2. the two manual streaming routes via [`register_manual_routes`].
 ///
 /// This is the canonical proof that generated and hand-written
-/// `OperationBuilder` registration interoperate on the same router. For the
-/// v2 routes see [`register_v2_routes`] — the two compose on one router.
+/// `OperationBuilder` registration interoperate on the same router. The v2
+/// routes are not registered here: the gear exposes that contract with
+/// `#[toolkit::provides(expose = [rest])]` and the host mounts them.
 #[allow(clippy::needless_pass_by_value)]
 pub fn register_routes(
     router: Router,
@@ -49,21 +49,6 @@ pub fn register_routes(
         Arc::clone(&service),
     );
     register_manual_routes(router, openapi, service)
-}
-
-/// Register the macro-generated **v2** routes under `/api-contracts/v2`.
-///
-/// Kept separate from [`register_routes`] so the two major versions compose on
-/// one router independently (ADR-0007: parallel versions served side by side
-/// during a migration window) — callers that only need v1 are unaffected.
-/// v2 declares no `#[server_manual]` method, so it has no hand-written
-/// counterpart and needs no `Extension` of its own.
-pub fn register_v2_routes(
-    router: Router,
-    openapi: &dyn OpenApiRegistry,
-    service_v2: Arc<dyn PaymentApiV2>,
-) -> Router {
-    api_contracts_sdk::rest_v2::register_payment_api_v2_rest_routes(router, openapi, service_v2)
 }
 
 /// Register the routes that are kept **manual** (not macro-generated).

@@ -104,6 +104,17 @@ pub enum StreamOpen {
     Awaited,
 }
 
+impl StreamOpen {
+    /// Spelling in `#[streaming(open = ...)]`.
+    #[must_use]
+    pub const fn selector(self) -> &'static str {
+        match self {
+            Self::Immediate => "immediate",
+            Self::Awaited => "fallible",
+        }
+    }
+}
+
 /// The shape of a projected contract method: unary, or server-streaming with a
 /// given [`StreamOpen`] strategy.
 ///

@@ -33,10 +33,10 @@ ADR-0003 Option B:
 No separate mechanism is introduced by this ADR. It exists only to record that the single-trait
 alternative was considered and not adopted; see ADR-0001 and ADR-0003 for the governing decisions.
 
-## Related proposal in #6467
+## Related: combined REST declaration
 
-[ADR-0003](0003-cpt-cf-binding-adr-projection-server-gen.md#proposed-extension-for-6467)
-reopens the question of colocating REST annotations in source. The proposed
+[ADR-0003](0003-cpt-cf-binding-adr-projection-server-gen.md#combined-declaration-and-route-exposure)
+allows REST annotations next to the base methods in source. That
 shorthand expands into separate traits. This record still rejects a single
 runtime trait that accumulates every transport's requirements.
 

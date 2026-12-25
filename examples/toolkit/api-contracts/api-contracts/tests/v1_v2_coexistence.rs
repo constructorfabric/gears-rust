@@ -33,7 +33,8 @@ use toolkit_contract::runtime::config::ClientConfig;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use cf_api_contracts::api::rest::routes::{register_routes, register_v2_routes};
+use api_contracts_sdk::rest_v2::register_payment_api_v2_rest_routes;
+use cf_api_contracts::api::rest::routes::register_routes;
 use cf_api_contracts::domain::local_client::{PaymentApiV2LocalClient, PaymentLocalClient};
 use cf_api_contracts::domain::service::PaymentDomainService;
 
@@ -85,7 +86,7 @@ async fn start_dual_version_server() -> (String, serde_json::Value) {
 
     let openapi = OpenApiRegistryImpl::new();
     let router = register_routes(Router::new(), &openapi, v1);
-    let app = register_v2_routes(router, &openapi, v2).layer(secctx_layer);
+    let app = register_payment_api_v2_rest_routes(router, &openapi, v2).layer(secctx_layer);
 
     let doc = openapi.build_openapi(&OpenApiInfo::default()).unwrap();
     let spec = serde_json::to_value(&doc).unwrap();

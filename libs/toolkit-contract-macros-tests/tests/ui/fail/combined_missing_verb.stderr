@@ -1,0 +1,13 @@
+error: `invoice` has no HTTP mapping: a contract with `rest(...)` maps every method with one of `#[get("...")]`, `#[post("...")]`, `#[put("...")]`, `#[patch("...")]` or `#[delete("...")]`
+ --> tests/ui/fail/combined_missing_verb.rs:9:14
+  |
+9 |     async fn invoice(&self, ctx: SecurityContext, id: String) -> Result<String, std::io::Error>;
+  |              ^^^^^^^
+
+warning: unused import: `toolkit_security::SecurityContext`
+ --> tests/ui/fail/combined_missing_verb.rs:4:5
+  |
+4 | use toolkit_security::SecurityContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

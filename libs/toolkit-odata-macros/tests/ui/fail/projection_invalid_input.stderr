@@ -1,0 +1,29 @@
+error: Projection needs at least one named field: an empty $select is invalid
+  --> tests/ui/fail/projection_invalid_input.rs:15:8
+   |
+15 | struct Empty {}
+   |        ^^^^^
+
+error: Projection needs `#[projection(of = <selectable fields>)]`
+  --> tests/ui/fail/projection_invalid_input.rs:18:8
+   |
+18 | struct NoSource {
+   |        ^^^^^^^^
+
+error: expected one `of = <selectable fields>`
+  --> tests/ui/fail/projection_invalid_input.rs:23:31
+   |
+23 | #[projection(of = UserFields, of = UserFields)]
+   |                               ^^
+
+error: Projection cannot be derived for a generic struct
+  --> tests/ui/fail/projection_invalid_input.rs:30:15
+   |
+30 | struct Generic<T> {
+   |               ^^^
+
+error: Projection can only be derived for a struct
+  --> tests/ui/fail/projection_invalid_input.rs:36:6
+   |
+36 | enum NotAStruct {
+   |      ^^^^^^^^^^

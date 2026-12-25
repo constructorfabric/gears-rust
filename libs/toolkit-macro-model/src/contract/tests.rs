@@ -1,7 +1,7 @@
 use quote::ToTokens;
 
 use super::consumes::{self, ConsumesDecl, Transport as ClientTransport};
-use super::provides::{ProvidedContract, ProvidesDecl, Transport};
+use super::provides::{InboundProtocol, ProvidedContract, ProvidesDecl, Transport};
 use super::{ContractAttr, ContractDecl, ContractKind, strip_version_suffix, version_marker};
 
 fn path_str(path: &syn::Path) -> String {
@@ -125,6 +125,25 @@ fn contract_identity_errors() {
         let e = contract(attr.clone(), item).unwrap_err().to_string();
         assert!(e.contains(expected), "{attr}: {e}");
     }
+}
+
+#[test]
+fn rest_arguments_are_kept_for_the_projection_macro() {
+    let parse = |attr| syn::parse2::<ContractAttr>(attr);
+    let plain = parse(quote::quote!(gear = "p", version = "v1")).unwrap();
+    assert!(plain.rest.is_none());
+
+    let args = quote::quote!(base_path = "/p/v1", errors(400));
+    let rest = parse(quote::quote!(gear = "p", version = "v1", rest(#args)))
+        .unwrap()
+        .rest
+        .unwrap();
+    assert_eq!(rest.0.to_string(), args.to_string());
+
+    let e = parse(quote::quote!(gear = "p", version = "v1", rest(), rest()))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("duplicate `rest(...)`"), "{e}");
 }
 
 // --- provides -------------------------------------------------------------
@@ -268,6 +287,66 @@ fn provider_list_errors() {
             "unknown transport `soap`",
         ),
         ("contract = sdk::A, transports = grpc", "expects `[...]`"),
+    ] {
+        let e = provides(args).unwrap_err().to_string();
+        assert!(e.contains(expected), "{args}: {e}");
+    }
+}
+
+#[test]
+fn nothing_is_exposed_unless_listed() {
+    let c = provided("contract = sdk::Api, local = make, transports = [local, rest]").unwrap();
+    assert!(!c.exposes(InboundProtocol::Rest));
+
+    // `expose` is inbound: it needs no remote client transport.
+    let c = provided("contract = sdk::Api, local = make, expose = [rest]").unwrap();
+    assert!(c.exposes(InboundProtocol::Rest));
+    assert_eq!(c.transports, [Transport::Local]);
+    assert!(c.rest_registrar.is_none());
+}
+
+#[test]
+fn a_list_exposes_all_or_single_entries() {
+    let decl =
+        provides("expose = [rest], contract = [sdk::A(local = a), sdk::B(local = b, expose = [])]")
+            .unwrap();
+    let exposed: Vec<_> = decl
+        .contracts
+        .iter()
+        .map(|c| c.exposes(InboundProtocol::Rest))
+        .collect();
+    assert_eq!(exposed, [true, false]);
+
+    let c =
+        provided("contract = sdk::Api, local = a, expose = [rest], rest_registrar = x::register")
+            .unwrap();
+    assert_eq!(path_str(c.rest_registrar.as_ref().unwrap()), "x::register");
+}
+
+#[test]
+fn exposure_errors() {
+    for (args, expected) in [
+        (
+            "contract = sdk::A, transports = [rest], expose = [rest]",
+            "serves the in-process implementation",
+        ),
+        (
+            "contract = sdk::A, local = a, rest_registrar = x::register",
+            "used only with `expose = [rest]`",
+        ),
+        (
+            "contract = sdk::A, local = a, expose = [grpc]",
+            "accepts only `rest`",
+        ),
+        (
+            "contract = sdk::A, local = a, expose = [rest, rest]",
+            "listed more than once",
+        ),
+        (
+            "expose = [rest], rest_registrar = x::register, \
+             contract = [sdk::A(local = a), sdk::B(local = b)]",
+            "`rest_registrar` is per contract",
+        ),
     ] {
         let e = provides(args).unwrap_err().to_string();
         assert!(e.contains(expected), "{args}: {e}");

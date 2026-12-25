@@ -1,0 +1,7 @@
+error: `expose = [rest]` serves the in-process implementation: add `local = path::to::factory_fn` and keep `local` in `transports`
+ --> tests/ui/fail/provides_expose_without_local.rs:5:1
+  |
+5 | #[provides(contract = sdk::BillingApi, transports = [rest], expose = [rest])]
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `provides` (in Nightly builds, run with -Z macro-backtrace for more info)

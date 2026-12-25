@@ -9,6 +9,10 @@
 //! `transports` defaults to `[local]` only when it is omitted. An explicit
 //! list is taken as written: a gRPC-only provider has no local transport.
 //!
+//! `expose = [rest]` asks the host to mount the contract's inbound HTTP
+//! routes. It is independent of `transports`, which lists outbound clients.
+//! Omitted, no route is added.
+//!
 //! ```
 //! use toolkit_macro_model::contract::provides::{ProvidesDecl, Transport};
 //!
@@ -64,6 +68,19 @@ pub struct ProvidedContract {
     pub config_key: Option<String>,
     /// Policy expressions applied to the local transport, when given.
     pub policies: Option<Vec<Expr>>,
+    /// Inbound protocols the host mounts for this contract; empty when omitted.
+    pub expose: Vec<InboundProtocol>,
+    /// Registrar of a projection whose server the provider writes. Without it
+    /// an exposed contract uses the registrar its projection generated.
+    pub rest_registrar: Option<Path>,
+}
+
+/// Inbound protocol a provided contract can be exposed over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum InboundProtocol {
+    /// HTTP routes of the REST projection.
+    Rest,
 }
 
 /// Transport over which a provided contract can be reached.
@@ -82,6 +99,12 @@ impl ProvidedContract {
     #[must_use]
     pub fn offers(&self, transport: Transport) -> bool {
         self.transports.contains(&transport)
+    }
+
+    /// Whether `protocol` is listed in `expose`.
+    #[must_use]
+    pub fn exposes(&self, protocol: InboundProtocol) -> bool {
+        self.expose.contains(&protocol)
     }
 
     /// The contract trait name.
@@ -173,6 +196,8 @@ struct Settings {
     grpc_binding_fn: Option<Path>,
     config_key: Option<String>,
     policies: Option<Vec<Expr>>,
+    expose: Option<Vec<InboundProtocol>>,
+    rest_registrar: Option<Path>,
 }
 
 impl Settings {
@@ -192,6 +217,7 @@ impl Settings {
             }
             "transports" => self.transports = Some(into_transports(value, key)?),
             "policies" => self.policies = Some(into_exprs(value, key)?),
+            "expose" => self.expose = Some(into_inbound(value, key)?),
             name => {
                 let path_slot = match name {
                     "rest_client" => Some(&mut self.rest_client),
@@ -199,6 +225,7 @@ impl Settings {
                     "ir_fn" => Some(&mut self.ir_fn),
                     "rest_binding_fn" => Some(&mut self.rest_binding_fn),
                     "grpc_binding_fn" => Some(&mut self.grpc_binding_fn),
+                    "rest_registrar" => Some(&mut self.rest_registrar),
                     _ => None,
                 };
                 if let Some(slot) = path_slot {
@@ -252,7 +279,10 @@ impl ProvidesDecl {
                 grpc_binding_fn,
                 config_key,
                 policies,
+                expose,
+                rest_registrar,
             } = settings;
+            let expose = expose.unwrap_or_default();
             let transports = transports.unwrap_or_else(|| vec![Transport::Local]);
             match (&local, transports.contains(&Transport::Local)) {
                 (None, true) => {
@@ -272,6 +302,24 @@ impl ProvidesDecl {
                 }
                 _ => {}
             }
+            // Inbound requests are served by the in-process implementation, so
+            // an exposed contract cannot do without its factory.
+            if !expose.is_empty() && local.is_none() {
+                return Err(args.error_at(
+                    entry,
+                    anchor,
+                    "`expose = [rest]` serves the in-process implementation: add \
+                     `local = path::to::factory_fn` and keep `local` in `transports`",
+                ));
+            }
+            if let Some(registrar) = &rest_registrar
+                && !expose.contains(&InboundProtocol::Rest)
+            {
+                return Err(syn::Error::new_spanned(
+                    registrar,
+                    "`rest_registrar` is used only with `expose = [rest]`",
+                ));
+            }
             contracts.push(ProvidedContract {
                 contract: entry.path.clone(),
                 local,
@@ -283,6 +331,8 @@ impl ProvidesDecl {
                 grpc_binding_fn,
                 config_key,
                 policies,
+                expose,
+                rest_registrar,
             });
         }
         Ok(Self { contracts })
@@ -326,6 +376,26 @@ fn into_exprs(value: Expr, key: &Ident) -> syn::Result<Vec<Expr>> {
             format!("`{key}` expects `[...]`"),
         )),
     }
+}
+
+fn into_inbound(value: Expr, key: &Ident) -> syn::Result<Vec<InboundProtocol>> {
+    let mut out = Vec::new();
+    for e in into_exprs(value, key)? {
+        if !matches!(&e, Expr::Path(p) if p.path.is_ident("rest")) {
+            return Err(syn::Error::new_spanned(
+                e,
+                "`expose` accepts only `rest`; a gRPC service is registered by hand",
+            ));
+        }
+        if out.contains(&InboundProtocol::Rest) {
+            return Err(syn::Error::new_spanned(
+                e,
+                "`rest` is listed more than once",
+            ));
+        }
+        out.push(InboundProtocol::Rest);
+    }
+    Ok(out)
 }
 
 fn into_transports(value: Expr, key: &Ident) -> syn::Result<Vec<Transport>> {

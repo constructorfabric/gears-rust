@@ -391,6 +391,619 @@ mod tests {
         assert_eq!(odata.limit, Some(10));
     }
 
+    // ─── `OData` next to a gear's own parameters ─────────────────────
+
+    #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+    struct OwnParams {
+        limit: Option<u32>,
+        cursor: Option<String>,
+        #[serde(default)]
+        include_subtree: bool,
+        #[serde(default)]
+        tag: Vec<String>,
+    }
+
+    async fn extract_with<T>(uri: &str) -> Result<ODataWith<T>, ODataWithRejection>
+    where
+        T: serde::de::DeserializeOwned + QueryParams,
+    {
+        let request = Request::builder().uri(uri).body(()).unwrap();
+        let (mut parts, ()) = request.into_parts();
+        ODataWith::from_request_parts(&mut parts, &()).await
+    }
+
+    async fn with_own_params(uri: &str) -> Result<ODataWith<OwnParams>, ODataWithRejection> {
+        extract_with(uri).await
+    }
+
+    #[tokio::test]
+    async fn own_params_are_decoded_beside_the_odata_options() {
+        let plain = with_own_params("/").await.unwrap();
+        assert_eq!(plain.params.limit, None);
+        assert!(!plain.params.include_subtree && plain.params.tag.is_empty());
+
+        for size in ["limit", "%24top"] {
+            let uri = format!(
+                "/?%24filter=name%20eq%20%27a%27&{size}=5&include_subtree=true&tag=a%26b&tag=c"
+            );
+            let ODataWith { query, params } = with_own_params(&uri).await.unwrap();
+            assert!(query.has_filter());
+            assert_eq!((query.limit, params.limit), (Some(5), Some(5)));
+            assert!(params.include_subtree);
+            assert_eq!(params.tag, ["a&b", "c"]);
+        }
+
+        let token = CursorV1 {
+            k: vec!["a".to_owned()],
+            o: SortDir::Asc,
+            s: "+name".to_owned(),
+            f: None,
+            d: "fwd".to_owned(),
+        }
+        .encode()
+        .unwrap();
+        for key in ["cursor", "%24skiptoken"] {
+            let ODataWith { query, params } =
+                with_own_params(&format!("/?{key}={token}")).await.unwrap();
+            assert!(query.cursor.is_some());
+            assert_eq!(params.cursor.as_deref(), Some(token.as_str()));
+        }
+    }
+
+    /// Status, headers and body of a refusal.
+    async fn answer(
+        refused: impl axum::response::IntoResponse,
+    ) -> (u16, axum::http::HeaderMap, String) {
+        let (head, body) = refused.into_response().into_parts();
+        let body = axum::body::to_bytes(body, 4096).await.unwrap();
+        (
+            head.status.as_u16(),
+            head.headers,
+            String::from_utf8(body.to_vec()).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_odata_option_is_refused_as_by_the_plain_extractor() {
+        for uri in [
+            "/?include_subtree=true&%24skip=1",
+            "/?include_subtree=true&%24top=0",
+            "/?%24top=1&limit=1",
+            // The options are checked first.
+            "/?include_subtree=maybe&limit=0",
+        ] {
+            let refused = with_own_params(uri).await.expect_err(uri);
+            assert!(matches!(refused, ODataWithRejection::OData(_)), "{uri}");
+
+            let request = Request::builder().uri(uri).body(()).unwrap();
+            let (mut parts, ()) = request.into_parts();
+            let plain = OData::from_request_parts(&mut parts, &()).await;
+            assert_eq!(
+                answer(refused).await,
+                answer(plain.expect_err(uri)).await,
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_own_param_is_refused_as_by_the_query_extractor() {
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Subtree {
+            #[serde(default)]
+            include_subtree: bool,
+        }
+        #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+        #[allow(dead_code)]
+        struct List {
+            limit: Option<u64>,
+            #[serde(default)]
+            include_subtree: bool,
+        }
+        for uri in [
+            "/?include_subtree=maybe",
+            "/?include_subtree=",
+            "/?include_subtree=true&include_subtree=false",
+            "/?limit=5&include_subtree=1",
+            // HTML forms send it for a checked box.
+            "/?include_subtree=on",
+            "/?%24top=5&include_subtree=maybe",
+            "/?include_subtree=maybe&%24top=5",
+        ] {
+            let refused = extract_with::<List>(uri).await.expect_err(uri);
+            let plain = Query::<Subtree>::try_from_uri(&uri.parse().unwrap());
+            let (status, headers, body) = answer(refused).await;
+            assert_eq!(status, 400, "{uri}");
+            assert!(body.contains("include_subtree"), "{uri}: {body}");
+            assert_eq!(
+                (status, headers, body),
+                answer(plain.expect_err(uri)).await,
+                "{uri}"
+            );
+        }
+    }
+
+    /// `Query` stops at the first key it cannot read, and it cannot read a list.
+    #[tokio::test]
+    async fn the_order_of_the_keys_does_not_change_the_refusal() {
+        let mut answers = Vec::new();
+        for uri in [
+            "/?include_subtree=maybe",
+            "/?tag=a&include_subtree=maybe",
+            "/?include_subtree=maybe&tag=a",
+            "/?tag=a&include_subtree=maybe&tag=b&%24top=5",
+        ] {
+            let refused = with_own_params(uri).await.expect_err(uri);
+            assert!(matches!(refused, ODataWithRejection::OData(_)), "{uri}");
+            answers.push(answer(refused).await);
+        }
+        assert_eq!(answers[0].0, 400);
+        assert!(answers.iter().all(|a| *a == answers[0]), "{answers:?}");
+    }
+
+    /// The scalars beside a list are found by type: `QueryParams` does not see
+    /// every serde rename.
+    #[tokio::test]
+    async fn scalars_beside_a_list_are_read_strictly() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Mode {
+            Full,
+        }
+        impl toolkit_contract::query::QueryScalar for Mode {}
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct Depth(u32);
+        impl toolkit_contract::query::QueryScalar for Depth {}
+
+        #[derive(Debug, Default, PartialEq, serde::Deserialize, toolkit_contract::QueryParams)]
+        #[serde(rename_all = "camelCase", default)]
+        struct Mixed {
+            #[serde(default)]
+            tag_ids: Vec<u32>,
+            #[serde(default)]
+            flags: Vec<bool>,
+            include_subtree: bool,
+            max_depth: Option<Depth>,
+            ratio: Option<f64>,
+            mode: Option<Mode>,
+            name: Option<String>,
+        }
+
+        let uri = "/?tagIds=1&includeSubtree=true&maxDepth=2&ratio=0.5&mode=full&name=\
+                   &tagIds=2&flags=on&flags=false&other=1&other=2";
+        assert_eq!(
+            extract_with::<Mixed>(uri).await.unwrap().params,
+            Mixed {
+                tag_ids: vec![1, 2],
+                // The list codec is as it was.
+                flags: vec![true, false],
+                include_subtree: true,
+                max_depth: Some(Depth(2)),
+                ratio: Some(0.5),
+                mode: Some(Mode::Full),
+                name: Some(String::new()),
+            }
+        );
+        for scalar in ["includeSubtree=on", "maxDepth=", "ratio=", "mode="] {
+            for uri in [
+                format!("/?{scalar}"),
+                format!("/?tagIds=1&{scalar}&tagIds=2"),
+                format!("/?{scalar}&%24top=5&tagIds=1"),
+            ] {
+                let refused = extract_with::<Mixed>(&uri).await.expect_err(&uri);
+                assert!(matches!(refused, ODataWithRejection::OData(_)), "{uri}");
+                assert_eq!(answer(refused).await.0, 400, "{uri}");
+            }
+        }
+    }
+
+    /// Beside a list the text names the values that are accepted.
+    #[tokio::test]
+    async fn a_bad_boolean_beside_a_list_is_not_told_to_be_on() {
+        for uri in [
+            "/?tag=a&include_subtree=maybe",
+            "/?include_subtree=on&tag=a",
+        ] {
+            let (status, _, body) = answer(with_own_params(uri).await.expect_err(uri)).await;
+            assert_eq!(status, 400, "{uri}");
+            assert!(body.contains("`true` or `false`"), "{uri}: {body}");
+            assert!(!body.contains("\\\"on\\\""), "{uri}: {body}");
+        }
+    }
+
+    #[test]
+    fn only_the_paging_aliases_are_rewritten() {
+        for (sent, folded) in [
+            ("", ""),
+            ("$top=5&$skiptoken=a,b", "limit=5&cursor=a,b"),
+            ("%24top=5&x=1", "limit=5&x=1"),
+            ("$t%6Fp=5&%24skip%74oken=c", "limit=5&cursor=c"),
+            // Values, other keys and separators keep their bytes.
+            ("a=$top&$topic=1&top=2", "a=$top&$topic=1&top=2"),
+            ("&&x=(1,2):/'%2c+%20&y&=z&", "&&x=(1,2):/'%2c+%20&y&=z&"),
+        ] {
+            for declared in [&[][..], &["limit", "cursor"], &["limit", "$top"]] {
+                assert_eq!(fold_paging_aliases(sent, declared), folded, "{sent}");
+            }
+        }
+        assert_eq!(
+            fold_paging_aliases("limit=5&%24top=6&cursor=a&x=1", &["$top", "$skiptoken"]),
+            "$top=5&$top=6&$skiptoken=a&x=1"
+        );
+    }
+
+    /// A struct may name its paging fields as `OData` does.
+    #[tokio::test]
+    async fn a_paging_option_reaches_the_field_whichever_name_it_has() {
+        #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+        struct Renamed {
+            // `QueryParams` does not see a rename after a key with a value.
+            #[serde(default = "ten", rename = "$top")]
+            limit: u32,
+            #[serde(rename = "$skiptoken")]
+            cursor: Option<String>,
+        }
+        #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+        struct Listed {
+            #[serde(rename = "$top")]
+            limit: u32,
+            #[serde(default)]
+            tag: Vec<String>,
+        }
+        fn ten() -> u32 {
+            10
+        }
+
+        let token = CursorV1 {
+            k: vec!["a".to_owned()],
+            o: SortDir::Asc,
+            s: "+name".to_owned(),
+            f: None,
+            d: "fwd".to_owned(),
+        }
+        .encode()
+        .unwrap();
+        for (size, next) in [("limit", "cursor"), ("%24top", "$skiptoken")] {
+            let uri = format!("/?{size}=5&{next}={token}");
+            let ODataWith { query, params } = extract_with::<Renamed>(&uri).await.unwrap();
+            assert_eq!((query.limit, params.limit), (Some(5), 5), "{uri}");
+            assert_eq!(params.cursor.as_deref(), Some(token.as_str()), "{uri}");
+
+            let uri = format!("/?tag=a&{size}=5");
+            let params = extract_with::<Listed>(&uri).await.unwrap().params;
+            assert_eq!((params.limit, params.tag.len()), (5, 1), "{uri}");
+        }
+
+        // The declared name is longer than the one that was sent.
+        let start = format!("/?cursor={token}&limit=5&ignored=");
+        let long = format!("{start}{}", ",".repeat(u16::MAX as usize - 1 - start.len()));
+        let params = extract_with::<Renamed>(&long).await.unwrap().params;
+        assert_eq!(params.cursor.as_deref(), Some(token.as_str()));
+    }
+
+    /// The check of the scalars does not run a list's own validation on a list
+    /// that nobody sent.
+    #[tokio::test]
+    async fn a_list_that_refuses_to_be_empty_is_read() {
+        fn filled<'de, D>(deserializer: D) -> Result<Vec<u32>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            let list: Vec<u32> = serde::Deserialize::deserialize(deserializer)?;
+            if list.is_empty() || list.contains(&0) {
+                return Err(serde::de::Error::custom("an id is needed"));
+            }
+            Ok(list)
+        }
+        #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+        #[serde(rename_all = "camelCase")]
+        struct Picked {
+            #[serde(default, deserialize_with = "filled")]
+            tag_ids: Vec<u32>,
+            #[serde(default, deserialize_with = "filled")]
+            ids: Vec<u32>,
+            #[serde(default)]
+            include_subtree: bool,
+        }
+
+        let uri = "/?ids=1&tagIds=2&ids=3&includeSubtree=true";
+        let params = extract_with::<Picked>(uri).await.unwrap().params;
+        assert_eq!((params.ids, params.tag_ids), (vec![1, 3], vec![2]));
+        assert!(params.include_subtree);
+        assert!(
+            extract_with::<Picked>("/")
+                .await
+                .unwrap()
+                .params
+                .ids
+                .is_empty()
+        );
+
+        for (uri, reason) in [
+            ("/?ids=1&ids=0", "an id is needed"),
+            ("/?ids=1&includeSubtree=on&tagIds=2", "`true` or `false`"),
+            ("/?includeSubtree=on&ids=1&tagIds=2", "`true` or `false`"),
+        ] {
+            let refused = extract_with::<Picked>(uri).await.expect_err(uri);
+            let (status, _, body) = answer(refused).await;
+            assert_eq!(status, 400, "{uri}");
+            assert!(body.contains(reason), "{uri}: {body}");
+        }
+    }
+
+    /// The longest URI that `http` accepts, all of characters that encoding
+    /// would expand.
+    #[tokio::test]
+    async fn a_long_query_is_read_like_a_short_one() {
+        #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+        struct List {
+            limit: Option<u64>,
+            #[serde(default)]
+            recursive: bool,
+        }
+        const MAX_URI: usize = u16::MAX as usize - 1;
+        let long = |start: &str| format!("{start}{}", ",".repeat(MAX_URI - start.len()));
+
+        let uri = long("/?$top=5&recursive=true&ignored=");
+        let params = extract_with::<List>(&uri).await.unwrap().params;
+        assert_eq!((params.limit, params.recursive), (Some(5), true));
+
+        let uri = long("/?$top=5&recursive=maybe&ignored=");
+        let refused = extract_with::<List>(&uri).await.unwrap_err();
+        assert!(matches!(refused, ODataWithRejection::Params(_)));
+        let plain = Query::<List>::try_from_uri(&uri.parse().unwrap());
+        assert_eq!(answer(refused).await, answer(plain.unwrap_err()).await);
+
+        let uri = long("/?$top=5&tag=a&ignored=");
+        assert_eq!(with_own_params(&uri).await.unwrap().params.tag, ["a"]);
+    }
+
+    /// Spelled as the struct declares it, `cursor` no longer fits a URI.
+    #[tokio::test]
+    async fn a_long_query_is_refused_like_a_short_one() {
+        #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+        #[allow(dead_code)]
+        struct Renamed {
+            #[serde(rename = "$skiptoken")]
+            cursor: Option<String>,
+            #[serde(default)]
+            recursive: bool,
+        }
+        #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+        #[allow(dead_code)]
+        struct Numbered {
+            #[serde(rename = "$skiptoken")]
+            cursor: Option<u8>,
+        }
+
+        let token = CursorV1 {
+            k: vec!["a".to_owned()],
+            o: SortDir::Asc,
+            s: "+name".to_owned(),
+            f: None,
+            d: "fwd".to_owned(),
+        }
+        .encode()
+        .unwrap();
+        let start = format!("/?cursor={token}&recursive=maybe&ignored=");
+        let padding = u16::MAX as usize - 1 - start.len();
+        // `$skiptoken` adds 4 bytes and the leading slash gives back one: the
+        // last length that still fits, the first that does not, the longest.
+        for padding in [0, padding - 3, padding - 2, padding] {
+            let uri = format!("{start}{}", ",".repeat(padding));
+            let refused = extract_with::<Renamed>(&uri).await.unwrap_err();
+            assert!(
+                matches!(refused, ODataWithRejection::Params(_)),
+                "{padding}"
+            );
+            let plain = Query::<Renamed>::try_from_uri(&uri.parse().unwrap());
+            assert_eq!(
+                answer(refused).await,
+                answer(plain.unwrap_err()).await,
+                "{padding}"
+            );
+
+            // `Query` does not see this one: it is about the alias.
+            let refused = extract_with::<Numbered>(&uri).await.unwrap_err();
+            assert!(matches!(refused, ODataWithRejection::OData(_)), "{padding}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_strict_struct_does_not_blame_a_paging_alias() {
+        #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct Strict {
+            limit: Option<u64>,
+            #[serde(default)]
+            recursive: bool,
+        }
+        extract_with::<Strict>("/?%24top=5&recursive=true")
+            .await
+            .unwrap();
+        for uri in ["/?%24top=5&recursive=maybe", "/?recursive=maybe&%24top=5"] {
+            let refused = extract_with::<Strict>(uri).await.expect_err(uri);
+            let (status, _, body) = answer(refused).await;
+            assert_eq!(status, 400, "{uri}");
+            assert!(body.contains("recursive: "), "{uri}: {body}");
+            assert!(!body.contains("$top"), "{uri}: {body}");
+        }
+    }
+
+    #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+    #[serde(deny_unknown_fields)]
+    struct StrictScalars {
+        #[serde(default)]
+        recursive: bool,
+    }
+
+    #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+    #[serde(deny_unknown_fields)]
+    struct StrictList {
+        #[serde(default)]
+        recursive: bool,
+        #[serde(default)]
+        tag: Vec<String>,
+    }
+
+    fn page_token() -> String {
+        CursorV1 {
+            k: vec!["a".to_owned()],
+            o: SortDir::Asc,
+            s: "+name".to_owned(),
+            f: None,
+            d: "fwd".to_owned(),
+        }
+        .encode()
+        .unwrap()
+    }
+
+    /// `query` has the options, so a strict struct need not declare them.
+    #[tokio::test]
+    async fn a_strict_struct_accepts_odata_options_it_does_not_declare() {
+        for options in [
+            "%24filter=name%20eq%20%27a%27&%24orderby=name%20desc&%24select=id,name",
+            "$filter=name%20eq%20%27a%27&$orderby=name%20desc&$select=id,name",
+        ] {
+            let uri = format!("/?{options}&recursive=true");
+            let ODataWith { query, params } = extract_with::<StrictScalars>(&uri).await.unwrap();
+            assert!(query.has_filter() && params.recursive, "{uri}");
+            assert_eq!(query.order.0.len(), 1, "{uri}");
+            assert_eq!(query.select.unwrap(), ["id", "name"], "{uri}");
+
+            let uri = format!("/?tag=a&{options}&recursive=true&tag=b");
+            let ODataWith { query, params } = extract_with::<StrictList>(&uri).await.unwrap();
+            assert!(query.has_filter() && params.recursive, "{uri}");
+            assert_eq!(params.tag, ["a", "b"], "{uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_strict_struct_accepts_paging_options_it_does_not_declare() {
+        let token = page_token();
+        for (size, next) in [
+            ("limit", "cursor"),
+            ("$top", "$skiptoken"),
+            ("%24top", "%24skiptoken"),
+        ] {
+            let uri = format!("/?{size}=5&recursive=true&{next}={token}");
+            let ODataWith { query, params } = extract_with::<StrictScalars>(&uri).await.unwrap();
+            assert_eq!(query.limit, Some(5), "{uri}");
+            assert!(query.cursor.is_some() && params.recursive, "{uri}");
+
+            let uri = format!("/?{size}=5&tag=a&{next}={token}&tag=b");
+            let ODataWith { query, params } = extract_with::<StrictList>(&uri).await.unwrap();
+            assert_eq!(query.limit, Some(5), "{uri}");
+            assert!(query.cursor.is_some() && !params.recursive, "{uri}");
+            assert_eq!(params.tag, ["a", "b"], "{uri}");
+        }
+    }
+
+    /// Only the names that `OData` owns are kept from a strict struct, and the
+    /// options are still validated.
+    #[tokio::test]
+    async fn a_strict_struct_still_refuses_what_is_not_an_odata_option() {
+        for (query, blamed) in [
+            ("bogus=1", "bogus"),
+            ("%24filter=name%20eq%20%27a%27&bogus=1", "bogus"),
+            ("filter=a", "filter"),
+            ("top=5", "top"),
+            ("Limit=5", "Limit"),
+            ("%24top=5&recursive=maybe", "`true` or `false`"),
+            ("%24select=id&recursive=maybe", "`true` or `false`"),
+            ("%24skip=1", "$skip"),
+            ("%24filtre=a", "$filtre"),
+            ("%24top=0", "$top"),
+            ("%24top=5&limit=5", "limit"),
+            ("%24select=id,id", "$select"),
+        ] {
+            let uri = format!("/?{query}");
+            let scalars = extract_with::<StrictScalars>(&uri).await.expect_err(&uri);
+            let list = extract_with::<StrictList>(&uri).await.expect_err(&uri);
+            for refused in [scalars, list] {
+                let (status, _, body) = answer(refused).await;
+                assert_eq!(status, 400, "{uri}");
+                assert!(body.contains(blamed), "{uri}: {body}");
+            }
+        }
+    }
+
+    /// A declared option reaches its field, also when the name is a serde alias.
+    #[tokio::test]
+    async fn a_strict_struct_receives_the_odata_options_it_declares() {
+        #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+        #[serde(deny_unknown_fields)]
+        struct Declared {
+            #[serde(rename = "$filter")]
+            filter: Option<String>,
+            #[serde(alias = "$orderby")]
+            order: Option<String>,
+            #[serde(alias = "limit")]
+            size: Option<u8>,
+            #[serde(alias = "$skiptoken")]
+            next: Option<String>,
+        }
+
+        for size in ["limit", "%24top"] {
+            let uri =
+                format!("/?%24filter=name%20eq%20%27a%27&%24orderby=name&%24select=id&{size}=5");
+            let params = extract_with::<Declared>(&uri).await.unwrap().params;
+            assert_eq!(params.filter.as_deref(), Some("name eq 'a'"), "{uri}");
+            assert_eq!(params.order.as_deref(), Some("name"), "{uri}");
+            assert_eq!(params.size, Some(5), "{uri}");
+        }
+        let token = page_token();
+        for next in ["cursor", "%24skiptoken"] {
+            let uri = format!("/?{next}={token}");
+            let params = extract_with::<Declared>(&uri).await.unwrap().params;
+            assert_eq!(params.next.as_deref(), Some(token.as_str()), "{uri}");
+        }
+    }
+
+    /// Serde names no fields for a struct that flattens another, so nothing can
+    /// be told to be undeclared.
+    #[tokio::test]
+    async fn a_struct_without_known_names_receives_every_option() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Open {
+            #[serde(flatten)]
+            all: std::collections::BTreeMap<String, String>,
+        }
+        impl QueryParams for Open {
+            fn openapi_params() -> &'static [toolkit_contract::query::QueryParamSpec] {
+                &[]
+            }
+        }
+
+        let uri = "/?%24filter=name%20eq%20%27a%27&%24top=5&x=1";
+        let all = extract_with::<Open>(uri).await.unwrap().params.all;
+        let all: Vec<_> = all.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            all,
+            [("$filter", "name eq 'a'"), ("limit", "5"), ("x", "1")]
+        );
+    }
+
+    /// axum has no answer to a refusal it does not make itself.
+    #[tokio::test]
+    async fn what_only_the_shared_codec_refuses_is_a_problem() {
+        #[derive(Debug, serde::Deserialize, toolkit_contract::QueryParams)]
+        #[allow(dead_code)]
+        struct Late {
+            #[serde(default, rename = "limit")]
+            size: Option<u8>,
+        }
+        let uri = "/?%24top=300";
+        // `$top` reaches the struct as `limit`, which axum does not know.
+        let refused = extract_with::<Late>(uri).await.expect_err(uri);
+        assert!(matches!(refused, ODataWithRejection::OData(_)));
+        let (status, headers, _) = answer(refused).await;
+        assert_eq!(status, 400);
+        assert_eq!(headers["content-type"], "application/problem+json");
+    }
+
     // ─── unsupported system query options ────────────────────────────
     //
     // OASIS OData 4.01 Part 1: Protocol, §6.1 "Query Option

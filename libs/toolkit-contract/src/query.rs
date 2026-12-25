@@ -101,6 +101,15 @@ pub struct QueryParamSpec {
 pub trait QueryParams {
     /// The parameters this struct contributes to an operation's `OpenAPI` spec.
     fn openapi_params() -> &'static [QueryParamSpec];
+
+    /// Names from [`openapi_params`](Self::openapi_params) that say `required`
+    /// although serde has a default for them. Published documents depend on
+    /// that flag, so it stays; `OData` routes of the generator, which are new,
+    /// document these parameters as optional.
+    #[must_use]
+    fn defaulted_params() -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// Serialize a query struct into a query string (no leading `?`).
@@ -120,6 +129,18 @@ pub fn to_query_string<T: Serialize>(
     } else {
         Ok(Some(encoded))
     }
+}
+
+/// Why [`from_query_string`] could not decode a query string.
+pub type QueryDecodeError = serde_html_form::de::Error;
+
+/// Decode a query string with the codec [`to_query_string`] encodes with.
+///
+/// # Errors
+/// Returns the underlying `serde_html_form` error if `raw` does not describe a
+/// `T`.
+pub fn from_query_string<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, QueryDecodeError> {
+    serde_html_form::from_str(raw)
 }
 
 #[cfg(feature = "rest-server")]

@@ -1,0 +1,13 @@
+error: `server = manual` generates no route, so `#[anonymous]` would have no effect; set visibility and authentication on the manual route through `OperationBuilder`
+  --> tests/ui/fail/combined_manual_server_anonymous.rs:13:5
+   |
+13 |     #[anonymous]
+   |     ^^^^^^^^^^^^
+
+warning: unused import: `toolkit_security::SecurityContext`
+ --> tests/ui/fail/combined_manual_server_anonymous.rs:4:5
+  |
+4 | use toolkit_security::SecurityContext;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

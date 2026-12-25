@@ -142,6 +142,7 @@ OperationBuilder::get("/users-info/v1/health")
 | `.json_response(status, desc)` | JSON without a schema |
 | `.no_content_response(status, desc)` | Body-less response, e.g. `204` |
 | `.json_null_response(status, desc)` | Handler returns `Json(())`; the body is the literal `null` |
+| `.json_scalar_response(openapi, status, desc, type, nullable)` | Body is one `string`, `integer`, `number` or `boolean`, documented by a shared component such as `JsonInteger` or `NullableJsonString` |
 | `.text_response(status, desc, content_type)` | Text with a custom media type (no `; charset=` parameter) |
 | `.html_response(status, desc)` | HTML |
 | `.sse_json::<T>(openapi, desc)` | `text/event-stream` of JSON events |

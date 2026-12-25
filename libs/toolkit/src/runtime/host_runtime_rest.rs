@@ -6,12 +6,15 @@ use axum::Router;
 
 use super::HostRuntime;
 use crate::contracts::OpenApiRegistry;
+use crate::exposed_rest::RouteLedger;
 use crate::healthcheck::RestHealthcheckRegistry;
 use crate::registry::{GearEntry, RegistryError, RestApiCap};
 
 pub(super) struct RestComposition {
     router: Router,
     health: Arc<RestHealthcheckRegistry>,
+    /// Shared by the system and application groups: they serve one listener.
+    ledger: RouteLedger,
 }
 
 impl HostRuntime {
@@ -48,7 +51,11 @@ impl HostRuntime {
             .rest_bootstrap(&ctx, Arc::clone(&health), self.owned.clone())
             .await
             .map_err(prepare)?;
-        Ok(router.map(|router| RestComposition { router, health }))
+        Ok(router.map(|router| RestComposition {
+            router,
+            health,
+            ledger: RouteLedger::default(),
+        }))
     }
 
     pub(super) async fn add_rest_routes(
@@ -57,6 +64,7 @@ impl HostRuntime {
         health: &Arc<RestHealthcheckRegistry>,
         entries: &[&GearEntry],
         registry: &dyn OpenApiRegistry,
+        ledger: &mut RouteLedger,
     ) -> Result<Router, RegistryError> {
         for entry in entries {
             let Some(rest) = entry.caps.query::<RestApiCap>() else {
@@ -70,8 +78,8 @@ impl HostRuntime {
                     gear: entry.name,
                     source,
                 })?;
-            router = rest
-                .register_rest(&ctx, router, registry)
+            router = ledger
+                .add_gear(entry, rest.as_ref(), &ctx, router, registry)
                 .map_err(|source| RegistryError::RestRegister {
                     gear: entry.name,
                     source,
@@ -97,6 +105,7 @@ impl HostRuntime {
                 &composition.health,
                 system,
                 host.as_registry(),
+                &mut composition.ledger,
             )
             .await?;
         let finalize = |source| RegistryError::RestFinalize {
@@ -119,7 +128,7 @@ impl HostRuntime {
 
     pub(super) async fn finish_rest_bootstrap(
         &self,
-        composition: RestComposition,
+        mut composition: RestComposition,
         app: &[&GearEntry],
     ) -> Result<(), RegistryError> {
         let (entry, host) = self
@@ -131,6 +140,7 @@ impl HostRuntime {
                 &composition.health,
                 app,
                 host.as_registry(),
+                &mut composition.ledger,
             )
             .await?;
         let finalize = |source| RegistryError::RestFinalize {
