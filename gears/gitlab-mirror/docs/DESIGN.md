@@ -1091,7 +1091,7 @@ Estimated requests for a project with 10,000 issues (1,500 open), 5,000 merge re
 ### Deletion, Retention and Audit
 
 - **Deletion**: a project or a connection as in [3.8.8](#388-scheduling-deadline-and-liveness). `DELETE /data` removes a whole tenant: it raises the version of all its connections, which waits for running writes and stops running syncs as in [3.8.6](#386-writes-during-a-deletion), then deletes all rows and files of the tenant except `gitlab_mirror__erased_people`, see [3.8.7](#387-erasing-a-person).
-- **Retention**: at the start of each sync, raw responses of the tenant older than `response_max_age_days` are deleted, in the database and in files.
+- **Retention**: as in GitHub Mirror, at the start of each sync the gear deletes the tenant's raw responses whose `fetched_at` is older than `response_max_age_days`, in the database and in files. A `304` does not rewrite a stored response, so `fetched_at` is the time of the last `200`. A delete that fails is logged and the sync goes on.
 - **Audit**: every sync, read, deletion, erasure and change of a connection writes one log event with the target `gitlab_mirror::audit`: caller, tenant, connection, project, action and result, without content. A sync is also traceable through its session, which holds the caller. The log pipeline of the deployment keeps these events.
 
 ### CLI

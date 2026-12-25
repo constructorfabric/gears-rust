@@ -811,7 +811,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 
 - **Deletion**: mirrored data **MUST** be deletable per project, per connection and per tenant, raw responses included.
 - **Erasure of a person**: it **MUST** be possible to remove one person's account, name and email from all stored data, commits and raw responses included, without deleting the items themselves. The erasure **MUST** cover every connection of the tenant to the same GitLab server. A later sync **MUST NOT** bring the person back, also through a new connection or after the tenant's mirrored data was deleted. For this the gear **MUST** keep a list of erased people that holds no readable name, account or email. Inside texts this covers the account written as `@account` or as a profile link, the email address, and the full name when it has two or more words. Other spellings and nicknames in texts are not covered.
-- **Retention**: raw responses **MUST** have a configurable maximum age.
+- **Retention**: raw responses **MUST** have a configurable maximum age, independent of the mirrored items.
 - **Audit**: syncs, reads, deletions and erasures **MUST** be traceable to a caller.
 - **No sharing**: the gear **MUST NOT** send mirrored content to third parties.
 
