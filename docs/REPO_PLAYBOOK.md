@@ -87,10 +87,10 @@ Purpose: one concise map of repository artifacts that improve developer + AI pro
 | Item | Status / Phase / ID | Implemented (where) | Planned |
 |---|---|---|---|
 | Release workflow | [x] `p1` | [docs/RELEASING.md](./RELEASING.md), `.github/workflows/release-plz.yml` | Add release rollback drills |
-| Versioning policy | [x] `p1` | [CONTRIBUTING.md](../CONTRIBUTING.md), [docs/RELEASING.md](./RELEASING.md) | Add semver check gate per crate type |
+| Versioning policy | [x] `p1` | [guidelines/VERSIONING.md](../guidelines/VERSIONING.md), [CONTRIBUTING.md](../CONTRIBUTING.md), [docs/RELEASING.md](./RELEASING.md) | Add semver check gate per crate type |
 | Changelog rules | [x] `p1` | [docs/RELEASING.md](./RELEASING.md), [CHANGELOG.md](../CHANGELOG.md) | Add changelog quality checklist |
-| Backward compatibility policy | [x] `p1` | [CONTRIBUTING.md](../CONTRIBUTING.md) (SemVer + breaking definitions) | Add API compatibility test automation |
-| Deprecation policy | [x] `p2` | [CONTRIBUTING.md](../CONTRIBUTING.md) | Add deprecation timeline template |
+| Backward compatibility policy | [x] `p1` | [CONTRIBUTING.md](../CONTRIBUTING.md) (SemVer + breaking definitions), [guidelines/VERSIONING.md](../guidelines/VERSIONING.md) (API maturity, DB migrations) | Add API compatibility test automation |
+| Deprecation policy | [x] `p2` | [CONTRIBUTING.md](../CONTRIBUTING.md), [guidelines/VERSIONING.md](../guidelines/VERSIONING.md) | Add deprecation notice template |
 
 ## 8) Local Development & Tooling
 
