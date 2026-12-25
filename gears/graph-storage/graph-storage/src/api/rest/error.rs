@@ -207,8 +207,18 @@ fn corrupt(reason: String) -> CanonicalError {
     GraphNodeError::data_loss(reason).with_resource("").create()
 }
 
+/// The caller gets `unknown` and nothing else; the log gets the cause. The
+/// `Display` of `DomainError::Internal` is the fixed text `internal error`,
+/// so logging it, as this did, dropped the one thing an operator needs --
+/// a driver error, a scope error -- and a failure that left no line in the
+/// database's log either could not be placed at all.
 fn unexpected(error: &DomainError) -> CanonicalError {
-    tracing::error!(detail = %logged(error), "unexpected graph-storage failure");
+    match error {
+        DomainError::Internal { detail } => {
+            tracing::error!(detail = %logged(detail), "unexpected graph-storage failure");
+        }
+        other => tracing::error!(detail = %logged(other), "unexpected graph-storage failure"),
+    }
     GraphNodeError::unknown("internal error").create()
 }
 
