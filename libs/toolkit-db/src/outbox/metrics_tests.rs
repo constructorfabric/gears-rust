@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
-use sea_orm::{ConnectionTrait, DatabaseExecutor, DbBackend, Statement};
+use sea_orm::{ConnectionTrait, DatabaseExecutor, DbBackend, FromQueryResult, Statement};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use toolkit_taskward::{Directive, WorkerAction as _, WorkerBuilder, WorkerListener};
@@ -2506,6 +2506,24 @@ async fn mend_acks(db: &TestDb) {
     rename_table(db, "vacuum_counter_away", "vacuum_counter").await;
 }
 
+/// Makes the database refuse every update that gives a lease back. Taking the
+/// lease and reading still work.
+#[cfg(feature = "sqlite")]
+async fn break_releases(db: &TestDb) {
+    db.exec(&format!(
+        "CREATE TRIGGER {PREFIX}_release_fails BEFORE UPDATE ON {PREFIX}_processor \
+         WHEN OLD.locked_by IS NOT NULL AND NEW.locked_by IS NULL \
+         BEGIN SELECT RAISE(ABORT, 'release refused'); END"
+    ))
+    .await;
+}
+
+#[cfg(feature = "sqlite")]
+async fn mend_releases(db: &TestDb) {
+    db.exec(&format!("DROP TRIGGER {PREFIX}_release_fails"))
+        .await;
+}
+
 /// A leased pass whose ack fails keeps its lease. The message is handled again
 /// once that lease has ended, with no new message and no idle poll.
 async fn an_ack_that_fails_once(db: TestDb) {
@@ -2607,6 +2625,16 @@ async fn a_handler_that_panics_once(db: TestDb) {
     );
 }
 
+/// The processor row of a [`Bench`]'s one partition, without its key.
+#[derive(Debug, PartialEq, FromQueryResult)]
+struct LeaseRow {
+    processed_seq: i64,
+    attempts: i16,
+    last_error: Option<String>,
+    locked_by: Option<String>,
+    locked_until: Option<String>,
+}
+
 /// The one partition of queue `r`, each of its passes made by the test: no
 /// outbox runs.
 struct Bench {
@@ -2690,6 +2718,24 @@ impl Bench {
                 "UPDATE {PREFIX}_processor SET locked_by = NULL, locked_until = NULL"
             ))
             .await;
+    }
+
+    async fn lease_row(&self) -> LeaseRow {
+        let text = match self.db.backend() {
+            DbBackend::MySql => "CHAR",
+            _ => "TEXT",
+        };
+        LeaseRow::find_by_statement(Statement::from_string(
+            self.db.backend(),
+            format!(
+                "SELECT processed_seq, attempts, last_error, locked_by, \
+                 CAST(locked_until AS {text}) AS locked_until FROM {PREFIX}_processor"
+            ),
+        ))
+        .one(&self.db.db.sea_internal())
+        .await
+        .unwrap()
+        .unwrap()
     }
 }
 
@@ -2857,6 +2903,145 @@ async fn a_read_that_fails_after_the_acquire(db: TestDb) {
         processed(HandlerResult::Success, 1)
     );
     assert_eq!(calls.all(), [("one", "a"), ("one", "a")]);
+}
+
+/// An empty pass that cannot give its lease back holds no lease: the acquire is
+/// rolled back, and the next message is handled at once.
+#[cfg(feature = "sqlite")]
+async fn a_failed_release_then_a_message(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", LeaseConfig::default(), calls.handler("one", 0));
+
+    break_releases(&bench.db).await;
+    let error = bench.pass(&mut one).await.unwrap_err();
+    assert!(
+        format!("{error:?}").contains("release refused"),
+        "{error:?}"
+    );
+    mend_releases(&bench.db).await;
+    let row = bench.lease_row().await;
+    bench.publish("a").await;
+    let next = bench.pass(&mut one).await.unwrap();
+
+    assert_eq!(
+        (row, next),
+        (
+            LeaseRow {
+                processed_seq: 0,
+                attempts: 0,
+                last_error: None,
+                locked_by: None,
+                locked_until: None,
+            },
+            processed(HandlerResult::Success, 1)
+        )
+    );
+    assert_eq!(calls.all(), [("one", "a")]);
+}
+
+/// An empty pass that cannot give its lease back delivered nothing, so the next
+/// message reaches its handler as a first delivery.
+#[cfg(feature = "sqlite")]
+async fn a_failed_release_then_a_first_delivery(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", LeaseConfig::default(), calls.handler("one", 0));
+
+    break_releases(&bench.db).await;
+    let error = bench.pass(&mut one).await.unwrap_err();
+    assert!(
+        format!("{error:?}").contains("release refused"),
+        "{error:?}"
+    );
+    mend_releases(&bench.db).await;
+    // Stands in for the end of a lease the failed pass may have left.
+    bench.free_lease().await;
+    bench.publish("a").await;
+
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        processed(HandlerResult::Success, 1)
+    );
+    assert_eq!(calls.all(), [("one", "a")]);
+    assert_eq!(calls.seen[0].attempts, 0);
+}
+
+/// An empty pass whose commit fails holds no lease, so a peer's lease found by
+/// the next pass is not taken for this worker's own.
+///
+/// The trigger breaks a deferred foreign key, which `SQLite` checks only at
+/// `COMMIT`.
+#[cfg(feature = "sqlite")]
+async fn an_empty_pass_with_a_failed_commit(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", LeaseConfig::default(), calls.handler("one", 0));
+
+    for sql in FK_PROBE {
+        bench.db.exec(sql).await;
+    }
+    bench
+        .db
+        .exec(&format!(
+            "CREATE TRIGGER {PREFIX}_commit_fails AFTER UPDATE ON {PREFIX}_processor \
+             BEGIN INSERT INTO commit_child (parent_id) VALUES (999); END"
+        ))
+        .await;
+    let error = bench.pass(&mut one).await.unwrap_err();
+    assert!(
+        format!("{error:?}").contains("FOREIGN KEY constraint failed"),
+        "{error:?}"
+    );
+    bench
+        .db
+        .exec(&format!("DROP TRIGGER {PREFIX}_commit_fails"))
+        .await;
+    assert_eq!(
+        bench.lease_row().await,
+        LeaseRow {
+            processed_seq: 0,
+            attempts: 0,
+            last_error: None,
+            locked_by: None,
+            locked_until: None,
+        }
+    );
+
+    bench.hold_lease("peer", 3600).await;
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        PassOutcome::NothingToDo
+    );
+    assert_eq!(calls.all(), []);
+}
+
+/// The attempts a crashed worker left belong to a message that is gone once a
+/// pass finds the partition empty: the pass resets them.
+async fn an_empty_pass_after_a_crash(db: TestDb) {
+    let bench = Bench::new(db).await;
+    let mut calls = Calls::new();
+    let mut one = leased("one", LeaseConfig::default(), calls.handler("one", 0));
+
+    bench
+        .db
+        .exec(&format!("UPDATE {PREFIX}_processor SET attempts = 2"))
+        .await;
+    assert_eq!(
+        bench.pass(&mut one).await.unwrap(),
+        PassOutcome::NothingToDo
+    );
+    assert_eq!(
+        bench.lease_row().await,
+        LeaseRow {
+            processed_seq: 0,
+            attempts: 0,
+            last_error: None,
+            locked_by: None,
+            locked_until: None,
+        }
+    );
+    assert_eq!(calls.all(), []);
 }
 
 /// A lease another worker holds is not waited out: the pass has nothing to do,
@@ -4037,6 +4222,26 @@ mod on_sqlite {
     }
 
     #[tokio::test]
+    async fn a_release_that_fails_does_not_park_the_partition() {
+        a_failed_release_then_a_message(sqlite("release_fails_park").await).await;
+    }
+
+    #[tokio::test]
+    async fn a_release_that_fails_does_not_count_as_a_delivery() {
+        a_failed_release_then_a_first_delivery(sqlite("release_fails_attempts").await).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_pass_whose_commit_fails_leaves_no_own_lease() {
+        an_empty_pass_with_a_failed_commit(sqlite("empty_commit_fails").await).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_pass_clears_the_attempts_that_a_crash_left() {
+        an_empty_pass_after_a_crash(sqlite("empty_after_crash").await).await;
+    }
+
+    #[tokio::test]
     async fn a_lease_held_by_a_peer_still_ends_the_pass_idle() {
         a_lease_of_a_peer(sqlite("peer_lease").await).await;
     }
@@ -4283,6 +4488,11 @@ mod on_postgres {
     #[tokio::test]
     async fn a_failed_read_does_not_leave_an_own_lease_behind() {
         a_read_that_fails_after_the_acquire(postgres().await).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_pass_clears_the_attempts_that_a_crash_left() {
+        an_empty_pass_after_a_crash(postgres().await).await;
     }
 
     #[tokio::test]
@@ -4563,6 +4773,11 @@ mod on_mysql {
     #[tokio::test]
     async fn a_failed_read_does_not_leave_an_own_lease_behind() {
         a_read_that_fails_after_the_acquire(mysql().await).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_pass_clears_the_attempts_that_a_crash_left() {
+        an_empty_pass_after_a_crash(mysql().await).await;
     }
 
     #[tokio::test]

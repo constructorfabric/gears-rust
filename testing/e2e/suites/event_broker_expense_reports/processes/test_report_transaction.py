@@ -7,13 +7,14 @@ the worker does, or holds the lease under which the worker publishes the results
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 import uuid
 
 import httpx
 
 from .broker_events import TOPIC, read_from_earliest
-from .worker_database import execute, rows, stored_groups
+from .worker_database import stored_groups
 
 REQUESTED = "gts.cf.core.events.event.v1~fabrikam.finance.reports.requested.v1~"
 READY = "gts.cf.core.events.event.v1~fabrikam.finance.reports.ready.v1~"
@@ -32,7 +33,6 @@ WAKE_DROPPED = (
 )
 SEEK_FAILED = "transactional seek after JOIN failed; re-joining"
 
-REPORT = "SELECT * FROM reports WHERE report_id = ?"
 # The first report's two results have the ids 1 and 2. A payload is in the first table; the other
 # two point at it before and after the outbox orders it.
 LATER_OUTBOX_ROWS = [
@@ -41,32 +41,23 @@ LATER_OUTBOX_ROWS = [
     "SELECT * FROM toolkit_outbox_outgoing WHERE body_id > 2",
 ]
 REFUSE_COMPLETED = (
-    "CREATE TRIGGER refuse_completed BEFORE INSERT ON toolkit_outbox_body "
-    "WHEN CAST(NEW.payload AS TEXT) LIKE '%fabrikam.finance.reports.completed.v1~%' "
-    "BEGIN SELECT RAISE(ABORT, 'process-tests refuse a completed result'); END"
+    "CREATE FUNCTION refuse_completed() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+    "RAISE EXCEPTION 'process-tests refuse a completed result'; END $$; "
+    "CREATE TRIGGER refuse_completed BEFORE INSERT ON toolkit_outbox_body FOR EACH ROW "
+    "WHEN (convert_from(NEW.payload, 'UTF8') LIKE '%fabrikam.finance.reports.completed.v1~%') "
+    "EXECUTE FUNCTION refuse_completed()"
 )
 
 LEASE_SECONDS = 20
-# The lease ends on a whole second (+1 s); the worker looks for unpublished results every 5 s;
-# 15 s cover that pass, its publishes and delivery on a loaded runner.
+# 1 s covers the statement that sets the lease, which starts after the test reads its clock; the
+# worker looks for unpublished results every 5 s; 15 s cover that pass, its publishes and delivery
+# on a loaded runner.
 HELD_RESULT_BOUND_SECONDS = LEASE_SECONDS + 1 + 5 + 15
 LEASE_TAKE_BOUND_SECONDS = 5
-# Takes the lease only where the worker itself could, so never from a running pass of the worker.
-HOLD_LEASE = (
-    "UPDATE toolkit_outbox_processor SET locked_by = 'process-tests-crashed-predecessor', "
-    f"locked_until = datetime('now', '+{LEASE_SECONDS} seconds') "
-    "WHERE partition_id = "
-    "(SELECT id FROM toolkit_outbox_partitions WHERE queue = ? AND partition = 0) "
-    "AND (locked_by IS NULL OR locked_until < datetime('now'))"
-)
-LEASE_HOLDER = (
-    "SELECT locked_by FROM toolkit_outbox_processor WHERE partition_id = "
-    "(SELECT id FROM toolkit_outbox_partitions WHERE queue = ? AND partition = 0)"
-)
 
 
 async def test_a_rollback_after_the_report_row_stores_nothing_and_retries_until_the_offset_commits(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant = pod_platform.unused_tenant()
     worker = pod_platform.identity_provider.worker_token(
@@ -79,9 +70,11 @@ async def test_a_rollback_after_the_report_row_stores_nothing_and_retries_until_
     second_id = "e5700000-0000-4000-8000-000000000005"
     first_report = "f5700000-0000-4000-8000-000000000003"
     second_report = "f5700000-0000-4000-8000-000000000005"
-    database = tmp_path / "reports.db"
+    select_second_report = f"SELECT * FROM reports WHERE report_id = '{second_report}'"
+    # A database of its own: the test renames the table that holds every tenant's offsets.
+    database = pod_platform.new_reports_database("worker-no-offset")
     url = pod_platform.start_worker(
-        "worker-no-offset", database, [tenant], {"REPLICA_ID": "worker-no-offset"}
+        "worker-no-offset", [tenant], {"REPLICA_ID": "worker-no-offset"}, database=database
     )
     pod_platform.wait_until_ready("worker-no-offset", url)
 
@@ -94,17 +87,17 @@ async def test_a_rollback_after_the_report_row_stores_nothing_and_retries_until_
             _, first_ready = await events.next_event()
 
         # The report row is written first, so the transaction fails after it, at the offset.
-        execute(
-            database, "ALTER TABLE evbk_consumer_offsets RENAME TO evbk_consumer_offsets_away"
+        database.change_schema(
+            "ALTER TABLE evbk_consumer_offsets RENAME TO evbk_consumer_offsets_away"
         )
         await _publish_request(broker, user, tenant, user_id, second_id, second_report)
         rolled_back = await pod_platform.log_lines("worker-no-offset", ROLLED_BACK, count=2)
-        stored_while_broken = rows(database, REPORT, uuid.UUID(second_report).bytes)
-        enqueued_while_broken = [rows(database, query) for query in LATER_OUTBOX_ROWS]
-        offsets = rows(database, "SELECT * FROM evbk_consumer_offsets_away")
+        stored_while_broken = database.rows(select_second_report)
+        enqueued_while_broken = [database.rows(query) for query in LATER_OUTBOX_ROWS]
+        offsets = database.rows("SELECT * FROM evbk_consumer_offsets_away")
         messages_while_broken = pod_platform.log_messages("worker-no-offset")
-        execute(
-            database, "ALTER TABLE evbk_consumer_offsets_away RENAME TO evbk_consumer_offsets"
+        database.change_schema(
+            "ALTER TABLE evbk_consumer_offsets_away RENAME TO evbk_consumer_offsets"
         )
 
         committed = await pod_platform.log_lines("worker-no-offset", READY_COMMITTED, count=2)
@@ -131,7 +124,7 @@ async def test_a_rollback_after_the_report_row_stores_nothing_and_retries_until_
         assert enqueued_while_broken == [[], [], []]
         assert offsets == [
             {
-                "consumer_group_id": stored_groups(database)[tenant],
+                "consumer_group_id": stored_groups(database, tenant)[tenant],
                 "topic": TOPIC,
                 "partition": 3,
                 "offset": first_sequence,
@@ -140,7 +133,7 @@ async def test_a_rollback_after_the_report_row_stores_nothing_and_retries_until_
         ]
         assert messages_while_broken.count(READY_COMMITTED) == 1
 
-        stored = rows(database, REPORT, uuid.UUID(second_report).bytes)
+        stored = database.rows(select_second_report)
         assert stored == [
             {
                 "report_id": second_report,
@@ -240,7 +233,7 @@ async def test_a_rollback_after_the_report_row_stores_nothing_and_retries_until_
 
 
 async def test_a_failing_second_enqueue_discards_the_first_and_retries_until_both_results_commit(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant = pod_platform.unused_tenant()
     worker = pod_platform.identity_provider.worker_token(
@@ -253,9 +246,12 @@ async def test_a_failing_second_enqueue_discards_the_first_and_retries_until_bot
     second_id = "e5710000-0000-4000-8000-000000000003"
     first_report = "f5710000-0000-4000-8000-000000000001"
     second_report = "f5710000-0000-4000-8000-000000000003"
-    database = tmp_path / "reports.db"
+    select_second_report = f"SELECT * FROM reports WHERE report_id = '{second_report}'"
+    # A database of its own: the test reads the outbox tables whole, by row id, and refuses inserts
+    # into one of them.
+    database = pod_platform.new_reports_database("worker-no-result")
     url = pod_platform.start_worker(
-        "worker-no-result", database, [tenant], {"REPLICA_ID": "worker-no-result"}
+        "worker-no-result", [tenant], {"REPLICA_ID": "worker-no-result"}, database=database
     )
     pod_platform.wait_until_ready("worker-no-result", url)
 
@@ -268,14 +264,16 @@ async def test_a_failing_second_enqueue_discards_the_first_and_retries_until_bot
             _, first_ready = await events.next_event()
 
         # The ready result is enqueued first, so the transaction fails after it.
-        execute(database, REFUSE_COMPLETED)
+        database.change_schema(REFUSE_COMPLETED)
         await _publish_request(broker, user, tenant, user_id, second_id, second_report)
         rolled_back = await pod_platform.log_lines("worker-no-result", ROLLED_BACK, count=2)
-        stored_while_broken = rows(database, REPORT, uuid.UUID(second_report).bytes)
-        enqueued_while_broken = [rows(database, query) for query in LATER_OUTBOX_ROWS]
-        offsets = rows(database, "SELECT * FROM evbk_consumer_offsets")
+        stored_while_broken = database.rows(select_second_report)
+        enqueued_while_broken = [database.rows(query) for query in LATER_OUTBOX_ROWS]
+        offsets = database.rows("SELECT * FROM evbk_consumer_offsets")
         messages_while_broken = pod_platform.log_messages("worker-no-result")
-        execute(database, "DROP TRIGGER refuse_completed")
+        database.change_schema(
+            "DROP TRIGGER refuse_completed ON toolkit_outbox_body; DROP FUNCTION refuse_completed()"
+        )
 
         committed = await pod_platform.log_lines("worker-no-result", READY_COMMITTED, count=2)
         async with read_from_earliest(
@@ -295,16 +293,19 @@ async def test_a_failing_second_enqueue_discards_the_first_and_retries_until_bot
             "owner": user_id,
             "sequence": second_sequence,
             "error": (
-                "outbox: Query Error: error returned from database: (code: 1811) "
+                "outbox: Query Error: error returned from database: "
                 "process-tests refuse a completed result"
             ),
         }
-        assert [line["fields"] for line in rolled_back] == [rollback, rollback]
+        assert [
+            {**line["fields"], "error": _without_source_line(line["fields"]["error"])}
+            for line in rolled_back
+        ] == [rollback, rollback]
         assert stored_while_broken == []
         assert enqueued_while_broken == [[], [], []]
         assert offsets == [
             {
-                "consumer_group_id": stored_groups(database)[tenant],
+                "consumer_group_id": stored_groups(database, tenant)[tenant],
                 "topic": TOPIC,
                 "partition": 4,
                 "offset": first_sequence,
@@ -313,7 +314,7 @@ async def test_a_failing_second_enqueue_discards_the_first_and_retries_until_bot
         ]
         assert messages_while_broken.count(READY_COMMITTED) == 1
 
-        stored = rows(database, REPORT, uuid.UUID(second_report).bytes)
+        stored = database.rows(select_second_report)
         assert stored == [
             {
                 "report_id": second_report,
@@ -405,12 +406,15 @@ async def test_a_failing_second_enqueue_discards_the_first_and_retries_until_bot
     ]
     assert await pod_platform.log_lines("worker-no-result", READY_COMMITTED, count=2) == committed
     rolled_back = await pod_platform.log_lines("worker-no-result", ROLLED_BACK, count=2)
-    assert [line["fields"] for line in rolled_back] == [rollback] * len(rolled_back)
+    assert [
+        {**line["fields"], "error": _without_source_line(line["fields"]["error"])}
+        for line in rolled_back
+    ] == [rollback] * len(rolled_back)
     assert WAKE_DROPPED not in pod_platform.log_messages("worker-no-result")
 
 
 async def test_a_redelivery_of_a_request_whose_report_exists_publishes_nothing(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant = pod_platform.unused_tenant()
     worker = pod_platform.identity_provider.worker_token(
@@ -423,26 +427,17 @@ async def test_a_redelivery_of_a_request_whose_report_exists_publishes_nothing(
     next_id = "e5610000-0000-4000-8000-000000000006"
     stored_report = "f5610000-0000-4000-8000-000000000001"
     next_report = "f5610000-0000-4000-8000-000000000006"
-    database = tmp_path / "reports.db"
-    status, log = pod_platform.run_migrate_job("migrate-stored-report", database)
-    assert status == 0, log
+    database = pod_platform.database("reports")
     # Other amounts than the request below, so a write over this row would show.
-    inserted = execute(
-        database,
+    inserted = database.execute(
         "INSERT INTO reports (report_id, tenant_id, owner_id, travel_cents, meals_cents, "
-        "total_cents, handled_by, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        uuid.UUID(stored_report).bytes,
-        uuid.UUID(tenant).bytes,
-        uuid.UUID(user_id).bytes,
-        1000,
-        500,
-        1500,
-        "process-tests-seed",
-        "2026-12-02T09:00:00+00:00",
+        "total_cents, handled_by, completed_at) "
+        f"VALUES ('{stored_report}', '{tenant}', '{user_id}', 1000, 500, 1500, "
+        "'process-tests-seed', '2026-12-02T09:00:00+00:00')"
     )
     assert inserted == 1, inserted
     url = pod_platform.start_worker(
-        "worker-stored-report", database, [tenant], {"REPLICA_ID": "worker-stored-report"}
+        "worker-stored-report", [tenant], {"REPLICA_ID": "worker-stored-report"}
     )
     pod_platform.wait_until_ready("worker-stored-report", url)
 
@@ -546,7 +541,9 @@ async def test_a_redelivery_of_a_request_whose_report_exists_publishes_nothing(
             {"kind": "heartbeat", "at": completed_idle.get("at")},
         )
 
-    reports = rows(database, "SELECT * FROM reports ORDER BY report_id")
+    reports = database.rows(
+        f"SELECT * FROM reports WHERE tenant_id = '{tenant}' ORDER BY report_id"
+    )
     assert reports == [
         {
             "report_id": stored_report,
@@ -572,7 +569,7 @@ async def test_a_redelivery_of_a_request_whose_report_exists_publishes_nothing(
 
 
 async def test_a_result_committed_under_another_processors_lease_is_published_once_it_runs_out(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     tenant = pod_platform.unused_tenant()
     worker = pod_platform.identity_provider.worker_token(
@@ -584,10 +581,19 @@ async def test_a_result_committed_under_another_processors_lease_is_published_on
     second_id = "e5500000-0000-4000-8000-000000000005"
     first_report = "f5500000-0000-4000-8000-000000000004"
     second_report = "f5500000-0000-4000-8000-000000000005"
-    queue = f"report-results-{tenant}"
-    database = tmp_path / "reports.db"
+    results_lease = (
+        "partition_id = (SELECT id FROM toolkit_outbox_partitions "
+        f"WHERE queue = 'report-results-{tenant}' AND partition = 0)"
+    )
+    # Takes the lease only where the worker itself could, so never from a running pass of it.
+    hold_lease = (
+        "UPDATE toolkit_outbox_processor SET locked_by = 'process-tests-crashed-predecessor', "
+        f"locked_until = now() + interval '{LEASE_SECONDS} seconds' "
+        f"WHERE {results_lease} AND (locked_by IS NULL OR locked_until < now())"
+    )
+    database = pod_platform.database("reports")
     url = pod_platform.start_worker(
-        "worker-held-lease", database, [tenant], {"REPLICA_ID": "worker-held-lease"}
+        "worker-held-lease", [tenant], {"REPLICA_ID": "worker-held-lease"}
     )
     pod_platform.wait_until_ready("worker-held-lease", url)
 
@@ -601,14 +607,16 @@ async def test_a_result_committed_under_another_processors_lease_is_published_on
             deadline = time.monotonic() + LEASE_TAKE_BOUND_SECONDS
             while True:
                 held_at = time.monotonic()
-                changed = execute(database, HOLD_LEASE, queue)
+                changed = database.execute(hold_lease)
                 if changed == 1:
                     break
                 # 0 rows: a pass of the worker holds the lease.
                 assert changed == 0, changed
                 assert time.monotonic() < deadline, "the worker did not free the lease in time"
                 await asyncio.sleep(0.1)
-            holder = rows(database, LEASE_HOLDER, queue)
+            holder = database.rows(
+                f"SELECT locked_by FROM toolkit_outbox_processor WHERE {results_lease}"
+            )
 
             await _publish_request(broker, user, tenant, user_id, second_id, second_report)
             committed = await pod_platform.log_lines("worker-held-lease", READY_COMMITTED, count=2)
@@ -733,3 +741,10 @@ def _assert_each_completed_follows_its_ready(
         event["payload"]["sequence"] for event in (ready_1, completed_1, ready_2, completed_2)
     ]
     assert sequences == sorted(set(sequences)), sequences
+
+
+def _without_source_line(error: str) -> str:
+    """A database error without its line in PostgreSQL's own source, which differs by release."""
+    match = re.fullmatch(r"(.*) at line \d+", error)
+    assert match, error
+    return match[1]

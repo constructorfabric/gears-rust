@@ -10,11 +10,12 @@
 # example's realm. Expectations come from the example's contract and realm files,
 # never from the services' own sources.
 #
-# The process tests (processes/, no Docker) share one stack per pytest-xdist worker:
+# The process tests (processes/) share one stack per pytest-xdist worker:
 # flight-control, the example's policy, the event broker, and the reports
-# service as api and as worker, all on loopback with SQLite files, signing in
-# against an OIDC provider that runs inside pytest. Each test gets tenants no
-# other test uses.
+# service as api and as worker, all as processes on loopback, signing in
+# against an OIDC provider that runs inside pytest. Each component has its own
+# role and database, as in the example, on one PostgreSQL container (Docker)
+# that the whole run shares. Each test gets tenants no other test uses.
 #
 # The suite owns its own lifecycle (not a shared server): no shared make target
 # starts its stacks. Run the parts directly:

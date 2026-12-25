@@ -9,22 +9,24 @@ import random
 import secrets
 import signal
 import socket
-import sqlite3
 import subprocess
 import time
 import uuid
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 import httpx
 
 from ...event_broker.topology import _Child, replace_once
 from .identity_provider import IdentityProvider, WorkerClient
+from .postgres import Database, PostgresServer, Role
 
 BINARIES = ("flight-control", "cf-gears-event-broker-server", "expense-pdp-oop", "reports-oop")
 CONFIGS = Path(__file__).parents[5] / "examples/event-broker-expense-reports/deploy/compose/config"
 
+# The tests on `pod_platform` take 26, and no worker there serves the whole pool.
 TENANT_POOL_SIZE = 32
 
 # The header that carries the platform secret.
@@ -44,7 +46,6 @@ START_BOUND_SECONDS = 30
 POLL_INTERVAL_SECONDS = 0.1
 POLL_REQUEST_SECONDS = 2
 LOG_BOUND_SECONDS = 10
-DATABASE_BUSY_SECONDS = 5
 LOG_TAIL_LINES = 40
 
 
@@ -86,7 +87,14 @@ JSON_LOGS = {"APP__LOGGING__DEFAULT__CONSOLE_FORMAT": "json"}
 class Stack:
     """An identity provider, the processes started on it, and a pool of tenants for the tests."""
 
-    def __init__(self, binaries: Path, folder: Path):
+    def __init__(
+        self,
+        binaries: Path,
+        folder: Path,
+        postgres: PostgresServer,
+        tenant_pool_size: int = TENANT_POOL_SIZE,
+    ):
+        """`postgres` is used from the start of flight-control on."""
         self._binaries = binaries
         self._folder = folder
         self._workers = [
@@ -96,7 +104,7 @@ class Stack:
                 subject=f"22000000-0000-4000-8000-{number:012}",
                 secret=secrets.token_hex(16),
             )
-            for number in range(1, TENANT_POOL_SIZE + 1)
+            for number in range(1, tenant_pool_size + 1)
         ]
         # For a worker with the committed tenants. It exits before it signs in, so the identity
         # provider does not know these two clients.
@@ -104,12 +112,20 @@ class Stack:
             "WORKER_A_CLIENT_SECRET": secrets.token_hex(16),
             "WORKER_B_CLIENT_SECRET": secrets.token_hex(16),
         }
+        # The stacks of a run share one server, where a role or database name is taken once.
+        self._prefix = f"s{secrets.token_hex(4)}"
+        self._reports_role = self._new_role("reports")
+        self._registry_role = self._new_role("types_registry")
+        self._broker_role = self._new_role("event_broker")
         # Every secret a process of this stack can get, by the name that a leak is reported with.
         self.secrets = {
             **SECRETS,
             **{f"{worker.client_id} secret": worker.secret for worker in self._workers},
             "reports-worker-a secret": self.committed_worker_secrets["WORKER_A_CLIENT_SECRET"],
             "reports-worker-b secret": self.committed_worker_secrets["WORKER_B_CLIENT_SECRET"],
+            "reports database password": self._reports_role.password,
+            "types registry database password": self._registry_role.password,
+            "event broker database password": self._broker_role.password,
         }
         self.tenants = [worker.tenant for worker in self._workers]
         self._unused_tenants = list(self.tenants)
@@ -118,7 +134,9 @@ class Stack:
         self._used_ports: set[int] = set()
         self._flight_control_name = ""
         self._flight_control: dict = {}
-        self._database = folder / "reports.db"
+        self.postgres = postgres
+        # Each by the name it was created under, without the prefix.
+        self._databases: dict[str, Database] = {}
         # The api serves the page's files from here; a test writes them.
         self.page_folder = folder / "page"
         self.page_folder.mkdir()
@@ -132,19 +150,17 @@ class Stack:
 
     def start(self) -> None:
         self.start_platform()
-        # Migrated once, so the api and the worker never migrate the file at the same time.
-        self._run_job("reports-migrate", *self._migrate_job(), _migrate_env(self._database))
         self.worker_url = self.start_worker(
-            "reports-worker",
-            self._database,
-            self.tenants,
-            {"REPLICA_ID": WORKER_REPLICA_ID},
+            "reports-worker", self.tenants, {"REPLICA_ID": WORKER_REPLICA_ID}
         )
         self.start_api()
         self.wait_until_ready("reports-worker", self.worker_url)
 
     def start_platform(self, clock_skew_leeway: str = "60s") -> None:
-        """Everything the api and the worker need; the broker accepts an expired token that long."""
+        """Everything an api and a worker need, with the `reports` database that they share.
+
+        The broker accepts a token for `clock_skew_leeway` after it expired.
+        """
         self.start_flight_control()
         self.publish_event_bases("event-broker-publish-gts")
         self.start_policy()
@@ -153,18 +169,21 @@ class Stack:
         self.broker_url = self.launch_broker("event-broker", clock_skew_leeway)
         self.wait_until_ready("event-broker", self.broker_url)
 
+        # Before any api or worker starts, as the committed deployment does.
+        database = self.new_reports_database("reports")
+        self._run_job("reports-migrate", *self._migrate_job(), _migrate_env(database))
+
     def launch_broker(
         self,
         name: str,
         clock_skew_leeway: str = "60s",
-        retention: str | None = None,
         url: str | None = None,
         data_of: str | None = None,
     ) -> str:
         """The URL of a broker with databases of its own; the caller waits until it is ready.
 
-        It keeps an event for `retention`; unset, the config states none. To replace a killed
-        broker, it gets that one's `url`, and its databases by its name as `data_of`.
+        To replace a killed broker, it gets that one's `url`, and its databases by its name as
+        `data_of`.
         """
         config = replace_once(
             self._broker_run_config(
@@ -173,19 +192,12 @@ class Stack:
             "clock_skew_leeway: 60s",
             f"clock_skew_leeway: {clock_skew_leeway}",
         )
-        if retention is not None:
-            topic_type = '"gts.cf.core.events.topic.v1~": '
-            config = replace_once(
-                config,
-                f"{topic_type}{{}}",
-                f"{topic_type}{{ retention: {{ duration: {retention} }} }}",
-            )
         return self._start_server(
             name,
             "cf-gears-event-broker-server",
             config,
             ["run"],
-            {"TOOLKIT_DIRECTORY_ENDPOINT": self.directory_url},
+            {"TOOLKIT_DIRECTORY_ENDPOINT": self.directory_url, **self._broker_env()},
             url,
         )
 
@@ -212,19 +224,24 @@ class Stack:
         return child.proc.returncode
 
     def start_flight_control(self) -> None:
-        """Also starts the identity provider, whose keys flight-control reads."""
+        """Also starts the identity provider, whose keys flight-control reads.
+
+        The first start of a stack, so it creates the database roles of every component.
+        """
         self.identity_provider.start()
+        self._create_roles()
+        registry = self._new_database("types_registry", self._registry_role)
         gateway, directory = self._free_port(), self._free_port()
         self.flight_control_url = f"http://127.0.0.1:{gateway}"
         self.directory_url = f"http://127.0.0.1:{directory}"
         self._flight_control = self._flight_control_config(
-            self._home("flight-control"), gateway, directory
+            self._home("flight-control"), gateway, directory, registry
         )
         self._run_flight_control("flight-control")
 
     @contextmanager
     def flight_control_down(self, name: str) -> Iterator[None]:
-        """Kills flight-control, and starts it again at the end with the same ports and files.
+        """Kills flight-control, and starts it again at the end with the same ports and database.
 
         `name` is the restarted process, whose log is its own. An error of the block stays the one
         raised, with a failed restart as its note.
@@ -250,21 +267,25 @@ class Stack:
         )
         self.wait_until_ready("policy", self.policy_url)
 
-    def start_api(self, name: str = "reports-api", database: Path | None = None) -> None:
-        """Without a broker, the api keeps the committed URL, which it calls only for a request."""
-        self.api_url = self.launch_api(name, database or self._database)
+    def start_api(self, name: str = "reports-api", database: Database | None = None) -> None:
+        """As `launch_api`, and waits until the api is ready.
+
+        Without a broker, it keeps the committed URL, which it calls only for a request.
+        """
+        self.api_url = self.launch_api(name, database=database)
         self.wait_until_ready(name, self.api_url)
 
     def launch_api(
         self,
         name: str,
-        database: Path,
         broker_url: str | None = None,
         env: dict[str, str] | None = None,
+        database: Database | None = None,
     ) -> str:
         """The URL of an api on this platform's broker or another; the caller waits for it.
 
-        `env` is set over the api's own environment, for a setting that a test needs.
+        It uses the shared `reports` database, or `database`. `env` is set over the api's own
+        environment, for a setting that a test needs.
         """
         return self._start_server(
             name,
@@ -278,7 +299,7 @@ class Stack:
             ["run"],
             {
                 "TOOLKIT_DIRECTORY_ENDPOINT": self.directory_url,
-                "REPORTS_DATABASE_URL": _database_url(database),
+                "REPORTS_DATABASE_URL": (database or self.database("reports")).url,
                 "APP__GEARS__REPORTS__CONFIG__PAGE_DIR": str(self.page_folder),
                 **(env or {}),
             },
@@ -287,14 +308,15 @@ class Stack:
     def start_worker(
         self,
         name: str,
-        database: Path,
         tenants: list[str],
         env: dict[str, str],
         broker_url: str | None = None,
+        database: Database | None = None,
     ) -> str:
         """The URL of a worker for `tenants` of the pool; the caller waits until it is ready.
 
-        It uses this platform's broker, or the one at `broker_url`.
+        It uses this platform's broker, or the one at `broker_url`, and the shared `reports`
+        database, or `database`.
         """
         return self._start_server(
             name,
@@ -303,7 +325,7 @@ class Stack:
             ["run"],
             {
                 "TOOLKIT_DIRECTORY_ENDPOINT": self.directory_url,
-                "REPORTS_DATABASE_URL": _database_url(database),
+                "REPORTS_DATABASE_URL": (database or self.database("reports")).url,
                 **self.worker_secrets(tenants),
                 **env,
             },
@@ -361,7 +383,7 @@ class Stack:
         """The exit status and the log of the service's `publish-gts` job, whatever the status."""
         return self._job_result(name, *self._contract_job(), {**JSON_LOGS, **env})
 
-    def run_migrate_job(self, name: str, database: Path) -> tuple[int, str]:
+    def run_migrate_job(self, name: str, database: Database) -> tuple[int, str]:
         """As `run_contract_job`, for the service's `migrate` on `database`."""
         return self._job_result(name, *self._migrate_job(), _migrate_env(database))
 
@@ -380,14 +402,30 @@ class Stack:
         config = self._broker_run_config(
             name, self._broker_config(self.flight_control_url), self.policy_url
         )
-        return self._run_to_exit(name, "cf-gears-event-broker-server", config, ["run"], env)
+        return self._run_to_exit(
+            name, "cf-gears-event-broker-server", config, ["run"], {**self._broker_env(), **env}
+        )
 
     def run_service_to_exit(self, name: str, config: str, env: dict[str, str]) -> tuple[int, str]:
-        """As `run_policy_to_exit`, for a reports service with a database of its own."""
-        database = _database_url(self._home(name) / "reports.db")
-        return self._run_to_exit(
-            name, "reports-oop", config, ["run"], {"REPORTS_DATABASE_URL": database, **env}
-        )
+        """As `run_policy_to_exit`, for a reports service.
+
+        It uses the shared `reports` database, unless `env` names one in `REPORTS_DATABASE_URL`.
+        """
+        if "REPORTS_DATABASE_URL" not in env:
+            env = {"REPORTS_DATABASE_URL": self.database("reports").url, **env}
+        return self._run_to_exit(name, "reports-oop", config, ["run"], env)
+
+    def new_reports_database(self, name: str) -> Database:
+        """An empty database of the reports service; `name` is not used twice in a stack."""
+        return self._new_database(name, self._reports_role)
+
+    def database(self, name: str) -> Database:
+        """The one created under `name`.
+
+        `types_registry` is flight-control's, `reports` the one that apis and workers share. A
+        broker has one under its own name, and one for its event log under that name with `_log`.
+        """
+        return self._databases[name]
 
     def require_every_server_running(self) -> None:
         exited = [name for name in self._servers if self._children[name].proc.poll() is not None]
@@ -399,7 +437,8 @@ class Stack:
     def unused_tenant(self) -> str:
         if not self._unused_tenants:
             raise RuntimeError(
-                f"every tenant is taken; raise TENANT_POOL_SIZE ({len(self._workers)}) in stack.py"
+                f"all {len(self._workers)} tenants are taken; "
+                "raise the tenant_pool_size of this Stack in conftest.py"
             )
         return self._unused_tenants.pop(0)
 
@@ -433,56 +472,49 @@ class Stack:
         return printed.removeprefix(f"{name} ")
 
     def report_rows(self, *tenants: str) -> list[dict]:
-        """Every column of the tenants' rows in the `reports` table; UUIDs as text."""
-        marks = ", ".join("?" for _ in tenants)
-        with closing(
-            sqlite3.connect(
-                f"file:{self._database}?mode=ro", uri=True, timeout=DATABASE_BUSY_SECONDS
-            )
-        ) as database:
-            database.row_factory = sqlite3.Row
-            rows = database.execute(
-                f"SELECT * FROM reports WHERE tenant_id IN ({marks}) ORDER BY completed_at",
-                [uuid.UUID(tenant).bytes for tenant in tenants],
-            ).fetchall()
-        return [
-            {
-                column: str(uuid.UUID(bytes=row[column]))
-                if isinstance(row[column], bytes)
-                else row[column]
-                for column in row.keys()
-            }
-            for row in rows
-        ]
+        """Every column of the tenants' rows in the shared `reports` table; UUIDs as text."""
+        listed = ", ".join(f"'{uuid.UUID(tenant)}'" for tenant in tenants)
+        rows = self.database("reports").rows(
+            f"SELECT * FROM reports WHERE tenant_id IN ({listed}) ORDER BY completed_at"
+        )
+        return [{**row, "completed_at": _as_the_api_writes(row["completed_at"])} for row in rows]
 
     def partition_bounds(self, broker: str, topic: str, partition: int) -> list[dict]:
         """The last sequence of a partition, `hwm`, and the last one that expired, `floor`."""
-        log = self._home(broker) / "event-broker" / "events.db"
-        with closing(
-            sqlite3.connect(f"file:{log}?mode=ro", uri=True, timeout=DATABASE_BUSY_SECONDS)
-        ) as database:
-            database.row_factory = sqlite3.Row
-            rows = database.execute(
-                "SELECT p.hwm, p.floor FROM evbk__partition p "
-                "JOIN evbk__log l ON l.topic_uuid = p.topic_uuid "
-                "WHERE l.topic_id = ? AND p.partition = ?",
-                [topic, partition],
-            ).fetchall()
-        return [dict(row) for row in rows]
+        return self.database(f"{broker}_log").rows(
+            "SELECT p.hwm, r.floor FROM evbk.evbk__partition p "
+            "JOIN evbk.evbk__retention r USING (topic_uuid, partition) "
+            "JOIN evbk.evbk__log l USING (topic_uuid) "
+            f"WHERE l.topic_id = '{topic}' AND p.partition = {partition}"
+        )
+
+    def expire_events(self, broker: str, topic: str, partition: int, last: int) -> None:
+        """Expires a partition's events up to sequence `last`, as the broker's retention does it,
+        but at once: the broker drops only full segments, of 1,000,000 events each.
+
+        The events stay in their table; every read leaves out what is at or below the floor.
+        """
+        changed = self.database(f"{broker}_log").execute(
+            f"UPDATE evbk.evbk__retention r SET floor = {last} FROM evbk.evbk__log l "
+            f"WHERE l.topic_uuid = r.topic_uuid AND l.topic_id = '{topic}' "
+            f"AND r.partition = {partition}"
+        )
+        assert changed == 1, changed
 
     def stored_event_counts(self, broker: str, tenant: str) -> dict[str, int]:
         """How many events of each type the broker stored for the tenant, whoever owns them."""
-        log = self._home(broker) / "event-broker" / "events.db"
-        with closing(
-            sqlite3.connect(f"file:{log}?mode=ro", uri=True, timeout=DATABASE_BUSY_SECONDS)
-        ) as database:
-            return dict(
-                database.execute(
-                    "SELECT json_extract(CAST(body AS TEXT), '$.type_id') AS type_id, COUNT(*) "
-                    "FROM evbk__event WHERE subject_tenant = ? GROUP BY type_id",
-                    [uuid.UUID(tenant).bytes],
-                ).fetchall()
-            )
+        log = self.database(f"{broker}_log")
+        # Each partition of a topic has a table of its own.
+        tables = log.rows("SELECT table_name FROM evbk.evbk__partition")
+        events = " UNION ALL ".join(
+            f"SELECT subject_tenant, body FROM evbk.{table['table_name']}" for table in tables
+        )
+        counts = log.rows(
+            "SELECT convert_from(body, 'UTF8')::jsonb ->> 'type_id' AS type_id, "
+            f"count(*) AS stored FROM ({events}) AS events "
+            f"WHERE subject_tenant = '{uuid.UUID(tenant)}' GROUP BY type_id"
+        )
+        return {row["type_id"]: row["stored"] for row in counts}
 
     async def api_log_records(
         self, message: str, tenant: str, *other_tenants: str, count: int
@@ -589,6 +621,7 @@ class Stack:
             {
                 "APP__GEARS__GRPC_HUB__CONFIG__INTERNAL_AUTH__SECRET": PLATFORM_SECRET,
                 "APP__GEARS__API_GATEWAY__CONFIG__INTERNAL_AUTH__SECRET": PLATFORM_SECRET,
+                "TYPES_REGISTRY_DB_PASSWORD": self._registry_role.password,
             },
         )
         self.wait_until_ready(name, self.flight_control_url)
@@ -745,6 +778,30 @@ class Stack:
             text = text.replace(secret, "[REDACTED]")
         return text
 
+    def _new_role(self, component: str) -> Role:
+        """Its name and password; `_create_roles` creates it on the server."""
+        return Role(f"{self._prefix}_{component}", secrets.token_hex(16))
+
+    def _create_roles(self) -> None:
+        statements = "".join(
+            f"CREATE ROLE \"{role.name}\" LOGIN PASSWORD '{role.password}';\n"
+            for role in (self._reports_role, self._registry_role, self._broker_role)
+        )
+        try:
+            self.postgres.psql(statements)
+        except RuntimeError as error:
+            # The error holds the statements, and so the passwords.
+            raise RuntimeError(self._redacted(str(error))) from None
+
+    def _new_database(self, name: str, owner: Role) -> Database:
+        database = Database(self.postgres, f"{self._prefix}_{name}", owner)
+        database.create()
+        self._databases[name] = database
+        return database
+
+    def _broker_env(self) -> dict[str, str]:
+        return {"EVENT_BROKER_DB_PASSWORD": self._broker_role.password}
+
     def _home(self, name: str) -> Path:
         home = self._folder / name
         home.mkdir(exist_ok=True)
@@ -763,14 +820,26 @@ class Stack:
             return port
         raise RuntimeError(f"no free loopback port in {LISTEN_PORTS}")
 
-    def _flight_control_config(self, home: Path, gateway: int, directory: int) -> dict:
+    def _flight_control_config(
+        self, home: Path, gateway: int, directory: int, registry: Database
+    ) -> dict:
         issuer = self.identity_provider.issuer
         internal_auth = {"provider": "shared_secret", "peer_name": "platform"}
         fabrikam_only = {"allowed_vendors": ["fabrikam"]}
         return {
             "server": {"home_dir": str(home)},
             "logging": {"default": {"console_level": "info", "console_format": "json"}},
-            "database": {"servers": {"sqlite": {"engine": "sqlite"}}},
+            "database": {
+                "servers": {
+                    "postgres": {
+                        "engine": "postgres",
+                        "host": "127.0.0.1",
+                        "port": self.postgres.port,
+                        "user": registry.owner.name,
+                        "password": "${TYPES_REGISTRY_DB_PASSWORD}",
+                    }
+                }
+            },
             "gears": {
                 "api-gateway": {
                     "config": {
@@ -816,11 +885,7 @@ class Stack:
                     }
                 },
                 "types-registry": {
-                    "database": {
-                        "server": "sqlite",
-                        "file": "types_registry.db",
-                        "params": {"busy_timeout": "5000"},
-                    },
+                    "database": {"server": "postgres", "dbname": registry.name},
                     "config": {
                         "registration_policy": {
                             "gts.cf.core.events.topic.v1~fabrikam.finance.reports.*": (
@@ -855,28 +920,26 @@ class Stack:
         )
 
     def _broker_run_config(self, name: str, config: str, policy_url: str) -> str:
-        """`config` with its cluster in memory and its two databases as files of process `name`."""
-        home = self._home(name) / "event-broker"
+        """`config` with its cluster in memory and the two databases of broker `name`.
+
+        They are created for its first process; one that replaces it finds them.
+        """
+        if name not in self._databases:
+            self._new_database(name, self._broker_role)
+            self._new_database(f"{name}_log", self._broker_role)
+        state, log = self.database(name), self.database(f"{name}_log")
+        port = self.postgres.dsn_port
+        password = "${EVENT_BROKER_DB_PASSWORD}"
         for committed, value in [
             (COMMITTED_POLICY, json.dumps(policy_url)),
             ("mode: remote", "mode: memory"),
-            ("      engine: postgres", "      engine: sqlite"),
-            ("      host: postgres", f"      path: {json.dumps(str(home / 'state.db'))}"),
-            # The SQLite engine refuses a server field that is set next to its path.
-            ("      port: 5432", "      port: null"),
-            ("      user: event_broker", "      user: null"),
-            ("      dbname: event_broker", "      dbname: null"),
-            ('      password: "${EVENT_BROKER_DB_PASSWORD}"', "      password: null"),
+            ("      host: postgres", "      host: 127.0.0.1"),
+            ("      port: 5432", f"      port: {port}"),
+            ("      user: event_broker", f"      user: {state.owner.name}"),
+            ("      dbname: event_broker", f"      dbname: {state.name}"),
             (
-                '"gts.cf.core.events.backend.v1~cf.core.backend.postgres.v1~"',
-                '"gts.cf.core.events.backend.v1~cf.core.backend.sqlite.v1~"',
-            ),
-            (
-                (
-                    'url: "postgres://event_broker:${EVENT_BROKER_DB_PASSWORD}'
-                    '@postgres:5432/event_broker_log"'
-                ),
-                f"path: {json.dumps(str(home / 'events.db'))}",
+                f"postgres://event_broker:{password}@postgres:5432/event_broker_log",
+                f"postgres://{log.owner.name}:{password}@127.0.0.1:{port}/{log.name}",
             ),
         ]:
             config = replace_once(config, committed, value)
@@ -921,12 +984,19 @@ def _secret_variable(client_id: str) -> str:
     return f"{client_id.removeprefix('reports-').replace('-', '_').upper()}_CLIENT_SECRET"
 
 
-def _database_url(database: Path) -> str:
-    return f"sqlite://{database}?mode=rwc"
+def _migrate_env(database: Database) -> dict[str, str]:
+    return {**JSON_LOGS, "REPORTS_DATABASE_URL": database.url}
 
 
-def _migrate_env(database: Path) -> dict[str, str]:
-    return {**JSON_LOGS, "REPORTS_DATABASE_URL": _database_url(database)}
+def _as_the_api_writes(timestamp: str) -> str:
+    """`timestamp` with its fraction in 0, 3 or 6 digits, as the api writes it.
+
+    PostgreSQL's JSON has no zeros at the end of a fraction: `.12345` for `.123450`.
+    """
+    moment = datetime.fromisoformat(timestamp)
+    if moment.microsecond % 1000:
+        return moment.isoformat(timespec="microseconds")
+    return moment.isoformat(timespec="milliseconds" if moment.microsecond else "seconds")
 
 
 def _with_values(file: str, values: dict[str, tuple[int, str]]) -> str:

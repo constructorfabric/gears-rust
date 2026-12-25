@@ -13,6 +13,7 @@ import time
 import uuid
 
 import httpx
+import pytest
 
 from .feed import open_feed
 from .stack import NO_KEEP_ALIVE
@@ -80,17 +81,11 @@ COMMIT_SECONDS = 25
 # can lead to a `cursor_reset`.
 STREAMS_OPEN_BEFORE_KILL_SECONDS = 5
 CLOSE_BOUND_SECONDS = 25
-# Long enough for a slow api to read an event before it expires.
-RETENTION_SECONDS = 5
-# The broker looks for expired events each second.
-SWEEP_BOUND_SECONDS = RETENTION_SECONDS + 5
 
 
-async def test_a_submission_while_the_broker_is_down_gets_the_generic_503(pod_platform, tmp_path):
+async def test_a_submission_while_the_broker_is_down_gets_the_generic_503(pod_platform):
     user = pod_platform.identity_provider.employee_token(USER, TENANT)
-    url = pod_platform.launch_api(
-        "api-submit-no-broker", tmp_path / "reports.db", pod_platform.unused_url()
-    )
+    url = pod_platform.launch_api("api-submit-no-broker", pod_platform.unused_url())
     pod_platform.wait_until_ready("api-submit-no-broker", url)
 
     async with httpx.AsyncClient(
@@ -128,11 +123,9 @@ async def test_a_submission_while_the_broker_is_down_gets_the_generic_503(pod_pl
     ]
 
 
-async def test_a_feed_while_the_broker_is_down_gets_the_generic_503(pod_platform, tmp_path):
+async def test_a_feed_while_the_broker_is_down_gets_the_generic_503(pod_platform):
     user = pod_platform.identity_provider.employee_token(USER, TENANT)
-    url = pod_platform.launch_api(
-        "api-feed-no-broker", tmp_path / "reports.db", pod_platform.unused_url()
-    )
+    url = pod_platform.launch_api("api-feed-no-broker", pod_platform.unused_url())
     pod_platform.wait_until_ready("api-feed-no-broker", url)
 
     async with httpx.AsyncClient(
@@ -169,15 +162,22 @@ async def test_a_feed_while_the_broker_is_down_gets_the_generic_503(pod_platform
     ]
 
 
+@pytest.fixture
+def broker_to_restart(pod_platform):
+    """The URLs of the broker `broker-drop` and of `api-drop` on it; both are ready."""
+    broker_url = pod_platform.launch_broker("broker-drop")
+    pod_platform.wait_until_ready("broker-drop", broker_url)
+    api_url = pod_platform.launch_api("api-drop", broker_url)
+    pod_platform.wait_until_ready("api-drop", api_url)
+    return broker_url, api_url
+
+
 async def test_an_open_feed_goes_on_after_its_last_commit_when_the_broker_restarts(
-    pod_platform, tmp_path
+    pod_platform, broker_to_restart
 ):
     user = pod_platform.identity_provider.employee_token(USER, TENANT)
     worker = pod_platform.identity_provider.worker_token(WORKER, TENANT)
-    broker_url = pod_platform.launch_broker("broker-drop")
-    pod_platform.wait_until_ready("broker-drop", broker_url)
-    api_url = pod_platform.launch_api("api-drop", tmp_path / "reports.db", broker_url)
-    pod_platform.wait_until_ready("api-drop", api_url)
+    broker_url, api_url = broker_to_restart
 
     async with (
         httpx.AsyncClient(base_url=api_url, timeout=10, trust_env=False) as api,
@@ -206,12 +206,12 @@ async def test_an_open_feed_goes_on_after_its_last_commit_when_the_broker_restar
     ]
 
 
-async def test_a_resumed_feed_sends_no_reset_when_the_broker_restarts(pod_platform, tmp_path):
+async def test_a_resumed_feed_sends_no_reset_when_the_broker_restarts(pod_platform):
     user = pod_platform.identity_provider.employee_token(USER, TENANT)
     worker = pod_platform.identity_provider.worker_token(WORKER, TENANT)
     broker_url = pod_platform.launch_broker("broker-resumed")
     pod_platform.wait_until_ready("broker-resumed", broker_url)
-    api_url = pod_platform.launch_api("api-resumed", tmp_path / "reports.db", broker_url)
+    api_url = pod_platform.launch_api("api-resumed", broker_url)
     pod_platform.wait_until_ready("api-resumed", api_url)
 
     async with (
@@ -257,13 +257,13 @@ async def test_a_resumed_feed_sends_no_reset_when_the_broker_restarts(pod_platfo
 
 
 async def test_a_cursor_above_the_head_resets_both_consumers_and_the_next_report_arrives(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     user = pod_platform.identity_provider.employee_token(USER, TENANT)
     worker = pod_platform.identity_provider.worker_token(WORKER, TENANT)
     broker_url = pod_platform.launch_broker("broker-lost")
     pod_platform.wait_until_ready("broker-lost", broker_url)
-    api_url = pod_platform.launch_api("api-lost", tmp_path / "reports.db", broker_url)
+    api_url = pod_platform.launch_api("api-lost", broker_url)
     pod_platform.wait_until_ready("api-lost", api_url)
 
     async with (
@@ -345,13 +345,13 @@ async def test_a_cursor_above_the_head_resets_both_consumers_and_the_next_report
 
 
 async def test_a_cursor_below_the_retention_floor_resets_my_reports_and_the_next_report_arrives(
-    pod_platform, tmp_path
+    pod_platform,
 ):
     user = pod_platform.identity_provider.employee_token(USER, TENANT)
     worker = pod_platform.identity_provider.worker_token(WORKER, TENANT)
-    broker_url = pod_platform.launch_broker("broker-expiry", retention=f"{RETENTION_SECONDS}s")
+    broker_url = pod_platform.launch_broker("broker-expiry")
     pod_platform.wait_until_ready("broker-expiry", broker_url)
-    api_url = pod_platform.launch_api("api-expiry", tmp_path / "reports.db", broker_url)
+    api_url = pod_platform.launch_api("api-expiry", broker_url)
     pod_platform.wait_until_ready("api-expiry", api_url)
 
     async with (
@@ -368,13 +368,8 @@ async def test_a_cursor_below_the_retention_floor_resets_my_reports_and_the_next
 
         # Expires before the page comes back, so the page never sees report 2.
         await _store(broker, worker, READY_2)
-        deadline = time.monotonic() + SWEEP_BOUND_SECONDS
-        while True:
-            bounds = pod_platform.partition_bounds("broker-expiry", TOPIC, 5)
-            if bounds == [{"hwm": 2, "floor": 2}] or time.monotonic() > deadline:
-                break
-            await asyncio.sleep(0.25)
-        assert bounds == [{"hwm": 2, "floor": 2}]
+        pod_platform.expire_events("broker-expiry", TOPIC, 5, last=2)
+        assert pod_platform.partition_bounds("broker-expiry", TOPIC, 5) == [{"hwm": 2, "floor": 2}]
 
         async with open_feed(api, user, as_of, last_event_id="5.1.-") as feed:
             assert await feed.next_frame() == (
