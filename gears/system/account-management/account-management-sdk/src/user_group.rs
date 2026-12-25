@@ -112,6 +112,31 @@ impl UpdateUserGroupRequest {
     }
 }
 
+/// Options of a request that changes user groups.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UserGroupWriteOptions {
+    /// Makes the request safe to repeat: 1 to 255 visible ASCII characters
+    /// that the caller chooses for this one request.
+    ///
+    /// A repeated request with the same key gets the first answer again and
+    /// changes nothing, for 24 hours. The key belongs to the caller, the
+    /// tenant, the operation and the group. AM refuses the key when the rest
+    /// of the request differs
+    /// ([`IDEMPOTENCY_KEY_REUSED`](crate::reason::aborted::IDEMPOTENCY_KEY_REUSED)).
+    /// Only successful answers are kept. REST carries the key in the
+    /// `Idempotency-Key` header.
+    pub idempotency_key: Option<String>,
+}
+
+impl UserGroupWriteOptions {
+    #[must_use]
+    pub fn with_idempotency_key(mut self, key: impl Into<String>) -> Self {
+        self.idempotency_key = Some(key.into());
+        self
+    }
+}
+
 /// The fields that `$filter` and `$orderby` accept on a list of user groups.
 /// Exists only for `#[derive(ODataFilterable)]`.
 #[derive(ODataFilterable)]

@@ -40,7 +40,7 @@ use account_management_sdk::idp_user::{IdpNewUser, IdpUser, IdpUserPatch, ListUs
 use account_management_sdk::metadata::{MetadataEntry, UpsertMetadataRequest};
 use account_management_sdk::tenant::{CreateTenantRequest, Tenant, UpdateTenantRequest};
 use account_management_sdk::user_group::{
-    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup,
+    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupWriteOptions,
 };
 use async_trait::async_trait;
 use gts::GtsTypeId;
@@ -54,6 +54,7 @@ use crate::domain::service_account::service::ServiceAccountService;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::service::TenantService;
 use crate::domain::user::service::UserService;
+use crate::domain::user_group::replay::Written;
 use crate::domain::user_group::service::UserGroupService;
 
 /// `ClientHub`-shaped adapter implementing
@@ -309,10 +310,12 @@ where
         ctx: &SecurityContext,
         tenant_id: Uuid,
         input: CreateUserGroupRequest,
+        options: UserGroupWriteOptions,
     ) -> Result<UserGroup, CanonicalError> {
         self.user_group_service
-            .create(ctx, tenant_id, input)
+            .create(ctx, tenant_id, input, options)
             .await
+            .and_then(Written::into_group)
             .map_err(CanonicalError::from)
     }
 
@@ -347,10 +350,12 @@ where
         group_id: Uuid,
         expected_version: i64,
         input: UpdateUserGroupRequest,
+        options: UserGroupWriteOptions,
     ) -> Result<UserGroup, CanonicalError> {
         self.user_group_service
-            .update(ctx, tenant_id, group_id, expected_version, input)
+            .update(ctx, tenant_id, group_id, expected_version, input, options)
             .await
+            .and_then(Written::into_group)
             .map_err(CanonicalError::from)
     }
 

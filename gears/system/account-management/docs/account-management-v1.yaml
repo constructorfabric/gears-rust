@@ -701,7 +701,14 @@ paths:
         changes in the tenant kept the database busy. Nothing was created and
         the request can be repeated.
 
+        With an `Idempotency-Key`, a repeated request gets the first answer
+        again, also when the group was renamed in the meantime. 409 with
+        `context.reason = IDEMPOTENCY_KEY_REUSED` means that the key belongs
+        to a request with another body.
+
         Required permission: `create` on `gts.cf.core.am.user_group.v1~`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -718,10 +725,16 @@ paths:
                 type: string
             ETag:
               $ref: '#/components/headers/UserGroupETag'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserGroup'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         default:
           $ref: '#/components/responses/Problem'
 
@@ -765,12 +778,17 @@ paths:
           * 428 — `If-Match` is missing or is not exactly one strong tag;
           * 412 — `If-Match` does not name the current version;
           * 409 — `context.reason` is `GROUP_NAME_TAKEN`, `GROUP_DELETING`
-            for a group that is being deleted, or `SERIALIZATION_CONFLICT`
-            as on create.
+            for a group that is being deleted, `SERIALIZATION_CONFLICT` as on
+            create, or `IDEMPOTENCY_KEY_REUSED` when the key belongs to a
+            request with another body or another `If-Match`.
+
+        With an `Idempotency-Key`, a repeated request gets the first answer
+        again, although its `If-Match` is stale by then.
 
         Required permission: `update` on `gts.cf.core.am.user_group.v1~`.
       parameters:
         - $ref: '#/components/parameters/UserGroupIfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
         required: true
         content:
@@ -783,10 +801,16 @@ paths:
           headers:
             ETag:
               $ref: '#/components/headers/UserGroupETag'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserGroup'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
         default:
           $ref: '#/components/responses/Problem'
 
@@ -1187,6 +1211,25 @@ components:
       schema:
         type: string
       example: '"3"'
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: |
+        Makes the request safe to repeat. The client chooses the key for this
+        one request. Anything but 1 to 255 visible ASCII characters is 400.
+
+        For 24 hours a repeated request with the same key gets the first
+        successful answer again and changes nothing. A refused request leaves
+        no answer and can be repeated with its key. The key belongs to the
+        caller, the method and the path. A repeated request still needs the
+        permission and an active tenant.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+        pattern: '^[!-~]+$'
+      example: 5f0c1a9e-3a57-4a0c-9d55-0a5b8f3f6f0e
     SchemaId:
       name: type_id
       in: path
@@ -1280,10 +1323,29 @@ components:
       schema:
         type: string
       example: '"3"'
+    IdempotencyReplayed:
+      description: |
+        `true` when this is the stored answer to a repeated request. Absent
+        otherwise.
+      schema:
+        type: string
+        enum: ['true']
 
   responses:
     Problem:
       description: RFC 9457 problem response
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    PayloadTooLarge:
+      description: The request body is larger than the server accepts.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    UnsupportedMediaType:
+      description: The request body is not `application/json`.
       content:
         application/problem+json:
           schema:

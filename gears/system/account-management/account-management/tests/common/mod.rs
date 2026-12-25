@@ -50,8 +50,9 @@ use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
 use sea_orm_migration::MigratorTrait;
 use time::OffsetDateTime;
 use toolkit_db::migration_runner::run_migrations_for_testing;
+use toolkit_db::outbox::Outbox;
 use toolkit_db::secure::{SecureEntityExt, secure_insert};
-use toolkit_db::{ConnectOpts, connect_db};
+use toolkit_db::{ConnectOpts, Db, connect_db};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -272,12 +273,14 @@ pub fn ctx_for_with_subject(root: Uuid, subject_id: Uuid) -> SecurityContext {
         .expect("ctx")
 }
 
-/// Bring-up output: an isolated in-memory `SQLite` DB with the AM
+/// Bring-up output: an isolated `SQLite` DB with the AM
 /// migration set applied, plus the production-shaped
 /// `(provider, repo)` pair wired on top.
 pub struct Harness {
     pub repo: Arc<TenantRepoImpl>,
     pub provider: Arc<AmDbProvider>,
+    /// See [`groups::idle_outbox`].
+    pub outbox: Arc<Outbox>,
 }
 
 /// Spin up a fresh in-memory `SQLite`, run migrations, and return
@@ -296,14 +299,36 @@ pub async fn setup_sqlite() -> Result<Harness> {
         max_conns: Some(1),
         ..ConnectOpts::default()
     };
-    let db = connect_db("sqlite::memory:", opts).await?;
-    let provider: Arc<AmDbProvider> = Arc::new(AmDbProvider::new(db.clone()));
+    migrated(connect_db("sqlite::memory:", opts).await?).await
+}
+
+/// Like [`setup_sqlite`], but in a file under `dir` that every pooled
+/// connection opens on its own. For tests with writers that meet.
+pub async fn setup_sqlite_file(dir: &tempfile::TempDir) -> Result<Harness> {
+    let dsn = format!("sqlite://{}?mode=rwc", dir.path().join("am.db").display());
+    migrated(connect_db(&dsn, ConnectOpts::default()).await?).await
+}
+
+/// Like [`setup_sqlite_file`], with the `transaction_mode` that
+/// `config/e2e-local.yaml` and `config/quickstart.yaml` give the gear.
+pub async fn setup_sqlite_file_immediate(dir: &tempfile::TempDir) -> Result<Harness> {
+    let dsn = format!(
+        "sqlite://{}?mode=rwc&transaction_mode=immediate",
+        dir.path().join("am.db").display()
+    );
+    migrated(connect_db(&dsn, ConnectOpts::default()).await?).await
+}
+
+async fn migrated(db: Db) -> Result<Harness> {
     run_migrations_for_testing(&db, Migrator::migrations())
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let outbox = groups::idle_outbox(db.clone()).await?;
+    let provider: Arc<AmDbProvider> = Arc::new(AmDbProvider::new(db));
     Ok(Harness {
         repo: Arc::new(TenantRepoImpl::new(Arc::clone(&provider))),
         provider,
+        outbox,
     })
 }
 
@@ -798,9 +823,7 @@ use account_management::domain::tenant::service::TenantService;
 use account_management::domain::tenant_type::inert_tenant_type_checker;
 use account_management::domain::user::service::UserService;
 use account_management::domain::user_group::service::UserGroupService;
-use account_management::infra::storage::repo_impl::{
-    ConversionRepoImpl, MetadataRepoImpl, UserGroupRepoImpl,
-};
+use account_management::infra::storage::repo_impl::{ConversionRepoImpl, MetadataRepoImpl};
 use account_management_sdk::{
     IdpDeprovisionTenantRequest, IdpDeprovisionUserRequest, IdpListServiceAccountsRequest,
     IdpListUsersRequest, IdpPluginClient, IdpProvisionFailure, IdpProvisionResult,
@@ -1577,20 +1600,9 @@ pub fn build_services_with_enforcers(
         metadata_service,
         user_service,
         service_account_service,
-        user_group_service: user_group_service(harness, mock_enforcer()),
+        user_group_service: groups::service(harness, mock_enforcer()),
         conversion_service,
     }
-}
-
-fn user_group_service(harness: &Harness, enforcer: PolicyEnforcer) -> Arc<UserGroupService> {
-    use account_management::config::ListingConfig;
-
-    Arc::new(UserGroupService::new(
-        Arc::clone(&harness.repo) as Arc<dyn TenantRepo>,
-        Arc::new(UserGroupRepoImpl::new(Arc::clone(&harness.provider))),
-        enforcer,
-        ListingConfig::default().max_top,
-    ))
 }
 
 /// Default fakes everywhere except the user-group service's enforcer.
@@ -1600,7 +1612,7 @@ pub fn build_services_with_group_enforcer(
     enforcer: PolicyEnforcer,
 ) -> TestServices {
     TestServices {
-        user_group_service: user_group_service(harness, enforcer),
+        user_group_service: groups::service(harness, enforcer),
         ..build_services(harness)
     }
 }
@@ -1620,6 +1632,270 @@ pub fn build_test_router(services: &TestServices) -> Router {
         Arc::clone(&services.user_group_service),
         Arc::clone(&services.conversion_service),
     )
+}
+
+// ── User groups ──────────────────────────────────────────────────────
+
+pub mod groups {
+    //! The user-group repository, service and outbox for tests.
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use account_management::config::ListingConfig;
+    use account_management::domain::error::DomainError;
+    use account_management::domain::tenant::TenantRepo;
+    use account_management::domain::user_group::audit::{self, GroupAuditEvent};
+    use account_management::domain::user_group::model::{
+        NewUserGroup, UserGroupModel, UserGroupPatch,
+    };
+    use account_management::domain::user_group::replay::Written;
+    use account_management::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
+    use account_management::domain::user_group::service::UserGroupService;
+    use account_management::infra::storage::repo_impl::{AmDbProvider, UserGroupRepoImpl};
+    use account_management::infra::user_group::outbox::{
+        self, AUDIT_PARTITIONS, AUDIT_QUEUE, OUTBOX_TABLE_PREFIX,
+    };
+    use async_trait::async_trait;
+    use authz_resolver_sdk::constraints::{Constraint, EqPredicate, Predicate};
+    use authz_resolver_sdk::models::{
+        EvaluationRequest, EvaluationResponse, EvaluationResponseContext,
+    };
+    use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
+    use tokio::sync::mpsc;
+    use toolkit_canonical_errors::CanonicalError;
+    use toolkit_db::Db;
+    use toolkit_db::outbox::{
+        LeasedMessageHandler, MessageResult, Outbox, OutboxError, OutboxHandle, OutboxMessage,
+        Partitions,
+    };
+    use toolkit_odata::{ODataQuery, Page};
+    use toolkit_security::{AccessScope, PlatformSecurityContext, pep_properties};
+    use uuid::Uuid;
+
+    use super::{Harness, ctx_for};
+
+    /// The outbox without a running pipeline: it takes events, and they stay
+    /// in its tables until [`EventCollector`] reads them.
+    pub async fn idle_outbox(db: Db) -> Result<Arc<Outbox>, OutboxError> {
+        let pipeline = outbox::start(db).await?;
+        let outbox = Arc::clone(pipeline.outbox());
+        pipeline.stop().await;
+        Ok(outbox)
+    }
+
+    #[must_use]
+    pub fn service(harness: &Harness, enforcer: PolicyEnforcer) -> Arc<UserGroupService> {
+        let groups =
+            UserGroupRepoImpl::new(Arc::clone(&harness.provider), Arc::clone(&harness.outbox));
+        Arc::new(UserGroupService::new(
+            Arc::clone(&harness.repo) as Arc<dyn TenantRepo>,
+            Arc::new(groups),
+            enforcer,
+            ListingConfig::default().max_top,
+        ))
+    }
+
+    /// Grants every action with the same constraints. They are alternatives.
+    pub struct Granted(Vec<Constraint>);
+
+    impl Granted {
+        #[must_use]
+        pub fn enforcer(constraints: Vec<Constraint>) -> PolicyEnforcer {
+            let policy: Arc<dyn AuthZResolverApi> = Arc::new(Self(constraints));
+            PolicyEnforcer::new(policy)
+        }
+    }
+
+    #[must_use]
+    pub fn whole_tenant(tenant: Uuid) -> Constraint {
+        let owner = EqPredicate::new(pep_properties::OWNER_TENANT_ID, tenant);
+        Constraint {
+            predicates: vec![Predicate::Eq(owner)],
+        }
+    }
+
+    #[must_use]
+    pub fn one_group(tenant: Uuid, group: Uuid) -> Constraint {
+        let mut constraint = whole_tenant(tenant);
+        let group = EqPredicate::new(pep_properties::RESOURCE_ID, group);
+        constraint.predicates.push(Predicate::Eq(group));
+        constraint
+    }
+
+    #[async_trait]
+    impl AuthZResolverApi for Granted {
+        async fn evaluate(
+            &self,
+            _ctx: PlatformSecurityContext,
+            _request: EvaluationRequest,
+        ) -> Result<EvaluationResponse, CanonicalError> {
+            Ok(EvaluationResponse {
+                decision: true,
+                context: EvaluationResponseContext {
+                    constraints: self.0.clone(),
+                    deny_reason: None,
+                },
+            })
+        }
+
+        async fn evaluate_batch(
+            &self,
+            ctx: PlatformSecurityContext,
+            req: authz_resolver_sdk::EvaluationBatchRequest,
+        ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+            authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+        }
+    }
+
+    /// What a request without an `Idempotency-Key` records.
+    #[must_use]
+    pub fn unkeyed(tenant_id: Uuid) -> ChangeRecord {
+        ChangeRecord {
+            event: GroupAuditEvent::new(&ctx_for(tenant_id), audit::CREATE, tenant_id, None),
+            replay: None,
+        }
+    }
+
+    /// The result of a write that cannot be a repeated one.
+    #[track_caller]
+    pub fn fresh<T>(written: Written<T>) -> T {
+        match written {
+            Written::Fresh(value) => value,
+            Written::Replayed(answer) => panic!("unexpected replay: {answer:?}"),
+        }
+    }
+
+    /// The repository for tests about the groups themselves. No write has an
+    /// `Idempotency-Key`.
+    pub struct UnkeyedGroups(UserGroupRepoImpl);
+
+    impl UnkeyedGroups {
+        #[must_use]
+        pub fn new(provider: &Arc<AmDbProvider>, outbox: &Arc<Outbox>) -> Self {
+            Self(UserGroupRepoImpl::new(
+                Arc::clone(provider),
+                Arc::clone(outbox),
+            ))
+        }
+
+        pub async fn create(
+            &self,
+            scope: &AccessScope,
+            new: &NewUserGroup,
+        ) -> Result<UserGroupModel, DomainError> {
+            let record = unkeyed(new.tenant_id);
+            self.0.create(scope, new, &record).await.map(fresh)
+        }
+
+        pub async fn update(
+            &self,
+            scope: &AccessScope,
+            tenant_id: Uuid,
+            group_id: Uuid,
+            expected_version: i64,
+            patch: &UserGroupPatch,
+        ) -> Result<UserGroupModel, DomainError> {
+            let record = unkeyed(tenant_id);
+            self.0
+                .update(scope, tenant_id, group_id, expected_version, patch, &record)
+                .await
+                .map(fresh)
+        }
+
+        pub async fn find(
+            &self,
+            scope: &AccessScope,
+            tenant_id: Uuid,
+            group_id: Uuid,
+        ) -> Result<Option<UserGroupModel>, DomainError> {
+            self.0.find(scope, tenant_id, group_id).await
+        }
+
+        pub async fn list(
+            &self,
+            scope: &AccessScope,
+            tenant_id: Uuid,
+            query: &ODataQuery,
+        ) -> Result<Page<UserGroupModel>, DomainError> {
+            self.0.list(scope, tenant_id, query).await
+        }
+    }
+
+    /// The pipeline of production with a handler that hands the events to the
+    /// test.
+    pub struct EventCollector {
+        pub pipeline: OutboxHandle,
+        events: mpsc::UnboundedReceiver<GroupAuditEvent<String>>,
+    }
+
+    struct Forward(mpsc::UnboundedSender<GroupAuditEvent<String>>);
+
+    #[async_trait]
+    impl LeasedMessageHandler for Forward {
+        async fn handle(&self, message: &OutboxMessage) -> MessageResult {
+            let event = serde_json::from_slice(&message.payload).expect("an audit event");
+            self.0.send(event).expect("the test listens");
+            MessageResult::Ok
+        }
+    }
+
+    impl EventCollector {
+        pub async fn start(db: Db) -> Self {
+            let (sender, events) = mpsc::unbounded_channel();
+            let pipeline = Outbox::builder(db)
+                .table_prefix(OUTBOX_TABLE_PREFIX)
+                .expect("prefix")
+                .processors(1)
+                .queue(AUDIT_QUEUE, Partitions::of(AUDIT_PARTITIONS))
+                .leased(Forward(sender))
+                .start()
+                .await
+                .expect("start the outbox");
+            Self { pipeline, events }
+        }
+
+        /// The next event. Without a wake it would come after a minute.
+        pub async fn next(&mut self) -> GroupAuditEvent<String> {
+            tokio::time::timeout(Duration::from_secs(20), self.events.recv())
+                .await
+                .expect("an event in time")
+                .expect("the pipeline runs")
+        }
+    }
+
+    /// The events that the changes in `tenant_id` have committed, in order.
+    ///
+    /// It commits one more change as the end mark, because the absence of an
+    /// event cannot be waited for.
+    pub async fn committed_events(
+        provider: &Arc<AmDbProvider>,
+        outbox: &Arc<Outbox>,
+        tenant_id: Uuid,
+    ) -> Vec<GroupAuditEvent<String>> {
+        let mark = NewUserGroup {
+            tenant_id,
+            id: Uuid::new_v4(),
+            name: format!("end mark {}", Uuid::new_v4()),
+        };
+        let mut record = unkeyed(tenant_id);
+        record.event.group_id = Some(mark.id);
+        UserGroupRepoImpl::new(Arc::clone(provider), Arc::clone(outbox))
+            .create(&AccessScope::for_tenant(tenant_id), &mark, &record)
+            .await
+            .expect("the end mark");
+
+        let mut collector = EventCollector::start(provider.db()).await;
+        let mut committed = Vec::new();
+        loop {
+            let event = collector.next().await;
+            if event.group_id == Some(mark.id) {
+                collector.pipeline.stop().await;
+                return committed;
+            }
+            committed.push(event);
+        }
+    }
 }
 
 // ── HTTP request / response helpers ──────────────────────────────────
@@ -1927,6 +2203,8 @@ pub mod pg {
     pub struct PgHarness {
         pub repo: Arc<TenantRepoImpl>,
         pub provider: Arc<AmDbProvider>,
+        /// See [`super::groups::idle_outbox`].
+        pub outbox: Arc<toolkit_db::outbox::Outbox>,
         pub ddl_conn: sea_orm::DatabaseConnection,
         _container: testcontainers::ContainerAsync<Postgres>,
     }
@@ -1962,6 +2240,8 @@ pub mod pg {
             .await
             .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
+        let outbox = super::groups::idle_outbox(db.clone()).await?;
+
         // Auxiliary raw `sea_orm::DatabaseConnection` solely for DDL
         // bypass (DROP CONSTRAINT / DROP INDEX). Every data-side
         // write still goes through `provider` / `SecureORM`.
@@ -1970,6 +2250,7 @@ pub mod pg {
         Ok(PgHarness {
             repo: Arc::new(TenantRepoImpl::new(Arc::clone(&provider))),
             provider,
+            outbox,
             ddl_conn,
             _container: container,
         })

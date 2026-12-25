@@ -8,19 +8,45 @@
 //!
 //! Both writes run in one transaction that makes the writers of a tenant take
 //! turns, so no concurrent change can invalidate the checks before the commit.
-//! They share these errors:
+//!
+//! The same transaction records the request as its [`ChangeRecord`] says:
+//!
+//! 1. Before any check of the change, a request with a key is looked up. A
+//!    repeated request gets its first answer as [`Written::Replayed`], and the
+//!    write does nothing else.
+//! 2. After the change, the audit event and the answer are stored. A request
+//!    that changes nothing leaves no event. A refused one leaves nothing.
+//!
+//! Both writes share these errors:
 //!
 //! * [`DomainError::NotFound`] when the tenant does not exist.
 //! * [`DomainError::Validation`] when the tenant is not active.
-//! * [`DomainError::Aborted`] when database contention outlasts the retries.
+//! * [`DomainError::UserGroupConflict`] when the caller has used the key for a
+//!   request with another payload.
+//! * [`DomainError::Aborted`] when database contention outlasts the retries,
+//!   or when the first request with the key is not finished. The caller can
+//!   repeat the request in both cases.
 
 use async_trait::async_trait;
+use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
+use crate::domain::user_group::audit::GroupAuditEvent;
 use crate::domain::user_group::model::{NewUserGroup, UserGroupModel, UserGroupPatch};
+use crate::domain::user_group::replay::{RequestIdentity, Written};
+
+/// What a write stores next to its change.
+#[domain_model]
+#[derive(Debug, Clone)]
+pub struct ChangeRecord {
+    /// The caller, the tenant and the group in it are those of the request.
+    pub event: GroupAuditEvent,
+    /// `None` when the request has no `Idempotency-Key`.
+    pub replay: Option<RequestIdentity>,
+}
 
 /// The store of tenant-owned user groups.
 #[async_trait]
@@ -37,7 +63,8 @@ pub trait UserGroupRepo: Send + Sync {
         &self,
         scope: &AccessScope,
         new: &NewUserGroup,
-    ) -> Result<UserGroupModel, DomainError>;
+        record: &ChangeRecord,
+    ) -> Result<Written<UserGroupModel>, DomainError>;
 
     /// Read one group. `None` when it is absent or outside `scope`.
     ///
@@ -86,5 +113,14 @@ pub trait UserGroupRepo: Send + Sync {
         group_id: Uuid,
         expected_version: i64,
         patch: &UserGroupPatch,
-    ) -> Result<UserGroupModel, DomainError>;
+        record: &ChangeRecord,
+    ) -> Result<Written<UserGroupModel>, DomainError>;
+
+    /// Delete stored answers that have expired, at most one batch. Returns
+    /// their number.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError`] when the store cannot be written.
+    async fn delete_expired_operations(&self) -> Result<u64, DomainError>;
 }

@@ -10,7 +10,6 @@ mod common;
 
 use std::sync::Arc;
 
-use account_management::Migrator;
 use account_management::domain::error::DomainError;
 use account_management::domain::tenant::TenantRepo;
 use account_management::domain::tenant::model::TenantStatus;
@@ -18,20 +17,17 @@ use account_management::domain::tenant::retention::HardDeleteOutcome;
 use account_management::domain::user_group::model::{
     NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState,
 };
-use account_management::domain::user_group::repo::UserGroupRepo;
 use account_management::infra::storage::entity::{tenants, user_group_write_state, user_groups};
-use account_management::infra::storage::repo_impl::{AmDbProvider, UserGroupRepoImpl};
+use account_management::infra::storage::repo_impl::AmDbProvider;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
-use sea_orm_migration::MigratorTrait;
 use time::OffsetDateTime;
 use tokio::sync::Barrier;
-use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt, secure_insert};
-use toolkit_db::{ConnectOpts, connect_db};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
+use common::groups::UnkeyedGroups;
 use common::*;
 
 /// How often a race is repeated.
@@ -39,7 +35,7 @@ const ROUNDS: u64 = 10;
 
 /// One root tenant and the repository under test.
 struct Fixture {
-    repo: UserGroupRepoImpl,
+    repo: UnkeyedGroups,
     harness: Harness,
     tenant: Uuid,
 }
@@ -49,7 +45,7 @@ async fn fixture() -> Fixture {
     let tenant = Uuid::new_v4();
     seed_root(&harness, tenant).await;
     Fixture {
-        repo: UserGroupRepoImpl::new(Arc::clone(&harness.provider)),
+        repo: UnkeyedGroups::new(&harness.provider, &harness.outbox),
         harness,
         tenant,
     }
@@ -632,23 +628,13 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
 // Several connections
 // ---------------------------------------------------------------------
 
-/// A database file that every pooled connection opens on its own. The other
-/// tests share one connection, so their writers never meet.
-async fn file_backed(dir: &tempfile::TempDir) -> (Arc<UserGroupRepoImpl>, Arc<AmDbProvider>, Uuid) {
-    let dsn = format!("sqlite://{}?mode=rwc", dir.path().join("am.db").display());
-    let db = connect_db(&dsn, ConnectOpts::default())
-        .await
-        .expect("connect");
-    run_migrations_for_testing(&db, Migrator::migrations())
-        .await
-        .expect("migrate");
-    let provider = Arc::new(AmDbProvider::new(db));
+/// The other tests share one connection, so their writers never meet.
+async fn file_backed(dir: &tempfile::TempDir) -> (Arc<UnkeyedGroups>, Arc<AmDbProvider>, Uuid) {
+    let harness = setup_sqlite_file(dir).await.expect("setup_sqlite_file");
     let tenant = Uuid::new_v4();
-    insert_tenant(&provider, tenant, None, "root", ACTIVE, false, 0)
-        .await
-        .expect("seed tenant");
-    let repo = Arc::new(UserGroupRepoImpl::new(Arc::clone(&provider)));
-    (repo, provider, tenant)
+    seed_root(&harness, tenant).await;
+    let repo = UnkeyedGroups::new(&harness.provider, &harness.outbox);
+    (Arc::new(repo), harness.provider, tenant)
 }
 
 /// Run two writes at the same moment and require that one of them wins and

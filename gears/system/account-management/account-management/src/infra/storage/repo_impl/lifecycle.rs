@@ -24,7 +24,7 @@ use crate::domain::tenant::model::{NewTenant, TenantModel, TenantStatus, erased_
 use crate::domain::tenant::retention::{HardDeleteEligibility, HardDeleteOutcome};
 use crate::infra::storage::entity::{
     conversion_requests, pending_user_deprovisions, tenant_closure, tenant_idp_metadata,
-    tenant_metadata, tenants, user_group_write_state,
+    tenant_metadata, tenants, user_group_operations, user_group_write_state,
 };
 
 use super::TenantRepoImpl;
@@ -1103,6 +1103,17 @@ pub(super) async fn hard_delete_one(
                     .filter(
                         Condition::all().add(pending_user_deprovisions::Column::TenantId.eq(id)),
                     )
+                    .secure()
+                    .scope_with(&AccessScope::allow_all())
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_to_tx)?;
+
+                // The stored answers and unfinished operations of the tenant's
+                // user groups next. On SQLite
+                // `m0011_create_user_group_operations` declares no cascade.
+                user_group_operations::Entity::delete_many()
+                    .filter(Condition::all().add(user_group_operations::Column::TenantId.eq(id)))
                     .secure()
                     .scope_with(&AccessScope::allow_all())
                     .exec(tx)

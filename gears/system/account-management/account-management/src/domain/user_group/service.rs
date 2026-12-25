@@ -15,11 +15,18 @@
 //!
 //! The scope then goes to the repository, which applies it to every group the
 //! caller names or lists.
+//!
+//! A create or a rename can carry an `Idempotency-Key`. The repository looks
+//! it up inside the transaction of the change, so a repeated request passes
+//! the two steps above like any other. A create or a rename that is refused
+//! leaves one audit line here. The line of a change comes from the outbox,
+//! see [`audit`].
 
 use std::sync::Arc;
 
 use account_management_sdk::{
     CreateUserGroupRequest, USER_GROUP_RESOURCE_TYPE, UpdateUserGroupRequest, UserGroup,
+    UserGroupWriteOptions,
 };
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::ResourceType;
@@ -34,8 +41,10 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::resolve::find_active_tenant;
+use crate::domain::user_group::audit::{self, GroupAuditEvent};
 use crate::domain::user_group::model::{NewUserGroup, UserGroupPatch, normalize_group_name};
-use crate::domain::user_group::repo::UserGroupRepo;
+use crate::domain::user_group::replay::{RequestIdentity, Written, collection_path, group_path};
+use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
 
 /// The largest page a caller may ask for.
 const MAX_PAGE_SIZE: u64 = 100;
@@ -109,25 +118,53 @@ impl UserGroupService {
     /// * The errors of [`Self::enter`]. A caller whose scope covers only
     ///   single groups of the tenant gets [`DomainError::NotFound`] for the
     ///   tenant.
-    /// * [`DomainError::Validation`] when the name is not valid.
+    /// * [`DomainError::Validation`] when the name or the idempotency key is
+    ///   not valid.
     /// * The errors of [`UserGroupRepo::create`].
     pub async fn create(
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
         input: CreateUserGroupRequest,
-    ) -> Result<UserGroup, DomainError> {
+        options: UserGroupWriteOptions,
+    ) -> Result<Written<UserGroup>, DomainError> {
+        self.try_create(ctx, tenant_id, input, options)
+            .await
+            .inspect_err(|err| {
+                GroupAuditEvent::new(ctx, audit::CREATE, tenant_id, None)
+                    .refused(err)
+                    .log();
+            })
+    }
+
+    async fn try_create(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        input: CreateUserGroupRequest,
+        options: UserGroupWriteOptions,
+    ) -> Result<Written<UserGroup>, DomainError> {
         let scope = self
             .authorize(ctx, pep::actions::CREATE, tenant_id, None)
             .await?;
         let scope = creation_scope(&scope);
         self.require_active_tenant(&scope, tenant_id).await?;
+        let target = collection_path(tenant_id);
+        let replay = options
+            .idempotency_key
+            .map(|key| RequestIdentity::new(ctx.into(), "POST", target, key, &input, None))
+            .transpose()?;
         let new = NewUserGroup {
             tenant_id,
             id: Uuid::new_v4(),
             name: normalize_group_name(&input.name)?,
         };
-        self.groups.create(&scope, &new).await.map(Into::into)
+        let record = ChangeRecord {
+            event: GroupAuditEvent::new(ctx, audit::CREATE, tenant_id, Some(new.id)),
+            replay,
+        };
+        let written = self.groups.create(&scope, &new, &record).await?;
+        Ok(written.map(Into::into))
     }
 
     /// Read one group in any state.
@@ -183,8 +220,8 @@ impl UserGroupService {
     /// # Errors
     ///
     /// * The errors of [`Self::enter`].
-    /// * [`DomainError::Validation`] when `input` sets no field or the name is
-    ///   not valid.
+    /// * [`DomainError::Validation`] when `input` sets no field, or the name
+    ///   or the idempotency key is not valid.
     /// * The errors of [`UserGroupRepo::update`].
     pub async fn update(
         &self,
@@ -193,7 +230,26 @@ impl UserGroupService {
         group_id: Uuid,
         expected_version: i64,
         input: UpdateUserGroupRequest,
-    ) -> Result<UserGroup, DomainError> {
+        options: UserGroupWriteOptions,
+    ) -> Result<Written<UserGroup>, DomainError> {
+        self.try_update(ctx, tenant_id, group_id, expected_version, input, options)
+            .await
+            .inspect_err(|err| {
+                GroupAuditEvent::new(ctx, audit::UPDATE, tenant_id, Some(group_id))
+                    .refused(err)
+                    .log();
+            })
+    }
+
+    async fn try_update(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        expected_version: i64,
+        input: UpdateUserGroupRequest,
+        options: UserGroupWriteOptions,
+    ) -> Result<Written<UserGroup>, DomainError> {
         let scope = self
             .enter(ctx, pep::actions::UPDATE, tenant_id, Some(group_id))
             .await?;
@@ -202,6 +258,14 @@ impl UserGroupService {
                 detail: "the request changes no field of the user group".to_owned(),
             });
         }
+        let target = group_path(tenant_id, group_id);
+        let replay = options
+            .idempotency_key
+            .map(|key| {
+                let version = Some(expected_version);
+                RequestIdentity::new(ctx.into(), "PATCH", target, key, &input, version)
+            })
+            .transpose()?;
         let patch = UserGroupPatch {
             name: input
                 .name
@@ -209,10 +273,32 @@ impl UserGroupService {
                 .map(normalize_group_name)
                 .transpose()?,
         };
-        self.groups
-            .update(&scope, tenant_id, group_id, expected_version, &patch)
-            .await
-            .map(Into::into)
+        let record = ChangeRecord {
+            event: GroupAuditEvent::new(ctx, audit::UPDATE, tenant_id, Some(group_id)),
+            replay,
+        };
+        let written = self
+            .groups
+            .update(
+                &scope,
+                tenant_id,
+                group_id,
+                expected_version,
+                &patch,
+                &record,
+            )
+            .await?;
+        Ok(written.map(Into::into))
+    }
+
+    /// Delete stored answers that have expired, at most one batch. For the
+    /// background task of the gear. Returns their number.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`UserGroupRepo::delete_expired_operations`].
+    pub async fn delete_expired_operations(&self) -> Result<u64, DomainError> {
+        self.groups.delete_expired_operations().await
     }
 
     /// Authorize `action` and resolve the tenant. Returns the scope that the

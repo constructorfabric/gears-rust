@@ -13282,6 +13282,24 @@
         ],
         "type": "object"
       },
+      "Page_UserGroupDto": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UserGroupDto"
+            },
+            "type": "array"
+          },
+          "page_info": {
+            "$ref": "#/components/schemas/PageInfo"
+          }
+        },
+        "required": [
+          "items",
+          "page_info"
+        ],
+        "type": "object"
+      },
       "Page_UsersInfoUserDto": {
         "properties": {
           "items": {
@@ -28905,6 +28923,75 @@
         "title": "UserEvent",
         "type": "object"
       },
+      "UserGroupCreateRequestDto": {
+        "additionalProperties": false,
+        "description": "Request body for\n`POST /account-management/v1/tenants/{tenant_id}/user-groups`.",
+        "properties": {
+          "name": {
+            "description": "Trimmed by the server. Must then have 1 to 255 characters and no\ncontrol character. Unique in the tenant without regard to letter case.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "UserGroupDto": {
+        "description": "A tenant-owned user group. Its version travels in the `ETag` header.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/UserGroupStateDto"
+          },
+          "tenant_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "tenant_id",
+          "name",
+          "state",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "UserGroupStateDto": {
+        "description": "Lifecycle state of a user group. Mirrors\n[`account_management_sdk::UserGroupState`].",
+        "enum": [
+          "active",
+          "deleting"
+        ],
+        "type": "string"
+      },
+      "UserGroupUpdateRequestDto": {
+        "additionalProperties": false,
+        "description": "Request body for\n`PATCH /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}`.\nIt must set at least one field.",
+        "properties": {
+          "name": {
+            "description": "The new name, with the same rules as on create. `null` is refused.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "UserUpdateRequestDto": {
         "additionalProperties": false,
         "description": "PATCH body for `/tenants/{tenant_id}/users/{user_id}` — a JSON Merge\nPatch (RFC 7396) over a user's mutable attributes. An omitted field is\nleft unchanged; an explicit `null` clears a nullable field; a value\nsets it.\n\n`username` is the login identifier: it can be renamed (send a value)\nbut NOT cleared — an explicit `null` is rejected with\n`code=validation`. `password` sets a new credential (write-only; it is\nnever echoed in the response projection). An all-empty patch is\nrejected with `code=validation`. `deny_unknown_fields` locks the wire\nenvelope so a client that sends an immutable field (e.g. `id`) in the\npatch sees an explicit 400 rather than a silently-dropped mutation.",
@@ -29817,7 +29904,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}": {
       "delete": {
-        "description": "Soft-delete a tenant. Flips `status=deleted` and stamps `deleted_at` to arm the retention sweep; the row is hard-deleted by the background reaper once the retention window elapses. Preconditions: the tenant has no non-deleted children (`tenant_has_children`), owns nothing that blocks deletion (`tenant_has_resources`; answered by the tenant's resource groups whose type blocks deletion and by every registered tenant-lifecycle hook), and is not the platform root (`root_tenant_cannot_delete`). Returns 204 No Content on success; the caller can re-read the post-delete projection (status=`deleted`, `deleted_at` set) via `GET /tenants/{tenant_id}`.",
+        "description": "Soft-delete a tenant. Flips `status=deleted` and stamps `deleted_at` to arm the retention sweep; the row is hard-deleted by the background reaper once the retention window elapses. Preconditions: the tenant has no non-deleted children (`tenant_has_children`), owns nothing that blocks deletion (`tenant_has_resources`; answered by the tenant's resource groups whose type blocks deletion, by every registered tenant-lifecycle hook and by the tenant's user groups), and is not the platform root (`root_tenant_cannot_delete`). Returns 204 No Content on success; the caller can re-read the post-delete projection (status=`deleted`, `deleted_at` set) via `GET /tenants/{tenant_id}`.",
         "operationId": "account_management.delete_tenant",
         "parameters": [
           {
@@ -33279,6 +33366,704 @@
         "summary": "Unsuspend a suspended tenant",
         "tags": [
           "Tenants"
+        ]
+      }
+    },
+    "/account-management/v1/tenants/{tenant_id}/user-groups": {
+      "get": {
+        "description": "List the user groups of the tenant that the caller may see, also the ones that are being deleted. The default order is by `name` and then by `id`. `$filter` and `$orderby` accept `id` and `name`. On `name`, `eq`, `ne` and `in` regard letter case. `contains`, `startswith` and `endswith` regard it on PostgreSQL, and ignore it for ASCII letters on SQLite. `limit` is 1 to 100, anything else is 400. A cursor continues only the list it was issued for: with another `$filter`, tenant, caller or visibility of the caller it is 400 `FILTER_MISMATCH`.",
+        "operationId": "account_management.list_user_groups",
+        "parameters": [
+          {
+            "description": "UUID of the tenant that owns the user groups",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Number of user groups per page, 1 to 100. Default 50.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Cursor for pagination",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "OData v4 filter expression\n- id: eq|ne|in\n- name: eq|ne|contains|startswith|endswith|in",
+            "in": "query",
+            "name": "$filter",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "OData v4 orderby expression\n- id asc\n- id desc\n- name asc\n- name desc",
+            "in": "query",
+            "name": "$orderby",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_UserGroupDto"
+                }
+              }
+            },
+            "description": "Page of user groups"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Policy service or database unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List the user groups of a tenant",
+        "tags": [
+          "User Groups"
+        ],
+        "x-odata-filter": {
+          "allowedFields": {
+            "id": [
+              "eq",
+              "ne",
+              "in"
+            ],
+            "name": [
+              "eq",
+              "ne",
+              "contains",
+              "startswith",
+              "endswith",
+              "in"
+            ]
+          }
+        },
+        "x-odata-orderby": {
+          "allowedFields": [
+            "id asc",
+            "id desc",
+            "name asc",
+            "name desc"
+          ]
+        }
+      },
+      "post": {
+        "description": "Create a user group that the tenant owns. AM issues the id. The name is composed (Unicode NFC) and trimmed, is stored in that form, and must then have 1 to 255 characters and no control character. It is unique in the tenant without regard to letter case: a taken name is 409 with `context.reason = GROUP_NAME_TAKEN`, and the answer says nothing about the other group. An `Idempotency-Key` that was used with another body is 409 with `IDEMPOTENCY_KEY_REUSED`. The tenant must be active.",
+        "operationId": "account_management.create_user_group",
+        "parameters": [
+          {
+            "description": "UUID of the tenant that owns the user groups",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserGroupCreateRequestDto"
+              }
+            }
+          },
+          "description": "Name of the user group",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserGroupDto"
+                }
+              }
+            },
+            "description": "User group created",
+            "headers": {
+              "ETag": {
+                "description": "Strong tag of the version of the user group, for example \"3\". Send it back as If-Match to change the group.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Idempotency-Replayed": {
+                "description": "`true` when this is the stored answer to a repeated request. Absent otherwise.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Location": {
+                "description": "Address of the new user group",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request body is over the size limit"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` of the request is not `application/json`"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Policy service or database unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a user group in a tenant",
+        "tags": [
+          "User Groups"
+        ]
+      }
+    },
+    "/account-management/v1/tenants/{tenant_id}/user-groups/{group_id}": {
+      "get": {
+        "description": "Read one user group, also while it is being deleted. A group that does not exist and a group that the caller may not see give the same 404.",
+        "operationId": "account_management.get_user_group",
+        "parameters": [
+          {
+            "description": "UUID of the tenant that owns the user groups",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "User group UUID",
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserGroupDto"
+                }
+              }
+            },
+            "description": "User group",
+            "headers": {
+              "ETag": {
+                "description": "Strong tag of the version of the user group, for example \"3\". Send it back as If-Match to change the group.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Policy service or database unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read a user group",
+        "tags": [
+          "User Groups"
+        ]
+      },
+      "patch": {
+        "description": "Rename a user group. The rules for the name are the same as on create. The body must set `name`; `null`, an unknown field and an empty body are 400. A request that changes nothing returns the group with the same ETag. 409 has `context.reason = GROUP_NAME_TAKEN` for a taken name, `GROUP_DELETING` for a group that is being deleted and `IDEMPOTENCY_KEY_REUSED` for an `Idempotency-Key` that was used with another body or another `If-Match`. A repeated request with a key gets its first answer although its `If-Match` is stale by then.",
+        "operationId": "account_management.update_user_group",
+        "parameters": [
+          {
+            "description": "UUID of the tenant that owns the user groups",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "User group UUID",
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The ETag of the user group as exactly one strong tag. A missing header, `*`, a weak tag, a list and a malformed value are answered with 428, a stale tag with 412.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UserGroupUpdateRequestDto"
+              }
+            }
+          },
+          "description": "Fields to change",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserGroupDto"
+                }
+              }
+            },
+            "description": "User group after the change",
+            "headers": {
+              "ETag": {
+                "description": "Strong tag of the version of the user group, for example \"3\". Send it back as If-Match to change the group.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Idempotency-Replayed": {
+                "description": "`true` when this is the stored answer to a repeated request. Absent otherwise.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "If-Match does not name the current version"
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The request body is over the size limit"
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The `Content-Type` of the request is not `application/json`"
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "If-Match is missing or is not one strong tag"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Policy service or database unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Rename a user group",
+        "tags": [
+          "User Groups"
         ]
       }
     },

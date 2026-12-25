@@ -49,6 +49,11 @@
 //! * `m0010_create_user_groups`: `user_groups` and
 //!   `user_group_write_state`, the store of tenant-owned user groups and
 //!   the row that makes the group writers of a tenant take turns.
+//! * `m0011_create_user_group_operations`: the stored answers of keyed
+//!   user-group requests, and later the deletions of groups.
+//!
+//! The tables of the user-group outbox follow. The `ToolKit` owns them, see
+//! [`crate::infra::user_group::outbox`].
 
 use sea_orm_migration::prelude::*;
 
@@ -62,13 +67,14 @@ pub mod m0007_create_am_leases;
 pub mod m0008_drop_integrity_check_runs;
 pub mod m0009_create_pending_user_deprovisions;
 pub mod m0010_create_user_groups;
+pub mod m0011_create_user_group_operations;
 
 pub struct Migrator;
 
 #[async_trait::async_trait]
 impl MigratorTrait for Migrator {
     fn migrations() -> Vec<Box<dyn MigrationTrait>> {
-        vec![
+        let mut migrations: Vec<Box<dyn MigrationTrait>> = vec![
             Box::new(m0001_initial_schema::Migration),
             Box::new(m0002_add_terminal_failure_columns::Migration),
             Box::new(m0003_create_integrity_check_runs::Migration),
@@ -79,6 +85,9 @@ impl MigratorTrait for Migrator {
             Box::new(m0008_drop_integrity_check_runs::Migration),
             Box::new(m0009_create_pending_user_deprovisions::Migration),
             Box::new(m0010_create_user_groups::Migration),
-        ]
+            Box::new(m0011_create_user_group_operations::Migration),
+        ];
+        migrations.extend(crate::infra::user_group::outbox::migrations());
+        migrations
     }
 }

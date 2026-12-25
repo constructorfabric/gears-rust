@@ -75,9 +75,11 @@ pub const SERVICE_ACCOUNT_RESOURCE_TYPE: &str = gts_id!("cf.core.am.service_acco
 /// against it.
 ///
 /// It is the `resource_type` of the errors about a stored group: not found,
-/// a missing or stale version, a taken name, and a group that is being
-/// deleted. A request that fails validation and a write that ran out of
-/// retries carry [`TENANT_RESOURCE_TYPE`], like the rest of AM.
+/// a missing or stale version, a taken name, a group that is being deleted,
+/// and a reused idempotency key. A request that fails validation and a write
+/// that ran out of retries carry [`TENANT_RESOURCE_TYPE`], like the rest of
+/// AM. Over REST, a body with a syntax error and the 413 and 415 answers
+/// carry the request type of the `ToolKit`.
 ///
 /// Not to be confused with [`USER_GROUP_RG_TYPE_CODE`], the type of the
 /// groups that Resource Group stores.

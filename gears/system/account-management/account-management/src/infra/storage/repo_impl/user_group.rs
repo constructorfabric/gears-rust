@@ -1,9 +1,18 @@
-//! `SeaORM` adapter for [`UserGroupRepo`], the only writer of `user_groups`
-//! and `user_group_write_state`.
+//! `SeaORM` adapter for [`UserGroupRepo`]. Groups are created and changed only
+//! here. Two other files of the repository adapter delete rows of the same
+//! tables: `retention.rs` deletes expired answers from
+//! `user_group_operations`, and `lifecycle.rs` deletes the rows of a tenant
+//! that is hard-deleted from `user_groups`, `user_group_write_state` and
+//! `user_group_operations`.
 //!
 //! Every write goes through [`with_tenant_write`], which makes the writers of
 //! a tenant take turns. The checks of a write therefore still hold when it
-//! commits.
+//! commits, and the second of two requests with one `Idempotency-Key` finds
+//! the answer of the first.
+//!
+//! The change, its audit event and its stored answer are one transaction. The
+//! transaction can run again after contention. That is safe, because each of
+//! the three is a write that the failed attempt rolls back.
 //!
 //! The caller's scope filters the group the caller names. The check for a
 //! taken name reads by tenant only, because a group the caller cannot see
@@ -14,17 +23,18 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use account_management_sdk::{UserGroupFilterField, reason};
+use account_management_sdk::{UserGroup, UserGroupFilterField, reason};
 use async_trait::async_trait;
 use sea_orm::sea_query::{Expr, ExprTrait};
-use sea_orm::{ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait};
+use sea_orm::{ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
 use toolkit_db::odata::sea_orm_filter::{
     FieldToColumn, LimitCfg, ODataFieldMapping, paginate_odata_try,
 };
+use toolkit_db::outbox::Outbox;
 use toolkit_db::secure::{
-    DBRunner, DbTx, ScopeError, SecureEntityExt, SecureInsertExt, SecureOnConflict,
-    SecureUpdateExt, TxConfig, TxIsolationLevel, is_unique_violation,
+    DBRunner, DbTx, ScopeError, SecureDeleteExt, SecureEntityExt, SecureInsertExt,
+    SecureOnConflict, SecureUpdateExt, TxConfig, TxIsolationLevel, is_unique_violation,
 };
 use toolkit_odata::{ODataOrderBy, ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
@@ -40,18 +50,25 @@ use crate::domain::tenant::model::TenantStatus;
 use crate::domain::user_group::model::{
     NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState, group_name_key,
 };
-use crate::domain::user_group::repo::UserGroupRepo;
-use crate::infra::storage::entity::{tenants, user_group_write_state, user_groups};
+use crate::domain::user_group::replay::{ANSWER_LIFETIME, RequestIdentity, StoredAnswer, Written};
+use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
+use crate::infra::storage::entity::{
+    tenants, user_group_operations, user_group_write_state, user_groups,
+};
+use crate::infra::user_group::outbox;
 
 /// `SeaORM` repository adapter for [`UserGroupRepo`].
 pub struct UserGroupRepoImpl {
     db: Arc<AmDbProvider>,
+    outbox: Arc<Outbox>,
 }
 
 impl UserGroupRepoImpl {
+    /// `outbox` takes the audit events, see
+    /// [`crate::infra::user_group::outbox`].
     #[must_use]
-    pub fn new(db: Arc<AmDbProvider>) -> Self {
-        Self { db }
+    pub fn new(db: Arc<AmDbProvider>, outbox: Arc<Outbox>) -> Self {
+        Self { db, outbox }
     }
 }
 
@@ -61,11 +78,24 @@ impl UserGroupRepo for UserGroupRepoImpl {
         &self,
         scope: &AccessScope,
         new: &NewUserGroup,
-    ) -> Result<UserGroupModel, DomainError> {
+        record: &ChangeRecord,
+    ) -> Result<Written<UserGroupModel>, DomainError> {
         with_tenant_write(&self.db, new.tenant_id, || {
             let scope = scope.clone();
             let new = new.clone();
-            Box::new(move |tx: &DbTx<'_>| Box::pin(create_tx(tx, scope, new)))
+            let record = record.clone();
+            let outbox = Arc::clone(&self.outbox);
+            Box::new(move |tx: &DbTx<'_>| {
+                Box::pin(async move {
+                    if let Some(answer) = find_answer(tx, &record).await? {
+                        return Ok(Written::Replayed(answer));
+                    }
+                    let group = create_tx(tx, scope, new).await?;
+                    outbox::enqueue(&outbox, tx, &record.event).await?;
+                    store_answer(tx, &record, &group, StoredAnswer::created).await?;
+                    Ok(Written::Fresh(group))
+                })
+            })
         })
         .await
     }
@@ -120,22 +150,36 @@ impl UserGroupRepo for UserGroupRepoImpl {
         group_id: Uuid,
         expected_version: i64,
         patch: &UserGroupPatch,
-    ) -> Result<UserGroupModel, DomainError> {
+        record: &ChangeRecord,
+    ) -> Result<Written<UserGroupModel>, DomainError> {
         with_tenant_write(&self.db, tenant_id, || {
             let scope = scope.clone();
             let patch = patch.clone();
+            let record = record.clone();
+            let outbox = Arc::clone(&self.outbox);
             Box::new(move |tx: &DbTx<'_>| {
-                Box::pin(update_tx(
-                    tx,
-                    scope,
-                    tenant_id,
-                    group_id,
-                    expected_version,
-                    patch,
-                ))
+                Box::pin(async move {
+                    // Before the version check: a repeated request carries the
+                    // version from before its own change.
+                    if let Some(answer) = find_answer(tx, &record).await? {
+                        return Ok(Written::Replayed(answer));
+                    }
+                    let group =
+                        update_tx(tx, scope, tenant_id, group_id, expected_version, patch).await?;
+                    // A patch that changes nothing keeps the version.
+                    if group.version != expected_version {
+                        outbox::enqueue(&outbox, tx, &record.event).await?;
+                    }
+                    store_answer(tx, &record, &group, StoredAnswer::changed).await?;
+                    Ok(Written::Fresh(group))
+                })
             })
         })
         .await
+    }
+
+    async fn delete_expired_operations(&self) -> Result<u64, DomainError> {
+        super::retention::delete_expired_operations(&self.db, OffsetDateTime::now_utc()).await
     }
 }
 
@@ -390,6 +434,169 @@ async fn update_tx(
         .into());
     }
     visible_group(tx, &scope, tenant_id, group_id).await
+}
+
+/// `user_group_operations.state` of an operation that has its final answer.
+const COMPLETED: i16 = 1;
+
+/// What is stored under the key of a request.
+#[derive(Debug, PartialEq)]
+enum StoredRequest {
+    /// Nothing, or an answer that has expired: the request counts as new.
+    Absent,
+    /// The answer that the caller got for this request before.
+    Answered(StoredAnswer),
+    /// The first request has not come to its answer yet.
+    Unfinished,
+}
+
+/// The answer to give again, if the request of `record` is a repeated one.
+/// `None` lets the write go on, and [`store_answer`] finds the key free.
+///
+/// # Errors
+///
+/// * The errors of [`read_request`].
+/// * [`DomainError::Aborted`] when the first request is not finished. The
+///   caller can repeat the request later.
+async fn find_answer(
+    tx: &DbTx<'_>,
+    record: &ChangeRecord,
+) -> Result<Option<StoredAnswer>, TxError> {
+    let Some(request) = &record.replay else {
+        return Ok(None);
+    };
+    let tenant_id = record.event.tenant_id;
+    match read_request(tx, tenant_id, request).await? {
+        StoredRequest::Answered(answer) => Ok(Some(answer)),
+        StoredRequest::Unfinished => Err(DomainError::Aborted {
+            reason: reason::aborted::SERIALIZATION_CONFLICT.to_owned(),
+            detail: "the first request with this Idempotency-Key is not finished yet".to_owned(),
+        }
+        .into()),
+        StoredRequest::Absent => {
+            delete_expired_answer(tx, tenant_id, request).await?;
+            Ok(None)
+        }
+    }
+}
+
+/// Look up what is stored for `request`. It only reads, so a read transaction
+/// can call it too: an expired answer counts as absent and stays where it is.
+///
+/// # Errors
+///
+/// [`DomainError::UserGroupConflict`] when the caller has used the key for a
+/// request with another payload.
+async fn read_request(
+    runner: &impl DBRunner,
+    tenant_id: Uuid,
+    request: &RequestIdentity,
+) -> Result<StoredRequest, TxError> {
+    let stored = user_group_operations::Entity::find()
+        .secure()
+        .scope_with(&AccessScope::for_tenant(tenant_id))
+        .filter(request_key(tenant_id, request))
+        .one(runner)
+        .await
+        .map_err(map_scope_to_tx)?;
+    let now = OffsetDateTime::now_utc();
+    let Some(stored) = stored.filter(|row| row.expires_at.is_none_or(|expiry| expiry > now)) else {
+        return Ok(StoredRequest::Absent);
+    };
+    if stored.payload_hash.as_deref() != Some(request.payload_hash.as_slice()) {
+        return Err(DomainError::UserGroupConflict {
+            reason: reason::aborted::IDEMPOTENCY_KEY_REUSED,
+            detail: "the Idempotency-Key belongs to a request with another body or another \
+                     expected version"
+                .to_owned(),
+        }
+        .into());
+    }
+    if stored.state != COMPLETED {
+        return Ok(StoredRequest::Unfinished);
+    }
+    let answer = stored.response.unwrap_or_default();
+    let answer = serde_json::from_value(answer).map_err(|err| {
+        DomainError::internal(format!(
+            "user_group_operations.response of {} cannot be read: {err}",
+            stored.operation_id
+        ))
+    })?;
+    Ok(StoredRequest::Answered(answer))
+}
+
+/// Delete the answer to `request` if it has expired. Its row holds the key, so
+/// a new answer could not be stored beside it.
+async fn delete_expired_answer(
+    tx: &DbTx<'_>,
+    tenant_id: Uuid,
+    request: &RequestIdentity,
+) -> Result<(), TxError> {
+    let expired = user_group_operations::Column::ExpiresAt.lte(OffsetDateTime::now_utc());
+    user_group_operations::Entity::delete_many()
+        .filter(request_key(tenant_id, request).add(expired))
+        .secure()
+        .scope_with(&AccessScope::for_tenant(tenant_id))
+        .exec(tx)
+        .await
+        .map_err(map_scope_to_tx)?;
+    Ok(())
+}
+
+/// The columns of `ux_user_group_operations_replay`.
+fn request_key(tenant_id: Uuid, request: &RequestIdentity) -> Condition {
+    let RequestIdentity { caller, .. } = request;
+    Condition::all()
+        .add(user_group_operations::Column::TenantId.eq(tenant_id))
+        .add(user_group_operations::Column::ActorId.eq(caller.subject_id))
+        .add(user_group_operations::Column::ActorTenantId.eq(caller.subject_tenant_id))
+        .add(user_group_operations::Column::Method.eq(request.method))
+        .add(user_group_operations::Column::TargetPath.eq(&request.target_path))
+        .add(user_group_operations::Column::ReplayKey.eq(&request.key))
+}
+
+/// Store the answer to a request with a key. `answer` makes it from the group.
+async fn store_answer(
+    tx: &DbTx<'_>,
+    record: &ChangeRecord,
+    group: &UserGroupModel,
+    answer: fn(&UserGroup) -> Result<StoredAnswer, DomainError>,
+) -> Result<(), TxError> {
+    let Some(request) = &record.replay else {
+        return Ok(());
+    };
+    let answer = answer(&group.clone().into())?;
+    let answer = serde_json::to_value(answer)
+        .map_err(|err| DomainError::internal(format!("an answer cannot be written: {err}")))?;
+    let RequestIdentity { caller, .. } = request;
+    let now = OffsetDateTime::now_utc();
+    let row = user_group_operations::ActiveModel {
+        operation_id: ActiveValue::Set(Uuid::new_v4()),
+        tenant_id: ActiveValue::Set(group.tenant_id),
+        group_id: ActiveValue::Set(Some(group.id)),
+        target_path: ActiveValue::Set(request.target_path.clone()),
+        actor_id: ActiveValue::Set(caller.subject_id),
+        actor_type: ActiveValue::Set(caller.subject_type.clone()),
+        actor_tenant_id: ActiveValue::Set(caller.subject_tenant_id),
+        method: ActiveValue::Set(request.method.to_owned()),
+        replay_key: ActiveValue::Set(Some(request.key.clone())),
+        payload_hash: ActiveValue::Set(Some(request.payload_hash.to_vec())),
+        state: ActiveValue::Set(COMPLETED),
+        outcome: ActiveValue::Set(None),
+        response: ActiveValue::Set(Some(answer)),
+        monitor_id: ActiveValue::Set(None),
+        created_at: ActiveValue::Set(now),
+        updated_at: ActiveValue::Set(now),
+        expires_at: ActiveValue::Set(Some(now + ANSWER_LIFETIME)),
+    };
+    user_group_operations::Entity::insert(row)
+        .secure()
+        .scope_unchecked(&AccessScope::for_tenant(group.tenant_id))
+        .map_err(map_scope_to_tx)?
+        .exec(tx)
+        .await
+        .map_err(map_scope_to_tx)?;
+    Ok(())
 }
 
 /// Refuse a name key that another group of the tenant holds, in any state and

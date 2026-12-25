@@ -44,6 +44,10 @@ pub mod aborted {
     /// regard to case. The caller may not be allowed to see that group, so
     /// the error says nothing about it.
     pub const GROUP_NAME_TAKEN: &str = "GROUP_NAME_TAKEN";
+
+    /// The caller has used this idempotency key for a request with another
+    /// body or another expected version. Send the new request with a new key.
+    pub const IDEMPOTENCY_KEY_REUSED: &str = "IDEMPOTENCY_KEY_REUSED";
 }
 
 /// Wire `reason` values for [`CanonicalError::PermissionDenied`]

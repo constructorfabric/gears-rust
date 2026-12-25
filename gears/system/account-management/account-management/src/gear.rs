@@ -7,12 +7,13 @@
 //!   TR-plugin instance, admitted with the rest of the process's manifests.
 //! - `init`: validates config and the local root binding,
 //!   constructs every service over both registry APIs (wired before the
-//!   application group, local or remote) and binds the enabled TR plugin to its
-//!   admitted instance; idempotent.
+//!   application group, local or remote), binds the enabled TR plugin to its
+//!   admitted instance and starts the outbox of user groups; idempotent.
 //! - `serve`: runs the bootstrap saga (with its `idp_wait_timeout` and `strict`
 //!   policy), then retention/reaper/integrity/conversion ticks under one shared
 //!   cancel-token, and reports ready. A panic in any tick cancels the rest so the
-//!   runtime sees an abort, not a clean shutdown.
+//!   runtime sees an abort, not a clean shutdown. However it ends, it stops the
+//!   outbox last.
 //!
 //! Hard dep on tenant-resolver: the in-crate `tr_plugin` publishes the TR
 //! contract from AM's local DB to avoid a cross-gear read fan-out. Trade-off:
@@ -34,6 +35,7 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::DatabaseCapability;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{Gear, GearCtx, RestApiCapability};
+use toolkit_db::outbox::OutboxHandle;
 use tracing::info;
 
 use crate::api::rest::routes as rest_routes;
@@ -143,6 +145,9 @@ pub struct AccountManagementGear {
     /// `/tenants/{id}/user-groups`. Wired during [`Gear::init`]; remains
     /// unset until init runs.
     user_group_service: OnceLock<Arc<UserGroupService>>,
+    /// The running outbox of user groups. [`Gear::init`] starts it and `serve`
+    /// takes it to stop it.
+    user_group_outbox: Mutex<Option<OutboxHandle>>,
     /// Tenant-metadata domain service handle, published alongside
     /// [`Self::service`] so SDK consumers and the REST surface for
     /// `/tenants/{id}/metadata` can drive the list / get / put /
@@ -174,6 +179,7 @@ impl Default for AccountManagementGear {
             user_service: OnceLock::new(),
             service_account_service: OnceLock::new(),
             user_group_service: OnceLock::new(),
+            user_group_outbox: Mutex::new(None),
             metadata_service: OnceLock::new(),
             pending_hard_delete_hooks: Mutex::new(Vec::new()),
             bootstrap_params: Mutex::new(None),
@@ -208,13 +214,29 @@ impl AccountManagementGear {
         }
     }
 
-    /// Lifecycle entry. Spawns retention/reaper/integrity/conversion ticks
-    /// under a shared child token of `cancel`; a panic in one task cancels
-    /// the rest so the runtime sees the abort instead of a clean shutdown.
+    /// Lifecycle entry. Runs [`Self::run_background_tasks`] and then stops the
+    /// outbox of user groups, also when a task or the bootstrap failed. The
+    /// workers of the outbox do not listen to `cancel`.
     #[allow(
         clippy::redundant_pub_crate,
         reason = "gear-private serve entry-point invoked by the toolkit runtime"
     )]
+    pub(crate) async fn serve(
+        self: Arc<Self>,
+        cancel: CancellationToken,
+        ready: ReadySignal,
+    ) -> anyhow::Result<()> {
+        let result = self.run_background_tasks(cancel, ready).await;
+        let outbox = self.user_group_outbox.lock().take();
+        if let Some(outbox) = outbox {
+            outbox.stop().await;
+        }
+        result
+    }
+
+    /// Spawns retention/reaper/integrity/conversion ticks
+    /// under a shared child token of `cancel`; a panic in one task cancels
+    /// the rest so the runtime sees the abort instead of a clean shutdown.
     #[allow(
         clippy::cognitive_complexity,
         reason = "four symmetric tick-task spawns (retention, reaper, integrity, conversion) + a 4-arm select! that joins the survivors per-arm; collapsing the arms would obscure the panic-cascade contract documented above each arm"
@@ -223,8 +245,8 @@ impl AccountManagementGear {
         clippy::too_many_lines,
         reason = "linear orchestration: bootstrap saga + four parallel tick-task spawns (retention, reaper, integrity, conversion) each with their own logging + a single select! that joins the survivors; splitting fragments the panic-cascade contract documented above each spawn"
     )]
-    pub(crate) async fn serve(
-        self: Arc<Self>,
+    async fn run_background_tasks(
+        &self,
         cancel: CancellationToken,
         ready: ReadySignal,
     ) -> anyhow::Result<()> {
@@ -271,6 +293,11 @@ impl AccountManagementGear {
         let integrity_cancel = tasks_cancel.clone();
         let conversion_cancel = tasks_cancel.clone();
         let retention_svc = svc.clone();
+        let retention_groups = self.user_group_service.get().cloned().ok_or_else(|| {
+            anyhow::anyhow!(
+                "account-management: serve invoked before user-group service was published"
+            )
+        })?;
         let reaper_svc = svc.clone();
         // The integrity coordinator owns the AM-local lease for the
         // whole check + maybe-repair cycle. TTL and renewal period
@@ -312,6 +339,7 @@ impl AccountManagementGear {
                                 "hard_delete_batch tick"
                             );
                         }
+                        delete_expired_user_group_answers(&retention_groups).await;
                     }
                 }
             }
@@ -541,6 +569,25 @@ impl AccountManagementGear {
             "account-management background ticks cancelled"
         );
         serve_result
+    }
+}
+
+/// Delete one batch of the stored answers of user-group requests that have
+/// expired. An expired answer no longer counts, so a failure can wait for the
+/// next tick.
+async fn delete_expired_user_group_answers(groups: &UserGroupService) {
+    match groups.delete_expired_operations().await {
+        Ok(0) => {}
+        Ok(deleted) => info!(
+            target: "am.lifecycle",
+            deleted,
+            "expired user group answers deleted"
+        ),
+        Err(err) => tracing::warn!(
+            target: "am.lifecycle",
+            error = %err,
+            "expired user group answers could not be deleted; the next tick tries again"
+        ),
     }
 }
 
@@ -1072,9 +1119,17 @@ impl Gear for AccountManagementGear {
             service_account_enforcer,
         ));
 
+        // Audit events of user groups leave the database through this
+        // pipeline. If `init` fails below, dropping the handle stops it.
+        let user_group_outbox = crate::infra::user_group::outbox::start(db.db())
+            .await
+            .map_err(|e| anyhow::anyhow!("user group outbox failed to start: {e}"))?;
         let user_group_service = Arc::new(UserGroupService::new(
             Arc::clone(&repo) as Arc<dyn TenantRepo>,
-            Arc::new(UserGroupRepoImpl::new(Arc::clone(&db))),
+            Arc::new(UserGroupRepoImpl::new(
+                Arc::clone(&db),
+                Arc::clone(user_group_outbox.outbox()),
+            )),
             user_group_enforcer,
             listing_max_top,
         ));
@@ -1168,6 +1223,7 @@ impl Gear for AccountManagementGear {
                     Self::MODULE_NAME
                 )
             })?;
+        *self.user_group_outbox.lock() = Some(user_group_outbox);
         // Publish the concrete `TenantRepoImpl` so `serve()` can
         // construct the `IntegrityCoordinator` (which needs
         // `repo.provider()` to materialize a `LeaseManager`). The

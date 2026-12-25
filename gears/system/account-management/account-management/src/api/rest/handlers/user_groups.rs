@@ -3,17 +3,20 @@
 //! uses too. The handlers translate the headers and the body.
 //!
 //! The version of a group travels in headers: `ETag: "3"` on an answer and
-//! `If-Match: "3"` on a change.
+//! `If-Match: "3"` on a change. A create and a rename also take an
+//! `Idempotency-Key`. The answer to a repeated request is the stored one with
+//! `Idempotency-Replayed: true`.
 
 use std::sync::Arc;
 
 use axum::Extension;
 use axum::extract::Path;
-use axum::http::{HeaderMap, Uri, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::response::Response;
 use tracing::field::Empty;
 use uuid::Uuid;
 
-use account_management_sdk::UserGroup;
+use account_management_sdk::{UserGroup, UserGroupWriteOptions, field};
 use toolkit::api::canonical_prelude::*;
 use toolkit_canonical_errors::InvalidArgument;
 use toolkit_odata::Page;
@@ -21,33 +24,49 @@ use toolkit_security::SecurityContext;
 
 use crate::api::rest::dto::{UserGroupCreateRequestDto, UserGroupDto, UserGroupUpdateRequestDto};
 use crate::domain::error::DomainError;
+use crate::domain::user_group::audit::{self, GroupAuditEvent};
+use crate::domain::user_group::replay::{StoredAnswer, Written, group_etag, group_path};
 use crate::domain::user_group::service::UserGroupService;
+
+const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
+const IDEMPOTENCY_REPLAYED: HeaderName = HeaderName::from_static("idempotency-replayed");
 
 /// `POST /account-management/v1/tenants/{tenant_id}/user-groups`
 ///
 /// # Errors
 ///
-/// Canonical `Problem`: `invalid_argument` (400 -- bad name or body, inactive
-/// tenant), `permission_denied` (403), `not_found` (404 -- the tenant),
-/// `aborted` (409 -- `GROUP_NAME_TAKEN`, or contention),
-/// `service_unavailable` (503).
+/// Canonical `Problem`: `invalid_argument` (400 -- bad name, body or
+/// `Idempotency-Key`, inactive tenant), `permission_denied` (403),
+/// `not_found` (404 -- the tenant), `aborted` (409 -- `GROUP_NAME_TAKEN`,
+/// `IDEMPOTENCY_KEY_REUSED`, or contention), `service_unavailable` (503).
 #[tracing::instrument(
-    skip(svc, ctx, uri, body),
+    skip(svc, ctx, headers, body),
     fields(tenant_id = %tenant_id, request_id = Empty)
 )]
 pub async fn create_user_group(
-    uri: Uri,
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<UserGroupService>>,
     Path(tenant_id): Path<Uuid>,
+    headers: HeaderMap,
     body: Result<extract::Json<UserGroupCreateRequestDto>, CanonicalError>,
-) -> ApiResult<impl IntoResponse> {
-    let group = svc.create(&ctx, tenant_id, read_body(body)?.into()).await?;
-    let id = group.id.to_string();
-    Ok((
-        etag(&group),
-        created_json(UserGroupDto::from(group), &uri, &id),
-    ))
+) -> ApiResult<Response> {
+    let input = read_body(body).inspect_err(|_| {
+        GroupAuditEvent::new(&ctx, audit::CREATE, tenant_id, None)
+            .denied(field::VALIDATION)
+            .log();
+    })?;
+    match svc
+        .create(&ctx, tenant_id, input.into(), write_options(&headers))
+        .await?
+    {
+        Written::Fresh(group) => {
+            let location = [(header::LOCATION, group_path(group.tenant_id, group.id))];
+            let etag = etag(&group);
+            let body = Json(UserGroupDto::from(group));
+            Ok((StatusCode::CREATED, location, etag, body).into_response())
+        }
+        Written::Replayed(answer) => replayed(answer),
+    }
 }
 
 /// `GET /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}`
@@ -97,10 +116,11 @@ pub async fn list_user_groups(
 /// # Errors
 ///
 /// Canonical `Problem`: `failed_precondition` (428 -- no usable `If-Match`,
-/// 412 -- a stale one), `invalid_argument` (400 -- bad name or body, nothing
-/// to change, inactive tenant), `permission_denied` (403), `not_found` (404),
-/// `aborted` (409 -- `GROUP_NAME_TAKEN`, `GROUP_DELETING`, or contention),
-/// `service_unavailable` (503).
+/// 412 -- a stale one), `invalid_argument` (400 -- bad name, body or
+/// `Idempotency-Key`, nothing to change, inactive tenant),
+/// `permission_denied` (403), `not_found` (404), `aborted` (409 --
+/// `GROUP_NAME_TAKEN`, `GROUP_DELETING`, `IDEMPOTENCY_KEY_REUSED`, or
+/// contention), `service_unavailable` (503).
 #[tracing::instrument(
     skip(svc, ctx, headers, body),
     fields(tenant_id = %tenant_id, group_id = %group_id, request_id = Empty)
@@ -111,23 +131,74 @@ pub async fn update_user_group(
     Path((tenant_id, group_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
     body: Result<extract::Json<UserGroupUpdateRequestDto>, CanonicalError>,
-) -> ApiResult<impl IntoResponse> {
-    let expected_version = expected_version(&headers)?;
-    let group = svc
+) -> ApiResult<Response> {
+    let event = || GroupAuditEvent::new(&ctx, audit::UPDATE, tenant_id, Some(group_id));
+    let expected_version =
+        expected_version(&headers).inspect_err(|err| event().refused(err).log())?;
+    let input = read_body(body).inspect_err(|_| event().denied(field::VALIDATION).log())?;
+    let options = write_options(&headers);
+    match svc
         .update(
             &ctx,
             tenant_id,
             group_id,
             expected_version,
-            read_body(body)?.into(),
+            input.into(),
+            options,
         )
-        .await?;
-    Ok((etag(&group), Json(UserGroupDto::from(group))))
+        .await?
+    {
+        Written::Fresh(group) => {
+            Ok((etag(&group), Json(UserGroupDto::from(group))).into_response())
+        }
+        Written::Replayed(answer) => replayed(answer),
+    }
+}
+
+/// The options in the headers.
+///
+/// Several `Idempotency-Key` lines are joined as HTTP defines it, and a byte
+/// that is not text becomes U+FFFD. Both results have a character that no key
+/// may have, so the service refuses them like any other bad key.
+fn write_options(headers: &HeaderMap) -> UserGroupWriteOptions {
+    let lines: Vec<_> = headers
+        .get_all(IDEMPOTENCY_KEY)
+        .iter()
+        .map(|line| String::from_utf8_lossy(line.as_bytes()))
+        .collect();
+    let options = UserGroupWriteOptions::default();
+    if lines.is_empty() {
+        return options;
+    }
+    options.with_idempotency_key(lines.join(", "))
+}
+
+/// The answer that the first of the repeated requests got.
+fn replayed(answer: StoredAnswer) -> ApiResult<Response> {
+    let mut response = answer
+        .body
+        .map_or_else(|| ().into_response(), |body| Json(body).into_response());
+    *response.status_mut() = StatusCode::from_u16(answer.status).map_err(bad_answer)?;
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::ETAG, answer.etag),
+        (header::LOCATION, answer.location),
+    ] {
+        if let Some(value) = value {
+            headers.insert(name, HeaderValue::try_from(value).map_err(bad_answer)?);
+        }
+    }
+    headers.insert(IDEMPOTENCY_REPLAYED, HeaderValue::from_static("true"));
+    Ok(response)
+}
+
+fn bad_answer(err: impl std::fmt::Display) -> DomainError {
+    DomainError::internal(format!("a stored answer cannot be sent: {err}"))
 }
 
 /// The strong tag of the version.
 fn etag(group: &UserGroup) -> [(header::HeaderName, String); 1] {
-    [(header::ETAG, format!("\"{}\"", group.version))]
+    [(header::ETAG, group_etag(group.version))]
 }
 
 /// The version in `If-Match`. Only one strong tag as [`etag`] writes it can

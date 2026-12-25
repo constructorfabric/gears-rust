@@ -3,6 +3,8 @@
 //! Contract: `docs/user-groups/features/feature-group-management.md`.
 //!
 //! * [`model`] holds the value types and the name rules.
+//! * [`replay`] holds the identity of a keyed request and its stored answer.
+//! * [`audit`] holds the event that records a change or a refusal.
 //! * [`repo`] is the storage port.
 //! * [`service`] authorizes the caller, resolves the tenant and calls the
 //!   port. REST and the SDK client both go through it.
@@ -10,7 +12,9 @@
 //! [`crate::domain::user_groups`] (plural) is a different feature: the
 //! cleanup of the groups that the Resource Group gear stores.
 
+pub mod audit;
 pub mod model;
+pub mod replay;
 pub mod repo;
 pub mod service;
 

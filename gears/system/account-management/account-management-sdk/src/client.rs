@@ -64,7 +64,9 @@ use crate::idp_service_account::{IdpServiceAccountCredentials, IdpServiceAccount
 use crate::idp_user::{IdpNewUser, IdpUser, IdpUserPatch, ListUsersQuery};
 use crate::metadata::{MetadataEntry, UpsertMetadataRequest};
 use crate::tenant::{CreateTenantRequest, Tenant, UpdateTenantRequest};
-use crate::user_group::{self, CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup};
+use crate::user_group::{
+    self, CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupWriteOptions,
+};
 
 /// Public inter-gear client trait for the Account Management gear.
 ///
@@ -471,17 +473,23 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// Create a user group in `tenant_id`. AM issues the id. The new group is
     /// active and has version 1.
     ///
+    /// With an [`idempotency_key`](UserGroupWriteOptions::idempotency_key), a
+    /// repeated request returns the group as it was created, also after a
+    /// rename.
+    ///
     /// # Errors
     ///
     /// * `PermissionDenied` (HTTP 403) -- the caller may not create user
     ///   groups.
     /// * `NotFound` (HTTP 404) -- the tenant does not exist or is outside the
     ///   caller's scope.
-    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, or the name
-    ///   breaks the rules of [`CreateUserGroupRequest::name`].
+    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, the name
+    ///   breaks the rules of [`CreateUserGroupRequest::name`], or the
+    ///   idempotency key is not valid.
     /// * `Aborted` (HTTP 409) -- another group of the tenant has the name in
-    ///   any letter case (`GROUP_NAME_TAKEN`), or database contention outlasted
-    ///   the retries (`SERIALIZATION_CONFLICT`).
+    ///   any letter case (`GROUP_NAME_TAKEN`), the idempotency key belongs to
+    ///   another request (`IDEMPOTENCY_KEY_REUSED`), or database contention
+    ///   outlasted the retries (`SERIALIZATION_CONFLICT`).
     /// * `ServiceUnavailable` (HTTP 503) -- the policy service or the database
     ///   is not available.
     async fn create_user_group(
@@ -489,8 +497,9 @@ pub trait AccountManagementClient: Send + Sync + 'static {
         ctx: &SecurityContext,
         tenant_id: Uuid,
         input: CreateUserGroupRequest,
+        options: UserGroupWriteOptions,
     ) -> Result<UserGroup, CanonicalError> {
-        let _ = (ctx, tenant_id, input);
+        let _ = (ctx, tenant_id, input, options);
         Err(user_group::not_implemented())
     }
 
@@ -543,12 +552,16 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// the caller last read it. A request that changes nothing returns the
     /// current group and keeps its version.
     ///
+    /// With an [`idempotency_key`](UserGroupWriteOptions::idempotency_key), a
+    /// repeated request returns the first answer although `expected_version`
+    /// is stale by then.
+    ///
     /// # Errors
     ///
     /// * `PermissionDenied` / `NotFound` / `ServiceUnavailable` -- as on
     ///   [`Self::get_user_group`].
     /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, `input`
-    ///   sets no field, or the name breaks the rules.
+    ///   sets no field, or the name or the idempotency key breaks the rules.
     /// * `FailedPrecondition` (HTTP 412) -- the group has another version.
     /// * `Aborted` (HTTP 409) -- as on [`Self::create_user_group`], or the
     ///   group is being deleted (`GROUP_DELETING`).
@@ -559,8 +572,9 @@ pub trait AccountManagementClient: Send + Sync + 'static {
         group_id: Uuid,
         expected_version: i64,
         input: UpdateUserGroupRequest,
+        options: UserGroupWriteOptions,
     ) -> Result<UserGroup, CanonicalError> {
-        let _ = (ctx, tenant_id, group_id, expected_version, input);
+        let _ = (ctx, tenant_id, group_id, expected_version, input, options);
         Err(user_group::not_implemented())
     }
 

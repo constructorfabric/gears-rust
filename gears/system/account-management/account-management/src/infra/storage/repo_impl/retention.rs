@@ -6,14 +6,18 @@
 //! `tenants.claimed_by` / `claimed_at` columns back both pipelines —
 //! `clear_retention_claim` (despite the name) is the shared release
 //! primitive.
+//!
+//! `delete_expired_operations` removes the stored answers of user-group
+//! requests once they have expired. It needs no claim: a row that a second
+//! replica deletes too is simply gone.
 
 use std::time::Duration;
 
-use sea_orm::sea_query::Expr;
+use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, Order, QueryFilter};
 use time::OffsetDateTime;
 use toolkit_db::secure::{
-    SecureEntityExt, SecureUpdateExt, TxAccessMode, TxConfig, TxIsolationLevel,
+    SecureDeleteExt, SecureEntityExt, SecureUpdateExt, TxAccessMode, TxConfig, TxIsolationLevel,
 };
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -21,10 +25,13 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::tenant::retention::{TenantProvisioningRow, TenantRetentionRow};
-use crate::infra::storage::entity::tenants;
+use crate::infra::storage::entity::{tenants, user_group_operations};
 
-use super::TenantRepoImpl;
 use super::helpers::{RETENTION_CLAIM_TTL, map_scope_err};
+use super::{AmDbProvider, TenantRepoImpl};
+
+/// The rows that one call of [`delete_expired_operations`] deletes at most.
+const OPERATIONS_BATCH: u64 = 256;
 
 /// Apply the leaf-first ORDER BY chain used by `scan_retention_due`:
 /// `(depth DESC, deleted_at ASC, id ASC)`.
@@ -399,6 +406,32 @@ pub(super) async fn clear_retention_claim(
         .await
         .map_err(map_scope_err)?;
     Ok(())
+}
+
+/// Delete up to [`OPERATIONS_BATCH`] rows of `user_group_operations` that
+/// expired at `now` or before. An unfinished operation has no expiry, so it
+/// is never among them.
+pub(super) async fn delete_expired_operations(
+    db: &AmDbProvider,
+    now: OffsetDateTime,
+) -> Result<u64, DomainError> {
+    let expired = Query::select()
+        .column(user_group_operations::Column::OperationId)
+        .from(user_group_operations::Entity)
+        .and_where(user_group_operations::Column::ExpiresAt.lte(now))
+        .order_by(user_group_operations::Column::ExpiresAt, Order::Asc)
+        .limit(OPERATIONS_BATCH)
+        .to_owned();
+    let conn = db.conn()?;
+    let deleted = user_group_operations::Entity::delete_many()
+        .filter(user_group_operations::Column::OperationId.in_subquery(expired))
+        .secure()
+        // Rows of every tenant: this is a background task of AM itself.
+        .scope_with(&AccessScope::allow_all())
+        .exec(&conn)
+        .await
+        .map_err(map_scope_err)?;
+    Ok(deleted.rows_affected)
 }
 
 pub(super) async fn scan_stuck_provisioning(

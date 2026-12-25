@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use account_management_sdk::{
     CreateUserGroupRequest, TENANT_RESOURCE_TYPE, USER_GROUP_RESOURCE_TYPE, UpdateUserGroupRequest,
+    UserGroup, UserGroupWriteOptions,
 };
 use async_trait::async_trait;
 use authz_resolver_sdk::constraints::{
@@ -27,6 +28,8 @@ use super::{UserGroupService, pep, tenant_scope};
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::domain::tenant::test_support::FakeTenantRepo;
+use crate::domain::user_group::replay::Written;
+use crate::domain::user_group::repo::ChangeRecord;
 use crate::domain::user_group::test_support::{FakeUserGroupRepo, RepoCall};
 
 const TENANT: Uuid = Uuid::from_u128(0xA);
@@ -92,7 +95,7 @@ fn group_is(group_id: Uuid) -> Predicate {
 /// active, and the policy lets the caller see both.
 #[domain_model]
 struct Fixture {
-    service: UserGroupService,
+    service: Arc<UserGroupService>,
     policy: Arc<Policy>,
     tenants: Arc<FakeTenantRepo>,
     groups: Arc<FakeUserGroupRepo>,
@@ -121,6 +124,7 @@ fn fixture_with(actions: &[&'static str], listing_max_top: u32) -> Fixture {
         enforcer,
         listing_max_top,
     );
+    let service = Arc::new(service);
     Fixture {
         service,
         policy,
@@ -160,6 +164,21 @@ fn rename(name: &str) -> UpdateUserGroupRequest {
     UpdateUserGroupRequest::new().with_name(name)
 }
 
+fn no_key() -> UserGroupWriteOptions {
+    UserGroupWriteOptions::default()
+}
+
+fn with_key(key: &str) -> UserGroupWriteOptions {
+    UserGroupWriteOptions::default().with_idempotency_key(key)
+}
+
+fn fresh(written: Written<UserGroup>) -> UserGroup {
+    match written {
+        Written::Fresh(group) => group,
+        Written::Replayed(answer) => panic!("the fake never replays: {answer:?}"),
+    }
+}
+
 impl Fixture {
     fn restrict(&self, constraints: Vec<Constraint>) {
         *self.policy.constraints.lock().unwrap() = constraints;
@@ -171,7 +190,12 @@ impl Fixture {
         match action {
             "create" => self
                 .service
-                .create(&ctx, tenant_id, CreateUserGroupRequest::new("New"))
+                .create(
+                    &ctx,
+                    tenant_id,
+                    CreateUserGroupRequest::new("New"),
+                    no_key(),
+                )
                 .await
                 .map(drop),
             "read" => self.service.get(&ctx, tenant_id, group_id).await.map(drop),
@@ -182,7 +206,7 @@ impl Fixture {
                 .map(drop),
             "update" => self
                 .service
-                .update(&ctx, tenant_id, group_id, 1, rename("Renamed"))
+                .update(&ctx, tenant_id, group_id, 1, rename("Renamed"), no_key())
                 .await
                 .map(drop),
             other => panic!("no operation needs {other}"),
@@ -311,21 +335,28 @@ async fn a_name_is_normalized_before_the_repository_sees_it() {
 
     let created = f
         .service
-        .create(&ctx(), TENANT, CreateUserGroupRequest::new("  Admins\t"))
+        .create(
+            &ctx(),
+            TENANT,
+            CreateUserGroupRequest::new("  Admins\t"),
+            no_key(),
+        )
         .await
+        .map(fresh)
         .expect("create");
     let renamed = f
         .service
-        .update(&ctx(), TENANT, created.id, 1, rename(" Owners "))
+        .update(&ctx(), TENANT, created.id, 1, rename(" Owners "), no_key())
         .await
+        .map(fresh)
         .expect("update");
 
     assert_eq!((created.name.as_str(), created.version), ("Admins", 1));
     assert_eq!((renamed.name.as_str(), renamed.version), ("Owners", 2));
     let calls = f.groups.take_calls();
     let [
-        RepoCall::Create(new),
-        RepoCall::Update(group_id, expected_version, patch),
+        RepoCall::Create(new, _),
+        RepoCall::Update(group_id, expected_version, patch, _),
     ] = calls.as_slice()
     else {
         panic!("unexpected calls: {calls:?}");
@@ -343,15 +374,19 @@ async fn a_bad_name_and_an_empty_patch_never_reach_the_repository() {
     let mut refusals = Vec::new();
     for bad in ["  ", "a\u{0}b", &"n".repeat(256)] {
         let create = CreateUserGroupRequest::new(bad);
-        refusals.push(f.service.create(&ctx(), TENANT, create).await);
+        refusals.push(f.service.create(&ctx(), TENANT, create, no_key()).await);
         refusals.push(
             f.service
-                .update(&ctx(), TENANT, group, 1, rename(bad))
+                .update(&ctx(), TENANT, group, 1, rename(bad), no_key())
                 .await,
         );
     }
     let empty = UpdateUserGroupRequest::new();
-    refusals.push(f.service.update(&ctx(), TENANT, group, 1, empty).await);
+    refusals.push(
+        f.service
+            .update(&ctx(), TENANT, group, 1, empty, no_key())
+            .await,
+    );
 
     for refusal in refusals {
         let err = refusal.expect_err("invalid input");
@@ -376,7 +411,7 @@ async fn a_scope_limited_to_one_group_reaches_that_group_and_no_other() {
         .await
         .expect("list");
     f.service
-        .update(&ctx(), TENANT, granted, 1, rename("Renamed"))
+        .update(&ctx(), TENANT, granted, 1, rename("Renamed"), no_key())
         .await
         .expect("update");
 
@@ -384,10 +419,11 @@ async fn a_scope_limited_to_one_group_reaches_that_group_and_no_other() {
     let listed: Vec<_> = page.items.iter().map(|group| group.id).collect();
     assert_eq!(listed, [granted]);
     for refused in [
-        f.service.get(&ctx(), TENANT, hidden).await,
+        f.service.get(&ctx(), TENANT, hidden).await.map(drop),
         f.service
-            .update(&ctx(), TENANT, hidden, 1, rename("X"))
-            .await,
+            .update(&ctx(), TENANT, hidden, 1, rename("X"), no_key())
+            .await
+            .map(drop),
     ] {
         let err = refused.expect_err("the scope names another group");
         let DomainError::UserGroupNotFound { detail, resource } = &err else {
@@ -430,6 +466,27 @@ async fn a_group_filter_does_not_take_away_another_right_to_create() {
         .call("create", OTHER_TENANT, Uuid::nil())
         .await
         .expect_err("only one group of this tenant is granted");
+
+    assert!(matches!(err, DomainError::NotFound { .. }), "{err:?}");
+    assert!(f.groups.take_calls().is_empty());
+}
+
+/// The kind of the filter does not matter: any filter on the group names
+/// groups that exist.
+#[tokio::test]
+async fn a_list_of_groups_in_the_scope_does_not_allow_a_create() {
+    let f = fixture();
+    let granted = [f.groups.seed(TENANT, "One"), f.groups.seed(TENANT, "Two")];
+    let groups = InPredicate::new(pep_properties::RESOURCE_ID, granted);
+    f.restrict(vec![all_of(vec![
+        owner_in(&[TENANT]),
+        Predicate::In(groups),
+    ])]);
+
+    let err = f
+        .call("create", TENANT, Uuid::nil())
+        .await
+        .expect_err("the scope names two groups");
 
     assert!(matches!(err, DomainError::NotFound { .. }), "{err:?}");
     assert!(f.groups.take_calls().is_empty());
@@ -514,6 +571,197 @@ fn the_tenant_scope_fails_closed() {
         tenant_scope(&mixed),
         single(vec![ScopeFilter::eq(pep_properties::RESOURCE_ID, TENANT)])
     );
+}
+
+// ---- Replay and audit ---------------------------------------------------
+
+impl Fixture {
+    /// The record that the repository got with the only write.
+    fn recorded(&self) -> ChangeRecord {
+        match self.groups.take_calls().as_slice() {
+            [RepoCall::Create(_, record) | RepoCall::Update(_, _, _, record)] => record.clone(),
+            other => panic!("expected one write, got {other:?}"),
+        }
+    }
+
+    async fn created(&self, name: &str, options: UserGroupWriteOptions) -> ChangeRecord {
+        self.service
+            .create(&ctx(), TENANT, CreateUserGroupRequest::new(name), options)
+            .await
+            .expect("create");
+        self.recorded()
+    }
+
+    /// Rename a new group that has version 1, so `version` must be 1.
+    async fn renamed(&self, group: Uuid, name: &str) -> ChangeRecord {
+        self.service
+            .update(&ctx(), TENANT, group, 1, rename(name), with_key("k"))
+            .await
+            .expect("rename");
+        self.recorded()
+    }
+}
+
+#[tokio::test]
+async fn a_key_identifies_the_request_by_method_path_and_payload() {
+    let f = fixture();
+    let group = f.groups.seed(TENANT, "Admins");
+    let collection = format!("/account-management/v1/tenants/{TENANT}/user-groups");
+
+    let created = f.created("Night shift", with_key("k")).await.replay;
+    let repeated = f.created("Night shift", with_key("k")).await.replay;
+    let other_body = f.created("Day shift", with_key("k")).await.replay;
+    let renamed = f.renamed(group, "Night shift").await.replay;
+
+    let created = created.expect("an identity");
+    assert_eq!((created.method, created.key.as_str()), ("POST", "k"));
+    assert_eq!(created.target_path, collection);
+    assert_eq!(repeated.as_ref(), Some(&created));
+    assert_ne!(
+        other_body.expect("an identity").payload_hash,
+        created.payload_hash
+    );
+    let renamed = renamed.expect("an identity");
+    assert_eq!((renamed.method, renamed.key.as_str()), ("PATCH", "k"));
+    assert_eq!(renamed.target_path, format!("{collection}/{group}"));
+}
+
+#[tokio::test]
+async fn the_expected_version_is_a_part_of_the_payload() {
+    let f = fixture();
+    let group = f.groups.seed(TENANT, "Admins");
+    let mut hashes = Vec::new();
+    // Each rename adds one to the version.
+    for version in [1, 2] {
+        f.service
+            .update(
+                &ctx(),
+                TENANT,
+                group,
+                version,
+                rename("Owners"),
+                with_key("k"),
+            )
+            .await
+            .expect("rename");
+        hashes.push(f.recorded().replay.expect("an identity").payload_hash);
+    }
+    assert_ne!(hashes[0], hashes[1]);
+}
+
+#[tokio::test]
+async fn a_request_without_a_key_has_no_identity() {
+    let f = fixture();
+    assert_eq!(f.created("Night shift", no_key()).await.replay, None);
+}
+
+#[tokio::test]
+async fn a_bad_key_is_refused_after_the_policy_and_before_the_repository() {
+    let f = fixture();
+    let create = |f: &Fixture| {
+        let input = CreateUserGroupRequest::new("Night shift");
+        let service = Arc::clone(&f.service);
+        async move { service.create(&ctx(), TENANT, input, with_key("a b")).await }
+    };
+
+    let err = create(&f).await.expect_err("a space is not visible");
+    assert!(matches!(err, DomainError::Validation { .. }), "{err:?}");
+    assert!(f.groups.take_calls().is_empty());
+
+    let denied = create(&fixture_with(&[], 200))
+        .await
+        .expect_err("no permission");
+    assert!(
+        matches!(denied, DomainError::CrossTenantDenied { .. }),
+        "{denied:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_event_of_a_change_names_the_caller_the_tenant_and_the_group() {
+    let f = fixture();
+    let created = f
+        .service
+        .create(
+            &ctx(),
+            OTHER_TENANT,
+            CreateUserGroupRequest::new("Night shift"),
+            no_key(),
+        )
+        .await
+        .map(fresh)
+        .expect("create");
+    let create = f.recorded().event;
+    let group = f.groups.seed(TENANT, "Admins");
+    let rename = f.renamed(group, "Owners").await.event;
+
+    assert_eq!(create.operation, "user_group_create");
+    assert_eq!(create.tenant_id, OTHER_TENANT);
+    assert_eq!(create.group_id, Some(created.id));
+    assert_eq!(rename.operation, "user_group_update");
+    assert_eq!((rename.tenant_id, rename.group_id), (TENANT, Some(group)));
+    for event in [create, rename] {
+        let actor = event.actor.as_ref().expect("a caller");
+        assert_eq!(actor.subject_id, CALLER);
+        assert_eq!(actor.subject_tenant_id, TENANT);
+        assert_eq!((event.outcome, &event.reason), ("ok", &None));
+        assert!(!format!("{event:?}").contains("Night shift"));
+    }
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_refused_change_leaves_one_line_with_the_reason_and_without_the_name() {
+    let f = fixture();
+    let group = f.groups.seed(TENANT, "Admins");
+    // The outbox writes the line of a change after the commit, and a refused
+    // read changes nothing: neither may leave a line here.
+    f.created("Day shift", no_key()).await;
+    f.call("read", TENANT, Uuid::nil())
+        .await
+        .expect_err("no such group");
+
+    f.service
+        .update(&ctx(), TENANT, group, 7, rename("Night shift"), no_key())
+        .await
+        .expect_err("a stale version");
+
+    logs_assert(|lines| {
+        let events: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("am.events"))
+            .collect();
+        let [line] = events.as_slice() else {
+            return Err(format!("expected one line, got {events:?}"));
+        };
+        for part in [
+            "event=\"user_group_update\"".to_owned(),
+            "outcome=\"denied\"".to_owned(),
+            "reason=\"PRECONDITION_FAILED\"".to_owned(),
+            format!("subject_id={CALLER}"),
+            format!(" tenant_id={TENANT}"),
+            format!("group_id={group}"),
+        ] {
+            if !line.contains(&part) {
+                return Err(format!("no `{part}` in: {line}"));
+            }
+        }
+        Ok(())
+    });
+    assert!(!logs_contain("Night shift"));
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_caller_without_the_permission_leaves_a_line_too() {
+    let f = fixture_with(&[], 200);
+
+    f.call("create", TENANT, Uuid::nil())
+        .await
+        .expect_err("no permission");
+
+    assert!(logs_contain("event=\"user_group_create\""));
+    assert!(logs_contain("reason=\"CROSS_TENANT_DENIED\""));
 }
 
 // ---- List ---------------------------------------------------------------

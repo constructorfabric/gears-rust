@@ -1613,4 +1613,136 @@ mod restart_tests {
         }
         panic!("the deletion did not complete");
     }
+
+    // ---- User groups -----------------------------------------------------
+
+    /// The outbox of user groups, while the gear runs it.
+    fn running_outbox(booted: &Booted) -> Option<Arc<toolkit_db::outbox::Outbox>> {
+        let pipeline = booted.am.inner().user_group_outbox.lock();
+        pipeline.as_ref().map(|handle| Arc::clone(handle.outbox()))
+    }
+
+    #[tokio::test]
+    async fn the_running_gear_delivers_audit_events_until_it_stops() {
+        use crate::domain::user_group::audit::{CREATE, GroupAuditEvent};
+        use crate::infra::user_group::outbox::AUDIT_QUEUE;
+
+        let data = DataRoot::new();
+        let booted = data
+            .boot(am_config(ROOT_TENANT_TYPE, false, false))
+            .await
+            .expect("boot");
+        let am = Arc::clone(&booted.am);
+        let outbox = running_outbox(&booted).expect("init starts the outbox");
+        let event = GroupAuditEvent::new(&SecurityContext::anonymous(), CREATE, Uuid::nil(), None);
+        let record = toolkit_db::outbox::Record::to(AUDIT_QUEUE, 0)
+            .payload(
+                serde_json::to_vec(&event).expect("JSON"),
+                "application/json",
+            )
+            .trace("audit-event")
+            .build()
+            .expect("record");
+        let delivery = outbox.subscribe("audit-event").expect("subscribe");
+
+        let conn = booted.am_db.conn().expect("conn");
+        outbox.enqueue(&conn, record).await.expect("enqueue").fire();
+
+        let delivered =
+            tokio::time::timeout(std::time::Duration::from_secs(20), delivery.completion())
+                .await
+                .expect("delivered in time")
+                .expect("the pipeline runs");
+        assert_eq!((delivered.entities, delivered.failures), (1, 0));
+        booted.shutdown().await;
+        assert!(am.inner().user_group_outbox.lock().is_none(), "stopped");
+    }
+
+    /// `serve` ends with an error here because the bootstrap fails. A
+    /// background tick that panics ends it in the same way.
+    #[tokio::test]
+    async fn a_failing_gear_stops_the_outbox_too() {
+        let data = DataRoot::new();
+        let config = json!({
+            "root_tenant_type": { "gts_id": ROOT_TENANT_TYPE, "idp_provisioning": false },
+            "idp": { "required": true, "vendor": "cf" },
+            "bootstrap": {
+                "root_id": ROOT_ID,
+                "root_name": "platform-root",
+                "strict": true,
+                "idp_wait_timeout": "1s",
+                "idp_retry_backoff_initial": "100ms",
+                "idp_retry_backoff_max": "200ms",
+            },
+        });
+        let booted = data
+            .start_into(Arc::new(ClientHub::new()), config)
+            .await
+            .expect("init");
+
+        startup_settled(&booted).await.expect_err("serve fails");
+
+        assert!(running_outbox(&booted).is_none(), "stopped");
+        booted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_background_ticks_delete_expired_answers() {
+        use crate::infra::storage::entity::user_group_operations;
+        use sea_orm::EntityTrait;
+        use toolkit_db::secure::SecureEntityExt;
+
+        let data = DataRoot::new();
+        let am_db = data
+            .database("account_management.db", crate::Migrator::migrations())
+            .await;
+        let conn = am_db.conn().expect("conn");
+        let now = time::OffsetDateTime::now_utc();
+        secure_insert::<user_group_operations::Entity>(
+            user_group_operations::ActiveModel {
+                operation_id: ActiveValue::Set(Uuid::new_v4()),
+                tenant_id: ActiveValue::Set(Uuid::nil()),
+                group_id: ActiveValue::Set(None),
+                target_path: ActiveValue::Set("/path".to_owned()),
+                actor_id: ActiveValue::Set(Uuid::nil()),
+                actor_type: ActiveValue::Set(None),
+                actor_tenant_id: ActiveValue::Set(Uuid::nil()),
+                method: ActiveValue::Set("POST".to_owned()),
+                replay_key: ActiveValue::Set(None),
+                payload_hash: ActiveValue::Set(None),
+                state: ActiveValue::Set(1),
+                outcome: ActiveValue::Set(None),
+                response: ActiveValue::Set(None),
+                monitor_id: ActiveValue::Set(None),
+                created_at: ActiveValue::Set(now),
+                updated_at: ActiveValue::Set(now),
+                expires_at: ActiveValue::Set(Some(now)),
+            },
+            &AccessScope::allow_all(),
+            &conn,
+        )
+        .await
+        .expect("an expired answer");
+
+        let booted = data
+            .boot(am_config(ROOT_TENANT_TYPE, false, false))
+            .await
+            .expect("boot");
+
+        let mut left = u64::MAX;
+        for _ in 0..200 {
+            left = user_group_operations::Entity::find()
+                .secure()
+                .scope_with(&AccessScope::allow_all())
+                .count(&conn)
+                .await
+                .expect("count");
+            if left == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(left, 0);
+        booted.shutdown().await;
+    }
 }
