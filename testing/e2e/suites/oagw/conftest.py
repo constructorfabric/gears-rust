@@ -375,6 +375,8 @@ _CREDSTORE_SECRETS = {
     "test-aws-secret-access-key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
     "test-aws-session-token": "FwoGZXIvYXdzEXAMPLEsessionTOKEN+/=",
     "test-aws-wrong-secret-access-key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYWRONGKEYXX",
+    "test-basic-username": "e2e-user",
+    "test-basic-password": "e2e:pass-£",
 }
 
 
@@ -412,7 +414,7 @@ def _provision_credstore_secrets(_check_oagw_reachable):
     for ref in (
         "openai-key", "test-oauth2-client-id", "test-oauth2-client-secret",
         "test-aws-access-key-id", "test-aws-secret-access-key", "test-aws-session-token",
-        "test-aws-wrong-secret-access-key",
+        "test-aws-wrong-secret-access-key", "test-basic-username", "test-basic-password",
     ):
         try:
             resp = httpx.post(

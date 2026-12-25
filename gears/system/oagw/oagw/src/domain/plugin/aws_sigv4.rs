@@ -3,12 +3,12 @@
 
 use std::collections::HashMap;
 
-use credstore_sdk::{CredStoreError, SecretRef};
+use credstore_sdk::SecretRef;
 use toolkit_macros::domain_model;
 
 use super::credentials::{
     ACCESS_KEY_ID_REF_KEY, AuthConfigError, SECRET_ACCESS_KEY_REF_KEY, SESSION_TOKEN_REF_KEY,
-    credstore_error_kind, parse_credential_ref,
+    credential_ref,
 };
 
 /// Auth config key of the signing region.
@@ -201,21 +201,6 @@ fn required_ref(value: Option<&str>, field: &'static str) -> Result<SecretRef, A
         )
     })?;
     credential_ref(value, field)
-}
-
-fn credential_ref(value: &str, field: &'static str) -> Result<SecretRef, AuthConfigError> {
-    parse_credential_ref(value).map_err(|e| {
-        let reason = match &e {
-            CredStoreError::InvalidSecretRef { reason } => reason.clone(),
-            // The store's own text may quote the reference (F0008).
-            other => credstore_error_kind(other).to_owned(),
-        };
-        AuthConfigError::new(
-            field,
-            oagw_sdk::field::VALIDATION,
-            format!("{field}: invalid credential reference: {reason}"),
-        )
-    })
 }
 
 fn flag(value: Option<&str>, field: &'static str, default: bool) -> Result<bool, AuthConfigError> {

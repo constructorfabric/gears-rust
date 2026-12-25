@@ -11,7 +11,7 @@ use crate::domain::plugin::PluginError;
 
 #[cfg(test)]
 use crate::domain::gts_helpers::{
-    APIKEY_AUTH_PLUGIN_ID, AWS_SIGV4_AUTH_PLUGIN_ID, NOOP_AUTH_PLUGIN_ID,
+    APIKEY_AUTH_PLUGIN_ID, AWS_SIGV4_AUTH_PLUGIN_ID, BASIC_AUTH_PLUGIN_ID, NOOP_AUTH_PLUGIN_ID,
     OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID, OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID,
     OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID,
 };
@@ -30,6 +30,10 @@ pub const SECRET_ACCESS_KEY_REF_KEY: &str = "secret_access_key_ref";
 pub const SESSION_TOKEN_REF_KEY: &str = "session_token_ref";
 /// Auth config key of the `private_key_jwt` plugin's signing key reference.
 pub const PRIVATE_KEY_REF_KEY: &str = "private_key_ref";
+/// Auth config key of the HTTP Basic plugin's user name reference.
+pub const USERNAME_REF_KEY: &str = "username_ref";
+/// Auth config key of the HTTP Basic plugin's password reference.
+pub const PASSWORD_REF_KEY: &str = "password_ref";
 
 /// An auth config key that holds a credential reference.
 #[domain_model]
@@ -69,6 +73,14 @@ const PRIVATE_KEY_REF: CredentialKey = CredentialKey {
     key: PRIVATE_KEY_REF_KEY,
     field: oagw_sdk::precondition::PRIVATE_KEY_REF,
 };
+const USERNAME_REF: CredentialKey = CredentialKey {
+    key: USERNAME_REF_KEY,
+    field: oagw_sdk::precondition::USERNAME_REF,
+};
+const PASSWORD_REF: CredentialKey = CredentialKey {
+    key: PASSWORD_REF_KEY,
+    field: oagw_sdk::precondition::PASSWORD_REF,
+};
 
 /// Every key an implemented auth plugin reads a credential reference from,
 /// in the order writes check them. A write checks each one present in
@@ -83,6 +95,8 @@ pub const CREDENTIAL_KEYS: &[CredentialKey] = &[
     SECRET_ACCESS_KEY_REF,
     SESSION_TOKEN_REF,
     PRIVATE_KEY_REF,
+    USERNAME_REF,
+    PASSWORD_REF,
 ];
 
 /// The credential references an implemented auth plugin reads: the ones it
@@ -100,7 +114,8 @@ pub struct PluginCredentialKeys {
 /// OAuth2 plugins read these constants (the `private_key_jwt` one through
 /// [`PrivateKeyJwtConfig::parse`]); the `apikey` plugin reads `secret_ref`
 /// through [`ApiKeyAuthConfig::parse`], the AWS SigV4 plugin its keys
-/// through `AwsSigV4AuthConfig::parse`. Tests in `infra::plugin::registry`
+/// through `AwsSigV4AuthConfig::parse`, the HTTP Basic plugin its keys
+/// through `BasicAuthConfig::parse`. Tests in `infra::plugin::registry`
 /// keep the list complete, check each plugin needs exactly the required keys
 /// and reads the optional ones, and that every one is in [`CREDENTIAL_KEYS`].
 #[cfg(test)]
@@ -144,6 +159,13 @@ pub const AUTH_PLUGIN_CREDENTIAL_KEYS: &[(&str, PluginCredentialKeys)] = &[
         OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID,
         PluginCredentialKeys {
             required: &[CLIENT_ID_REF, PRIVATE_KEY_REF],
+            optional: &[],
+        },
+    ),
+    (
+        BASIC_AUTH_PLUGIN_ID,
+        PluginCredentialKeys {
+            required: &[USERNAME_REF, PASSWORD_REF],
             optional: &[],
         },
     ),
@@ -343,6 +365,29 @@ pub const CRED_SCHEME: &str = "cred://";
 /// The credential store's syntax error for a malformed reference.
 pub fn parse_credential_ref(value: &str) -> Result<SecretRef, CredStoreError> {
     SecretRef::new(value.strip_prefix(CRED_SCHEME).unwrap_or(value))
+}
+
+/// Parse the credential reference configured in `field` (`auth.config.<key>`).
+///
+/// # Errors
+///
+/// A violation of `field` for a malformed reference, without quoting it.
+pub(crate) fn credential_ref(
+    value: &str,
+    field: &'static str,
+) -> Result<SecretRef, AuthConfigError> {
+    parse_credential_ref(value).map_err(|e| {
+        let reason = match &e {
+            CredStoreError::InvalidSecretRef { reason } => reason.clone(),
+            // The store's own text may quote the reference (F0008).
+            other => credstore_error_kind(other).to_owned(),
+        };
+        AuthConfigError::new(
+            field,
+            oagw_sdk::field::VALIDATION,
+            format!("{field}: invalid credential reference: {reason}"),
+        )
+    })
 }
 
 /// Why an auth config cannot be used: the field it names, the violation

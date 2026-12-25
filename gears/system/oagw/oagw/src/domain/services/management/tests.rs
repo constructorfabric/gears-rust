@@ -10837,7 +10837,7 @@ async fn empty_scope_denies_each_ancestor_permission() {
 mod write_validation {
     use super::*;
     use crate::domain::gts_helpers::{
-        APIKEY_AUTH_PLUGIN_ID, BASIC_AUTH_PLUGIN_ID, NOOP_AUTH_PLUGIN_ID,
+        APIKEY_AUTH_PLUGIN_ID, BEARER_AUTH_PLUGIN_ID, NOOP_AUTH_PLUGIN_ID,
         OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID, REQUIRED_HEADERS_GUARD_PLUGIN_ID,
         TIMEOUT_GUARD_PLUGIN_ID,
     };
@@ -11269,7 +11269,7 @@ mod write_validation {
             ("a short id", "noop", not_implemented),
             (
                 "a catalog-only auth plugin",
-                BASIC_AUTH_PLUGIN_ID,
+                BEARER_AUTH_PLUGIN_ID,
                 not_implemented,
             ),
             // Implemented, but not an auth plugin: the wrong kind.
@@ -11318,7 +11318,7 @@ mod write_validation {
         // plain validation error.
         for plugin_ref in [
             APIKEY_AUTH_PLUGIN_ID,
-            BASIC_AUTH_PLUGIN_ID,
+            BEARER_AUTH_PLUGIN_ID,
             "gts.cf.core.oagw.auth_plugin.v1~5e0a1900-0000-4000-8000-000000000002",
         ] {
             let mut req = make_create_upstream_hostname();

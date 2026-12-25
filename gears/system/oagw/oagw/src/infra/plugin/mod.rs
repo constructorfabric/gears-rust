@@ -2,6 +2,13 @@
 pub(crate) mod apikey_auth;
 /// AWS Signature Version 4 auth plugin.
 pub(crate) mod aws_sigv4_auth;
+/// HTTP Basic auth plugin.
+pub(crate) mod basic_auth;
+#[cfg(test)]
+mod basic_auth_tests;
+/// Log capture for the credential leak tests.
+#[cfg(test)]
+mod log_capture;
 /// No-op auth plugin.
 pub(crate) mod noop_auth;
 /// OAuth2 client-credentials auth plugin.

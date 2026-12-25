@@ -8,8 +8,7 @@
 //! token request it recorded and verifies the assertion with the public key.
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 use http::{Method, StatusCode};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation};
@@ -25,6 +24,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::domain::gts_helpers::OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID;
+use crate::infra::plugin::log_capture::Logs;
 use crate::infra::proxy::credstore_spy::{CredStoreSpy, SpySecret};
 use crate::test_support::{AppHarness, MockBody, MockGuard, MockResponse, RecordedRequest};
 
@@ -36,44 +36,6 @@ const RSA_PEM: &str = include_str!("testdata/rsa-private.pem");
 const TOKEN: &str = "/oauth/token";
 const API: &str = "/api/resource";
 const JWT_BEARER: &str = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer";
-
-/// Every event of every crate, at every level, while the guard lives, on
-/// the current thread (a `#[tokio::test]` runtime runs its tasks there).
-#[derive(Clone, Default)]
-struct Logs(Arc<Mutex<Vec<u8>>>);
-
-impl Write for Logs {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Logs {
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        let logs = Self::default();
-        let writer = logs.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(move || writer.clone())
-            .finish();
-        (logs, tracing::subscriber::set_default(subscriber))
-    }
-
-    /// The events captured since the last call.
-    fn take(&self) -> String {
-        let bytes = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-}
 
 /// The base64 lines of a PEM: what a leak of the key would show.
 fn key_lines(pem: &str) -> impl Iterator<Item = &str> {
