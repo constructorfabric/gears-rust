@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -12,7 +13,7 @@ use toolkit::{ClientHub, Gear, GearCtx, RestApiCapability};
 use toolkit_contract::policy::PolicyStack;
 use toolkit_db::outbox::OutboxHandle;
 use toolkit_db::{DBProvider, DbError};
-use toolkit_gts::{all_inventory_instances, all_inventory_type_schemas};
+use toolkit_gts::inventory_documents_except;
 use tracing::{debug, info};
 use types_registry_sdk::{
     CachedPlatformTypesRegistry, CachedTypesRegistry, PlatformTypesRegistryApi, RegisterResult,
@@ -295,17 +296,19 @@ impl Gear for TypesRegistryGear {
         let repo = Arc::new(InMemoryGtsRepository::new(gts_config));
         let service = Arc::new(TypesRegistryService::new(repo, cfg));
 
-        let inventory_type_schemas = all_inventory_type_schemas()
-            .map_err(|e| anyhow::anyhow!("Failed to collect GTS Type Schemas: {e}"))?;
-        let inventory_instances = all_inventory_instances()
-            .map_err(|e| anyhow::anyhow!("Failed to collect GTS Instances: {e}"))?;
-        let schema_count = inventory_type_schemas.len();
-        let instance_count = inventory_instances.len();
-        let mut inventory_entries = inventory_type_schemas;
-        inventory_entries.extend(inventory_instances);
+        // The inventory holds what is linked; a disabled gear publishes nothing.
+        let withheld = toolkit::gts_publication::disabled_declarations(ctx.config_provider())
+            .context("Failed to collect the GTS declarations of disabled gears")?;
+        let inventory = inventory_documents_except(&withheld)
+            .map_err(|e| anyhow::anyhow!("Failed to collect the GTS inventory: {e}"))?;
+        let schema_count = inventory.type_schemas.len();
+        let instance_count = inventory.instances.len();
+        let mut inventory_entries = inventory.type_schemas;
+        inventory_entries.extend(inventory.instances);
         info!(
             schema_count,
             instance_count,
+            withheld_count = withheld.len(),
             configured_count = static_entities.len(),
             "types_registry seed set"
         );

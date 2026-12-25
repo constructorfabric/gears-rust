@@ -85,7 +85,8 @@ registration. Unconfigured names retain first-registration ownership until their
 
 `deps` orders linked gears within the same process. It cannot order a remote process. Shutdown
 stops applications before system gears and reverses the order within each group. A contract
-declaration adds no startup, spawn or drain edge.
+declaration adds no startup, spawn or drain edge. `deps` on a gear the configuration disables fail
+startup; see [Selecting gears by configuration](../../../toolkit_unified_system/08_lifecycle_stateful_tasks.md#selecting-gears-by-configuration).
 
 | Deployment | Ordering and resolution |
 |---|---|

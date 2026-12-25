@@ -272,8 +272,8 @@ fn build_host_runtime(opts: RunOptions) -> anyhow::Result<HostRuntime> {
         }
     }
 
-    // 3. Discover gears.
-    let registry = GearRegistry::discover_and_build()?;
+    // 3. Discover the enabled gears.
+    let registry = GearRegistry::discover_and_build_enabled(opts.gears_cfg.as_ref())?;
 
     // 4. Build shared `ClientHub` and inject pre-registered clients.
     let hub = Arc::new(ClientHub::default());

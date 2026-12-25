@@ -464,7 +464,7 @@ impl Runtime {
         let hub = Arc::new(ClientHub::default());
         let cancel = CancellationToken::new();
         let host = HostRuntime::new(
-            GearRegistry::discover_and_build()?,
+            GearRegistry::discover_and_build_enabled(&config)?,
             Arc::new(config),
             db,
             Arc::clone(&hub),

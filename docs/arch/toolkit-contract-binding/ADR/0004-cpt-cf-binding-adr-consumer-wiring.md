@@ -557,6 +557,8 @@ not by itself prove a call stays in memory.
 
 1. The registry orders gears within startup groups using explicit `deps`. A missing hard dependency
    or a cycle of hard dependencies fails startup. `#[consumes]` does not link a provider crate.
+   [Disabled gears](../../../toolkit_unified_system/08_lifecycle_stateful_tasks.md#selecting-gears-by-configuration)
+   are removed first: registrations they own are not wired, and as providers they count as not linked.
 2. HostRuntime wires registrations in batches. System clients and clients needed for GTS publication
    have earlier phases. Remaining application consumers are wired after application `init` and before
    `post_init`. An arbitrary application client is therefore not guaranteed during `init`.

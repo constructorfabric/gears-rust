@@ -111,6 +111,12 @@ fn the_executable_rejects_incompatible_process_configuration_before_startup() {
     let mut foreign = invalid();
     foreign.gears.insert("qa-secret-gear".into(), json!({}));
     cases.push((foreign, "gears (move foreign gear sections to the host)"));
+    let mut switched_off = good();
+    switched_off
+        .gears
+        .get_mut("event-broker")
+        .expect("broker section")["enabled"] = json!(false);
+    cases.push((switched_off, "gears.event-broker.enabled must be true"));
     let mut absent = good();
     absent.gears.remove("event-broker");
     cases.push((absent, "gears.event-broker.config"));

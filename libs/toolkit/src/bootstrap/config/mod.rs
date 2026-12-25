@@ -41,7 +41,8 @@ pub use dump::{
     redact_dsn_password, render_effective_gears_config,
 };
 
-/// Small typed view to parse each gear entry.
+/// Small typed view to parse each gear entry, without the host's own `enabled` switch
+/// ([`crate::config::gear_enabled`]): [`parse_gear_config`] accepts and checks it.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GearConfig {
@@ -1442,11 +1443,15 @@ pub fn render_gear_config_for_oop(
 /// # Errors
 /// Returns an error if the gear is not found or config parsing fails.
 pub fn parse_gear_config(app: &AppConfig, gear_name: &str) -> Result<GearConfig> {
-    let gear_raw = app
+    let mut gear_raw = app
         .gears
         .get(gear_name)
         .cloned()
         .ok_or_else(|| anyhow::anyhow!("Gear '{gear_name}' not found in config"))?;
+    crate::config::gear_enabled(app, gear_name)?;
+    if let Some(section) = gear_raw.as_object_mut() {
+        section.remove(crate::config::GEAR_ENABLED_KEY);
+    }
 
     toolkit_db::from_value_redacted(gear_raw)
         .map_err(|e| anyhow::anyhow!("Invalid gear config structure for '{gear_name}': {e}"))
@@ -1477,15 +1482,11 @@ pub fn build_final_db_for_gear(
     home_dir: &Path,
     dry_run: bool,
 ) -> DbConfigResult {
-    // Parse gear entry from raw JSON
-    let Some(gear_raw) = app.gears.get(gear_name) else {
+    if !app.gears.contains_key(gear_name) {
         return Ok(None); // No gear config
-    };
+    }
 
-    let gear_entry: GearConfig = toolkit_db::from_value_redacted(gear_raw.clone())
-        .map_err(|e| anyhow::anyhow!("Invalid gear config structure for '{gear_name}': {e}"))?;
-
-    let Some(gear_db_config) = gear_entry.database else {
+    let Some(gear_db_config) = parse_gear_config(app, gear_name)?.database else {
         tracing::warn!(
             "Gear '{}' has no database configuration; DB capability disabled",
             gear_name
@@ -1546,9 +1547,7 @@ pub fn build_final_db_for_gear(
 /// Returns the `DbConnConfig` for a gear, or None if the gear has no database config.
 #[must_use]
 pub fn get_gear_db_config(app: &AppConfig, gear_name: &str) -> Option<DbConnConfig> {
-    let gear_raw = app.gears.get(gear_name)?;
-    let gear_entry: GearConfig = serde_json::from_value(gear_raw.clone()).ok()?;
-    gear_entry.database
+    parse_gear_config(app, gear_name).ok()?.database
 }
 
 /// Helper function to resolve gear home directory.
@@ -3212,6 +3211,55 @@ logging:
         // Verify it's parseable
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(parsed.is_object());
+    }
+
+    /// The switch is accepted beside the other sections, and the dump shows it for a
+    /// disabled gear only.
+    #[test]
+    fn test_dump_shows_the_disabled_gears() {
+        let mut app = create_minimal_app();
+        for (gear, section) in [
+            ("absent", serde_json::json!({ "config": {} })),
+            ("on", serde_json::json!({ "enabled": true, "config": {} })),
+            ("off", serde_json::json!({ "enabled": false, "config": {} })),
+        ] {
+            app.gears.insert(gear.to_owned(), section);
+        }
+
+        let dump = render_effective_gears_config(&app).unwrap();
+
+        assert_eq!(dump["off"]["enabled"], false);
+        assert!(dump["on"].get("enabled").is_none());
+        assert!(dump["absent"].get("enabled").is_none());
+        assert_eq!(list_gear_names(&app), ["absent", "off", "on"]);
+    }
+
+    #[test]
+    #[serial]
+    fn test_gear_switch_from_yaml_and_env() {
+        let tmp = tempdir().unwrap();
+        let cfg_path = tmp.path().join("cfg.yaml");
+        let yaml = r#"
+server:
+  home_dir: "~/.test_gear_switch"
+gears:
+  switched-gear:
+    enabled: false
+"#;
+        fs::write(&cfg_path, yaml).unwrap();
+        let enabled = |gear| {
+            let config = AppConfig::load_layered(&cfg_path).unwrap();
+            crate::config::gear_enabled(&config, gear).unwrap()
+        };
+
+        assert!(!enabled("switched-gear"));
+        assert!(enabled("other-gear"));
+        with_var("APP__GEARS__SWITCHED_GEAR__ENABLED", Some("true"), || {
+            assert!(enabled("switched-gear"));
+        });
+        with_var("APP__GEARS__OTHER_GEAR__ENABLED", Some("false"), || {
+            assert!(!enabled("other-gear"));
+        });
     }
 
     #[test]
