@@ -63,6 +63,8 @@ Gears need approval gates for high-impact actions such as using an AI model, tas
 
 Approval is not authorization. The platform PDP decides who may call which operation. Approval is an additional governance layer: an approver can prohibit a specific model even when authorization allows all models. Gears need both checks, from two independent sources.
 
+Approval is not admission either. Admission Control, the platform admission gate, answers admitted or refused from platform and tenant policy, with no pending state and no human decision. A gear that uses both calls the PDP first, then the admission gate, then this service, so that no approval request is raised for an operation that authorization or policy refuses.
+
 Platform vendors assemble gears into products and must decide which gear operations require approval in their product through configuration file without changing gear code. Tenant administrators must then manage approvals, approvers, and automation at runtime, within the limits their ancestors set.
 
 ### 1.3 Goals (Business Outcomes)
@@ -166,7 +168,7 @@ Platform runtime, architecture, and baselines are defined in [ARCHITECTURE_MANIF
 
 1. A gear registers its approval opportunities as GTS types in Types Registry, each with its accepted projection types, subject types, context attributes, and default action.
 2. A platform vendor and approval service operator adds configuration rules and policies in the approval service config file. Tenant administrators add runtime rules, policies, and auto-approval rules.
-3. On every protected request, the gear asks for a verdict for (opportunity, subject, resource projection, context attributes), optionally asking the service to register the projection and raise an approval request.
+3. On every protected request, after the PDP and, where the gear uses it, the admission gate have allowed the operation, the gear asks for a verdict for (opportunity, subject, resource projection, context attributes), optionally asking the service to register the projection and raise an approval request.
 4. The service resolves the effective rule and, when approval is required, the deny decisions, auto-approval rules, applicable policies, and approve decisions, and returns the verdict.
 5. Approvers see the requests they may decide and record decisions. The next verdict reflects them, subject to the bounded SDK cache delay.
 
@@ -190,7 +192,8 @@ The service **MUST NOT** perform, orchestrate, or wait for the protected operati
 - Notification delivery, reminders, and escalation timers.
 - Delegation and proxy approvals.
 - Electronic signatures on decisions.
-- Admitting several operations as one all-or-nothing unit, and the behaviour of a product without this service; the platform admission gate and the gear own both.
+- Admitting several operations as one all-or-nothing unit, and the behaviour of a product without this service; the gear owns both.
+- Admission policy: refusing an operation by platform or tenant policy belongs to Admission Control and its policy engine. A `deny` rule here states only that approval cannot be obtained for an opportunity on a resource.
 
 ### 4.3 Future Scope
 
@@ -1156,7 +1159,7 @@ Closed requests, decisions that are no longer `active`, and archived projections
 
 ## 11. Assumptions
 
-- Gears enforce both the PDP decision and the approval verdict before a protected operation.
+- Gears enforce the PDP decision, the admission decision where they use the admission gate, and the approval verdict before a protected operation, in this order.
 - Gears send stable resource IDs and change the version whenever an approval must not carry over for reasons not captured in context attributes.
 - The PDP can evaluate the approve permission per opportunity and projection, so per-resource approvers, such as repository reviewers, are modelled in authorization.
 - The Resource Group gear can serve membership lookups within the verification latency budget, with caching (p2).
