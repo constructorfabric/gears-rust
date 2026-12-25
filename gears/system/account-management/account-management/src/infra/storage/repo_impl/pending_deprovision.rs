@@ -5,19 +5,25 @@
 //! `no_tenant` (AM's own bookkeeping, see its module docs), and the caller —
 //! `UserService::delete_user` — has already authorized the request before
 //! it touches the record.
+//!
+//! A deletion is recorded under the write row of its tenant
+//! ([`with_tenant_write`]). An addition to a user group checks under the same
+//! row that no deletion of the user is recorded, so either the addition sees
+//! the record or the deletion starts after the link was committed.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait, QueryFilter};
 use toolkit_db::secure::{
-    ScopeError, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureOnConflict,
+    DbTx, ScopeError, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureOnConflict,
 };
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::AmDbProvider;
-use super::helpers::map_scope_err;
+use super::helpers::{TxError, map_scope_err, map_scope_to_tx};
+use super::user_group::with_tenant_write;
 use crate::domain::error::DomainError;
 use crate::domain::user::pending_deprovision::PendingDeprovisionRepo;
 use crate::infra::storage::entity::pending_user_deprovisions;
@@ -41,35 +47,41 @@ fn key(tenant_id: Uuid, user_id: Uuid) -> Condition {
         .add(pending_user_deprovisions::Column::UserId.eq(user_id))
 }
 
+async fn record_tx(tx: &DbTx<'_>, tenant_id: Uuid, user_id: Uuid) -> Result<(), TxError> {
+    let mut on_conflict = SecureOnConflict::<pending_user_deprovisions::Entity>::columns([
+        pending_user_deprovisions::Column::TenantId,
+        pending_user_deprovisions::Column::UserId,
+    ]);
+    on_conflict.inner_mut().do_nothing();
+    let row = pending_user_deprovisions::ActiveModel {
+        tenant_id: ActiveValue::Set(tenant_id),
+        user_id: ActiveValue::Set(user_id),
+        // Left to the column default so the timestamp is the
+        // database's clock, like every other `created_at` in AM.
+        created_at: ActiveValue::NotSet,
+    };
+    let result = pending_user_deprovisions::Entity::insert(row)
+        .secure()
+        .scope_unchecked(&AccessScope::allow_all())
+        .map_err(map_scope_to_tx)?
+        .on_conflict(on_conflict)
+        .exec(tx)
+        .await;
+    match result {
+        // `RecordNotInserted` is the `DO NOTHING` arm: the deletion was
+        // already recorded by an earlier attempt, which is the goal.
+        Ok(_) | Err(ScopeError::Db(DbErr::RecordNotInserted)) => Ok(()),
+        Err(err) => Err(map_scope_to_tx(err)),
+    }
+}
+
 #[async_trait]
 impl PendingDeprovisionRepo for PendingDeprovisionRepoImpl {
     async fn record(&self, tenant_id: Uuid, user_id: Uuid) -> Result<(), DomainError> {
-        let conn = self.db.conn()?;
-        let mut on_conflict = SecureOnConflict::<pending_user_deprovisions::Entity>::columns([
-            pending_user_deprovisions::Column::TenantId,
-            pending_user_deprovisions::Column::UserId,
-        ]);
-        on_conflict.inner_mut().do_nothing();
-        let row = pending_user_deprovisions::ActiveModel {
-            tenant_id: ActiveValue::Set(tenant_id),
-            user_id: ActiveValue::Set(user_id),
-            // Left to the column default so the timestamp is the
-            // database's clock, like every other `created_at` in AM.
-            created_at: ActiveValue::NotSet,
-        };
-        let result = pending_user_deprovisions::Entity::insert(row)
-            .secure()
-            .scope_unchecked(&AccessScope::allow_all())
-            .map_err(map_scope_err)?
-            .on_conflict(on_conflict)
-            .exec(&conn)
-            .await;
-        match result {
-            // `RecordNotInserted` is the `DO NOTHING` arm: the deletion was
-            // already recorded by an earlier attempt, which is the goal.
-            Ok(_) | Err(ScopeError::Db(DbErr::RecordNotInserted)) => Ok(()),
-            Err(err) => Err(map_scope_err(err)),
-        }
+        with_tenant_write(&self.db, tenant_id, || {
+            Box::new(move |tx: &DbTx<'_>| Box::pin(record_tx(tx, tenant_id, user_id)))
+        })
+        .await
     }
 
     async fn is_recorded(&self, tenant_id: Uuid, user_id: Uuid) -> Result<bool, DomainError> {

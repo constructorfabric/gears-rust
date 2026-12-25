@@ -3,7 +3,7 @@
 //! In-memory echo: every operation succeeds with a deterministic
 //! payload derived from its inputs. Provisioned users are retained in
 //! a per-tenant `HashMap` so `list_users` and the
-//! `$filter=id eq <uuid>` existence-check shape both observe what
+//! `$filter=id eq <uuid>` listing of one user both observe what
 //! `provision_user` just wrote -- a real provider would expose the
 //! same lifecycle. State lives in-process and is dropped on restart,
 //! matching the dev-only contract of every other `static-*-plugin`.
