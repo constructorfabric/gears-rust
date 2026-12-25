@@ -739,9 +739,9 @@ The system **MUST** record an audit event for every search and every read of one
 The system **MUST** record an audit event with the old and the new value when one of these settings changes:
 
 - the retention period, also the one of a single tenant (`p2`)
+- if readers can cross the barrier of a self-managed tenant
 - who is from outside, how much a reader sees about this actor, and if the name of the organization is shown
 - if the events of deleted tenants can be read
-- if readers can cross the barrier of a self-managed tenant
 - if a new parent sees the payload of events from before a move (`p2`)
 - if all events about one person can be deleted (`p2`)
 - the active storage plugin
