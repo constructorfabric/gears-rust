@@ -116,6 +116,7 @@ Per [ADR/0001-pluggable-execution-backends.md](ADR/0001-pluggable-execution-back
 - `cpt-cf-task-engine-adr-worker-session-leases` — One heartbeat row per worker process and domain (a worker session) keeps all its task leases alive; per-task lease tokens still fence every write. See [ADR/0017-worker-session-leases.md](ADR/0017-worker-session-leases.md).
 - `cpt-cf-task-engine-adr-task-pause` — **Proposed** — The owner of a task, or a tenant administrator, can pause and resume it with the `pause` action (PDP constraints on `created_by` / `owner_id`). A paused task that would be `queued` is in the `paused` state. See [ADR/0018-task-pause.md](ADR/0018-task-pause.md).
 - `cpt-cf-task-engine-adr-child-concurrency-limit` — **Proposed** — A parent can limit how many of its children are `queued`, `claimed`, or `running` at once; extra children wait as `blocked` (`held_reason = parent_limit`) and a timer lets them in as active children leave, so the claim path does not change. See [ADR/0019-child-concurrency-limit.md](ADR/0019-child-concurrency-limit.md).
+- `cpt-cf-task-engine-adr-scalable-claim` — **Proposed** — A claim that can get nothing is answered from a per-node ready index without a database call and opens no worker session; a task can be addressed to one worker or a group; a task set lets any N different workers take its members. The claim protocol of ADR-0008 is unchanged. See [ADR/0020-idle-claim-scalability.md](ADR/0020-idle-claim-scalability.md)
 
 > Event delivery is **not** an ADR: reusing the platform Event Broker SDK is a mandated platform standard (all gears publish through `event-broker-sdk`), not a Task-Engine decision. The managed-outbox producer surface, dedup mode, and partitioning are documented as design detail in §3.2 Event Producer.
 
@@ -141,7 +142,7 @@ Per [ADR/0001-pluggable-execution-backends.md](ADR/0001-pluggable-execution-back
 | `toolkit-security` | Bearer token authentication & authorization |
 | `authz-resolver-sdk` | `PolicyEnforcer` for PDP/PEP authorization |
 | `types_registry` | GTS schema/instance registration |
-| `cluster-sdk` (optional) | Distributed cache for ready-task caching |
+| `cluster-sdk` (optional) | Distributed cache: ready signals between nodes (§3.2 Signal System); ready-task caching (p2) |
 | `cel-core` (workspace dependency) | CEL parsing and checking for event wait match expressions; evaluated by a budgeted runtime that charges cost from inside the evaluation, as in `quota-enforcement-engine-cel` (ADR-0007); the runtime is to be extracted into a shared crate ([#5485](https://github.com/constructorfabric/gears-rust/issues/5485)) |
 
 ### 1.4 High-Level Architecture Diagram
@@ -487,6 +488,7 @@ stateDiagram-v2
     [*] --> scheduled : create with run_after
     [*] --> queued : create without run_after
     [*] --> blocked : create with unmet dependencies
+    [*] --> running : register (registered task types only)
 
     scheduled --> queued : run_after reached
     blocked --> queued : predecessors settled (all or any; a failed one counts if its link says ignore)
@@ -559,31 +561,44 @@ Every transition into a terminal state (`completed`, `failed`, `dead_lettered`, 
 | `blocked` | `queued` / `scheduled` | Dependency mode met (links satisfied, PRD §5.9); `scheduled` if `run_after` is in the future | `queued`: set queue timeout, emit `newTask` signal; `scheduled`: set scheduled timer |
 | `blocked` | `cancelled` | Dependencies unsatisfiable — `ALL`: any `cancel` link's predecessor failed; `ANY`: every link is a `cancel` link whose predecessor failed (`failed`/`cancelled`/`dead_lettered`, PRD §5.9; failures on `ignore` links satisfy the link instead); applied through the cascade mechanism (§4.6 Cascades: inline in the predecessor's terminal transaction up to `cascade_inline_limit`, durably continued beyond it), cascading to own successors | `finalize()`; result code = `dependency_failed` |
 | `queued` | `claimed` | Worker atomic claim | Delete queue timeout; set `session_id` to the worker's session and renew it, lowering the session lease to the task's lease (the task's `heartbeat_timeout` if set, else `default_lease_duration_secs`) if shorter (ADR-0017); set `assignment_deadline = now + assignment_timeout` (always; engine default when none is configured). Session expiry, assignment and execution timeouts are enforced by the deadline scans (§3.2 TimerService) |
+| (none) | `running` | **Register** (PRD §5.6 Registered Tasks; type trait `registered`) | One transaction: dedup key; insert the task with `state = running`, `attempt = 1`, a new `lease_token`, and a **new dedicated session** (`te_worker_sessions.dedicated = true`, lease = the task's lease); take the concurrency slots (none free, or the queue held → refused at once, nothing stored); set `execution_deadline`; arm the lifetime and SLA timers; append `taskCreated`, `taskClaimed`, `taskStarted`. No backlog counter, no queue timeout, no `newTask` signal |
 | `claimed` | `running` | Worker start | Clear `assignment_deadline`; set `execution_deadline = now + effective execution_timeout` (always set — every task has one, PRD §5.3; set again on every start, so time spent `waiting` is never counted) |
 | `running` (worker, with its lease) | `waiting` | Wait condition set (task is **parked**, PRD §5.4) | Admission into `tenant_deferred` (full → `429`, nothing changes); release slots; clear `lease_token`, `session_id`, `assignee`, `assignment_deadline`, `execution_deadline`; apply optional checkpoint; set wait condition timeout timer (if configured) |
 | `waiting` | `queued` | Condition satisfied, or wait timeout configured to resume | Delete wait timeout; set `resume_pending = true`; set queue timeout; emit `newTask` signal (hand-over, never refused) |
 | `running` | `completed` | Worker completes successfully | `finalize()`; result code = `success` / `warning` |
 | `running` | `cancelled` | Worker completes after graceful cancellation | `finalize()`; result code = `cancelled` (`superseded` when `superseded_by` is set) |
+| `running` | `cancelled` | Worker completes as `cancelled` **without** a cancel request, for a task with `worker_cancel = allowed` (PRD §5.1 *Cancel reported by the worker*) | `finalize()`; result code = `cancelled`; `taskCancelled` with `cancelled_by: worker` and the worker's `reason`, which the worker sends as a result warning with the code `CANCELLED_BY_WORKER`. Without the setting the call is refused (`400`) |
 | `running` | `failed` | Terminal failure, or retries exhausted, and no DLQ configured | `finalize()`; result code = `error` |
 | `running` | `dead_lettered` | Terminal failure, or retries exhausted, and DLQ configured | `finalize()` with DLQ routing; result code = `error` |
 | `running` | `scheduled` | Worker fails with a **retryable** error, `retry_count < max_retries` (retry with backoff) | Increment `retry_count`; delete queue/wait timers and clear lease and execution/assignment deadlines — **keep the lifetime and SLA timers**; release slots; set scheduled timer at `run_after`. `attempt` is **not** incremented here (incremented on next claim) |
 | `claimed`/`running` | `scheduled` | **Lease expiry** (the worker session expired, ADR-0017; or an unaccepted hand-off passed `handoff_until`) or **assignment timeout** (`assignment_deadline`), `liveness_requeues < max_liveness_requeues` (or the limit is 0 = unlimited) | Increment `liveness_requeues` (never `retry_count`); release slots; clear lease and deadlines; compute `run_after` from retry-policy backoff applied to `liveness_requeues`; set scheduled timer — **lifetime and SLA timers stay armed**; record a liveness failure toward the blacklist (coalesced per outage, §3.2 QueueService). `attempt` unchanged until next claim |
+| `claimed`/`running` | `dead_lettered`/`failed` | Lease expiry, assignment timeout, or a revoked `claim` right, for a task with `on_worker_lost = end` (always for a registered task; PRD §5.6 *Worker lost*) | `finalize()` with terminal routing; result code = `timed_out`; `taskTimedOut` with its `cause` (`lease_expired`, `assignment_timeout`, `claim_revoked`); no requeue, `liveness_requeues` unchanged; a lease expiry or assignment timeout counts toward the blacklist |
 | `claimed`/`running` | `dead_lettered`/`failed` | Lease expiry or assignment timeout, `max_liveness_requeues` exhausted | `finalize()` with terminal routing (DLQ if configured else `failed`); result code = `timed_out`; `taskTimedOut`; counts toward the blacklist |
 | `queued` | `dead_lettered`/`failed` | **Queue timeout** (not claimed in time; terminal) | `finalize()` with terminal routing; result code = `timed_out`; `taskTimedOut` |
 | `running` | `dead_lettered`/`failed` | **Execution timeout** (`execution_deadline` passed; PRD §5.3 — terminal, task-attributed, never retried) | `finalize()` with terminal routing; result code = `timed_out`; `taskTimedOut`; **not** counted toward the worker blacklist |
 | Any non-terminal | `dead_lettered`/`failed` | **Lifetime timeout** (terminal; overrides retry/lease handling) | `finalize()` with terminal routing; result code = `timed_out`; `taskTimedOut` |
-| `waiting` | `dead_lettered`/`failed` | Wait group resolved with `fail` (member timeout, or `eval_budget_exceeded`, PRD §5.4) | `finalize()` with terminal routing; result code = `timed_out`; `waitTimedOut` |
+| `waiting` | `dead_lettered`/`failed` | Wait group resolved with `fail` (member timeout, or `eval_budget_exceeded`, PRD §5.4) | `finalize()` with terminal routing; result code = `timed_out`; `waitTimedOut` (no `taskTimedOut`: that event is for the task's own deadlines) |
 | `dead_lettered` / `failed` | `queued` | **Manual retry** (re-enqueue) by the creator, the owner subject, or a tenant administrator (PRD §5.8 Manual Retry) | Move the row from `te_task_results` back to `te_task_state`; DLQ case: set `queue_id = dead_lettered_from` and clear it; reset `retry_count` and `liveness_requeues`; clear the previous result, keep `context`; re-take the dedup identity / check supersession; queue-depth admission; set queue timeout; re-arm lifetime timer from now, SLA timer only if still in the future; emit `newTask` signal |
 | `claimed` / `running` | `queued` / `scheduled` | **Voluntary release** by the lease holder (PRD §5.6); `scheduled` when `delay_secs` is given | Release slots; clear lease, `assignee`, and deadlines; set `resume_pending = true`; cancel an armed wait group; apply optional checkpoint; `queued`: set queue timeout, emit `newTask`; `scheduled`: set scheduled timer. To `queued`: re-entry, never refused; to `scheduled`: admission into `tenant_deferred` (full → `429`). No change to retry budgets or the blacklist |
 | `claimed` / `running` | (unchanged) | **Reassignment** (admin) to (`subject_id`, `worker_id`) | Set the new assignee, clear `lease_token` and `session_id`, `lease_epoch + 1`, `handoff_until = now + lease` (accept window); enqueue `TaskReassigned`. The old holder gets `LEASE_LOST` |
 | `claimed` / `running` | (unchanged) | **Accept** by the new assignee | Guarded update `WHERE lease_token IS NULL AND assignee_subject = ctx.subject_id AND assignee = :worker_id`: new random `lease_token`, `session_id` = the acceptor's session (renewed), clear `handoff_until`, return the `Lease`; no match → `404`. An expired accept window is requeued by the deadline scan, with no blacklist strike |
-| Any non-terminal | `cancelled` | Forced cancel (overrides `cancellable=false`); also the hard retention limit (§3.2 RetentionService) | `finalize()`; result code = `forcibly_cancelled` |
+| Any non-terminal | `cancelled` | Forced cancel (overrides `cancellable=false`); also the limit on the age of unfinished tasks, `retention.max_unfinished_age_days` (§3.2 RetentionService) | `finalize()`; result code = `forcibly_cancelled` |
 | `queued` | `paused` | **Pause** by the owner (PRD §5.1 Task Pause); in any other state that is not terminal, a pause only sets the flag (§3.1 Task pause) | Admission into `tenant_deferred` (full → `429`); delete the queue timeout |
 | `paused` | `queued` | **Resume** by the owner | Hand-over, never refused: set queue timeout; emit `newTask` signal |
 | `scheduled` / `blocked` / `waiting` / `claimed` / `running` | `paused` | Any transition of this table whose target is `queued`, taken **while the pause flag is set** (scheduled timer, unblock, child admit, wait resume, release without delay; §3.1 Task pause, *Moves into `queued`*) | The side effects of the original transition, except: no queue timeout, no `newTask`; the task counts in `tenant_deferred`; never refused |
 | `queued`/`scheduled`/`blocked`/`waiting`/`paused` | `cancelled` | `requested` or `graceful` cancel — no lease, so nothing to acknowledge | `finalize()`; result code = `cancelled` |
 | `claimed`/`running` | (unchanged) | `requested` / `graceful` cancel | Set `cancel_requested` (worker learns via heartbeat); `graceful` also sets a `cancel_grace` timer at `now + cancel_grace_period_secs`, which on expiry applies the forced-cancel row |
 | Any non-terminal | `cancelled` | **Supersession** by a newer submission of the same dedup group (§4.6 Task Creation Admission); `forced` mode, or `graceful` mode on an unleased task (immediate), or `graceful` mode on a `claimed`/`running` task (sets `cancel_requested` + `superseded_by` + `cancel_grace` timer now; terminal when the holder acknowledges or the timer fires) | `finalize()`; result code = `superseded`; `taskCancelled` carries `superseded_by` |
+
+**ID**: `cpt-cf-task-engine-design-registered-tasks`
+
+**Registered tasks** (PRD §5.6 Registered Tasks). A task type with the trait `registered: true` describes work that runs before the engine hears of it. The effective settings of every task (the settings snapshot written at creation, §3.7 `te_tasks`) carry three execution rules, resolved once from the config override and the type: `registered`, `on_worker_lost` (`requeue` | `end`), and `worker_cancel`. A registered task always has `on_worker_lost = end`, whatever the type or the config says: the Types Registry fills in the default `requeue` for a type that does not set the trait, so the engine cannot refuse that pair and lets `registered` win. Every rule below reads the snapshot, never the live type, so a later change of the type or the config does not change a task that exists.
+
+- **One way in.** `TaskService::register` shares validation, authorization (`create`, then `claim`, for the type and queue), creator checks, placement, and settings resolution with `create`. It refuses `run_after`, predecessors, a parent, and a type that is not `registered`; `create` refuses a type that is. The insert goes straight to `running` (transition table above), so there is no moment at which a claim could see the task.
+- **A session per task.** The register transaction opens a new session row with `dedicated = true` and the task's lease. The claim path refuses to attach tasks to a dedicated session (it treats the session as unknown and opens a normal one), so the session never holds a second task and its lease is exactly the lease of its task. Heartbeat, fencing, and expiry are the normal session paths (ADR-0017).
+- **Idempotent replay.** The dedup row is the one a create uses (`(owner_tenant_id, created_by, key)` with the request fingerprint). A replay with an equal fingerprint returns the task; while it is not terminal the answer also carries the lease again (`lease_token`, `lease_epoch`, `session_id` read from the live row). The dedup scope includes the creating subject, so only the holder can get its token back. A different fingerprint → `400`.
+- **Never queued.** With `on_worker_lost = end`, the one rule for a lease that ended without its worker (`lease_end`, §4.6 Timer Wheel) returns "timed out" before it looks at the requeue budget, and a revoked `claim` ends the task the same way instead of giving it back. For `registered` the worker calls add: `fail` ignores `retryable`; `release`, set-wait, pause, and manual retry are refused with `400` (`failed_precondition`).
+- **Limits.** The task takes the queue's concurrency slots in the register transaction with the same guarded counter updates as a claim. A full scope or a held queue refuses the call at once (`429` `CONCURRENCY_LIMIT`; `400` `failed_precondition` for a held queue); the call never waits.
 
 **Timer lifecycle across requeues** (PRD §5.3 *Deadlines survive requeues*): the lifetime and SLA timers are armed at creation and are removed only by a terminal transition. Retry re-enqueue, lease-expiry/assignment-timeout requeue, parking in `waiting`, and resumption never delete them; the state-specific timers (queue timeout, scheduled enqueue, wait timeout) are removed or re-armed on each transition, and the state-specific lease fields (`session_id`, `handoff_until`, `assignment_deadline`, `execution_deadline`) are cleared whenever the task leaves `claimed`/`running`.
 
@@ -667,7 +682,7 @@ Reference schemas for every entity below live under [`schemas/`](./schemas/) (`t
 
 | GTS entity | Kind | Usage |
 |---|---|---|
-| `gts.cf.core.tasks.task.v1~` | Base type | Task type base. Concrete task types are **derived at runtime by consuming gears** (not shipped here); determines input/output schemas; may declare concurrency limits, a default child limit (`max_active_children`, §3.1 Child limit), a derived dedup identity (`dedup`) with optional supersession (`supersede`), progress settings (`progress_events`: `none`/`milestones`/`all`, `progress_flush_interval_secs`), and type defaults (`default_queue`, `timeouts`, `retry_policy`, `retention_days`) via traits. |
+| `gts.cf.core.tasks.task.v1~` | Base type | Task type base. Concrete task types are **derived at runtime by consuming gears** (not shipped here); determines input/output schemas; may declare concurrency limits, a default child limit (`max_active_children`, §3.1 Child limit), a derived dedup identity (`dedup`) with optional supersession (`supersede`), progress settings (`progress_events`: `none`/`milestones`/`all`, `progress_flush_interval_secs`), execution rules (`registered`, `on_worker_lost`: `requeue`/`end`, `worker_cancel`: `forbidden`/`allowed`; §3.1 Registered tasks), and type defaults (`default_queue`, `timeouts`, `retry_policy`, `retention_days`; `0` keeps tasks forever) via traits. `timeouts`, `retention_days`, and the execution rules can be overridden in config by type pattern (§4.1 `task_types`). |
 | `gts.cf.core.tasks.queue.v1~` | Base type | Queue. `kind` is `dispatch` (default) or `dead_letter`. A `dead_letter` queue (well-known instance `dead_letter`) only holds parked `dead_lettered` tasks: it is never claimable and declares no dispatch settings; the `dead_lettered` state says the task ended and can be re-enqueued, the queue says where it is parked (DLQ listing, metrics, PDP queue constraints). Dispatch queues (well-known instances `default`, `system`; `system` is `operated_by: platform`) declare who runs them (`operated_by`), optional `accepted_types`, concurrency, queue depth limit (`queue_max_queue_depth`), timeouts, retry, DLQ, worker blacklist (`blacklist_failure_threshold`, `blacklist_duration_minutes`), and optional default progress settings (`progress_events`, `progress_flush_interval_secs`). |
 | `gts.cf.core.tasks.entry.v1~` | Base type | Task entry type base, with pre-defined derived kinds `entry_work`/`entry_observation`/`entry_issue`/`entry_note`/`entry_measurement`. |
 | `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` | Derived types (×26) | Lifecycle event types — derived from the Event Broker base event type `gts.cf.core.events.event.v1~`; each narrows `data` to its payload contract and fixes the `topic`, `partition_key`, and `allowed_subject_types` traits. See §3.2 Event Producer. |
@@ -774,6 +789,13 @@ OoP path:   Caller passes SecurityContext → SDK REST client → (bearer token)
 
 When the Task Engine runs out of process (§3.8 Out-of-process deployment), `ClientHub` returns the SDK's REST client instead of the local adapter. It calls the same REST API, so the OoP path is the REST path and keeps the same security.
 
+The wiring is the framework's, not the gear's own:
+
+- **Contract**: `TaskEngineApi` is declared with `#[toolkit_contract::contract(gear = "task-engine", version = "v1")]`. The SDK also gives its HTTP binding (`task_engine_api_rest_http_binding()`: one route per method under `/task-engine/v1`), the REST client `TaskEngineApiRestClient`, and the directory-resolving client `TaskEngineApiRestResolvingClient` (feature `rest-client`). The REST client is written by hand, because worker calls take a `Lease` and two of them return it on failure, which the generated client cannot express.
+- **Provider**: the gear declares `#[toolkit::provides(contract = task_engine_sdk::TaskEngineApi, local = self.local_client, transports = [local, rest])]` and calls `wire_task_engine_api` at the end of `init`. At startup the framework checks the HTTP binding against the contract, so a method without a route stops the start. The wiring is read from `gears.task-engine.clients.provides.task_engine_api`; the default is the local adapter.
+- **Consumer**: a gear declares `#[toolkit::consumes(contract = task_engine_sdk::TaskEngineApi, from = "task-engine")]`. With the engine in the same process it gets the local adapter. Without it, it gets the resolving client, which asks the directory for the engine on every call, or uses the address in `gears.<consumer>.clients.consumes.task-engine.endpoint`. While no engine is known a call fails with `service_unavailable` and nothing is sent; a call that takes the lease by value gives the lease back.
+- **When the client is available**: the framework wires consumed contracts after every gear's `init`. A gear that must also run without the engine in its process takes the client in `post_init` or in its lifecycle entry, not in `init`, and names no `deps = [task_engine]`.
+
 Every `TaskEngineApi` method requires `&SecurityContext` as its first parameter (per ToolKit SDK-first pattern). The local client adapter (`domain/local_client.rs`) implements the SDK trait and delegates to domain services, passing `SecurityContext` through. Domain services call `PolicyEnforcer` for authorization decisions and `SecureConn` for tenant-scoped DB access — identical to the REST handler path.
 
 Other gears obtain the client via `ClientHub`:
@@ -842,6 +864,7 @@ Responsibilities:
 - Atomic claim (ADR-0008, through `toolkit_db::secure::claim`): each queue yields its next candidates in PRD §5.2 order with a plain scoped read, and across queues the claim takes `critical` candidates first (oldest first), then rotates between its queues, starting at the queue after the one its previous claim started at; queue listing order has no effect (§4.6 Task Assignment). Concurrency slots are reserved with guarded `+k` updates before any task write; then guarded `queued → claimed` updates assign up to `max_tasks` tasks, each with its own lease, unused reservations are settled, and all of it commits in one transaction in the lock order of §3.7 Lock ordering. Two workers cannot claim the same task. Waiters on one node with the same subject, compiled scope, and queue set share one database claim (node-local coalescing). All queues in one claim request **MUST** resolve to a single task domain (§3.8); a multi-domain claim is rejected `invalid_argument` `400` — there is no order between domains. `attempt` is incremented here (the single authoritative increment point). The same guarded update sets a random UUID v4 `lease_token` (not v7: its timestamp part is predictable), `assignee_subject = ctx.subject_id`, and `lease_epoch + 1` (SDK `Lease`, §3.2 SDK Security Model).
 - Resolve and maintain effective queue-depth limits (config override → queue GTS `queue_max_queue_depth` → config default `queue_max_queue_depth`; `tenant_max_queue_depth`, `tenant_max_deferred_tasks` and `global_max_queue_depth` from config) into the sampled ceilings (queue-wide and domain-wide) and `te_tenant_queue_backlog.limit_value` (per tenant), and keep the per-tenant counters consistent on every pending-set transition (§3.1 Queue-depth accounting); bulk move re-admits against the destination queue per task
 - Enforce multi-dimensional concurrency limits: per-queue global, per-queue per-tenant, per-type global, per-type per-tenant — a candidate is assigned only if **every** dimension has capacity. A dimension at capacity blocks only the tasks it governs: the candidate is skipped, the saturated scope is excluded from the rest of the scan, and the claim proceeds to other tenants'/types' tasks (§4.6 Task Assignment). The claim returns `429 CONCURRENCY_LIMIT` only when nothing could be assigned and at least one eligible task was skipped for capacity
+- Answer idle claims from the ready index, without a database call and without a worker session; address tasks to one worker or a group; let N different workers take the members of a task set (§3.2 Ready Index, ADR-0020)
 - Support long-poll claiming: if no tasks available and timeout specified (clamped to `claim_max_wait_secs`, default 50 s), park (no DB connection, no admission permit) and retry on a `newTask` or `slotReleased` signal **or** on the node's queue-watcher tick, so wake-up works across nodes (§3.2 Signal System)
 - Heartbeat processing (ADR-0017): one guarded update renews the worker session (`te_worker_sessions`, `WHERE session_id = ? AND worker_subject = ctx.subject_id AND status = active`), then one read checks each listed lease (`lease_token`, `assignee_subject`, `session_id`, state; mismatch → `LEASE_LOST` for that lease) and returns the control response (cancel flag, pause flag, current state). No `te_task_state` row is written. Workers holding several leases **SHOULD** use the batch heartbeat endpoint; the SDK worker runtime does this automatically. Session expiry requeues the session's tasks via the **same retry-policy backoff** as an explicit failure (transition to `scheduled` with computed `run_after`, not immediate `queued`) — see §4.6 sessionScan
 - **Worker identity** (PRD §5.6): every claim carries `worker_id` (1–128 chars, `[A-Za-z0-9._:-]`; missing or malformed → `invalid_argument` `400`). The engine stores the pair (`assignee_subject` = `SecurityContext.subject_id`, `assignee` = `worker_id`) on the claimed task, and uses the same pair as the worker key in `te_worker_blacklist`, events, and logs. The pair is not a credential; worker writes are fenced by `lease_token` and `assignee_subject`
@@ -939,7 +962,7 @@ On the PostgreSQL/MySQL production profile, retention is realized primarily by *
 
 Maintenance sequence (per domain), during bucket `c`, for slot `s = (c + 1) mod N` holding bucket `B = c + 1 − N` (its newest rows are at least `(N − 2) × W ≥ drop_horizon_days` old):
 1. **Mark**: in one short transaction, read the `te_ring_state` row of slot `s` with `lock_exclusive()` and set it to `recycling` for bucket `B`. This is a fence, not a timer: every write for a task of an old bucket locks the same row first (§3.7 *Ring fence*). So the mark waits for writers that already hold the row, and every writer after it sees `recycling` and writes to the `_retained` tables. When the mark commits, nothing can write into `s` any more, and step 2 starts at once.
-2. **Hard limit**: force-cancel non-terminal tasks older than `hard_retention_days` through `finalize()` with `forcibly_cancelled` (§4.6 Terminal Transition), in bounded batches; they then become terminal history like any other.
+2. **Age limit of unfinished tasks**: force-cancel non-terminal tasks older than `retention.max_unfinished_age_days` (`0` = no such limit; separate from the retention limits, so long or unlimited retention does not switch it off) through `finalize()` with `forcibly_cancelled` (§4.6 Terminal Transition), in bounded batches; they then become terminal history like any other.
 3. **Rescue**: copy into `te_*_retained` (batched, idempotent) every row in slot `s` of a task that must outlive it:
    - the task is still **non-terminal**; or
    - the task is terminal and `terminal_at + effective_retention > now` — late completions, longer type policies, and **tenant legal holds**.
@@ -961,6 +984,10 @@ On SQLite (dev/test/low-volume) partitioning is unavailable: the same tables are
 Lifecycle events are published via the **Event Broker SDK managed outbox producer** (`event_broker_sdk::DbProducer` + `ProducerOutboxQueue`, `outbox` feature) — the Task Engine does **not** hand-roll an outbox table, a relay, or a broker-delivery handler. Publishing through the Event Broker SDK is a **mandated platform standard** (all gears use it), so there is no ADR for the choice itself; the producer-surface, dedup-mode, and partitioning decisions below are the only Task-Engine-specific detail.
 
 Design:
+- **One topic, many event types** (PRD §5.10). Every event goes to the one topic `gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1`; the event type is the only thing that tells events apart. The producer declares that one topic and the pattern `gts.cf.core.events.event.v1~cf.core.tasks.*` for its event types. There is no topic per event type, per queue, or per tenant.
+- **`p1` and `p2` event types** (PRD §5.10). The schemas of all 26 event types are registered, so the contract is complete from the first release. The engine emits 20 of them in `p1`. The other six are emitted from `p2`, with the feature that causes each: `TaskProgressed` (progress events), `TaskCheckpointed` (checkpoints), `TaskDeadLettered` (dead-letter queues), `TaskReassigned` (reassignment), `WorkerBlacklisted` (worker blacklist), `ConfigUpdated` (runtime configuration updates). Text below that describes these six describes their `p2` behavior. A task that leaves a wait is recorded as `TaskResumed`; `TaskQueued` is for every other way into the queue.
+- **Suppression by event type** (PRD §5.10 Event Type Suppression, `p1`). `event_producer.suppressed_event_types` (§4.1) is a list of patterns: the GTS identifier of an event type, or the start of such identifiers followed by `*`. At startup the engine resolves the patterns to a set of event types; a pattern that matches no published type fails configuration validation with the pattern in the message. On each event the order is: write the event to `te_events` (always), then, if its type is in the set, count it (`te_events_published{outcome="suppressed"}`) and stop; otherwise `enqueue` it to the outbox. A suppressed event therefore never enters the outbox, and the history is complete. Suppression is checked before the producer binding, so a suppressed event never waits for the broker.
+- **`taskTimedOut` and wait timeouts**. `finalize()` adds `TaskTimedOut` only for a deadline of the task itself (`queue`, `assignment`, `execution`, `heartbeat`, `lifetime`), which is the closed set `timeout_type` of its schema. When the timeout of a wait ends a task, the events are `WaitTimedOut` (`on_timeout = fail`) and `TaskFailed` (`result_code = timed_out`); no `TaskTimedOut` is written or published.
 - Lifecycle events are `TypedEvent` structs covering the full PRD §5.10 event-type set: `TaskCreated`, `TaskQueued`, `TaskClaimed`, `TaskStarted`, `TaskCompleted`, `TaskFailed`, `TaskCancelRequested`, `TaskCancelled`, `TaskPaused`, `TaskUnpaused`, `TaskCheckpointed`, `TaskProgressed`, `TaskWaiting`, `TaskResumed`, `TaskRetrying`, `TaskReassigned`, `TaskDeadLettered`, `TaskTimedOut`, `SlaBreached`, `WaitConditionSet`, `WaitConditionSatisfied`, `WaitTimedOut`, `WorkerBlacklisted`, `ConfigUpdated`, `QueueHeld`, `QueueReleased`. Naming: the struct name is PascalCase (`TaskCreated`), the short name used in this document and in the API is camelCase (`taskCreated`), `te_events` stores its enum discriminant (`event_type_code`), and the GTS type-name segment is its snake_case form (`…cf.core.tasks.task_created.v1~`). Each event's `type` is a Task-Engine **derived event type** of the Event Broker base event type — `gts.cf.core.events.event.v1~cf.core.tasks.<event>.v1~` (e.g. `…cf.core.tasks.task_claimed.v1~`) — registered in `types_registry` at startup. Each type narrows `data` to its payload contract and fixes its traits: `topic` (`gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1`), `partition_key` (`/subject`), and `allowed_subject_types`; see [`schemas/types/`](./schemas/types/). The Task Engine does **not** define an event/topic base type of its own — these derive from the Event Broker base types. Each emitted event also carries a **stable unique event ID** (the `te_events.id` assigned in the same transaction) and `subject = task_id` with `subject_type` = the task's GTS type (task-scoped events allow any type derived from `gts.cf.core.tasks.task.v1~`). Queue-scoped events (`ConfigUpdated` — one per affected queue per config save, see §3.3 `/admin/config` — `WorkerBlacklisted`, `QueueHeld`, and `QueueReleased`) use the queue ID as `subject` and the queue type `gts.cf.core.tasks.queue.v1~` as `subject_type`; `WorkerBlacklisted` carries the worker identity in `data.worker`. `TaskReassigned`, `WorkerBlacklisted`, and `ConfigUpdated` back the "MUST be recorded in the event history" requirements in PRD §5.6 and §5.2. `TaskProgressed` is emitted only by the Progress Cache flush (§3.2 Progress Cache). Task-scoped events also carry the task's current `queue` and, when a subject's API or worker call caused the event, that subject as `actor` (absent for engine-caused events such as timeouts and cascades), so consumers can route and audit without reading the task back. Published events never carry a task error's `message` or `context`, because they are free text that may echo payload data (PRD §6.1 Data Protection); `taskFailed` and `taskRetrying` carry only `domain`, `code`, `fault`, and `retryable`. Task-scoped event payloads carry the task's `resource_refs` (PRD §5.1 Resource References) so consumers can route per resource without a read-back. They carry each reference's type and ID only, never `verified`, `checked_actions`, or `verified_until`: an event is a snapshot that may arrive late, so it must not be used for access decisions. A consumer that acts on a resource reads the task, or uses the task lookup (§3.3), and decides with its own rights. Consumers dedup on the stable event ID (at-least-once delivery); wait-condition resolution is idempotent so a duplicate event cannot satisfy a wait twice
 - **One producer and outbox per task domain** (§3.8), since an event can commit with its state change only in the task's own database. At startup, in each domain database, `event_producer.rs` runs the SDK producer-registration and toolkit-db outbox migrations, builds a `DbProducer` (`EventBrokerApi` from `ClientHub`, `DbDeduplication::managed(ProducerMode::Monotonic)`, identity `task-engine/<domain>`) and binds a `ProducerOutboxQueue` named `<outbox_queue>-<domain>`
 - Domain services **enqueue** each event in the state-change transaction on the task's domain producer: `producers[domain].enqueue(&txn, TaskClaimed { .. })`. The SDK does not call the broker while the txn is open. `ConfigUpdated` uses the `default` domain (home of `te_runtime_config`); `WorkerBlacklisted` uses the queue's domain. Per-task order holds, because a task never changes domain; queue-scoped events from different domains have no mutual order
@@ -1044,7 +1071,68 @@ Design:
 
 Signals are enqueued into tokio broadcast channels, deduplicated by type, and dispatched by the signal processing loop. **Signals are in-process wake-up hints, never the source of truth**: correctness and the multi-instance default deployment (§3.8) must not depend on them crossing nodes.
 
-**Cross-node wake-up (queue watcher)**: every node runs one *queue watcher*. For each queue that has at least one parked long-poll waiter **on that node**, it issues a single cheap existence probe every `claim_poll_interval_ms` (default 1000, jittered ±20% to avoid synchronized probing) — `SELECT … WHERE queue_id = ? AND state_code = queued LIMIT 1` on `ix_te_task_state_queue_dispatch` (a `queued` task is always past its `run_after`, see §3.7 `te_task_state.run_after`) — and on a hit raises a local `newTask` signal for the queue. Work enqueued, resumed from a wait, or released from `scheduled` on **any** node (timer shards run on whichever node holds them, §3.8) is therefore seen by every node's parked workers within one poll interval, and a queue whose queued tasks are blocked only by capacity keeps matching the probe so its waiters retry each tick. The cost is `queues-with-waiters × nodes ÷ interval` probes — independent of the number of parked workers, so it is compatible with 5,000 parked connections per node (§3.9) and holds no admission permit. A signal or tick wakes **one** claim per waiter group, not every parked waiter: node-local claim coalescing (§4.6 Task Assignment) serves the group's waiters from that one claim. Same-node events still wake waiters immediately through the local signals. The Cluster gear is **not** required for this; Cluster pub/sub remains only an optional latency optimization (§4.8).
+**Cross-node wake-up (queue watcher)**: every node runs one *queue watcher*. For each queue that has at least one parked long-poll waiter **on that node**, it issues a single cheap existence probe every `claim_poll_interval_ms` (default 1000, jittered ±20% to avoid synchronized probing) — `SELECT … WHERE queue_id = ? AND state_code = queued LIMIT 1` on `ix_te_task_state_queue_dispatch` (a `queued` task is always past its `run_after`, see §3.7 `te_task_state.run_after`) — and on a hit raises a local `newTask` signal for the queue. Work enqueued, resumed from a wait, or released from `scheduled` on **any** node (timer shards run on whichever node holds them, §3.8) is therefore seen by every node's parked workers within one poll interval, and a queue whose queued tasks are blocked only by capacity keeps matching the probe so its waiters retry each tick. The cost is `queues-with-waiters × nodes ÷ interval` probes — independent of the number of parked workers, so it is compatible with 10,000 parked connections per node (§3.9) and holds no admission permit. Same-node events still wake waiters immediately through the local signals. The Cluster gear is **not** required for this: the watcher tick is the safety net under the two requirements below.
+
+**Design requirements for wake-ups** (p1):
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-design-wake-per-task`
+
+  **Wake as many claims as there are tasks.** A signal for one ready task (or one freed slot) **MUST** wake one parked claim of that queue, not all of them; `n` signals wake at most `n` claims. The cost of a new task then does not grow with the number of parked claims (10,000 per node, §3.9).
+  - A woken claim that finds nothing it may take (the task belongs to another tenant or scope) **MUST** pass the wake-up to the next parked claim. One signal is passed on at most 32 times; after that the remaining claims find the task on their tick. A claim that lost the race or stands at a concurrency limit passes nothing on.
+  - A woken claim that took all it asked for (`max_tasks`) **MUST** wake one more claim, because the queue may hold more. The chain ends at the first claim that takes less.
+  - A signal without a task count (the background round, a lost cluster watch) wakes a small fixed number of claims per queue (8).
+  - Wake-ups are not chosen by tenant in p1. A wake-up keyed by `(queue, access scope)` is p2.
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-design-cross-node-signal`
+
+  **Signal between nodes through the Cluster gear only.** A node that makes a task ready **MUST** tell the other nodes through the cache of the Cluster gear (profile `task-engine`), and use no other channel: no message broker, no database `LISTEN`, no node-to-node calls.
+  - **Send.** The node writes the key `ready/<queue id>/<node id>` with a short TTL (`cross_node_signals.key_ttl_secs`, default 60). Signals of one queue are merged: at most one write per queue, node and `cross_node_signals.merge_interval_ms` (default 50), however many tasks became ready.
+  - **Receive.** Every node holds one prefix watch on `ready/`. A change of a key written by another node wakes **one** local parked claim of that queue (the claim wakes the next if it finds more than it takes) and makes the node's ready-index entries of that queue stale. A node ignores its own keys and does not send a received signal on.
+  - **A hint, not the truth.** The key names no task and gives nobody a task; the guarded update of the claim round still decides (ADR-0008). A lost or late signal costs at most one `claim_poll_interval_ms`. On `Lagged` or `Reset` of the watch the node signals all its queues. Failed writes are not retried.
+  - **Optional.** Without a Cluster gear, without a cache bound to the profile, without prefix watch, or with `cross_node_signals.enabled: false`, the engine starts and runs on the watcher tick alone. The gear declares no hard dependency on the Cluster gear.
+  - **Cost.** Writes: at most `queues with new work × nodes ÷ merge interval` (20 per second for one busy queue on one node). Watch events: each write reaches every node once. Neither depends on the number of parked claims.
+
+#### Ready Index
+
+**ID**: `cpt-cf-task-engine-component-ready-index`
+
+Serves PRD §5.6 Idle Claims, Task Targets and Task Sets ([ADR-0020](ADR/0020-idle-claim-scalability.md)). The goal: a claim that can get nothing is a memory lookup, and the database load follows the claimable work, not the number of workers.
+
+**Scale.** p1 is built and tested for 10,000 clients and 1,000 tasks running in parallel; p2 for 1,000,000 clients and 100,000 running tasks (PRD §6.1 Capacity). The index is the part that makes the number of clients irrelevant to the database; what p2 still adds is listed at the end of this section.
+
+**The index.** Per node, in memory: one entry per `(queue_id, access scope)` that a claim asked about, holding `Ready`, `Empty` or `Blocked`, when it was read, and the signal count it was read at. The access scope is the compiled scope of the claim (§3.3), so all workers that may see the same tasks share an entry: with tenant-scoped policies, one entry per queue and tenant, however many workers the tenant has. It is a hint and never the source of truth (same rule as signals). With task targets (below) the key gains `target_key`.
+
+| Event | Effect on the index |
+|---|---|
+| A claim asks about an entry that is unknown, older than `claim_poll_interval_ms`, or read before the last local signal | One existence probe, `SELECT … WHERE queue_id = ? AND state_code = queued LIMIT 1` under the claim's scope, on `ix_te_task_state_queue_dispatch`. Claims that arrive together wait for one probe (a gate per entry). The answer is stored as `Ready` or `Empty` |
+| A local signal (`newTask`, `slotReleased`: a task became `queued` or a slot was freed on this node) | The signal count goes up: every stored answer is stale, and parked claims wake and ask again |
+| A claim round took nothing and skipped nothing for capacity | The entries it found `Ready` become `Empty` |
+| A claim round took nothing and skipped a candidate for capacity | The entries it found `Ready` become `Blocked` |
+| The index is full (`ready_index_max_entries`) | The entries nobody asked about for longest are dropped |
+
+There is no background refresher: an entry is refreshed only when a claim asks about it, so a queue nobody claims from costs nothing. The cost is at most one probe per entry in use and poll interval, on each node.
+
+**Idle path.** A claim asks the index about each of its queues. If none is `Ready`, it runs no claim round and writes nothing. If one is `Blocked` and none is `Ready`, the claim counts as skipped for capacity (`429`, as before). Then, if the claim asked to wait and the node has fewer than `claim_parked_max` parked claims, it parks; it wakes on a local signal or after `claim_poll_interval_ms` and asks the index again. Otherwise it is answered at once. If a queue is `Ready`, the claim runs the round of §4.6 over all its queues.
+
+**Empty answers.** `200` with no claims and no `session_id`. When the claim did not wait its time (it asked for no wait, it was above `claim_parked_max`, or the node is stopping), the answer carries `retry_after_ms` and the `Retry-After` header: `claim_idle_retry_after_secs`, 20% more or less, spread evenly over the claims of the node. A claim that waited its time gets none: it claims again at once and parks again. The SDK worker loop sleeps for the given time before its next claim.
+
+**Worker session.** A claim opens no session before it takes a task. The round gets the worker's `session_id` if it named one. In the take step, a round without a session uses a new identifier and inserts the session row after the task rows, only if a task was taken. A round with a session renews it with a guarded update that also checks `worker_subject` and `worker_id`; if that matches no row the round is rolled back and run once more without a session. A claim that takes nothing writes nothing, and a worker that holds no task has no row and sends no heartbeat.
+
+**What is measured.** Per node: claim requests, probes, claim rounds and parked claims (`ClaimService::load`), and the counters `te_claim_idle` and `te_claim_fruitless` (§4.3).
+
+**Not built yet (still p1).** Task targets and task sets, described below; the reuse of a claim's authorization (`claim_scope_cache_secs`), without which every claim still calls the PDP once.
+
+**For p2.** With 1,000,000 clients the remaining costs are the PDP call per claim, one probe per entry and interval on every node, and one entry per access scope. p2 removes them with the authorization reuse above, the Cluster-fed index (§4.2), and targets, which let clients with their own scope share one grouped read.
+
+**Claim key with targets.** `(queue_id, target_key)`. `target_key` is the nil UUID for a task without a target, else UUID v5 over (target kind, owner tenant, subject or group name, `worker_id` if given). A worker's claim keys are, per named queue: the nil key, its own two keys (subject, and subject with `worker_id`), and one key per group it names (at most `claim_max_groups`). With targets, the index also reads the targeted keys of a queue in one grouped read per interval (`SELECT target_key, COUNT(*), MAX(queued_at) … AND target_key > nil GROUP BY target_key`, at most `ready_index_scan_rows_max` rows; over the bound the queue counts as dense and every targeted key of it as ready), and remembers per worker a round that found nothing it may take (a bounded LRU), for example a task set of which it already holds a member.
+
+**Targets.** The create request takes `target`: `{ "worker": { "subject_id", "worker_id"? } }` or `{ "group": "<name>" }`. The claim request takes `groups: []`. A worker target is checked against `ctx.subject_id`, never against the request body. The named groups are sent to the PDP as the resource property `target_group` of the `claim` action; a returned constraint is applied to every candidate read. Without such a policy a group name is routing only.
+
+**Order with targets.** Per queue the claim reads one candidate stream per ready key, each already in `(urgency_code, priority, created_at, task_id)` order, and takes from them in this order: the worker's own keys, then its groups in the order named, then the nil key. The `round_robin` probe and tenant fairness apply to the nil key only. The critical pass (§4.6) reads the `critical` head of every ready key of the claim.
+
+**Task sets.** `copies: N` on create writes N member tasks in the create transaction, with `set_id` (the ID of member 0) and `set_index`; queue depth admission counts N. In the take step of a claim, a candidate with a `set_id` first inserts `(set_id, worker_subject, worker_id, task_id)` into `te_set_claims`. A primary-key conflict with another `task_id` makes the candidate a skip (no counter is reserved for it, and the fruitless memo is updated); a conflict with the same `task_id` is a re-take by the same worker and goes on. The insert and the guarded `queued → claimed` update are in one transaction, so a lost race on the task row rolls the insert back with it.
+
+**With the Cluster gear.** Not needed. The optional ready-task cache (§4.2) can feed the same index by watch instead of by tick; the tick stays as the safety net.
+
 
 ### 3.3 API Contracts
 
@@ -1205,6 +1293,7 @@ All authenticated endpoints below use `.authenticated()` + `.require_license_fea
 | Method | Path | Description | Auth Action |
 |---|---|---|---|
 | `POST` | `/tasks` | Create task. `urgency: critical` also needs `expedite`; `parent_task_id` needs `parent_lease_token` (the parent's lease, held by the caller); each predecessor needs `read` (PRD §5.9) | `create` |
+| `POST` | `/tasks/register` | **Register a running task** (PRD §5.6 Registered Tasks): the body is `{task, worker_id, lease_secs}`: `task` is a create body, `worker_id` is required, `lease_secs` is optional. Creates the task in `running`, opens a dedicated session, and returns `{task, lease, session_id, domain}` (`201`). `Idempotency-Key` is required; a replay returns `200` with the same task and, while it is unfinished, the same lease. Only for types with `registered: true` (`400` otherwise). Never waits: a full concurrency scope → `429` (`CONCURRENCY_LIMIT`), a held queue → `400` (`failed_precondition`) | `create` and `claim` |
 | `GET` | `/tasks/{id}` | Get task by ID. Embedded lists are capped as at search `view=full` (§3.3 Bounded responses); complete lists come from the paged endpoints | `read` |
 | `GET` | `/tasks/{id}/lookup` | Task lookup for resource gears: only owner tenant, type, `created_by`, `owner_id`, state, lease holder, lease epoch, and resource references; unfinished tasks only, otherwise `404` (§3.3 Task lookup for resource gears) | `lookup` |
 | `POST` | `/tasks/claim` | Claim up to `max_tasks` tasks (default 1, at most `claim_max_batch`) from queue(s) (long-poll). Body carries `worker_id` (required, PRD §5.6 Worker identity), optional `session_id` (ADR-0017), `queues[]`, `max_tasks`, `timeout`, optional `domain` (required only when a named queue has more than one domain, PRD §5.19 *Fixed task domain, queue domain set*; otherwise derived from the queues). Response: `session_id`, `domain`, `heartbeat_interval_secs`, `claims: [{task, lease}]`; each `lease` also carries `domain` and `session_id`, and the SDK routes every worker call by the lease's domain | `claim` |
@@ -1310,7 +1399,7 @@ Any other key → `invalid_argument` `400` naming the allowed keys. The engine a
 
 With several filters in one query, the database picks the most selective of these indexes and applies the other filters inside its range. The live table gets no extra search indexes on purpose (§3.7 *Live table maintenance*). The search-latency NFR is measured with these filters.
 
-**Bounds** (PRD §5.17): a search that can return terminal tasks must have a `created_at` range of at most `search_max_window_days`; without one the engine adds `created_at ge now − search_default_window_days`. A wider range → `invalid_argument` `400`. The range becomes a `ring_slot IN (…)` filter on the history ring (§3.7), so the cost does not grow with stored history and touches at most the slots that cover the window. A search whose `state` filter allows only non-terminal states reads only the live table and has no window. The extractor rejects `$top=0` and does not cap page size, so the handler clamps `$top` to `search_max_top` (`search_max_top_full` at `view=full`).
+**Bounds** (PRD §5.17): a search that can return terminal tasks must have a `created_at` range of at most `search_max_window_days` (`0` = any range); when the filter names exactly one task type with `type eq`, the window values of the most specific `task_types` pattern that matches the type are used instead of the global ones (§4.1); without one the engine adds `created_at ge now − search_default_window_days`. A wider range → `invalid_argument` `400`. The range becomes a `ring_slot IN (…)` filter on the history ring (§3.7), so the cost does not grow with stored history and touches at most the slots that cover the window. A search whose `state` filter allows only non-terminal states reads only the live table and has no window. The extractor rejects `$top=0` and does not cap page size, so the handler clamps `$top` to `search_max_top` (`search_max_top_full` at `view=full`).
 
 **Trashed tasks** (`deleted`, a plain query parameter): `exclude` (default) adds `deleted_at IS NULL`, `include` adds nothing, `only` adds `deleted_at IS NOT NULL` and uses `ix_te_task_results_tenant_deleted` for terminal tasks (§3.1 Recycle bin). Any other value → `400`. The count query takes the same parameter.
 
@@ -1424,7 +1513,7 @@ Mapping of Task-Engine failure conditions to canonical categories (`gts.cf.core.
 | AuthZ Resolver gear | Provides authorization decisions and query constraints (PDP) | p1 |
 | Tenant Resolver gear | Provides tenant hierarchy, subtree, barrier semantics | p1 |
 | Event Broker gear | Receives task lifecycle events; delivers inbound events for event wait conditions | p1 |
-| Cluster gear | Distributed cache for optional ready-task caching | p3 |
+| Cluster gear | Distributed cache: ready signals between engine nodes (p1, §3.2 Signal System) and the ready-task cache (p2). Optional: without it the engine runs on the watcher tick | p1, optional |
 | Resource Group Resolver gear | Group-scoped authorization policies | p2 |
 | License Resolver gear | Answers task type license checks on create and re-enqueue (§3.3 Task type license requirement) | p2 |
 | CEL evaluator crate | Evaluates match expressions for event wait conditions | p2 |
@@ -1627,6 +1716,12 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `cancellable` | BOOLEAN | Default true |
 | `parent_task_id` | UUID (nullable) | Parent task reference; same tenant (link authorization) |
 | `wait_for_children` | BOOLEAN | Default false; successful completion rejected `CHILDREN_PENDING` while a child (`ix_te_tasks_parent`) is non-terminal |
+| `target_kind` | TINYINT / SMALLINT | `none` (default), `worker` or `group` (PRD §5.6 Task Targets); fixed at creation |
+| `target_subject_id` | UUID (nullable) | Subject of a `worker` target |
+| `target_worker_id` | VARCHAR(128) (nullable) | `worker_id` of a `worker` target, if it names one process |
+| `target_group` | VARCHAR(128) (nullable) | Name of a `group` target |
+| `set_id` | UUID (nullable) | Task set of this member (PRD §5.6 Task Sets); the ID of member 0. Indexed for search: `ix_te_tasks_set` — `(owner_tenant_id, set_id, set_index)` |
+| `set_index` | INT (nullable) | Position in the set, 0 to N-1 |
 | `propagate_cancel` | BOOLEAN | Default true; cancelling this task cancels its non-terminal children |
 | `input` | BLOB | Compressed JSON (see ADR-0006) |
 | `retry_policy_json` | JSON (nullable) | Retry policy serialized |
@@ -1650,6 +1745,8 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 | `owner_tenant_id` | UUID | Denormalized from te_tasks (Scopable; required for tenant-scoped indexes) |
 | `queue_id` | UUID | **Authoritative** current queue (mutable via `/tasks/bulk/move`); drives claim dispatch index |
 | `type_id` | UUID | Denormalized from te_tasks (required for type concurrency checks during claim) |
+| `target_key` | UUID NOT NULL | Claim key part (§3.2 Ready Index): nil UUID without a target, else UUID v5 of the target. Denormalized from `te_tasks`, never changes |
+| `set_id` | UUID (nullable) | Denormalized from `te_tasks`; read by the take step for `te_set_claims` |
 | `urgency_code` | TINYINT / SMALLINT | `Urgency` discriminant (`critical` = 0, `normal` = 1, so ascending order serves `critical` first); default `normal`; **authoritative** |
 | `priority` | INT | **Authoritative** current priority (mutable via priority aging / `/tasks/bulk/reprioritize`); lower = higher priority; tenant-local (PRD §5.2) |
 | `created_at` | TIMESTAMP | Denormalized from te_tasks for covering claim dispatch order (this table is not partitioned) |
@@ -1697,8 +1794,8 @@ The task data is split into two tables — **`te_tasks`** (immutable after creat
 **Indexes**:
 - `ix_te_task_state_tenant_state` — `(owner_tenant_id, state_code, task_id)` — tenant-scoped state queries in creation order (no JOIN needed)
 - `ix_te_task_state_tenant_id` — `(owner_tenant_id, task_id)` — tenant-scoped search in creation order (§3.3 Search Parameters)
-- `ix_te_task_state_tenant_dispatch` — `(queue_id, state_code, urgency_code, owner_tenant_id, priority, created_at, task_id)` — `round_robin` probe: one range read returns the next tenant and its best task (§4.6 Task Assignment)
-- `ix_te_task_state_queue_dispatch` — `(queue_id, state_code, urgency_code, priority, created_at, task_id)` — `fifo` dispatch scan and queue-watcher probe, already in claim order, so a head read never sorts, whatever the queue depth (§4.6). `run_after` is not in the key: it would break the order and is never needed for `queued` rows (invariant above)
+- `ix_te_task_state_tenant_dispatch` — `(queue_id, state_code, target_key, urgency_code, owner_tenant_id, priority, created_at, task_id)` — `round_robin` probe (always with `target_key = nil`, §3.2 Ready Index): one range read returns the next tenant and its best task (§4.6 Task Assignment)
+- `ix_te_task_state_queue_dispatch` — `(queue_id, state_code, target_key, urgency_code, priority, created_at, task_id)` — `fifo` dispatch scan per claim key, queue-watcher probe (`target_key = nil`) and the grouped read of targeted keys (§3.2 Ready Index), already in claim order, so a head read never sorts, whatever the queue depth (§4.6). `run_after` is not in the key: it would break the order and is never needed for `queued` rows (invariant above)
 - `ix_te_task_state_session` — `(session_id)` WHERE `session_id IS NOT NULL` — requeue the tasks of an expired session; heartbeat lease checks
 - `ix_te_task_state_handoff` — `(handoff_until, bg_slot)` WHERE `handoff_until IS NOT NULL` — expired hand-off scan
 - `ix_te_task_state_assignment_deadline` — `(assignment_deadline, bg_slot)` WHERE `state_code = claimed` — assignment timeout scan
@@ -2004,7 +2101,7 @@ Latest order value per supersede group (PRD §5.1 Task Supersession). Tenant-sco
 
 **Indexes** (per partition): PK `(id, ring_slot)`; `ix_te_events_task` `(task_id, id)` — the task's history in order, for `GET /tasks/{id}/events` and the capped history at search `view=full`. Reads always add the tenant scope and `ring_slot = slot_of(task_id)`, so a lookup touches one partition (plus the small `_retained` table).
 
-`te_events` is the **immutable local audit log** and is **always** written (including `taskCreated`) in the same transaction as the state change that produced the event, regardless of the external event-publishing policy (PRD §5.10). The publishing policy (§4.1 `event_policies`, which may be `none`) governs only whether an event is additionally `enqueue`d to the outbox for external delivery — it never suppresses the local log write. `id` is the stable event ID reused by the outbound `TypedEvent` (§3.2 Event Producer), so at-least-once external delivery is safely deduplicated downstream. (Not yet possible with today's SDK, which stamps its own ID — see the TODO in §3.2 Event Producer and [#5491](https://github.com/constructorfabric/gears-rust/issues/5491).)
+`te_events` is the **immutable local audit log** and is **always** written (including `taskCreated`) in the same transaction as the state change that produced the event, regardless of the external event-publishing policy (PRD §5.10). Suppression by event type (§4.1 `event_producer.suppressed_event_types`, `p1`) and the publishing policy (§4.1 `event_policies`, `p2`, which may be `none`) govern only whether an event is additionally `enqueue`d to the outbox for external delivery — neither ever suppresses the local log write. `id` is the stable event ID reused by the outbound `TypedEvent` (§3.2 Event Producer), so at-least-once external delivery is safely deduplicated downstream. (Not yet possible with today's SDK, which stamps its own ID — see the TODO in §3.2 Event Producer and [#5491](https://github.com/constructorfabric/gears-rust/issues/5491).)
 
 #### `te_event_inbox`
 
@@ -2135,7 +2232,8 @@ One row per worker process and task domain ([ADR-0017](ADR/0017-worker-session-l
 | `session_id` | UUID (PK) | Random UUID v4, returned on claim; not a credential (every use also requires `worker_subject = ctx.subject_id`) |
 | `worker_subject` | UUID | Principal that opened the session |
 | `worker_id` | VARCHAR(128) | `worker_id` sent on claim |
-| `lease_secs` | INT | Shortest effective lease of any task the session has held; lowered by a claim, never raised |
+| `lease_secs` | INT | Shortest effective lease of the tasks the session took: set by the claim that opens the session from the tasks it took, lowered by a later claim, never raised |
+| `dedicated` | BOOLEAN NOT NULL | `true` for the session of one registered task (§3.1 Registered tasks). A claim never attaches tasks to it |
 | `lease_until` | TIMESTAMP | `last renewal + lease_secs`; renewed by heartbeat, claim, and accept |
 | `status_code` | TINYINT / SMALLINT | `active` or `expired` |
 | `bg_slot` | SMALLINT NOT NULL | Background slot computed from `session_id` (§3.8) |
@@ -2143,9 +2241,27 @@ One row per worker process and task domain ([ADR-0017](ADR/0017-worker-session-l
 
 **Indexes**: PK `(session_id)`; `ix_te_sessions_expiry` — `(status_code, lease_until, bg_slot)` — session scan; `ix_te_sessions_worker` — `(worker_subject, worker_id)` — operator views.
 
-**Lifecycle**: a claim without a valid `session_id` opens a session. Heartbeats renew it with one guarded update (`status = active AND worker_subject = ctx.subject_id`). Expiry marks it `expired`, then the session scan requeues its tasks (§4.6 sessionScan). The maintenance loop deletes expired sessions that hold no tasks. The table is small (one row per process and domain), so its heartbeat writes are cheap even though `lease_until` is indexed.
+**Lifecycle**: the first claim that takes a task without a valid `session_id` opens a session, in the transaction that takes the task (§3.2 Ready Index); a claim that takes nothing opens none. Heartbeats renew it with one guarded update (`status = active AND worker_subject = ctx.subject_id`). Expiry marks it `expired`, then the session scan requeues its tasks (§4.6 sessionScan). The maintenance loop deletes expired sessions that hold no tasks. The table is small (one row per process **that holds or held a task** and domain), so its heartbeat writes are cheap even though `lease_until` is indexed.
 
 **Scoping**: like `te_worker_blacklist`, a session is not tenant-owned (a platform worker's session holds tasks of many tenants), so the entity is `#[secure(unrestricted)]`. Request paths reach it only with `worker_subject = ctx.subject_id` in the guard; the session scan uses `allow_all()` (§2.1).
+
+#### `te_set_claims`
+
+One row per worker identity that took a member of a task set (PRD §5.6 Task Sets, [ADR-0020](ADR/0020-idle-claim-scalability.md)). It makes "one worker, one member" a primary-key conflict, so the rule holds on every backend without a lock.
+
+| Column | Type | Notes |
+|---|---|---|
+| `set_id` | UUID (PK part) | The set; the task ID of member 0 |
+| `worker_subject` | UUID (PK part) | Subject of the worker identity |
+| `worker_id` | VARCHAR(128) (PK part) | `worker_id` of the worker identity |
+| `task_id` | UUID | The member this worker took; it may take only this member again |
+| `owner_tenant_id` | UUID | Tenant of the set (Scopable) |
+| `created_at` | TIMESTAMP | |
+
+**Indexes**: PK `(set_id, worker_subject, worker_id)`; `ix_te_set_claims_task` — `(task_id)` — delete with the member.
+
+**Lifecycle**: inserted in the take step of a claim. Kept while the member exists, also after the member ended, so a worker that finished its copy cannot take another. Removed when retention removes the member (§4.6 retention), in the same batch.
+
 
 #### Partial indexes on MySQL/MariaDB
 
@@ -2208,7 +2324,7 @@ Multiple instances share the database and coordinate **without any DB-specific S
   - **Changing `bg_shards` needs no data change.** Rows keep their slots; only the ranges change. During a rolling change, nodes with the old and the new `S` hold different lock keys, so their ranges may overlap for a while. Overlap is safe (every row change is a guarded update, timer claims carry a token and `claim_until`), and no slot is left unowned while old nodes still run.
   - With `N` instances and `S ≥ N`, timer and lease processing scales horizontally to `N` nodes; if an instance dies, its shard locks release and surviving instances re-acquire them. Per-row guarded updates mean no `SKIP LOCKED` is needed inside a shard.
 - **Low-frequency singleton loops** (retention/partition maintenance, slot reconciliation): these are cheap and idempotent, so they remain a **single** global leader (advisory lock `te-maintenance`) — sharding them would add coordination cost for no throughput benefit.
-- Signal propagation: in-process tokio channels give immediate same-node wake-ups; cross-node wake-up for long-poll claims is provided by the per-node queue watcher (§3.2 Signal System), which needs no Cluster dependency, so multi-instance deployments claim new work within `claim_poll_interval_ms` of it becoming claimable.
+- Signal propagation: in-process tokio channels give immediate same-node wake-ups; cross-node wake-up for long-poll claims goes through the cache of the Cluster gear when it is there (about one merge interval, 50 ms by default) and is always backed by the per-node queue watcher (§3.2 Signal System), which needs no Cluster dependency, so multi-instance deployments claim new work within `claim_poll_interval_ms` of it becoming claimable in every case.
 
 **ID**: `cpt-cf-task-engine-design-bg-scaling`
 
@@ -2239,7 +2355,7 @@ Multiple instances share the database and coordinate **without any DB-specific S
 
 **ID**: `cpt-cf-task-engine-design-load-management`
 
-The §6.1 capacity profile targets **up to 5,000 parallel client connections** per the reference deployment while a single node's database connection pool is necessarily one to two orders of magnitude smaller. Inbound connection count therefore **MUST NOT** map 1:1 to database connections, and the engine **MUST** shed load deterministically (with `429`/`503` + `Retry-After`) rather than letting requests pile up on a saturated pool or a falling-behind control plane. This section defines that mapping and the admission-control layers.
+The §6.1 capacity profile targets **10,000 clients in p1 and 1,000,000 in p2**, with **up to 12,000 parallel client connections** per the reference deployment, while a single node's database connection pool is necessarily one to two orders of magnitude smaller. Inbound connection count therefore **MUST NOT** map 1:1 to database connections, and the engine **MUST** shed load deterministically (with `429`/`503` + `Retry-After`) rather than letting requests pile up on a saturated pool or a falling-behind control plane. This section defines that mapping and the admission-control layers.
 
 #### Connection → DB-connection mapping
 
@@ -2247,11 +2363,13 @@ The §6.1 capacity profile targets **up to 5,000 parallel client connections** p
 
 Three independent concurrency limits sit between a client socket and a database row:
 
-1. **HTTP accept concurrency** — the Axum/hyper server accepts up to `max_client_connections` sockets (target: 5,000/node). Most of these are **idle long-poll claims** parked on the `newTask` signal channel (§3.2 Signal System). A parked long-poll **holds no database connection and no admission permit** — it only touches the DB during a short claim attempt, then releases everything and re-parks. This is what makes 5,000 connections viable on a ~32-connection pool: connection count is decoupled from DB concurrency by design.
-2. **Admission permits (per node)** — every **DB-bound** request section acquires one permit from a bounded in-process semaphore (`admission.max_inflight_db_requests`, default 512) before it may touch a domain pool. Acquisition is bounded by `admission.acquire_timeout_ms` (default 100 ms); on timeout the request is shed with `429 Too Many Requests` (`resource_exhausted`) + `Retry-After`. This caps the number of requests that can *compete* for DB connections and provides fast, fair back-pressure well before the pool itself is exhausted. **Reserved execution-path permits**: on top of the shared pool, `admission.execution_reserved_permits` (default 64, so 576 in total) are usable only by the execution path — `heartbeat`, `complete`, `fail`, `release`, and `cancel`. Those requests take a reserved permit first and fall back to the shared pool; every other class (claims, creates, reads) uses only the shared pool. A claim holds its permit for a whole transaction, so without the reserve a burst of claims could take every permit and shed heartbeats, and shedding that lasts longer than about two heartbeat intervals expires sessions.
+1. **HTTP accept concurrency** — the HTTP server of the host accepts up to its connection limit (target: 12,000 sockets per node). The limit is a setting of the host or of the proxy in front of it; the engine has no setting for it. Most of these are **idle long-poll claims** parked on the `newTask` signal channel (§3.2 Signal System). A parked long-poll **holds no database connection and no admission permit** — it only touches the DB during a short claim attempt, then releases everything and re-parks. This is what makes 12,000 connections viable on a ~32-connection pool: connection count is decoupled from DB concurrency by design.
+2. **Admission permits (per node)** — every **DB-bound** request section acquires one permit from a bounded in-process semaphore (`admission.max_inflight_requests`, default 512) before it may touch a domain pool. Acquisition is bounded by `admission.acquire_timeout_ms` (default 100 ms); on timeout the request is shed with `429 Too Many Requests` (`resource_exhausted`) + `Retry-After`. This caps the number of requests that can *compete* for DB connections and provides fast, fair back-pressure well before the pool itself is exhausted. **Reserved execution-path permits**: on top of the shared pool, `admission.execution_reserved_permits` (default 64, so 576 in total) are usable only by the execution path — `heartbeat`, `complete`, `fail`, `release`, and `cancel`. Those requests take a reserved permit first and fall back to the shared pool; every other class (claims, creates, reads) uses only the shared pool. A claim holds its permit for a whole transaction, so without the reserve a burst of claims could take every permit and shed heartbeats, and shedding that lasts longer than about two heartbeat intervals expires sessions.
 3. **DB connection pool (per domain, per node)** — `DbManager` sizes each domain pool to `db_pools.per_domain_max_conns` (default 32) with a short `db_pools.acquire_timeout_ms` (default 250 ms). A pool-acquire timeout is treated as an overload signal and mapped to `503 Service Unavailable` + `Retry-After` (fail fast, do not queue unboundedly inside SeaORM). **Reserved execution-path connections**: reserved permits alone do not protect heartbeats, because claims and creates could still hold every pool connection. So `db_pools.execution_reserved_conns` (default 4) of each domain pool are usable only by the execution path. Every other class first takes a per-domain gate of `per_domain_max_conns − execution_reserved_conns` (default 28) slots, with the same acquire timeout, and only then a pool connection; the execution path skips the gate. A burst of claims or creates therefore leaves at least the reserve free for heartbeats and completions.
 
-Because `max_inflight_db_requests` (512) > `per_domain_max_conns × domains`, the admission semaphore is the *primary* shedding point and the pool timeout is the *safety net*; both are far below the 5,000 accepted connections. The permit is scoped to the DB-bound section only — long-poll wait, request parsing, and response serialization run outside it.
+**Parked claims are capped.** A node parks at most `claim_parked_max` claims (default 10,000, below the connection limit of the host), so heartbeats and writes always find a free socket. With the default, every client of the p1 profile (10,000) can wait for work on one node, and 2,000 sockets stay for all other requests. A claim above the cap, and every claim that finds nothing without asking to wait, gets `204` with `Retry-After`. This is what lets a fleet far larger than the connection limit use the engine: its workers check in at the rate `claim_idle_retry_after_secs` sets, and each check-in is a memory lookup (§3.2 Ready Index).
+
+Because `max_inflight_requests` (512) > `per_domain_max_conns × domains`, the admission semaphore is the *primary* shedding point and the pool timeout is the *safety net*; both are far below the 12,000 accepted connections. The permit is scoped to the DB-bound section only — long-poll wait, request parsing, and response serialization run outside it.
 
 #### Admission control on create / write
 
@@ -2268,7 +2386,7 @@ Concurrency limits (§5.2) and rate limits (§5.21) push back on the *claim/exec
 
 **ID**: `cpt-cf-task-engine-design-write-budget`
 
-Write rates at the §6.1 profile, so index design and hardware sizing account for them explicitly. **Rates** are given at the **peak** create rate (1,000 creates/s, 100K running tasks, default settings), which sizes I/O, WAL, and vacuum; **storage** is sized from the **average** rate the capacity profile implies (900M tasks over 180 days ≈ 5M creates a day ≈ 58/s), which sizes tables and the ring. Running at the peak for the whole retention period would store ≈ 1.6 × 10¹⁰ tasks — 17× the profile — and needs more task domains:
+Write rates at the §6.1 profile, so index design and hardware sizing account for them explicitly. The table is sized for the p2 figure of running tasks (100,000; p1 needs 1,000), so p1 has headroom of two orders of magnitude here. **Rates** are given at the **peak** create rate (1,000 creates/s, 100K running tasks, default settings), which sizes I/O, WAL, and vacuum; **storage** is sized from the **average** rate the capacity profile implies (900M tasks over 180 days ≈ 5M creates a day ≈ 58/s), which sizes tables and the ring. Running at the peak for the whole retention period would store ≈ 1.6 × 10¹⁰ tasks — 17× the profile — and needs more task domains:
 
 | Source | Rate | Mitigation |
 |---|---|---|
@@ -2312,7 +2430,7 @@ gears:
       lease_scan_interval_ms: 1000        # session scan + assignment/execution/hand-off deadline scan interval
       lease_scan_limit: 1000              # max expired sessions or due tasks handled per shard per scan
       session_requeue_batch: 500          # tasks of one expired session requeued per transaction (ADR-0017)
-      default_lease_duration_secs: 30     # lease when the task sets no heartbeat_timeout; a session's lease is the shortest lease of its tasks; workers heartbeat every lease/3
+      default_lease_duration_secs: 30     # lease when no level sets heartbeat_timeout_secs (register call → task_types override → type trait → queue → this); a new session takes the shortest lease of the tasks of its first claim, and a later claim can only shorten it; workers heartbeat every lease/3
       creator_authority:
         default_verification_age_secs: 86400  # when the type sets no authority.max_verification_age_secs
       task_lookup:
@@ -2321,7 +2439,12 @@ gears:
       default_assignment_timeout_secs: 300  # assignment timeout when no level sets one; every claimed task has one, which bounds a revoked worker that never calls start (PRD §5.3, ADR-0016)
 
       event_producer:                     # event_broker_sdk::DbProducer (feature: outbox); one per task domain
-        topic: "gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1"
+        enabled: false                    # publishing is off until set; the history is written either way
+        topic: "gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1"  # the one topic of every event type
+        suppressed_event_types: []        # event types that are not published (PRD §5.10 Event Type Suppression): GTS identifiers of
+                                          # Task Engine event types, or a prefix followed by `*`; e.g.
+                                          # ["gts.cf.core.events.event.v1~cf.core.tasks.task_claimed.v1~", "gts.cf.core.events.event.v1~cf.core.tasks.wait_*"].
+                                          # A suppressed event stays in te_events. An entry that names no published type fails startup.
         dedup_mode: monotonic             # monotonic | stateless
         outbox_queue: task-engine-events  # per domain: "<outbox_queue>-<domain>"
         partitions: 16                    # producer outbox partitions; drives delivery parallelism
@@ -2375,7 +2498,15 @@ gears:
       claim_max_batch: 32                 # max tasks per claim (max_tasks) and per coalesced claim (§4.6)
       claim_saturation_ttl_ms: 250        # how long a node remembers a full scope; cleared early by a local slotReleased (§4.6)
       claim_max_wait_secs: 50             # cap on the long-poll timeout a claim may request (larger values are clamped); below common 60 s proxy idle timeouts
-      claim_poll_interval_ms: 1000        # cross-node long-poll wake-up: per-node queue-watcher probe interval, jittered ±20% (§3.2 Signal System)
+      claim_poll_interval_ms: 1000        # cross-node long-poll wake-up without the Cluster gear, and its safety net with it: queue-watcher probe interval, jittered ±20% (§3.2 Signal System)
+      claim_idle_retry_after_secs: 5      # Retry-After of an empty claim answer that did not wait, 20% more or less; 0 = none; raise it for fleets that only check in (§3.2 Ready Index)
+      claim_parked_max: 10000             # max parked long-poll claims per node; above it a claim is answered at once (keep it below the connection limit of the host, §3.9)
+      ready_index_max_entries: 100000     # max entries (queue, access scope) of the ready index per node; the longest unused are dropped
+      claim_max_groups: 16                # with task targets: max groups one claim may name (more → 400 invalid_argument)
+      claim_scope_cache_secs: 30          # not built yet: reuse of a claim's compiled authorization scope per node; 0 = off (§3.2 Ready Index)
+      ready_index_scan_rows_max: 10000    # with task targets: bound of the grouped read of targeted keys per queue and interval; over it the queue counts as dense
+      ready_key_claims_inflight: 4        # with task targets: max claim rounds per claim key and node at one time
+      task_set_copies_max: 1000           # max `copies` of one create request (§3.2 Ready Index, Task sets)
       counter_shards: 8                   # max shards for any concurrency or backlog row, global or per tenant; effective = min(8, limit/32) (§3.7 Hot-row rules)
       slot_reconcile_interval_secs: 300   # recompute the counter tables' used values from task rows (§3.7)
       queue_holds:
@@ -2392,7 +2523,7 @@ gears:
       events_page_max: 200                # max page size of GET /tasks/{id}/events (default page 50)
       entries_page_max: 200               # max page size of GET /tasks/{id}/entries
       search_default_window_days: 7       # created_at window added when a search that can return terminal tasks names none (§3.3)
-      search_max_window_days: 90          # widest created_at range such a search may ask for; wider → 400
+      search_max_window_days: 90          # widest created_at range such a search may ask for; wider → 400; 0 = no limit
       search_max_count: 10000             # GET /tasks/count is exact up to this; above it the count is returned capped
       search_max_top: 100                 # page size cap
       search_max_top_full: 20             # page size cap at `full`
@@ -2409,14 +2540,15 @@ gears:
       blacklist_duration_minutes: 60
 
       retention:
-        global_retention_days: 180        # measured from terminal_at (ADR-0009)
+        global_retention_days: 180        # measured from terminal_at (ADR-0009); 0 = keep forever (then drop_horizon_days and the ring keep their own values)
         drop_horizon_days: 180            # minimum age (by task creation) before history can be recycled; default = global_retention_days
         ring:                             # fixed partition ring (ADR-0009); fixed at installation, changing it is a schema migration
           bucket_days: 7                  # width of one slot's time bucket
           ring_slots: 28                  # = ceil(drop_horizon_days / bucket_days) + 2; partitions per history table
         cleanup_time: "02:00"
         cleanup_batch_size: 1000
-        hard_retention_days: 365
+        hard_retention_days: 365          # longest retention any setting may ask for; 0 = no upper limit
+        max_unfinished_age_days: 365      # unfinished tasks older than this (by creation) are force-cancelled; 0 = never
         per_type:
           - pattern: "gts.cf.core.tasks.task.v1~cf.system.*"
             retention_days: 7
@@ -2445,15 +2577,29 @@ gears:
           max_retries: 100
           max_liveness_requeues: 100      # 0 (unlimited) only together with a lifetime timeout
           max_execution_timeout_secs: 86400   # cap on any effective execution timeout (request, type, queue, default)
-          max_retention_days: 365         # never above retention.hard_retention_days
+          max_lease_secs: 86400           # longest lease a type or queue may declare
+          max_retention_days: 365         # never above retention.hard_retention_days; 0 = no upper limit, and only then a type may declare retention_days: 0
           max_verification_age_secs: 2592000  # 30 days; cap on authority.max_verification_age_secs (§3.3 Verification age)
         tenant_owned:                     # tenant-owned task types
           max_retries: 20
           max_liveness_requeues: 20
+          max_lease_secs: 300
           max_retention_days: 180         # not below retention.global_retention_days, so the default fits
           max_verification_age_secs: 604800   # 7 days
           allow_progress_events_all: false
           max_execution_timeout_secs: 3600    # tenant-owned types: tighter cap on the effective execution timeout
+
+      task_types:                         # PRD §5.12 Config overrides per task type. The longest matching pattern wins, setting by setting.
+        - pattern: "gts.cf.core.tasks.task.v1~cf.perftracker.*"   # a full type id, or its start followed by `*`
+          registered: true                # tasks are created by the register call only (PRD §5.6)
+          on_worker_lost: end             # requeue (default) | end; always `end` for a registered type
+          worker_cancel: allowed          # forbidden (default) | allowed
+          timeouts:                       # same keys as the trait; checked against min_lease_secs only, not the class limits
+            heartbeat_timeout_secs: 3600
+            execution_timeout_secs: 2592000
+          retention_days: 0               # 0 = keep forever; otherwise at most retention.hard_retention_days
+          search_default_window_days: 30  # used by a search whose filter names one matching type
+          search_max_window_days: 0       # 0 = no limit
 
       children_check_sweep_secs: 1        # safety re-check of parked children wait conditions (§4.6 Cascades)
 
@@ -2481,6 +2627,11 @@ gears:
           queues: ["*"]
           dsn: "postgresql://localhost/te_default"
 
+      cross_node_signals:                # ready signals between nodes through the Cluster gear cache, profile `task-engine` (§3.2 Signal System)
+        enabled: true                    # without a Cluster gear the engine runs on claim_poll_interval_ms alone
+        merge_interval_ms: 50            # at most one signal per queue and node in this interval
+        key_ttl_secs: 60                 # lifetime of a signal key in the cluster cache
+
       cluster_cache:
         enabled: false
         cache_ttl_secs: 300
@@ -2507,6 +2658,8 @@ gears:
 **GTS type metadata**: Task types, queue definitions, and entry types are resolved from `types_registry` on first use. Schemas and the trait and `trust_limits` checks (§4.5) are cached by (Registry Reference, revision) and checked again when the revision changes — consuming gears register types at runtime, so nothing is fixed at startup. Visibility is never shared between tenants: a create resolves the type with the caller's context, which may be cached per caller tenant for a short time. Background loops resolve on the platform plane. An unknown type is rejected `invalid_argument` (`UNKNOWN_TASK_TYPE`); if the registry is unreachable and the type is not cached, creation fails closed with `service_unavailable` `503` (PRD §5.1). Tags are free-form strings and are not loaded from GTS. Engine-owned enum mappings are compiled into the SDK and must not be loaded from GTS.
 
 **Ready-task cache** (optional, via Cluster gear): Priority-ordered entries with multi-dimensional routing keys `(tenant, queue, priority)`. Three-state availability model: `Unavailable → NotReady → Ready`. Enqueues accepted in `NotReady` (during warm-up from DB); claims require `Ready`. Graceful degradation to database-only dispatch when unavailable. See [ADR/0005-concurrency-enforcement.md](ADR/0005-concurrency-enforcement.md).
+
+**Ready index** (§3.2 Ready Index): per node and domain, in memory, the claim keys `(queue, target)` that have queued work. Refreshed from the database every `claim_poll_interval_ms` for queues in use and updated at once by local signals. A hint only: it decides whether a claim is worth a database call. Together with it: the fruitless memo (bounded LRU) and the claim scope cache (`claim_scope_cache_secs`).
 
 **Worker blacklist**: In-memory with database persistence. Loaded on startup, updated on heartbeat timeout / consecutive failures, expired entries cleaned by background task. Each node re-reads `te_worker_blacklist` every `runtime_config_poll_secs`, so a blacklisting recorded on another node takes effect within that interval.
 
@@ -2549,6 +2702,11 @@ All instruments are OpenTelemetry metrics exported through the platform meter pr
 | `te_worker_sessions_expired_total` | Counter | `domain` | Sessions that expired (lost worker processes) |
 | `te_claim_batch_size` | Histogram | — | Tasks assigned per database claim (batch and coalesced claims) |
 | `te_claim_coalesced_waiters` | Histogram | — | Waiters served by one coalesced claim |
+| `te_claim_idle` | Counter | `outcome` (`parked`, `empty`, `over_cap`, `blocked`) | Claims answered or parked from the ready index without a claim round |
+| `te_claims_parked` | Gauge | — | Parked long-poll claims on this node |
+| `te_ready_index_keys` | Gauge | `domain` | Ready claim keys in the index; `te_ready_index_dense_queues` counts queues over the scan bound |
+| `te_ready_index_refresh_duration_seconds` | Histogram | — | One refresh tick of the ready index |
+| `te_claim_fruitless` | Counter | — | Claim rounds run for a queue the ready index called ready that took nothing |
 | `te_claim_lost_races_total` | Counter | `queue` | Picked candidates whose guarded `queued → claimed` update matched no row because another transaction took them first |
 | `te_admission_shed_total` | Counter | `class`, `pool` | Requests shed with `429` at admission, by shed-priority class and permit pool (`shared` or `execution_reserved`); any shed of the `execution` class means the reserve is too small |
 | `te_claim_capacity_skipped_total` | Counter | `queue`, `dimension` | Claim candidates skipped because a concurrency dimension was at capacity (§4.6 Task Assignment); such skips cause no task-row write |
@@ -2654,6 +2812,12 @@ Design per [ADR-0008](ADR/0008-atomic-claim-strategy.md): the database part of a
 > - **ToolKit API:** `toolkit_db::secure::claim` (critical path; also intended for Durable Execution): bounded due-row claim [#5477](https://github.com/constructorfabric/gears-rust/issues/5477), ordered queue claim with capacity limits [#5478](https://github.com/constructorfabric/gears-rust/issues/5478), on top of guarded counters [#5483](https://github.com/constructorfabric/gears-rust/issues/5483). Every candidate read and every guarded write carries the caller's `AccessScope`; the primitive owns the transaction and its isolation level (`READ COMMITTED`, set explicitly on MySQL/MariaDB), the canonical counter lock order, reservation and settlement, and contention retry (`toolkit_db::contention::is_retryable_contention`). Backend acceleration is a ToolKit strategy behind the same contract: on PostgreSQL/MySQL the primitive takes the picks with `SKIP LOCKED` by default, only in the take step after the counter rows are reserved and never at candidate selection (*Throughput* below; ADR-0008). The benchmark measures this default; it does not gate it.
 > - **Benchmark matrix:** see ADR-0008 Confirmation. **Pass:** the `cpt-cf-task-engine-nfr-latency` and `cpt-cf-task-engine-nfr-throughput` thresholds on PostgreSQL with ≥ 100 workers on one queue; claims/s do not drop from 10 to 100 workers; capacity skips cause no `te_task_state` write.
 
+**State of the code.** `toolkit_db::secure::claim` does not exist yet. Until it does, the engine runs the same protocol itself (`infra/storage/claim_store.rs`): the steps, the guards and the lock order are the ones below, inside one transaction that the engine opens at `READ COMMITTED` on PostgreSQL and MySQL/MariaDB (`domain::repos::claim::claim_tx`; SQLite has no such level). One thing differs from the design:
+
+- **Take step.** It uses guarded updates only, with no `SKIP LOCKED`. A claim that lost every task it chose runs the round again after a short pause, at most 8 times in a row; in queues without concurrency limits it first tries up to 8 spare candidates in the same transaction.
+
+The pseudocode below and the sequence diagram in §3.6 show the design, with the primitive.
+
 ```
 parse ClaimRequest (worker_id, session_id?, queues[], max_tasks = 1, timeout, domain?)
   # domain: the one domain every named queue has in its domain set (PRD §5.19). Given → must be in each queue's set;
@@ -2661,11 +2825,15 @@ parse ClaimRequest (worker_id, session_id?, queues[], max_tasks = 1, timeout, do
   # worker_id required, [A-Za-z0-9._:-]{1,128} (PRD §5.6); 1 ≤ max_tasks ≤ claim_max_batch, else 400
 worker = (ctx.subject_id, worker_id)
 scope  = authorize(claim) on the base type; barrier_mode = Ignore only if every queue is operated_by: platform, else Respect   # §3.3
-session = open_or_reuse_session(ctx, worker, session_id, domain)   # ADR-0017, after authorization; a bad or expired id opens a new one
+# No session yet: it is opened or checked inside the take step of the first round that takes a task (ADR-0020).
+keys = claim_keys(queues, worker, groups)                          # §3.2 Ready Index
 group = (domain, ctx.subject_id, sha256(compiled scope), sorted(queues))   # waiter group for coalescing
 deadline = now + timeout
 loop:
-  (claims, skipped_for_capacity) = coalesced_claim(group, waiter = (worker, session, max_tasks))
+  if ready_index has none of keys (for this worker):               # idle path: no statement, no row
+    if timeout == 0 or now >= deadline or parked >= claim_parked_max: return 200 {claims: []} (+ Retry-After if it did not wait its time)
+    wait until (key ready | deadline | ctx.Done()); continue
+  (claims, skipped_for_capacity) = coalesced_claim(group, waiter = (worker, session_id?, max_tasks))
   if claims: return 200 {session_id, domain, heartbeat_interval_secs, claims: [{task, lease}]}   # each lease carries domain and session_id
   if timeout == 0 or now >= deadline: break
   # park: holds no DB connection and no admission permit (§3.9). Wake on a local newTask / slotReleased
@@ -2673,7 +2841,7 @@ loop:
   # only; a lost or spurious wake-up costs one extra claim.
   wait until (signal for queues | watcher tick | deadline | ctx.Done())
 if skipped_for_capacity: return 429 resource_exhausted CONCURRENCY_LIMIT + Retry-After   # PRD §5.2
-return 204 No Content                                                                    # nothing eligible
+return 200 {domain, claims: []}  (+ retry_after_ms and Retry-After when it did not wait)  # nothing eligible
 
 coalesced_claim(group, waiter):
   # At most one DB claim per waiter group per node (ADR-0008). Each waiter was authorized on its own;
@@ -3147,7 +3315,7 @@ check bounds (§3.3 Search Parameters):
   $orderby must be created_at or (terminal states only) terminal_at   → else 400
   if the state filter allows terminal states:
     no created_at range → add created_at ge now - search_default_window_days
-    range wider than search_max_window_days → 400
+    range wider than search_max_window_days → 400   (0 = no limit; per-type values when the filter names one type)
   clamp $top to search_max_top (search_max_top_full at view=full)
 append `id` in the same direction as the tiebreaker
 if cursor present:
@@ -3362,7 +3530,7 @@ Consistent with PRD §4.2:
 - **Recurring / cron tasks** (PRD §5.22, deferred): cron-like schedules with overlap policies (skip, enqueue, cancel-previous). Not in the first releases; no API or table is defined yet. PRD §5.22 lists what must be specified first
 - **History / archiving plugin** (out of scope for now): an optional plugin that offloads **only completed (terminal) tasks** to a long-term history/archive store and serves them back transparently through the existing task read APIs. Not part of the current release; adding it would require an ADR update (ADR-0001)
 - **Approval wait condition**
-- **Cluster-backed signal propagation**: optional push-based latency optimization on top of the queue watcher (§3.2 Signal System) via Cluster gear pub/sub; would extend the Cluster usage scoped in PRD §1.4, so it requires a PRD change
+- **Wake-ups keyed by access scope**: a signal wakes a parked claim of the tenant that may take the task, in place of passing the wake-up on (§3.2 Signal System); also carries the scope in the cross-node signal
 - **Per-tenant database sharding** (horizontal partitioning by tenant)
 - **Cross-tenant administrative queries**
 - **SSE event streaming**: Real-time task lifecycle events via Server-Sent Events
@@ -3408,6 +3576,7 @@ Consistent with PRD §4.2:
 | `cpt-cf-task-engine-fr-wait-children` | §3.1 ChildrenWait; §3.2 WaitConditionService; §4.6 Cascades (Children wait check) |
 | `cpt-cf-task-engine-fr-task-entries` | §3.1 TaskEntry entity; §3.3 Entry Endpoints; §3.7 `te_task_entries` |
 | `cpt-cf-task-engine-fr-assignment` | §3.1 Assignment; §3.2 QueueService; §4.6 Task Assignment algorithm (ToolKit secure claim, counter-first guarded updates, batch claim, coalescing); ADR-0008 |
+| `cpt-cf-task-engine-fr-task-register` | §3.1 State Machine (register row), Registered tasks (`cpt-cf-task-engine-design-registered-tasks`); §3.3 `POST /tasks/register`; §3.7 `te_worker_sessions.dedicated`; §4.1 `task_types` |
 | `cpt-cf-task-engine-fr-heartbeat` | §3.2 QueueService (heartbeat), TimerService (deadline scans); §3.3 Heartbeat endpoints; §3.7 `te_worker_sessions`; §4.6 sessionScan; ADR-0017 |
 | `cpt-cf-task-engine-fr-release` | §3.1 State Transition Table (voluntary release); §3.2 TaskService; §3.3 `POST /tasks/{id}/release` |
 | `cpt-cf-task-engine-fr-worker-blacklist` | §3.2 QueueService (blacklist); §3.7 `te_worker_blacklist` |
@@ -3428,6 +3597,11 @@ Consistent with PRD §4.2:
 | `cpt-cf-task-engine-fr-link-authz` | §3.2 TaskService; §3.3; §3.7 `te_dependencies`, Lock ordering (locking reads); §4.6 Task Creation Admission, Dependencies |
 | `cpt-cf-task-engine-fr-event-history` | §3.1 TaskEvent; §3.7 `te_events` |
 | `cpt-cf-task-engine-fr-event-publishing` | §3.2 Event Producer (`event_broker_sdk::DbProducer`, one outbox per task domain, publishing identity); §3.3 Planes; §3.8 Task Domains; §4.5 Event publishing identity; ADR-0010, ADR-0016 |
+| `cpt-cf-task-engine-fr-idle-claim` | §3.2 Ready Index (index, idle path, worker session, scope cache); §3.9 Connection mapping (`claim_parked_max`); §4.1 Configuration; §4.6 Task Assignment; ADR-0020 |
+| `cpt-cf-task-engine-fr-task-target` | §3.2 Ready Index (Targets, Order with targets); §3.7 `te_tasks` and `te_task_state` (`target_key`, dispatch indexes); ADR-0020 |
+| `cpt-cf-task-engine-fr-task-set` | §3.2 Ready Index (Task sets); §3.7 `te_set_claims`; ADR-0020 |
+| `cpt-cf-task-engine-nfr-idle-scale` | §3.2 Ready Index; §3.9; ADR-0020 Confirmation |
+| `cpt-cf-task-engine-fr-event-type-suppression` | §3.2 Event Producer (Suppression by event type); §4.1 Configuration (`event_producer.suppressed_event_types`); §3.7 `te_events` (the history is always written) |
 | `cpt-cf-task-engine-fr-event-publishing-config` | §4.1 Configuration (event_policies) |
 | `cpt-cf-task-engine-fr-authn` | §3.3 Authentication & Authorization |
 | `cpt-cf-task-engine-fr-authz` | §3.3 Permission model; §2.1 Fail-closed principle |
@@ -3492,6 +3666,7 @@ Consistent with PRD §4.2:
 - [ADR/0017-worker-session-leases.md](ADR/0017-worker-session-leases.md) — `cpt-cf-task-engine-adr-worker-session-leases`. One heartbeat row per worker process and domain keeps all its leases alive; per-task tokens still fence writes.
 - [ADR/0018-task-pause.md](ADR/0018-task-pause.md) — `cpt-cf-task-engine-adr-task-pause` (proposed). The task's creator, its owner subject, or a tenant administrator pauses and resumes one task with the `pause` action; a pause flag on the live row, plus a `paused` state used instead of `queued`.
 - [ADR/0019-child-concurrency-limit.md](ADR/0019-child-concurrency-limit.md) — `cpt-cf-task-engine-adr-child-concurrency-limit` (proposed). A parent can limit its active children; extra children wait as `blocked` (`parent_limit`) and a `child_admit` timer lets them in.
+- [ADR/0020-idle-claim-scalability.md](ADR/0020-idle-claim-scalability.md) — `cpt-cf-task-engine-adr-scalable-claim` (proposed). Ready index for idle claims, task targets, task sets.
 
 ### 5.3 Standards & External References
 

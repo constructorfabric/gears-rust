@@ -125,7 +125,11 @@ Teams that run background work across services and tenants keep hitting the same
 | Dedup Identity | A task identity the engine computes from input fields declared by the task type, used instead of a caller key (§5.1 Derived Dedup Identity) |
 | Supersession | Cancelling an in-flight task because a newer submission of the same work (higher order value) was accepted (§5.1 Task Supersession) |
 | Task Domain | A configured database that holds the tasks of matching queues. Each task belongs to exactly one domain, the domain of its queue (§5.19) |
-| Cluster Gear | The platform coordination gear ([Cluster PRD](../../system/cluster/docs/PRD.md)). The engine uses only its distributed cache, only for an optional ready-task cache. Task correctness never depends on it |
+| Client | A worker process or an API consumer that calls the engine: one worker identity or one subject. The scale targets count clients (§6.1 Capacity) |
+| Task Target | Who may claim a task: nobody in particular (default), one worker, or the workers of a named group (§5.6 Task Targets) |
+| Task Set | N member tasks created by one request with `copies: N`, which N different workers take (§5.6 Task Sets) |
+| Idle Claim | A claim for which no claimable task exists. It is answered from memory, without a database call (§5.6 Idle Claims) |
+| Cluster Gear | The platform coordination gear ([Cluster PRD](../../system/cluster/docs/PRD.md)). The engine uses only its distributed cache: for ready signals between engine nodes (p1, optional) and for an optional ready-task cache (p2). Task correctness never depends on it |
 
 ## 2. Actors
 
@@ -176,7 +180,7 @@ Teams that run background work across services and tenants keep hitting the same
 
 - Runs on the ToolKit database layer and supports three backends: PostgreSQL (recommended for production), MariaDB/MySQL, and SQLite (development, tests, and small single-node use)
 - Can use several databases at once through task domains (§5.19)
-- Can use the Cluster gear's distributed cache for an optional ready-task cache; works fully without it
+- Can use the Cluster gear's distributed cache to tell other engine nodes that a task is ready, and for an optional ready-task cache; works fully without it
 - Needs no message broker or external scheduler to run tasks
 
 ## 4. Scope
@@ -212,6 +216,7 @@ Teams that run background work across services and tenants keep hitting the same
 - Tenant-scoped, policy-based access control through the platform authorization stack
 - Search, bulk operations, runtime configuration, retention, metrics, and health probes
 - Tags for filtering
+- Task targets (one worker or a group) and task sets (any N different workers)
 - Task domains (several databases per deployment)
 
 ### 4.2 Out of Scope
@@ -355,6 +360,8 @@ The system **MUST** support three cancellation modes:
 A task that holds no lease (not `claimed` or `running`) has no worker to ask, so `requested` and `graceful` cancel it at once with result `cancelled`. Cancellation reaches child tasks unless the parent opted out (§5.9). `taskCancelRequested` and `taskCancelled` events are published.
 
 **`cancellable=false`**: `requested` and `graceful` **MUST** be rejected for such a task. `forced` **MUST** still work, because it is the emergency stop.
+
+**Cancel reported by the worker**: by default a worker may end a task as `cancelled` only after a cancel was requested, so a worker cannot hide a failure as a cancel. A task type **MAY** set `worker_cancel: allowed`. The holder of the lease may then complete a task of this type as `cancelled` without a request before it, with a reason (a result warning with the code `CANCELLED_BY_WORKER`); `taskCancelled` records that the worker cancelled it, and the reason. This is for work that a person can stop at its own end, for example with Ctrl+C. It needs no right besides `claim`, and `cancellable=false` does not block it, because that flag is about requests from outside.
 
 - **Rationale**: Operators need both cooperative shutdown and a guaranteed emergency stop. Letting only `forced` override the flag protects tasks from routine cancellation.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-platform-admin`
@@ -763,7 +770,7 @@ A worker **MUST** be able to claim a task from one or more queues. The claim ass
 
 Why: merging every named queue by age made each claim read every queue, made claimers with overlapping queue sets collide on the same head rows, and let one queue with an old backlog take every claim until it was empty. Queues exist to separate work, and comparable queue systems (Hatchet, Temporal, BullMQ, Celery) offer no age order across queues either. Draining an old backlog first is still possible: mark the urgent tasks `critical`, point more workers at that queue, or hold the other queues (§5.2 Queue Hold).
 
-**Long poll**: if no task is ready, a claim **MAY** wait for one up to a requested timeout, capped by config (`claim_max_wait_secs`, default 50 seconds, below common 60-second proxy timeouts); a longer request is shortened, not rejected. Clients **SHOULD** use a timeout at or below the cap and send the next claim right after an empty response. A task that becomes ready on any engine instance **MUST** reach a waiting worker within a configurable poll interval, without the Cluster gear ([ADR-0013](ADR/0013-worker-transport.md)). The claim response **MUST** include `heartbeat_interval_secs` — one third of the lease, at least 1 second — so one late heartbeat never loses the lease.
+**Long poll**: if no task is ready, a claim **MAY** wait for one up to a requested timeout, capped by config (`claim_max_wait_secs`, default 50 seconds, below common 60-second proxy timeouts); a longer request is shortened, not rejected. Clients **SHOULD** use a timeout at or below the cap. When an empty response carries `Retry-After` (§5.6 Idle Claims), a client **MUST** wait that long before its next claim; otherwise it sends the next claim right away. A task that becomes ready on any engine instance **MUST** reach a waiting worker within a configurable poll interval, without the Cluster gear ([ADR-0013](ADR/0013-worker-transport.md)). The claim response **MUST** include `heartbeat_interval_secs` — one third of the lease, at least 1 second — so one late heartbeat never loses the lease.
 
 **Attempt count**: `attempt` counts claims. It goes up by one on each claim, except when the claimed task was resumed from a wait or given back by a release (those continue the same attempt).
 
@@ -774,15 +781,91 @@ The assignment **MUST** record the worker identity, claim time, worker session (
 - **Rationale**: Atomic, lease-based claiming is the base of safe distributed execution: no double dispatch, and abandoned tasks are recovered automatically. A per-process `worker_id` lets the engine blacklist one faulty replica instead of a whole fleet.
 - **Actors**: `cpt-cf-task-engine-actor-worker`
 
+#### Registered Tasks
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-register`
+
+Some work is already running when the platform first hears of it: a test run that a person started on a laptop, a job of an external system. The engine cannot start such work, so it cannot queue it or run it again. A task type **MAY** declare the trait `registered: true` for work of this kind. For such a type:
+
+- **Register.** The only way to create a task is the **register** call. As one atomic step it creates the task, gives its lease to the caller, and starts it: the task begins in `running`. No other worker can see it in a queue or claim it at any moment. A normal create of a registered type is rejected (`400`), and a register call for any other type is rejected (`400`).
+- **Rights.** The caller needs both `create` and `claim` for the type and the queue (§5.11). Creator checks run as for a create.
+- **Session.** Each register call opens a **new worker session** that holds only this task, so one heartbeat keeps one task alive and a lost run never lives on the heartbeats of another run. A claim **MUST NOT** add tasks to such a session.
+- **Queue.** The task names a queue as any task does: for access policies, for concurrency limits, and for inherited settings. It counts against the concurrency limits of the queue. If the queue is held or has no free slot, the call fails at once with the reason; it never waits.
+- **Idempotent.** The call needs an idempotency key (§5.1). The same caller with the same key and the same request gets the same task **with its lease** while the task is not finished, and the task without a lease after it finished.
+- **History.** The task has the events `taskCreated`, `taskClaimed`, and `taskStarted`, in this order, with the same time. There is no `taskQueued` event.
+- **Never run again.** A registered task never enters a queue. A lost lease, a missed deadline, and a revoked `claim` right end it with `timed_out` (§5.6 Heartbeat, *Worker lost*). A failure ends it as failed even when the worker reports it as retryable. Release, pause, wait conditions, and manual retry are rejected (`400`) with the reason. `run_after`, predecessors, and a parent are rejected at registration.
+- **Lease.** The register call **MAY** set the lease of the task, inside the limits of the type (§5.12 Task Type and Queue Trust), because here the caller is the worker.
+
+The call **MUST** be available in the SDK (local client and REST client) and as a REST endpoint.
+
+- **Rationale**: Without it, a caller needs three calls (create, claim, start), a claim can return the task of another run, and a crash between the calls leaves a task without an owner. One model for queued work and for work that runs elsewhere gives both the same history, events, and tools.
+- **Actors**: `cpt-cf-task-engine-actor-worker`, `cpt-cf-task-engine-actor-api-consumer`
+
+#### Idle Claims
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-idle-claim`
+
+Most claims of a large worker fleet find nothing. A claim for which no claimable task exists (an **idle claim**) **MUST NOT** cost a database statement, and **MUST NOT** create or renew any row. The load on the database **MUST** depend on the claimable work and on the number of queues in use, not on the number of workers that ask ([ADR-0020](ADR/0020-idle-claim-scalability.md)).
+
+- **Ready index**: each engine instance keeps in memory, per queue and per access scope of the callers (and per target, §5.6 Task Targets), whether queued work exists. It asks the database at most once per poll interval for each such entry that claims ask about, and drops what it knows as soon as a change on the same instance may have made work claimable. Workers with the same access scope, for example all workers of one tenant, share one entry. The index is a hint only: it decides whether a claim is worth a database call, never who gets a task. A stale index **MUST NOT** cause a double claim; it **MAY** delay a claim by at most one poll interval, or cost one claim that takes nothing.
+- **No session for idle workers**: a worker session (§5.6 Heartbeat) is opened by the first claim that takes a task, in the same transaction. A worker that holds no task has no session and sends no heartbeat.
+- **Empty answers**: a claim that asks to wait is parked only while the instance has fewer parked claims than a configured cap; above the cap it is answered at once. An empty response to a claim that did not wait its time (it asked for no wait, it was above the cap, or the instance is stopping) carries `Retry-After` (configurable, default 5 seconds, 20% more or less so a fleet does not return in one wave; `0` turns it off). A claim that waited its time gets none and may claim again at once. So a fleet much larger than the connection limit (§6.1 Capacity) checks in at the rate the deployment sets, instead of holding connections.
+- **Capacity**: while every claimable task of a queue is blocked by a concurrency limit, claims for that queue are answered from memory until a slot is released or the next refresh.
+- **Authorization**: the authorization result of a claim **MAY** be reused on the same instance for a configured time (default 30 seconds, `0` turns it off) for the same subject, tenant, queues and groups. A revoked permission stops new claims after at most this time; it never affects leases that are already held, which are fenced as before.
+
+- **Rationale**: With a million agents and a thousand tasks, the cost of the engine is the cost of saying "nothing for you". It has to be a memory lookup.
+- **Actors**: `cpt-cf-task-engine-actor-worker`
+
+#### Task Targets
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-target`
+
+A task **MAY** be created with one **target** that says who may claim it. The target is fixed at creation.
+
+| Target | Who may claim the task |
+|---|---|
+| none (default) | any worker that claims from the task's queue |
+| `worker` | the worker whose authenticated subject is the target's `subject_id`; if the target also names a `worker_id`, only that worker process |
+| `group` | a worker whose claim names the group (1–128 characters from `[A-Za-z0-9._:-]`) |
+
+A claim **MAY** name the groups the worker serves, up to a configured number (default 16). The claim returns tasks addressed to the worker itself, tasks addressed to one of its groups, and tasks without a target. A targeted task **MUST NOT** be returned to any other claim.
+
+- **Trust**: a `worker` target is enforced by the engine, because the subject comes from the token. A group name is routing: any worker that may claim from the queue may name any group. A deployment that needs groups as a security boundary constrains the `target_group` property of the `claim` action in its policy (§5.11); the engine sends the named groups to the PDP and applies the answer to every task it reads.
+- **Order**: in one queue a claim takes the worker's own tasks first, then the tasks of its groups in the order the claim names them, then tasks without a target. Inside each of these, urgency, priority and age decide as in §5.2. Tenant fairness (§5.2) applies to tasks without a target. `critical` first, concurrency limits, queue hold and pause apply to targeted tasks without change.
+- **No taker**: a targeted task that nobody claims ends by its queue timeout or lifetime timeout (§5.3) like any other task.
+- A target needs no queue of its own: tasks for a million different workers **MAY** share one queue, and the cost of a claim **MUST NOT** grow with the number of targets in the queue.
+
+- **Rationale**: Work for one agent or one group of agents is common in fleets. A queue per agent would make the number of queues grow with the fleet.
+- **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-worker`
+
+#### Task Sets
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-task-set`
+
+A create request **MAY** ask for `copies: N` (2 to a configured maximum, default 1,000). The engine then creates a **task set**: N member tasks in one atomic step, with the same type, queue, input and target, a common `set_id`, and a `set_index` from 0 to N-1. The response returns the `set_id` and the member IDs.
+
+- Each member is an ordinary task with its own state, attempts, lease, result and history. Search **MUST** support filtering by `set_id`.
+- **One worker, one member**: a worker identity (§5.6 Worker identity) **MUST NOT** hold or have held more than one member of a set. A claim skips the other members of a set of which the worker already took one; the worker **MAY** take its own member again after a retry or a release. This holds on every instance and every supported database.
+- A set **MAY** have no target or a `group` target, not a `worker` target. Together with a `group` target it means "any N different workers of the group".
+- `copies` is rejected (`400`) for a type with a derived dedup identity or supersession (§5.1). The idempotency key of the request covers the whole set: a repeated request returns the same members.
+- The creator finds the members and their results with a search by `set_id`. Waiting for all members inside another task uses a parent task with a children wait (§5.9, §5.4), which are p2.
+
+- **Rationale**: "Any ten agents of this group must do this" needs per-agent results, retries and history. Ordinary tasks already give all of that; a set only adds the rule that the takers differ.
+- **Actors**: `cpt-cf-task-engine-actor-api-consumer`, `cpt-cf-task-engine-actor-worker`
+
 #### Heartbeat / Lease Renewal
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-heartbeat`
 
 A heartbeat **MUST** renew the lease and return the cancel-requested and pause-requested flags, the task state, and `heartbeat_interval_secs`. Workers **MUST** heartbeat at least that often. There is one heartbeat call, the **batch heartbeat**: it **MUST** renew many leases of one caller in one request, with a result per lease (renewed, or `LEASE_LOST`); a worker holding one task sends a batch of one. A heartbeat with a stale token returns `LEASE_LOST`, which tells the worker to stop.
 
-**Worker sessions**: leases are kept alive per worker process, not per task ([ADR-0017](ADR/0017-worker-session-leases.md)). The first claim of a worker process in a task domain opens a **worker session**; every lease the process holds in that domain belongs to it. A heartbeat renews the session, and so all of its leases; the cost of a heartbeat **MUST NOT** grow with the number of tasks the process holds. As a result, a task stays leased while its worker process keeps heartbeating, even if the task's own handler is stuck; the execution timeout (§5.3), which every task has, bounds that case, and a worker that stops working on a task **MUST** release it. The platform SDK **MUST** do this for its handlers: a handler that panics, or returns without completing, failing, releasing, or parking its task, ends its attempt automatically, so a dropped task does not hold its slot until the execution timeout. The SDK reports it as a **retryable failure** (fault `task`, code `HANDLER_DROPPED`), not as a release: the failure uses the retry budget and its backoff (§5.8), so a handler that drops the same task every time ends it as failed or dead-lettered instead of being claimed again without end. Only a handler that the SDK itself stops, at shutdown or when the process is over capacity, gives the lease back as a voluntary release (below). The SDK **SHOULD** also let a handler opt in, per task type, to a **touch interval**: the handler signals progress (a touch or a progress update) at least that often, and a lease left untouched longer is treated as dropped — the handler is cancelled (`lease.lost`) and the task is failed the same way (retryable, code `HANDLER_STUCK`) — so a handler that is alive but stuck is detected long before the execution timeout, and one that is stuck every time runs out of retries. Types that set no touch interval rely on the execution timeout. When a session expires, all of its leases expire together and count as one outage for the blacklist (below).
+**Worker sessions**: leases are kept alive per worker process, not per task ([ADR-0017](ADR/0017-worker-session-leases.md)). The first claim of a worker process in a task domain **that takes a task** opens a **worker session** (a claim that takes nothing opens none, §5.6 Idle Claims); every lease the process holds in that domain belongs to it. A heartbeat renews the session, and so all of its leases; the cost of a heartbeat **MUST NOT** grow with the number of tasks the process holds. As a result, a task stays leased while its worker process keeps heartbeating, even if the task's own handler is stuck; the execution timeout (§5.3), which every task has, bounds that case, and a worker that stops working on a task **MUST** release it. The platform SDK **MUST** do this for its handlers: a handler that panics, or returns without completing, failing, releasing, or parking its task, ends its attempt automatically, so a dropped task does not hold its slot until the execution timeout. The SDK reports it as a **retryable failure** (fault `task`, code `HANDLER_DROPPED`), not as a release: the failure uses the retry budget and its backoff (§5.8), so a handler that drops the same task every time ends it as failed or dead-lettered instead of being claimed again without end. Only a handler that the SDK itself stops, at shutdown or when the process is over capacity, gives the lease back as a voluntary release (below). The SDK **SHOULD** also let a handler opt in, per task type, to a **touch interval**: the handler signals progress (a touch or a progress update) at least that often, and a lease left untouched longer is treated as dropped — the handler is cancelled (`lease.lost`) and the task is failed the same way (retryable, code `HANDLER_STUCK`) — so a handler that is alive but stuck is detected long before the execution timeout, and one that is stuck every time runs out of retries. Types that set no touch interval rely on the execution timeout. When a session expires, all of its leases expire together and count as one outage for the blacklist (below).
 
 If a lease expires, it is a liveness failure (§5.3): the task goes back to the queue with backoff while the `max_liveness_requeues` budget remains (§5.8), otherwise it ends with `timed_out`. Lease expiry **MUST** use the retry policy's backoff, not an immediate requeue, and counts toward the worker blacklist (below).
+
+**Lease length**: the lease of a task is the first value found in: the register call (§5.6 Registered Tasks), the config override for the task type (§5.12), the type's `timeouts.heartbeat_timeout_secs`, the queue, and the engine default `default_lease_duration_secs` (30 seconds). A type **MAY** set a lease longer than the engine default, up to `max_lease_secs` of its class (§5.12). A new worker session takes the **shortest** lease of the tasks its first claim took; a later claim can only make the lease of the session shorter. So a long lease is in force when every task of the session has it, which is always true for a registered task.
+
+**Worker lost**: a task type **MAY** set `on_worker_lost`: `requeue` (default, the behavior above) or `end`. With `end`, a liveness failure (lease expiry, assignment timeout) and a revoked `claim` right end the task with `timed_out` instead of putting it back in a queue; the history names the cause. `end` is for work that must not run twice. It is always in force for a registered type. `max_liveness_requeues` keeps its meaning and is not used with `end`.
 
 - **Rationale**: Heartbeats detect lost workers and carry control signals back to them. Backoff on expiry stops a slow but alive worker from getting the same task back in a tight loop. Batch heartbeats keep request volume low for workers that run many tasks.
 - **Actors**: `cpt-cf-task-engine-actor-worker`
@@ -1031,7 +1114,26 @@ The history **MUST** always be complete, whatever the publishing policy (below) 
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-event-publishing`
 
-The system **MUST** publish lifecycle events to the platform Event Broker. Supported event types: `taskCreated`, `taskQueued`, `taskClaimed`, `taskStarted`, `taskCompleted`, `taskFailed`, `taskCancelled`, `taskCancelRequested`, `taskPaused`, `taskUnpaused`, `taskCheckpointed`, `taskProgressed`, `taskWaiting`, `taskResumed`, `taskRetrying`, `taskReassigned`, `taskDeadLettered`, `taskTimedOut`, `slaBreached`, `waitConditionSet`, `waitConditionSatisfied`, `waitTimedOut`, `workerBlacklisted`, `configUpdated`, `queueHeld`, `queueReleased`. `taskTimedOut` is published when a task ends because of a timeout (§5.3); `taskProgressed` only as enabled by the progress event mode (§5.7).
+The system **MUST** publish lifecycle events to the platform Event Broker.
+
+**One topic, many event types**: every event **MUST** be published to the single Task Engine topic (`gts.cf.core.events.topic.v1~cf.core.tasks.task_events.v1`). Events differ by their GTS event type, never by topic, so a consumer subscribes to one topic and selects by type, and the events of one task keep their order.
+
+**Event types in `p1`**: `taskCreated`, `taskQueued`, `taskClaimed`, `taskStarted`, `taskCompleted`, `taskFailed`, `taskCancelled`, `taskCancelRequested`, `taskPaused`, `taskUnpaused`, `taskWaiting`, `taskResumed`, `taskRetrying`, `taskTimedOut`, `slaBreached`, `waitConditionSet`, `waitConditionSatisfied`, `waitTimedOut`, `queueHeld`, `queueReleased`.
+
+**Event types in `p2`**: the types below are part of the event contract and their schemas are registered, but the engine does not emit them in `p1`, because the feature that causes each one is not in `p1`:
+
+| Event type | Emitted when | Arrives with |
+|------------|--------------|--------------|
+| `taskProgressed` | a worker reports progress, as enabled by the progress event mode (§5.7) | progress events |
+| `taskCheckpointed` | a worker saves a checkpoint (§5.1) | checkpoints |
+| `taskDeadLettered` | a task ends in a dead-letter queue (§5.8) | dead-letter queues |
+| `taskReassigned` | an operator moves a task to another worker (§5.6) | reassignment |
+| `workerBlacklisted` | the engine stops giving a queue's tasks to a worker (§5.6) | worker blacklist |
+| `configUpdated` | an operator changes the runtime configuration (§5.2) | runtime configuration updates |
+
+A task that leaves a wait publishes `taskResumed`, not `taskQueued`: `taskQueued` is for a task that enters its queue any other way (a scheduled start, a release, a retry, an unpause).
+
+`taskTimedOut` is published when a task ends because one of its own deadlines passed: queue, assignment, execution, heartbeat, or lifetime (§5.3). A task that ends because a **wait** timed out is not one of these: it publishes `waitTimedOut` (with `on_timeout = fail`) and then `taskFailed` with the result code `timed_out`, and no `taskTimedOut`.
 
 **Delivery contract**:
 
@@ -1047,11 +1149,26 @@ The system **MUST** publish lifecycle events to the platform Event Broker. Suppo
 - **Rationale**: Other gears react to task changes without polling, and event waits get their input. Atomic recording means state and events never disagree and no event is lost. A fixed, narrowly granted publishing identity lets operators see and limit exactly what the engine may emit, and keeps a caller from emitting events into tenants it cannot reach.
 - **Actors**: `cpt-cf-task-engine-actor-event-broker`
 
+#### Event Type Suppression
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-fr-event-type-suppression`
+
+The Task Engine configuration **MUST** let an operator suppress the publishing of chosen event types. The setting is a list of patterns; each is the GTS identifier of a Task Engine event type (for example `gts.cf.core.events.event.v1~cf.core.tasks.task_claimed.v1~`), or the start of such identifiers followed by `*` (for example `gts.cf.core.events.event.v1~cf.core.tasks.wait_*`).
+
+- A suppressed event **MUST NOT** be sent to the Event Broker. It **MUST** still be written to the task history, so the audit trail is complete.
+- Suppression applies to every task and every tenant of the deployment. It is read when the engine starts.
+- A pattern that names no event type the engine publishes **MUST** stop the start with an error that names the pattern. A typing error must not silently publish an event the operator wanted quiet.
+- The list is empty by default: every event type is published.
+- The engine **MUST** count suppressed events in its metrics.
+
+- **Rationale**: Frequent execution events (`taskClaimed`, `taskStarted`) can dominate event traffic for deployments that only react to outcomes. A deployment-wide switch by event type is the simplest control that covers this, and it needs no per-type policy.
+- **Actors**: `cpt-cf-task-engine-actor-platform-admin`
+
 #### Event Publishing Configuration
 
 - [ ] `p2` - **ID**: `cpt-cf-task-engine-fr-event-publishing-config`
 
-Operators **MUST** be able to choose which events are published, per task type pattern (with wildcards). Each policy names a pattern, the enabled event types (or `all` / `none`), and optionally the state transitions that trigger events (for example only `taskCompleted` and `taskFailed` for light system tasks). A `default` policy covers unmatched types. Without configuration, the default is the `lifecycle` preset: every event type except the frequent execution events `taskQueued`, `taskClaimed`, `taskStarted`, `taskCheckpointed`, and `taskProgressed`; operators opt into `all` explicitly. The local history always records everything.
+Operators **MUST** be able to choose which events are published, per task type pattern (with wildcards). Each policy names a pattern, the enabled event types (or `all` / `none`), and optionally the state transitions that trigger events (for example only `taskCompleted` and `taskFailed` for light system tasks). A `default` policy covers unmatched types. These policies refine the deployment-wide suppression of `p1` (Event Type Suppression): an event type suppressed there is never published, whatever a policy says. Without configuration, the default is the `lifecycle` preset: every event type except the frequent execution events `taskQueued`, `taskClaimed`, `taskStarted`, `taskCheckpointed`, and `taskProgressed`; operators opt into `all` explicitly. The local history always records everything.
 
 - **Rationale**: High-volume system tasks need only key events, while user-facing tasks may want everything. A quiet default keeps event traffic and storage in check.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`
@@ -1195,9 +1312,11 @@ The system **MUST** define a GTS base type for task types:
 gts.cf.core.tasks.task.v1~
 ```
 
-Other gears register derived task types with input and output JSON Schemas ([ADR-0015](ADR/0015-gts-hybrid-model.md)). A task type **MAY** declare, as GTS traits: concurrency limits, a default child limit `max_active_children` (§5.9 Child Concurrency Limit), `dedup` and `supersede` policies (§5.1), progress settings (§5.7), the `authority` mode and creator checks (§5.11 Creator authority), a `license` requirement (§5.12 Task Type License Requirement), and **type defaults** — `default_queue`, `timeouts`, `retry_policy`, and `retention_days`. A new task type **MUST NOT** need a database migration or an engine release.
+Other gears register derived task types with input and output JSON Schemas ([ADR-0015](ADR/0015-gts-hybrid-model.md)). A task type **MAY** declare, as GTS traits: concurrency limits, a default child limit `max_active_children` (§5.9 Child Concurrency Limit), `dedup` and `supersede` policies (§5.1), progress settings (§5.7), the `authority` mode and creator checks (§5.11 Creator authority), a `license` requirement (§5.12 Task Type License Requirement), the execution rules `registered` (§5.6 Registered Tasks), `on_worker_lost` (§5.6 Heartbeat), and `worker_cancel` (§5.1 Task Cancellation), and **type defaults** — `default_queue`, `timeouts`, `retry_policy`, and `retention_days`. A new task type **MUST NOT** need a database migration or an engine release.
 
-**Type defaults resolution**: for each setting the engine uses the first value found: (1) the create request, (2) the task type trait, (3) the queue's effective value (config override, then queue registration). The queue itself comes from the request, then the type's `default_queue`, then the `default` queue. Each timeout resolves on its own, so a request may set one timeout and inherit the rest; a retry policy is taken whole from the first level that has one. `retention_days` follows §5.14.
+**Type defaults resolution**: for each setting the engine uses the first value found: (1) the create request, (2) the config override for the task type (below), (3) the task type trait, (4) the queue's effective value (config override, then queue registration). The queue itself comes from the request, then the type's `default_queue`, then the `default` queue. Each timeout resolves on its own, so a request may set one timeout and inherit the rest; a retry policy is taken whole from the first level that has one. `retention_days` follows §5.14.
+
+**Config overrides per task type**: operators **MUST** be able to override, in the Task Engine config, these settings of task types by GTS pattern with a wildcard at the end (for example `gts.cf.core.tasks.task.v1~cf.vendor.*`): `timeouts`, `retention_days`, `on_worker_lost`, `worker_cancel`, `registered`, and the search window (§5.17). The most specific (longest) pattern wins, and each setting is taken on its own from the most specific pattern that sets it. An override is the operator's word: it is checked against the hard limits of the engine (minimum lease, `retention.hard_retention_days`), not against the class limits of §5.12 Task Type and Queue Trust, so an operator can give one trusted type a longer execution timeout without raising the limit for every type. The effective settings of a task are fixed at its creation; a later change of a trait or of the config does not change a task that exists.
 
 - **Rationale**: Gears add task types at runtime without migrations. Registering task types and queues is itself a privileged action, governed by the GTS registry's authorization. Type-level defaults let each kind of work carry sensible settings while operators keep the final word through config.
 - **Actors**: `cpt-cf-task-engine-actor-api-consumer`
@@ -1227,7 +1346,7 @@ Task types, queues, and entry types are registered by other gears and, where the
 
 - **Who may register** is set by the Types Registry registration policy for each GTS region. Expected setup: task and entry types may be tenant-owned if the deployment allows it; queues are platform-owned only.
 - **Visibility**: a create **MUST** resolve the type with the caller's security context. A type the caller cannot see is unknown (`UNKNOWN_TASK_TYPE`).
-- **Limits**: every value a type or queue declares (lease, timeouts, retry budgets, retention, progress settings) **MUST** be inside engine limits set in config, with tighter limits for tenant-owned types. A type outside the limits cannot be created; a queue outside them refuses new tasks; a create request outside them is rejected (`400`). The error names the setting. A value a task only **inherits** — from its queue or the config default, not from the request or its own type — is brought within the limits of the task's type (tenant-owned or platform-owned) — lowered to a maximum, raised to a minimum — instead of being rejected, so a tenant-owned type can use a platform queue with longer defaults; the stored effective value is the adjusted one. The minimum lease is 10 seconds by default. The execution timeout has a maximum (default 24 hours for platform-owned types and queues, 1 hour for tenant-owned types), so no task can hold a lease and a concurrency slot without bound while its worker process keeps heartbeating.
+- **Limits**: every value a type or queue declares (lease, timeouts, retry budgets, retention, progress settings) **MUST** be inside engine limits set in config, with tighter limits for tenant-owned types. A type outside the limits cannot be created; a queue outside them refuses new tasks; a create request outside them is rejected (`400`). The error names the setting. A value a task only **inherits** — from its queue or the config default, not from the request or its own type — is brought within the limits of the task's type (tenant-owned or platform-owned) — lowered to a maximum, raised to a minimum — instead of being rejected, so a tenant-owned type can use a platform queue with longer defaults; the stored effective value is the adjusted one. The minimum lease is 10 seconds by default. The lease has a maximum, `max_lease_secs` (default 24 hours for platform-owned types and queues, 5 minutes for tenant-owned types), because a long lease hides a lost worker for that long. The execution timeout has a maximum (default 24 hours for platform-owned types and queues, 1 hour for tenant-owned types), so no task can hold a lease and a concurrency slot without bound while its worker process keeps heartbeating.
 - **Platform queues**: a tenant-owned type **MUST NOT** be placed in a queue with `operated_by: platform`. A queue **MAY** list `accepted_types`; other types are rejected (`400`) on create, move, and re-enqueue.
 - **Authority mode**: a tenant-owned type **MUST NOT** declare `authority.mode = worker` (§5.11 Creator authority); such a type cannot be created. Creator checks are bounded in number (default 16 per type) and their pointers **MUST** name required string fields of the input schema.
 - **Removed or unavailable type**: new tasks are refused as unknown; existing tasks run to the end. Output is checked against the type revision recorded at creation.
@@ -1325,7 +1444,7 @@ Errors **MUST** use RFC 9457 Problem Details with the platform's canonical error
 The system **MUST** remove finished tasks, with their entries and history, once their retention has passed:
 
 - Retention is counted from the moment the task **finished**, not from its creation.
-- Unfinished tasks are never removed by retention. They are bounded by their lifetime timeout and by the hard retention limit below.
+- Unfinished tasks are never removed by retention. They are bounded by their lifetime timeout and by the limit on the age of unfinished tasks below.
 - One tenant's or type's policy **MUST NOT** delay cleanup of other data (for example, one tenant's legal hold must not block everyone else's cleanup).
 
 Retention is set at three levels, highest first:
@@ -1334,7 +1453,9 @@ Retention is set at three levels, highest first:
 2. **Per task type** — by GTS pattern in config (most specific pattern wins), or by the type's `retention_days` trait (§5.12); a config pattern wins over the trait.
 3. **Global default** — **180 days**, set in the config (`retention.global_retention_days`).
 
-Before cleanup, tasks still unfinished after the **hard retention limit** **MUST** be force-cancelled. Cleanup runs separately in each task domain.
+**Keep forever**: `0` means no limit, as for queue depth and concurrency limits. A `retention_days` of `0` (trait or config pattern) keeps the finished tasks of the type until an operator changes the setting; a `global_retention_days` of `0` does so for every type without its own value. The limits `retention.hard_retention_days` and `max_retention_days` of a class (§5.12) accept `0` as "no upper limit"; a type may ask for `0` only where its limit is `0`. Any number of days **MUST** be accepted: a date the engine cannot represent is treated as "forever", never as an error.
+
+Before cleanup, tasks still unfinished at the age `retention.max_unfinished_age_days` (default 365 days from creation; `0` turns the check off) **MUST** be force-cancelled. This limit is separate from the retention limits, so long or unlimited retention of finished tasks does not let unfinished tasks live without bound. Cleanup runs separately in each task domain.
 
 - **Rationale**: Without retention the database grows forever. Per-type rules clean short-lived system tasks quickly; per-tenant rules meet compliance needs. Counting from completion keeps every finished task for its full retention.
 - **Actors**: `cpt-cf-task-engine-actor-platform-admin`
@@ -1376,7 +1497,7 @@ The system **MUST** provide paged search over tasks with:
 
 **Bounds**: search **MUST** stay bounded, whatever the number of stored tasks:
 
-- **Time window**: a search that can return finished tasks covers at most `search_max_window_days` of creation time (default 90). Without a creation-time filter the last `search_default_window_days` (default 7) are searched. Both values are set in the config. A wider range is rejected (`400`). A search for unfinished tasks only has no window.
+- **Time window**: a search that can return finished tasks covers at most `search_max_window_days` of creation time (default 90). Without a creation-time filter the last `search_default_window_days` (default 7) are searched. Both values are set in the config. A wider range is rejected (`400`). A search for unfinished tasks only has no window. `search_max_window_days: 0` means no limit: any range is accepted. Both values **MAY** also be set for task types by GTS pattern (§5.12 Config overrides per task type); the values of a pattern apply to a search whose filter names exactly one task type (`type eq`) that the pattern matches. The window is a cost limit of the operator, so it is set in the config only, not by a trait of the type. The latency threshold of §6.1 holds for the default limit; an operator who widens or removes the limit accepts slower searches.
 - **Page size**: at most 100 items per page, 20 at `full`.
 - **Count**: exact up to `search_max_count` (default 10,000). A larger result returns the cap and is marked as capped.
 
@@ -1490,6 +1611,15 @@ One task domain (one PostgreSQL database) **MUST** handle **peaks** of at least 
 
 - **Threshold**: The peak rate held for at least one hour with ≤ 5% errors and no growth of claim p99 over the hour, with one domain database and both one and three engine nodes; the three-node run **MUST NOT** be slower than the one-node run. The claim figure **MUST** also hold with ≥ 100 workers claiming from the **same** queue.
 
+#### Idle Worker Scale
+
+- [ ] `p1` - **ID**: `cpt-cf-task-engine-nfr-idle-scale`
+
+The engine **MUST** serve the clients of the capacity profile (§6.1 Capacity: 10,000 in p1) when most of them find nothing to claim. The cost of the engine and of the database **MUST** follow the work and the number of tenants, not the number of clients.
+
+- **Threshold (p1)**: 10,000 workers that check in for work, 1,000 tasks running at the same time, three engine nodes, one domain database, held for one hour: a claim that can get nothing runs no database statement beyond one read per queue, access scope and poll interval; the number of database statements per second does not change when the check-in rate is doubled; an idle claim takes ≤ 20 ms (p99), measured at the engine after authentication; `te_worker_sessions` has rows only for workers that hold or held a task; a task that becomes claimable for a parked worker on another node is claimed within the poll interval; the claim latency and throughput thresholds above still hold for the claims that take a task.
+- **p2**: the same thresholds **MUST** hold for 1,000,000 workers and 100,000 running tasks (`cpt-cf-task-engine-nfr-capacity-p2`).
+
 #### Cache Degradation
 
 - [ ] `p1` - **ID**: `cpt-cf-task-engine-nfr-availability`
@@ -1544,15 +1674,31 @@ Search **MUST** stay fast at every detail level, including the cost of decompres
 
 The system **MUST** meet all latency and throughput targets with this reference profile:
 
+- up to **10,000 clients** (worker processes and API consumers, §1.4), of which at most the connection limit hold a connection at one time;
+- up to **1,000 tasks running in parallel** (`claimed` or `running`);
 - up to **100,000 tenants**;
 - up to **900 million stored tasks** (before retention);
 - **180-day** default retention, so an average of about **5 million creates a day** (≈ 58 per second); peaks up to the throughput target (1,000 per second, §6.1 Throughput) for hours, not for the whole retention period;
-- up to **100,000 active tasks**;
-- up to **5,000 parallel client connections**.
+- up to **100,000 active tasks** (not ended: queued, scheduled, waiting, or running);
+- up to **12,000 parallel client connections** on a node: 10,000 clients that wait for work, and 2,000 for all other requests.
 
 Index design, connection pooling, and retention cleanup **MUST** be validated against this profile.
 
-- **Threshold**: Create, claim, heartbeat, complete, and search meet their targets with 900 million tasks, 100,000 active tasks, and 5,000 connections on PostgreSQL.
+- **Threshold**: Create, claim, heartbeat, complete, and search meet their targets with 900 million tasks, 100,000 active tasks of which 1,000 run in parallel, 10,000 clients, and 12,000 connections on PostgreSQL.
+
+#### Capacity Planning, Large Fleets
+
+- [ ] `p2` - **ID**: `cpt-cf-task-engine-nfr-capacity-p2`
+
+In p2 the system **MUST** meet the same latency, throughput and idle-claim targets with a larger profile:
+
+- up to **1,000,000 clients**;
+- up to **100,000 tasks running in parallel**.
+
+The other figures of the p1 profile stay. The p1 design **MUST NOT** contain anything that makes this profile impossible: no row and no database statement per idle client (§5.6 Idle Claims), and one heartbeat row per worker process, not per task (§5.6 Worker sessions).
+
+- **Threshold**: The thresholds of `cpt-cf-task-engine-nfr-capacity` and `cpt-cf-task-engine-nfr-idle-scale` with 1,000,000 clients and 100,000 tasks running in parallel.
+- **What p2 adds for it**: reuse of authorization decisions for claims (about 17,000 claims per second when a million clients check in once a minute), the ready index fed by the Cluster gear instead of by polling (§5.20), and task targets (§5.6) so that clients with their own access scope do not each cost a database read.
 
 #### Graceful Shutdown
 
@@ -1724,6 +1870,10 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] Lifetime and SLA deadlines still fire after retries, lease-expiry requeues, and waits; an execution timeout fires on time even while the worker heartbeats, and is terminal and not counted against the worker
 - [ ] A tenant at its per-tenant limit does not stop other tenants' tasks from being claimed; a claim returns `429` (`CONCURRENCY_LIMIT`) only when nothing was assignable and a task was skipped for capacity
 - [ ] On several instances, a task created on one instance is claimed by a worker waiting on another within the poll interval
+- [ ] A claim that can get nothing runs no database statement and leaves no row; a worker that never took a task has no worker session
+- [ ] A task targeted at one worker is never returned to another worker, also when both claim from the same queue with the same subject and different `worker_id`
+- [ ] A set of 10 copies for a group, claimed by 1,000 workers of the group at the same time, is taken by exactly 10 different worker identities
+- [ ] With the ready index emptied or forced to "everything ready", no task is lost and no task is claimed twice
 - [ ] Retries use the right backoff; `attempt` grows only on claims
 - [ ] The first retry waits `base`; no wait ever exceeds the maximum interval, also with jitter and with a very large retry count
 - [ ] Tasks that run out of retries are dead-lettered and can be retried
@@ -1759,6 +1909,13 @@ The engine does not process personal data of its own, but it stores caller ident
 - [ ] Cross-domain claims, parent/child links, and dependencies are rejected (`400`)
 - [ ] A type with a type rule is rejected (`400`, `TASK_DOMAIN_MISMATCH`) in a queue of another domain, also when the type was registered after startup; one dead-letter queue serves queues of several domains
 - [ ] Cursor paging stays stable while tasks are being added
+- [ ] A register call makes exactly one task in `running` with its lease and a session of its own, also when the call is repeated or its answer was lost; the task is never returned by a claim; a normal create of a registered type and a register call for another type are rejected (`400`)
+- [ ] A registered task whose lease expires ends with `timed_out` and has one attempt; a retryable failure ends it as failed; release, pause, wait, and manual retry are rejected; when one of two registered tasks stops its heartbeats, only that task ends
+- [ ] A task of a type with `on_worker_lost: end` is not queued again after its lease expired; a task of a type without it is requeued as before
+- [ ] A session whose tasks all have a lease longer than the engine default has that lease; a session with one task of a shorter lease has the shorter one
+- [ ] A worker can complete a task as `cancelled` without a cancel request only for a type with `worker_cancel: allowed`, and the history says the worker cancelled it
+- [ ] A config override for a task type pattern wins over the trait of the type; the most specific pattern wins; a task that exists keeps its settings
+- [ ] With `retention_days: 0` a finished task is never removed by cleanup; with `search_max_window_days: 0` a search over any time range is accepted; an unfinished task older than `max_unfinished_age_days` is force-cancelled whatever the retention limits are
 - [ ] A search over the widest window (`search_max_window_days`) at the capacity profile meets the widest-window thresholds of the search latency requirement
 - [ ] A search with an unsupported sort key or a time range over the window is rejected (`400`); a search without a time range covers the default window; a count over the cap is returned as capped
 - [ ] A duplicate key returns `409` with the existing task (in any state, including after it checkpointed, was moved or dead-lettered, or finished); the same key with a request different from the original returns `400`; a missing key returns `428`; after the key window, the key of a finished task creates a new task, while the key of an unfinished task is never released
@@ -1820,7 +1977,7 @@ The engine does not process personal data of its own, but it stores caller ident
 | GTS Registry | Registers and resolves task, queue, and entry types and instances; applies registration policy and per-tenant visibility (§5.12 Task Type and Queue Trust) | p1 |
 | Event Broker gear | Receives lifecycle events and delivers inbound events for event waits. The engine publishes as its publishing subject, which needs `produce` grants on its topic, event types, and subject types for every tenant that can own tasks, including tenants behind a barrier (§5.10 Publishing identity). It consumes waitable topics as a separate platform service subject with `consume` grants on them. It keeps running without the broker: events wait in the outbox, but event waits cannot resolve until it is back | p1 |
 | ToolKit DB layer | Database access, connection pools, migrations, and the event outbox | p1 |
-| Cluster gear | Distributed cache for the optional ready-task cache ([Cluster PRD](../../system/cluster/docs/PRD.md)) | p3 |
+| Cluster gear | Distributed cache for ready signals between engine nodes (optional, p1) and for the optional ready-task cache (p2) ([Cluster PRD](../../system/cluster/docs/PRD.md)) | p1, optional |
 | CEL evaluator | Evaluates match expressions for event waits under a cost budget enforced inside the evaluator | p2 |
 
 ## 11. Assumptions

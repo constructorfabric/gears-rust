@@ -258,7 +258,7 @@
             "default": null
           },
           "heartbeat_timeout_secs": {
-            "description": "Lease duration: the maximum interval between worker heartbeats before the lease expires; falls back to default_lease_duration_secs when null. Workers MUST heartbeat at the heartbeat_interval_secs returned on claim (one third of this value, rounded down, minimum 1) so a single delayed heartbeat does not expire the lease. An expired lease is a liveness failure: the task is requeued with backoff against max_liveness_requeues (not max_retries).",
+            "description": "Lease duration: the maximum interval between worker heartbeats before the lease expires; falls back to the queue's value and then to default_lease_duration_secs when null. May be longer than that default, up to trust_limits.*.max_lease_secs; a worker session takes the shortest lease of the tasks its first claim took. Workers MUST heartbeat at the heartbeat_interval_secs returned on claim (one third of this value, rounded down, minimum 1) so a single delayed heartbeat does not expire the lease. An expired lease is a liveness failure: the task is requeued with backoff against max_liveness_requeues (not max_retries).",
             "type": [
               "integer",
               "null"
@@ -336,9 +336,32 @@
         ]
       },
       "retention_days": {
-        "description": "Retention for terminal tasks of this type, measured from the terminal time. Precedence: tenant policy > matching config type pattern > this trait > global default.",
+        "description": "Retention for terminal tasks of this type, measured from the terminal time. 0 keeps them forever; a type may ask for 0 only where the limit of its class (trust_limits.*.max_retention_days) is 0. Precedence: tenant policy > matching config type pattern > this trait > global default.",
         "type": "integer",
-        "minimum": 1
+        "minimum": 0
+      },
+      "registered": {
+        "description": "The work of this type already runs when the engine first hears of it, so the engine can neither queue it nor run it again. Tasks of the type are made only by the register call, which creates the task, gives its lease to the caller and starts it as one step, in a worker session of its own. A registered task never enters a queue: a lost lease ends it as timed out, a failure ends it as failed even when it is reported as retryable, and release, pause, wait conditions and manual retry are refused. Overridable in config by GTS task-type pattern.",
+        "type": "boolean",
+        "default": false
+      },
+      "on_worker_lost": {
+        "description": "What happens when the worker of a task is lost (its lease expired, it was not started in time, or its worker lost the right to work on it): 'requeue' (default) puts the task back in its queue with backoff while max_liveness_requeues lasts; 'end' ends it as timed out, for work that must not run twice. Always 'end' for a registered type. Overridable in config by GTS task-type pattern.",
+        "type": "string",
+        "enum": [
+          "requeue",
+          "end"
+        ],
+        "default": "requeue"
+      },
+      "worker_cancel": {
+        "description": "Whether the holder of the lease may complete a task as cancelled when nobody asked the engine to cancel it: 'forbidden' (default) or 'allowed', for work a person can stop at its own end. The history records that the worker cancelled the task. Overridable in config by GTS task-type pattern.",
+        "type": "string",
+        "enum": [
+          "forbidden",
+          "allowed"
+        ],
+        "default": "forbidden"
       }
     }
   },
