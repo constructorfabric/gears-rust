@@ -53,7 +53,7 @@ description: "Product requirements for the Approval Service gear: synchronous ap
 
 ### 1.1 Purpose
 
-The Approval Service answers one question synchronously for any gear: may this subject perform this operation on this resource now? Gears call it on every protected request, through an SDK with a client-side cache, and receive a verdict. The service owns approval governance: the catalog of approvable resources, the rules that decide whether approval is required, the approval policies that say who must approve, the auto-approval rules that approve without human review, the decisions approvers record, the pending approval requests, and the audit of all of it.
+The Approval Service answers one question synchronously for any gear: may this subject perform this operation on this resource now? Gears call it on every protected request, through an SDK with a client-side cache, and receive a verdict. The service owns approval governance: the catalog of approvable resources, the rules that decide whether approval is required, the approval policies that say who must approve, the auto-approval rules that approve without human review, the decisions approvers record, and the pending approval requests. It records every change of them through the platform Audit gear.
 
 The service never executes, orchestrates, or waits for the protected operation. When a gear needs to wait for an approval, it handles the waiting itself, by polling the verdict or by reacting to the service's change events.
 
@@ -177,7 +177,7 @@ The service **MUST NOT** perform, orchestrate, or wait for the protected operati
 ### 4.1 In Scope
 
 - **p1**: opportunity registration and deregistration, with mandatory default action, mandatory standing approval setting, context attributes, and decision authority; resource projections; subjects; layered firewall-style rules; separate check and approve permissions; live approval policies with minimum approvals, mandatory approvers, and narrowed approver lists; decisions with mandatory reason and separation of duties; approval requests raised by verification, bound to context fingerprints; request reconciliation; synchronous explainable verification and batch verification; correlation ID and decision reasons in verdicts; approval leases; SDK with bounded cache; tenant hierarchy; administrator browsing and approver inbox; bulk decisions; audit trail; durable change and request events; refusal and denial reasons; self-managed tenant barriers; data retention.
-- **p2**: auto-approval rules; conditional policies; staged policies; group approvers; policy snapshot per request; subject-type selectors on rules; request escalation; decisions on behalf of an approver; subject group decisions; decision expiry; access review report; governance versions with drafts, comparison, and rollback; approver exclusions; revoking all decisions of an approver; per-subject request limits; erasure of deleted users' identifiers; audit forwarding to the platform Audit gear.
+- **p2**: auto-approval rules; conditional policies; staged policies; group approvers; policy snapshot per request; subject-type selectors on rules; request escalation; decisions on behalf of an approver; subject group decisions; decision expiry; access review report; governance versions with drafts, comparison, and rollback; approver exclusions; revoking all decisions of an approver; per-subject request limits; erasure of deleted users' identifiers.
 - **p3**: periodic recertification campaigns; delegable (overridable) ancestor rules; second-administrator review of governance changes; trial mode and previews of governance changes.
 
 ### 4.2 Out of Scope
@@ -200,7 +200,6 @@ Candidates without a committed priority:
 - A decision covering all versions of a resource.
 - Rule hygiene: warnings for shadowed or redundant rules.
 - Break-glass: time-limited, audited emergency bypass with alerting.
-- Audit export to a SIEM.
 - Per-tenant quotas on projections and on total requests, beyond the per-subject request limit (`cpt-cf-approval-service-fr-request-limits`).
 - Resources shared across tenant branches, where the resource tenant is not on the subject tenant's ancestor path. Owner-only decisions apply only along that path.
 
@@ -415,7 +414,7 @@ A request **MUST** close when its verdict is no longer `pending`, when the reque
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-request-reconciliation`
 
-After every committed change that can alter verdicts (decision, runtime or configuration file rule or policy, auto-approval rule, opportunity update or deregistration, projection deregistration, tenant move, change of a tenant's managed or self-managed mode), the system **MUST** close each affected open request whose verdict is no longer `pending`, with the outcome, cause, audit record, and request event.
+After every committed change that can alter verdicts (decision, runtime or configuration file rule or policy, auto-approval rule, opportunity update or deregistration, projection deregistration, tenant move, change of a tenant's managed or self-managed mode), the system **MUST** close each affected open request whose verdict is no longer `pending`, with the outcome, cause, audit event, and request event.
 
 - The request of a decision's own (opportunity, projection, subject) **MUST** be re-evaluated in the decision's transaction; other affected requests after commit, within `cpt-cf-approval-service-nfr-reconciliation-delay`.
 - Reconciliation **MUST** be idempotent and resumable, and close each request at most once.
@@ -483,7 +482,7 @@ The system **MUST** let a gear's service identity record or revoke a decision on
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-bulk-approve`
 
-The system **MUST** let a holder of the approve permission record decisions for a bounded list of (projection, subject) pairs for one opportunity in one atomic operation: all are recorded or none. Each item **MAY** reference an open request; when the opportunity prohibits standing approvals, every approve item **MUST** reference one. On failure the response **MUST** list each item with its reason. Each item **MUST** produce its own audit record and change event.
+The system **MUST** let a holder of the approve permission record decisions for a bounded list of (projection, subject) pairs for one opportunity in one atomic operation: all are recorded or none. Each item **MAY** reference an open request; when the opportunity prohibits standing approvals, every approve item **MUST** reference one. On failure the response **MUST** list each item with its reason. Each item **MUST** produce its own audit event and change event.
 
 - **Rationale**: Tenant onboarding approves a predefined set of resources at once.
 - **Actors**: `cpt-cf-approval-service-actor-admin`
@@ -644,7 +643,7 @@ The system **MUST** authorize every operation through the platform PDP, with dis
 | Record decisions, singly or in bulk; withdraw one's own decision; see the approver inbox | approve | The approver | The opportunity GTS type and projection, in the scope tenant |
 | Record or revoke a decision on behalf of a user (p2) | on-behalf for the gear, approve for the named user | The calling gear's service identity and the named user | The opportunity GTS type and projection, in the scope tenant |
 | Manage rules, policies, and auto-approval rules; revoke decisions; withdraw requests | administer | The administrator | The opportunity GTS type, in the tenants the administrator manages |
-| Browse opportunities, projections, requests, decisions, and governance; preview a verdict; read audit | administer | The administrator | The tenants the administrator manages |
+| Browse opportunities, projections, requests, decisions, and governance; preview a verdict; read the history of requests and decisions | administer | The administrator | The tenants the administrator manages |
 
 A verification call has one authenticated caller: the calling gear's service identity. The subject and the requester are values the gear names in the call. The system **MUST** pass them to the PDP together with the caller, so that policy decides for which subjects and requesters a gear may ask for verdicts and open requests. The system **MUST** record the requester as named by the gear, together with that gear's identity. People act under their own identity: an approver, an administrator, and a requester who reads, withdraws, or escalates a request.
 
@@ -657,9 +656,11 @@ No permission **MUST** imply another; in particular the check permission **MUST 
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-fr-audit-trail`
 
-The system **MUST** record every registration and deregistration, runtime and configuration file rule and policy change, auto-approval change, decision, revocation, automatic approval, and request change in an append-only audit trail with the identity that made the change, scope tenant, previous and new state, reason where required, and time. The service's own audit trail **MUST** be the system of record: the audit record is stored by the service in the transaction of the change (`cpt-cf-approval-service-nfr-atomicity`) and read through the service's API.
+The system **MUST** record every registration and deregistration, runtime and configuration file rule and policy change, auto-approval change, decision, revocation, automatic approval, and request change as an audit event of the platform Audit gear, with the identity that made the change, scope tenant, previous and new state, reason where required, and time. Each audit event **MUST** be saved through the Audit gear's SDK in the transaction of the change (`cpt-cf-approval-service-nfr-atomicity`). The Audit gear is the system of record for audit: it stores, searches, and retains these events, and the service **MUST NOT** keep a separate audit store.
 
-- **Rationale**: Compliance and support need a complete history of who governed what and why.
+Requests and decisions are the service's own records. The service **MUST** show their history through its own API: who requested or decided what, when, and why.
+
+- **Rationale**: Compliance and support need a complete history of who governed what and why. One platform-wide trail lets an auditor search the actions of one person across gears, and the Audit SDK keeps a change and its audit event atomic.
 - **Actors**: `cpt-cf-approval-service-actor-admin`
 - **Covers**: `cpt-cf-approval-service-upreq-audit-trail`
 
@@ -713,7 +714,7 @@ The system **MUST** let an approver or administrator set an expiry time on a dec
 
 - [ ] `p2` - **ID**: `cpt-cf-approval-service-fr-revoke-approver-decisions`
 
-The system **MUST** let a holder of the administer permission revoke, in one action with a reason, every active decision of a named approver within the tenants the administrator manages. Each revoked decision **MUST** produce its own audit record and change event and **MUST** trigger request reconciliation (`cpt-cf-approval-service-fr-request-reconciliation`).
+The system **MUST** let a holder of the administer permission revoke, in one action with a reason, every active decision of a named approver within the tenants the administrator manages. Each revoked decision **MUST** produce its own audit event and change event and **MUST** trigger request reconciliation (`cpt-cf-approval-service-fr-request-reconciliation`).
 
 - **Rationale**: A decision stays valid after its approver loses the approve permission, so offboarding or a compromised account needs one action that withdraws everything that person approved or denied.
 - **Actors**: `cpt-cf-approval-service-actor-admin`
@@ -740,18 +741,9 @@ The system **MUST** limit the number of open requests one subject holds per oppo
 
 - [ ] `p2` - **ID**: `cpt-cf-approval-service-fr-user-erasure`
 
-When the platform reports that a user was deleted, the system **MUST** replace that user's identifiers in stored requests and decisions with a pseudonym that no longer identifies the person, keeping the records and the links between them. Audit records follow their own retention (`cpt-cf-approval-service-nfr-data-retention`).
+When the platform reports that a user was deleted, the system **MUST** replace that user's identifiers in stored requests and decisions with a pseudonym that no longer identifies the person, keeping the records and the links between them. Audit events follow the rules of the Audit gear.
 
 - **Rationale**: Requests and decisions name requesters, subjects, and approvers; a deleted person must stop being identifiable while the history of what was approved stays intact.
-- **Actors**: `cpt-cf-approval-service-actor-admin`
-
-#### Audit Forwarding
-
-- [ ] `p2` - **ID**: `cpt-cf-approval-service-fr-audit-forwarding`
-
-The system **MUST** forward every audit record to the platform Audit gear, at least once after commit, from the durable record written with the change (`cpt-cf-approval-service-nfr-atomicity`). The service's own audit trail stays the system of record (`cpt-cf-approval-service-fr-audit-trail`).
-
-- **Rationale**: Auditors and security teams read one platform-wide trail; forwarding after commit keeps a change and its audit record atomic without a distributed transaction.
 - **Actors**: `cpt-cf-approval-service-actor-admin`
 
 #### Recertification Campaigns
@@ -814,9 +806,9 @@ The SDK **MUST** cache only `approved` and `not_required` verdicts, keyed by eve
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-nfr-atomicity`
 
-A decision, governance change, or request change **MUST** be committed in one transaction with its audit record and a durable event record, or not at all. Delivery to the Event Broker **MUST** happen after commit, at least once, outside that transaction.
+A decision, governance change, or request change **MUST** be committed in one transaction with its audit event, saved through the Audit gear's SDK, and a durable event record, or not at all. Delivery to the Event Broker **MUST** happen after commit, at least once, outside that transaction.
 
-- **Threshold**: Zero changes without an audit or durable event record under fault injection; every durable event record delivered once the Event Broker recovers.
+- **Threshold**: Zero changes without an audit event or a durable event record under fault injection; every durable event record delivered once the Event Broker recovers.
 - **Rationale**: Partial writes produce wrong verdicts and incomplete audit; durable event records avoid a distributed transaction with the broker.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation
 
@@ -844,7 +836,7 @@ Verification **MUST** return `unavailable` with `mayProceed = false` whenever th
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-nfr-data-classification`
 
-Context attributes, justifications, decision reasons, approver identities, rule messages, and the verdicts and request events that carry them **MUST** be tenant-scoped and readable only by the requester, the gear that verifies or opened the request, holders of the approve permission for the opportunity, and administrators of the scope. They **MUST** be retained no longer than `cpt-cf-approval-service-nfr-data-retention` allows. Opportunities **MUST NOT** declare secrets or payment card data as context attributes.
+Context attributes, justifications, decision reasons, approver identities, rule messages, and the verdicts and request events that carry them **MUST** be tenant-scoped and readable only by the requester, the gear that verifies or opened the request, holders of the approve permission for the opportunity, and administrators of the scope. They **MUST** be retained no longer than `cpt-cf-approval-service-nfr-data-retention` allows. In its audit events, the service **MUST** mark these fields with their data class, so that the Audit gear applies its read rules to them. Opportunities **MUST NOT** declare secrets or payment card data as context attributes.
 
 - **Threshold**: Zero reads of this data outside those roles in authorization tests.
 - **Rationale**: Requests carry business facts, such as amounts and vendors, and decisions name the people who approved and why; other tenants and users must not see either.
@@ -854,9 +846,9 @@ Context attributes, justifications, decision reasons, approver identities, rule 
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-nfr-data-retention`
 
-Closed requests, decisions that are no longer `active`, and archived projections **MUST** be deleted once a retention period set in configuration has passed since they closed, stopped being active, or were archived. Audit records **MUST** be kept for the audit retention period set in configuration and deleted after it.
+Closed requests, decisions that are no longer `active`, and archived projections **MUST** be deleted once a retention period set in configuration has passed since they closed, stopped being active, or were archived. Audit events are retained by the Audit gear under its own retention.
 
-- **Threshold**: Zero closed requests, inactive decisions, archived projections, or audit records older than their configured period; the default periods are an open question (§13).
+- **Threshold**: Zero closed requests, inactive decisions, or archived projections older than their configured period; the default periods are an open question (§13).
 - **Rationale**: A projection per resource version and a request per attempt grow without bound, and business facts and identities must not be kept longer than governance needs them.
 - **Architecture Allocation**: See DESIGN.md § NFR Allocation
 
@@ -870,7 +862,7 @@ Closed requests, decisions that are no longer `active`, and archived projections
 
 - **Type**: REST API
 - **Stability**: stable
-- **Description**: Registration, verification, batch verification, requests (read, withdraw, escalate), decisions, bulk decisions, rules, policies, auto-approval rules, browsing, approver inbox, and audit reads.
+- **Description**: Registration, verification, batch verification, requests (read, withdraw, escalate), decisions, bulk decisions, rules, policies, auto-approval rules, browsing, approver inbox, and request and decision history.
 - **Breaking Change Policy**: Major API version bump required.
 
 #### Client SDK
@@ -1127,14 +1119,15 @@ Closed requests, decisions that are no longer `active`, and archived projections
 - [ ] An approver's new decision supersedes their own previous one; another approver's deny stays until revoked.
 - [ ] Verification sustains 1,000 calls/s with 1,000,000 approval decisions stored, on PostgreSQL and on MariaDB.
 - [ ] Request data, decision reasons, approver identities, and rule messages are not readable outside the requester, the verifying gear, approvers of the opportunity, and administrators of the scope.
-- [ ] Closed requests, inactive decisions, archived projections, and audit records are deleted after their configured retention period.
+- [ ] Closed requests, inactive decisions, and archived projections are deleted after their configured retention period.
 - [ ] Verification returns `unavailable` with `mayProceed = false` when a dependency fails.
-- [ ] Every governance change commits atomically with its audit record and durable event record, and its event reaches the Event Broker at least once after commit.
+- [ ] Every governance change commits atomically with its audit event, saved through the Audit gear's SDK, and its durable event record, and its event reaches the Event Broker at least once after commit.
+- [ ] Every audited change is found in the platform Audit gear, and the service keeps no audit store of its own.
 - [ ] Every verdict that does not let the operation proceed carries a reason category, a reason code, and a message; refusals are logged without context attribute values.
 - [ ] (p2) A rule or policy change saved as a draft does not affect verdicts; a version put into effect applies from the next verification; a rollback restores the earlier behaviour in one action and appears in the history.
 - [ ] (p3) A rule or policy in trial mode never changes a verdict, and its would-be outcome is reported to administrators.
 - [ ] (p2) A person named in an excluding context attribute cannot approve the request, and that person's standing approval does not count toward it.
-- [ ] (p2) One administrator action revokes every active decision of a named approver, with one audit record and change event per decision.
+- [ ] (p2) One administrator action revokes every active decision of a named approver, with one audit event and change event per decision.
 - [ ] For a subject behind a self-managed barrier, verdict resolution ends at the self-managed tenant: runtime rules, runtime policies, and decisions of the tenants above it do not apply.
 - [ ] Behind a barrier, a configuration file rule or the gear default decides when the self-managed tenant has no matching runtime rule, and a runtime rule of the self-managed tenant takes precedence over both; configuration file policies still have to be satisfied.
 - [ ] (p2) An auto-approval never overrides a `deny` rule or a deny decision, and never satisfies a policy of an ancestor of its scope tenant.
@@ -1143,7 +1136,6 @@ Closed requests, decisions that are no longer `active`, and archived projections
 - [ ] (p2) Policy changes do not alter the policies fixed for an open request.
 - [ ] (p2) A verification with the register option beyond the per-subject request limit opens no request and returns `approval_required` with reason `request_limit_reached`.
 - [ ] (p2) After a user is deleted, stored requests and decisions no longer identify that user and stay linked to each other.
-- [ ] (p2) Every audit record reaches the platform Audit gear at least once after commit.
 - [ ] (p2) In a staged policy, an approval counts toward a stage only after the previous stage is satisfied.
 - [ ] (p2) Escalating a request publishes an event naming the escalation recipients and changes neither the verdict nor the request state.
 
@@ -1155,7 +1147,7 @@ Closed requests, decisions that are no longer `active`, and archived projections
 | Types Registry (GTS) | Opportunity, projection, subject, and event types; pattern matching | p1 |
 | Tenant Resolver | Tenant ancestry for verdict resolution; optional in flat deployments | p1 |
 | Resource Group gear | Group approver and subject group membership | p2 |
-| Platform Audit gear | Receives forwarded audit records; the service's own audit trail is the system of record | p2 |
+| Platform Audit gear | Stores, searches, and retains the audit events of this service, recorded through its SDK. It is not merged yet, so its delivery is a tracked dependency of p1 | p1 |
 | Event Broker gear | Change event delivery under the service's publishing identity | p1 |
 
 ## 11. Assumptions
@@ -1179,13 +1171,14 @@ Closed requests, decisions that are no longer `active`, and archived projections
 | Approve permissions are granted too broadly | HIGH — unintended users approve | Separate check and approve permissions per opportunity; audit names every approver; access review report (p2) |
 | A broad governance change affects many open requests | MEDIUM — inboxes and waiting gears see settled requests until reconciled | Live verdicts at verification; idempotent, resumable reconciliation within a configured bound |
 | Group membership changes are not propagated as events | MEDIUM — a removed member keeps a group approval until caches expire | Bounded membership cache lifetime; request membership change events from Resource Group |
+| The platform Audit gear is not delivered when p1 is built | HIGH — p1 cannot meet its audit requirement | Delivery tracked as a dependency (§10); no local audit store is built in its place |
 
 ## 13. Open Questions
 
 - Is 99.9% monthly availability the right target for verification? The value is provisional. (Owner: Approval Service owner; Resolve by: before DESIGN approval)
 - Do a 60-second default and a 10-minute maximum approval lease balance load and revocation delay? The values are provisional. (Owner: Approval Service owner; Resolve by: before DESIGN approval)
 - Is 60 seconds for up to 10,000 affected open requests the right reconciliation bound after a governance change? The value is provisional. (Owner: Approval Service owner; Resolve by: before DESIGN approval)
-- What default retention periods apply to closed requests, inactive decisions, archived projections, and audit records? (Owner: Approval Service owner; Resolve by: before DESIGN approval)
+- What default retention periods apply to closed requests, inactive decisions, and archived projections? (Owner: Approval Service owner; Resolve by: before DESIGN approval)
 - Can Tenant Resolver notify this service of tenant moves and of changes of a tenant's managed or self-managed mode, so that open requests are reconciled without waiting for their next verification? (Owner: Tenant Resolver team; Resolve by: before DESIGN approval)
 - Will Model Registry move its model approval state to this service? Its PRD currently keeps approval locally. (Owner: Model Registry team; Resolve by: before p1 implementation)
 - Can the Resource Group gear publish membership change events and accept GTS subject types as resource types? (Owner: Resource Group team; Resolve by: before p2 planning)
