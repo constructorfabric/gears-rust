@@ -204,8 +204,8 @@ ${l#* }"; nsel=$((nsel + 1)) ;;
             fail md-links "lychee --dump failed (see above): fix it, or skip the check: GEARS_HOOKS_SKIP=md-links"
         fi
         if [ -n "$bad" ]; then
-            printf 'links to files that are not in the pushed commit (untracked, ignored or deleted):\n%s\n' "$bad"
-            fail md-links "git add and commit the linked files, or fix the links"
+            printf 'links to files that are not in the pushed commit (untracked, ignored or deleted) or outside the repository:\n%s\n' "$bad"
+            fail md-links "git add and commit the linked files, or fix the links (also those pointing outside the repository)"
         fi
     fi
 
