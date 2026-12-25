@@ -496,6 +496,33 @@ pub struct GraphNodeDto {
     pub envelope: GraphElementEnvelopeDto,
 }
 
+/// `POST /nodes:batchGet`: the keys to read, at most `node_batch_max`.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+pub struct GraphNodeBatchRequest {
+    pub node_keys: Vec<String>,
+}
+
+/// The nodes found in the order asked, the keys no visible live node holds,
+/// and the keys the response budget left unread. Adjacency is not read.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct GraphNodeBatchDto {
+    pub nodes: Vec<GraphNodeDto>,
+    pub missing: Vec<String>,
+    pub unread: Vec<String>,
+}
+
+impl From<m::NodeBatch> for GraphNodeBatchDto {
+    fn from(value: m::NodeBatch) -> Self {
+        Self {
+            nodes: value.nodes.into_iter().map(Into::into).collect(),
+            missing: value.missing,
+            unread: value.unread,
+        }
+    }
+}
+
 /// One edge as an element: what the topology references carry, plus the
 /// payload and the envelope (`fr-audit-envelope`).
 #[derive(Debug)]

@@ -140,6 +140,17 @@ impl GraphStorageClientV1 for GraphStorageLocalClient {
             .map_err(Into::into)
     }
 
+    async fn get_nodes(
+        &self,
+        ctx: &SecurityContext,
+        node_keys: &[NodeKey],
+    ) -> Result<graph_storage_sdk::models::NodeBatch, CanonicalError> {
+        self.services
+            .get_nodes(self.call(ctx), node_keys)
+            .await
+            .map_err(Into::into)
+    }
+
     async fn get_edge(
         &self,
         ctx: &SecurityContext,

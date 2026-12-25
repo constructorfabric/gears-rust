@@ -994,6 +994,22 @@ fn admit_json_bytes(
     Ok(())
 }
 
+/// A batch read: at most `node_batch_max` keys, each a valid identifier.
+/// Duplicates are admitted and answered once.
+pub fn admit_node_batch(cfg: &GraphStorageConfig, keys: &[String]) -> Result<(), DomainError> {
+    if keys.len() > cfg.node_batch_max as usize {
+        return Err(exceeded(format!(
+            "{} node keys exceed node_batch_max {}",
+            keys.len(),
+            cfg.node_batch_max
+        )));
+    }
+    for (index, key) in keys.iter().enumerate() {
+        admit_identifier(cfg, &format!("node_keys[{index}]"), key)?;
+    }
+    Ok(())
+}
+
 pub fn admit_adjacency_limit(
     cfg: &GraphStorageConfig,
     requested: Option<u32>,

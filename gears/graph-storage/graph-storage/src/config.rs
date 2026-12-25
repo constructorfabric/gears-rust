@@ -166,6 +166,10 @@ pub struct GraphStorageConfig {
     /// listing is how a caller reads a hub's edges past
     /// `node_read_max_adjacency`.
     pub edge_list_max_page: u32,
+    /// The most keys one `get_nodes` call names. The answer is measured
+    /// against `response_max_bytes` as it is read, like a traversal's, so
+    /// this bounds the statement and the request, not the response.
+    pub node_batch_max: u32,
     pub traversal_max_depth: u8,
     pub traversal_max_nodes: u32,
     pub traversal_max_frontier: u32,
@@ -280,6 +284,7 @@ impl Default for GraphStorageConfig {
             response_max_bytes: 64 * 1024 * 1024,
             node_read_max_adjacency: 100,
             edge_list_max_page: 200,
+            node_batch_max: 1_000,
             traversal_max_depth: 5,
             traversal_max_nodes: 1_000,
             traversal_max_frontier: 10_000,
@@ -400,6 +405,7 @@ impl GraphStorageConfig {
         self.check_embedding_ranges(&mut errors);
         self.check_write_ranges(&mut errors);
         self.check_graph_ranges(&mut errors);
+        self.check_batch_read_ranges(&mut errors);
         self.check_limit_combinations(&mut errors);
         if errors.is_empty() {
             Ok(())
@@ -560,6 +566,11 @@ impl GraphStorageConfig {
                 ));
             }
         }
+    }
+
+    /// How many keys one batch read may name.
+    fn check_batch_read_ranges(&self, errors: &mut Vec<String>) {
+        check_range!(errors, self, node_batch_max, 1u32, 10_000u32);
     }
 
     /// What one request may ask the graph to read.

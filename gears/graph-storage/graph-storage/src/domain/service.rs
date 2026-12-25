@@ -1138,6 +1138,79 @@ impl GraphServices {
             .await?)
     }
 
+    /// The unmeasured body of [`Self::get_nodes`], which carries its contract.
+    async fn get_nodes_unobserved(
+        &self,
+        call: impl Into<Call<'_>>,
+        node_keys: &[NodeKey],
+    ) -> Result<graph_storage_sdk::models::NodeBatch, DomainError> {
+        let auth = self
+            .authorize(call, &authz::node_resource(), authz::actions::READ)
+            .await?;
+        admission::admit_node_batch(&self.config, node_keys)?;
+        let mut distinct = std::collections::BTreeSet::new();
+        let asked: Vec<NodeKey> = node_keys
+            .iter()
+            .filter(|key| distinct.insert(key.as_str()))
+            .cloned()
+            .collect();
+        let mut batch = graph_storage_sdk::models::NodeBatch::default();
+        if asked.is_empty() {
+            return Ok(batch);
+        }
+        let ctx = Self::store_ctx(&auth, None);
+        let ids: BTreeMap<NodeKey, graph_storage_sdk::models::NodeId> = self
+            .store
+            .resolve_node_ids(&ctx, &asked)
+            .await?
+            .into_iter()
+            .collect();
+
+        let budget = self.config.response_max_bytes;
+        let item_ceiling = u64::from(self.config.item_max_bytes).max(1);
+        let mut spent: u64 = 0;
+        let mut cursor = 0usize;
+        while cursor < asked.len() {
+            let take = budgeted_piece(budget.saturating_sub(spent), item_ceiling)
+                .min(asked.len() - cursor);
+            let piece = &asked[cursor..cursor + take];
+            let piece_ids: Vec<_> = piece
+                .iter()
+                .filter_map(|key| ids.get(key).copied())
+                .collect();
+            let mut views: BTreeMap<NodeKey, NodeView> = if piece_ids.is_empty() {
+                BTreeMap::new()
+            } else {
+                self.store
+                    .hydrate_nodes(&ctx, &piece_ids)
+                    .await?
+                    .into_iter()
+                    .map(|view| (view.node_key.clone(), view))
+                    .collect()
+            };
+            for (offset, key) in piece.iter().enumerate() {
+                let Some(view) = views.remove(key) else {
+                    batch.missing.push(key.clone());
+                    continue;
+                };
+                let cost = hydrated_bytes(&view);
+                // The first node is answered whatever it costs: a row is at
+                // most `item_max_bytes`, which the startup checks hold under
+                // the budget, and a batch that answered nothing could never
+                // make progress.
+                if spent.saturating_add(cost) > budget && !batch.nodes.is_empty() {
+                    batch.unread.extend(piece[offset..].iter().cloned());
+                    batch.unread.extend(asked[cursor + take..].iter().cloned());
+                    return Ok(batch);
+                }
+                spent = spent.saturating_add(cost);
+                batch.nodes.push(view);
+            }
+            cursor += take;
+        }
+        Ok(batch)
+    }
+
     /// The unmeasured body of [`Self::get_edge`], which carries its contract.
     async fn get_edge_unobserved(
         &self,

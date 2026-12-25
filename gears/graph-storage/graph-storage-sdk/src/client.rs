@@ -11,10 +11,10 @@ use toolkit_security::SecurityContext;
 
 use crate::models::{
     DeleteOutcome, EdgeKey, EdgeView, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
-    NeighborhoodRequest, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest,
-    Page, PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse,
-    TenantOffboarding, TraversalResponse, TraverseRequest, TypeQuery, TypeRecord, TypeRegistration,
-    TypeRegistrationOptions,
+    NeighborhoodRequest, NodeBatch, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView,
+    OffboardRequest, Page, PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest,
+    SearchResponse, TenantOffboarding, TraversalResponse, TraverseRequest, TypeQuery, TypeRecord,
+    TypeRegistration, TypeRegistrationOptions,
 };
 
 /// Object-safe client for in-process consumption by other gears (version 1).
@@ -218,6 +218,28 @@ pub trait GraphStorageClientV1: Send + Sync {
         let _ = (ctx, request);
         Err(no_target::unimplemented(
             "this GraphStorageClientV1 implementation does not support the edge listing",
+        ))
+    }
+
+    /// The nodes named by `node_keys` (at most the deployment's
+    /// `node_batch_max`), in the order asked, with payload and envelope and
+    /// without adjacency; the keys no visible live node holds are in
+    /// `missing`, and the keys the response budget left unread in `unread`.
+    /// The read REST has as `POST /nodes:batchGet`.
+    ///
+    /// One call instead of one `get_node` per key, or a `node_key in (...)`
+    /// projection that the `$filter` size limits cut at about a hundred keys.
+    ///
+    /// The provided implementation refuses as `unimplemented`, so other
+    /// implementations of this trait keep compiling.
+    async fn get_nodes(
+        &self,
+        ctx: &SecurityContext,
+        node_keys: &[NodeKey],
+    ) -> Result<NodeBatch, CanonicalError> {
+        let _ = (ctx, node_keys);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support the batch node read",
         ))
     }
 

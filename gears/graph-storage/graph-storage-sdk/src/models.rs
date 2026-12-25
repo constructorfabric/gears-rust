@@ -972,6 +972,25 @@ pub struct NodeCount {
     pub revision: GraphRevision,
 }
 
+/// What `get_nodes` answers: the nodes named by a list of keys, in the order
+/// the keys were asked.
+///
+/// Every distinct key asked is in exactly one of the three lists. A key
+/// asked twice is answered once, at its first position.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NodeBatch {
+    /// The live nodes found, in the order their keys were asked, with
+    /// payload and envelope. Adjacency is not read: `adjacency` is empty and
+    /// `adjacency_truncated` false; `get_node` or `list_node_edges` read it.
+    pub nodes: Vec<NodeView>,
+    /// Keys no visible live node holds: unknown, tombstoned and unauthorized
+    /// alike (anti-enumeration), in the order asked.
+    pub missing: Vec<NodeKey>,
+    /// Keys not read because the answer reached `response_max_bytes`, in the
+    /// order asked. Ask again for these; empty when the answer is complete.
+    pub unread: Vec<NodeKey>,
+}
+
 /// One row of the tabular projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NodeRow {

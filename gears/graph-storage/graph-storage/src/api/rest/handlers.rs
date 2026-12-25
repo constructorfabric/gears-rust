@@ -369,6 +369,20 @@ pub async fn get_node(
     Ok(Json(view.into()))
 }
 
+/// The nodes named by a list of keys, in one call.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn get_nodes(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Json(request): Json<dto::GraphNodeBatchRequest>,
+) -> ApiResult<Json<dto::GraphNodeBatchDto>> {
+    let batch = services
+        .get_nodes(target.call(&ctx), &request.node_keys)
+        .await?;
+    Ok(Json(batch.into()))
+}
+
 /// One edge as an element.
 ///
 /// The envelope on the answer is the point of the surface: `fr-audit-envelope`

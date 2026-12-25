@@ -1436,6 +1436,11 @@ async fn each_graph_operation_is_observed_with_its_outcome_items_and_cut() {
             Some(Cut::Adjacency)
         )
     );
+    services
+        .get_nodes(&ctx, &[hub.clone(), "nobody".to_owned()])
+        .await
+        .expect("the batch reads");
+    assert_eq!(last("a batch read"), ok(Operation::GetNodes, Some(1)));
     let edge_key = whole.adjacency[0].edge_key.clone();
     services
         .get_edge(&ctx, &edge_key)
@@ -1655,6 +1660,125 @@ async fn writes_and_registrations_run_under_their_own_deadlines() {
         .type_compatibility(&both.ctx(), types(), true, Vec::new())
         .await
         .expect("a revalidating preview runs under the two of them, not a read's");
+}
+
+/// A batch read answers in the order asked, each key once, and names the
+/// keys it did not find.
+#[tokio::test]
+async fn a_batch_read_keeps_the_order_asked_and_reports_the_missing() {
+    let harness = Harness::allowed();
+    let ctx = harness.ctx();
+    harness.seed_ontology(&ctx).await;
+    harness
+        .services
+        .ingest(
+            &ctx,
+            conformance::batch(
+                vec![
+                    conformance::node("a", "a"),
+                    conformance::node("b", "b"),
+                    conformance::node("c", "c"),
+                ],
+                Vec::new(),
+            ),
+        )
+        .await
+        .expect("the batch commits");
+    harness
+        .services
+        .delete_node(&ctx, &"b".to_owned())
+        .await
+        .expect("b is deleted");
+
+    let keys: Vec<String> = ["c", "nobody", "a", "b", "c"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    let batch = harness
+        .services
+        .get_nodes(&ctx, &keys)
+        .await
+        .expect("the batch reads");
+    let found: Vec<&str> = batch.nodes.iter().map(|n| n.node_key.as_str()).collect();
+    assert_eq!(
+        found,
+        vec!["c", "a"],
+        "found, in the order asked, each once"
+    );
+    assert_eq!(
+        batch.missing,
+        vec!["nobody".to_owned(), "b".to_owned()],
+        "unknown and tombstoned alike, in the order asked"
+    );
+    assert!(batch.unread.is_empty(), "nothing left unread");
+    assert!(
+        batch.nodes.iter().all(|n| n.adjacency.is_empty()),
+        "adjacency is not read"
+    );
+
+    let empty = harness
+        .services
+        .get_nodes(&ctx, &[])
+        .await
+        .expect("an empty batch is an empty answer");
+    assert_eq!(empty, graph_storage_sdk::models::NodeBatch::default());
+}
+
+/// A batch past `node_batch_max` is refused, not cut.
+#[tokio::test]
+async fn a_batch_past_its_ceiling_is_refused() {
+    let small = GraphStorageConfig {
+        node_batch_max: 2,
+        ..GraphStorageConfig::default()
+    };
+    let harness = Harness::configured(Arc::new(support::AllowInOwnTenant), small);
+    let ctx = harness.ctx();
+    let keys: Vec<String> = ["a", "b", "c"].into_iter().map(str::to_owned).collect();
+    let refused = harness
+        .services
+        .get_nodes(&ctx, &keys)
+        .await
+        .expect_err("three keys exceed a ceiling of two");
+    assert!(
+        matches!(refused, DomainError::LimitExceeded { .. }),
+        "got {refused}"
+    );
+}
+
+/// A batch that reaches `response_max_bytes` answers what fits and lists
+/// the rest as unread, in order, so the caller can ask again.
+#[tokio::test]
+async fn a_batch_cut_by_the_response_budget_lists_the_rest_as_unread() {
+    let tight = GraphStorageConfig {
+        response_max_bytes: 4 * 1024,
+        ..GraphStorageConfig::default()
+    };
+    let harness = Harness::configured(Arc::new(support::AllowInOwnTenant), tight);
+    let ctx = harness.ctx();
+    harness.seed_ontology(&ctx).await;
+    let filler = "w".repeat(1_500);
+    let fat = |key: &str| NodeSpec {
+        payload: Some(serde_json::json!({ "note": filler })),
+        ..conformance::node(key, key)
+    };
+    let keys: Vec<String> = (0..5).map(|index| format!("fat-{index}")).collect();
+    harness
+        .services
+        .ingest(
+            &ctx,
+            conformance::batch(keys.iter().map(|key| fat(key)).collect(), Vec::new()),
+        )
+        .await
+        .expect("the batch commits");
+
+    let batch = harness
+        .services
+        .get_nodes(&ctx, &keys)
+        .await
+        .expect("the batch reads");
+    assert_eq!(batch.nodes.len(), 2, "two nodes of ~1.5 KiB fit in 4 KiB");
+    assert_eq!(batch.unread, keys[2..].to_vec(), "the rest, in order");
+    assert!(batch.missing.is_empty());
 }
 
 /// A store that declares it has no snapshots is taken at its word.

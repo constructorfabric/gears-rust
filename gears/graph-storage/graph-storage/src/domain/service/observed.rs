@@ -12,10 +12,10 @@ use std::time::Instant;
 
 use graph_storage_sdk::models::{
     DeleteOutcome, EdgeKey, EdgeView, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
-    NeighborhoodRequest, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, Page,
+    NeighborhoodRequest, NodeBatch, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, Page,
     PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse,
-    SourceNamespaceOwner, TraversalResponse, TraverseRequest, TypeQuery, TypeRecord,
-    TypeRegistration, TypeRegistrationOptions,
+    SourceNamespaceOwner, TraversalResponse, TraverseRequest, TruncationReason, TypeQuery,
+    TypeRecord, TypeRegistration, TypeRegistrationOptions,
 };
 
 use super::GraphServices;
@@ -287,6 +287,34 @@ impl GraphServices {
             |view| Shape {
                 items: Some(view.adjacency.len() as u64),
                 cut: view.adjacency_truncated.then_some(Cut::Adjacency),
+            },
+        )
+        .await
+    }
+
+    /// The nodes named by `node_keys`, in the order asked, with the keys no
+    /// visible live node holds and the keys the response budget left unread
+    /// ([`NodeBatch`]).
+    ///
+    /// Two scoped reads, whatever the number of keys: the keys resolve to
+    /// ids in one pass, and the ids hydrate in pieces the remaining
+    /// `response_max_bytes` is guaranteed to hold at `item_max_bytes` apiece,
+    /// so a batch of large nodes is cut at the budget and reports the rest as
+    /// unread rather than being read whole and refused. Not one snapshot: a
+    /// node deleted between the two reads is reported missing.
+    pub async fn get_nodes(
+        &self,
+        call: impl Into<Call<'_>>,
+        node_keys: &[NodeKey],
+    ) -> Result<NodeBatch, DomainError> {
+        self.observed(
+            Operation::GetNodes,
+            None,
+            self.get_nodes_unobserved(call, node_keys),
+            |batch| Shape {
+                items: Some(batch.nodes.len() as u64),
+                cut: (!batch.unread.is_empty())
+                    .then_some(Cut::Traversal(TruncationReason::ResponseBytes)),
             },
         )
         .await

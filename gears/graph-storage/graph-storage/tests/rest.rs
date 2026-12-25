@@ -201,6 +201,31 @@ async fn an_oversized_batch_is_refused_over_rest_with_the_bound_named() {
 }
 
 #[tokio::test]
+async fn the_batch_read_answers_found_missing_and_unread() {
+    let stand = Stand::new(Harness::allowed());
+    seed(&stand).await;
+    let (status, body) = stand.post("/ingest", &ingest_body()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, batch) = stand
+        .post(
+            "/nodes:batchGet",
+            &serde_json::json!({ "node_keys": ["rest-b", "nobody", "rest-a"] }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    let found: Vec<&str> = batch["nodes"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|n| n["node_key"].as_str())
+        .collect();
+    assert_eq!(found, vec!["rest-b", "rest-a"], "{batch}");
+    assert_eq!(batch["missing"], serde_json::json!(["nobody"]), "{batch}");
+    assert_eq!(batch["unread"], serde_json::json!([]), "{batch}");
+}
+
+#[tokio::test]
 async fn the_write_and_read_endpoints_answer_the_documented_documents() {
     let stand = Stand::new(Harness::allowed());
     seed(&stand).await;
