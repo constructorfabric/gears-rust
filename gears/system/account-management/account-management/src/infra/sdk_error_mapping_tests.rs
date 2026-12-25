@@ -11,12 +11,10 @@
 use std::time::Duration;
 use toolkit_gts::gts_id;
 
+use account_management_sdk::USER_GROUP_RESOURCE_TYPE;
 use toolkit_canonical_errors::{CanonicalError, InvalidArgument};
 
 use crate::domain::error::{DomainError, UnsupportedResource};
-
-/// The user-group resource type as it appears on the wire.
-const USER_GROUP_RESOURCE_TYPE: &str = gts_id!("cf.core.am.user_group.v1~");
 
 /// Run a `DomainError` through the single canonical ladder.
 fn round_trip(d: DomainError) -> CanonicalError {
@@ -655,6 +653,22 @@ fn user_group_precondition_failed_maps_to_412() {
     assert_eq!(ctx.violations[0].subject, "request");
     assert_eq!(ctx.violations[0].type_, "PRECONDITION_FAILED");
     assert_eq!(ctx.violations[0].description, "stale version");
+}
+
+#[test]
+fn user_group_precondition_required_maps_to_428() {
+    let canonical = round_trip(DomainError::UserGroupPreconditionRequired {
+        detail: "no If-Match".to_owned(),
+    });
+    assert_eq!(canonical.status_code(), 428);
+    assert_eq!(canonical.resource_type(), Some(USER_GROUP_RESOURCE_TYPE));
+    let CanonicalError::FailedPrecondition { ctx, .. } = canonical else {
+        panic!("expected FailedPrecondition variant");
+    };
+    assert_eq!(ctx.violations.len(), 1);
+    assert_eq!(ctx.violations[0].subject, "request");
+    assert_eq!(ctx.violations[0].type_, "PRECONDITION_REQUIRED");
+    assert_eq!(ctx.violations[0].description, "no If-Match");
 }
 
 // ---------------------------------------------------------------------------

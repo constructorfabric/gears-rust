@@ -83,6 +83,7 @@ pub(crate) struct ConversionRequestResource;
 /// Resource marker for service-account errors (`resource_type` in the canonical envelope).
 pub(crate) struct ServiceAccountResource;
 
+// Pinned against the SDK constant by `sdk_error_mapping_tests`.
 #[resource_error(gts_id!("cf.core.am.user_group.v1~"))]
 /// Resource marker for user-group errors.
 pub(crate) struct UserGroupResource;
@@ -318,6 +319,17 @@ impl From<DomainError> for CanonicalError {
                         precondition::PRECONDITION_FAILED_TYPE,
                     )
                     .with_override(Http::status_code(412))
+                    .create()
+            }
+            // RFC 6585 answers a request without a required condition with 428.
+            DomainError::UserGroupPreconditionRequired { detail } => {
+                UserGroupResource::failed_precondition()
+                    .with_precondition_violation(
+                        precondition::REQUEST_SUBJECT,
+                        detail,
+                        precondition::PRECONDITION_REQUIRED_TYPE,
+                    )
+                    .with_override(Http::status_code(428))
                     .create()
             }
 

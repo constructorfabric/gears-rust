@@ -11,7 +11,8 @@ info:
   description: |
     Account Management (AM) is the authoritative control-plane API for tenant
     hierarchy, tenant mode transitions, delegated user and machine-identity
-    lifecycle operations, and extensible tenant metadata.
+    lifecycle operations, tenant-owned user groups, and extensible tenant
+    metadata.
 
     This file is the authoritative machine-readable public contract for AM v1.
     PRD and DESIGN intentionally summarize behavior and refer here for wire
@@ -23,7 +24,7 @@ info:
     within v1 do not rev the path.
 
     **Implementation status:** Tenant CRUD, tenant-metadata, IdP
-    user-ops, service-account, conversion-request, and identity
+    user-ops, service-account, user-group, conversion-request, and identity
     (`GET /v1/me`) REST surfaces are all published. The conversion family covers both sides
     of the dual-consent pair (`/conversions` for the converting tenant;
     `/child-conversions` for the parent counterparty).
@@ -46,6 +47,10 @@ tags:
       `client_credentials` clients) managed through the same IdP plugin
       contract as users, on a distinct resource type so a grant over
       users never confers machine-credential minting.
+  - name: user-groups
+    description: |
+      Groups of users that a tenant owns. AM stores them. Groups are flat:
+      a group has no parent and no child groups.
   - name: conversions
     description: |
       Managed / self-managed mode conversion request lifecycle. Both
@@ -182,8 +187,9 @@ paths:
         Preconditions: the tenant has no non-deleted children
         (`tenant_has_children`), owns nothing that blocks deletion
         (`tenant_has_resources`; answered by the tenant's resource
-        groups whose type blocks deletion and by every registered
-        tenant-lifecycle hook), and is not the platform root
+        groups whose type blocks deletion, by every registered
+        tenant-lifecycle hook and by the tenant's user groups), and is
+        not the platform root
         (`root_tenant_cannot_delete`). Returns 204 No Content on success;
         the post-delete projection (status=`deleted`,
         `deleted_at` set) can be re-read via
@@ -640,6 +646,150 @@ paths:
         default:
           $ref: '#/components/responses/Problem'
 
+  /account-management/v1/tenants/{tenant_id}/user-groups:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      operationId: listUserGroups
+      tags: [user-groups]
+      summary: List the user groups of a tenant
+      description: |
+        Lists the user groups of the tenant that the caller may see, also the
+        ones that are being deleted. The default order is by `name` and then
+        by `id`. The tenant must be active.
+
+        `$filter` operators by field: `id` — `eq`, `ne`, `in`; `name` — `eq`,
+        `ne`, `in`, `contains(name,'…')`, `startswith(name,'…')`,
+        `endswith(name,'…')`; combinators `and`, `or`, `not`, parentheses.
+        On `name`, `eq`, `ne` and `in` regard letter case. `contains`,
+        `startswith` and `endswith` regard it on PostgreSQL, and ignore it
+        for ASCII letters on SQLite. `$orderby` accepts `id` and `name`.
+
+        A cursor continues only the list it was issued for. With another
+        `$filter`, tenant or caller, or after the visibility of the caller
+        has changed, it is `400 FILTER_MISMATCH`.
+
+        Required permission: `list` on `gts.cf.core.am.user_group.v1~`.
+      parameters:
+        - $ref: '#/components/parameters/ODataFilter'
+        - $ref: '#/components/parameters/ODataOrderBy'
+        - $ref: '#/components/parameters/UserGroupLimit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Page of user groups
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserGroupPage'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      operationId: createUserGroup
+      tags: [user-groups]
+      summary: Create a user group in a tenant
+      description: |
+        Creates a user group that the tenant owns. AM issues the id. The
+        tenant must be active.
+
+        The name is unique in the tenant without regard to letter case. A
+        taken name is 409 with `context.reason = GROUP_NAME_TAKEN`. The answer
+        says nothing about the other group, because the caller may not be
+        allowed to see it. A group that is being deleted holds its name too.
+
+        409 with `context.reason = SERIALIZATION_CONFLICT` means that other
+        changes in the tenant kept the database busy. Nothing was created and
+        the request can be repeated.
+
+        Required permission: `create` on `gts.cf.core.am.user_group.v1~`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserGroupCreateRequest'
+      responses:
+        '201':
+          description: User group created
+          headers:
+            Location:
+              description: Address of the new user group.
+              schema:
+                type: string
+            ETag:
+              $ref: '#/components/headers/UserGroupETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserGroup'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/UserGroupId'
+    get:
+      operationId: getUserGroup
+      tags: [user-groups]
+      summary: Read a user group
+      description: |
+        Reads one user group, also while it is being deleted. A group that
+        does not exist and a group that the caller may not see give the same
+        404. The tenant must be active.
+
+        Required permission: `read` on `gts.cf.core.am.user_group.v1~`.
+      responses:
+        '200':
+          description: User group
+          headers:
+            ETag:
+              $ref: '#/components/headers/UserGroupETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserGroup'
+        default:
+          $ref: '#/components/responses/Problem'
+    patch:
+      operationId: updateUserGroup
+      tags: [user-groups]
+      summary: Rename a user group
+      description: |
+        Renames a user group. The rules for the name are the same as on
+        create. Members keep their access. A group may change only the letter
+        case of its own name. A request that changes nothing returns the group
+        with the same `ETag`. The tenant must be active.
+
+        Errors next to the common ones:
+          * 428 — `If-Match` is missing or is not exactly one strong tag;
+          * 412 — `If-Match` does not name the current version;
+          * 409 — `context.reason` is `GROUP_NAME_TAKEN`, `GROUP_DELETING`
+            for a group that is being deleted, or `SERIALIZATION_CONFLICT`
+            as on create.
+
+        Required permission: `update` on `gts.cf.core.am.user_group.v1~`.
+      parameters:
+        - $ref: '#/components/parameters/UserGroupIfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UserGroupUpdateRequest'
+      responses:
+        '200':
+          description: User group after the change
+          headers:
+            ETag:
+              $ref: '#/components/headers/UserGroupETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserGroup'
+        default:
+          $ref: '#/components/responses/Problem'
+
   /account-management/v1/tenants/{tenant_id}/conversions:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -1006,6 +1156,37 @@ components:
           `svc-<tenant_id>-<name>` is a common provider convention, not a
           format callers may rely on — correlate a name to its client id
           through the collection listing instead.
+    UserGroupId:
+      name: group_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    UserGroupLimit:
+      name: limit
+      in: query
+      required: false
+      description: |
+        Number of user groups per page. Anything outside 1..100 is 400. A
+        deployment can apply a lower maximum; `page_info.limit` shows the
+        applied size.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    UserGroupIfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: |
+        The `ETag` of the user group as exactly one strong tag. A missing
+        header, `*`, a weak tag, a list and a malformed value are 428. A tag
+        that is not the current one is 412.
+      schema:
+        type: string
+      example: '"3"'
     SchemaId:
       name: type_id
       in: path
@@ -1091,6 +1272,15 @@ components:
         omit `$orderby` or order by a non-unique column.
       schema:
         type: string
+  headers:
+    UserGroupETag:
+      description: |
+        Strong tag of the version of the user group. Send it back in
+        `If-Match` to change the group.
+      schema:
+        type: string
+      example: '"3"'
+
   responses:
     Problem:
       description: RFC 9457 problem response
@@ -1762,6 +1952,75 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/ServiceAccount'
+
+    UserGroupState:
+      type: string
+      enum: [active, deleting]
+      description: |
+        `deleting` means that the group is being deleted. It is still
+        readable and holds its name, but it accepts no change.
+
+    UserGroup:
+      type: object
+      additionalProperties: false
+      required: [id, tenant_id, name, state, created_at, updated_at]
+      description: A tenant-owned user group. Its version travels in the `ETag` header.
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          format: uuid
+          description: The tenant that owns the group.
+        name:
+          type: string
+          minLength: 1
+          maxLength: 255
+        state:
+          $ref: '#/components/schemas/UserGroupState'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    UserGroupCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: |
+            Composed (Unicode NFC) and trimmed by the server, and stored in
+            that form. Must then have 1 to 255 characters and no control
+            character.
+
+    UserGroupUpdateRequest:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: An unknown property, an empty object and `null` are rejected with HTTP 400.
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: The new name, with the same rules as on create.
+
+    UserGroupPage:
+      type: object
+      additionalProperties: false
+      required: [items, page_info]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserGroup'
+        page_info:
+          $ref: '#/components/schemas/PageInfo'
 
     TenantMetadataValue:
       description: |

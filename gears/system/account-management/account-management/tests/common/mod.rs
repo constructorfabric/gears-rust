@@ -797,7 +797,10 @@ use account_management::domain::tenant::resource_checker::InertResourceOwnership
 use account_management::domain::tenant::service::TenantService;
 use account_management::domain::tenant_type::inert_tenant_type_checker;
 use account_management::domain::user::service::UserService;
-use account_management::infra::storage::repo_impl::{ConversionRepoImpl, MetadataRepoImpl};
+use account_management::domain::user_group::service::UserGroupService;
+use account_management::infra::storage::repo_impl::{
+    ConversionRepoImpl, MetadataRepoImpl, UserGroupRepoImpl,
+};
 use account_management_sdk::{
     IdpDeprovisionTenantRequest, IdpDeprovisionUserRequest, IdpListServiceAccountsRequest,
     IdpListUsersRequest, IdpPluginClient, IdpProvisionFailure, IdpProvisionResult,
@@ -1416,6 +1419,7 @@ pub struct TestServices {
     pub metadata_service: Arc<MetadataService>,
     pub user_service: Arc<UserService>,
     pub service_account_service: Arc<ServiceAccountService>,
+    pub user_group_service: Arc<UserGroupService>,
     pub conversion_service: Arc<ConversionService>,
 }
 
@@ -1573,7 +1577,31 @@ pub fn build_services_with_enforcers(
         metadata_service,
         user_service,
         service_account_service,
+        user_group_service: user_group_service(harness, mock_enforcer()),
         conversion_service,
+    }
+}
+
+fn user_group_service(harness: &Harness, enforcer: PolicyEnforcer) -> Arc<UserGroupService> {
+    use account_management::config::ListingConfig;
+
+    Arc::new(UserGroupService::new(
+        Arc::clone(&harness.repo) as Arc<dyn TenantRepo>,
+        Arc::new(UserGroupRepoImpl::new(Arc::clone(&harness.provider))),
+        enforcer,
+        ListingConfig::default().max_top,
+    ))
+}
+
+/// Default fakes everywhere except the user-group service's enforcer.
+#[must_use]
+pub fn build_services_with_group_enforcer(
+    harness: &Harness,
+    enforcer: PolicyEnforcer,
+) -> TestServices {
+    TestServices {
+        user_group_service: user_group_service(harness, enforcer),
+        ..build_services(harness)
     }
 }
 
@@ -1589,6 +1617,7 @@ pub fn build_test_router(services: &TestServices) -> Router {
         Arc::clone(&services.metadata_service),
         Arc::clone(&services.user_service),
         Arc::clone(&services.service_account_service),
+        Arc::clone(&services.user_group_service),
         Arc::clone(&services.conversion_service),
     )
 }

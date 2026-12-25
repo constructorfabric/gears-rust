@@ -15,6 +15,7 @@
 //! * [`DomainError::Aborted`] when database contention outlasts the retries.
 
 use async_trait::async_trait;
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -49,6 +50,22 @@ pub trait UserGroupRepo: Send + Sync {
         tenant_id: Uuid,
         group_id: Uuid,
     ) -> Result<Option<UserGroupModel>, DomainError>;
+
+    /// Read one page of the groups of a tenant that `scope` lets the caller
+    /// see. The default order is by name and then by id. The caller sets
+    /// `query.limit`.
+    ///
+    /// # Errors
+    ///
+    /// * [`DomainError::Validation`] when the filter, the order or the cursor
+    ///   is not valid.
+    /// * [`DomainError`] when the store cannot be read.
+    async fn list(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        query: &ODataQuery,
+    ) -> Result<Page<UserGroupModel>, DomainError>;
 
     /// Rename a group and add one to its version. A patch that changes nothing
     /// returns the stored group and leaves it as it is.

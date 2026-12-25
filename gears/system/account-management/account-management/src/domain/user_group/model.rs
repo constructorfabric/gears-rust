@@ -1,7 +1,9 @@
 //! Value types of a user group.
 
+use account_management_sdk::UserGroup;
 use time::OffsetDateTime;
 use toolkit_macros::domain_model;
+use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
@@ -57,6 +59,29 @@ pub struct UserGroupModel {
     pub updated_at: OffsetDateTime,
 }
 
+impl From<UserGroupState> for account_management_sdk::UserGroupState {
+    fn from(state: UserGroupState) -> Self {
+        match state {
+            UserGroupState::Active => Self::Active,
+            UserGroupState::Deleting => Self::Deleting,
+        }
+    }
+}
+
+impl From<UserGroupModel> for UserGroup {
+    fn from(group: UserGroupModel) -> Self {
+        Self::new(
+            group.id,
+            group.tenant_id,
+            group.name,
+            group.state.into(),
+            group.version,
+            group.created_at,
+            group.updated_at,
+        )
+    }
+}
+
 /// A group to create. The caller issues `id` and passes `name` through
 /// [`normalize_group_name`] first.
 #[domain_model]
@@ -75,15 +100,21 @@ pub struct UserGroupPatch {
     pub name: Option<String>,
 }
 
-/// Trim a group name and check that it has 1 to [`MAX_NAME_CHARS`]
-/// characters.
+/// Bring a group name into the form that is stored: composed (Unicode NFC) and
+/// trimmed. Check that it then has 1 to [`MAX_NAME_CHARS`] characters and no
+/// control character. `PostgreSQL` cannot store U+0000.
+///
+/// Unicode can write a letter like `Ä` as one character or as two that look the
+/// same. Without the composed form a tenant could have two groups with names
+/// that nobody can tell apart.
 ///
 /// # Errors
 ///
-/// [`DomainError::Validation`] when the name is blank or too long. The
-/// detail does not repeat the name.
+/// [`DomainError::Validation`] when the name is blank, too long or has a
+/// control character. The detail does not repeat the name.
 pub fn normalize_group_name(raw: &str) -> Result<String, DomainError> {
-    let name = raw.trim();
+    let composed: String = raw.nfc().collect();
+    let name = composed.trim();
     if name.is_empty() {
         return Err(DomainError::Validation {
             detail: "user group name must not be blank".to_owned(),
@@ -94,17 +125,25 @@ pub fn normalize_group_name(raw: &str) -> Result<String, DomainError> {
             detail: format!("user group name must have at most {MAX_NAME_CHARS} characters"),
         });
     }
+    if name.chars().any(char::is_control) {
+        return Err(DomainError::Validation {
+            detail: "user group name must not contain control characters".to_owned(),
+        });
+    }
     Ok(name.to_owned())
 }
 
 /// The form of a normalized name that is unique in a tenant: two names that
 /// differ only in case have the same key.
 ///
+/// The lowercase form is composed again: some capital letters have no composed
+/// form, and lowercasing leaves such a letter in two characters.
+///
 /// It is computed here and not with the `lower()` of the database, because
 /// that function covers only ASCII on `SQLite`.
 #[must_use]
 pub fn group_name_key(name: &str) -> String {
-    name.to_lowercase()
+    name.to_lowercase().nfc().collect()
 }
 
 #[cfg(test)]

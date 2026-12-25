@@ -526,6 +526,11 @@ pub trait TenantRepo: Send + Sync {
     /// retry observes the post-flip state and returns `Ok` instead of
     /// `Conflict`. `Provisioning` rows are rejected with `Conflict`:
     /// they are the reaper's responsibility, not soft-delete.
+    ///
+    /// A tenant that still has a user group is refused with
+    /// [`DomainError::TenantHasResources`]. The check runs in the same
+    /// transaction, so a group created at the same moment cannot stay
+    /// behind in a deleted tenant.
     async fn schedule_deletion(
         &self,
         scope: &AccessScope,

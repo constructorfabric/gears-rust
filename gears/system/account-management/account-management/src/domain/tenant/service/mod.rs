@@ -2006,7 +2006,8 @@ impl<R: TenantRepo> TenantService<R> {
     /// - [`DomainError::RootTenantCannotDelete`] when `tenant_id` is the root tenant.
     /// - [`DomainError::NotFound`] when the tenant does not exist or is `Provisioning`.
     /// - [`DomainError::TenantHasChildren`] when any child tenant still exists.
-    /// - [`DomainError::TenantHasResources`] when the RG ownership probe finds any rows.
+    /// - [`DomainError::TenantHasResources`] when the RG ownership probe finds any rows,
+    ///   or when the tenant still has a user group.
     // @cpt-begin:cpt-cf-account-management-flow-tenant-hierarchy-management-soft-delete-tenant:p1:inst-flow-sdel-service
     // @cpt-begin:cpt-cf-account-management-algo-tenant-hierarchy-management-soft-delete-preconditions:p1:inst-algo-sdelpc-service
     // @cpt-begin:cpt-cf-account-management-dod-tenant-hierarchy-management-soft-delete-preconditions:p1:inst-dod-soft-delete-preconditions

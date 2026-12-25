@@ -14,8 +14,9 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use account_management_sdk::{
-    CreateTenantRequest, IdpNewUser, IdpServiceAccountCredentials, IdpServiceAccountSummary,
-    IdpUser, IdpUserPatch, MetadataEntry, Tenant, TenantNode, TenantStatus, UpdateTenantRequest,
+    CreateTenantRequest, CreateUserGroupRequest, IdpNewUser, IdpServiceAccountCredentials,
+    IdpServiceAccountSummary, IdpUser, IdpUserPatch, MetadataEntry, Tenant, TenantNode,
+    TenantStatus, UpdateTenantRequest, UpdateUserGroupRequest, UserGroup, UserGroupState,
 };
 use secrecy::ExposeSecret as _;
 use toolkit_security::SecurityContext;
@@ -442,6 +443,108 @@ impl From<IdpServiceAccountSummary> for ServiceAccountDto {
 pub struct ServiceAccountListDto {
     /// The tenant's service accounts, in provider order.
     pub service_accounts: Vec<ServiceAccountDto>,
+}
+
+// ---------------------------------------------------------------------------
+// User groups
+// ---------------------------------------------------------------------------
+
+/// Lifecycle state of a user group. Mirrors
+/// [`account_management_sdk::UserGroupState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[toolkit_macros::api_dto(response)]
+pub enum UserGroupStateDto {
+    Active,
+    /// The group is being deleted. It is still readable and holds its name,
+    /// but it accepts no change.
+    Deleting,
+}
+
+impl From<UserGroupState> for UserGroupStateDto {
+    fn from(state: UserGroupState) -> Self {
+        match state {
+            UserGroupState::Active => Self::Active,
+            UserGroupState::Deleting => Self::Deleting,
+        }
+    }
+}
+
+/// A tenant-owned user group. Its version travels in the `ETag` header.
+#[derive(Debug, Clone)]
+#[toolkit_macros::api_dto(response)]
+pub struct UserGroupDto {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub name: String,
+    pub state: UserGroupStateDto,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+impl From<UserGroup> for UserGroupDto {
+    fn from(group: UserGroup) -> Self {
+        Self {
+            id: group.id,
+            tenant_id: group.tenant_id,
+            name: group.name,
+            state: group.state.into(),
+            created_at: group.created_at,
+            updated_at: group.updated_at,
+        }
+    }
+}
+
+/// Request body for
+/// `POST /account-management/v1/tenants/{tenant_id}/user-groups`.
+#[derive(Debug, Clone)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct UserGroupCreateRequestDto {
+    /// Trimmed by the server. Must then have 1 to 255 characters and no
+    /// control character. Unique in the tenant without regard to letter case.
+    pub name: String,
+}
+
+impl From<UserGroupCreateRequestDto> for CreateUserGroupRequest {
+    fn from(body: UserGroupCreateRequestDto) -> Self {
+        Self::new(body.name)
+    }
+}
+
+/// Request body for
+/// `PATCH /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}`.
+/// It must set at least one field.
+#[derive(Debug, Clone)]
+#[toolkit_macros::api_dto(request)]
+#[serde(deny_unknown_fields)]
+pub struct UserGroupUpdateRequestDto {
+    /// The new name, with the same rules as on create. `null` is refused.
+    #[serde(
+        default,
+        deserialize_with = "not_null",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schema(nullable = false)]
+    pub name: Option<String>,
+}
+
+impl From<UserGroupUpdateRequestDto> for UpdateUserGroupRequest {
+    fn from(body: UserGroupUpdateRequestDto) -> Self {
+        body.name
+            .map_or_else(Self::new, |name| Self::new().with_name(name))
+    }
+}
+
+/// Serde helper for a field that may be absent but not `null`. Pair with
+/// `#[serde(default, deserialize_with = "not_null")]`.
+fn not_null<'de, T, D>(de: D) -> Result<Option<T>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(de).map(Some)
 }
 
 /// Authenticated subject identity for `GET /account-management/v1/me`.

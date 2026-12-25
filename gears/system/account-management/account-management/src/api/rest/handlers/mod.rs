@@ -6,6 +6,7 @@ pub mod me;
 pub mod metadata;
 pub mod service_accounts;
 pub mod tenants;
+pub mod user_groups;
 pub mod users;
 
 pub(crate) use conversions::{
@@ -23,5 +24,8 @@ pub(crate) use service_accounts::{
 pub(crate) use tenants::{
     create_tenant, delete_tenant, erase_tenant, get_tenant, list_tenant_children, suspend_tenant,
     unsuspend_tenant, update_tenant,
+};
+pub(crate) use user_groups::{
+    create_user_group, get_user_group, list_user_groups, update_user_group,
 };
 pub(crate) use users::{create_user, delete_user, list_users, update_user};

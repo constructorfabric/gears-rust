@@ -59,6 +59,7 @@ use crate::domain::tenant::resource_checker::{AllOwnershipCheckers, ResourceOwne
 use crate::domain::tenant::service::TenantService;
 use crate::domain::tenant_type::TenantTypeChecker;
 use crate::domain::user::service::UserService;
+use crate::domain::user_group::service::UserGroupService;
 use crate::infra::idp::LazyIdpProvider;
 use crate::infra::metrics::build_default_adapter;
 use crate::infra::rg::RgResourceOwnershipChecker;
@@ -66,6 +67,7 @@ use crate::infra::storage::integrity::coordinator::IntegrityCoordinator;
 use crate::infra::storage::migrations::Migrator;
 use crate::infra::storage::repo_impl::{
     AmDbProvider, ConversionRepoImpl, MetadataRepoImpl, TenantHierarchyReadAdapter, TenantRepoImpl,
+    UserGroupRepoImpl,
 };
 use crate::infra::tenant_lifecycle::TenantLifecycleDispatcher;
 use crate::infra::types_registry::root_type::desired_root_schema;
@@ -136,6 +138,11 @@ pub struct AccountManagementGear {
     /// `IdpPluginClient`. Wired during [`Gear::init`]; remains unset
     /// until init runs.
     service_account_service: OnceLock<Arc<ServiceAccountService>>,
+    /// User-group domain service handle, published alongside
+    /// [`Self::service`] for the REST surface of
+    /// `/tenants/{id}/user-groups`. Wired during [`Gear::init`]; remains
+    /// unset until init runs.
+    user_group_service: OnceLock<Arc<UserGroupService>>,
     /// Tenant-metadata domain service handle, published alongside
     /// [`Self::service`] so SDK consumers and the REST surface for
     /// `/tenants/{id}/metadata` can drive the list / get / put /
@@ -166,6 +173,7 @@ impl Default for AccountManagementGear {
             conversion_service: OnceLock::new(),
             user_service: OnceLock::new(),
             service_account_service: OnceLock::new(),
+            user_group_service: OnceLock::new(),
             metadata_service: OnceLock::new(),
             pending_hard_delete_hooks: Mutex::new(Vec::new()),
             bootstrap_params: Mutex::new(None),
@@ -904,13 +912,14 @@ impl Gear for AccountManagementGear {
         let tr_plugin_enabled = cfg.tr_plugin.enabled;
         let tr_plugin_priority = cfg.tr_plugin.priority;
 
-        // Clone the enforcer for the user + metadata + conversion
-        // services before moving the original into `TenantService::new`.
-        // `PolicyEnforcer` is `Clone`, so all four services share
+        // Clone the enforcer for the other services before moving the
+        // original into `TenantService::new`.
+        // `PolicyEnforcer` is `Clone`, so all the services share
         // the same authz-resolver client and capability set
         // (`TenantHierarchy`) without any duplicated wiring.
         let user_enforcer = enforcer.clone();
         let service_account_enforcer = enforcer.clone();
+        let user_group_enforcer = enforcer.clone();
         let metadata_enforcer = enforcer.clone();
         let conversion_enforcer = enforcer.clone();
         // Snapshot `cfg.listing.max_top` before `cfg` moves into
@@ -1063,6 +1072,13 @@ impl Gear for AccountManagementGear {
             service_account_enforcer,
         ));
 
+        let user_group_service = Arc::new(UserGroupService::new(
+            Arc::clone(&repo) as Arc<dyn TenantRepo>,
+            Arc::new(UserGroupRepoImpl::new(Arc::clone(&db))),
+            user_group_enforcer,
+            listing_max_top,
+        ));
+
         // Metadata always uses the request registry, independently of `idp.required`.
         // The production adapter reads effective `inheritance_policy` for each caller;
         // only "inherit" overrides the default "override_only" (FEATURE §3.1).
@@ -1083,7 +1099,7 @@ impl Gear for AccountManagementGear {
             .with_listing_max_top(listing_max_top),
         );
 
-        // Atomic publish of all five `OnceLock` handles together,
+        // Atomic publish of all six `OnceLock` handles together,
         // ordered so a half-published state is unobservable:
         //
         // 1. Acquire the pre-init hook buffer lock and drain it into
@@ -1094,9 +1110,9 @@ impl Gear for AccountManagementGear {
         //    == Some(_)` and forwards directly).
         // 2. Publish primary `self.service` first so any caller that
         //    observes one of the secondary handles (conversion / user /
-        //    service-account / metadata) and then probes the primary sees a
+        //    service-account / user-group / metadata) and then probes the primary sees a
         //    published state (or the same `init` failure path on a re-entry).
-        // 3. Publish the four secondary handles after the primary.
+        // 3. Publish the five secondary handles after the primary.
         //    Failure to set any of them (init re-entered) returns
         //    `Err` with no rollback of the already-set primary; the
         //    second `init` is supposed to fail closed anyway per the
@@ -1136,6 +1152,14 @@ impl Gear for AccountManagementGear {
                     Self::MODULE_NAME
                 )
             })?;
+        self.user_group_service
+            .set(Arc::clone(&user_group_service))
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "{} gear already initialized (user-group service)",
+                    Self::MODULE_NAME
+                )
+            })?;
         self.metadata_service
             .set(Arc::clone(&metadata_service))
             .map_err(|_| {
@@ -1159,8 +1183,8 @@ impl Gear for AccountManagementGear {
 
         // Publish the SDK-facing `AccountManagementClient` via
         // `ClientHub` so sibling gears resolve AM's tenant, user,
-        // service-account, and metadata surfaces through the trait, not the
-        // impl-side domain services directly.
+        // service-account, user-group, and metadata surfaces through the
+        // trait, not the impl-side domain services directly.
         // Mirrors the registration pattern in
         // `tenant-resolver`, `authn-resolver`, `authz-resolver`,
         // `nodes-registry`, and `types-registry`.
@@ -1175,6 +1199,7 @@ impl Gear for AccountManagementGear {
                 Arc::clone(&tenant_service),
                 Arc::clone(&user_service),
                 Arc::clone(&service_account_service),
+                Arc::clone(&user_group_service),
                 Arc::clone(&metadata_service),
             ));
         ctx.client_hub()
@@ -1245,7 +1270,7 @@ impl DatabaseCapability for AccountManagementGear {
 impl RestApiCapability for AccountManagementGear {
     /// Wire the AM REST surface onto the runtime router.
     ///
-    /// Ships four endpoint families under `/api/account-management/v1`:
+    /// Ships these endpoint families under `/api/account-management/v1`:
     /// - `tenants` — tenant-hierarchy CRUD + `children` listing
     ///   (`POST /tenants`, `GET / PATCH / DELETE /tenants/{tenant_id}`,
     ///   `GET /tenants/{tenant_id}/children`).
@@ -1253,6 +1278,8 @@ impl RestApiCapability for AccountManagementGear {
     ///   metadata + effective-value resolution.
     /// - `tenants/{tenant_id}/users*` — `IdP` user-ops (provision,
     ///   list, deprovision).
+    /// - `tenants/{tenant_id}/user-groups*` — tenant-owned user groups
+    ///   (create, read, list, rename).
     /// - `tenants/{tenant_id}/conversions*` and
     ///   `tenants/{tenant_id}/child-conversions*` — managed /
     ///   self-managed mode conversion request lifecycle on both
@@ -1293,6 +1320,11 @@ impl RestApiCapability for AccountManagementGear {
             .get()
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("ServiceAccountService not initialized"))?;
+        let user_group_service = self
+            .user_group_service
+            .get()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("UserGroupService not initialized"))?;
         let conversion_service = self
             .conversion_service
             .get()
@@ -1306,6 +1338,7 @@ impl RestApiCapability for AccountManagementGear {
             metadata_service,
             user_service,
             service_account_service,
+            user_group_service,
             conversion_service,
         );
 

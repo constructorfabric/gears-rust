@@ -9,19 +9,24 @@
 //! taken name reads by tenant only, because a group the caller cannot see
 //! holds its name too.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use account_management_sdk::reason;
+use account_management_sdk::{UserGroupFilterField, reason};
 use async_trait::async_trait;
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait};
 use time::OffsetDateTime;
+use toolkit_db::odata::sea_orm_filter::{
+    FieldToColumn, LimitCfg, ODataFieldMapping, paginate_odata_try,
+};
 use toolkit_db::secure::{
     DBRunner, DbTx, ScopeError, SecureEntityExt, SecureInsertExt, SecureOnConflict,
     SecureUpdateExt, TxConfig, TxIsolationLevel, is_unique_violation,
 };
+use toolkit_odata::{ODataOrderBy, ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -29,6 +34,7 @@ use super::AmDbProvider;
 use super::helpers::{
     MAX_SERIALIZABLE_ATTEMPTS, TxError, id_eq, map_retry_result, map_scope_err, map_scope_to_tx,
 };
+use super::reads::map_listing_error;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::user_group::model::{
@@ -78,6 +84,35 @@ impl UserGroupRepo for UserGroupRepoImpl {
             .transpose()
     }
 
+    async fn list(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        query: &ODataQuery,
+    ) -> Result<Page<UserGroupModel>, DomainError> {
+        let conn = self.db.conn()?;
+        let groups = user_groups::Entity::find()
+            .secure()
+            .scope_with(scope)
+            .filter(Condition::all().add(user_groups::Column::TenantId.eq(tenant_id)));
+        // The order of a later page comes from its cursor.
+        let mut query = Cow::Borrowed(query);
+        if query.cursor.is_none() && query.order.is_empty() {
+            let query = query.to_mut();
+            query.order = ODataOrderBy::empty().ensure_tiebreaker("name", SortDir::Asc);
+        }
+        paginate_odata_try::<UserGroupFilterField, UserGroupODataMapper, _, _, _, _, _>(
+            groups,
+            &conn,
+            &query,
+            ("id", SortDir::Asc),
+            LIST_LIMITS,
+            entity_to_model,
+        )
+        .await
+        .map_err(|err| map_listing_error("list_user_groups", err))
+    }
+
     async fn update(
         &self,
         scope: &AccessScope,
@@ -101,6 +136,41 @@ impl UserGroupRepo for UserGroupRepoImpl {
             })
         })
         .await
+    }
+}
+
+/// The page sizes of the contract. The service checks the limit of the caller,
+/// so they only bound a query that did not go through it.
+const LIST_LIMITS: LimitCfg = LimitCfg {
+    default: 50,
+    max: 100,
+};
+
+/// The columns behind the fields that `$filter` and `$orderby` accept.
+struct UserGroupODataMapper;
+
+impl FieldToColumn<UserGroupFilterField> for UserGroupODataMapper {
+    type Column = user_groups::Column;
+
+    fn map_field(field: UserGroupFilterField) -> user_groups::Column {
+        match field {
+            UserGroupFilterField::Id => user_groups::Column::Id,
+            UserGroupFilterField::Name => user_groups::Column::Name,
+        }
+    }
+}
+
+impl ODataFieldMapping<UserGroupFilterField> for UserGroupODataMapper {
+    type Entity = user_groups::Entity;
+
+    fn extract_cursor_value(
+        group: &user_groups::Model,
+        field: UserGroupFilterField,
+    ) -> sea_orm::Value {
+        match field {
+            UserGroupFilterField::Id => group.id.into(),
+            UserGroupFilterField::Name => group.name.clone().into(),
+        }
     }
 }
 

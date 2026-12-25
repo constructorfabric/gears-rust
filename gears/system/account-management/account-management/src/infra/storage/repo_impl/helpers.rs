@@ -212,7 +212,6 @@ where
         .await;
     map_retry_result(backend, result)
 }
-// @cpt-end:cpt-cf-account-management-dod-tenant-hierarchy-management-concurrency-serializability:p1:inst-dod-concurrency-serializable-retry
 
 /// Turn the outcome of a retried transaction into the error domain code sees,
 /// and count the retryable contention that survived every attempt.
@@ -241,6 +240,7 @@ pub(super) fn map_retry_result<T>(
         Err(TxError::Domain(d)) => Err(d),
     }
 }
+// @cpt-end:cpt-cf-account-management-dod-tenant-hierarchy-management-concurrency-serializability:p1:inst-dod-concurrency-serializable-retry
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

@@ -10,9 +10,34 @@ fn a_name_is_trimmed() {
 }
 
 #[test]
+fn a_name_is_composed_before_it_is_counted_and_compared() {
+    let composed = "\u{c4}".repeat(MAX_NAME_CHARS);
+    // Two characters for each letter: too long if it were counted first.
+    let decomposed = "A\u{308}".repeat(MAX_NAME_CHARS);
+    assert_eq!(decomposed.chars().count(), 2 * MAX_NAME_CHARS);
+
+    let name = normalize_group_name(&decomposed).expect("255 letters");
+
+    assert_eq!(name, composed);
+    assert_eq!(group_name_key(&name), "\u{e4}".repeat(MAX_NAME_CHARS));
+}
+
+#[test]
 fn a_blank_name_is_refused() {
     for raw in ["", "   ", "\t\n"] {
         let err = normalize_group_name(raw).expect_err("a blank name has no content");
+        assert!(
+            matches!(err, DomainError::Validation { .. }),
+            "{raw:?} gave {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_control_character_inside_a_name_is_refused() {
+    // PostgreSQL cannot store U+0000 at all.
+    for raw in ["Night\u{0}shift", "Night\nshift", "Night shift\u{0}"] {
+        let err = normalize_group_name(raw).expect_err("a control character");
         assert!(
             matches!(err, DomainError::Validation { .. }),
             "{raw:?} gave {err:?}"
@@ -54,6 +79,20 @@ fn names_that_differ_only_in_case_have_one_key() {
         assert_eq!(group_name_key(one), group_name_key(other));
     }
     assert_ne!(group_name_key("Arzte"), group_name_key("\u{c4}rzte"));
+}
+
+/// These capital letters have no composed form, so their lowercase form is
+/// decomposed. The small letters have one.
+#[test]
+fn a_letter_whose_capital_form_is_not_composed_has_one_key() {
+    for (small, capital) in [
+        ("\u{390}", "\u{3aa}\u{301}"), // Greek iota with dialytika and tonos
+        ("\u{1f0}", "J\u{30c}"),       // j with caron
+    ] {
+        let key = |raw| group_name_key(&normalize_group_name(raw).expect("valid name"));
+        assert_eq!(key(small), key(capital), "{small}");
+        assert_eq!(key(&small.to_uppercase()), key(capital), "{small}");
+    }
 }
 
 #[test]

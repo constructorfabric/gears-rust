@@ -1,8 +1,8 @@
 //! Public inter-gear client trait for the Account Management gear.
 //!
 //! [`AccountManagementClient`] is the single seam other gears and
-//! plugins call into to drive AM's tenant, user, service-account, and
-//! metadata surfaces. Consumers obtain it from `ClientHub`:
+//! plugins call into to drive AM's tenant, user, service-account,
+//! user-group, and metadata surfaces. Consumers obtain it from `ClientHub`:
 //!
 //! ```ignore
 //! let client = ctx.client_hub().get::<dyn AccountManagementClient>()?;
@@ -64,6 +64,7 @@ use crate::idp_service_account::{IdpServiceAccountCredentials, IdpServiceAccount
 use crate::idp_user::{IdpNewUser, IdpUser, IdpUserPatch, ListUsersQuery};
 use crate::metadata::{MetadataEntry, UpsertMetadataRequest};
 use crate::tenant::{CreateTenantRequest, Tenant, UpdateTenantRequest};
+use crate::user_group::{self, CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup};
 
 /// Public inter-gear client trait for the Account Management gear.
 ///
@@ -234,7 +235,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// retention timer is not restarted.
     ///
     /// Refuses the root tenant, tenants with non-deleted children,
-    /// and tenants with active resource-group memberships.
+    /// tenants with active resource-group memberships, and tenants that
+    /// still have a user group.
     ///
     /// # Errors
     ///
@@ -458,6 +460,109 @@ pub trait AccountManagementClient: Send + Sync + 'static {
         client_id: &str,
     ) -> Result<(), CanonicalError>;
     // @cpt-end:cpt-cf-account-management-dod-service-accounts-contract-trait-surface:p1:inst-dod-sa-am-client-trait-surface
+
+    // -----------------------------------------------------------------
+    // User groups — PEP-gated inside the impl by `UserGroupService`
+    // -----------------------------------------------------------------
+    //
+    // Each method has a default body, so that a client written before user
+    // groups existed still compiles. It answers `Unimplemented`.
+
+    /// Create a user group in `tenant_id`. AM issues the id. The new group is
+    /// active and has version 1.
+    ///
+    /// # Errors
+    ///
+    /// * `PermissionDenied` (HTTP 403) -- the caller may not create user
+    ///   groups.
+    /// * `NotFound` (HTTP 404) -- the tenant does not exist or is outside the
+    ///   caller's scope.
+    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, or the name
+    ///   breaks the rules of [`CreateUserGroupRequest::name`].
+    /// * `Aborted` (HTTP 409) -- another group of the tenant has the name in
+    ///   any letter case (`GROUP_NAME_TAKEN`), or database contention outlasted
+    ///   the retries (`SERIALIZATION_CONFLICT`).
+    /// * `ServiceUnavailable` (HTTP 503) -- the policy service or the database
+    ///   is not available.
+    async fn create_user_group(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        input: CreateUserGroupRequest,
+    ) -> Result<UserGroup, CanonicalError> {
+        let _ = (ctx, tenant_id, input);
+        Err(user_group::not_implemented())
+    }
+
+    /// Read one user group, also while it is being deleted.
+    ///
+    /// # Errors
+    ///
+    /// * `PermissionDenied` / `ServiceUnavailable` -- as on
+    ///   [`Self::create_user_group`].
+    /// * `NotFound` (HTTP 404) -- the tenant or the group does not exist or is
+    ///   outside the caller's scope. A hidden group gives the same error as an
+    ///   absent one.
+    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active.
+    async fn get_user_group(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<UserGroup, CanonicalError> {
+        let _ = (ctx, tenant_id, group_id);
+        Err(user_group::not_implemented())
+    }
+
+    /// List the user groups of `tenant_id` that the caller may see, ordered
+    /// by name and then by id unless `query` asks for another order.
+    ///
+    /// `query` accepts the fields of [`crate::UserGroupQuery`] and a limit of
+    /// 1 to 100. A cursor continues only the list it was issued for: the same
+    /// caller, visibility, tenant and filter.
+    ///
+    /// # Errors
+    ///
+    /// * `PermissionDenied` / `NotFound` / `ServiceUnavailable` -- as on
+    ///   [`Self::create_user_group`].
+    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, the limit
+    ///   is out of range, the filter or the order is not supported, or the
+    ///   cursor was issued for another list.
+    async fn list_user_groups(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        query: ODataQuery,
+    ) -> Result<Page<UserGroup>, CanonicalError> {
+        drop(query);
+        let _ = (ctx, tenant_id);
+        Err(user_group::not_implemented())
+    }
+
+    /// Rename a user group. `expected_version` is [`UserGroup::version`] as
+    /// the caller last read it. A request that changes nothing returns the
+    /// current group and keeps its version.
+    ///
+    /// # Errors
+    ///
+    /// * `PermissionDenied` / `NotFound` / `ServiceUnavailable` -- as on
+    ///   [`Self::get_user_group`].
+    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, `input`
+    ///   sets no field, or the name breaks the rules.
+    /// * `FailedPrecondition` (HTTP 412) -- the group has another version.
+    /// * `Aborted` (HTTP 409) -- as on [`Self::create_user_group`], or the
+    ///   group is being deleted (`GROUP_DELETING`).
+    async fn update_user_group(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        expected_version: i64,
+        input: UpdateUserGroupRequest,
+    ) -> Result<UserGroup, CanonicalError> {
+        let _ = (ctx, tenant_id, group_id, expected_version, input);
+        Err(user_group::not_implemented())
+    }
 
     // -----------------------------------------------------------------
     // Tenant metadata — PEP-gated inside the impl by `MetadataService::authorize`

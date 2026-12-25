@@ -98,6 +98,14 @@ fn a_stale_user_group_version_maps_to_412() {
 }
 
 #[test]
+fn a_missing_user_group_version_maps_to_428() {
+    assert_eq!(
+        status_of(DomainError::UserGroupPreconditionRequired { detail: "x".into() }),
+        428
+    );
+}
+
+#[test]
 fn a_user_group_conflict_maps_to_409() {
     assert_eq!(
         status_of(DomainError::UserGroupConflict {
@@ -364,6 +372,7 @@ impl DomainError {
             Self::MetadataEntryNotFound { .. } => "metadata_entry_not_found",
             Self::UserGroupNotFound { .. } => "user_group_not_found",
             Self::UserGroupPreconditionFailed { .. } => "user_group_precondition_failed",
+            Self::UserGroupPreconditionRequired { .. } => "user_group_precondition_required",
             Self::UserGroupConflict { .. } => "user_group_conflict",
             Self::MetadataVersionMismatch { .. } => "metadata_version_mismatch",
             Self::AlreadyExists { .. } => "already_exists",
@@ -438,6 +447,7 @@ impl DomainError {
             | Self::MetadataEntryNotFound { .. }
             | Self::UserGroupNotFound { .. } => 404,
             Self::UserGroupPreconditionFailed { .. } => 412,
+            Self::UserGroupPreconditionRequired { .. } => 428,
             Self::AlreadyExists { .. }
             | Self::UserAlreadyExists { .. }
             | Self::Aborted { .. }
