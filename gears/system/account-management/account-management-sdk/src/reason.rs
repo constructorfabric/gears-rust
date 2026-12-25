@@ -45,6 +45,16 @@ pub mod aborted {
     /// the error says nothing about it.
     pub const GROUP_NAME_TAKEN: &str = "GROUP_NAME_TAKEN";
 
+    /// The new member of a user group was checked, but the checks were out of
+    /// date when the member was to be stored: somebody removed a member of the
+    /// group in the meantime, for example. AM has already checked twice. The
+    /// same request, with the same idempotency key, can be sent again.
+    pub const GROUP_CHANGED: &str = "GROUP_CHANGED";
+
+    /// The deletion of the user has started and is not finished, so the user
+    /// cannot join a user group.
+    pub const USER_DELETION_PENDING: &str = "USER_DELETION_PENDING";
+
     /// The caller has used this idempotency key for a request with another
     /// body or another expected version. Send the new request with a new key.
     pub const IDEMPOTENCY_KEY_REUSED: &str = "IDEMPOTENCY_KEY_REUSED";

@@ -13,7 +13,7 @@
 //! [`TestGrantAuthority::assign`] does both. A test that needs something to
 //! happen in between calls them one by one.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,6 +65,20 @@ pub enum AssignError {
 
 type Eligibility = Pin<Box<dyn Future<Output = Result<bool, String>> + Send>>;
 
+/// Something that a test lets happen while AM waits for an answer.
+pub type Meanwhile = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// A decision of the authority about a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// The group has got a role.
+    Assigned,
+    /// A new member was allowed.
+    Admitted,
+    /// A new member was refused.
+    Refused,
+}
+
 struct Assignment {
     id: Uuid,
     tenant_id: Uuid,
@@ -81,6 +95,9 @@ struct State {
     rights: HashSet<(Uuid, String)>,
     assignments: Vec<Assignment>,
     questions: usize,
+    /// Every decision with its group, in order.
+    decisions: Vec<(Uuid, Decision)>,
+    meanwhile: VecDeque<Meanwhile>,
 }
 
 pub struct TestGrantAuthority {
@@ -157,6 +174,7 @@ impl TestGrantAuthority {
                 let mut state = self.state.lock().unwrap();
                 let reserved = state.assignments.iter_mut().find(|a| a.id == reservation);
                 reserved.expect("the reservation exists").active = true;
+                state.decisions.push((group_id, Decision::Assigned));
                 Ok(())
             }
             Ok(false) => {
@@ -195,6 +213,20 @@ impl TestGrantAuthority {
     /// How many questions of AM have arrived.
     pub fn questions(&self) -> usize {
         self.state.lock().unwrap().questions
+    }
+
+    /// The decisions about the group, in order.
+    pub fn decisions(&self, group_id: Uuid) -> Vec<Decision> {
+        let state = self.state.lock().unwrap();
+        let of_group = state.decisions.iter().filter(|(id, _)| *id == group_id);
+        of_group.map(|(_, decision)| *decision).collect()
+    }
+
+    /// Let this happen after the next decision about a new member that has none
+    /// yet, before AM gets the answer.
+    pub fn meanwhile(&self, happens: impl Future<Output = ()> + Send + 'static) {
+        let mut state = self.state.lock().unwrap();
+        state.meanwhile.push_back(Box::pin(happens));
     }
 
     /// Count a question and behave as told.
@@ -258,17 +290,29 @@ impl UserGroupGrantGuard for TestGrantAuthority {
         addition: &MemberAddition,
     ) -> Result<(), UserGroupGrantGuardError> {
         self.take_question().await?;
-        let state = self.state.lock().unwrap();
-        let missing = state
-            .active_roles(addition.tenant_id, addition.group_id)
-            .find(|role| !state.rights.contains(&(ctx.subject_id(), (*role).clone())));
-        match missing {
-            None => Ok(()),
-            Some(role) => Err(UserGroupGrantGuardError::Refused {
-                reason: ROLE_NOT_ASSIGNABLE.to_owned(),
-                detail: format!("the caller may not assign {role}"),
-            }),
+        let (decided, meanwhile) = {
+            let mut state = self.state.lock().unwrap();
+            let missing = state
+                .active_roles(addition.tenant_id, addition.group_id)
+                .find(|role| !state.rights.contains(&(ctx.subject_id(), (*role).clone())))
+                .cloned();
+            let decision = match missing {
+                None => Decision::Admitted,
+                Some(_) => Decision::Refused,
+            };
+            state.decisions.push((addition.group_id, decision));
+            let decided = missing.map_or(Ok(()), |role| {
+                Err(UserGroupGrantGuardError::Refused {
+                    reason: ROLE_NOT_ASSIGNABLE.to_owned(),
+                    detail: format!("the caller may not assign {role}"),
+                })
+            });
+            (decided, state.meanwhile.pop_front())
+        };
+        if let Some(meanwhile) = meanwhile {
+            meanwhile.await;
         }
+        decided
     }
 
     async fn has_blocking_assignments(

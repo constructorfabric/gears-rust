@@ -13,13 +13,13 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait, Order, QueryFilter};
 use time::OffsetDateTime;
 use toolkit_db::secure::{
-    ScopeError, SecureEntityExt, SecureInsertExt, SecureOnConflict, SecureUpdateExt,
+    DBRunner, ScopeError, SecureEntityExt, SecureInsertExt, SecureOnConflict, SecureUpdateExt,
 };
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::AmDbProvider;
-use super::helpers::map_scope_err;
+use super::helpers::{TxError, map_scope_err, map_scope_to_tx};
 use crate::domain::error::DomainError;
 use crate::domain::user_group::grants::{GrantMode, GrantModeRepo, GroupRef};
 use crate::infra::storage::entity::user_group_grant_mode::ROW_ID;
@@ -40,25 +40,33 @@ impl GrantModeRepoImpl {
     }
 }
 
+/// The stored mode, `None` before the first start. A transaction can call it
+/// too: the mode of another process counts only together with what else the
+/// transaction reads.
+pub(super) async fn load_mode(runner: &impl DBRunner) -> Result<Option<GrantMode>, TxError> {
+    let row = user_group_grant_mode::Entity::find()
+        .secure()
+        .scope_with(&AccessScope::allow_all())
+        .one(runner)
+        .await
+        .map_err(map_scope_to_tx)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let mode = GrantMode::from_smallint(row.mode).ok_or_else(|| {
+        DomainError::internal(format!(
+            "user_group_grant_mode.mode out-of-domain value: {}",
+            row.mode
+        ))
+    })?;
+    Ok(Some(mode))
+}
+
 #[async_trait]
 impl GrantModeRepo for GrantModeRepoImpl {
     async fn load(&self) -> Result<Option<GrantMode>, DomainError> {
         let conn = self.db.conn()?;
-        user_group_grant_mode::Entity::find()
-            .secure()
-            .scope_with(&AccessScope::allow_all())
-            .one(&conn)
-            .await
-            .map_err(map_scope_err)?
-            .map(|row| {
-                GrantMode::from_smallint(row.mode).ok_or_else(|| {
-                    DomainError::internal(format!(
-                        "user_group_grant_mode.mode out-of-domain value: {}",
-                        row.mode
-                    ))
-                })
-            })
-            .transpose()
+        load_mode(&conn).await.map_err(TxError::into_domain)
     }
 
     async fn store_first(&self, mode: GrantMode) -> Result<GrantMode, DomainError> {

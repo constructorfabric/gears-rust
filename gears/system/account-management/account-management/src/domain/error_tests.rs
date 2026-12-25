@@ -405,6 +405,7 @@ impl DomainError {
             Self::IntegrityCheckInProgress => "integrity_check_in_progress",
             Self::IntegrityCheckLeaseLost => "integrity_check_lease_lost",
             Self::ServiceAccountQuotaExceeded { .. } => "service_account_quota_exceeded",
+            Self::UserGroupMembershipQuotaExceeded { .. } => "user_group_membership_quota_exceeded",
             Self::RootBindingMismatch { .. } => "root_binding_mismatch",
             Self::Internal { .. } => "internal",
         }
@@ -467,7 +468,8 @@ impl DomainError {
             Self::UnsupportedOperation { .. } => 501,
             Self::IntegrityCheckInProgress
             | Self::IntegrityCheckLeaseLost
-            | Self::ServiceAccountQuotaExceeded { .. } => 429,
+            | Self::ServiceAccountQuotaExceeded { .. }
+            | Self::UserGroupMembershipQuotaExceeded { .. } => 429,
             Self::RootBindingMismatch { .. } | Self::Internal { .. } => 500,
         }
     }

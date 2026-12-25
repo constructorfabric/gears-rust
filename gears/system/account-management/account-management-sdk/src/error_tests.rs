@@ -167,6 +167,8 @@ mod wire_vocabulary_round_trip {
             reason::aborted::SERIALIZATION_CONFLICT,
             reason::aborted::GROUP_DELETING,
             reason::aborted::GROUP_NAME_TAKEN,
+            reason::aborted::GROUP_CHANGED,
+            reason::aborted::USER_DELETION_PENDING,
             reason::aborted::IDEMPOTENCY_KEY_REUSED,
         ] {
             let err = TenantScope::aborted("conflict").with_reason(r).create();
@@ -191,15 +193,14 @@ mod wire_vocabulary_round_trip {
     }
 
     #[test]
-    fn quota_subject_constant_round_trips_to_violations() {
-        let err = TenantScope::resource_exhausted("integrity check already in progress")
-            .with_quota_violation(quota::INTEGRITY_CHECK, "another check is in progress")
-            .create();
-        let json = problem(err);
-        assert_eq!(
-            json["context"]["violations"][0]["subject"],
-            quota::INTEGRITY_CHECK,
-        );
+    fn quota_subject_constants_round_trip_to_violations() {
+        for subject in [quota::INTEGRITY_CHECK, quota::USER_GROUP_MEMBERSHIPS] {
+            let err = TenantScope::resource_exhausted("the limit is reached")
+                .with_quota_violation(subject, "no more")
+                .create();
+            let json = problem(err);
+            assert_eq!(json["context"]["violations"][0]["subject"], subject);
+        }
     }
 
     #[test]

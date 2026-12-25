@@ -1,95 +1,36 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use account_management_sdk::{
     CreateUserGroupRequest, TENANT_RESOURCE_TYPE, USER_GROUP_RESOURCE_TYPE, UpdateUserGroupRequest,
     UserGroup, UserGroupWriteOptions,
 };
-use async_trait::async_trait;
 use authz_resolver_sdk::constraints::{
-    Constraint, EqPredicate, InPredicate, InTenantSubtreePredicate, Predicate,
+    Constraint, InPredicate, InTenantSubtreePredicate, Predicate,
 };
-use authz_resolver_sdk::models::{
-    Capability, EvaluationRequest, EvaluationResponse, EvaluationResponseContext,
-};
-use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
-use time::OffsetDateTime;
-use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit_macros::domain_model;
 use toolkit_odata::{CursorV1, ODataQuery, SortDir, ast};
 use toolkit_security::{
-    AccessScope, InTenantSubtreeScopeFilter, PlatformSecurityContext, ScopeConstraint, ScopeFilter,
-    ScopeValue, SecurityContext, pep_properties,
+    AccessScope, InTenantSubtreeScopeFilter, ScopeConstraint, ScopeFilter, ScopeValue,
+    SecurityContext, pep_properties,
 };
 use uuid::Uuid;
 
 use super::{UserGroupService, pep, tenant_scope};
 use crate::domain::error::DomainError;
-use crate::domain::tenant::model::{TenantModel, TenantStatus};
+use crate::domain::tenant::model::TenantStatus;
 use crate::domain::tenant::test_support::FakeTenantRepo;
 use crate::domain::user_group::replay::{StoredAnswer, Written};
 use crate::domain::user_group::repo::ChangeRecord;
-use crate::domain::user_group::test_support::{FakeUserGroupRepo, RepoCall};
+use crate::domain::user_group::test_support::{
+    FakeUserGroupRepo, Policy, RepoCall, all_of, group_is, owner_in, seed_tenant,
+};
+use crate::test_support::event_lines::{contains_all, only_event_line};
 
 const TENANT: Uuid = Uuid::from_u128(0xA);
 const OTHER_TENANT: Uuid = Uuid::from_u128(0xB);
 const CALLER: Uuid = Uuid::from_u128(0xCAFE);
-
-/// Grants the listed actions with the same constraints and records what it is
-/// asked.
-#[domain_model]
-struct Policy {
-    actions: Vec<&'static str>,
-    constraints: Mutex<Vec<Constraint>>,
-    asked: Mutex<Vec<EvaluationRequest>>,
-}
-
-#[async_trait]
-impl AuthZResolverApi for Policy {
-    async fn evaluate(
-        &self,
-        _ctx: PlatformSecurityContext,
-        request: EvaluationRequest,
-    ) -> Result<EvaluationResponse, CanonicalError> {
-        let decision = self.actions.contains(&request.action.name.as_str());
-        self.asked.lock().unwrap().push(request);
-        Ok(EvaluationResponse {
-            decision,
-            context: EvaluationResponseContext {
-                constraints: if decision {
-                    self.constraints.lock().unwrap().clone()
-                } else {
-                    Vec::new()
-                },
-                deny_reason: None,
-            },
-        })
-    }
-
-    async fn evaluate_batch(
-        &self,
-        ctx: PlatformSecurityContext,
-        req: authz_resolver_sdk::EvaluationBatchRequest,
-    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
-        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
-    }
-}
-
-fn all_of(predicates: Vec<Predicate>) -> Constraint {
-    Constraint { predicates }
-}
-
-fn owner_in(tenants: &[Uuid]) -> Predicate {
-    Predicate::In(InPredicate::new(
-        pep_properties::OWNER_TENANT_ID,
-        tenants.iter().copied(),
-    ))
-}
-
-fn group_is(group_id: Uuid) -> Predicate {
-    Predicate::Eq(EqPredicate::new(pep_properties::RESOURCE_ID, group_id))
-}
 
 /// The service over in-memory repositories. `TENANT` and `OTHER_TENANT` are
 /// active, and the policy lets the caller see both.
@@ -115,13 +56,8 @@ fn fixture_off(actions: &[&'static str]) -> Fixture {
 }
 
 fn fixture_enabled(actions: &[&'static str], listing_max_top: u32, enabled: bool) -> Fixture {
-    let policy = Arc::new(Policy {
-        actions: actions.to_vec(),
-        constraints: Mutex::new(vec![all_of(vec![owner_in(&[TENANT, OTHER_TENANT])])]),
-        asked: Mutex::default(),
-    });
-    let enforcer = PolicyEnforcer::new(Arc::clone(&policy) as Arc<dyn AuthZResolverApi>)
-        .with_capabilities(vec![Capability::TenantHierarchy]);
+    let policy = Policy::granting(actions, &[TENANT, OTHER_TENANT]);
+    let enforcer = policy.enforcer();
     let tenants = Arc::new(FakeTenantRepo::new());
     for tenant in [TENANT, OTHER_TENANT] {
         seed_tenant(&tenants, tenant, TenantStatus::Active);
@@ -141,21 +77,6 @@ fn fixture_enabled(actions: &[&'static str], listing_max_top: u32, enabled: bool
         tenants,
         groups,
     }
-}
-
-fn seed_tenant(tenants: &FakeTenantRepo, id: Uuid, status: TenantStatus) {
-    tenants.insert_tenant_raw(TenantModel {
-        id,
-        parent_id: None,
-        name: "tenant".to_owned(),
-        status,
-        self_managed: false,
-        tenant_type_uuid: Uuid::nil(),
-        depth: 0,
-        created_at: OffsetDateTime::UNIX_EPOCH,
-        updated_at: OffsetDateTime::UNIX_EPOCH,
-        deleted_at: None,
-    });
 }
 
 fn ctx_of(subject: Uuid) -> SecurityContext {
@@ -737,26 +658,17 @@ async fn a_refused_change_leaves_one_line_with_the_reason_and_without_the_name()
         .expect_err("a stale version");
 
     logs_assert(|lines| {
-        let events: Vec<_> = lines
-            .iter()
-            .filter(|line| line.contains("am.events"))
-            .collect();
-        let [line] = events.as_slice() else {
-            return Err(format!("expected one line, got {events:?}"));
-        };
-        for part in [
-            "event=\"user_group_update\"".to_owned(),
-            "outcome=\"denied\"".to_owned(),
-            "reason=\"PRECONDITION_FAILED\"".to_owned(),
-            format!("subject_id={CALLER}"),
-            format!(" tenant_id={TENANT}"),
-            format!("group_id={group}"),
-        ] {
-            if !line.contains(&part) {
-                return Err(format!("no `{part}` in: {line}"));
-            }
-        }
-        Ok(())
+        contains_all(
+            only_event_line(lines)?,
+            [
+                "event=\"user_group_update\"".to_owned(),
+                "outcome=\"denied\"".to_owned(),
+                "reason=\"PRECONDITION_FAILED\"".to_owned(),
+                format!("subject_id={CALLER}"),
+                format!(" tenant_id={TENANT}"),
+                format!("group_id={group}"),
+            ],
+        )
     });
     assert!(!logs_contain("Night shift"));
 }
@@ -1021,5 +933,38 @@ async fn the_fingerprint_does_not_show_the_scope() {
     for secret in [OTHER_TENANT, CALLER] {
         assert!(!fingerprint.contains(&secret.to_string()));
         assert!(!fingerprint.contains(&secret.simple().to_string()));
+    }
+}
+
+// ---- Expired answers ------------------------------------------------------
+
+#[tokio::test]
+async fn one_sweep_goes_on_until_a_batch_is_not_full_but_not_for_ever() {
+    const BATCH: u64 = 256;
+    const MOST: u64 = 40 * BATCH;
+    for (expired, batches, left) in [
+        (0, 1, 0),
+        (BATCH - 1, 1, 0),
+        (BATCH, 2, 0),
+        (2 * BATCH + 1, 3, 0),
+        (MOST + 1, 40, 1),
+    ] {
+        let f = fixture();
+        *f.groups.expired.lock().unwrap() = expired;
+
+        let deleted = f.service.delete_expired_operations().await.expect("sweep");
+
+        let calls = f.groups.take_calls();
+        assert_eq!(
+            (deleted, calls.len()),
+            (expired - left, batches),
+            "{expired}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| matches!(call, RepoCall::DeleteExpired(BATCH))),
+            "{calls:?}"
+        );
     }
 }

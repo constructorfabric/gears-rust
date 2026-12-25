@@ -29,6 +29,7 @@ use toolkit_security::SecurityContext;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use common::event_lines::{contains_all, event_lines};
 use common::groups::{Granted, one_group, whole_tenant};
 use common::*;
 
@@ -1014,10 +1015,7 @@ async fn each_refused_change_leaves_one_line_without_the_name() {
         .expect(StatusCode::BAD_REQUEST);
 
     logs_assert(|lines| {
-        let events: Vec<_> = lines
-            .iter()
-            .filter(|line| line.contains("am.events"))
-            .collect();
+        let events = event_lines(lines);
         let expected = [
             ("user_group_update", "PRECONDITION_REQUIRED"),
             ("user_group_update", "PRECONDITION_FAILED"),
@@ -1028,16 +1026,15 @@ async fn each_refused_change_leaves_one_line_without_the_name() {
             return Err(format!("expected {} lines, got {events:?}", expected.len()));
         }
         for (line, (operation, reason)) in events.iter().zip(expected) {
-            for part in [
-                format!("event=\"{operation}\""),
-                "outcome=\"denied\"".to_owned(),
-                format!("reason=\"{reason}\""),
-                format!(" tenant_id={}", api.root),
-            ] {
-                if !line.contains(&part) {
-                    return Err(format!("no `{part}` in: {line}"));
-                }
-            }
+            contains_all(
+                line,
+                [
+                    format!("event=\"{operation}\""),
+                    "outcome=\"denied\"".to_owned(),
+                    format!("reason=\"{reason}\""),
+                    format!(" tenant_id={}", api.root),
+                ],
+            )?;
             if line.contains("Secret name") {
                 return Err(format!("the name is in: {line}"));
             }

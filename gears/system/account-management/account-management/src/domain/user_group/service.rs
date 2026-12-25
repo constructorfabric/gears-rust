@@ -54,6 +54,12 @@ const MAX_PAGE_SIZE: u64 = 100;
 /// The page size when the caller does not ask for one.
 const DEFAULT_PAGE_SIZE: u64 = 50;
 
+/// The stored answers that one statement of the sweep deletes at most.
+const SWEEP_BATCH: u64 = 256;
+
+/// The batches of one sweep at most.
+const SWEEP_ROUNDS: u32 = 40;
+
 /// What the policy is asked.
 pub(crate) mod pep {
     use super::{ResourceType, USER_GROUP_RESOURCE_TYPE, pep_properties};
@@ -158,15 +164,14 @@ impl UserGroupService {
             .authorize(ctx, pep::actions::CREATE, tenant_id, None)
             .await?;
         let scope = creation_scope(&scope);
-        self.require_active_tenant(&scope, tenant_id).await?;
+        require_active_tenant(&*self.tenants, &scope, tenant_id).await?;
         let target = collection_path(tenant_id);
         let replay = options
             .idempotency_key
             .map(|key| RequestIdentity::new(ctx.into(), "POST", target, key, &input, None))
             .transpose()?;
         if !self.enabled {
-            return self
-                .answer_while_disabled(tenant_id, replay.as_ref())
+            return answer_while_disabled(&*self.groups, tenant_id, replay.as_ref())
                 .await
                 .map(Written::Replayed);
         }
@@ -307,14 +312,26 @@ impl UserGroupService {
         Ok(written.map(Into::into))
     }
 
-    /// Delete stored answers that have expired, at most one batch. For the
-    /// background task of the gear. Returns their number.
+    /// Delete stored answers that have expired, for the background task of the
+    /// gear. Returns their number.
+    ///
+    /// It deletes batch after batch until one is not full, because every change
+    /// of a member leaves an answer too. After [`SWEEP_ROUNDS`] batches the rest
+    /// waits for the next tick.
     ///
     /// # Errors
     ///
     /// The errors of [`UserGroupRepo::delete_expired_operations`].
     pub async fn delete_expired_operations(&self) -> Result<u64, DomainError> {
-        self.groups.delete_expired_operations().await
+        let mut deleted = 0;
+        for _ in 0..SWEEP_ROUNDS {
+            let batch = self.groups.delete_expired_operations(SWEEP_BATCH).await?;
+            deleted += batch;
+            if batch < SWEEP_BATCH {
+                break;
+            }
+        }
+        Ok(deleted)
     }
 
     /// Authorize `action` and resolve the tenant. Returns the scope that the
@@ -337,30 +354,8 @@ impl UserGroupService {
         group_id: Option<Uuid>,
     ) -> Result<AccessScope, DomainError> {
         let scope = self.authorize(ctx, action, tenant_id, group_id).await?;
-        self.require_active_tenant(&scope, tenant_id).await?;
+        require_active_tenant(&*self.tenants, &scope, tenant_id).await?;
         Ok(scope)
-    }
-
-    /// The answer to a request that the switch stops: the first answer for a
-    /// repeated request, and a refusal for a new one. Only for a caller who has
-    /// passed the policy and the tenant check.
-    ///
-    /// # Errors
-    ///
-    /// * [`DomainError::UserGroupsDisabled`] for a new request.
-    /// * The errors of [`UserGroupRepo::find_answer`].
-    async fn answer_while_disabled(
-        &self,
-        tenant_id: Uuid,
-        replay: Option<&RequestIdentity>,
-    ) -> Result<StoredAnswer, DomainError> {
-        let Some(request) = replay else {
-            return Err(DomainError::UserGroupsDisabled);
-        };
-        self.groups
-            .find_answer(tenant_id, request)
-            .await?
-            .ok_or(DomainError::UserGroupsDisabled)
     }
 
     async fn authorize(
@@ -382,17 +377,6 @@ impl UserGroupService {
         .await
     }
 
-    /// `scope` is a scope for `user_groups`.
-    async fn require_active_tenant(
-        &self,
-        scope: &AccessScope,
-        tenant_id: Uuid,
-    ) -> Result<(), DomainError> {
-        find_active_tenant(&*self.tenants, &tenant_scope(scope), tenant_id)
-            .await
-            .map(drop)
-    }
-
     fn page_size(&self, requested: Option<u64>) -> Result<u64, DomainError> {
         let limit = requested.unwrap_or(DEFAULT_PAGE_SIZE);
         if !(1..=MAX_PAGE_SIZE).contains(&limit) {
@@ -402,6 +386,44 @@ impl UserGroupService {
         }
         Ok(limit.min(self.max_page_size))
     }
+}
+
+/// The answer to a request that the switch `user_groups.enabled` stops: the
+/// first answer for a repeated request, and a refusal for a new one. Only for a
+/// caller who has passed the policy and the tenant check.
+///
+/// # Errors
+///
+/// * [`DomainError::UserGroupsDisabled`] for a new request.
+/// * The errors of [`UserGroupRepo::find_answer`].
+pub(crate) async fn answer_while_disabled(
+    groups: &dyn UserGroupRepo,
+    tenant_id: Uuid,
+    replay: Option<&RequestIdentity>,
+) -> Result<StoredAnswer, DomainError> {
+    let Some(request) = replay else {
+        return Err(DomainError::UserGroupsDisabled);
+    };
+    groups
+        .find_answer(tenant_id, request)
+        .await?
+        .ok_or(DomainError::UserGroupsDisabled)
+}
+
+/// Require the tenant to exist in the caller's scope and to be active. `scope`
+/// is a scope for groups or for their members.
+///
+/// # Errors
+///
+/// The errors of [`find_active_tenant`].
+pub(crate) async fn require_active_tenant(
+    tenants: &dyn TenantRepo,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+) -> Result<(), DomainError> {
+    find_active_tenant(tenants, &tenant_scope(scope), tenant_id)
+        .await
+        .map(drop)
 }
 
 /// The part of a scope that can cover a group that does not exist yet.
@@ -424,13 +446,13 @@ fn creation_scope(groups: &AccessScope) -> AccessScope {
     AccessScope::from_constraints(constraints)
 }
 
-/// The scope for the `tenants` table that follows from a scope for
-/// `user_groups`: the filters on the owner tenant apply to the tenant's own
+/// The scope for the `tenants` table that follows from a scope for groups or
+/// for their members: the filters on the owner tenant apply to the tenant's own
 /// id, and the filters on the group are dropped.
 ///
 /// A constraint shows no tenant when it has no filter on the owner tenant or
 /// has a filter that this function does not know.
-fn tenant_scope(groups: &AccessScope) -> AccessScope {
+pub(crate) fn tenant_scope(groups: &AccessScope) -> AccessScope {
     if groups.is_unconstrained() {
         return AccessScope::allow_all();
     }

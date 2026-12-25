@@ -189,16 +189,19 @@ Removal never asks the IdP or the grant authority. It works for a user who no lo
 
 **Input**: Snapshot, tenant, group, user
 
-**Output**: Committed, out of date, or refused
+**Output**: Committed, replayed, out of date, or refused
 
 **Steps**:
 1. [ ] - `p1` - Open the tenant write transaction through `algo-group-management-tenant-write` - `inst-commit-tx`
-2. [ ] - `p1` - Take the database time after the lock is held, not the start time of the transaction, and report out of date past the deadline - `inst-commit-deadline`
-3. [ ] - `p1` - Read the group, the retirement record and the grant mode again. Report out of date if the revision or the mode changed, and refuse if the group or the user is being deleted - `inst-commit-recheck`
-4. [ ] - `p1` - **IF** the link exists, commit the replay answer and **RETURN** committed - `inst-commit-existing`
-5. [ ] - `p1` - Count the user's groups in the tenant and refuse at the configured maximum - `inst-commit-capacity`
-6. [ ] - `p1` - DB: INSERT user_group_memberships (tenant, group, user). Leave the membership revision as it is - `inst-commit-insert`
-7. [ ] - `p1` - Record audit intent and the replay answer, then commit and **RETURN** committed - `inst-commit-return`
+2. [ ] - `p1` - Look for a stored answer through `algo-group-management-replay` a second time and **RETURN** replayed if found - `inst-commit-replay`
+3. [ ] - `p1` - Take the database time after the lock is held, not the start time of the transaction, and report out of date past the deadline - `inst-commit-deadline`
+4. [ ] - `p1` - Read the group, the retirement record and the grant mode again. Report out of date if the revision or the mode changed, and refuse if the group or the user is being deleted - `inst-commit-recheck`
+5. [ ] - `p1` - **IF** the link exists, commit the replay answer and **RETURN** committed - `inst-commit-existing`
+6. [ ] - `p1` - Count the user's groups in the tenant and refuse at the configured maximum - `inst-commit-capacity`
+7. [ ] - `p1` - DB: INSERT user_group_memberships (tenant, group, user). Leave the membership revision as it is - `inst-commit-insert`
+8. [ ] - `p1` - Record audit intent and the replay answer, then commit and **RETURN** committed - `inst-commit-return`
+
+The second lookup is not a repetition of the first. A client that got no answer can send its request again while the first one is still being checked. When the first one is committed and the user is removed before the second one commits, only the stored answer keeps the second one from undoing the removal.
 
 An addition only compares the revision, so two people can be added to one group at the same time and each needs one IdP call and one guard call.
 

@@ -1,6 +1,7 @@
 //! `SeaORM` adapter for [`UserGroupRepo`]. Groups are created and changed only
-//! here. Two other files of the repository adapter delete rows of the same
-//! tables: `retention.rs` deletes expired answers from
+//! here, except for the membership revision, which belongs to
+//! `user_group_membership.rs`. Two other files of the repository adapter delete
+//! rows of the same tables: `retention.rs` deletes expired answers from
 //! `user_group_operations`, and `lifecycle.rs` deletes the rows of a tenant
 //! that is hard-deleted from all tables of user groups.
 //!
@@ -22,7 +23,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use account_management_sdk::{UserGroup, UserGroupFilterField, reason};
+use account_management_sdk::{UserGroupFilterField, reason};
 use async_trait::async_trait;
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ActiveValue, ColumnTrait, Condition, DbErr, EntityTrait, QueryFilter};
@@ -44,6 +45,7 @@ use super::helpers::{
     MAX_SERIALIZABLE_ATTEMPTS, TxError, id_eq, map_retry_result, map_scope_err, map_scope_to_tx,
 };
 use super::reads::map_listing_error;
+use super::tenant_writers;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::user_group::model::{
@@ -91,7 +93,8 @@ impl UserGroupRepo for UserGroupRepoImpl {
                     }
                     let group = create_tx(tx, scope, new).await?;
                     outbox::enqueue(&outbox, tx, &record.event).await?;
-                    store_answer(tx, &record, &group, StoredAnswer::created).await?;
+                    let answer = || StoredAnswer::created(&group.clone().into());
+                    store_answer(tx, &record, group.id, answer).await?;
                     Ok(Written::Fresh(group))
                 })
             })
@@ -181,7 +184,8 @@ impl UserGroupRepo for UserGroupRepoImpl {
                     if group.version != expected_version {
                         outbox::enqueue(&outbox, tx, &record.event).await?;
                     }
-                    store_answer(tx, &record, &group, StoredAnswer::changed).await?;
+                    let answer = || StoredAnswer::changed(&group.clone().into());
+                    store_answer(tx, &record, group.id, answer).await?;
                     Ok(Written::Fresh(group))
                 })
             })
@@ -189,8 +193,9 @@ impl UserGroupRepo for UserGroupRepoImpl {
         .await
     }
 
-    async fn delete_expired_operations(&self) -> Result<u64, DomainError> {
-        super::retention::delete_expired_operations(&self.db, OffsetDateTime::now_utc()).await
+    async fn delete_expired_operations(&self, limit: u64) -> Result<u64, DomainError> {
+        let now = OffsetDateTime::now_utc();
+        super::retention::delete_expired_operations(&self.db, now, limit).await
     }
 }
 
@@ -241,10 +246,16 @@ impl ODataFieldMapping<UserGroupFilterField> for UserGroupODataMapper {
 /// Retryable contention starts the whole transaction again, so `op` may run
 /// more than once.
 ///
+/// A waiting transaction holds a connection of the pool. So most writers of a
+/// tenant wait in this process and before their transaction, see
+/// [`tenant_writers`](super::tenant_writers).
+///
 /// # Errors
 ///
 /// * [`DomainError::NotFound`] when the tenant does not exist.
 /// * [`DomainError::Validation`] when the tenant is not active.
+/// * [`DomainError::ServiceUnavailable`] when too many other writers of the
+///   tenant are waiting.
 /// * Any error of `op`, or a database error mapped as in
 ///   [`super::helpers::with_serializable_retry`].
 pub(super) async fn with_tenant_write<F, T>(
@@ -263,6 +274,7 @@ where
         + Sync,
     T: Send + 'static,
 {
+    let _turn = tenant_writers::turn(tenant_id).await?;
     let backend = db.db().backend();
     let result = db
         .db()
@@ -409,13 +421,7 @@ async fn update_tx(
         }
         .into());
     }
-    if group.state == UserGroupState::Deleting {
-        return Err(DomainError::UserGroupConflict {
-            reason: reason::aborted::GROUP_DELETING,
-            detail: format!("user group {group_id} is being deleted"),
-        }
-        .into());
-    }
+    refuse_deleting(&group)?;
 
     let Some(name) = patch.name.filter(|name| *name != group.name) else {
         return Ok(group);
@@ -447,12 +453,23 @@ async fn update_tx(
     visible_group(tx, &scope, tenant_id, group_id).await
 }
 
+/// Refuse a group that is being deleted.
+pub(super) fn refuse_deleting(group: &UserGroupModel) -> Result<(), DomainError> {
+    if group.state == UserGroupState::Deleting {
+        return Err(DomainError::UserGroupConflict {
+            reason: reason::aborted::GROUP_DELETING,
+            detail: format!("user group {} is being deleted", group.id),
+        });
+    }
+    Ok(())
+}
+
 /// `user_group_operations.state` of an operation that has its final answer.
 const COMPLETED: i16 = 1;
 
 /// What is stored under the key of a request.
 #[derive(Debug, PartialEq)]
-enum StoredRequest {
+pub(super) enum StoredRequest {
     /// Nothing, or an answer that has expired: the request counts as new.
     Absent,
     /// The answer that the caller got for this request before.
@@ -468,7 +485,7 @@ impl StoredRequest {
     ///
     /// [`DomainError::Aborted`] when the first request is not finished. The
     /// caller can repeat the request later.
-    fn into_answer(self) -> Result<Option<StoredAnswer>, TxError> {
+    pub(super) fn into_answer(self) -> Result<Option<StoredAnswer>, TxError> {
         match self {
             Self::Absent => Ok(None),
             Self::Answered(answer) => Ok(Some(answer)),
@@ -488,7 +505,7 @@ impl StoredRequest {
 /// # Errors
 ///
 /// The errors of [`read_request`] and of [`StoredRequest::into_answer`].
-async fn find_answer(
+pub(super) async fn find_answer(
     tx: &DbTx<'_>,
     record: &ChangeRecord,
 ) -> Result<Option<StoredAnswer>, TxError> {
@@ -510,7 +527,7 @@ async fn find_answer(
 ///
 /// [`DomainError::UserGroupConflict`] when the caller has used the key for a
 /// request with another payload.
-async fn read_request(
+pub(super) async fn read_request(
     runner: &impl DBRunner,
     tenant_id: Uuid,
     request: &RequestIdentity,
@@ -578,25 +595,26 @@ fn request_key(tenant_id: Uuid, request: &RequestIdentity) -> Condition {
         .add(user_group_operations::Column::ReplayKey.eq(&request.key))
 }
 
-/// Store the answer to a request with a key. `answer` makes it from the group.
-async fn store_answer(
+/// Store the answer to a request about the group. `answer` is made only if the
+/// request has a key.
+pub(super) async fn store_answer(
     tx: &DbTx<'_>,
     record: &ChangeRecord,
-    group: &UserGroupModel,
-    answer: fn(&UserGroup) -> Result<StoredAnswer, DomainError>,
+    group_id: Uuid,
+    answer: impl FnOnce() -> Result<StoredAnswer, DomainError> + Send,
 ) -> Result<(), TxError> {
     let Some(request) = &record.replay else {
         return Ok(());
     };
-    let answer = answer(&group.clone().into())?;
-    let answer = serde_json::to_value(answer)
+    let answer = serde_json::to_value(answer()?)
         .map_err(|err| DomainError::internal(format!("an answer cannot be written: {err}")))?;
     let RequestIdentity { caller, .. } = request;
+    let tenant_id = record.event.tenant_id;
     let now = OffsetDateTime::now_utc();
     let row = user_group_operations::ActiveModel {
         operation_id: ActiveValue::Set(Uuid::new_v4()),
-        tenant_id: ActiveValue::Set(group.tenant_id),
-        group_id: ActiveValue::Set(Some(group.id)),
+        tenant_id: ActiveValue::Set(tenant_id),
+        group_id: ActiveValue::Set(Some(group_id)),
         target_path: ActiveValue::Set(request.target_path.clone()),
         actor_id: ActiveValue::Set(caller.subject_id),
         actor_type: ActiveValue::Set(caller.subject_type.clone()),
@@ -614,7 +632,7 @@ async fn store_answer(
     };
     user_group_operations::Entity::insert(row)
         .secure()
-        .scope_unchecked(&AccessScope::for_tenant(group.tenant_id))
+        .scope_unchecked(&AccessScope::for_tenant(tenant_id))
         .map_err(map_scope_to_tx)?
         .exec(tx)
         .await
@@ -671,7 +689,7 @@ fn name_taken() -> DomainError {
 }
 
 /// A group the caller names, under the caller's scope.
-async fn visible_group(
+pub(super) async fn visible_group(
     tx: &DbTx<'_>,
     scope: &AccessScope,
     tenant_id: Uuid,
@@ -701,7 +719,7 @@ async fn load_group(
         .await
 }
 
-fn group_key(tenant_id: Uuid, group_id: Uuid) -> Condition {
+pub(super) fn group_key(tenant_id: Uuid, group_id: Uuid) -> Condition {
     Condition::all()
         .add(user_groups::Column::TenantId.eq(tenant_id))
         .add(user_groups::Column::Id.eq(group_id))

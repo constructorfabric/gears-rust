@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use super::{AUDIT_PARTITIONS, AuditHandler, migrations, partition};
 use crate::domain::user_group::audit::{CREATE, GroupAuditEvent};
+use crate::test_support::event_lines::{contains_all, event_lines, only_event_line};
 
 const CALLER: Uuid = Uuid::from_u128(0xCAFE);
 const HOME: Uuid = Uuid::from_u128(0x40);
@@ -36,18 +37,6 @@ async fn deliver(payload: &Value) -> MessageResult {
     LeasedMessageHandler::handle(&AuditHandler, &message).await
 }
 
-/// The one line among `lines` that has `level` and the target `am.events`.
-fn only_line<'a>(lines: &[&'a str], level: &str) -> Result<&'a str, String> {
-    let found: Vec<_> = lines
-        .iter()
-        .filter(|line| line.contains(level) && line.contains("am.events"))
-        .collect();
-    match found.as_slice() {
-        [line] => Ok(line),
-        other => Err(format!("expected one {level} line, got {other:?}")),
-    }
-}
-
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_delivered_event_becomes_one_line_with_the_actor_apart_from_the_tenant() {
@@ -57,22 +46,20 @@ async fn a_delivered_event_becomes_one_line_with_the_actor_apart_from_the_tenant
     assert_eq!(deliver(&event).await, MessageResult::Ok);
 
     logs_assert(|lines| {
-        let line = only_line(lines, "INFO")?;
-        for part in [
-            format!("event=\"{CREATE}\""),
-            format!("event_id={event_id}"),
-            "outcome=\"ok\"".to_owned(),
-            format!("subject_id={CALLER}"),
-            "subject_type=\"user\"".to_owned(),
-            format!("subject_tenant_id={HOME}"),
-            format!(" tenant_id={TENANT}"),
-            format!("group_id={GROUP}"),
-        ] {
-            if !line.contains(&part) {
-                return Err(format!("no `{part}` in: {line}"));
-            }
-        }
-        Ok(())
+        contains_all(
+            only_event_line(lines)?,
+            [
+                " INFO ".to_owned(),
+                format!("event=\"{CREATE}\""),
+                format!("event_id={event_id}"),
+                "outcome=\"ok\"".to_owned(),
+                format!("subject_id={CALLER}"),
+                "subject_type=\"user\"".to_owned(),
+                format!("subject_tenant_id={HOME}"),
+                format!(" tenant_id={TENANT}"),
+                format!("group_id={GROUP}"),
+            ],
+        )
     });
 }
 
@@ -95,12 +82,9 @@ async fn an_event_without_an_actor_is_written_as_one_of_the_system() {
     }
 
     logs_assert(|lines| {
-        let lines: Vec<_> = lines
-            .iter()
-            .filter(|line| line.contains("am.events"))
-            .collect();
+        let lines = event_lines(lines);
         let system = |line: &&&str| line.contains("actor=\"system\"") && !line.contains("subject_");
-        match lines.iter().filter(|line| system(line)).count() {
+        match lines.iter().filter(system).count() {
             2 if lines.len() == 2 => Ok(()),
             _ => Err(format!("expected two lines of the system, got {lines:?}")),
         }
@@ -127,13 +111,10 @@ async fn a_message_that_cannot_be_read_becomes_a_reported_dead_letter() {
 
     assert!(matches!(result, MessageResult::Reject(_)), "{result:?}");
     logs_assert(|lines| {
-        let line = only_line(lines, "ERROR")?;
-        for part in ["partition_id=7", "seq=11"] {
-            if !line.contains(part) {
-                return Err(format!("no `{part}` in: {line}"));
-            }
-        }
-        Ok(())
+        contains_all(
+            only_event_line(lines)?,
+            [" ERROR ", "partition_id=7", "seq=11"],
+        )
     });
     assert!(!logs_contain("Night shift"));
 }

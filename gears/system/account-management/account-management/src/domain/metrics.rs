@@ -44,7 +44,8 @@ use arc_swap::ArcSwap;
 use toolkit_macros::domain_model;
 
 // @cpt-begin:cpt-cf-account-management-dod-errors-observability-metric-catalog:p1:inst-dod-metric-catalog-constants
-/// Dependency-call health: `IdP` / Resource Group / GTS / `AuthZ` outbound calls.
+/// Dependency-call health: `IdP` / Resource Group / GTS / `AuthZ` outbound calls,
+/// and the questions to the grant guard of user groups.
 pub const AM_DEPENDENCY_HEALTH: &str = "am_dependency_health_total";
 
 /// Tenant-metadata resolution operations and inheritance policy outcomes.

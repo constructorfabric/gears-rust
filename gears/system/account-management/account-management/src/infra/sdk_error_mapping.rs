@@ -529,6 +529,15 @@ impl From<DomainError> for CanonicalError {
                     .create()
             }
 
+            DomainError::UserGroupMembershipQuotaExceeded { max } => {
+                UserGroupResource::resource_exhausted("the user is in too many user groups")
+                    .with_quota_violation(
+                        quota::USER_GROUP_MEMBERSHIPS,
+                        format!("a user can be a member of at most {max} user groups of a tenant"),
+                    )
+                    .create()
+            }
+
             // ---- ServiceUnavailable (HTTP 503) ----
             //
             // `IdpUnavailable` collapses to the same 503 shape as generic
