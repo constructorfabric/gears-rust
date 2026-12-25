@@ -9,10 +9,8 @@
 //! The event carries no `trace_id` field of its own: the JSON log-correlation
 //! formatter splices the live `OTel` span's `trace_id` / `span_id` onto the top
 //! level of every record, so a middleware-supplied copy would only duplicate
-//! it. The event is emitted inside the active `TraceLayer` span, so the splice
-//! resolves — except on the client-disconnect (`Drop`) path, where the span is
-//! gone; there the `OTel` context captured at request time is re-attached first
-//! (see `CountingBody`).
+//! it. The body can finish outside the request span, so `CountingBody` restores
+//! the context captured in the span before emitting the event.
 
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -30,9 +28,9 @@ use super::request_id::XRequestId;
 /// trace context) and **outside** business middleware (auth, rate-limit, etc.)
 /// so that the logged status reflects all middleware processing.
 ///
-/// The log is emitted once the response body has been fully streamed (or
-/// dropped), so `bytes_sent` reflects actual bytes written — including
-/// chunked-transfer and SSE responses that lack a `Content-Length` header.
+/// The log is emitted when the response body completes, errors or is dropped.
+/// `bytes_sent` counts data bytes yielded by the body, even if the client
+/// disconnects before receiving them.
 pub async fn access_log_middleware(req: axum::extract::Request, next: Next) -> Response {
     let start = std::time::Instant::now();
 
@@ -55,12 +53,15 @@ pub async fn access_log_middleware(req: axum::extract::Request, next: Next) -> R
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
 
-    let user_agent = req
-        .headers()
-        .get(axum::http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
+    // Bounded: the header is caller-controlled and lands in every record.
+    let user_agent = truncate_on_char_boundary(
+        req.headers()
+            .get(axum::http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or(""),
+        MAX_USER_AGENT_LEN,
+    )
+    .to_owned();
 
     let request_id = req
         .extensions()
@@ -128,6 +129,15 @@ fn redact_query(query: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Longest `user_agent` written to the access log, in bytes.
+const MAX_USER_AGENT_LEN: usize = 256;
+
+/// The longest prefix of `value` that is at most `max` bytes and ends on a
+/// `char` boundary.
+fn truncate_on_char_boundary(value: &str, max: usize) -> &str {
+    &value[..value.floor_char_boundary(max)]
 }
 
 /// All data needed to emit the access log once the body completes.
@@ -240,5 +250,25 @@ impl Drop for CountingBody {
         if let Some(ctx) = self.log_ctx.take() {
             ctx.emit(self.bytes_sent);
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncation_keeps_short_values_and_cuts_on_a_char_boundary() {
+        assert_eq!(truncate_on_char_boundary("agent/1", 256), "agent/1");
+        assert_eq!(truncate_on_char_boundary("abcdef", 3), "abc");
+        // `é` is two bytes: a cut inside it backs off to the char before.
+        assert_eq!(truncate_on_char_boundary("ab\u{e9}", 3), "ab");
+        assert_eq!(truncate_on_char_boundary("ab\u{e9}", 4), "ab\u{e9}");
+        let long = "a".repeat(MAX_USER_AGENT_LEN + 10);
+        assert_eq!(
+            truncate_on_char_boundary(&long, MAX_USER_AGENT_LEN).len(),
+            MAX_USER_AGENT_LEN
+        );
     }
 }

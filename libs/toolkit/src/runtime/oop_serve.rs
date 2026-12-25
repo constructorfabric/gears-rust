@@ -21,10 +21,17 @@
 //!   matching the in-process (`api-gateway`) path. The drain guard also catches
 //!   panics so a panic can neither drop the client connection nor leak the
 //!   in-flight counter (which would otherwise stall graceful drain).
-//! - **Request/trace context** — the outermost `trace_context_middleware`
-//!   continues the inbound W3C `traceparent` and scopes the inbound
-//!   `x-request-id` (`toolkit_trace_context::with_request_id`), so the gear's
-//!   span carries the edge id and outbound `toolkit-http` calls forward it.
+//! - **Request/trace context** — the outermost layers mint an `x-request-id`
+//!   when the caller sent none and echo it on the response; inside them
+//!   `trace_context_middleware` continues the inbound W3C `traceparent`.
+//!   The shared stack scopes the id for outbound `toolkit-http` calls in the
+//!   same task.
+//! - **Access log and HTTP metrics** — the same `toolkit-http-middleware`
+//!   observability stack the `api-gateway` installs, inside the request span and
+//!   outside the canonical-error, deadline, drain, body-limit and auth layers, so
+//!   every gear-route response (including `413`, `504` and drain `503`) is
+//!   logged and, with the `otel` feature, counted under the gear name. Probes and the
+//!   pre-start `503 starting` stay outside it.
 //!
 //! The server is driven by [`OopHttpServer`], invoked from the `HostRuntime`
 //! `OoP` path: it binds and serves the probes **before** the gear's `start()`
@@ -55,7 +62,11 @@ use url::Url;
 
 use cf_system_sdks::directory::{DirectoryClient, RegisterInstanceInfo, ServiceEndpoint};
 use toolkit_canonical_errors::{CanonicalError, resource_error};
-use toolkit_http_middleware::{RouteAuthPolicy, TenantPlane, layer_route_auth_with};
+#[cfg(feature = "otel")]
+use toolkit_http_middleware::http_metrics::{HttpMetrics, propagate_matched_path};
+use toolkit_http_middleware::{
+    ObservabilityLayers, RouteAuthPolicy, TenantPlane, layer_route_auth_with,
+};
 use toolkit_security::{DynBearerAuthenticator, DynInternalAuthenticator};
 use toolkit_trace_context::{TRACEPARENT, parse_trace_id};
 
@@ -553,7 +564,8 @@ struct LateRoutes {
 }
 
 struct LateRoutesInner {
-    /// Fully-layered gear router (auth planes + drain guard + canonical errors).
+    /// Fully-layered gear router (auth planes, limits, drain guard, canonical
+    /// errors, request span and the observability stack).
     gear: Router,
     /// Serialized `OpenAPI` document served at the well-known path.
     openapi: Arc<str>,
@@ -889,9 +901,27 @@ fn layer_serving(
         gear
     };
 
+    let observability = ObservabilityLayers::new();
+    // `http.route` for every response of a matched route, including the `413`,
+    // `504` and drain `503` the inner layers produce: a `route_layer` wraps the
+    // layers already applied. `route_layer` panics on a routeless router.
+    #[cfg(feature = "otel")]
+    let (gear, observability) = {
+        let gear = if gear.has_routes() {
+            gear.route_layer(from_fn(propagate_matched_path))
+        } else {
+            gear
+        };
+        let metrics = HttpMetrics::new(&options.gear_name, "");
+        (gear, observability.with_metrics(Arc::new(metrics)))
+    };
+
     // Canonical errors use the outer request span to fill the wire trace ID.
-    gear.layer(from_fn(canonical_error_middleware))
-        .layer(from_fn(trace_context_middleware))
+    let gear = gear.layer(from_fn(canonical_error_middleware));
+    // The same request id, access log and metrics layers as the `api-gateway`,
+    // inside the request span, so every response of the inner layers is logged
+    // and, with the `otel` feature, counted.
+    observability.layer(gear, from_fn(trace_context_middleware))
 }
 
 #[resource_error(gts_id!("cf.core.http.request.v1~"))]
@@ -960,22 +990,28 @@ async fn trace_context_middleware(req: Request, next: Next) -> Response {
                 && value.to_str().ok().and_then(parse_trace_id).is_some()
         })
         .cloned();
-    let request_id = toolkit_trace_context::extract_request_id(req.headers());
+    // In the composed router the outer request-id layer has already put an
+    // acceptable id here; this is the only place the span records it.
+    let request_id = req
+        .headers()
+        .get(toolkit_trace_context::X_REQUEST_ID)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("n/a");
 
     let span = tracing::info_span!(
         "http_request",
         method = %req.method(),
         uri = %req.uri().path(),
-        request_id = %request_id.as_deref().unwrap_or("n/a"),
+        request_id = %request_id,
         trace_id = Empty,
         parent.trace_id = Empty,
     );
 
     toolkit_trace_context::set_parent_from_headers(&span, req.headers());
 
-    let request =
-        toolkit_trace_context::with_request_id(request_id, next.run(req).instrument(span));
-    INBOUND_TRACEPARENT.scope(inbound, request).await
+    INBOUND_TRACEPARENT
+        .scope(inbound, next.run(req).instrument(span))
+        .await
 }
 
 // ---------------------------------------------------------------------------

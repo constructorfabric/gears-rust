@@ -40,6 +40,7 @@ pub mod errors;
 pub mod http_metrics;
 pub mod license_validation;
 pub mod mime_validation;
+pub mod observability;
 pub mod request_id;
 pub mod scope_enforcement;
 pub mod security;
@@ -53,6 +54,7 @@ pub use auth::{
     security_context_middleware,
 };
 pub use common::{BearerChallenge, append_bearer_challenge};
+pub use observability::ObservabilityLayers;
 pub use security::{
     InternalTokenHttpError, SecurityContextHttpError, extract_bearer_http,
     extract_internal_token_http,
