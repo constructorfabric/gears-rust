@@ -81,6 +81,7 @@ fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         cors: None,
         tags: vec![],
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -105,6 +106,7 @@ fn route(upstream: &Upstream) -> Route {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 

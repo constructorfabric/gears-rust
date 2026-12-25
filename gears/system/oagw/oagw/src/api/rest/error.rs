@@ -200,6 +200,22 @@ impl From<DomainError> for CanonicalError {
                 }
             }
 
+            // 412 instead of the category's 400, as HTTP defines for
+            // `If-Match`. The detail names only the ID the caller sent.
+            DomainError::RevisionMismatch { entity, id } => {
+                let detail = format!(
+                    "{entity} {id} is not at the expected revision; read it again before writing"
+                );
+                match entity {
+                    "upstream" => OagwUpstreamError::failed_precondition(),
+                    "route" => OagwRouteError::failed_precondition(),
+                    _ => OagwProxyError::failed_precondition(),
+                }
+                .with_precondition_violation(precondition::REVISION, detail, precondition::VERSION)
+                .with_override(Http::status_code(412))
+                .create()
+            }
+
             DomainError::MissingTargetHost { .. } => OagwProxyError::invalid_argument()
                 .with_field_violation(
                     "x-target-host",
@@ -807,6 +823,37 @@ mod tests {
         assert_eq!(p.title, "Already Exists");
     }
 
+    /// A stale write is 412, not the 400 of its category, over REST and SDK.
+    #[test]
+    fn revision_mismatch_produces_412() {
+        let id = Uuid::from_u128(7);
+        for (entity, resource_type) in [
+            ("upstream", oagw_sdk::gts::UPSTREAM_SCHEMA),
+            ("route", oagw_sdk::gts::ROUTE_SCHEMA),
+        ] {
+            let err = || DomainError::RevisionMismatch { entity, id };
+            let p: Problem = err().into_test_problem();
+            assert_eq!(p.status, Some(412));
+            assert_eq!(p.context["resource_type"], resource_type);
+            let violation = &p.context["violations"][0];
+            assert_eq!(violation["type"], precondition::VERSION);
+            assert_eq!(violation["subject"], precondition::REVISION);
+
+            match oagw_sdk::ServiceGatewayError::from(CanonicalError::from(err())) {
+                oagw_sdk::ServiceGatewayError::FailedPrecondition {
+                    precondition_type,
+                    subject,
+                    detail,
+                } => {
+                    assert_eq!(precondition_type, precondition::VERSION);
+                    assert_eq!(subject, precondition::REVISION);
+                    assert!(detail.contains(&id.to_string()), "{detail}");
+                }
+                other => panic!("expected FailedPrecondition, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn rate_limit_exceeded_produces_429() {
         let err = DomainError::RateLimitExceeded {
@@ -1371,6 +1418,10 @@ mod tests {
             },
             DomainError::RegistryManaged {
                 entity: "route",
+                id: Uuid::nil(),
+            },
+            DomainError::RevisionMismatch {
+                entity: "upstream",
                 id: Uuid::nil(),
             },
             DomainError::MissingTargetHost {

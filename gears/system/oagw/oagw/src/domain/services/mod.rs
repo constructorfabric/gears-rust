@@ -25,6 +25,7 @@ use crate::domain::model::{
     CreateRouteRequest, CreateUpstreamRequest, Endpoint, ListQuery, ProxyTarget, Route,
     UpdateRouteRequest, UpdateUpstreamRequest, Upstream,
 };
+use crate::domain::precondition::Precondition;
 use crate::domain::repo::{DeleteOutcome, Tags};
 
 /// Internal Control Plane service trait — configuration management and resolution.
@@ -57,7 +58,12 @@ pub(crate) trait ControlPlaneService: Send + Sync {
     ) -> Result<Upstream, DomainError>;
 
     /// Delete an upstream and its routes.
-    async fn delete_upstream(&self, ctx: &SecurityContext, id: Uuid) -> Result<(), DomainError>;
+    async fn delete_upstream(
+        &self,
+        ctx: &SecurityContext,
+        id: Uuid,
+        precondition: Precondition,
+    ) -> Result<(), DomainError>;
 
     // -- Route CRUD --
 
@@ -83,7 +89,12 @@ pub(crate) trait ControlPlaneService: Send + Sync {
         req: UpdateRouteRequest,
     ) -> Result<Route, DomainError>;
 
-    async fn delete_route(&self, ctx: &SecurityContext, id: Uuid) -> Result<(), DomainError>;
+    async fn delete_route(
+        &self,
+        ctx: &SecurityContext,
+        id: Uuid,
+        precondition: Precondition,
+    ) -> Result<(), DomainError>;
 
     // -- Resolution --
 

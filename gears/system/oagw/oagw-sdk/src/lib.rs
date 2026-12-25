@@ -31,9 +31,9 @@ pub use models::{
     CreateUpstreamRequestBuilder, Endpoint, GrpcMatch, HeadersConfig, HttpMatch, HttpMethod,
     ListQuery, MatchRules, PassthroughMode, PathSuffixMode, PluginBinding, PluginsConfig,
     RateLimitAlgorithm, RateLimitConfig, RateLimitScope, RateLimitStrategy, RequestHeaderRules,
-    ResponseHeaderRules, Route, Scheme, Server, SharingMode, SustainedRate, UpdateRouteRequest,
-    UpdateRouteRequestBuilder, UpdateUpstreamRequest, UpdateUpstreamRequestBuilder, Upstream,
-    Window,
+    ResponseHeaderRules, Revision, Route, Scheme, Server, SharingMode, SustainedRate,
+    UpdateRouteRequest, UpdateRouteRequestBuilder, UpdateUpstreamRequest,
+    UpdateUpstreamRequestBuilder, Upstream, Window,
 };
 
 pub use api::ServiceGatewayClientV1;

@@ -2,6 +2,7 @@ use crate::domain::model::{ListQuery, ManagedBy, Upstream};
 use crate::domain::repo::{RepositoryError, Tags, UpstreamRepository};
 use async_trait::async_trait;
 use dashmap::DashMap;
+use oagw_sdk::Revision;
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 
@@ -45,7 +46,8 @@ impl Default for InMemoryUpstreamRepo {
 
 #[async_trait]
 impl UpstreamRepository for InMemoryUpstreamRepo {
-    async fn create(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
+    async fn create(&self, mut upstream: Upstream) -> Result<Upstream, RepositoryError> {
+        upstream.revision = Revision::INITIAL;
         // Hold the ID slot while reserving the alias: a taken ID never touches
         // the alias index, so an alias never points at another upstream.
         // Lock order: `store`, then `alias_index`; nothing takes them the other way.
@@ -103,7 +105,11 @@ impl UpstreamRepository for InMemoryUpstreamRepo {
         Ok(all.into_iter().skip(skip).take(top).collect())
     }
 
-    async fn update(&self, mut upstream: Upstream) -> Result<Upstream, RepositoryError> {
+    async fn update(
+        &self,
+        mut upstream: Upstream,
+        expected: Option<Revision>,
+    ) -> Result<Upstream, RepositoryError> {
         let id = upstream.id;
         let tenant_id = upstream.tenant_id;
 
@@ -118,7 +124,14 @@ impl UpstreamRepository for InMemoryUpstreamRepo {
                 entity: "upstream",
                 id,
             })?;
+        if expected.is_some_and(|r| r != stored.revision) {
+            return Err(RepositoryError::RevisionMismatch {
+                entity: "upstream",
+                id: upstream.id,
+            });
+        }
         upstream.managed_by = stored.managed_by;
+        upstream.revision = Revision::new(stored.revision.get() + 1);
 
         if stored.alias != upstream.alias {
             // Reserve the new alias in one step, so two writers cannot both
@@ -144,15 +157,36 @@ impl UpstreamRepository for InMemoryUpstreamRepo {
         Ok(upstream)
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<Revision>,
+    ) -> Result<(), RepositoryError> {
         // Check the tenant and remove under one lock: another tenant's delete
         // never takes the row out, even briefly.
         let (_, upstream) = self
             .store
-            .remove_if(&id, |_, u| u.tenant_id == tenant_id)
-            .ok_or(RepositoryError::NotFound {
-                entity: "upstream",
-                id,
+            .remove_if(&id, |_, u| {
+                u.tenant_id == tenant_id && expected.is_none_or(|wanted| wanted == u.revision)
+            })
+            .ok_or_else(|| {
+                let stale = expected.is_some()
+                    && self
+                        .store
+                        .get(&id)
+                        .is_some_and(|u| u.tenant_id == tenant_id);
+                if stale {
+                    RepositoryError::RevisionMismatch {
+                        entity: "upstream",
+                        id,
+                    }
+                } else {
+                    RepositoryError::NotFound {
+                        entity: "upstream",
+                        id,
+                    }
+                }
             })?;
 
         self.alias_index.remove(&(tenant_id, upstream.alias));
@@ -217,6 +251,7 @@ mod tests {
             cors: None,
             tags: vec![],
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -257,8 +292,10 @@ mod tests {
                         let alias = &aliases[((x >> 8) % 8) as usize];
                         match (x >> 16) % 3 {
                             0 => drop(rt.block_on(repo.create(upstream(id, tenant_id, alias)))),
-                            1 => drop(rt.block_on(repo.update(upstream(id, tenant_id, alias)))),
-                            _ => drop(rt.block_on(repo.delete(tenant_id, id))),
+                            1 => {
+                                drop(rt.block_on(repo.update(upstream(id, tenant_id, alias), None)))
+                            }
+                            _ => drop(rt.block_on(repo.delete(tenant_id, id, None))),
                         }
                     }
                 });
@@ -304,7 +341,7 @@ mod tests {
                     .expect("runtime");
                 for _ in 0..20_000 {
                     assert!(matches!(
-                        rt.block_on(repo.delete(other, id)),
+                        rt.block_on(repo.delete(other, id, None)),
                         Err(RepositoryError::NotFound { .. })
                     ));
                 }
@@ -317,7 +354,7 @@ mod tests {
                 );
             }
         });
-        rt.block_on(repo.delete(owner, id)).unwrap();
+        rt.block_on(repo.delete(owner, id, None)).unwrap();
         assert!(repo.alias_index.is_empty());
     }
 }

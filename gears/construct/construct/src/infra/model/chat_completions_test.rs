@@ -97,7 +97,12 @@ impl ServiceGatewayClientV1 for FakeGateway {
     ) -> Result<oagw_sdk::Upstream, CanonicalError> {
         unimplemented!()
     }
-    async fn delete_upstream(&self, _: SecurityContext, _: Uuid) -> Result<(), CanonicalError> {
+    async fn delete_upstream(
+        &self,
+        _: SecurityContext,
+        _: Uuid,
+        _: Option<oagw_sdk::Revision>,
+    ) -> Result<(), CanonicalError> {
         unimplemented!()
     }
     async fn create_route(
@@ -130,7 +135,12 @@ impl ServiceGatewayClientV1 for FakeGateway {
     ) -> Result<oagw_sdk::Route, CanonicalError> {
         unimplemented!()
     }
-    async fn delete_route(&self, _: SecurityContext, _: Uuid) -> Result<(), CanonicalError> {
+    async fn delete_route(
+        &self,
+        _: SecurityContext,
+        _: Uuid,
+        _: Option<oagw_sdk::Revision>,
+    ) -> Result<(), CanonicalError> {
         unimplemented!()
     }
     async fn resolve_proxy_target(

@@ -17,6 +17,7 @@ date: 2026-10-05
   - [Domain-to-Table Mapping](#domain-to-table-mapping)
   - [Repository Behavior](#repository-behavior)
   - [Transactions](#transactions)
+  - [Conditional Writes](#conditional-writes)
   - [Tenant Scope in the Repositories](#tenant-scope-in-the-repositories)
   - [Provisioning from the Types Registry](#provisioning-from-the-types-registry)
   - [Endpoint Pool Freshness Across Replicas](#endpoint-pool-freshness-across-replicas)
@@ -177,6 +178,18 @@ Later optimizations, none of which change the schema:
 - The rate-limit budget check reads sibling upstreams and then writes. This read-then-write race already exists with the in-memory repositories and is a known gap, not a regression.
 - A route create or update of an enabled HTTP route runs in one READ COMMITTED transaction with `transaction_with_retry`: it locks its upstream row (as above), runs the overlap query, then writes. Route writes on one upstream therefore serialize, and the second of two overlapping writes sees the first and is rejected; a registry move locks the upstream it moves to. A missing upstream is `NotFound` for `upstream`. On SQLite the lock is the database's write lock, so route writes serialize there too and a second writer waits for it. Proxy reads take no lock and are not delayed. In memory a write lock spans the check and the write.
 
+### Conditional Writes
+
+Two clients that read the same upstream or route and both replace it used to overwrite each other silently. Every upstream and route row therefore has a `revision`, and an update or delete can require the one its caller read.
+
+- **Counter**: `revision` is 1 on create and `revision + 1` on every update, computed by the `UPDATE` itself. It changes on every successful write, also one that stores the same content, and never goes back. Registry reconcile writes raise it too; drift detection ignores it. A write to a route, or a change to an ancestor upstream, does not change an upstream's revision.
+- **REST**: create, get and replace return it as a strong `ETag` (`"<revision>"`) and as `revision` in the body; list items carry the body field. `PUT` and `DELETE` accept `If-Match` with `*` or a list of entity tags, one of which must be the current one. It is optional: without it, or with `*`, the write is unconditional, as before. A weak tag or any tag OAGW does not issue is well-formed but matches no row. A header that is neither is 400 with reason `INVALID_IF_MATCH`, because a condition OAGW cannot read must not turn into an unconditional write.
+- **SDK**: the update requests and the delete methods take an optional `Revision`.
+- **Mismatch**: 412 `failed_precondition` with violation type `VERSION` and subject `revision`; nothing is written. The canonical error model has no 412 category, so OAGW overrides the category's 400.
+- **Atomicity**: the comparison is part of the write: `UPDATE … SET revision = revision + 1 … WHERE id = ? AND tenant_id = ? AND revision = ?`, and the same filter on `DELETE`. A second writer waits for the row and then no longer matches it: PostgreSQL re-evaluates the filter on the new row version, MySQL updates read the latest committed row, SQLite has one writer at a time. The in-memory repositories compare and write under the row's lock. The Control Plane also compares against the row it reads first, which refuses a stale write before its validation and picks, from a list of tags, the revision the statement then requires.
+- **412 or 404**: a write that matched no row reads the row again, in the caller's tenant scope, only to choose the error. Another tenant's row is 404 whatever revision the write names. A registry-managed row is `REGISTRY_MANAGED` before its revision is compared.
+- **Rolling upgrade**: a replica of a release without the column still updates rows, but does not raise `revision`. Conditional writes are reliable once every replica runs a release that has it.
+
 ### Tenant Scope in the Repositories
 
 The database repositories build their own `AccessScope` (`AccessScope::for_tenant` and `for_tenants`). TOOLKIT-SEC-002 forbids manual `AccessScope` construction; this ADR records an exception for OAGW's repositories.
@@ -243,12 +256,21 @@ Each behavior below has an ID. The test, or tests, that prove it name the ID in 
 * `PERS-STORE-006`: `list_by_alias_for_tenants` and `find_matching_in_tenants` resolve alias shadowing and route selection across a multi-level hierarchy.
 * `PERS-STORE-007`: `delete_upstream_if_unused` answers `Deleted`, `InUse` and `NotFound`, and `NotFound` for an `api` upstream, which it leaves alone.
 
+**Conditional writes** (every backend)
+
+* `PERS-REV-001`: a create stores revision 1 and every update raises it by one, whatever revision the written value carries.
+* `PERS-REV-002`: an update or delete that expects another revision changes neither the row nor its children; one that expects the stored revision applies.
+* `PERS-REV-003`: a missing or another tenant's row is not found whatever revision the write expects.
+* `PERS-REV-004`: the reconcile raises the revision of the rows it changes only, and a revision other than 1 is no drift.
+
 **Schema and migrations**
 
 * `PERS-MIG-001`: the migrations create the schema on SQLite, PostgreSQL and MySQL, including the composite foreign keys.
 * `PERS-MIG-002`: values at the stored field limits are stored.
 * `PERS-MIG-003`: JSON documents over 64 KiB are stored.
 * `PERS-MIG-005`: the database rejects a child row whose `tenant_id` differs from its parent's.
+* `PERS-MIG-006`: upstreams and routes stored before the `revision` columns read back at revision 1.
+* `PERS-MIG-007`: the migration that adds the `revision` columns completes when retried, up or down, after a run that was cut off between its two tables (MySQL commits each `ALTER TABLE`).
 
 **Startup and restart**
 
@@ -288,6 +310,9 @@ Each behavior below has an ID. The test, or tests, that prove it name the ID in 
 * `PERS-RACE-004`: a route move waits on its target upstream's lock.
 * `PERS-RACE-005`: of concurrent overlapping creates exactly one is written.
 * `PERS-RACE-006`: on MySQL a route write behind an upstream update with tags waits without a deadlock.
+* `PERS-RACE-007`: a conditional route update or delete that waited for another update of the row is refused.
+* `PERS-RACE-008`: of concurrent updates that expect the same revision exactly one applies, and the row and its children are that one's.
+* `PERS-RACE-009`: concurrent unconditional updates each raise the revision.
 
 **Gate** (every backend, except the lost-lease, renewal and timeout cases, which run on in-memory fakes under a paused clock)
 

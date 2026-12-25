@@ -1309,10 +1309,19 @@ mod unavailable {
         async fn list(&self, _: Uuid, _: &ListQuery) -> Result<Vec<Upstream>, RepositoryError> {
             Err(unavailable())
         }
-        async fn update(&self, _: Upstream) -> Result<Upstream, RepositoryError> {
+        async fn update(
+            &self,
+            _: Upstream,
+            _: Option<oagw_sdk::Revision>,
+        ) -> Result<Upstream, RepositoryError> {
             Err(unavailable())
         }
-        async fn delete(&self, _: Uuid, _: Uuid) -> Result<(), RepositoryError> {
+        async fn delete(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Option<oagw_sdk::Revision>,
+        ) -> Result<(), RepositoryError> {
             Err(unavailable())
         }
         async fn list_by_alias_for_tenants(
@@ -1374,10 +1383,19 @@ mod unavailable {
         ) -> Result<Vec<(RowKey, Vec<Route>)>, RepositoryError> {
             Err(unavailable())
         }
-        async fn update(&self, _: Route) -> Result<Route, RepositoryError> {
+        async fn update(
+            &self,
+            _: Route,
+            _: Option<oagw_sdk::Revision>,
+        ) -> Result<Route, RepositoryError> {
             Err(unavailable())
         }
-        async fn delete(&self, _: Uuid, _: Uuid) -> Result<(), RepositoryError> {
+        async fn delete(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Option<oagw_sdk::Revision>,
+        ) -> Result<(), RepositoryError> {
             Err(unavailable())
         }
         async fn delete_by_upstream(&self, _: Uuid, _: Uuid) -> Result<(), RepositoryError> {

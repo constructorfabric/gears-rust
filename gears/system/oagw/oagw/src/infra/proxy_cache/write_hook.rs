@@ -26,6 +26,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 #[cfg(feature = "cluster")]
 use futures_util::FutureExt;
+use oagw_sdk::Revision;
 #[cfg(feature = "cluster")]
 use tokio::sync::oneshot;
 #[cfg(feature = "cluster")]
@@ -338,16 +339,27 @@ impl UpstreamRepository for FlushingUpstreamRepo {
         self.inner.list(tenant_id, query).await
     }
 
-    async fn update(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
+    async fn update(
+        &self,
+        upstream: Upstream,
+        expected: Option<Revision>,
+    ) -> Result<Upstream, RepositoryError> {
         self.hook
-            .write(upstream_written(&upstream), || self.inner.update(upstream))
+            .write(upstream_written(&upstream), || {
+                self.inner.update(upstream, expected)
+            })
             .await
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<Revision>,
+    ) -> Result<(), RepositoryError> {
         let change = Change::UpstreamDeleted { tenant_id, id };
         self.hook
-            .write(change, || self.inner.delete(tenant_id, id))
+            .write(change, || self.inner.delete(tenant_id, id, expected))
             .await
     }
 
@@ -417,16 +429,25 @@ impl RouteRepository for FlushingRouteRepo {
         self.inner.list_proxy_routes(upstreams).await
     }
 
-    async fn update(&self, route: Route) -> Result<Route, RepositoryError> {
+    async fn update(
+        &self,
+        route: Route,
+        expected: Option<Revision>,
+    ) -> Result<Route, RepositoryError> {
         self.hook
-            .write(route_written(&route), || self.inner.update(route))
+            .write(route_written(&route), || self.inner.update(route, expected))
             .await
     }
 
-    async fn delete(&self, tenant_id: Uuid, id: Uuid) -> Result<(), RepositoryError> {
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<Revision>,
+    ) -> Result<(), RepositoryError> {
         let change = Change::RouteDeleted { tenant_id, id };
         self.hook
-            .write(change, || self.inner.delete(tenant_id, id))
+            .write(change, || self.inner.delete(tenant_id, id, expected))
             .await
     }
 

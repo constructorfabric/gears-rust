@@ -373,6 +373,37 @@ pub struct MatchRules {
 // Domain entities
 // ---------------------------------------------------------------------------
 
+/// The version of a stored upstream or route: 1 on create, raised by every
+/// successful write to the row (enabling and disabling included), never
+/// lowered. Pass the one a read returned as the expected revision of an
+/// update or a delete, and the write applies only if nothing changed the row
+/// since. REST carries it as the `ETag` (`"<revision>"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Revision(i64);
+
+impl Revision {
+    /// The revision of a newly created upstream or route.
+    pub const INITIAL: Self = Self(1);
+
+    /// The revision with the number `value`, as [`Self::get`] returned it.
+    #[must_use]
+    pub const fn new(value: i64) -> Self {
+        Self(value)
+    }
+
+    /// The number, for storing it or sending it on.
+    #[must_use]
+    pub const fn get(self) -> i64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for Revision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// A route mapping inbound requests to an upstream endpoint.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Route {
@@ -386,6 +417,8 @@ pub struct Route {
     pub tags: Vec<String>,
     pub priority: i32,
     pub enabled: bool,
+    /// The stored route's revision.
+    pub revision: Revision,
 }
 
 /// An external upstream service configuration.
@@ -405,6 +438,10 @@ pub struct Upstream {
     pub circuit_breaker: Option<CircuitBreakerConfig>,
     pub cors: Option<CorsConfig>,
     pub tags: Vec<String>,
+    /// The stored upstream's revision. On the merged upstream of
+    /// `resolve_proxy_target` it is the selected upstream's own: a change to
+    /// an ancestor it inherits from does not show in it.
+    pub revision: Revision,
 }
 
 // ---------------------------------------------------------------------------
@@ -582,6 +619,7 @@ pub struct UpdateUpstreamRequest {
     cors: Option<CorsConfig>,
     tags: Vec<String>,
     enabled: bool,
+    expected_revision: Option<Revision>,
 }
 
 impl UpdateUpstreamRequest {
@@ -599,6 +637,7 @@ impl UpdateUpstreamRequest {
             cors: None,
             tags: vec![],
             enabled: true,
+            expected_revision: None,
         }
     }
 
@@ -635,6 +674,9 @@ impl UpdateUpstreamRequest {
     pub fn enabled(&self) -> bool {
         self.enabled
     }
+    pub fn expected_revision(&self) -> Option<Revision> {
+        self.expected_revision
+    }
 }
 
 pub struct UpdateUpstreamRequestBuilder {
@@ -649,6 +691,7 @@ pub struct UpdateUpstreamRequestBuilder {
     cors: Option<CorsConfig>,
     tags: Vec<String>,
     enabled: bool,
+    expected_revision: Option<Revision>,
 }
 
 impl UpdateUpstreamRequestBuilder {
@@ -688,6 +731,14 @@ impl UpdateUpstreamRequestBuilder {
         self.enabled = enabled;
         self
     }
+    /// Apply the update only if the stored row still has this revision;
+    /// otherwise it fails with
+    /// [`crate::precondition::VERSION`] and changes nothing. Without it the
+    /// update always applies.
+    pub fn expected_revision(mut self, revision: Revision) -> Self {
+        self.expected_revision = Some(revision);
+        self
+    }
     pub fn build(self) -> UpdateUpstreamRequest {
         UpdateUpstreamRequest {
             server: self.server,
@@ -701,6 +752,7 @@ impl UpdateUpstreamRequestBuilder {
             cors: self.cors,
             tags: self.tags,
             enabled: self.enabled,
+            expected_revision: self.expected_revision,
         }
     }
 }
@@ -824,6 +876,7 @@ pub struct UpdateRouteRequest {
     tags: Vec<String>,
     priority: i32,
     enabled: bool,
+    expected_revision: Option<Revision>,
 }
 
 impl UpdateRouteRequest {
@@ -837,6 +890,7 @@ impl UpdateRouteRequest {
             tags: vec![],
             priority: 0,
             enabled: true,
+            expected_revision: None,
         }
     }
 
@@ -861,6 +915,9 @@ impl UpdateRouteRequest {
     pub fn enabled(&self) -> bool {
         self.enabled
     }
+    pub fn expected_revision(&self) -> Option<Revision> {
+        self.expected_revision
+    }
 }
 
 pub struct UpdateRouteRequestBuilder {
@@ -871,6 +928,7 @@ pub struct UpdateRouteRequestBuilder {
     tags: Vec<String>,
     priority: i32,
     enabled: bool,
+    expected_revision: Option<Revision>,
 }
 
 impl UpdateRouteRequestBuilder {
@@ -898,6 +956,14 @@ impl UpdateRouteRequestBuilder {
         self.enabled = enabled;
         self
     }
+    /// Apply the update only if the stored row still has this revision;
+    /// otherwise it fails with
+    /// [`crate::precondition::VERSION`] and changes nothing. Without it the
+    /// update always applies.
+    pub fn expected_revision(mut self, revision: Revision) -> Self {
+        self.expected_revision = Some(revision);
+        self
+    }
     pub fn build(self) -> UpdateRouteRequest {
         UpdateRouteRequest {
             match_rules: self.match_rules,
@@ -907,6 +973,7 @@ impl UpdateRouteRequestBuilder {
             tags: self.tags,
             priority: self.priority,
             enabled: self.enabled,
+            expected_revision: self.expected_revision,
         }
     }
 }
@@ -1026,6 +1093,7 @@ mod tests {
             tags: vec![],
             priority: 0,
             enabled: true,
+            revision: Revision::INITIAL,
         };
         assert!(route.enabled);
         assert_eq!(route.priority, 0);

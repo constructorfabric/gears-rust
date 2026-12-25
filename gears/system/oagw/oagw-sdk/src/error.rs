@@ -203,6 +203,8 @@ pub enum ServiceGatewayError {
     /// * [`crate::precondition::REGISTRY_MANAGED`] — a Management write
     ///   to an upstream or route that the types registry manages. The row
     ///   changes only with its registry instance.
+    /// * [`crate::precondition::VERSION`] — a Management write expected
+    ///   another revision of the upstream or route. Read it again.
     ///
     /// When a guard plugin **can** name the affected resource it should
     /// supply `resource_id` in `GuardDecision::Reject` so the failure
@@ -222,8 +224,9 @@ pub enum ServiceGatewayError {
         /// [`crate::precondition::ACCESS_KEY_ID_REF`],
         /// [`crate::precondition::SECRET_ACCESS_KEY_REF`],
         /// [`crate::precondition::SESSION_TOKEN_REF`],
-        /// [`crate::precondition::PRIVATE_KEY_REF`]), or
-        /// [`crate::precondition::MANAGED_BY`].
+        /// [`crate::precondition::PRIVATE_KEY_REF`]),
+        /// [`crate::precondition::MANAGED_BY`] or
+        /// [`crate::precondition::REVISION`].
         subject: String,
         detail: String,
     },

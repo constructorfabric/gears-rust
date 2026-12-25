@@ -1232,6 +1232,7 @@ impl ServiceGatewayClientV1 for MockOagwGateway {
         &self,
         _: toolkit_security::SecurityContext,
         _: uuid::Uuid,
+        _: Option<oagw_sdk::Revision>,
     ) -> Result<(), CanonicalError> {
         unimplemented!()
     }
@@ -1269,6 +1270,7 @@ impl ServiceGatewayClientV1 for MockOagwGateway {
         &self,
         _: toolkit_security::SecurityContext,
         _: uuid::Uuid,
+        _: Option<oagw_sdk::Revision>,
     ) -> Result<(), CanonicalError> {
         unimplemented!()
     }

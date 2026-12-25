@@ -328,6 +328,7 @@ mod tests {
             priority,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 

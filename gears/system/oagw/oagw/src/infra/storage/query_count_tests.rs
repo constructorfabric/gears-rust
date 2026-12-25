@@ -23,6 +23,7 @@ use crate::domain::model::{
     PathSuffixMode, PluginBinding, PluginsConfig, ProxyTarget, Route, Scheme, Server, SharingMode,
     UpdateUpstreamRequest, Upstream,
 };
+use crate::domain::precondition::Precondition;
 use crate::domain::repo::{
     RegistryRowRepository, RepositoryError, RouteRepository, RowKey, Tags, UpstreamRepository,
 };
@@ -110,6 +111,7 @@ fn upstream(tenant_id: Uuid, alias: &str) -> Upstream {
         cors: None,
         tags: vec!["a".into(), "b".into()],
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -147,6 +149,7 @@ fn route(tenant_id: Uuid, upstream_id: Uuid, path: &str) -> Route {
         priority: 0,
         enabled: true,
         managed_by: ManagedBy::Api,
+        revision: oagw_sdk::Revision::INITIAL,
     }
 }
 
@@ -563,10 +566,13 @@ async fn every_write_runs_in_one_transaction() {
     let up = r.upstreams.create(upstream(tenant, "api")).await.unwrap();
     assert_one_transaction(&r.recorder, "upstream create");
     r.upstreams
-        .update(Upstream {
-            tags: vec!["c".into()],
-            ..up.clone()
-        })
+        .update(
+            Upstream {
+                tags: vec!["c".into()],
+                ..up.clone()
+            },
+            None,
+        )
         .await
         .unwrap();
     assert_one_transaction(&r.recorder, "upstream update");
@@ -574,10 +580,13 @@ async fn every_write_runs_in_one_transaction() {
     let created = r.routes.create(route(tenant, up.id, "/v1")).await.unwrap();
     assert_one_transaction(&r.recorder, "route create");
     r.routes
-        .update(Route {
-            priority: 3,
-            ..created
-        })
+        .update(
+            Route {
+                priority: 3,
+                ..created
+            },
+            None,
+        )
         .await
         .unwrap();
     assert_one_transaction(&r.recorder, "route update");
@@ -608,7 +617,9 @@ async fn delete_upstream_is_one_statement() {
     let doomed = r.routes.create(route(tenant, up.id, "/v1")).await.unwrap();
     r.recorder.clear();
 
-    cp.delete_upstream(&ctx, up.id).await.unwrap();
+    cp.delete_upstream(&ctx, up.id, Precondition::None)
+        .await
+        .unwrap();
 
     let events = r.recorder.events();
     let writes: Vec<_> = events
@@ -713,6 +724,7 @@ async fn create_and_update_upstream_selects(ancestors: usize) -> (usize, usize) 
         cors: leaf.cors.clone(),
         tags: vec!["updated".into()],
         enabled: leaf.enabled,
+        precondition: Precondition::None,
     };
     cp.update_upstream(&leaf_ctx, leaf.id, update)
         .await
@@ -944,6 +956,7 @@ async fn a_registry_route_move_onto_a_known_upstream_reads_no_upstream() {
         tags: req.tags,
         priority: 0,
         enabled: true,
+        precondition: Precondition::None,
     };
     let moved = cp
         .update_registry_route(&ctx, stored.id, to.id, update, UpstreamCheck::KnownRegistry)

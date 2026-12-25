@@ -5,7 +5,7 @@ use uuid::Uuid;
 
 use crate::body::Body;
 use crate::{
-    CreateRouteRequest, CreateUpstreamRequest, ListQuery, Route, UpdateRouteRequest,
+    CreateRouteRequest, CreateUpstreamRequest, ListQuery, Revision, Route, UpdateRouteRequest,
     UpdateUpstreamRequest, Upstream,
 };
 
@@ -112,6 +112,11 @@ pub trait ServiceGatewayClientV1: Send + Sync {
 
     /// Replace an upstream. Needs `override` on it (not `read`); a refusal is
     /// `PermissionDenied` (403).
+    ///
+    /// With an
+    /// [`expected_revision`](crate::UpdateUpstreamRequestBuilder::expected_revision)
+    /// that is not the stored one, nothing changes and the error is
+    /// `FailedPrecondition` with a [`crate::precondition::VERSION`] violation.
     async fn update_upstream(
         &self,
         ctx: SecurityContext,
@@ -121,7 +126,17 @@ pub trait ServiceGatewayClientV1: Send + Sync {
 
     /// Delete an upstream and its routes. Needs `delete` on it; a refusal is
     /// `PermissionDenied` (403).
-    async fn delete_upstream(&self, ctx: SecurityContext, id: Uuid) -> Result<(), CanonicalError>;
+    ///
+    /// `expected_revision` limits the delete to that revision of the
+    /// upstream, refused as for [`Self::update_upstream`]; `None` deletes
+    /// whatever is stored. Writes to its routes do not change the upstream's
+    /// revision.
+    async fn delete_upstream(
+        &self,
+        ctx: SecurityContext,
+        id: Uuid,
+        expected_revision: Option<Revision>,
+    ) -> Result<(), CanonicalError>;
 
     // -- Route CRUD --
 
@@ -147,7 +162,9 @@ pub trait ServiceGatewayClientV1: Send + Sync {
     ) -> Result<Vec<Route>, CanonicalError>;
 
     /// Replace a route. Needs `override` on it (not `read`); a refusal is
-    /// `PermissionDenied` (403).
+    /// `PermissionDenied` (403). A stale
+    /// [`expected_revision`](crate::UpdateRouteRequestBuilder::expected_revision)
+    /// is refused as for [`Self::update_upstream`].
     async fn update_route(
         &self,
         ctx: SecurityContext,
@@ -156,8 +173,14 @@ pub trait ServiceGatewayClientV1: Send + Sync {
     ) -> Result<Route, CanonicalError>;
 
     /// Delete a route. Needs `delete` on it; a refusal is
-    /// `PermissionDenied` (403).
-    async fn delete_route(&self, ctx: SecurityContext, id: Uuid) -> Result<(), CanonicalError>;
+    /// `PermissionDenied` (403). `expected_revision` works as for
+    /// [`Self::delete_upstream`].
+    async fn delete_route(
+        &self,
+        ctx: SecurityContext,
+        id: Uuid,
+        expected_revision: Option<Revision>,
+    ) -> Result<(), CanonicalError>;
 
     // -- Resolution --
 

@@ -27,6 +27,9 @@ pub struct Model {
     pub match_type: String,
     /// `api` or `registry`; written on create only.
     pub managed_by: String,
+    /// 1 on create, one more on every update; the validator of a conditional
+    /// write.
+    pub revision: i64,
     /// Version of the JSON layout in this row's JSON columns.
     pub schema_version: i32,
     /// JSON: HTTP query allowlist and path suffix mode; `NULL` for gRPC.

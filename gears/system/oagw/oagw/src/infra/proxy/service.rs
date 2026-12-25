@@ -2931,6 +2931,7 @@ fn domain_error_type_name(err: &DomainError) -> &'static str {
         DomainError::Validation { .. } => "ValidationError",
         DomainError::Conflict { .. } => "Conflict",
         DomainError::RegistryManaged { .. } => "RegistryManaged",
+        DomainError::RevisionMismatch { .. } => "RevisionMismatch",
         DomainError::MissingTargetHost { .. } => "MissingTargetHost",
         DomainError::InvalidTargetHost { .. } => "InvalidTargetHost",
         DomainError::UnknownTargetHost { .. } => "UnknownTargetHost",
@@ -3383,6 +3384,7 @@ pub(crate) mod tests {
             cors: None,
             tags: vec![],
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -3544,6 +3546,7 @@ pub(crate) mod tests {
                 &self,
                 _: &SecurityContext,
                 _: Uuid,
+                _: crate::domain::precondition::Precondition,
             ) -> Result<(), DomainError> {
                 unimplemented!()
             }
@@ -3573,7 +3576,12 @@ pub(crate) mod tests {
             ) -> Result<Route, DomainError> {
                 unimplemented!()
             }
-            async fn delete_route(&self, _: &SecurityContext, _: Uuid) -> Result<(), DomainError> {
+            async fn delete_route(
+                &self,
+                _: &SecurityContext,
+                _: Uuid,
+                _: crate::domain::precondition::Precondition,
+            ) -> Result<(), DomainError> {
                 unimplemented!()
             }
             async fn resolve_proxy_target_for_client(
@@ -3936,6 +3944,7 @@ pub(crate) mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         }
     }
 
@@ -4405,6 +4414,7 @@ pub(crate) mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         };
         let metrics = Arc::new(DurationRecorder::default());
         let svc = build_svc_resolving(
@@ -4631,6 +4641,7 @@ pub(crate) mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         };
         let svc = build_svc_resolving(
             Arc::new(MockSelector::new()),
@@ -4696,6 +4707,7 @@ pub(crate) mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         };
         (upstream, route)
     }
@@ -5417,6 +5429,7 @@ pub(crate) mod tests {
             priority: 0,
             enabled: true,
             managed_by: ManagedBy::Api,
+            revision: oagw_sdk::Revision::INITIAL,
         };
         (upstream, route)
     }
