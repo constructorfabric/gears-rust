@@ -9,7 +9,8 @@
 //! `require_auth_by_default`, and the CORS preflight pass the gateway's CORS
 //! layer relies on.
 
-use axum::http::Method;
+use axum::http::header::CACHE_CONTROL;
+use axum::http::{HeaderMap, HeaderValue, Method};
 use axum::response::IntoResponse;
 use std::{
     collections::{HashMap, HashSet},
@@ -426,6 +427,7 @@ pub fn build_route_policy(
 /// Before that, a route that declares a [`CredentialHeader`] has its value turned into the
 /// bearer ([`adopt_credential_header`]), so it counts as the tenant credential here and is an
 /// ordinary bearer for everything after. Only a route that requires a tenant bearer does this.
+/// The answer is then kept out of shared caches ([`keep_from_shared_caches`]).
 pub async fn route_plane_middleware(
     axum::extract::State(route_policy): axum::extract::State<GatewayRoutePolicy>,
     mut req: axum::extract::Request,
@@ -437,7 +439,7 @@ pub async fn route_plane_middleware(
         AuthRequirement::Required => RouteAuth::Authenticated,
         AuthRequirement::Platform => RouteAuth::Platform,
     };
-    if requirement == AuthRequirement::Required
+    let adopted = if requirement == AuthRequirement::Required
         && let Some(header) = route_policy.credential_header_of(&req)
         && req.headers().contains_key(header.header_name())
     {
@@ -455,13 +457,62 @@ pub async fn route_plane_middleware(
         if let Err(refusal) = adopt_credential_header(header, &mut req) {
             return refusal.into_response();
         }
-    }
+        true
+    } else {
+        false
+    };
     if let Err(refusal) = retain_route_plane(auth, &mut req) {
         return refusal.into_response();
     }
     req.extensions_mut()
         .insert(ResolvedRequirement(requirement));
-    next.run(req).await
+    let mut response = next.run(req).await;
+    if adopted {
+        keep_from_shared_caches(response.headers_mut());
+    }
+    response
+}
+
+/// Give the answer to a credential header the protection HTTP gives to `Authorization`.
+///
+/// A shared cache does not store the answer to a request with `Authorization` unless it says
+/// `public`, `s-maxage` or `must-revalidate` (RFC 9111 section 3.5). A cache in front of the
+/// gateway does not know that `x-api-key` is a credential, so unless the answer says one of
+/// those, `private` is added to it.
+fn keep_from_shared_caches(headers: &mut HeaderMap) {
+    let mut value = Vec::new();
+    for line in headers.get_all(CACHE_CONTROL) {
+        if !value.is_empty() {
+            value.extend_from_slice(b", ");
+        }
+        value.extend_from_slice(line.as_bytes());
+    }
+    // An unreadable value names no directive, so it is replaced.
+    let current = std::str::from_utf8(&value).unwrap_or_default();
+    // Outside quotes only: `private="public"` names a header field, not a directive.
+    let settled = current.split('"').step_by(2).any(|unquoted| {
+        unquoted.split(',').any(|directive| {
+            let directive = directive.trim();
+            let name = directive.split('=').next().unwrap_or_default().trim();
+            ["public", "s-maxage", "must-revalidate", "no-store"]
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+                // `private="field"` still lets a shared cache store the rest.
+                || directive.eq_ignore_ascii_case("private")
+        })
+    });
+    if settled {
+        return;
+    }
+    let kept = if current.trim().is_empty() {
+        None
+    } else {
+        HeaderValue::from_str(&format!("{current}, private")).ok()
+    };
+    headers.insert(
+        CACHE_CONTROL,
+        kept.unwrap_or(HeaderValue::from_static("private")),
+    );
 }
 
 /// Enforce platform admission even with `auth_disabled`; [`admit_platform_request`] marks an
@@ -989,5 +1040,40 @@ mod tests {
         // POST should be public (no requirement, require_auth_by_default=false)
         let post_result = policy.resolve(&Method::POST, "/user-management/v1/users");
         assert_eq!(post_result, AuthRequirement::None);
+    }
+
+    #[test]
+    fn a_keyed_answer_is_kept_from_shared_caches_like_a_bearer_one() {
+        let cases: &[(&[&str], &[&str])] = &[
+            // Nothing said, or nothing that lets a shared cache store a bearer answer.
+            (&[], &["private"]),
+            (&[""], &["private"]),
+            (&["max-age=60"], &["max-age=60, private"]),
+            (&["no-cache"], &["no-cache, private"]),
+            (
+                &["max-age=60", "no-cache"],
+                &["max-age=60, no-cache, private"],
+            ),
+            (
+                &[r#"private="set-cookie, public""#],
+                &[r#"private="set-cookie, public", private"#],
+            ),
+            // The handler decided: unchanged.
+            (&["private"], &["private"]),
+            (&["max-age=60, Private"], &["max-age=60, Private"]),
+            (&["no-store"], &["no-store"]),
+            (&["public, max-age=60"], &["public, max-age=60"]),
+            (&["max-age=60", "s-maxage=5"], &["max-age=60", "s-maxage=5"]),
+            (&["must-revalidate"], &["must-revalidate"]),
+        ];
+        for (given, expected) in cases {
+            let mut headers = HeaderMap::new();
+            for value in *given {
+                headers.append(CACHE_CONTROL, HeaderValue::from_static(value));
+            }
+            keep_from_shared_caches(&mut headers);
+            let got: Vec<_> = headers.get_all(CACHE_CONTROL).iter().collect();
+            assert_eq!(got, *expected, "{given:?}");
+        }
     }
 }

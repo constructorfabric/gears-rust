@@ -3466,3 +3466,35 @@ async fn proxy_declaration_does_not_apply_to_local_route() {
     );
     assert!(answer.resolved.is_empty());
 }
+
+/// A shared cache does not store the answer to a request with `Authorization` (RFC 9111
+/// section 3.5). It does not know `x-api-key`, so the answer itself has to say it.
+#[tokio::test]
+async fn an_answer_to_x_api_key_is_kept_from_shared_caches() {
+    let bearer = format!("Bearer {AXIS_BEARER}");
+    for (method, header, value, expected) in [
+        (Method::GET, KEY_HEADER, AXIS_BEARER, Some("private")),
+        (Method::HEAD, KEY_HEADER, AXIS_BEARER, Some("private")),
+        (Method::GET, "authorization", bearer.as_str(), None),
+    ] {
+        let mock = Arc::new(mock_accepting_token(
+            AXIS_BEARER,
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        ));
+        let router = create_router_serving_with(axis_config(true), &TestKeyedGear, mock).await;
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(KEYED_PATH)
+            .header(header, value)
+            .body(Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{method} {header}");
+        let cache_control = response
+            .headers()
+            .get(http::header::CACHE_CONTROL)
+            .map(|value| value.to_str().unwrap());
+        assert_eq!(cache_control, expected, "{method} {header}");
+    }
+}

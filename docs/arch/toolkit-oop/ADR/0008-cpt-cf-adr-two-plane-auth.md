@@ -100,6 +100,10 @@ credential, not the model:
   the gateway never picks one or falls back to the other. Beside `X-ToolKit-Internal-Token` the request is refused with
   `401` `MIXED_CREDENTIALS`, like any bearer.
 * **Same validation.** The configured AuthN plugin validates the value as an opaque bearer and must accept it.
+* **Same caching.** Shared HTTP caches do not store the answer to a request with `Authorization`, but do not know
+  `x-api-key`. The gateway adds `Cache-Control: private` to the answer unless the handler already set `private`,
+  `no-store`, or a directive that also lets a shared cache store a bearer's answer (`public`, `s-maxage`,
+  `must-revalidate`).
 * **Later hops are unchanged.** They receive a bearer and re-validate it. An OoP gear's own listener does not accept
   `x-api-key`.
 
