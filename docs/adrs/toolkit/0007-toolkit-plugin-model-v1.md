@@ -38,8 +38,7 @@ and lowest `priority`. For example,
 builds its document from a fixed ID segment plus the `vendor` and `priority` in its configuration,
 and [`toolkit::plugins`](../../../libs/toolkit/src/plugins/mod.rs) reads those values back.
 
-The problem appears when two processes A and B link the same plugin X and share one Types Registry
-([Aviator][aviator]).
+Processes A and B run the same plugin gear X and share one Types Registry ([Aviator][aviator]).
 
 | Process | Local client | Configured `vendor` | `priority` |
 | --- | --- | --- | --- |
@@ -61,7 +60,7 @@ a process of its own with its plugins linked in, as AuthN does in
 ## Decision Drivers
 
 - Hosts in two processes that link the same plugin keep their own choices across restarts.
-- Selection depends only on what the process links and on the process's own configuration.
+- Each host selects from locally registered clients using its own configuration.
 - Every host uses one configuration shape, and each error names its YAML path.
 - N−1 hosts keep working during a rolling upgrade and after a rollback to a compatible release on
   the same side of Types Registry Phase 9.
@@ -136,6 +135,15 @@ ClientHub that is unrelated to Types Registry, with one registration scope per s
 scope is open during its group's `init`. It closes after the group's `init` and client wiring,
 before the group's `post_init`. The startup order above does not change.
 
+**Gear selection, registration and binding.** ToolKit first selects gears using
+`gears.<gear>.enabled` (proposed in [#6970], default `true`). It removes disabled gears before
+checking dependencies. If an enabled gear lists a disabled gear in `deps`, startup fails before
+`init`. Listing a plugin in `gears.<host>.plugins` creates no such dependency.
+
+Only enabled gears register providers during `init`. When each scope closes, ToolKit resolves
+the hosts' bindings against the registrations visible in that scope. A disabled gear contributes
+no client or publication, even if the binary links it.
+
 1. A plugin gear registers its implementation in `init`. A gear that integrates a Rust library
    registers the library's implementation through the same ToolKit API.
 2. ToolKit validates each registration locally, with no Types Registry publication or read. The ID
@@ -150,7 +158,7 @@ before the group's `post_init`. The startup order above does not change.
    silently. The same key under another host or type is unrelated.
 4. Closing a scope freezes its snapshot. ToolKit then resolves the bindings of that group's
    hosts and compares the expected IDs with the registered clients. A registry record without a
-   local client is never a candidate.
+   local client, such as one a disabled gear published earlier, is never a candidate.
 5. A resolution error blocks only the affected plugin type. This includes a pinned or required ID
    that has no client when the scope closes, which blocks the type without fallback. The process
    keeps running, `/readyz` returns HTTP 503, and the log names the scope, the IDs and the YAML
@@ -258,8 +266,9 @@ gears:
           "gts.cf.toolkit.plugins.plugin.v1~cf.core.tenant_resolver.plugin.v1~cf.builtin.static_tenant_resolver.plugin.v1": 10
 ```
 
-Errors that can be detected from the file fail startup. Errors that depend on registrations block
-the type and hold readiness, as section 2 describes.
+ToolKit skips validation of a disabled host's `plugins` section. For enabled hosts, errors that
+can be detected from the file fail startup. Errors that depend on registrations block the type
+and hold readiness, as section 2 describes.
 
 | Input | Class | Report |
 | --- | --- | --- |
@@ -387,6 +396,12 @@ expires, ToolKit cancels the current call and stops, so neither the next binding
 runs. When only the call timeout expires, `on_unavailable` applies. Without a request deadline the
 sum of the call limits bounds the chain, and there is no `chain_timeout`.
 
+**Cancellation safety.** ToolKit may drop a plugin call's future at any `.await` when the call
+times out or the request deadline expires. Each async plugin method must document this contract.
+Implementations must leave shared state consistent at every suspension point. For example, an
+auth plugin can fetch a new token before replacing the entire cache entry in one step ([#6975]).
+Cancellation does not undo a request the plugin has already sent.
+
 **Failure policy.** `fail-closed` is the default and the only 1.0 value for every host. AuthN and
 AuthZ never allow another value. After 1.0 a binding may override its type's policy within limits
 the host sets ([#6194]), and a future `skip` may then let `Unavailable` advance a non-security
@@ -447,8 +462,14 @@ release that publishes an ID keeps the same aligned legacy `vendor` and `priorit
 every legacy reader of that ID has migrated and its rollback window has expired. No record is
 deleted earlier.
 
-Legacy publication does not fix the original defect, because every process that links X publishes
-X's record. The publisher version is the publishing gear's crate version, which the
+Keep the plugin gear enabled in each process where a legacy reader or rollback target may select
+its ID. Disabling the gear stops local registration and publication but leaves the stored record
+intact. A reader that checks for a local client may then choose a different plugin. A reader that
+skips the check may select the ID and fail on lookup. Publishing from another process cannot
+supply the missing local client.
+
+Every process that runs X's publishing gear can still update the same record for X.
+The publisher version is the publishing gear's crate version, which the
 `gts_publication` macro stamps from `CARGO_PKG_VERSION`. It is not the platform release, so two
 releases can carry the same version. What a publication writes depends on the stored record and on
 the registry's publisher guard, tasks T44 and T45 in the
@@ -471,8 +492,8 @@ the registry's publisher guard, tasks T44 and T45 in the
 
 Aligned legacy values keep legacy readers stable in both cases.
 
-The records are still required publications of the application group. Until publication stops, the
-GTS publication barrier holds application `init` of an N host exactly as it does today
+The GTS publication barrier holds application `init` of an N host until the registry admits
+all required publications from enabled gears, including any legacy records they still publish
 ([section 2](#2-registration-and-startup)).
 
 | Scenario | N−1 host | N host |
@@ -492,7 +513,7 @@ Today the first listed candidate wins a tie at the minimum priority
 ([`toolkit::plugins`](../../../libs/toolkit/src/plugins/mod.rs)). In an N host the same tie blocks
 the type and `/readyz` returns 503 ([#6192]). The static and OIDC AuthN plugins, for example, both
 default to `constructorfabric` and 100. Firebase AuthN defaults to `constructorfabric` and 25, so
-today it wins wherever it is linked.
+today it wins wherever its client is registered.
 
 The format applies to the whole host. A host with a `plugins` section uses the new format for every
 plugin type it hosts, and the section is validated in full. A host without one uses the old format
@@ -518,9 +539,9 @@ configuration, a rolling upgrade therefore runs in three steps.
    of Phase 9 as the database. The operator then decides which plugin each legacy reader should
    get, normally today's winner, and sets the same legacy `vendor` and `priority` on all publishers
    of each ID so that this plugin is the only candidate at the lowest priority. For example, static
-   and OIDC AuthN both default to `constructorfabric` and 100, and where Firebase is not linked
+   and OIDC AuthN both default to `constructorfabric` and 100, and where Firebase has no client
    today the first one listed wins. If static is intended, `static-authn-plugin` gets
-   `config.priority: 10` in every process that links it, and OIDC keeps 100 everywhere. The same
+   `config.priority: 10` in every process that runs it, and OIDC keeps 100 everywhere. The same
    change removes the tie that an N host would block. Values changed in only some processes
    guarantee nothing, because legacy readers see the stored record. If legacy readers need
    incompatible choices, no shared values can serve them all. Those hosts migrate in stages, and
@@ -608,14 +629,20 @@ for both and the per-host migration belong to [#6193].
 - Caches. `Unavailable`, including a client removed after a successful resolution, invalidates the
   resolved binding, as a log entry or metric shows. The failing request fails closed, the next
   request re-resolves from the same snapshots, and `/readyz` and the snapshots do not change.
-  Plugin-internal caches stay unchanged.
+  Binding invalidation leaves plugin-internal caches untouched.
 - Validation. `timeout: 0s`, `timeout: 5`, an unknown field, `bindings: []`, a `priorities` key of
   another type, `id` with `vendor`, an `on_unavailable` other than `fail-closed`, a `plugins`
   section without a required entry, and `plugins` next to an operator-set `config.vendor` each fail
   startup and report the path. A `priorities` key that names no registered candidate blocks the
-  type.
-- A `Chain` with two configured IDs and one client. `/readyz` returns 503, and calls fail with a
-  resolution error and reach no plugin. After a restart with both clients the host is ready.
+  type. A disabled host with `timeout: 5` in its `plugins` section does not block startup.
+- Disabled AuthN provider. Pin the v1 ID of `static-authn-plugin` in `Single` and leave the
+  same ID in Types Registry. Disable the gear with no hard dependency on it and no other client
+  for that ID. The host starts, the binding is blocked and `/readyz` returns 503.
+- Incomplete AuthN `Chain`. Configure `[OIDC, static]` with the new spec version and register
+  only OIDC. `/readyz` returns 503 and calls fail with a resolution error before OIDC runs.
+  After a restart with both clients the host is ready.
+- Cancellation. A call to a plugin that refreshes a cached token is dropped at each `.await` in
+  turn. The cache then holds the old token or the new one, and ToolKit runs no rollback.
 - `FanOut`, after 1.0. With no declarations the set is empty, the host is ready and no hook runs. A
   declared ID without a client returns 503 on `/readyz`, and no member is called. A hook that fails
   during a call returns 503 on soft-delete and defers hard-delete.
@@ -760,6 +787,8 @@ Chat Engine, OAGW and Entitlements store plugin IDs, so those IDs must stay stab
 [#6202]: https://github.com/constructorfabric/gears-rust/issues/6202
 [#6203]: https://github.com/constructorfabric/gears-rust/issues/6203
 [#6681]: https://github.com/constructorfabric/gears-rust/issues/6681
+[#6970]: https://github.com/constructorfabric/gears-rust/pull/6970
+[#6975]: https://github.com/constructorfabric/gears-rust/pull/6975
 [aspnet]: https://learn.microsoft.com/en-us/aspnet/core/performance/timeouts?view=aspnetcore-10.0
 [spring-mvc]: https://docs.spring.io/spring-framework/reference/web/webmvc/mvc-ann-async.html
 [scg]: https://docs.spring.io/spring-cloud-gateway/reference/spring-cloud-gateway-server-webflux/http-timeouts-configuration.html
