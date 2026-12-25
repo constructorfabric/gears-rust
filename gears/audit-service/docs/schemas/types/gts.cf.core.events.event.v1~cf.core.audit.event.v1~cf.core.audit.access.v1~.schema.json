@@ -1,0 +1,96 @@
+{
+  "$id": "gts://gts.cf.core.events.event.v1~cf.core.audit.event.v1~cf.core.audit.access.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "Somebody searched or read audit events.",
+  "type": "object",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.events.event.v1~cf.core.audit.event.v1~"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "data": {
+          "type": "object",
+          "properties": {
+            "payload": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "filter": {
+                  "description": "The filter as the reader sent it. Null for the read of one event, and in the copy for a tenant behind a barrier.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "order": {
+                  "description": "The sort order. Null for the read of one event.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "returned_events": {
+                  "description": "Number of events in the answer.",
+                  "type": "integer",
+                  "format": "uint32",
+                  "minimum": 0
+                },
+                "barrier_mode": {
+                  "description": "If the reader asked for events behind barriers too.",
+                  "allOf": [
+                    {
+                      "$ref": "#/definitions/AccessBarrierMode"
+                    }
+                  ]
+                },
+                "deleted_tenant": {
+                  "description": "The deleted tenant whose events the reader asked for.",
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "uuid",
+                  "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+                }
+              },
+              "required": [
+                "filter",
+                "order",
+                "returned_events",
+                "barrier_mode",
+                "deleted_tenant"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "definitions": {
+    "AccessBarrierMode": {
+      "description": "What a read did with the barriers of self-managed tenants.",
+      "oneOf": [
+        {
+          "description": "No event behind a barrier was returned.",
+          "type": "string",
+          "const": "respect"
+        },
+        {
+          "description": "The reader asked for events behind barriers too.",
+          "type": "string",
+          "const": "ignore"
+        }
+      ]
+    }
+  },
+  "x-gts-traits": {
+    "topic": "gts.cf.core.events.topic.v1~cf.core.audit.raw.v1",
+    "allowed_subject_types": [
+      "gts.cf.core.audit.record.v1~",
+      "gts.cf.core.audit.query.v1~"
+    ],
+    "partition_key": "/id"
+  }
+}

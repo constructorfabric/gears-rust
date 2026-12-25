@@ -1,0 +1,21 @@
+{
+  "id": "9a1f4c52-3b7e-4c0a-8a53-5d2b8f0e7c31",
+  "type": "gts.cf.core.events.event.v1~cf.core.audit.enrichment.v1~acme.security.risk.score.v1~",
+  "occurred_at": "2026-12-22T10:15:31Z",
+  "source": "risk-scoring",
+  "subject_tenant": "11111111-1111-4111-8111-111111111111",
+  "subject": "efbf5f00-f856-57b6-90b5-9836223d9dd5",
+  "subject_type": "gts.cf.core.audit.record.v1~",
+  "trace_parent": null,
+  "data": {
+    "event_occurred_at": "2026-12-22T10:15:30Z",
+    "status": "done",
+    "reason_code": null,
+    "tags": [
+      "risk:high"
+    ],
+    "attributes": {
+      "score": "87"
+    }
+  }
+}
