@@ -514,7 +514,7 @@ fn envelope_of_edge(model: &edge::Model, revision: GraphRevision) -> ElementEnve
             subject_id,
             subject_type: model.deleted_by_subject_type.clone(),
         }),
-        version: None,
+        version: Some(model.version),
         graph_revision: revision,
     }
 }

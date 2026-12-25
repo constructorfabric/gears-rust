@@ -664,9 +664,9 @@ async fn a_walk_takes_a_direction_and_discriminators_and_reads_name_them() {
         .expect("an edge key");
     let (status, edge) = stand.get(&format!("/edges/{edge_key}")).await;
     assert_eq!(status, StatusCode::OK, "{edge}");
-    assert!(
-        edge["envelope"].get("version").is_none(),
-        "an edge's envelope carries no version: {edge}"
+    assert_eq!(
+        edge["envelope"]["version"], 1,
+        "an edge's envelope carries its own version: {edge}"
     );
 }
 

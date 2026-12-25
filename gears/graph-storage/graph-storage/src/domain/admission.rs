@@ -221,6 +221,7 @@ pub fn admit_ingest(
             dst_node_key,
             discriminator,
             payload,
+            expected_version: _,
         } = edge;
         admit_identifier(cfg, &format!("edge[{index}] type_id"), type_id)?;
         admit_identifier(cfg, &format!("edge[{index}] src_node_key"), src_node_key)?;

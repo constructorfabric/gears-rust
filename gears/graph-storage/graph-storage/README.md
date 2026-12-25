@@ -203,8 +203,14 @@ Each is the shipped behaviour, with the contract that fixes it.
   (the node read, the projection row, traversal and neighbourhood
   hydration), so read → change → write with `expected_version` set to what
   was read is a compare-and-set that refuses a write someone made in
-  between. Edges carry no version (`envelope.version` is absent): their
-  identity is derived from their type, their endpoints and an optional
+  between; a node's mismatch is `aborted` with reason `CAS_CONFLICT`. An
+  edge has its own version too (since m0015): every edge read carries it as
+  `envelope.version`, and `EdgeSpec.expected_version` compares against it
+  the same way -- `Some(0)` claims a key with no live edge (a tombstoned one
+  is revived), `Some(n)` writes only over live version `n` -- with a
+  mismatch `aborted` with reason `VERSION_MISMATCH`, so two writers of one
+  relation's payload no longer overwrite each other unseen. An edge's
+  identity is derived from its type, its endpoints and an optional
   `discriminator`, which is what tells apart two edges of one type between
   the same two nodes. Reads return it on `EdgeRef` and `AdjacencyEntry`, and
   a traversal can follow only the discriminators it names

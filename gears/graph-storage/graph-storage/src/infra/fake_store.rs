@@ -73,6 +73,8 @@ struct FakeEdge {
     dst: i64,
     discriminator: Option<String>,
     payload: Option<serde_json::Value>,
+    /// 1 on insert, advanced by every write that changes the edge.
+    version: i64,
     deleted: bool,
     /// The scope whose declared snapshot this edge belongs to, as
     /// `(attribute, value)`, when a scoped batch wrote it.
@@ -1341,9 +1343,12 @@ impl GraphStoreV1 for FakeGraphStore {
                     dst: dst.key.clone(),
                     discriminator: edge.discriminator.clone(),
                     payload: edge.payload.clone(),
-                    envelope: edge
-                        .audit
-                        .envelope(edge.key.clone(), ctx.tenant, None, observed),
+                    envelope: edge.audit.envelope(
+                        edge.key.clone(),
+                        ctx.tenant,
+                        Some(edge.version),
+                        observed,
+                    ),
                 })
             })
             .collect();
@@ -1388,7 +1393,7 @@ impl GraphStoreV1 for FakeGraphStore {
             envelope: edge.audit.envelope(
                 edge.key.clone(),
                 ctx.tenant,
-                None,
+                Some(edge.version),
                 GraphRevision {
                     source_epoch: self.epoch,
                     revision,
@@ -3230,6 +3235,7 @@ fn apply_edge(
             ),
         });
     }
+    fake_edge_version_holds(spec, edges.iter().find(|e| e.key == edge_key), &edge_key)?;
     let outcome = match edges.iter_mut().find(|e| e.key == edge_key) {
         Some(existing) if existing.payload == spec.payload && !existing.deleted => {
             // A convergent replay still claims an edge nobody owns: ownership
@@ -3246,6 +3252,7 @@ fn apply_edge(
         Some(existing) => {
             existing.payload.clone_from(&spec.payload);
             existing.deleted = false;
+            existing.version += 1;
             // A scoped batch re-asserts ownership; an unscoped one leaves
             // whatever claim is already recorded, because writing an edge is
             // not the same as declaring a snapshot that contains it. What it
@@ -3267,6 +3274,7 @@ fn apply_edge(
                 dst,
                 discriminator: spec.discriminator.clone(),
                 payload: spec.payload.clone(),
+                version: 1,
                 deleted: false,
                 scope,
                 audit: FakeAudit::created(state.subject),
@@ -3276,6 +3284,34 @@ fn apply_edge(
     };
     changed |= state.tally.edge(&outcome);
     Ok(changed)
+}
+
+/// An edge's `expected_version` against the stored edge, as the built-in
+/// store decides it: `Some(0)` needs no live edge, `Some(n)` a live edge at
+/// version `n`.
+fn fake_edge_version_holds(
+    spec: &graph_storage_sdk::models::EdgeSpec,
+    stored: Option<&FakeEdge>,
+    edge_key: &str,
+) -> Result<(), GraphStoreError> {
+    let Some(expected) = spec.expected_version else {
+        return Ok(());
+    };
+    let live = stored.filter(|edge| !edge.deleted);
+    let holds = match (expected, live) {
+        (0, live) => live.is_none(),
+        (_, Some(edge)) => edge.version == expected,
+        (_, None) => false,
+    };
+    if holds {
+        return Ok(());
+    }
+    Err(GraphStoreError::VersionMismatch {
+        reason: format!(
+            "expected version {expected} of edge `{edge_key}`, stored version is {}",
+            live.map_or_else(|| "none".to_owned(), |edge| edge.version.to_string())
+        ),
+    })
 }
 
 /// The working copies a scope replacement rewrites, and the types that decide

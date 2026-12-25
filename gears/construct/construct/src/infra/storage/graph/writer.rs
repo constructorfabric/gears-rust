@@ -510,6 +510,7 @@ fn changes(
                     dst_node_key: node.node_key.clone(),
                     discriminator: None,
                     payload: None,
+                    expected_version: None,
                 });
             }
             changes.nodes.push(node);
@@ -535,6 +536,7 @@ fn changes(
                     dst_node_key: to.0.clone(),
                     discriminator: None,
                     payload: Some(link_payload(plan, step, now)?),
+                    expected_version: None,
                 });
             }
             Change::RemoveLink { kind, from, to } => {

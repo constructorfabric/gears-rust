@@ -674,8 +674,8 @@ pub struct ElementEnvelope {
     /// The node's stored version: 1 on insert, advanced by every update. It
     /// is the value `NodeSpec::expected_version` compares against, so a
     /// producer can read a node, change it and write it back on the condition
-    /// that nobody wrote it in between. Absent on an edge, which carries no
-    /// version (its identity is derived from its endpoints).
+    /// that nobody wrote it in between. On an edge it is the edge's own
+    /// version, which `EdgeSpec::expected_version` compares against.
     pub version: Option<i64>,
     /// The revision the read that produced this element observed.
     ///
@@ -707,8 +707,8 @@ pub struct NodeSpec {
     /// conflict when it is not -- including when no node is stored under the
     /// key at all. `Some(0)` means "there must be no node under this key":
     /// the one conditional a producer can make without a version to read
-    /// back, and the way to claim a key exactly once across writers. Edges
-    /// carry no version: their identity is derived from their endpoints.
+    /// back, and the way to claim a key exactly once across writers. A
+    /// mismatch is `aborted` with reason `CAS_CONFLICT`.
     pub expected_version: Option<i64>,
 }
 
@@ -723,6 +723,14 @@ pub struct EdgeSpec {
     /// and the edge is stored and read back with `None`.
     pub discriminator: Option<String>,
     pub payload: Option<serde_json::Value>,
+    /// Optional compare-and-set on the edge's stored version, as
+    /// `NodeSpec::expected_version` on a node's: the version is 1 on insert
+    /// and advances on every write that changes the edge, and every edge
+    /// read carries it in `ElementEnvelope::version`. `Some(n)` with `n >= 1`
+    /// requires a live edge at version `n`; `Some(0)` requires no live edge
+    /// under the key (a tombstoned one counts as absent, since the write
+    /// revives it). A mismatch is `aborted` with reason `VERSION_MISMATCH`.
+    pub expected_version: Option<i64>,
 }
 
 /// Declarative scope replacement carried by an ingest batch.

@@ -7439,7 +7439,7 @@ pub async fn a_hop_reports_and_filters_discriminators(
 
 /// Every read that returns a node returns the version `expected_version`
 /// compares against, so read → change → write-if-unchanged can be written;
-/// an edge carries none.
+/// an edge read carries the edge's own.
 pub async fn a_read_returns_the_version_a_write_compares_against(
     store: &dyn GraphStoreV1,
     tenant: Uuid,
@@ -7503,7 +7503,104 @@ pub async fn a_read_returns_the_version_a_write_compares_against(
         .get_edge(&ctx, &edge_key)
         .await
         .expect("the edge reads");
-    assert_eq!(edge.envelope.version, None, "an edge carries no version");
+    assert_eq!(
+        edge.envelope.version,
+        Some(1),
+        "an edge carries its own version"
+    );
+}
+
+/// An edge's `expected_version` is a compare-and-set as a node's is: `0`
+/// claims a key with no live edge, `n` writes only over version `n`, a
+/// mismatch is `VersionMismatch`, and a tombstoned edge counts as absent.
+pub async fn an_edge_write_compares_its_version(store: &dyn GraphStoreV1, tenant: Uuid) {
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = ctx(tenant, &scope, None);
+    store
+        .register_types(&ctx, ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let link = |note: &str, expected: Option<i64>| EdgeSpec {
+        payload: Some(serde_json::json!({ "note": note })),
+        expected_version: expected,
+        ..edge("cas-a", "cas-b")
+    };
+    let write = |spec: EdgeSpec| ingest_batch(store, &ctx, batch(Vec::new(), vec![spec]));
+    let mismatch = |result: Result<_, GraphStoreError>, what: &str| {
+        assert!(
+            matches!(result, Err(GraphStoreError::VersionMismatch { .. })),
+            "{what}: got {result:?}"
+        );
+    };
+
+    ingest_batch(
+        store,
+        &ctx,
+        batch(
+            vec![node("cas-a", "a"), node("cas-b", "b")],
+            vec![link("one", Some(0))],
+        ),
+    )
+    .await
+    .expect("`0` claims a key with no edge");
+    let edge_key = store
+        .get_node(&ctx, &"cas-a".to_owned(), 10)
+        .await
+        .expect("the node reads")
+        .adjacency[0]
+        .edge_key
+        .clone();
+    assert_eq!(edge_version(store, &ctx, &edge_key).await, Some(1));
+
+    mismatch(write(link("two", Some(0))).await, "`0` over a live edge");
+    write(link("two", Some(1)))
+        .await
+        .expect("a write on the version just read commits");
+    assert_eq!(edge_version(store, &ctx, &edge_key).await, Some(2));
+    mismatch(write(link("three", Some(1))).await, "a version that moved");
+    write(link("two", Some(2)))
+        .await
+        .expect("an unchanged write on the current version is accepted");
+    assert_eq!(
+        edge_version(store, &ctx, &edge_key).await,
+        Some(2),
+        "a write that changes nothing does not advance it"
+    );
+    mismatch(
+        write(EdgeSpec {
+            expected_version: Some(1),
+            ..edge("cas-b", "cas-a")
+        })
+        .await,
+        "a version of an edge never stored",
+    );
+
+    store
+        .soft_delete(&ctx, DeleteRequest::Edge(edge_key.clone()))
+        .await
+        .expect("the edge is tombstoned");
+    mismatch(
+        write(link("four", Some(2))).await,
+        "a version of a deleted edge",
+    );
+    write(link("four", Some(0)))
+        .await
+        .expect("`0` revives a tombstoned edge");
+    assert_eq!(
+        edge_version(store, &ctx, &edge_key).await,
+        Some(3),
+        "the revival advanced it"
+    );
+}
+
+/// The version an edge read carries.
+async fn edge_version(store: &dyn GraphStoreV1, ctx: &StoreCtx<'_>, key: &str) -> Option<i64> {
+    store
+        .get_edge(ctx, &key.to_owned())
+        .await
+        .expect("the edge reads")
+        .envelope
+        .version
 }
 
 /// Batches that overlap on keys, written at once, all land (gears-rust

@@ -71,6 +71,13 @@ pub enum GraphStoreError {
     /// equal-generation replacement with different content.
     #[error("conflict: {reason}")]
     Conflict { reason: String },
+    /// An edge's `expected_version` that does not match the stored edge:
+    /// re-read it and retry with the version it has now. Distinct from
+    /// `Conflict` so a caller can tell "somebody wrote this since you read
+    /// it" from a refusal no re-read will change. A node's mismatch stays
+    /// `Conflict` (`CAS_CONFLICT`), which existing clients already match on.
+    #[error("version mismatch: {reason}")]
+    VersionMismatch { reason: String },
     /// Serialization failure under concurrent ingest; retry unchanged.
     #[error("serialization failure")]
     Serialization,
@@ -136,6 +143,7 @@ impl GraphStoreError {
             Self::Unsupported { .. } => "unsupported",
             Self::Validation { .. } => "validation",
             Self::Conflict { .. } => "conflict",
+            Self::VersionMismatch { .. } => "version_mismatch",
             Self::Serialization => "serialization",
             Self::StaleGeneration { .. } => "stale_generation",
             Self::IdempotencyMismatch => "idempotency_mismatch",

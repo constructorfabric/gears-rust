@@ -1016,6 +1016,7 @@ async fn a_has_fact_edge_to_a_node_of_no_person_type_is_a_defect() {
                 dst_node_key: root_key(&other.subject_key()).0,
                 discriminator: None,
                 payload: None,
+                expected_version: None,
             }],
             ..IngestRequest::default()
         })
@@ -1048,6 +1049,7 @@ async fn the_application_read_leaves_out_a_fact_it_cannot_read_and_serves_the_re
                 dst_node_key: foreign.clone(),
                 discriminator: None,
                 payload: None,
+                expected_version: None,
             }],
             ..IngestRequest::default()
         })
@@ -1079,6 +1081,7 @@ async fn the_subjects_read_fails_on_a_fact_it_cannot_read_instead_of_leaving_it_
                 dst_node_key: root_key(&other.subject_key()).0,
                 discriminator: None,
                 payload: None,
+                expected_version: None,
             }],
             ..IngestRequest::default()
         })
@@ -1460,6 +1463,7 @@ async fn a_node_with_an_edge_into_the_root_is_not_read_as_a_fact() {
                 dst_node_key: root_key(&profiles.subject_key()).0,
                 discriminator: None,
                 payload: None,
+                expected_version: None,
             }],
             ..IngestRequest::default()
         })
@@ -1827,6 +1831,7 @@ async fn a_profile_past_what_one_read_takes_is_full() {
                 dst_node_key: one_more_key,
                 discriminator: None,
                 payload: None,
+                expected_version: None,
             }],
             ..IngestRequest::default()
         })

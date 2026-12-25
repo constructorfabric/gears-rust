@@ -385,6 +385,9 @@ pub struct GraphEdgeSpecDto {
     pub dst_node_key: String,
     pub discriminator: Option<String>,
     pub payload: Option<serde_json::Value>,
+    /// Compare-and-set on the edge's version: `0` means no live edge may be
+    /// stored under its key; `n` means the live edge must be at version `n`.
+    pub expected_version: Option<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -969,6 +972,7 @@ impl From<GraphEdgeSpecDto> for m::EdgeSpec {
             dst_node_key: value.dst_node_key,
             discriminator: value.discriminator,
             payload: value.payload,
+            expected_version: value.expected_version,
         }
     }
 }

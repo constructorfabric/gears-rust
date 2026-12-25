@@ -81,6 +81,9 @@ fn client_correctable(error: DomainError) -> Result<CanonicalError, DomainError>
         DomainError::CasConflict { reason } => GraphNodeError::aborted(reason)
             .with_reason(reasons::CAS_CONFLICT)
             .create(),
+        DomainError::VersionMismatch { reason } => GraphNodeError::aborted(reason)
+            .with_reason(reasons::VERSION_MISMATCH)
+            .create(),
         DomainError::Serialization => {
             GraphNodeError::aborted("serialization failure under concurrent ingest")
                 .with_reason(reasons::SERIALIZATION)
@@ -388,6 +391,12 @@ mod tests {
             (
                 DomainError::CasConflict {
                     reason: "expected version 3".to_owned(),
+                },
+                409,
+            ),
+            (
+                DomainError::VersionMismatch {
+                    reason: "expected version 3 of edge `e`".to_owned(),
                 },
                 409,
             ),

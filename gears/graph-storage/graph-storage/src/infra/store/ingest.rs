@@ -1888,6 +1888,7 @@ fn new_edge_row(w: Writer<'_>, spec: &EdgeSpec, new: NewEdge<'_>) -> edge::Activ
         dst_node_id: ActiveValue::Set(new.dst),
         discriminator: ActiveValue::Set(spec.discriminator.clone()),
         payload: ActiveValue::Set(new.payload),
+        version: ActiveValue::Set(1),
         created_at: ActiveValue::Set(new.now),
         updated_at: ActiveValue::Set(new.now),
         deleted_at: ActiveValue::Set(None),
@@ -1938,6 +1939,16 @@ async fn upsert_edge(
     let current = if let Some(current) = existing {
         current
     } else {
+        // `Some(n)` names a stored edge at version `n`, and there is none.
+        if let Some(expected) = spec.expected_version
+            && expected != 0
+        {
+            return Err(GraphStoreError::VersionMismatch {
+                reason: format!(
+                    "expected version {expected}, but no edge is stored under key `{edge_key}`"
+                ),
+            });
+        }
         let active = new_edge_row(
             w,
             spec,
@@ -1970,6 +1981,16 @@ async fn upsert_edge(
             .await;
         match inserted {
             Ok(_) => return Ok(ItemOutcome::Inserted),
+            // "There must be none" was true when this batch looked and is not
+            // now: the claim `Some(0)` exists to lose.
+            Err(error) if lost_insert_race(&error) && spec.expected_version == Some(0) => {
+                return Err(GraphStoreError::VersionMismatch {
+                    reason: format!(
+                        "expected no live edge under key `{edge_key}`, but another batch \
+                         created it first"
+                    ),
+                });
+            }
             Err(error) if lost_insert_race(&error) => {}
             Err(error) => return Err(map_scope_err(error)),
         }
@@ -2030,6 +2051,7 @@ async fn upsert_edge(
     // the ownership it read, and a write that matched nothing was beaten to
     // the claim -- it answers the conflict a known owner answers, found by
     // reading who got there first.
+    edge_version_holds(spec, &current, &edge_key)?;
     let ownership_as_read = ownership_as_read(&current);
     if current.payload == payload && current.deleted_at.is_none() {
         if let Some((attribute, value)) = claim {
@@ -2072,7 +2094,7 @@ async fn upsert_edge(
     if declaring.is_some() {
         update = update.filter(ownership_as_read);
     }
-    let written = update
+    let written = versioned_edge_update(update, spec.expected_version)
         .col_expr(edge::Column::Payload, Expr::value(payload))
         .col_expr(edge::Column::UpdatedAt, Expr::value(now))
         .col_expr(
@@ -2128,10 +2150,91 @@ async fn upsert_edge(
     // `two_scopes_racing_to_claim_an_unowned_edge_leave_it_with_one` opens
     // against the built-in store with a barrier.
     if written.rows_affected == 0 {
+        // Under a compare-and-set, a row still there missed the version (or
+        // liveness) filter: the caller's condition lost, which it can retry
+        // after a re-read. Otherwise, as before, `lost_write` says why.
+        if spec.expected_version.is_some() && edge_still_stored(scope, tx, id).await? {
+            return Err(GraphStoreError::VersionMismatch {
+                reason: format!(
+                    "edge `{edge_key}` changed between the check and the write; re-read it \
+                     and retry with the version it has now"
+                ),
+            });
+        }
         return Err(lost_write(scope, tx, id, &edge_key, declaring).await);
     }
 
     Ok(ItemOutcome::Updated)
+}
+
+/// The edge update advances the version from the row's own value, and
+/// decides the compare-and-set in the statement too, for the reason the node
+/// upsert gives: the check before it and this write are two moments.
+fn versioned_edge_update(
+    update: sea_orm::UpdateMany<edge::Entity>,
+    expected: Option<i64>,
+) -> sea_orm::UpdateMany<edge::Entity> {
+    let update = update.col_expr(
+        edge::Column::Version,
+        Expr::col(edge::Column::Version).add(1),
+    );
+    match expected {
+        Some(0) => update.filter(Condition::all().add(edge::Column::DeletedAt.is_not_null())),
+        Some(expected) => update.filter(
+            Condition::all()
+                .add(edge::Column::Version.eq(expected))
+                .add(edge::Column::DeletedAt.is_null()),
+        ),
+        None => update,
+    }
+}
+
+/// Whether the edge row `id` is still stored, live or tombstoned.
+async fn edge_still_stored(
+    scope: &AccessScope,
+    tx: &impl DBRunner,
+    id: i64,
+) -> Result<bool, GraphStoreError> {
+    Ok(edge::Entity::find()
+        .secure()
+        .scope_with(scope)
+        .filter(Condition::all().add(edge::Column::Id.eq(id)))
+        .one(tx)
+        .await
+        .map_err(map_scope_err)?
+        .is_some())
+}
+
+/// Whether an edge's `expected_version` holds against the row read: `Some(0)`
+/// needs no live edge (a tombstoned one is revived by this write), `Some(n)`
+/// a live edge at version `n`. Checked here so a mismatch names both
+/// numbers; decided again in the write's own statement.
+fn edge_version_holds(
+    spec: &EdgeSpec,
+    current: &edge::Model,
+    edge_key: &str,
+) -> Result<(), GraphStoreError> {
+    let live = current.deleted_at.is_none();
+    match spec.expected_version {
+        Some(0) if live => Err(GraphStoreError::VersionMismatch {
+            reason: format!(
+                "expected no live edge under key `{edge_key}`, but one is stored at version {}",
+                current.version
+            ),
+        }),
+        Some(expected) if expected != 0 && !live => Err(GraphStoreError::VersionMismatch {
+            reason: format!("expected version {expected} of edge `{edge_key}`, but it is deleted"),
+        }),
+        Some(expected) if expected != 0 && expected != current.version => {
+            Err(GraphStoreError::VersionMismatch {
+                reason: format!(
+                    "expected version {expected} of edge `{edge_key}`, stored version is {}",
+                    current.version
+                ),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The ownership an edge was read with, as the predicate its write must
@@ -3305,6 +3408,17 @@ async fn write_edges(
             )
         })?;
         if !seen.contains(edge_key.as_str()) && !stored.contains_key(&edge_key) {
+            // `Some(n)` names a stored edge at version `n`, and there is none.
+            if let Some(expected) = spec.expected_version
+                && expected != 0
+            {
+                return Err(GraphStoreError::VersionMismatch {
+                    reason: format!(
+                        "expected version {expected}, but no edge is stored under key \
+                         `{edge_key}`"
+                    ),
+                });
+            }
             seen.insert(edge_key.clone());
             let row = new_edge_row(
                 w,

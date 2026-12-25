@@ -19,6 +19,10 @@ pub mod reasons {
     pub const LIMIT_COMBINATION: &str = "LIMIT_COMBINATION";
     pub const LIMIT_EXCEEDED: &str = "LIMIT_EXCEEDED";
     pub const CAS_CONFLICT: &str = "CAS_CONFLICT";
+    /// An edge's `expected_version` that the stored edge does not have:
+    /// re-read it and retry with the version it has now. A node's mismatch
+    /// stays `CAS_CONFLICT`, which existing clients already match on.
+    pub const VERSION_MISMATCH: &str = "VERSION_MISMATCH";
     pub const SERIALIZATION: &str = "SERIALIZATION";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
     pub const IDEMPOTENCY_MISMATCH: &str = "IDEMPOTENCY_MISMATCH";
@@ -81,6 +85,10 @@ pub enum DomainError {
     /// equal-generation replacement with different content (`aborted`).
     #[error("conflict: {reason}")]
     CasConflict { reason: String },
+
+    /// A stale `expected_version` (`aborted`, `VERSION_MISMATCH`).
+    #[error("version mismatch: {reason}")]
+    VersionMismatch { reason: String },
 
     /// Serialization failure under concurrent ingest (`aborted`); retry
     /// unchanged.
@@ -205,6 +213,7 @@ impl From<graph_storage_sdk::plugin_api::GraphStoreError> for DomainError {
             E::Unsupported { what } => Self::Unsupported { what: what.into() },
             E::Validation { items } => Self::Validation { items },
             E::Conflict { reason } => Self::CasConflict { reason },
+            E::VersionMismatch { reason } => Self::VersionMismatch { reason },
             E::Serialization => Self::Serialization,
             E::StaleGeneration { recorded, offered } => Self::StaleGeneration { recorded, offered },
             E::IdempotencyMismatch => Self::IdempotencyMismatch,
