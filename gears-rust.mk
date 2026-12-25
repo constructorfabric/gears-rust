@@ -1260,17 +1260,27 @@ e2e-event-broker-build:
 		mv -f "$$staged" "$$broker"; \
 		trap - EXIT
 
+# $(1) is an extra cargo flag: empty runs the tests, --no-run only compiles them.
+define EB_CUTOVER_CARGO_TEST
+	env -u E2E_BINARY E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
+		cargo test $(1) --locked --target-dir "$$EB_E2E_TARGET_DIR" -p cf-gears-event-broker-server \
+		--no-default-features --features process-tests --test process_cutover \
+		the_default_broker_refuses_tenant_serving_with_a_reachable_directory -- --exact
+endef
+
 ## Check that the default Event Broker build refuses tenant serving without an authenticator
 .PHONY: test-event-broker-cutover
 test-event-broker-cutover: e2e-event-broker-build
-	env -u E2E_BINARY E2E_FLIGHT_CONTROL_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR" -p cf-gears-event-broker-server \
-		--no-default-features --features process-tests --test process_cutover \
-		the_default_broker_refuses_tenant_serving_with_a_reachable_directory -- --exact
+	$(call EB_CUTOVER_CARGO_TEST)
 
-## Run the current-source cutover matrix and the remote Cluster JOIN smoke test
-.PHONY: test-event-broker-cutover-current
-test-event-broker-cutover-current: py-env e2e-event-broker-build
+.PHONY: test-event-broker-cutover-build
+## Compile what test-event-broker-cutover runs
+test-event-broker-cutover-build: e2e-event-broker-build
+	$(call EB_CUTOVER_CARGO_TEST,--no-run)
+
+.PHONY: event-broker-cutover-variants-build
+## Build the feature variants that the current-source cutover tests start
+event-broker-cutover-variants-build: e2e-event-broker-build
 	$(EB_E2E_BUILD_DIR) cargo build --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --bin test-flight-control --no-default-features --features core
 	# Each variant build overwrites the shared eb-e2e/debug binary; stage each one
@@ -1305,25 +1315,39 @@ test-event-broker-cutover-current: py-env e2e-event-broker-build
 		cp -p "$$EB_E2E_TARGET_DIR/eb-e2e/debug/test-flight-control" "$$staged"; \
 		mv -f "$$staged" "$$bin"; \
 		trap - EXIT
+
+# $(1) is the same flag as in EB_CUTOVER_CARGO_TEST.
+define EB_CUTOVER_CURRENT_CARGO_TESTS
 	# The historical MIME comparator needs a gateway from outside this checkout.
 	env -u E2E_LEGACY_GATEWAY_BINARY $(EB_E2E_EXECUTABLES) $(EB_E2E_BUILD_DIR) \
 		E2E_REMOTE_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" -p cf-gears-event-broker-server \
+		cargo test $(1) --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" -p cf-gears-event-broker-server \
 		--features e2e-flight-control --test process_cutover -- --test-threads=1 --exact \
 		--skip ingress::the_gateway_and_worker_apply_the_route_specific_mime_and_credential_policy
 	TEST_FLIGHT_CONTROL_TEST_BINARY="$$EB_E2E_TARGET_DIR/eb-e2e/core-only/debug/test-flight-control" \
-		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		$(EB_E2E_BUILD_DIR) cargo test $(1) --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --no-default-features --features core --test core_process_tests
 	TEST_FLIGHT_CONTROL_TEST_BINARY="$$EB_E2E_TARGET_DIR/debug/test-flight-control" \
-		$(EB_E2E_BUILD_DIR) cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		$(EB_E2E_BUILD_DIR) cargo test $(1) --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --features event-broker --test policy_process_tests --bin test-flight-control
 	TEST_FLIGHT_CONTROL_TEST_BINARY=$(EB_E2E_REMOTE_CORE) $(EB_E2E_BUILD_DIR) \
-		cargo test --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
+		cargo test $(1) --locked --target-dir "$$EB_E2E_TARGET_DIR/eb-e2e" \
 		-p test-flight-control --features event-broker-remote-cluster --test policy_process_tests \
 		--bin test-flight-control
+endef
+
+## Run the current-source cutover matrix and the remote Cluster JOIN smoke test
+.PHONY: test-event-broker-cutover-current
+test-event-broker-cutover-current: py-env event-broker-cutover-variants-build
+	$(call EB_CUTOVER_CURRENT_CARGO_TESTS)
 	E2E_BINARY=$(EB_E2E_BROKER) E2E_FLIGHT_CONTROL_BINARY=$(EB_E2E_REMOTE_CORE) \
 		E2E_CLUSTER_MODE=remote EB_E2E_BACKEND=memory $(PYTHON) -m pytest \
 		testing/e2e/suites/event_broker/test_consumer_subscriptions.py::test_cold_join_fresh_group_returns_201 -vv
+
+.PHONY: test-event-broker-cutover-current-build
+## Compile what test-event-broker-cutover-current runs
+test-event-broker-cutover-current-build: event-broker-cutover-variants-build
+	$(call EB_CUTOVER_CURRENT_CARGO_TESTS,--no-run)
 
 .PHONY: event-broker-expense-reports-build
 ## Build the expense-reports example's four binaries
