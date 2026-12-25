@@ -183,7 +183,7 @@ The future gear **MUST** accept an approval request per gate carrying order cont
 
 - [ ] `p1` - **ID**: `cpt-cf-approval-service-upreq-decision-outcome`
 
-The future gear **MUST** deliver the outcome of a request (approved or rejected) with the decision reasons and its deciding authority, echoing the correlation ID, as an event.
+The future gear **MUST** deliver the outcome of a request (approved or rejected) and its deciding authority as an event, echoing the correlation ID, and **MUST** make the decision reasons readable by request ID.
 
 - **Rationale**: Workflow reflects the outcome into Orders Lifecycle, which records every verdict with its deciding authority.
 - **Source**: contract item (d); `cpt-cf-bss-orders-workflow-fr-owf-approval-decision`; Orders Lifecycle D-73
