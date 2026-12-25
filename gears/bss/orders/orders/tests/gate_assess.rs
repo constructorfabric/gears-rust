@@ -149,6 +149,7 @@ fn catalog_answer(cells: Vec<ResolvedCell>) -> CatalogAnswer {
             plan_id: PLAN,
             revision_id: REV,
             cells,
+            trial: None,
         })),
         skus: BTreeMap::from([(SKU, PortAnswer::Answered(sku()))]),
     }

@@ -29,7 +29,8 @@ use crate::{
 };
 use bss_pricing_sdk::{
     acceptance::{
-        AcceptanceReceipt, AcceptedPlanLabel, CommandMeta, CommercialReason as R, NewSaleQuery,
+        AcceptanceReceipt, AcceptedPlanLabel, AcceptedTrial, CommandMeta, CommercialReason as R,
+        NewSaleQuery,
     },
     digest::{request_digest, selected_bindings_digest, terms_digest},
     read::{AcceptedBinding, BindingSelection, ResolvedBindings},
@@ -443,11 +444,17 @@ async fn commit(
     if r.query.start_at >= hold_until {
         return Err(CanonicalError::from(R::ActivationOutsideAcceptedWindow).into());
     }
-    // The generation was rechecked above, plan row included, so this is the name at commit.
+    // The generation was rechecked above, the plan and its revisions included, so these are the
+    // trial and the name at commit.
+    let trial = AcceptedTrial::taken(
+        r.query.trial,
+        plan_revisions::stored_trial(&snapshot.revision)?,
+    )
+    .map_err(CanonicalError::from)?;
     let receipt = AcceptanceReceipt {
         acceptance_id: Uuid::now_v7(),
         request_digest: r.digest,
-        terms_digest: terms_digest(&r.query, bindings),
+        terms_digest: terms_digest(&r.query, bindings, trial),
         query: r.query.clone(),
         accepted_at: now,
         hold_until,
@@ -457,6 +464,7 @@ async fn commit(
             name: snapshot.generation.plan.name.clone(),
             revision_no: snapshot.revision.rev_no,
         }),
+        trial,
     };
     let row = acceptance_repo::from_receipt(&receipt, r.key.caller_id)?;
     let winner = acceptance_repo::insert_or_get(tx, &r.scope, row).await?;

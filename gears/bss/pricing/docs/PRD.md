@@ -140,11 +140,12 @@ Phase 2: dimension registry, books, entries, prices, windows, minimum fees, temp
 prices approval, reference reservations, export, settings and core events. Phase 3: plans, revisions and items;
 the owner defers promotions (D-409), migration requests and retirement (D-410), and the sold-as bundle and grants
 (D-411). Phase 4: resolve, durable price reads and golden
-consumer contracts; quote is not built (D-415).
+consumer contracts; quote is not built (D-415). Later: the free trial a plan revision offers (D-570). Pricing
+states its length and freezes it with the sale; running the trial belongs to Subscriptions.
 
 ### 4.2 Out of Scope
 
-**Dropped, spec §3 A–C item numbers:** 1 phases/trials; 2 overlays; 4 region market axis; 5 brand axis now;
+**Dropped, spec §3 A–C item numbers:** 1 phases (the free trial of the same item is in scope, D-570); 2 overlays; 4 region market axis; 5 brand axis now;
 6 cohort (eligibility stays as a price flag); 8 PlanTier; 9 net/gross market display; 10 plan minimum/cap
 (minimum moves to prices, cap is dropped); 11 derived meters/level aggregation (derived meters: see E1b
 under `fr-entry-key`); 13 bundle-of-plans;
@@ -153,8 +154,7 @@ Allowance compiled to zero-price bands, prepaid grants, FixtureGate and per-row 
 
 **Later, by separate decision:** 3 customer-group-to-book mapping; 5 brand as a book attribute;
 12 reserved capacity, prepaid credit, carry-over and trailing-tier qualification; 22 contract-locked protection.
-Rating/Subscriptions adapters and migration execution, Studio API wiring, GET /pricing/v1/quote (D-415) and
-trial_days are outside this programme.
+Rating/Subscriptions adapters and migration execution, Studio API wiring, GET /pricing/v1/quote (D-415) are outside this programme.
 The fixtures crate deletion and deployment reset occur in phase 4, not in this document phase.
 
 ## 5. Functional Requirements
@@ -387,7 +387,7 @@ Persist PricesPublished and ApprovalUnitDecided with state and audit in the tool
 
 **Phase:** 3. **Source:** spec §2.2, §5–§7, §12–§13; phase 2 plan for delivery details.
 
-A plan has immutable published revisions; each revision binds one book and contains items, availability, minimal Grants and optional sold-as bundle SKU; an item is a SKU and its entry in the plan's book, with no treatment, included quantity or minimum quantity (D-467). Enforce an entry for every item (ITEM_ENTRY_MISSING), one recurring frequency (FREQUENCY_MIXED), no duplicate usage meter (METER_DUPLICATE), a unit on the SKU of every recurring or one-time item priced per_unit (ITEM_SKU_UNIT_MISSING, D-565), no bundle item, no deprecated SKU newly added, while one carried over from the same plan's published revision stays, and one that revision carries may be added again (ITEM_SKU_DEPRECATED, D-408, D-465), and entries only from its book (ITEM_BOOK_FOREIGN). Sale-date coverage is per dimension value with an open tail or default (ITEM_UNCOVERED); book validity is PLAN_BOOK_VALIDITY. Checks compute blocked_by pending price units, and each check row names the items that turn it red and the pending prices behind blocked_by (D-466). A new plan's code, on create and on clone, is 1 to 32 characters of A-Z, 0-9, - and _, starting with a letter or a digit, judged as sent with no trim or case folding (PLAN_CODE_INVALID); a code stored before the rule keeps reading and is never judged again (D-468). Clone produces a draft; retirement requires migration. An approved revision whose sale date is after the day of its approval is scheduled: it takes effect on that date, and until then the plan keeps selling its published revision (D-446, D-449, D-450). Grants and the sold-as bundle SKU are deferred (D-411), and so is retirement (D-410).
+A plan has immutable published revisions; each revision binds one book and contains items, availability, minimal Grants and optional sold-as bundle SKU; an item is a SKU and its entry in the plan's book, with no treatment, included quantity or minimum quantity (D-467). Enforce an entry for every item (ITEM_ENTRY_MISSING), one recurring frequency (FREQUENCY_MIXED), no duplicate usage meter (METER_DUPLICATE), a unit on the SKU of every recurring or one-time item priced per_unit (ITEM_SKU_UNIT_MISSING, D-565), no one-time item while the revision offers a free trial (TRIAL_ONE_TIME_ITEM, D-570), no bundle item, no deprecated SKU newly added, while one carried over from the same plan's published revision stays, and one that revision carries may be added again (ITEM_SKU_DEPRECATED, D-408, D-465), and entries only from its book (ITEM_BOOK_FOREIGN). Sale-date coverage is per dimension value with an open tail or default (ITEM_UNCOVERED); book validity is PLAN_BOOK_VALIDITY. Checks compute blocked_by pending price units, and each check row names the items that turn it red and the pending prices behind blocked_by (D-466). A new plan's code, on create and on clone, is 1 to 32 characters of A-Z, 0-9, - and _, starting with a letter or a digit, judged as sent with no trim or case folding (PLAN_CODE_INVALID); a code stored before the rule keeps reading and is never judged again (D-468). Clone produces a draft; retirement requires migration. An approved revision whose sale date is after the day of its approval is scheduled: it takes effect on that date, and until then the plan keeps selling its published revision (D-446, D-449, D-450). A revision may offer a free trial: its author sets only the length, 1 to 365 days or 1 to 72 hours (TRIAL_UNIT_INVALID, TRIAL_COUNT_INVALID); it is approved, copied and cloned with the revision, and its meaning is one rule (D-570). Grants and the sold-as bundle SKU are deferred (D-411), and so is retirement (D-410).
 
 #### `fr-promotions`
 
@@ -523,6 +523,7 @@ D-504 defines the pure new-sale profile, narrower than the readable catalog:
 | Usage CalendarHour | Same usage models; UTC, SUM, subscription_line or resource scope; a non-negative minimum fee is supported (D-525) | UnsupportedTerms for a window or zone outside this set |
 | Price book window | The revision's book sells on the acceptance day and on the start day (D-524) | NotSellable |
 | FX / cross-currency sale | Currency must equal the selected price currency | CURRENCY_MISMATCH |
+| Free trial | Taken by the buyer, from a revision that offers one, which has no one-time item; frozen with the acceptance (D-570) | TrialNotOffered |
 | Promotions, phases, allowances, quarter | Not part of new-sale terms; historical catalog reads remain intact | UnsupportedTerms |
 
 Invoice terms must be schema version 1, month/year and UTC, with explicit order or positive,
@@ -641,7 +642,7 @@ earlier pins retain the original GL. Pricing creates no refreeze prices or appro
 | AC #12 | `cpt-cf-bss-pricing-fr-book-export` | Given an authorized reader, when a book is exported then its scoped entries and prices appear; another tenant cannot obtain its data and export creates no writes. |
 | AC #13 | `cpt-cf-bss-pricing-fr-settings` | Given arrears as the tenant default and advance on the SKU, when binding resolves timing then advance wins. The tenant default is the `default_timing` setting in the Settings Service, which refuses a stale or unauthorized change itself; pricing has no door that writes it (D-558). |
 | AC #14 | `cpt-cf-bss-pricing-fr-events` | Given an approved price unit, when commit succeeds then domain and terminal events are durable; an outbox failure rolls back state and no rejected or withdrawn unit emits PricesPublished. |
-| AC #15 | `cpt-cf-bss-pricing-fr-plans` | Given a revision awaiting a price unit, when checks run then ITEM_UNCOVERED names the blocking unit and submit is refused; once prices are approved checks pass, while mixed recurring frequencies and foreign-book entries still fail. |
+| AC #15 | `cpt-cf-bss-pricing-fr-plans` | Given a revision awaiting a price unit, when checks run then ITEM_UNCOVERED names the blocking unit and submit is refused; once prices are approved checks pass, while mixed recurring frequencies, foreign-book entries and a one-time item beside a free trial still fail (D-570). |
 | AC #16 | `cpt-cf-bss-pricing-fr-promotions` | Deferred by the owner (D-409). Given an approved promotion, when a period starts on its end date then it receives no discount; overlapping promotions are refused, and an approved edit creates a new version without changing a prior pin. |
 | AC #17 | `cpt-cf-bss-pricing-fr-migrations` | Deferred by the owner (D-410). Given subscriptions pinned to revision 3, when revision 5 publishes then the pins remain; approving an eligible migration emits a request, an unpublished target is refused, and Pricing does not claim the move completed. |
 | AC #18 | `cpt-cf-bss-pricing-fr-resolve` | Given pinned 10, an all price at 12 and a new price at 15, when renewal resolves then it binds 12 while signup binds 15; a date with no coverage is explicit uncovered, never refused, and no resolve response contains quantity-derived totals. |

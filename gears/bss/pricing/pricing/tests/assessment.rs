@@ -34,6 +34,7 @@ fn line(key: &str, q: &NewSaleQuery) -> AssessmentLineQuery {
         start_at: Some(q.start_at),
         term: Some(q.term.clone()),
         billing_terms: Some(q.billing_terms.clone()),
+        trial: q.trial,
     }
 }
 
@@ -318,6 +319,8 @@ async fn every_refusal_check_gives_for_an_assessed_fact_is_the_assessment_failur
             P::MarketConsistency,
             R::MarketMismatch,
         ),
+        // The fixture's revision offers no trial.
+        (|q| q.trial = true, P::TrialOffered, R::TrialNotOffered),
     ];
     let f = AcceptanceFixture::new().await;
     for (mutate, predicate, expected) in cases {
@@ -342,6 +345,148 @@ async fn every_refusal_check_gives_for_an_assessed_fact_is_the_assessment_failur
         assert_eq!(verdict(&a, "q", P::RevisionAvailable), V::Passed);
     }
     assert_eq!(f.counts().await, (0, 0, 0));
+}
+
+/// D-570: a line that takes the revision's trial is judged on it, as `check` judges it at commit. A
+/// line that takes none has no result about a trial, whether or not the revision offers one.
+#[tokio::test]
+async fn a_trial_is_judged_as_check_judges_it_and_only_for_a_line_that_takes_one() {
+    let f = AcceptanceFixture::new().await;
+    let mut taking = f.query.clone();
+    taking.line_id = Uuid::new_v4();
+    taking.trial = true;
+    let mut unknown = taking.clone();
+    unknown.plan_revision_id = Uuid::new_v4();
+    let basket = || {
+        vec![
+            line("plain", &f.query),
+            line("taking", &taking),
+            line("unknown", &unknown),
+        ]
+    };
+    // Another command key for each sale, since a key names one request.
+    let sell = |q: &NewSaleQuery| {
+        let (f, q) = (&f, q.clone());
+        let meta = bss_pricing_sdk::acceptance::CommandMeta {
+            idempotency_key: Uuid::new_v4().to_string(),
+        };
+        async move { f.sellability.check(&f.ctx, q, meta).await }
+    };
+
+    let none = assess(&f, basket()).await.unwrap();
+    assert_eq!(verdicts(&none, "plain", P::TrialOffered), []);
+    assert_eq!(
+        verdict(&none, "taking", P::TrialOffered),
+        V::Failed(R::TrialNotOffered)
+    );
+    assert_eq!(
+        commercial_reason(&sell(&taking).await.unwrap_err()).as_deref(),
+        Some(R::TrialNotOffered.as_str())
+    );
+    // The refused trial hides none of the line's other facts, and no revision means no verdict.
+    for predicate in [
+        P::RevisionAvailable,
+        P::MarketConsistency,
+        P::DimensionMarket,
+        P::EligibilityRules,
+    ] {
+        assert_eq!(
+            verdict(&none, "taking", predicate),
+            V::Passed,
+            "{predicate:?}"
+        );
+    }
+    assert_eq!(
+        verdict(&none, "unknown", P::TrialOffered),
+        V::Unevaluable(U::PrerequisiteNotMet)
+    );
+
+    f.execute("UPDATE pricing_plan_revision SET trial_unit = 'day', trial_count = 14")
+        .await;
+    // The trial is Pricing's own fact, so a Products outage does not hide it.
+    f.catalog.down.store(true, Ordering::SeqCst);
+    let outage = assess(&f, basket()).await.unwrap();
+    assert_eq!(verdict(&outage, "taking", P::TrialOffered), V::Passed);
+    f.catalog.down.store(false, Ordering::SeqCst);
+    let offered = assess(&f, basket()).await.unwrap();
+    assert_eq!(verdicts(&offered, "plain", P::TrialOffered), []);
+    assert_eq!(verdict(&offered, "taking", P::TrialOffered), V::Passed);
+    // The trial is in no bindings digest: both lines would be sold on the same one.
+    assert_eq!(
+        digests(&offered),
+        ["plain", "taking"].map(|key| (key.to_owned(), f.query.resolved_bindings_digest))
+    );
+    assert!(sell(&taking).await.unwrap().trial.is_some());
+    assert_eq!(sell(&f.query).await.unwrap().trial, None);
+}
+
+/// D-570 on a package price (D-504): the assessment and the sale judge the trial alike, and the
+/// trial leaves the accepted price as it is.
+#[tokio::test]
+async fn a_trial_on_a_package_price_is_judged_and_sold_alike() {
+    use bss_pricing_sdk::read::PriceModel;
+    let f = AcceptanceFixture::new().await;
+    f.execute("UPDATE pricing_price_book_entry SET model='package'")
+        .await;
+    f.execute(r#"UPDATE pricing_price SET price_json='{"package_size":"10","package_price":"5"}'"#)
+        .await;
+    let mut plain = f.query.clone();
+    plain.resolved_bindings_digest =
+        selected_bindings_digest(&f.resolved().await, &plain.selections).unwrap();
+    let mut taking = plain.clone();
+    taking.line_id = Uuid::new_v4();
+    taking.trial = true;
+    let sell = |q: &NewSaleQuery| {
+        let (f, q) = (&f, q.clone());
+        let meta = bss_pricing_sdk::acceptance::CommandMeta {
+            idempotency_key: Uuid::new_v4().to_string(),
+        };
+        async move { f.sellability.check(&f.ctx, q, meta).await }
+    };
+    for offered in [false, true] {
+        if offered {
+            f.execute("UPDATE pricing_plan_revision SET trial_unit = 'hour', trial_count = 72")
+                .await;
+        }
+        let a = assess(&f, vec![line("plain", &plain), line("taking", &taking)])
+            .await
+            .unwrap();
+        for key in ["plain", "taking"] {
+            for predicate in [
+                P::RevisionAvailable,
+                P::MarketConsistency,
+                P::DimensionMarket,
+                P::EligibilityRules,
+            ] {
+                assert_eq!(
+                    verdict(&a, key, predicate),
+                    V::Passed,
+                    "{key} {predicate:?}"
+                );
+            }
+        }
+        assert_eq!(verdicts(&a, "plain", P::TrialOffered), []);
+        let sold = sell(&taking).await;
+        if offered {
+            assert_eq!(verdict(&a, "taking", P::TrialOffered), V::Passed);
+            let taken = sold.unwrap();
+            assert_eq!(taken.trial.map(|t| t.count), Some(72));
+            assert!(matches!(
+                taken.bindings[0].price.model,
+                PriceModel::Package { package_price, .. } if !package_price.is_zero()
+            ));
+            assert_eq!(taken.bindings, sell(&plain).await.unwrap().bindings);
+        } else {
+            assert_eq!(
+                verdict(&a, "taking", P::TrialOffered),
+                V::Failed(R::TrialNotOffered)
+            );
+            assert_eq!(
+                commercial_reason(&sold.unwrap_err()).as_deref(),
+                Some(R::TrialNotOffered.as_str())
+            );
+        }
+    }
 }
 
 #[tokio::test]

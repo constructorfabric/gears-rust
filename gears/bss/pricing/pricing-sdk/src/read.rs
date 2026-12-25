@@ -218,6 +218,28 @@ pub struct ResolvedCell {
     pub binding: Option<AcceptedBinding>, // None means uncovered, never free.
 }
 
+/// The unit a trial's length is counted in (D-570).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrialUnit {
+    /// Days.
+    Day,
+    /// Hours.
+    Hour,
+}
+
+/// The free trial a plan revision offers (D-570): its length, and nothing else.
+///
+/// Pricing states the unit and the count. The consumer that runs the subscription places the
+/// trial on the clock. A sale has the trial only when its buyer takes it
+/// ([`crate::acceptance::NewSaleQuery::trial`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrialOffer {
+    /// The unit of `count`.
+    pub unit: TrialUnit,
+    /// The length: 1 to 365 days, or 1 to 72 hours.
+    pub count: u32,
+}
+
 /// `ResolvedBindings` value in the versioned pricing read contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedBindings {
@@ -229,6 +251,10 @@ pub struct ResolvedBindings {
 
     /// Cells.
     pub cells: Vec<ResolvedCell>,
+
+    /// The free trial the revision offers; `None` when it offers none (D-570). It is outside
+    /// [`crate::digest::selected_bindings_digest`]: a published revision's trial never changes.
+    pub trial: Option<TrialOffer>,
 }
 
 /// `RevisionRef` value in the versioned pricing read contract.
@@ -287,6 +313,8 @@ pub struct PublishedPlan {
     /// The ISO 4217 code of the book that revision prices on (D-542): every price it sells is in
     /// this currency. Not the book of a draft, pending or scheduled revision still to come.
     pub currency: String,
+    /// The free trial that revision offers; `None` when it offers none (D-570).
+    pub trial: Option<TrialOffer>,
 }
 
 /// `PublishedPlanPage` value in the versioned pricing read contract.

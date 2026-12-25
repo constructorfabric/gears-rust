@@ -11,10 +11,10 @@ use uuid::Uuid;
 /// One basket line to assess. `line_key` only correlates results; it is no order identity, but
 /// it must be unique within the basket.
 ///
-/// An assessment judges the line's revision, selections, market and dates. It does not judge
-/// `quantity`, `term` or `billing_terms`: they are carried so a caller can state the whole line,
-/// and only acceptance (`SellabilityV1::check`) judges them. A line with a zero quantity can pass
-/// every predicate (D-568).
+/// An assessment judges the line's revision, selections, market and dates, and the trial of a line
+/// that takes one (D-570). It does not judge `quantity`, `term` or `billing_terms`: they are carried
+/// so a caller can state the whole line, and only acceptance (`SellabilityV1::check`) judges them.
+/// A line with a zero quantity can pass every predicate (D-568).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssessmentLineQuery {
     /// Caller-chosen correlation key, echoed on every result of this line. Unique within the
@@ -39,6 +39,10 @@ pub struct AssessmentLineQuery {
     pub term: Option<Term>,
     /// Requested invoice terms, when the caller already knows them. Not judged by an assessment.
     pub billing_terms: Option<BillingTerms>,
+    /// The buyer takes the free trial the revision offers, as `NewSaleQuery::trial` (D-570).
+    /// `true` is judged by [`AssessmentPredicate::TrialOffered`]. `false` has no such result,
+    /// whether or not the revision offers a trial.
+    pub trial: bool,
 }
 
 /// The most lines one [`PricingAssessmentV1::assess`] call may name; a longer basket is refused
@@ -93,6 +97,10 @@ pub enum AssessmentPredicate {
     /// given) and its currency is the revision book's currency. Whether a region is one the
     /// revision sells in is judged per slot, by [`Self::DimensionMarket`].
     MarketConsistency,
+    /// The revision offers the free trial the line takes; else `TrialNotOffered`, as
+    /// `SellabilityV1::check` refuses the sale (D-570). Answered only for a line that takes a
+    /// trial ([`AssessmentLineQuery::trial`]).
+    TrialOffered,
 }
 
 impl AssessmentPredicate {
@@ -104,6 +112,7 @@ impl AssessmentPredicate {
             Self::EligibilityRules => "eligibility-rules",
             Self::DimensionMarket => "dimension-market",
             Self::MarketConsistency => "market-consistency",
+            Self::TrialOffered => "trial-offered",
         }
     }
 
@@ -115,6 +124,7 @@ impl AssessmentPredicate {
             "eligibility-rules" => Self::EligibilityRules,
             "dimension-market" => Self::DimensionMarket,
             "market-consistency" => Self::MarketConsistency,
+            "trial-offered" => Self::TrialOffered,
             _ => return None,
         })
     }
@@ -351,6 +361,7 @@ mod tests {
             (P::EligibilityRules, "eligibility-rules"),
             (P::DimensionMarket, "dimension-market"),
             (P::MarketConsistency, "market-consistency"),
+            (P::TrialOffered, "trial-offered"),
         ];
         for (predicate, token) in all {
             assert_eq!(predicate.as_str(), token);

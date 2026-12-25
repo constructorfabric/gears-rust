@@ -41,7 +41,7 @@ fn the_chain_names_the_plan_summary_migration() {
     );
     assert_eq!(
         names.last().map(String::as_str),
-        Some("m20261127_000024_drop_pricing_settings")
+        Some("m20261219_000025_plan_trial")
     );
 }
 
