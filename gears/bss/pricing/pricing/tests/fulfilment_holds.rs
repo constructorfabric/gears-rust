@@ -1297,17 +1297,17 @@ fn decision(
         Some(authz_resolver_sdk::models::TenantMode::RootOnly),
     )
 }
-/// [`decision`] in full: the owner tenant and the receipt the request named, so a receipt
-/// decision that named no receipt, a scope over every receipt of the seller, would not pass.
+/// Include the owner and resource id so a collection grant cannot silently
+/// replace a decision on an individual receipt or plan revision.
 fn asked(
     resource: &str,
     action: &str,
     context_tenant: Option<Uuid>,
     owner: Uuid,
-    id: Uuid,
+    id: impl Into<Option<Uuid>>,
 ) -> service_grant_support::Asked {
     let (rt, action, context, mode) = decision(resource, action, context_tenant);
-    (rt, action, context, mode, Some(owner), Some(id))
+    (rt, action, context, mode, Some(owner), id.into())
 }
 
 /// Who Products saw on each SKU read since `from`: subject id, subject type and tenant.
@@ -1654,4 +1654,404 @@ async fn a_pre_label_row_replays_and_reads_without_a_label() {
         .await
         .unwrap();
     assert_eq!(read, unlabelled);
+}
+
+/// Allow acceptance and receipt replay without granting any direct price reads.
+fn commercial_grant(tenant: Uuid) -> std::sync::Arc<service_grant_support::ServiceGrant> {
+    service_grant_support::ServiceGrant::only(
+        tenant,
+        &[
+            "acceptance:service_create",
+            "plan:service_read",
+            "acceptance:service_read",
+        ],
+    )
+}
+
+/// D-572: the acceptance providers on a policy of `grant`, with a fresh meter provider in the hub
+/// that records the catalog tenant each meter read is asked for.
+fn on_create_grant(
+    f: &AcceptanceFixture,
+    grant: std::sync::Arc<service_grant_support::ServiceGrant>,
+) -> (
+    bss_pricing::api::sellability::SellabilityProvider,
+    bss_pricing::api::pricing_acceptance::PricingAcceptanceProvider,
+    std::sync::Arc<plan_support::entry_support::policy_support::MeterProvider>,
+) {
+    let meter =
+        std::sync::Arc::new(plan_support::entry_support::policy_support::MeterProvider::default());
+    f.fixture
+        .state
+        .hub
+        .register::<dyn bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1>(meter.clone());
+    let (sell, receipts) = on_grant(f, grant);
+    (sell, receipts, meter)
+}
+
+/// The receipt identifies the seller. Check the durable command and audit
+/// independently of the receipt payload to verify who acted for that seller.
+async fn assert_sale_attribution(
+    f: &AcceptanceFixture,
+    acceptance_id: Uuid,
+    principal: &toolkit_security::SecurityContext,
+) {
+    use sea_orm::{ConnectionTrait, Database, Statement};
+    let db = Database::connect(&f.fixture.dsn).await.unwrap();
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            db.get_database_backend(),
+            "SELECT c.tenant_id, c.caller_tenant_id, c.caller_id, a.actor_ref
+         FROM pricing_commercial_command c
+         JOIN pricing_audit a ON a.subject_id = c.receipt_id AND a.tenant_id = c.tenant_id
+         WHERE c.operation = 'check' AND c.receipt_id = ?
+           AND a.subject_kind = 'acceptance' AND a.action = 'accept'",
+            [acceptance_id.into()],
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let seller = f.ctx.subject_tenant_id();
+    assert_eq!(row.try_get::<Uuid>("", "tenant_id").unwrap(), seller);
+    assert_eq!(
+        row.try_get::<Uuid>("", "caller_tenant_id").unwrap(),
+        principal.subject_tenant_id()
+    );
+    assert_eq!(
+        row.try_get::<Uuid>("", "caller_id").unwrap(),
+        principal.subject_id()
+    );
+    assert_eq!(
+        row.try_get::<Uuid>("", "actor_ref").unwrap(),
+        principal.subject_id()
+    );
+}
+
+/// D-572: a service principal homed in another tenant (the platform root) accepts a sale in the
+/// seller's catalog on one `acceptance × service_create` decision in the seller's tenant, its
+/// plan read on `plan × service_read` there (D-571). It needs no price read: the bound prices are
+/// read in the catalog tenant. Products admits its SKU reads on `sku × service_read` at the seller
+/// (P-D-283), and the meter is read in the seller's catalog (P-D-285). The same key replays the
+/// same receipt, and the principal reads it back on its service read (D-555).
+#[tokio::test]
+async fn a_service_principal_of_another_tenant_accepts_in_the_catalog_tenant() {
+    let f = fixture().await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = commercial_grant(seller);
+    let (sell, receipts, meter) = on_create_grant(&f, grant.clone());
+    let principal = service_principal(Uuid::new_v4());
+    f.catalog
+        .service_readers([(principal.subject_id(), seller)]);
+    let from = f.catalog.sku_readers.lock().unwrap().len();
+
+    let a = sell
+        .check(&principal, f.query.clone(), f.meta.clone())
+        .await
+        .unwrap();
+    assert_eq!(a.query.tenant_axes.seller_tenant_id, seller);
+    assert_sale_attribution(&f, a.acceptance_id, &principal).await;
+    assert_eq!(
+        grant.asked(),
+        vec![
+            asked("acceptance", "service_create", Some(seller), seller, None),
+            asked(
+                "plan",
+                "service_read",
+                Some(seller),
+                seller,
+                f.query.plan_revision_id
+            ),
+        ],
+        "the command and its plan read are decided in the seller's tenant, and no price read"
+    );
+    let seen = sku_readers_since(&f, from);
+    assert!(!seen.is_empty(), "the check reads the live SKUs");
+    assert!(
+        seen.iter().all(|c| *c == as_caller(&principal, seller)),
+        "Products saw the caller in the catalog tenant: {seen:?}"
+    );
+    let tenants = meter.tenants.lock().unwrap().clone();
+    assert!(!tenants.is_empty(), "the usage line's meter is read");
+    assert!(tenants.iter().all(|t| *t == seller), "{tenants:?}");
+
+    let again = sell
+        .check(&principal, f.query.clone(), f.meta.clone())
+        .await
+        .unwrap();
+    assert_eq!(again, a, "the same key replays the same receipt");
+    assert_eq!(
+        receipts
+            .acceptance(&principal, receipt_query(&a))
+            .await
+            .unwrap(),
+        a
+    );
+}
+
+/// A grant at the service home tenant does not authorize a SKU read at the seller.
+/// Products must refuse the sale before Pricing persists any acceptance state.
+#[tokio::test]
+async fn acceptance_requires_the_products_service_grant_at_the_seller() {
+    let f = fixture().await;
+    let seller = f.ctx.subject_tenant_id();
+    let principal = service_principal(Uuid::new_v4());
+    let grant = service_grant_support::ServiceGrant::only(
+        seller,
+        &["acceptance:service_create", "plan:service_read"],
+    );
+    let (sell, _, _) = on_create_grant(&f, grant);
+    f.catalog
+        .service_readers([(principal.subject_id(), principal.subject_tenant_id())]);
+    let before = f.counts().await;
+    let refused = sell
+        .check(&principal, f.query.clone(), f.meta.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403, "{refused:?}");
+    assert_eq!(
+        bss_pricing::infra::commercial_terms::errors::commercial_reason(&refused).as_deref(),
+        Some("SKU_SERVICE_READ_DENIED"),
+    );
+    assert_eq!(f.counts().await, before, "acceptances, commands and audits");
+}
+
+/// A read grant cannot admit a sale, and a create grant alone cannot authorize its plan.
+#[tokio::test]
+async fn acceptance_requires_both_commercial_grants() {
+    let f = fixture().await;
+    let seller = f.ctx.subject_tenant_id();
+    let principal = service_principal(Uuid::new_v4());
+    let create = decision("acceptance", "service_create", Some(seller));
+    let plan = decision("plan", "service_read", Some(seller));
+    for (permission, expected) in [
+        ("plan:service_read", vec![create.clone()]),
+        ("acceptance:service_create", vec![create, plan]),
+    ] {
+        let grant = service_grant_support::ServiceGrant::only(seller, &[permission]);
+        let (sell, _, _) = on_create_grant(&f, grant.clone());
+        let refused = sell
+            .check(&principal, f.query.clone(), f.meta.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(refused.status_code(), 403);
+        assert_eq!(grant.seen(), expected);
+    }
+}
+
+/// D-572, as D-555 found: a role assigned at the platform root answering `In([root])` does
+/// not hold the seller's tenant, so the command is refused with 403 before anything is read.
+#[tokio::test]
+async fn a_service_create_scope_without_the_catalog_tenant_is_refused() {
+    let f = fixture().await;
+    let root = Uuid::new_v4();
+    let grant = commercial_grant(root);
+    let (sell, _, _) = on_create_grant(&f, grant.clone());
+    let principal = service_principal(root);
+    let refused = sell
+        .check(&principal, f.query.clone(), f.meta.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403);
+    assert_eq!(
+        grant.seen(),
+        vec![decision(
+            "acceptance",
+            "service_create",
+            Some(f.ctx.subject_tenant_id())
+        )]
+    );
+}
+
+/// D-572 changes only who takes the service path: a service subject of the seller's own tenant,
+/// and a user of another tenant, keep `acceptance:create` with no context tenant (D-523).
+#[tokio::test]
+async fn other_callers_keep_the_create_question() {
+    let f = fixture().await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = commercial_grant(seller);
+    let (sell, _, _) = on_create_grant(&f, grant.clone());
+    for caller in [service_principal(seller), plan_support::stranger()] {
+        // The mock policy's answer is beside the point; the first question asked is pinned.
+        drop(sell.check(&caller, f.query.clone(), f.meta.clone()).await);
+        let seen = grant.seen();
+        assert_eq!(
+            seen.first(),
+            Some(&decision("acceptance", "create", None)),
+            "{:?}",
+            caller.subject_type()
+        );
+        grant.clear();
+    }
+}
+
+/// D-571 (assessment and hold policy): the non-binding providers on a policy of `grant`.
+fn assessment_on_grant(
+    f: &AcceptanceFixture,
+    grant: std::sync::Arc<service_grant_support::ServiceGrant>,
+) -> bss_pricing::api::pricing_assessment::PricingAssessmentProvider {
+    bss_pricing::api::pricing_assessment::PricingAssessmentProvider::new(std::sync::Arc::new(
+        bss_pricing::infra::commercial_terms::CommercialTermsService::new(
+            f.fixture.state.clone(),
+            std::sync::Arc::new(authz_resolver_sdk::PolicyEnforcer::new(grant)),
+            f.clock.clone(),
+            bss_pricing::config::SellerHoldPolicy::default(),
+        ),
+    ))
+}
+
+/// The fixture's sale as a one-line basket of the seller's catalog.
+fn basket(f: &AcceptanceFixture) -> bss_pricing_sdk::assessment::BasketAssessmentQuery {
+    let q = &f.query;
+    bss_pricing_sdk::assessment::BasketAssessmentQuery {
+        tenant_axes: q.tenant_axes.clone(),
+        assessment_id: Uuid::now_v7(),
+        lines: vec![bss_pricing_sdk::assessment::AssessmentLineQuery {
+            line_key: "a".into(),
+            plan_id: q.plan_id,
+            plan_revision_id: q.plan_revision_id,
+            selections: q.selections.clone(),
+            quantity: q.quantity,
+            market: q.market.clone(),
+            start_at: Some(q.start_at),
+            term: Some(q.term.clone()),
+            billing_terms: Some(q.billing_terms.clone()),
+        }],
+    }
+}
+
+/// D-571 (assessment and hold policy): a service principal homed in another tenant (the platform
+/// root) assesses a basket of the seller's catalog on one `plan × service_read` decision in the
+/// seller's tenant, with no price read: the bound prices are those that read selected, as at
+/// acceptance (D-572). It reads the hold policy a sale of that seller follows on the same
+/// question, naming no resource. Products sees the caller in the seller's tenant.
+#[tokio::test]
+async fn a_service_principal_of_another_tenant_assesses_and_reads_the_hold_policy_in_the_catalog_tenant()
+ {
+    use bss_pricing_sdk::assessment::{AssessmentVerdict, HoldPolicyQuery, PricingAssessmentV1};
+    let f = fixture().await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = service_grant_support::ServiceGrant::new(seller);
+    let provider = assessment_on_grant(&f, grant.clone());
+    let principal = service_principal(Uuid::new_v4());
+    f.catalog
+        .service_readers([(principal.subject_id(), seller)]);
+    let from = f.catalog.sku_readers.lock().unwrap().len();
+
+    let answer = provider.assess(&principal, basket(&f)).await.unwrap();
+    assert!(
+        answer
+            .results
+            .iter()
+            .all(|r| r.verdict == AssessmentVerdict::Passed),
+        "{answer:?}"
+    );
+    assert_eq!(answer.resolved_lines.len(), 1);
+    assert_eq!(
+        answer.resolved_lines[0].digest,
+        f.query.resolved_bindings_digest
+    );
+    assert_eq!(
+        grant.asked(),
+        vec![asked(
+            "plan",
+            "service_read",
+            Some(seller),
+            seller,
+            f.query.plan_revision_id
+        )],
+        "the plan read is decided in the seller's tenant, and no price read"
+    );
+    let seen = sku_readers_since(&f, from);
+    assert!(!seen.is_empty(), "the assessment reads the live SKUs");
+    assert!(
+        seen.iter().all(|c| *c == as_caller(&principal, seller)),
+        "Products saw the caller in the catalog tenant: {seen:?}"
+    );
+
+    let policy = provider
+        .hold_policy(&principal, HoldPolicyQuery::in_catalog(seller))
+        .await
+        .unwrap();
+    assert_eq!(
+        policy.version,
+        bss_pricing::config::SellerHoldPolicy::default()
+            .version
+            .get()
+    );
+    assert_eq!(
+        grant.asked(),
+        vec![
+            asked(
+                "plan",
+                "service_read",
+                Some(seller),
+                seller,
+                f.query.plan_revision_id
+            ),
+            asked("plan", "service_read", Some(seller), seller, None),
+        ]
+    );
+}
+
+/// D-571 (assessment and hold policy), as D-555 found: a role assigned at the platform root
+/// answers `In([root])`, which does not hold the seller's tenant, so both reads are refused with
+/// 403.
+#[tokio::test]
+async fn an_assessment_service_scope_without_the_catalog_tenant_is_refused() {
+    use bss_pricing_sdk::assessment::{HoldPolicyQuery, PricingAssessmentV1};
+    let f = fixture().await;
+    let seller = f.ctx.subject_tenant_id();
+    let root = Uuid::new_v4();
+    let grant = service_grant_support::ServiceGrant::new(root);
+    let provider = assessment_on_grant(&f, grant.clone());
+    let principal = service_principal(root);
+
+    let refused = provider.assess(&principal, basket(&f)).await.unwrap_err();
+    assert_eq!(refused.status_code(), 403);
+    let refused = provider
+        .hold_policy(&principal, HoldPolicyQuery::in_catalog(seller))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403);
+    assert_eq!(
+        grant.seen(),
+        vec![
+            decision("plan", "service_read", Some(seller)),
+            decision("plan", "service_read", Some(seller)),
+        ]
+    );
+}
+
+/// D-571 (assessment and hold policy): only a platform service subject of another tenant takes
+/// the service path. A service subject of the seller's own tenant and a user of another tenant
+/// keep `plan:read` on both reads, so neither skips the price read of an assessment.
+#[tokio::test]
+async fn other_callers_keep_the_plan_read_question_on_the_assessment_and_the_hold_policy() {
+    use bss_pricing_sdk::assessment::{HoldPolicyQuery, PricingAssessmentV1};
+    let f = fixture().await;
+    let seller = f.ctx.subject_tenant_id();
+    let grant = service_grant_support::ServiceGrant::new(seller);
+    let provider = assessment_on_grant(&f, grant.clone());
+    for caller in [service_principal(seller), plan_support::stranger()] {
+        // The mock policy's answer is beside the point; the first question asked is pinned.
+        drop(provider.assess(&caller, basket(&f)).await);
+        assert_eq!(
+            grant.seen().first(),
+            Some(&decision("plan", "read", None)),
+            "assess: {:?}",
+            caller.subject_type()
+        );
+        grant.clear();
+        drop(
+            provider
+                .hold_policy(&caller, HoldPolicyQuery::in_catalog(seller))
+                .await,
+        );
+        assert_eq!(
+            grant.seen().first(),
+            Some(&decision("plan", "read", None)),
+            "hold policy: {:?}",
+            caller.subject_type()
+        );
+        grant.clear();
+    }
 }

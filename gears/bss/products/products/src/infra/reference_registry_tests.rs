@@ -521,6 +521,8 @@ impl AuthZResolverApi for ServiceRead {
 /// is `In([holds])`, or the seller's own when `holds` is `None`.
 struct Seller {
     registry: Arc<LocalReferenceRegistry>,
+    /// The in-process `ProductsClient` over the same database and PDP (P-D-284).
+    products: crate::infra::sdk_client::LocalProductsClient,
     pdp: Arc<ServiceRead>,
     tenant: Uuid,
     skus: Vec<Uuid>,
@@ -575,11 +577,14 @@ impl Seller {
             holds: holds.unwrap_or(tenant),
             asked: std::sync::Mutex::new(Vec::new()),
         });
+        let enforcer = Arc::new(PolicyEnforcer::new(pdp.clone()));
+        let products =
+            crate::infra::sdk_client::LocalProductsClient::new(state.db.db(), enforcer.clone());
         Self {
             registry: Arc::new(
-                LocalReferenceRegistry::for_owner("pricing")
-                    .with_runtime(state, Arc::new(PolicyEnforcer::new(pdp.clone()))),
+                LocalReferenceRegistry::for_owner("pricing").with_runtime(state, enforcer),
             ),
+            products,
             pdp,
             tenant,
             skus,
@@ -837,4 +842,82 @@ async fn a_nil_subject_or_tenant_on_the_service_path_is_refused_before_the_pdp()
         );
     }
     assert_eq!(s.asked(), vec![]);
+}
+
+/// The `sku:read` question with no context tenant: the PDP scopes it to the caller's own tenant
+/// (P-D-265).
+fn own_read() -> Asked {
+    (
+        crate::authz::labels::SKU.to_owned(),
+        crate::authz::actions::READ.to_owned(),
+        None,
+        Some(authz_resolver_sdk::models::TenantMode::RootOnly),
+        None,
+    )
+}
+
+/// P-D-284: a platform service subject homed in another tenant (the platform root), granted
+/// `sku:service_read` at the seller, reads one of the seller's SKUs through the in-process
+/// `ProductsClient`, on one `(sku, service_read, context = seller, RootOnly)` decision with the
+/// seller as its target. The pre-rename subject type takes the same path.
+#[tokio::test]
+async fn a_service_principal_of_another_tenant_gets_a_sku_on_one_service_read_decision() {
+    use bss_products_sdk::ProductsClient;
+    let s = Seller::new(None).await;
+    for subject_type in crate::authz::SERVICE_SUBJECT_TYPES {
+        s.pdp.asked.lock().unwrap().clear();
+        let principal = subject(Uuid::now_v7(), subject_type);
+        let sku = s
+            .products
+            .get_sku(&principal, s.tenant, s.skus[0])
+            .await
+            .unwrap();
+        assert_eq!((sku.id, sku.tenant_id), (s.skus[0], s.tenant));
+        assert_eq!(s.asked(), vec![service_read_in(s.tenant)], "{subject_type}");
+    }
+}
+
+/// P-D-284: a service-path scope that does not hold the named tenant (the role assigned at the
+/// platform root answers `In([root])`) is 403.
+#[tokio::test]
+async fn a_get_sku_service_scope_without_the_named_tenant_is_refused() {
+    use bss_products_sdk::ProductsClient;
+    let root = Uuid::now_v7();
+    let s = Seller::new(Some(root)).await;
+    let principal = subject(root, crate::authz::SERVICE_SUBJECT_TYPES[0]);
+    let refused = s
+        .products
+        .get_sku(&principal, s.tenant, s.skus[0])
+        .await
+        .unwrap_err();
+    assert_eq!(refused.status_code(), 403);
+    assert_eq!(s.asked(), vec![service_read_in(s.tenant)]);
+}
+
+/// P-D-284 changes only who takes the service path: a caller of another tenant that is not a
+/// platform service subject, a service subject of the named tenant, and a service subject with a
+/// nil id or home tenant each keep `sku:read` with no context tenant, which a real PDP scopes to
+/// the caller's own tenant (P-D-265). The mock policy's answers are beside the point; the
+/// question asked is what is pinned.
+#[tokio::test]
+async fn other_callers_keep_the_sku_read_question() {
+    use bss_products_sdk::ProductsClient;
+    let s = Seller::new(None).await;
+    let user = subject(
+        Uuid::now_v7(),
+        toolkit_gts::gts_id!("cf.core.security.subject_user.v1~"),
+    );
+    drop(s.products.get_sku(&user, s.tenant, s.skus[0]).await);
+    let own = subject(s.tenant, crate::authz::SERVICE_SUBJECT_TYPES[0]);
+    drop(s.products.get_sku(&own, s.tenant, s.skus[0]).await);
+    for (id, home) in [(Uuid::nil(), Uuid::now_v7()), (Uuid::now_v7(), Uuid::nil())] {
+        let caller = SecurityContext::builder()
+            .subject_id(id)
+            .subject_tenant_id(home)
+            .subject_type(crate::authz::SERVICE_SUBJECT_TYPES[0])
+            .build()
+            .unwrap();
+        drop(s.products.get_sku(&caller, s.tenant, s.skus[0]).await);
+    }
+    assert_eq!(s.asked(), vec![own_read(); 4]);
 }

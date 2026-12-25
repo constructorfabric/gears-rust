@@ -2,10 +2,9 @@
 use super::{CommercialTermsService, errors, wire};
 use crate::{
     api::{
-        pricing_read::{PricingReadProvider, project_resolution},
+        pricing_read::{BoundPriceScope, PricingReadProvider, project_resolution},
         rest::authoring::support::{self, DoorError},
     },
-    authz::{actions, resource_types},
     domain::{
         RuleError, book,
         commercial_terms::{
@@ -45,6 +44,8 @@ use uuid::Uuid;
 struct Request {
     scope: AccessScope,
     plan_scope: AccessScope,
+    /// Derived from the plan grant, independently of authorization to create a receipt.
+    related_scope: Option<BoundPriceScope>,
     key: CommandScope,
     digest: bss_pricing_sdk::Digest,
     query: NewSaleQuery,
@@ -59,10 +60,12 @@ impl CommercialTermsService {
         meta: CommandMeta,
     ) -> Result<AcceptanceReceipt, CanonicalError> {
         let tenant = query.tenant_axes.seller_tenant_id;
-        let scope = self.scope(ctx, tenant, actions::CREATE, None).await?;
+        // D-572: a platform service subject of another tenant takes the service path; its plan
+        // read below takes the plan service path too (D-571), through the read provider's gate.
+        let scope = self.create_scope(ctx, tenant).await?;
         let reader = PricingReadProvider::new(self.state.clone(), self.enforcer.clone());
-        let plan_scope = reader
-            .scope(ctx, tenant, &resource_types::PLAN, query.plan_revision_id)
+        let (plan_scope, related_scope) = reader
+            .commercial_plan_scope(ctx, tenant, query.plan_revision_id)
             .await?;
         crate::api::rest::preconditions::validate_idempotency_key(&meta.idempotency_key)?;
         query.start_at = query
@@ -79,6 +82,7 @@ impl CommercialTermsService {
         let request = Arc::new(Request {
             scope,
             plan_scope,
+            related_scope,
             key: CommandScope {
                 tenant_id: tenant,
                 caller_tenant_id: ctx.subject_tenant_id(),
@@ -160,8 +164,14 @@ impl CommercialTermsService {
             .await?;
             let resolved = project_resolution(&snapshot)?;
             let bindings = selected(request.query.plan_id, &request.query.selections, &resolved)?;
-            self.authorize_prices(ctx, &reader, tenant, &bindings)
-                .await?;
+            self.authorize_prices(
+                ctx,
+                &reader,
+                tenant,
+                &bindings,
+                request.related_scope.as_ref(),
+            )
+            .await?;
             let evidence = self
                 .observe(ctx, &request.query, &snapshot, &bindings, captured_on)
                 .await?;
@@ -191,15 +201,15 @@ impl CommercialTermsService {
         .await
         .map_err(failure)
     }
-    /// The price half of the read authorization a sale shares with `resolve`: `price:read` on
-    /// each distinct selected binding's price, which must then be visible in that scope. A price
-    /// two bindings share is asked once.
+    /// Check each distinct bound price once. Only the plan service gate
+    /// can supply a related scope in place of the caller's own price grants.
     pub(super) async fn authorize_prices(
         &self,
         ctx: &SecurityContext,
         reader: &PricingReadProvider,
         tenant: Uuid,
         bindings: &[AcceptedBinding],
+        related_scope: Option<&BoundPriceScope>,
     ) -> Result<(), DoorError> {
         let mut asked = BTreeSet::new();
         let prices: Vec<_> = bindings
@@ -207,7 +217,8 @@ impl CommercialTermsService {
             .map(|b| b.price.price_id)
             .filter(|id| asked.insert(*id))
             .collect();
-        self.authorize_price_ids(ctx, reader, tenant, &prices).await
+        self.authorize_price_ids(ctx, reader, tenant, &prices, related_scope)
+            .await
     }
 
     /// Check visibility of distinct price ids for both admission and assessment.
@@ -218,19 +229,20 @@ impl CommercialTermsService {
         reader: &PricingReadProvider,
         tenant: Uuid,
         prices: &[Uuid],
+        related_scope: Option<&BoundPriceScope>,
     ) -> Result<(), DoorError> {
         if prices.is_empty() {
             return Ok(());
         }
-        let scopes = reader
-            .scopes(
-                ctx,
-                tenant,
-                &resource_types::PRICE,
-                prices,
-                self.limits.pdp_batch_size,
-            )
-            .await?;
+        // The authorized plan resolution selected these prices. Keep the
+        // seller filter and existence checks even without a separate price grant.
+        let scopes = if let Some(related) = related_scope {
+            vec![related.scope().clone(); prices.len()]
+        } else {
+            reader
+                .price_scopes(ctx, tenant, prices, self.limits.pdp_batch_size)
+                .await?
+        };
         let conn = self.state.db.conn()?;
         if scopes.len() != prices.len() {
             return Err(CanonicalError::internal("missing price scope")
@@ -299,9 +311,14 @@ impl CommercialTermsService {
             && s.revision.state == "published";
         for (b, sku) in bindings.iter().zip(&skus) {
             if let Some(policy) = &b.usage_rating_policy {
-                let meter =
-                    meter_semantics::resolve(&self.state.hub, ctx, &(&policy.content).into(), sku)
-                        .await?;
+                let meter = meter_semantics::resolve(
+                    &self.state.hub,
+                    ctx,
+                    tenant,
+                    &(&policy.content).into(),
+                    sku,
+                )
+                .await?;
                 evidence.push(serde_json::json!({"entry_id": b.price_book_entry_id, "sku_revision": sku.revision.to_string(), "meter": meter}));
             }
         }

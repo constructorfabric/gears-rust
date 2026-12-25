@@ -22,7 +22,6 @@ use crate::{
         pricing_read::{PricingReadProvider, project_resolution},
         rest::authoring::support::{self, DoorError},
     },
-    authz::resource_types,
     domain::{
         RuleError,
         commercial_terms::{
@@ -78,9 +77,12 @@ impl CommercialTermsService {
     /// Assess a basket without admitting it (D-568). Authorized as `resolve` is: `plan:read` on
     /// each distinct named revision before any storage read, then `price:read` on each distinct
     /// resolved binding's price, each asked in the decision point's batch call; a refusal of
-    /// either fails the whole call. The live SKUs are read from Products as the caller, so
-    /// Products' refusal of the caller fails the call too. `acceptance:create` is never asked.
-    /// An invalid basket ([`validate_basket`]) is refused before the decision point is asked.
+    /// either fails the whole call. A platform service subject of another tenant asks
+    /// `plan × service_read` in the seller's tenant instead and no price read: its prices are
+    /// those that authorized resolution selected (D-571). The live SKUs are read from Products as
+    /// the caller, so Products' refusal of the caller fails the call too. `acceptance:create` is
+    /// never asked. An invalid basket ([`validate_basket`]) is refused before the decision point
+    /// is asked.
     pub async fn assess(
         &self,
         ctx: &SecurityContext,
@@ -101,21 +103,10 @@ impl CommercialTermsService {
         };
         let reader = PricingReadProvider::new(self.state.clone(), self.enforcer.clone());
         let revisions = distinct_ids(query.lines.iter().map(|l| l.plan_revision_id));
-        let scopes: BTreeMap<Uuid, AccessScope> = revisions
-            .iter()
-            .copied()
-            .zip(
-                reader
-                    .scopes(
-                        ctx,
-                        tenant,
-                        &resource_types::PLAN,
-                        &revisions,
-                        self.limits.pdp_batch_size,
-                    )
-                    .await?,
-            )
-            .collect();
+        let (grants, related_scope) = reader
+            .commercial_plan_scopes(ctx, tenant, &revisions, self.limits.pdp_batch_size)
+            .await?;
+        let scopes = revisions.iter().copied().zip(grants).collect();
         let observed_at = self.clock.now();
         let today = observed_at.date();
         let mut lines: Vec<Assessed<'_>> = query
@@ -173,7 +164,7 @@ impl CommercialTermsService {
                 .iter()
                 .flat_map(|a| a.bound.iter().map(|b| b.price.price_id)),
         );
-        self.authorize_price_ids(ctx, &reader, tenant, &prices)
+        self.authorize_price_ids(ctx, &reader, tenant, &prices, related_scope.as_ref())
             .await
             .map_err(read_failure)?;
         let wanted = distinct_ids(
