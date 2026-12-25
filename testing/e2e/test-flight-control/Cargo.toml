@@ -14,16 +14,6 @@ workspace = true
 name = "test-flight-control"
 path = "src/main.rs"
 
-[[test]]
-name = "core_process_tests"
-path = "src/core_process_tests.rs"
-required-features = ["core"]
-
-[[test]]
-name = "policy_process_tests"
-path = "src/policy_process_tests.rs"
-required-features = ["event-broker"]
-
 [features]
 default = []
 core = ["registry", "directory", "http-host", "grpc-host", "authn", "fixture-authn"]
@@ -101,11 +91,7 @@ tracing = { workspace = true, optional = true }
 tonic-prost-build = { workspace = true, optional = true }
 
 [dev-dependencies]
-cluster-sdk = { workspace = true }
-http = { workspace = true }
 http-body-util = { workspace = true }
-reqwest = { workspace = true }
 serde_json = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true, features = ["v4"] }

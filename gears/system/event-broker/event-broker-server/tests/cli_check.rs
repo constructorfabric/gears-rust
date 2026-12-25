@@ -10,6 +10,15 @@ const BROKER_BINARY: &str = env!("CARGO_BIN_EXE_cf-gears-event-broker-server");
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 async fn run_check(config: &str, environment: &[(&str, &str)]) -> Result<Output> {
+    run_check_after(&[], config, environment).await
+}
+
+/// Runs `check` with `leading` arguments between the config path and the subcommand.
+async fn run_check_after(
+    leading: &[&str],
+    config: &str,
+    environment: &[(&str, &str)],
+) -> Result<Output> {
     let home = tempfile::tempdir()?;
     let config_path = home.path().join("broker.yaml");
     let stdout_path = home.path().join("stdout");
@@ -19,6 +28,7 @@ async fn run_check(config: &str, environment: &[(&str, &str)]) -> Result<Output>
     let mut child = Command::new(BROKER_BINARY)
         .arg("--config")
         .arg(config_path)
+        .args(leading)
         .arg("check")
         .env_clear()
         .envs(environment.iter().copied())
@@ -181,6 +191,30 @@ async fn offline_check_validates_the_active_roles_deployment_rules() -> Result<(
     Ok(())
 }
 
+const NESTED_YAML: &str = r#"
+server: {}
+oop_http:
+  listen_addr: "127.0.0.1:0"
+  advertise_uri: "http://127.0.0.1:1"
+gears:
+  event-broker:
+    config:
+      mode: standalone
+      gts_publication: {}
+      process:
+        cluster:
+          profiles:
+            - secondary
+            - MiX_9-a
+          sweep_interval: 250ms
+          mode: memory
+      backends:
+        main:
+          type: "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~"
+      backend_routing:
+        "gts.cf.core.events.topic.v1~": main
+"#;
+
 #[tokio::test]
 async fn offline_check_explains_each_process_cluster_rule_without_echoing_configuration()
 -> Result<()> {
@@ -315,35 +349,20 @@ async fn offline_check_explains_each_process_cluster_rule_without_echoing_config
     let mut inherited = valid.clone();
     inherited["gears"]["event-broker"] = json!({});
     let inherited = inherited.to_string();
-
-    let yaml = r#"
-server: {}
-oop_http:
-  listen_addr: "127.0.0.1:0"
-  advertise_uri: "http://127.0.0.1:1"
-gears:
-  event-broker:
-    config:
-      mode: standalone
-      gts_publication: {}
-      process:
-        cluster:
-          profiles:
-            - secondary
-            - MiX_9-a
-          sweep_interval: 250ms
-          mode: memory
-      backends:
-        main:
-          type: "gts.cf.core.events.backend.v1~cf.core.backend.memory.v1~"
-      backend_routing:
-        "gts.cf.core.events.topic.v1~": main
-"#;
-    let invalid_yaml = yaml.replace(
+    let rendered_valid =
+        json!({"config": valid.pointer(config_path).expect("broker config")}).to_string();
+    let rendered_distributed = json!({"config": {
+        "mode": "cluster_ingest",
+        "process": {"cluster": {"mode": "memory"}},
+    }})
+    .to_string();
+    let invalid_yaml = NESTED_YAML.replace(
         "profiles:\n            - secondary\n            - MiX_9-a",
         "profiles: qa-secret-profile",
     );
     let rendered_env = [("TOOLKIT_MODULE_CONFIG", rendered.as_str())];
+    let valid_env = [("TOOLKIT_MODULE_CONFIG", rendered_valid.as_str())];
+    let distributed_env = [("TOOLKIT_MODULE_CONFIG", rendered_distributed.as_str())];
     let mut cases = rows
         .into_iter()
         .map(|(case, cfg, expected)| (case, cfg.to_string(), &[][..], expected))
@@ -351,7 +370,7 @@ gears:
     cases.extend([
         (
             "nested YAML settings",
-            yaml.to_owned(),
+            NESTED_YAML.to_owned(),
             &[][..],
             (Some(0), "", ""),
         ),
@@ -363,9 +382,21 @@ gears:
         ),
         (
             "malformed rendered profiles",
-            inherited,
+            inherited.clone(),
             &rendered_env[..],
             (Some(1), "", PROFILES_ERROR),
+        ),
+        (
+            "valid rendered configuration without a local one",
+            inherited.clone(),
+            &valid_env[..],
+            (Some(0), "", ""),
+        ),
+        (
+            "rendered distributed mode with a memory cluster",
+            inherited,
+            &distributed_env[..],
+            (Some(1), "", DISTRIBUTED_ERROR),
         ),
         (
             "local config wins over invalid rendered profiles",
@@ -430,6 +461,27 @@ async fn offline_check_refuses_the_authn_gear_sections_without_oidc_authn() -> R
              gears (move foreign gear sections to the host)\n",
         ),
         "authn gear sections via {BROKER_BINARY}"
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "e2e-flight-control"))]
+#[tokio::test]
+async fn the_default_build_rejects_the_fixture_authentication_flag() -> Result<()> {
+    let config = standalone_config().to_string();
+    let output = run_check_after(&["--e2e-flight-control"], &config, &[]).await?;
+    assert_eq!(
+        (
+            output.status.code(),
+            std::str::from_utf8(&output.stdout)?,
+            std::str::from_utf8(&output.stderr)?.lines().next(),
+        ),
+        (
+            Some(2),
+            "",
+            Some("error: unexpected argument '--e2e-flight-control' found"),
+        ),
+        "the fixture flag via {BROKER_BINARY}"
     );
     Ok(())
 }

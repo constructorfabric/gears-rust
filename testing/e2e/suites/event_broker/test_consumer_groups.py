@@ -58,6 +58,7 @@ async def test_create_anonymous_group_returns_201(api):
         assert group_id.startswith(id_prefix)
         issued_uuid = group_id.removeprefix(id_prefix)
         assert str(uuid.UUID(issued_uuid)) == issued_uuid
+        assert uuid.UUID(issued_uuid).version == 4
         assert location == f"{API_BASE}/consumer-groups/{group_id}"
         read_resp = await client.get(f"/consumer-groups/{group_id}")
     assert read_resp.status_code == 200

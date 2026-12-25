@@ -318,10 +318,10 @@ The `e2e.yml` workflow runs:
   RG + AuthZ end-to-end chain tests, the OAGW SQLite suite (`make e2e-oagw-sqlite`), the usage-collector suite, the quota-enforcement suite,
   and the OoP (loopback) suite (`make e2e-oop`).
 - **Event-broker process job** (`e2e-event-broker-process`): a separate job that runs the
-  default-build refusal test (`make test-event-broker-cutover`), the expense-reports example in pytest
-  (`make e2e-event-broker-expense-reports-processes`) and the current-source cutover matrix
-  (`make test-event-broker-cutover-current`). It also runs the event-broker suites
-  (`make e2e-event-broker`, `make e2e-event-broker-pg`).
+  expense-reports example in pytest (`make e2e-event-broker-expense-reports-processes`), the
+  event-broker suites (`make e2e-event-broker`, `make e2e-event-broker-pg`), the unit tests of the
+  event-broker test fixtures (`make test-event-broker-fixtures`) and a consumer-group JOIN against
+  a remote cluster (`make e2e-event-broker-remote`).
 
 The `tr-authz` lane is ordinary local mode with a full-config profile
 (`testing/e2e/suites/resource_group/e2e.yaml`, profile `tr-authz`, applied over
@@ -510,7 +510,7 @@ PR opened / updated
         ├── e2e           — full E2E suite (local mode), plus mini-chat, TR/AuthZ,
         │                   OAGW SQLite, usage-collector, quota-enforcement and OoP lanes (event-broker suites: e2e-event-broker-process)
         ├── e2e-docker    — make e2e-docker-smoke (PRs touching the Docker lane)
-        └── e2e-event-broker-process - event-broker cutover and expense-reports tests
+        └── e2e-event-broker-process - event-broker and expense-reports tests
 
 Additional quality workflows
   ├── codeql.yml          — security and quality code scanning
