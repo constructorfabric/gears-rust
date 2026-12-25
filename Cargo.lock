@@ -165,9 +165,9 @@ dependencies = [
 
 [[package]]
 name = "apalis-codec"
-version = "1.0.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2c9719cf1d2726f04dfa1d52076e9d1f198e2a226c1be07d0b6cfbc235bc609"
+checksum = "43b5ebc6a2f5731ca7004e5a62baa57549571ac17955800c71ee62cad23638cb"
 dependencies = [
  "apalis-core",
  "serde",
@@ -176,9 +176,9 @@ dependencies = [
 
 [[package]]
 name = "apalis-core"
-version = "1.0.0"
+version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93a749c6487cede1a1ca503997f59fca75aeca305fcbf555d5a13606b1c7ecb1"
+checksum = "02220ea78f2082ab7207762bf384c4ff2e0b2bf5468d4bf61d142e5923942e2a"
 dependencies = [
  "futures-channel",
  "futures-core",
@@ -198,9 +198,9 @@ dependencies = [
 
 [[package]]
 name = "apalis-postgres"
-version = "1.0.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "947ad881f4102c5a4d6bb4f117ed38c1b4fe15868631facbc858aab57e3ad38d"
+checksum = "ce1500d858cb460fa9ec10ea00b277fdb73216aecc7789ae4fe11fd3bf56d5b9"
 dependencies = [
  "apalis-codec",
  "apalis-core",
@@ -216,9 +216,9 @@ dependencies = [
 
 [[package]]
 name = "apalis-sqlite"
-version = "1.0.0"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a499ee33ec9efc2b44486ed8775b972f0446455307d96edc7ac602e50a71de21"
+checksum = "167ccf6031e764641011d29073d831ff1f682693d679caddef4d206892e00f64"
 dependencies = [
  "apalis-codec",
  "apalis-core",
