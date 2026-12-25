@@ -50,6 +50,8 @@ pub enum UserOp {
     UpdateUser,
     /// List users.
     ListUsers,
+    /// Read one user by id.
+    GetUser,
 }
 
 impl UserOp {
@@ -61,6 +63,7 @@ impl UserOp {
             Self::DeprovisionUser => "deprovision_user",
             Self::UpdateUser => "update_user",
             Self::ListUsers => "list_users",
+            Self::GetUser => "get_user",
         }
     }
 }
@@ -198,6 +201,8 @@ pub enum PluginOp {
     UpdateUser,
     /// List users.
     ListUsers,
+    /// Read one user by id.
+    GetUser,
     /// Service-account create.
     SaCreate,
     /// Service-account secret rotation.
@@ -221,6 +226,7 @@ impl PluginOp {
             Self::DeprovisionUser => "deprovision_user",
             Self::UpdateUser => "update_user",
             Self::ListUsers => "list_users",
+            Self::GetUser => "get_user",
             Self::SaCreate => "sa_create",
             Self::SaRotateSecret => "sa_rotate_secret",
             Self::SaRevoke => "sa_revoke",

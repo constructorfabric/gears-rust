@@ -211,3 +211,25 @@ fn user_rejected_still_maps_to_redacted_validation() {
     };
     assert!(detail.contains("detail redacted"), "got: {detail}");
 }
+
+// A record the provider cannot vouch for is the provider's data problem:
+// neither a 404 (the record exists) nor a 400 (the request is fine). The
+// raw text stays out of the diagnostic.
+#[test]
+fn user_invalid_record_maps_to_redacted_internal() {
+    let err = IdpUserOperationFailure::InvalidRecord {
+        detail: "tenant_id names two tenants on kc.internal.example".into(),
+    }
+    .into_domain_error(fixture_tenant_id());
+    let DomainError::Internal { diagnostic, .. } = err else {
+        panic!("expected Internal, got {err:?}");
+    };
+    assert!(
+        diagnostic.contains("invalid user record") && diagnostic.contains("digest=0x"),
+        "got: {diagnostic}"
+    );
+    assert!(
+        !diagnostic.contains("kc.internal.example"),
+        "raw provider detail leaked: {diagnostic}"
+    );
+}

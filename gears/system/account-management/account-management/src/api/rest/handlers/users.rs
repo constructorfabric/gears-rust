@@ -31,9 +31,9 @@ use crate::domain::user::service::UserService;
 /// `GET /account-management/v1/tenants/{tenant_id}/users`
 ///
 /// Accepts the standard `OData` query surface (`$filter`, `$orderby`,
-/// `limit`, `cursor`). The authoritative existence-check shape is
-/// `$filter=id eq <uuid>`; the empty page on that filter is the
-/// canonical "absent" signal (no 404) per FEATURE §5.5 `DoD`.
+/// `limit`, `cursor`). `$filter=id eq <uuid>` narrows the listing to one
+/// user. The empty page on that filter is a success (no 404) and says only
+/// that the provider does not list the user, not that the user is absent.
 ///
 /// # Errors
 ///
@@ -74,7 +74,7 @@ pub async fn list_users(
 ///   forwarded as an opaque string; the `IdP` plugin decodes per its own
 ///   cursor format.
 ///
-/// Detection of the `$filter=id eq <uuid>` existence-check shape lives
+/// Detection of the `$filter=id eq <uuid>` single-user shape lives
 /// downstream in `UserService::list_users` (`extract_top_level_id_eq`).
 /// Boundary code is intentionally shape-agnostic so any
 /// `id eq <uuid>` expression — including ones nested inside `and` or

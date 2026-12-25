@@ -315,6 +315,22 @@ pub enum PluginError {
         detail: String,
     },
 
+    /// KC has a record under the requested id, but the plugin cannot vouch
+    /// that it is a user of exactly one tenant: the stored `tenant_id` or
+    /// `user_type` attribute is malformed, multi-valued or unknown, the
+    /// `tenant_id` is missing, or the record carries another id. A missing
+    /// `user_type` is invalid only if the user is not in the tenant group or
+    /// is the user of a client. Boundary maps this to
+    /// [`IdpUserOperationFailure::InvalidRecord`].
+    ///
+    /// Never collapse it into [`Self::UserOpNotFound`]: the record exists,
+    /// and "absent" would let a deletion report success without deleting.
+    #[error("user op invalid record: {detail}")]
+    UserOpInvalidRecord {
+        /// What makes the record unusable.
+        detail: String,
+    },
+
     /// KC refused to write one or more attributes because they are
     /// provider-managed and not overridable (read-only user-profile
     /// attribute, or an attribute federated from a read-only mapper).
@@ -398,6 +414,7 @@ pub fn failure_variant_label(e: &PluginError) -> &'static str {
         PluginError::UserOpUnavailable { .. } => "user_op_unavailable",
         PluginError::UserOpUnsupported { .. } => "user_op_unsupported",
         PluginError::UserOpNotFound { .. } => "user_op_not_found",
+        PluginError::UserOpInvalidRecord { .. } => "user_op_invalid_record",
         PluginError::UserOpFieldNotWritable { .. } => "user_op_field_not_writable",
         PluginError::SaInvalidInput { .. } => "sa_invalid_input",
         PluginError::SaNotFound { .. } => "sa_not_found",

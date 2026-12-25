@@ -288,7 +288,7 @@ impl IdpNewUser {
 /// Public projection of the `gts.cf.core.am.user.v1~` GTS schema.
 ///
 /// The shape is the contract for downstream consumers (e.g.
-/// `feature-user-groups` membership existence checks, audit pipeline).
+/// `feature-user-groups` membership checks, audit pipeline).
 /// No `IdP`-internal identifier, credential, or membership cache is
 /// included per `cpt-cf-account-management-adr-idp-user-identity-source-of-truth`
 /// and `cpt-cf-account-management-adr-idp-user-tenant-binding`.
@@ -400,11 +400,11 @@ impl IdpUser {
 /// [`IdpUserPagination::new`] / [`IdpUserPagination::default`]. Read via
 /// [`IdpUserPagination::top`] and [`IdpUserPagination::cursor`].
 ///
-/// `top = 0` would turn a tenant-scoped existence check
+/// `top = 0` would turn a listing narrowed to one user
 /// (`$filter=id eq <uuid>` --
 /// `cpt-cf-account-management-flow-idp-user-operations-contract-list-users`)
 /// into a false-negative empty page on providers that honor the
-/// literal value, since AM cannot disambiguate "user absent" from
+/// literal value, since AM cannot disambiguate "user not listed" from
 /// "page size was zero".
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "RawUserPagination")]
@@ -480,8 +480,10 @@ impl IdpUserPagination {
         Ok(Self { top, cursor })
     }
 
-    /// Pagination shape for the authoritative single-user existence check
-    /// (`$filter=id eq <uuid>`): `top = 1`, no cursor. Bypasses the
+    /// Pagination shape for a listing narrowed to one user
+    /// (`$filter=id eq <uuid>`): `top = 1`, no cursor. Whether the tenant has
+    /// the user is answered by [`crate::idp::IdpPluginClient::get_user`], not
+    /// by this listing. Bypasses the
     /// validation in [`Self::new`] because the literal `top = 1` is
     /// trivially valid; this lets the helper stay `const`.
     #[must_use]
@@ -551,8 +553,8 @@ impl TryFrom<RawUserPagination> for IdpUserPagination {
 #[non_exhaustive]
 pub enum IdpUserPaginationError {
     /// `top` was zero; the user-list contract treats `top` as a
-    /// strict positive page size so an existence-check filter cannot
-    /// silently return an empty page.
+    /// strict positive page size so a filter on one user cannot silently
+    /// return an empty page.
     TopMustBePositive,
     /// `top` exceeded [`IdpUserPagination::MAX_TOP`]. Caps the page size
     /// AM is willing to ask an `IdP` plugin for, so a literal
@@ -766,19 +768,43 @@ impl IdpUpdateUserRequest {
     }
 }
 
+/// Request shape for [`crate::idp::IdpPluginClient::get_user`].
+///
+/// `tenant_context.tenant_id` is the tenant the user must belong to, not a
+/// hint: a provider answers for that tenant only.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct IdpGetUserRequest {
+    /// Resolved tenant context (id, name, optional chained type).
+    pub tenant_context: IdpTenantContext,
+    /// `IdP`-issued identifier of the user being read.
+    pub user_id: Uuid,
+}
+
+impl IdpGetUserRequest {
+    #[must_use]
+    pub const fn new(tenant_context: IdpTenantContext, user_id: Uuid) -> Self {
+        Self {
+            tenant_context,
+            user_id,
+        }
+    }
+}
+
 /// Request shape for [`crate::idp::IdpPluginClient::list_users`].
 ///
 /// `filter` and `order` carry the validated `OData` translation handed
-/// down from the AM service layer. Plugins MUST honour both; the
-/// existence-check / point-lookup contract previously expressed as
-/// `user_id_filter` is now `$filter=id eq <uuid>` with `top = 1`.
+/// down from the AM service layer. Plugins MUST honour both; the listing
+/// narrowed to one user, previously expressed as `user_id_filter`, is now
+/// `$filter=id eq <uuid>` with `top = 1`.
 /// Caller MUST NOT change `filter` or `order` between continuation
 /// requests with the same opaque cursor — plugins do not detect drift.
 ///
 /// Both `Page(len = 1)` and `Page(len = 0)` are success outcomes per
 /// `cpt-cf-account-management-flow-idp-user-operations-contract-list-users`;
-/// plugins MUST NOT surface "user absent" as an error. An empty page
-/// is the canonical "absent" signal for the `id eq <uuid>` filter shape.
+/// plugins MUST NOT surface a user they do not list as an error. The empty
+/// page is not proof that the user is absent: that question is answered by
+/// [`crate::idp::IdpPluginClient::get_user`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct IdpListUsersRequest {
@@ -901,6 +927,18 @@ pub enum IdpUserOperationFailure {
         fields: Vec<IdpUserAttribute>,
         detail: String,
     },
+    /// Provider found a record under the requested id but cannot vouch for
+    /// it: the tenant binding is missing, malformed or names several
+    /// tenants, the user type is missing or not one the provider admits,
+    /// or the record carries another id.
+    ///
+    /// Distinct from [`Self::NotFound`]: the record exists, so a caller
+    /// MUST NOT read this as "no such user". A record bound to another
+    /// tenant is NOT invalid; providers report it as `NotFound`, so the
+    /// answer does not tell whether the id exists elsewhere. The provider's
+    /// data needs an operator, so AM maps this to an internal error and not
+    /// to a client one.
+    InvalidRecord { detail: String },
 }
 
 /// A writable user profile attribute, used to attribute an
@@ -1024,6 +1062,7 @@ impl IdpUserOperationFailure {
             Self::PasswordPolicy { .. } => "password_policy",
             Self::NotFound { .. } => "not_found",
             Self::FieldNotWritable { .. } => "field_not_writable",
+            Self::InvalidRecord { .. } => "invalid_record",
         }
     }
 
@@ -1040,7 +1079,8 @@ impl IdpUserOperationFailure {
             | Self::DuplicateUser { detail, .. }
             | Self::PasswordPolicy { detail }
             | Self::NotFound { detail }
-            | Self::FieldNotWritable { detail, .. } => detail,
+            | Self::FieldNotWritable { detail, .. }
+            | Self::InvalidRecord { detail } => detail,
         }
     }
 }
@@ -1060,8 +1100,9 @@ impl core::error::Error for IdpUserOperationFailure {}
 ///
 /// Both `Page(len = 1)` and `Page(len = 0)` are success outcomes per
 /// `cpt-cf-account-management-flow-idp-user-operations-contract-list-users`;
-/// empty page is the canonical "absent" signal for the
-/// `$filter=id eq <uuid>` point-lookup shape.
+/// with `$filter=id eq <uuid>` the empty page says that the provider does
+/// not list the user, not that the user is absent. Ask
+/// [`crate::AccountManagementClient::get_user`] for that.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct ListUsersQuery {
@@ -1074,8 +1115,9 @@ impl ListUsersQuery {
     /// Build one bounded ID-set lookup through the authorized `list_users` API.
     /// IDs are sorted and deduplicated; providers must apply the exact UUID set,
     /// not return an unfiltered page. Follow any returned cursor with the same
-    /// filter before interpreting missing IDs as absent. Unsupported providers
-    /// must return an explicit error, not ignore the filter.
+    /// filter before interpreting missing IDs as not listed. An ID that is not
+    /// listed can still be a user of the tenant. Unsupported providers must
+    /// return an explicit error, not ignore the filter.
     ///
     /// # Errors
     /// Empty sets or more than `IdpUserPagination::MAX_TOP` distinct IDs violate
@@ -1122,8 +1164,9 @@ impl ListUsersQuery {
         self
     }
 
-    /// Ergonomic helper for the authoritative single-user
-    /// existence-check shape. Pre-builds
+    /// Ergonomic helper for a listing narrowed to one user. To learn whether
+    /// the tenant has the user, call
+    /// [`crate::AccountManagementClient::get_user`]. Pre-builds
     /// `$filter = id eq <uuid>` and pins pagination to `top = 1`,
     /// `cursor = None`. The AM service-layer applies the defensive
     /// returned-id guard against contract drift from a plugin that
@@ -1152,8 +1195,7 @@ impl ListUsersQuery {
 #[derive(ODataFilterable)]
 #[allow(dead_code)]
 pub struct IdpUserQuery {
-    /// User UUID. Filter with `$filter=id eq <uuid>` for the
-    /// authoritative point-lookup / existence-check shape.
+    /// User UUID. `$filter=id eq <uuid>` narrows the listing to one user.
     #[odata(filter(kind = "Uuid"))]
     pub id: Uuid,
     /// Login identifier (Keycloak `username`, OIDC `preferred_username`).

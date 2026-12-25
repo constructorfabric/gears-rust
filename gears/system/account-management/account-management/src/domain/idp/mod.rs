@@ -305,6 +305,9 @@ impl ProvisionFailureExt for IdpProvisionFailure {
 ///   rather than the generic `request` / `VALIDATION` pair. An empty
 ///   refused set is a provider contract violation and degrades to
 ///   [`DomainError::Validation`].
+/// * `InvalidRecord` → [`DomainError::Internal`] (HTTP 500). The provider
+///   holds a record it cannot vouch for: the request is fine, a retry does
+///   not help, and the user must not be reported as absent.
 ///
 /// Provider-supplied detail strings are redacted via
 /// [`redact_provider_detail`] before reaching public envelopes:
@@ -478,6 +481,23 @@ impl UserOperationFailureExt for IdpUserOperationFailure {
                 DomainError::UserNotFound {
                     detail: "user not found for the requested operation".to_owned(),
                     resource: String::new(),
+                }
+            }
+            Self::InvalidRecord { detail } => {
+                let (digest, len) = redact_provider_detail(&detail);
+                tracing::error!(
+                    target: "am.idp",
+                    tenant_id = %tenant_id,
+                    provider_detail_digest = digest,
+                    provider_detail_len = len,
+                    "IdP holds an invalid user record; surfacing Internal, raw detail redacted (correlate via digest)"
+                );
+                DomainError::Internal {
+                    diagnostic: format!(
+                        "identity provider holds an invalid user record (detail redacted; \
+                         digest=0x{digest:016x} len={len})"
+                    ),
+                    cause: None,
                 }
             }
             // SDK enum is `#[non_exhaustive]`. A new variant added in

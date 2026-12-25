@@ -238,6 +238,18 @@ impl Service {
         UpdateUserOutcome::Updated(user.clone())
     }
 
+    /// The user stored under `user_id` in this tenant scope, if any. The
+    /// lookup is inside the tenant's own bucket, so a user of another
+    /// tenant is absent here.
+    #[must_use]
+    pub fn find_user(&self, tenant_id: Uuid, user_id: Uuid) -> Option<IdpUser> {
+        self.users
+            .lock()
+            .get(&tenant_id)
+            .and_then(|scope| scope.get(&user_id))
+            .cloned()
+    }
+
     /// Returns the full per-tenant user snapshot. Filtering / ordering /
     /// pagination are applied by the caller (`client.rs::list_users`) over
     /// this snapshot. See [`crate::domain::client::list_users`] for the

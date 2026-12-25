@@ -25,9 +25,9 @@ use account_management_sdk::idp_service_account::{
 };
 use account_management_sdk::{
     IdpDeprovisionFailure, IdpDeprovisionTenantRequest, IdpDeprovisionUserRequest,
-    IdpListUsersRequest, IdpPluginClient, IdpPluginSpecV1, IdpProvisionFailure, IdpProvisionResult,
-    IdpProvisionTenantRequest, IdpProvisionUserRequest, IdpUpdateUserRequest, IdpUser,
-    IdpUserOperationFailure,
+    IdpGetUserRequest, IdpListUsersRequest, IdpPluginClient, IdpPluginSpecV1, IdpProvisionFailure,
+    IdpProvisionResult, IdpProvisionTenantRequest, IdpProvisionUserRequest, IdpUpdateUserRequest,
+    IdpUser, IdpUserOperationFailure,
 };
 use async_trait::async_trait;
 use toolkit::ClientHub;
@@ -258,6 +258,28 @@ impl IdpPluginClient for LazyIdpProvider {
             })
         } else {
             self.fallback.update_user(ctx, req).await
+        }
+    }
+
+    // Forwarded explicitly for the same reason as the service-account
+    // methods below: the trait default compiles and answers 501.
+    async fn get_user(
+        &self,
+        ctx: &SecurityContext,
+        req: &IdpGetUserRequest,
+    ) -> Result<IdpUser, IdpUserOperationFailure> {
+        if let Some(plugin) = self.resolve().await {
+            return plugin.get_user(ctx, req).await;
+        }
+        if self.required {
+            Err(IdpUserOperationFailure::Unavailable {
+                detail: format!(
+                    "idp provider plugin (vendor `{}`) not yet resolvable",
+                    self.vendor
+                ),
+            })
+        } else {
+            self.fallback.get_user(ctx, req).await
         }
     }
 

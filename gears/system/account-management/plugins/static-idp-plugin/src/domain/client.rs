@@ -7,12 +7,12 @@ use toolkit_security::SecurityContext;
 
 use account_management_sdk::{
     IdpDeprovisionFailure, IdpDeprovisionTenantRequest, IdpDeprovisionUserRequest,
-    IdpListServiceAccountsRequest, IdpListUsersRequest, IdpPluginClient, IdpProvisionFailure,
-    IdpProvisionResult, IdpProvisionServiceAccountRequest, IdpProvisionTenantRequest,
-    IdpProvisionUserRequest, IdpRevokeServiceAccountRequest, IdpRotateServiceAccountSecretRequest,
-    IdpServiceAccountCredentials, IdpServiceAccountFailure, IdpServiceAccountSummary,
-    IdpUpdateUserRequest, IdpUser, IdpUserDuplicateField, IdpUserFilterField,
-    IdpUserOperationFailure,
+    IdpGetUserRequest, IdpListServiceAccountsRequest, IdpListUsersRequest, IdpPluginClient,
+    IdpProvisionFailure, IdpProvisionResult, IdpProvisionServiceAccountRequest,
+    IdpProvisionTenantRequest, IdpProvisionUserRequest, IdpRevokeServiceAccountRequest,
+    IdpRotateServiceAccountSecretRequest, IdpServiceAccountCredentials, IdpServiceAccountFailure,
+    IdpServiceAccountSummary, IdpUpdateUserRequest, IdpUser, IdpUserDuplicateField,
+    IdpUserFilterField, IdpUserOperationFailure,
 };
 
 use super::service::{ProvisionAccountOutcome, RotateAccountOutcome, Service, UpdateUserOutcome};
@@ -215,6 +215,20 @@ impl IdpPluginClient for Service {
                 detail: "username already in use in this tenant scope".to_owned(),
             }),
         }
+    }
+
+    async fn get_user(
+        &self,
+        _ctx: &SecurityContext,
+        req: &IdpGetUserRequest,
+    ) -> Result<IdpUser, IdpUserOperationFailure> {
+        self.find_user(req.tenant_context.tenant_id, req.user_id)
+            .ok_or_else(|| IdpUserOperationFailure::NotFound {
+                detail: format!(
+                    "user {} not found in tenant {}",
+                    req.user_id, req.tenant_context.tenant_id
+                ),
+            })
     }
 
     async fn list_users(

@@ -24,8 +24,9 @@
 use std::sync::Mutex;
 
 use account_management_sdk::{
-    IdpDeprovisionUserRequest, IdpListUsersRequest, IdpPluginClient, IdpProvisionUserRequest,
-    IdpUpdateUserRequest, IdpUser, IdpUserFilterField, IdpUserOperationFailure,
+    IdpDeprovisionUserRequest, IdpGetUserRequest, IdpListUsersRequest, IdpPluginClient,
+    IdpProvisionUserRequest, IdpUpdateUserRequest, IdpUser, IdpUserFilterField,
+    IdpUserOperationFailure,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -100,6 +101,7 @@ pub struct FakeIdpUserProvisioner {
     delete_calls: Mutex<Vec<(Uuid, Uuid)>>,
     list_calls: Mutex<Vec<RecordedListCall>>,
     update_calls: Mutex<Vec<(Uuid, Uuid)>>,
+    get_calls: Mutex<Vec<(Uuid, Uuid)>>,
     /// Per-call snapshot of `req.tenant_context.metadata` recorded
     /// from every `IdP` method (provision / deprovision / list). Lets
     /// service-level tests pin that the AM-loaded
@@ -110,6 +112,13 @@ pub struct FakeIdpUserProvisioner {
     delete_metadata_snapshots: Mutex<Vec<Option<Value>>>,
     list_metadata_snapshots: Mutex<Vec<Option<Value>>>,
     update_metadata_snapshots: Mutex<Vec<Option<Value>>>,
+    get_metadata_snapshots: Mutex<Vec<Option<Value>>>,
+    /// Failure `get_user` answers with. `None` (the default) looks the
+    /// user up among [`Self::set_list_items`].
+    get_failure: Mutex<Option<IdpUserOperationFailure>>,
+    /// Record `get_user` answers with whatever id was asked for, to model
+    /// a provider that breaks its contract.
+    get_projection: Mutex<Option<IdpUser>>,
     /// Optional projection returned on the `provision_user` happy path.
     /// Defaults to a synthesized projection with `id = Uuid::new_v4()`.
     create_projection: Mutex<Option<IdpUser>>,
@@ -133,10 +142,14 @@ impl FakeIdpUserProvisioner {
             delete_calls: Mutex::new(Vec::new()),
             list_calls: Mutex::new(Vec::new()),
             update_calls: Mutex::new(Vec::new()),
+            get_calls: Mutex::new(Vec::new()),
             create_metadata_snapshots: Mutex::new(Vec::new()),
             delete_metadata_snapshots: Mutex::new(Vec::new()),
             list_metadata_snapshots: Mutex::new(Vec::new()),
             update_metadata_snapshots: Mutex::new(Vec::new()),
+            get_metadata_snapshots: Mutex::new(Vec::new()),
+            get_failure: Mutex::new(None),
+            get_projection: Mutex::new(None),
             create_projection: Mutex::new(None),
             update_projection: Mutex::new(None),
             list_page_items: Mutex::new(Vec::new()),
@@ -173,9 +186,20 @@ impl FakeIdpUserProvisioner {
         *self.create_projection.lock().expect("lock") = Some(projection);
     }
 
-    /// Replace the items returned by the `list_users` happy path. The
-    /// fake echoes the request's `top` / `skip` on every page; this
-    /// helper only governs the `items` vector.
+    /// Make every `get_user` call fail with `failure`.
+    pub fn set_get_failure(&self, failure: IdpUserOperationFailure) {
+        *self.get_failure.lock().expect("lock") = Some(failure);
+    }
+
+    /// Make `get_user` answer with `projection` whatever id is asked for.
+    pub fn set_get_projection(&self, projection: IdpUser) {
+        *self.get_projection.lock().expect("lock") = Some(projection);
+    }
+
+    /// Replace the users the fake holds: the items `list_users` returns
+    /// and the records `get_user` looks up. The fake echoes the request's
+    /// `top` / `skip` on every page; this helper only governs the `items`
+    /// vector.
     pub fn set_list_items(&self, items: Vec<IdpUser>) {
         *self.list_page_items.lock().expect("lock") = items;
     }
@@ -194,6 +218,20 @@ impl FakeIdpUserProvisioner {
 
     pub fn update_call_count(&self) -> usize {
         self.update_calls.lock().expect("lock").len()
+    }
+
+    pub fn get_call_count(&self) -> usize {
+        self.get_calls.lock().expect("lock").len()
+    }
+
+    pub fn get_calls_snapshot(&self) -> Vec<(Uuid, Uuid)> {
+        self.get_calls.lock().expect("lock").clone()
+    }
+
+    /// Snapshot of `tenant_context.metadata` recorded on every
+    /// `get_user` call, in call order.
+    pub fn get_metadata_snapshots(&self) -> Vec<Option<Value>> {
+        self.get_metadata_snapshots.lock().expect("lock").clone()
     }
 
     pub fn update_calls_snapshot(&self) -> Vec<(Uuid, Uuid)> {
@@ -377,6 +415,36 @@ impl IdpPluginClient for FakeIdpUserProvisioner {
                 detail: "fake not found".into(),
             }),
         }
+    }
+
+    async fn get_user(
+        &self,
+        _ctx: &SecurityContext,
+        req: &IdpGetUserRequest,
+    ) -> Result<IdpUser, IdpUserOperationFailure> {
+        self.get_calls
+            .lock()
+            .expect("lock")
+            .push((req.tenant_context.tenant_id, req.user_id));
+        self.get_metadata_snapshots
+            .lock()
+            .expect("lock")
+            .push(req.tenant_context.metadata.clone());
+        if let Some(failure) = self.get_failure.lock().expect("lock").clone() {
+            return Err(failure);
+        }
+        if let Some(projection) = self.get_projection.lock().expect("lock").clone() {
+            return Ok(projection);
+        }
+        self.list_page_items
+            .lock()
+            .expect("lock")
+            .iter()
+            .find(|user| user.id == req.user_id)
+            .cloned()
+            .ok_or_else(|| IdpUserOperationFailure::NotFound {
+                detail: "fake not found".into(),
+            })
     }
 
     async fn list_users(

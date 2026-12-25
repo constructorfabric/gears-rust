@@ -9,9 +9,9 @@ use crate::domain::test_support::{
 };
 use crate::infra::kc_http::ReqwestKcTransport;
 use account_management_sdk::idp_user::{
-    IdpDeprovisionUserRequest, IdpListUsersRequest, IdpNewUser, IdpProvisionUserRequest,
-    IdpTenantContext, IdpUpdateUserRequest, IdpUserAttribute, IdpUserFilterField,
-    IdpUserPagination, IdpUserPatch,
+    IdpDeprovisionUserRequest, IdpGetUserRequest, IdpListUsersRequest, IdpNewUser,
+    IdpProvisionUserRequest, IdpTenantContext, IdpUpdateUserRequest, IdpUserAttribute,
+    IdpUserFilterField, IdpUserPagination, IdpUserPatch,
 };
 use credstore_sdk::CredStoreClientV1;
 use gts::GtsTypeId;
@@ -25,6 +25,7 @@ fn user_facade_cfg() -> UserFacadeConfig {
         list_users_page_limit_default: 50,
         list_users_page_limit_max: 200,
         session_revoke_on_deprovision: true,
+        additional_user_types: Vec::new(),
     }
 }
 
@@ -781,6 +782,28 @@ async fn mount_user_binding_returns(
         .await;
 }
 
+/// The answer to a read of the user's groups. Keycloak 26.2 and later gives
+/// this full list whatever `first` and `max` say.
+fn user_groups(group_ids: &[Uuid]) -> ResponseTemplate {
+    let groups: Vec<serde_json::Value> = group_ids
+        .iter()
+        .map(|id| serde_json::json!({ "id": id.to_string(), "name": id.to_string() }))
+        .collect();
+    ResponseTemplate::new(200).set_body_json(groups)
+}
+
+/// Mount the user's groups for the membership check that `deprovision_user`
+/// makes before it touches the user.
+async fn mount_user_groups(server: &MockServer, user_uuid: Uuid, group_ids: &[Uuid]) {
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/admin/realms/platform/users/{user_uuid}/groups"
+        )))
+        .respond_with(user_groups(group_ids))
+        .mount(server)
+        .await;
+}
+
 fn deprovision_user_req(
     tenant_id: Uuid,
     metadata: Option<serde_json::Value>,
@@ -830,9 +853,11 @@ async fn deprovision_user_happy_path_returns_ok() {
 
         let tenant_id = Uuid::new_v4();
         let user_uuid = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
         // Binding check: GET /users/{user_uuid} returns the user with the
         // matching tenant_id attribute, so deprovision proceeds.
         mount_user_binding_returns(&server, "platform", user_uuid, tenant_id).await;
+        mount_user_groups(&server, user_uuid, &[group_id]).await;
         // Session revoke disabled → no /logout mock needed.
         Mock::given(method("DELETE"))
             .and(path(format!("/admin/realms/platform/users/{user_uuid}")))
@@ -851,7 +876,7 @@ async fn deprovision_user_happy_path_returns_ok() {
             Some(make_metadata(
                 "platform",
                 RealmBinding::Shared,
-                Uuid::new_v4(),
+                group_id,
                 None,
             )),
             user_uuid,
@@ -873,8 +898,10 @@ async fn deprovision_user_with_session_revoke_calls_logout_then_delete() {
 
         let tenant_id = Uuid::new_v4();
         let user_uuid = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
         // Binding check passes (matching tenant_id) → revoke + delete proceed.
         mount_user_binding_returns(&server, "platform", user_uuid, tenant_id).await;
+        mount_user_groups(&server, user_uuid, &[group_id]).await;
         // session_revoke enabled by default in `user_facade_cfg`.
         Mock::given(method("POST"))
             .and(path(format!(
@@ -898,7 +925,7 @@ async fn deprovision_user_with_session_revoke_calls_logout_then_delete() {
             Some(make_metadata(
                 "platform",
                 RealmBinding::Shared,
-                Uuid::new_v4(),
+                group_id,
                 None,
             )),
             user_uuid,
@@ -922,12 +949,14 @@ async fn deprovision_user_vendor_404_returns_ok() {
 
         let tenant_id = Uuid::new_v4();
         let user_uuid = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
         // Binding check passes — even if a concurrent deleter races us, the
         // user still has its tenant_id attribute at this exact moment.
         // The KC-side delete then 404s because the concurrent deleter
         // already cleared the row — that is the idempotent-absent path
         // this test pins.
         mount_user_binding_returns(&server, "platform", user_uuid, tenant_id).await;
+        mount_user_groups(&server, user_uuid, &[group_id]).await;
         // Logout returns 404 too (user already gone) — best-effort,
         // continues to DELETE.
         Mock::given(method("POST"))
@@ -950,7 +979,7 @@ async fn deprovision_user_vendor_404_returns_ok() {
             Some(make_metadata(
                 "platform",
                 RealmBinding::Shared,
-                Uuid::new_v4(),
+                group_id,
                 None,
             )),
             user_uuid,
@@ -972,9 +1001,11 @@ async fn deprovision_user_5xx_returns_unavailable() {
 
         let tenant_id = Uuid::new_v4();
         let user_uuid = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
         // Binding check passes so the failure surface is unambiguously
         // the DELETE step (not the new pre-check).
         mount_user_binding_returns(&server, "platform", user_uuid, tenant_id).await;
+        mount_user_groups(&server, user_uuid, &[group_id]).await;
         // Disable session-revoke so the failure surface is unambiguously
         // the DELETE step.
         Mock::given(method("DELETE"))
@@ -994,7 +1025,7 @@ async fn deprovision_user_5xx_returns_unavailable() {
             Some(make_metadata(
                 "platform",
                 RealmBinding::Shared,
-                Uuid::new_v4(),
+                group_id,
                 None,
             )),
             user_uuid,
@@ -1137,6 +1168,149 @@ async fn deprovision_user_skips_delete_when_user_absent_in_kc() {
             .expect("user-absent must return Ok (idempotent-absent)");
     })
     .await;
+}
+
+/// Deprovision a user bound to the tenant by its attributes, with session
+/// revocation on and Keycloak ready to accept the logout and the delete.
+/// `groups_response` answers the read of the user's groups. Returns the result
+/// and every Admin API request that was made, below the address of the user.
+async fn deprovision_with_groups_response(
+    group_id: Uuid,
+    groups_response: ResponseTemplate,
+) -> (Result<(), PluginError>, Vec<String>) {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_REALM_ADMIN_SECRET", Some("ra"))], async move {
+        mount_token_endpoint(&server, "platform").await;
+        let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::from_u128(0xAD));
+        // Exactly the attributes `bind_admin_user_to_tenant` writes.
+        mount_user_binding_returns(&server, "platform", user_id, tenant_id).await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/admin/realms/platform/users/{user_id}/groups"
+            )))
+            .respond_with(groups_response)
+            .mount(&server)
+            .await;
+        for (verb, tail) in [("POST", "/logout"), ("DELETE", "")] {
+            Mock::given(method(verb))
+                .and(path(format!(
+                    "/admin/realms/platform/users/{user_id}{tail}"
+                )))
+                .respond_with(ResponseTemplate::new(204))
+                .mount(&server)
+                .await;
+        }
+
+        let result = build_facade(&server)
+            .deprovision_user_inner(
+                &build_system_ctx(Uuid::nil()),
+                &deprovision_user_req(
+                    tenant_id,
+                    Some(make_metadata(
+                        "platform",
+                        RealmBinding::Shared,
+                        group_id,
+                        None,
+                    )),
+                    user_id,
+                ),
+            )
+            .await;
+        let admin_calls = server
+            .received_requests()
+            .await
+            .expect("request recording is on")
+            .iter()
+            .filter_map(|r| {
+                let user = format!("/admin/realms/platform/users/{user_id}");
+                let (_, below) = r.url.as_str().split_once(&user)?;
+                Some(format!("{} {below}", r.method))
+            })
+            .collect();
+        (result, admin_calls)
+    })
+    .await
+}
+
+/// The platform administrator bound at bootstrap carries the tenant's
+/// attributes but never joins its group. Deleting that user cannot be undone
+/// and can lock everybody out, so the attributes alone never authorize it.
+#[tokio::test]
+async fn deprovision_user_refuses_a_user_outside_the_tenant_group() {
+    for (case, groups) in [
+        ("many other groups", many_groups()),
+        ("only another group", vec![Uuid::new_v4()]),
+        ("no group", Vec::new()),
+    ] {
+        let (result, admin_calls) =
+            deprovision_with_groups_response(Uuid::new_v4(), user_groups(&groups)).await;
+
+        let err = result.expect_err(case);
+        assert!(
+            matches!(err, PluginError::UserOpRejected { .. }),
+            "{case}: expected UserOpRejected, got {err:?}"
+        );
+        assert_eq!(
+            admin_calls,
+            ["GET ", "GET /groups"],
+            "{case}: one read of the groups, neither a logout nor a delete"
+        );
+    }
+}
+
+/// A group read that failed says nothing about the membership. It must
+/// neither refuse the user for good nor let the deletion through. That holds
+/// for a 404 as well: a deletion that races another one is retried and then
+/// finds no user.
+#[tokio::test]
+async fn deprovision_user_with_a_failed_group_read_is_unavailable() {
+    for (case, response) in [
+        ("5xx", ResponseTemplate::new(503)),
+        ("403", ResponseTemplate::new(403)),
+        ("404", ResponseTemplate::new(404)),
+        (
+            "not JSON",
+            ResponseTemplate::new(200).set_body_string("<html>"),
+        ),
+        (
+            "a group without an id",
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{ "name": "acme" }])),
+        ),
+    ] {
+        let (result, admin_calls) =
+            deprovision_with_groups_response(Uuid::new_v4(), response).await;
+
+        let err = result.expect_err(case);
+        assert!(
+            matches!(err, PluginError::UserOpUnavailable { .. }),
+            "{case}: expected UserOpUnavailable, got {err:?}"
+        );
+        assert!(
+            admin_calls.iter().all(|call| call.starts_with("GET ")),
+            "{case}: neither a logout nor a delete is sent, got {admin_calls:?}"
+        );
+    }
+}
+
+/// More groups than one page of the Admin API has by default.
+fn many_groups() -> Vec<Uuid> {
+    std::iter::repeat_with(Uuid::new_v4).take(150).collect()
+}
+
+#[tokio::test]
+async fn deprovision_user_finds_the_tenant_group_behind_many_others_with_one_request() {
+    let mut groups = many_groups();
+    let group_id = Uuid::new_v4();
+    groups.push(group_id);
+
+    let (result, admin_calls) =
+        deprovision_with_groups_response(group_id, user_groups(&groups)).await;
+
+    result.expect("a member is deleted");
+    assert_eq!(
+        admin_calls,
+        ["GET ", "GET /groups", "POST /logout", "DELETE "]
+    );
 }
 
 #[tokio::test]
@@ -4206,4 +4380,594 @@ fn kc_read_only_classifier_matches_the_exact_message_key() {
         ),
         Vec::new()
     );
+}
+
+// -----------------------------------------------------------------
+// get_user — the point read
+// -----------------------------------------------------------------
+
+const CUSTOM_USER_TYPE: &str = "contractor";
+
+/// The tenant group that the metadata of [`get_user_req`] names.
+const TENANT_GROUP: Uuid = Uuid::from_u128(0x6E);
+
+fn get_user_req(tenant_id: Uuid, user_id: Uuid) -> IdpGetUserRequest {
+    IdpGetUserRequest::new(
+        IdpTenantContext::new(
+            tenant_id,
+            "stub-tenant",
+            GtsTypeId::new("gts.cf.core.am.tenant_type.v1~cf.core.am.customer.v1~"),
+            Some(make_metadata(
+                "platform",
+                RealmBinding::Shared,
+                TENANT_GROUP,
+                None,
+            )),
+        ),
+        user_id,
+    )
+}
+
+/// Ask a facade that admits [`CUSTOM_USER_TYPE`] beside the built-in type
+/// for `user_id`, with Keycloak answering the user read with `response` and
+/// the read of the user's groups with `groups_response`. Also returns the
+/// Admin API requests that were made.
+async fn get_user_with_responses(
+    tenant_id: Uuid,
+    user_id: Uuid,
+    response: ResponseTemplate,
+    groups_response: ResponseTemplate,
+) -> (Result<IdpUser, PluginError>, Vec<String>) {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_REALM_ADMIN_SECRET", Some("ra"))], async move {
+        mount_token_endpoint(&server, "platform").await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/platform/users/{user_id}")))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!(
+                "/admin/realms/platform/users/{user_id}/groups"
+            )))
+            .respond_with(groups_response)
+            .mount(&server)
+            .await;
+        let facade = build_facade_with_cs_and_cfg(
+            &server,
+            Arc::new(StubCredStore),
+            UserFacadeConfig {
+                additional_user_types: vec![CUSTOM_USER_TYPE.to_owned()],
+                ..user_facade_cfg()
+            },
+        );
+
+        let result = facade
+            .get_user_inner(
+                &build_system_ctx(Uuid::nil()),
+                &get_user_req(tenant_id, user_id),
+            )
+            .await;
+
+        (result, admin_calls(&server).await)
+    })
+    .await
+}
+
+/// [`get_user_with_responses`] for a user who is in the tenant group, so a
+/// record that must be refused is never refused only for want of the group.
+async fn get_member_with_response(
+    tenant_id: Uuid,
+    user_id: Uuid,
+    response: ResponseTemplate,
+) -> (Result<IdpUser, PluginError>, Vec<String>) {
+    get_user_with_responses(tenant_id, user_id, response, user_groups(&[TENANT_GROUP])).await
+}
+
+/// The Admin API requests that `server` received, in order.
+async fn admin_calls(server: &MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .expect("request recording is on")
+        .iter()
+        .filter(|r| r.url.path().starts_with("/admin/"))
+        .map(|r| format!("{} {}", r.method, r.url.path()))
+        .collect()
+}
+
+/// The request that reads the record of `user_id`.
+fn user_read(user_id: Uuid) -> String {
+    format!("GET /admin/realms/platform/users/{user_id}")
+}
+
+/// The request that reads the groups of `user_id`.
+fn groups_read(user_id: Uuid) -> String {
+    format!("GET /admin/realms/platform/users/{user_id}/groups")
+}
+
+/// A Keycloak user record with the given `attributes`.
+fn kc_user(user_id: Uuid, attributes: &serde_json::Value) -> ResponseTemplate {
+    kc_user_named(user_id, "alice", attributes)
+}
+
+/// [`kc_user`] with another username.
+fn kc_user_named(
+    user_id: Uuid,
+    username: &str,
+    attributes: &serde_json::Value,
+) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "id": user_id.to_string(),
+        "username": username,
+        "email": "alice@example.com",
+        "firstName": "Alice",
+        "lastName": "Partner",
+        "attributes": attributes,
+    }))
+}
+
+#[tokio::test]
+async fn get_user_projects_a_verified_user_with_one_point_request() {
+    let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+
+    for user_type in ["user", CUSTOM_USER_TYPE] {
+        let (result, admin_calls) = get_member_with_response(
+            tenant_id,
+            user_id,
+            kc_user(
+                user_id,
+                &serde_json::json!({
+                    "tenant_id": [tenant_id.to_string()],
+                    "user_type": [user_type],
+                }),
+            ),
+        )
+        .await;
+
+        let user = result.expect("a verified user is returned");
+        assert_eq!(user.id, user_id);
+        assert_eq!(user.username, "alice");
+        assert_eq!(user.email.as_deref(), Some("alice@example.com"));
+        assert_eq!(user.first_name.as_deref(), Some("Alice"));
+        assert_eq!(user.last_name.as_deref(), Some("Partner"));
+        // The whole point of the operation: the tenant is never enumerated.
+        assert_eq!(admin_calls, [user_read(user_id)]);
+    }
+}
+
+/// An absent user, a user of another tenant and a service account must be
+/// indistinguishable, down to the text: otherwise the read tells a tenant
+/// administrator which ids exist elsewhere in a shared realm.
+#[tokio::test]
+async fn get_user_does_not_tell_foreign_records_from_absent_ones() {
+    let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let responses = [
+        ("absent", ResponseTemplate::new(404)),
+        ("gone", ResponseTemplate::new(410)),
+        (
+            "bound to another tenant",
+            kc_user(
+                user_id,
+                &serde_json::json!({
+                    "tenant_id": [Uuid::new_v4().to_string()],
+                    "user_type": ["user"],
+                }),
+            ),
+        ),
+        (
+            // The foreign binding decides alone: its broken type must not
+            // surface as a different answer, nor cause a read of its groups.
+            "bound to another tenant, no type",
+            kc_user(
+                user_id,
+                &serde_json::json!({ "tenant_id": [Uuid::new_v4().to_string()] }),
+            ),
+        ),
+        (
+            "bound to another tenant, empty type",
+            kc_user(
+                user_id,
+                &serde_json::json!({
+                    "tenant_id": [Uuid::new_v4().to_string()],
+                    "user_type": [],
+                }),
+            ),
+        ),
+        (
+            "bound to another tenant, unknown type",
+            kc_user(
+                user_id,
+                &serde_json::json!({
+                    "tenant_id": [Uuid::new_v4().to_string()],
+                    "user_type": ["robot"],
+                }),
+            ),
+        ),
+        (
+            "bound to another tenant, no type, named like the user of a client",
+            kc_user_named(
+                user_id,
+                "service-account-billing",
+                &serde_json::json!({ "tenant_id": [Uuid::new_v4().to_string()] }),
+            ),
+        ),
+        (
+            "service account of this tenant",
+            kc_user(
+                user_id,
+                &serde_json::json!({
+                    "tenant_id": [tenant_id.to_string()],
+                    "user_type": ["gts.cf.core.security.subject_service.v1~"],
+                }),
+            ),
+        ),
+        (
+            "service account of this tenant, older type value",
+            kc_user(
+                user_id,
+                &serde_json::json!({
+                    "tenant_id": [tenant_id.to_string()],
+                    "user_type": ["gts.cf.core.security.subject_service_principal.v1~"],
+                }),
+            ),
+        ),
+    ];
+
+    let mut details = HashSet::new();
+    for (case, response) in responses {
+        let (result, admin_calls) = get_member_with_response(tenant_id, user_id, response).await;
+        let err = result.expect_err(case);
+        let PluginError::UserOpNotFound { detail } = err else {
+            panic!("{case}: expected UserOpNotFound, got {err:?}");
+        };
+        details.insert(detail);
+        assert_eq!(admin_calls, [user_read(user_id)], "{case}");
+    }
+    assert_eq!(details.len(), 1, "every case reads the same: {details:?}");
+}
+
+/// A record that cannot be vouched for is not an absent user: an answer of
+/// "not found" would let a deletion finish without deleting anything.
+#[tokio::test]
+async fn get_user_reports_a_record_it_cannot_vouch_for() {
+    let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let bound = tenant_id.to_string();
+    let attributes = [
+        ("no tenant", serde_json::json!({ "user_type": ["user"] })),
+        ("neither tenant nor type", serde_json::json!({})),
+        (
+            "empty tenant",
+            serde_json::json!({ "tenant_id": [], "user_type": ["user"] }),
+        ),
+        (
+            "malformed tenant",
+            serde_json::json!({ "tenant_id": ["acme"], "user_type": ["user"] }),
+        ),
+        (
+            // Including this tenant does not make an ambiguous binding valid.
+            "two tenants",
+            serde_json::json!({
+                "tenant_id": [bound, Uuid::new_v4().to_string()],
+                "user_type": ["user"],
+            }),
+        ),
+        (
+            "two types",
+            serde_json::json!({
+                "tenant_id": [bound],
+                "user_type": ["user", crate::config::SUBJECT_SERVICE_TYPE],
+            }),
+        ),
+        (
+            "unknown type",
+            serde_json::json!({ "tenant_id": [bound], "user_type": ["robot"] }),
+        ),
+        (
+            "empty string as type",
+            serde_json::json!({ "tenant_id": [bound], "user_type": [""] }),
+        ),
+        (
+            "blank type",
+            serde_json::json!({ "tenant_id": [bound], "user_type": [" "] }),
+        ),
+        (
+            "type that is not a string",
+            serde_json::json!({ "tenant_id": [bound], "user_type": [null] }),
+        ),
+        (
+            "type outside a list",
+            serde_json::json!({ "tenant_id": [bound], "user_type": "user" }),
+        ),
+        (
+            // A `null` is a value of another JSON type, not an absent one.
+            "null type",
+            serde_json::json!({ "tenant_id": [bound], "user_type": null }),
+        ),
+        ("no attributes", serde_json::Value::Null),
+    ];
+    let mut responses: Vec<(&str, ResponseTemplate)> = attributes
+        .into_iter()
+        .map(|(case, attributes)| (case, kc_user(user_id, &attributes)))
+        .collect();
+    let typed = serde_json::json!({ "tenant_id": [bound], "user_type": ["user"] });
+    let untyped = serde_json::json!({ "tenant_id": [bound] });
+    for (another_id, no_id, attributes) in [
+        ("another id", "no id", typed),
+        ("another id, no type", "no id, no type", untyped),
+    ] {
+        responses.push((another_id, kc_user(Uuid::new_v4(), &attributes)));
+        responses.push((
+            no_id,
+            ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "username": "alice", "attributes": attributes }),
+            ),
+        ));
+    }
+
+    for (case, response) in responses {
+        let (result, admin_calls) = get_member_with_response(tenant_id, user_id, response).await;
+        let err = result.expect_err(case);
+        assert!(
+            matches!(err, PluginError::UserOpInvalidRecord { .. }),
+            "{case}: expected UserOpInvalidRecord, got {err:?}"
+        );
+        assert_eq!(admin_calls, [user_read(user_id)], "{case}");
+    }
+}
+
+/// The two ways in which a record of `tenant_id` can have no type.
+fn untyped_attributes(tenant_id: Uuid) -> [(&'static str, serde_json::Value); 2] {
+    let bound = tenant_id.to_string();
+    [
+        ("no type", serde_json::json!({ "tenant_id": [bound] })),
+        (
+            "empty type",
+            serde_json::json!({ "tenant_id": [bound], "user_type": [] }),
+        ),
+    ]
+}
+
+/// Imported and federated users may have no type. A service account that
+/// Account Management made always has one and never joins the tenant group,
+/// so the group tells a person from a service here.
+#[tokio::test]
+async fn get_user_returns_a_user_without_a_type_who_is_in_the_tenant_group() {
+    let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut groups = many_groups();
+    groups.push(TENANT_GROUP);
+
+    for (case, attributes) in untyped_attributes(tenant_id) {
+        let (result, admin_calls) = get_user_with_responses(
+            tenant_id,
+            user_id,
+            kc_user(user_id, &attributes),
+            user_groups(&groups),
+        )
+        .await;
+
+        let user = result.expect(case);
+        assert_eq!(user.id, user_id, "{case}");
+        assert_eq!(user.username, "alice", "{case}");
+        assert_eq!(
+            admin_calls,
+            [user_read(user_id), groups_read(user_id)],
+            "{case}: the groups of the user are read, never the members of a group"
+        );
+    }
+}
+
+#[tokio::test]
+async fn get_user_cannot_vouch_for_a_user_without_a_type_outside_the_tenant_group() {
+    let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+
+    for (case, attributes) in untyped_attributes(tenant_id) {
+        for groups in [Vec::new(), many_groups()] {
+            let (result, admin_calls) = get_user_with_responses(
+                tenant_id,
+                user_id,
+                kc_user(user_id, &attributes),
+                user_groups(&groups),
+            )
+            .await;
+
+            let err = result.expect_err(case);
+            let PluginError::UserOpInvalidRecord { detail } = err else {
+                panic!("{case}: expected UserOpInvalidRecord, got {err:?}");
+            };
+            assert!(
+                detail.contains("user_type") && detail.contains("tenant group"),
+                "{case}: the reason names both ways to fix the user, got {detail}"
+            );
+            assert_eq!(
+                admin_calls,
+                [user_read(user_id), groups_read(user_id)],
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A group read that failed says nothing about the membership, so it neither
+/// makes the user a person of this tenant nor marks the record as broken.
+#[tokio::test]
+async fn get_user_with_a_failed_group_read_is_unavailable() {
+    let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+    for (case, groups_response) in [
+        ("5xx", ResponseTemplate::new(503)),
+        ("403", ResponseTemplate::new(403)),
+        ("404", ResponseTemplate::new(404)),
+        (
+            "not JSON",
+            ResponseTemplate::new(200).set_body_string("<html>"),
+        ),
+        (
+            "a group without an id",
+            ResponseTemplate::new(200).set_body_json(serde_json::json!([{ "name": "acme" }])),
+        ),
+    ] {
+        let (result, mut admin_calls) = get_user_with_responses(
+            tenant_id,
+            user_id,
+            kc_user(
+                user_id,
+                &serde_json::json!({ "tenant_id": [tenant_id.to_string()] }),
+            ),
+            groups_response,
+        )
+        .await;
+        // The transport repeats a read that ended in a 5xx.
+        admin_calls.dedup();
+
+        let err = result.expect_err(case);
+        assert!(
+            matches!(err, PluginError::UserOpUnavailable { .. }),
+            "{case}: expected UserOpUnavailable, got {err:?}"
+        );
+        assert_eq!(
+            admin_calls,
+            [user_read(user_id), groups_read(user_id)],
+            "{case}"
+        );
+    }
+}
+
+/// Keycloak gives the user of every client a name with this prefix. Without a
+/// type such a record is a service account whatever group it is in, and so is
+/// one whose name is not there to be checked.
+#[tokio::test]
+async fn get_user_never_takes_the_user_of_a_client_for_a_person() {
+    let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+
+    for (case, attributes) in untyped_attributes(tenant_id) {
+        for response in [
+            kc_user_named(user_id, "service-account-billing", &attributes),
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": user_id.to_string(),
+                "attributes": attributes,
+            })),
+        ] {
+            let (result, admin_calls) =
+                get_member_with_response(tenant_id, user_id, response).await;
+
+            let err = result.expect_err(case);
+            assert!(
+                matches!(err, PluginError::UserOpInvalidRecord { .. }),
+                "{case}: expected UserOpInvalidRecord, got {err:?}"
+            );
+            assert_eq!(admin_calls, [user_read(user_id)], "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn get_user_outage_is_unavailable() {
+    let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+    for (case, response) in [
+        ("5xx", ResponseTemplate::new(503)),
+        ("403", ResponseTemplate::new(403)),
+        (
+            "not JSON",
+            ResponseTemplate::new(200).set_body_string("<html>"),
+        ),
+    ] {
+        let (result, _) = get_member_with_response(tenant_id, user_id, response).await;
+        let err = result.expect_err(case);
+        assert!(
+            matches!(err, PluginError::UserOpUnavailable { .. }),
+            "{case}: expected UserOpUnavailable, got {err:?}"
+        );
+    }
+}
+
+/// A rotated realm-admin secret shows up as one 401. The read must survive
+/// it like every other user operation does.
+#[tokio::test]
+async fn get_user_retries_once_after_a_401() {
+    let server = MockServer::start().await;
+    temp_env::async_with_vars([("TEST_REALM_ADMIN_SECRET", Some("ra"))], async move {
+        let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+        mount_token_endpoint(&server, "platform").await;
+        Mock::given(method("GET"))
+            .and(path(format!("/admin/realms/platform/users/{user_id}")))
+            .respond_with(ResponseTemplate::new(401))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        mount_user_binding_returns(&server, "platform", user_id, tenant_id).await;
+
+        let user = build_facade(&server)
+            .get_user_inner(
+                &build_system_ctx(Uuid::nil()),
+                &get_user_req(tenant_id, user_id),
+            )
+            .await
+            .expect("the retry succeeds");
+        assert_eq!(user.id, user_id);
+    })
+    .await;
+}
+
+/// The secret can also be rotated between the two reads of a user without a
+/// type. One 401 on the group read is survived; a second one is no answer.
+#[tokio::test]
+async fn get_user_retries_the_group_read_once_after_a_401() {
+    for (case, rejections) in [("one 401", 1), ("401 again", 2)] {
+        let server = MockServer::start().await;
+        temp_env::async_with_vars([("TEST_REALM_ADMIN_SECRET", Some("ra"))], async move {
+            let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+            mount_token_endpoint(&server, "platform").await;
+            Mock::given(method("GET"))
+                .and(path(format!("/admin/realms/platform/users/{user_id}")))
+                .respond_with(kc_user(
+                    user_id,
+                    &serde_json::json!({ "tenant_id": [tenant_id.to_string()] }),
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!(
+                    "/admin/realms/platform/users/{user_id}/groups"
+                )))
+                .respond_with(ResponseTemplate::new(401))
+                .up_to_n_times(rejections)
+                .mount(&server)
+                .await;
+            mount_user_groups(&server, user_id, &[TENANT_GROUP]).await;
+
+            let result = build_facade(&server)
+                .get_user_inner(
+                    &build_system_ctx(Uuid::nil()),
+                    &get_user_req(tenant_id, user_id),
+                )
+                .await;
+
+            if rejections == 1 {
+                assert_eq!(result.expect(case).id, user_id, "{case}");
+            } else {
+                // The SDK boundary answers a leaked `KcRest` as `Unavailable`.
+                let err = result.expect_err(case);
+                assert!(
+                    matches!(
+                        err,
+                        PluginError::KcRest {
+                            status: KcStatusKind::Http(401),
+                            ..
+                        }
+                    ),
+                    "{case}: expected the 401, got {err:?}"
+                );
+            }
+            assert_eq!(
+                admin_calls(&server).await,
+                [
+                    user_read(user_id),
+                    groups_read(user_id),
+                    groups_read(user_id)
+                ],
+                "{case}: only the refused request is repeated"
+            );
+        })
+        .await;
+    }
 }

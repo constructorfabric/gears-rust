@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::{
     BackoffKind, BootstrapAdminConfig, JitterKind, RealmAdminConfig, SecretFromEnv,
-    ServiceAccountConfig,
+    ServiceAccountConfig, UserFacadeConfig,
 };
 
 #[test]
@@ -440,6 +440,47 @@ fn realm_create_timeout_ms_explicit_value_must_be_non_zero_and_below_provision_t
             detail.contains("keycloak.realm_create_timeout_ms")
                 && detail.contains("tenant_facade.provision_timeout_ms"),
             "the error must name both keys: {detail}"
+        );
+    }
+}
+
+fn user_facade_config(yaml: &str) -> UserFacadeConfig {
+    serde_saphyr::from_str(yaml).expect("valid yaml")
+}
+
+#[test]
+fn additional_user_types_default_to_none() {
+    let cfg = user_facade_config("{}");
+    assert_eq!(cfg.additional_user_types, Vec::<String>::new());
+    assert!(cfg.validate().is_ok());
+}
+
+#[test]
+fn additional_user_types_accept_a_custom_type() {
+    let cfg = user_facade_config("additional_user_types: [contractor]");
+    assert!(cfg.validate().is_ok());
+    assert_eq!(cfg.additional_user_types, vec!["contractor".to_owned()]);
+}
+
+/// A blank or padded entry can never match a stored type, and the service
+/// type would turn machine identities into users.
+#[test]
+fn additional_user_types_reject_unusable_and_service_types() {
+    for bad in [
+        "",
+        "  ",
+        " contractor",
+        "gts.cf.core.security.subject_service.v1~",
+        "gts.cf.core.security.subject_service_principal.v1~",
+    ] {
+        let cfg = user_facade_config(&format!("additional_user_types: ['{bad}']"));
+        let err = cfg.validate().expect_err("must be rejected");
+        let PluginError::Config { detail } = err else {
+            unreachable!("must be a typed config error");
+        };
+        assert!(
+            detail.contains("user_facade.additional_user_types"),
+            "the error must name the key: {detail}"
         );
     }
 }

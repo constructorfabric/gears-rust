@@ -23,6 +23,7 @@ fn user_op_as_str_stable() {
     assert_eq!(UserOp::ProvisionUser.as_str(), "provision_user");
     assert_eq!(UserOp::DeprovisionUser.as_str(), "deprovision_user");
     assert_eq!(UserOp::ListUsers.as_str(), "list_users");
+    assert_eq!(UserOp::GetUser.as_str(), "get_user");
 }
 
 #[test]
@@ -36,6 +37,7 @@ fn plugin_op_as_str_stable() {
     assert_eq!(PluginOp::ProvisionTenant.as_str(), "provision_tenant");
     assert_eq!(PluginOp::DeprovisionTenant.as_str(), "deprovision_tenant");
     assert_eq!(PluginOp::ListUsers.as_str(), "list_users");
+    assert_eq!(PluginOp::GetUser.as_str(), "get_user");
     assert_eq!(PluginOp::SaCreate.as_str(), "sa_create");
     assert_eq!(PluginOp::SaRotateSecret.as_str(), "sa_rotate_secret");
     assert_eq!(PluginOp::SaRevoke.as_str(), "sa_revoke");
@@ -138,6 +140,12 @@ fn failure_variant_constants_match_failure_variant_label() {
                 detail: String::new(),
             },
             "user_op_unsupported",
+        ),
+        (
+            PluginError::UserOpInvalidRecord {
+                detail: String::new(),
+            },
+            "user_op_invalid_record",
         ),
         (
             PluginError::SaInvalidInput {

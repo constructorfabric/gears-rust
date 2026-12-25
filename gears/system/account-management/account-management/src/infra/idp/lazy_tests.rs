@@ -25,12 +25,13 @@ use toolkit_gts::gts_id;
 
 use account_management_sdk::{
     IdpDeprovisionFailure, IdpDeprovisionTenantRequest, IdpDeprovisionUserRequest,
-    IdpListServiceAccountsRequest, IdpListUsersRequest, IdpNewUser, IdpPluginClient,
-    IdpPluginSpecV1, IdpProvisionFailure, IdpProvisionResult, IdpProvisionServiceAccountRequest,
-    IdpProvisionTenantRequest, IdpProvisionUserRequest, IdpRevokeServiceAccountRequest,
-    IdpRotateServiceAccountSecretRequest, IdpServiceAccountCredentials, IdpServiceAccountFailure,
-    IdpServiceAccountSummary, IdpTenantContext, IdpUpdateUserRequest, IdpUser,
-    IdpUserOperationFailure, IdpUserPagination, IdpUserPatch,
+    IdpGetUserRequest, IdpListServiceAccountsRequest, IdpListUsersRequest, IdpNewUser,
+    IdpPluginClient, IdpPluginSpecV1, IdpProvisionFailure, IdpProvisionResult,
+    IdpProvisionServiceAccountRequest, IdpProvisionTenantRequest, IdpProvisionUserRequest,
+    IdpRevokeServiceAccountRequest, IdpRotateServiceAccountSecretRequest,
+    IdpServiceAccountCredentials, IdpServiceAccountFailure, IdpServiceAccountSummary,
+    IdpTenantContext, IdpUpdateUserRequest, IdpUser, IdpUserOperationFailure, IdpUserPagination,
+    IdpUserPatch,
 };
 use gts::GtsTypeId;
 use toolkit::ClientHub;
@@ -157,6 +158,17 @@ impl IdpPluginClient for RecordingIdpPlugin {
         })
     }
 
+    async fn get_user(
+        &self,
+        _ctx: &SecurityContext,
+        _req: &IdpGetUserRequest,
+    ) -> Result<IdpUser, IdpUserOperationFailure> {
+        self.record("get_user");
+        Err(IdpUserOperationFailure::UnsupportedOperation {
+            detail: "recorded".into(),
+        })
+    }
+
     async fn list_users(
         &self,
         _ctx: &SecurityContext,
@@ -267,6 +279,13 @@ async fn forwards_every_idp_trait_method_to_the_resolved_plugin() {
         .await,
     );
     drop(
+        lazy.get_user(
+            &security,
+            &IdpGetUserRequest::new(tenant_context(), user_id),
+        )
+        .await,
+    );
+    drop(
         lazy.list_users(
             &security,
             &IdpListUsersRequest::new(tenant_context(), IdpUserPagination::default()),
@@ -314,6 +333,7 @@ async fn forwards_every_idp_trait_method_to_the_resolved_plugin() {
             "provision_user",
             "deprovision_user",
             "update_user",
+            "get_user",
             "list_users",
             "provision_service_account",
             "rotate_service_account_secret",
@@ -532,4 +552,34 @@ async fn a_failed_discovery_page_is_unresolvable_not_a_partial_selection() {
         .await
         .expect_err("a failed page leaves the plugin unresolved");
     assert_eq!(err.as_metric_label(), "clean_failure", "got {err:?}");
+}
+
+/// A required plugin that is not there yet is an outage for the point
+/// read, not an absent user.
+#[tokio::test]
+async fn get_user_without_a_required_plugin_is_unavailable() {
+    let lazy = LazyIdpProvider::new(
+        Arc::new(ClientHub::new()),
+        registry_with(Vec::new()),
+        "cf".into(),
+        true,
+    );
+    let req = IdpGetUserRequest::new(
+        IdpTenantContext::new(
+            Uuid::from_u128(0xC11D),
+            "child",
+            GtsTypeId::new(gts_id!("cf.core.am.tenant_type.v1~cf.core.am.customer.v1~")),
+            None,
+        ),
+        Uuid::from_u128(0xA11CE),
+    );
+
+    let err = lazy
+        .get_user(&ctx(), &req)
+        .await
+        .expect_err("no plugin resolves");
+    assert!(
+        matches!(err, IdpUserOperationFailure::Unavailable { .. }),
+        "{err:?}"
+    );
 }
