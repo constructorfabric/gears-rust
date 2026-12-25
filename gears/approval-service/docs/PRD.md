@@ -375,7 +375,7 @@ A policy **MUST** be able to forbid auto-approval entirely (human approval only)
 
 An auto-approved verdict **MUST** name the auto-approval rule. When the verification call has the register option, the system **MUST** record the automatic approval in audit.
 
-- **Rationale**: Manual approval of every request does not scale. Administrators build automatic policies such as "approve purchase orders below 1,000" or "approve read access to non-production repositories" while staying auditable and within ancestor limits. A requirement that an ancestor set explicitly at runtime is not undone by a descendant's automation unless the ancestor allows it, and automation never replaces the owner of an owner-only resource.
+- **Rationale**: Manual approval of every request does not scale. Administrators build automatic policies such as "approve purchase orders below 1,000" or "approve read access to non-production repositories" while staying auditable and within ancestor limits. The principle is that a default can be automated and a deliberate restriction cannot: a requirement that comes from a gear default or a configuration file rule is a default, so any tenant may automate it within the other limits, while a requirement that an ancestor set explicitly at runtime is not undone by a descendant's automation unless the ancestor allows it. Automation never replaces the owner of an owner-only resource.
 - **Actors**: `cpt-cf-approval-service-actor-admin`
 - **Covers**: `cpt-cf-approval-service-upreq-auto-approval`, `cpt-cf-approval-service-upreq-threshold-evaluation`
 
