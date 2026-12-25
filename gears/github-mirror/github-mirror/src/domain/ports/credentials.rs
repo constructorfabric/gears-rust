@@ -4,7 +4,6 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use github_mirror_sdk::CredentialRef;
 use toolkit_security::SecurityContext;
 
 use crate::domain::error::DomainError;
@@ -13,12 +12,12 @@ use crate::domain::ports::github::GithubPort;
 /// GitHub clients keyed by the credential they read with.
 ///
 /// Every call reads the secret again, so a rotated token is picked up by the
-/// next sync. Two references that hold the same token share one client, and
-/// with it one rate-limit admission controller (ADR-0003): GitHub budgets
-/// per token, not per reference.
+/// next sync. Two keys that hold the same token share one client, and with
+/// it one rate-limit admission controller (ADR-0003): GitHub budgets per
+/// token, not per key.
 #[async_trait]
 pub trait GithubCredentials: Send + Sync {
-    /// The client that reads GitHub with the secret `reference` names, read
+    /// The client that reads GitHub with the secret stored under `key`, read
     /// from the credential store as `ctx`.
     ///
     /// # Errors
@@ -29,6 +28,6 @@ pub trait GithubCredentials: Send + Sync {
     async fn client_for(
         &self,
         ctx: &SecurityContext,
-        reference: &CredentialRef,
+        key: &str,
     ) -> Result<Arc<dyn GithubPort>, DomainError>;
 }

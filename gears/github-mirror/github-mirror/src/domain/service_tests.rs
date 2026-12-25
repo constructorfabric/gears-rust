@@ -30,6 +30,10 @@ fn session(created_at: String) -> SyncSessionRecord {
         started_at: None,
         ended_at: None,
         updated_at: None,
+        scope: None,
+        since: None,
+        credential_key: None,
+        credential_key_is_candidate: false,
     }
 }
 
@@ -132,7 +136,8 @@ fn job(telemetry_file: Option<&str>) -> SyncJob {
         telemetry_file: telemetry_file.map(ToOwned::to_owned),
         max_concurrent_tasks: None,
         access_scope: toolkit_security::AccessScope::default(),
-        credential: crate::domain::service::SyncCredential::default(),
+        credential_key_is_candidate: false,
+        github: None,
         claim: None,
     }
 }

@@ -324,11 +324,6 @@ fn register_sync_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router 
             "Credential-store key of the GitHub token to sync with; omit to keep the \
              repository's bound credential, or to sync without a token",
         )
-        .query_param(
-            "credential_tenant_id",
-            false,
-            "Tenant of `credential_key`; defaults to the caller's own, and no other is accepted",
-        )
         .handler(handlers::sync_repository)
         .json_response_with_schema::<dto::SyncAcceptedDto>(
             openapi,

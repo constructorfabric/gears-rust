@@ -1093,3 +1093,39 @@ async fn open_actions_scope_fetches_jobs_only_for_runs_on_an_open_pull_head() {
         "only run 82 sits on the head of open pull 12; run 81 is on c2"
     );
 }
+
+#[tokio::test]
+async fn a_resume_of_a_malformed_repository_name_is_refused() {
+    let service = common::service("https://api.github.com").await;
+    let router = router_for(service, common::caller());
+
+    for repo in ["widget", "acme/widget/x", "acme/wid%20get"] {
+        let response = post(
+            router.clone(),
+            &format!("/github-mirror/v1/sync/resume?repo={repo}"),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "repo={repo}");
+    }
+}
+
+#[tokio::test]
+async fn a_sync_naming_a_credential_tenant_is_refused_and_queues_nothing() {
+    let service = common::service("https://api.github.com").await;
+    let mut pump = common::SyncPump::take(&service).await;
+    let router = router_for(Arc::clone(&service), common::caller());
+
+    let response = post(
+        router,
+        "/github-mirror/v1/repos/acme/widget/sync?credential_tenant_id=7c9e6679-7425-40de-944b-e07fc1f90ae7",
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(
+        body["context"]["field_violations"][0]["field"], "credential_tenant_id",
+        "the body must name the parameter at fault: {body}"
+    );
+    assert_eq!(pump.drain(&service).await, 0);
+}

@@ -44,7 +44,7 @@ pub trait GithubMirrorClientV1: Send + Sync {
         name: &str,
     ) -> Result<SyncSummary, CanonicalError>;
 
-    /// [`Self::sync_repository`] on the caller's terms: `options.credential`
+    /// [`Self::sync_repository`] on the caller's terms: `options.credential_key`
     /// names the secret in the credential store the sync reads GitHub with.
     ///
     /// A sync never falls back to another token: a credential that cannot
@@ -64,7 +64,7 @@ pub trait GithubMirrorClientV1: Send + Sync {
         name: &str,
         options: SyncOptions,
     ) -> Result<SyncSummary, CanonicalError> {
-        if options.credential.is_some() {
+        if options.credential_key.is_some() {
             return Err(CanonicalError::internal(
                 "this github-mirror client cannot sync with a named credential",
             )

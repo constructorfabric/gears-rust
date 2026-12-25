@@ -8,7 +8,6 @@ fn stored(last_seen: Option<&str>) -> SyncWatermarkRecord {
         repo_id: 1,
         family: "issues".to_owned(),
         last_seen_updated_at: last_seen.map(ToOwned::to_owned),
-        page1_etag: None,
         stage_etags: std::collections::BTreeMap::new(),
         last_head_sha: None,
         sweep_in_progress: false,
