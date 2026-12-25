@@ -24,6 +24,7 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 | Errors (`CanonicalError`, RFC 9457 wire format) | `05_errors_rfc9457.md` | `docs/arch/errors/DESIGN.md` |
 | Lifecycle, background tasks, cancellation | `08_lifecycle_stateful_tasks.md` | |
 | Out-of-Process / gRPC / SDK pattern | `09_oop_grpc_sdk_pattern.md` | |
+| Secure calls between gears, mTLS, mesh and certificate rotation (proposed for 1.0) | [17_mtls_between_processes.md](17_mtls_between_processes.md) | [ADR-0013](../arch/toolkit-oop/ADR/0013-cpt-cf-adr-encryption-between-processes.md) |
 | Domain model macro, DDD enforcement | `02_gear_layout_and_sdk_pattern.md` (§ Domain types) | Architecture lint DE0309 (via `cargo gears lint`) |
 | New-gear checklist, index of per-topic checklists, test security contexts | `10_checklists_and_templates.md` | |
 | Unit & integration testing (philosophy, patterns, infrastructure) | `12_unit_testing.md` | |
@@ -70,6 +71,7 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 - `14_db_behavior_testing.md` – DB-behavior testing as a third test layer: rules with no exceptions and the audit method; load- and guarantee-dependent choices are in `docs/arch/database/TRADEOFFS.md`.
 - `15_testing_and_ci.md` – Test pyramid, coverage thresholds and where they are enforced, unit/integration/E2E/fuzz commands, CI jobs, architecture lints.
 - `16_defect_class_to_control_map.md` – The inverse lookup: given a class of defect (tenant bypass, missing gate, global tables, wire/storage type mismatch, error classification, disclosure, in-process bypass, N+1, write-skew, API completeness, coverage that proves nothing), which control is supposed to catch it. Use it to find the class a defect belongs to, and to check that an applicable class has a control rather than an intention.
+- [17_mtls_between_processes.md](17_mtls_between_processes.md) – Proposed Gears 1.0 architecture for native mTLS and service meshes, certificate renewal and operator responsibilities.
 
 ## Designs and ADRs
 

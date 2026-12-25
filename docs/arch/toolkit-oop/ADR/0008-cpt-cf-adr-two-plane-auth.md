@@ -114,7 +114,8 @@ for.
   Deployment requirement: TLS with server certificate verification on the whole path, or an explicitly trusted mesh
   with mTLS or trusted TLS termination. AuthN REST clients refuse plaintext endpoints by default. A trusted
   mesh exposing an HTTP endpoint to the client requires an explicit `require_tls: false` on that dependency.
-  Other contracts keep the platform default.
+  Other contracts keep the platform default. [ADR-0013](0013-cpt-cf-adr-encryption-between-processes.md#exemptions)
+  (proposed) keeps this rule in every protection mode; under `native` the opt-out is a start-up error.
 * **Caching window vs revocation window.** The remote client caches results, because every hop would otherwise pay a
   network call. Reuse is bounded by the plugin's cache policy, the SDK's ceiling and the credential's expiry; no layer
   extends it. This is a caching window, not a revocation guarantee, and `fresh` is not an online revocation check. The
@@ -205,6 +206,10 @@ the matching carrier.
 The platform carrier is phase-specific: Phase 1 uses the `X-ToolKit-Internal-Token` header, Phase 2 (mTLS+SPIFFE)
 moves it to the connection-level handshake and drops the per-request header. The type marker is stable either way —
 codegen keys off the context type, so signatures don't change across phases.
+
+> **Amended by [ADR-0013 (Encryption Between Processes)](0013-cpt-cf-adr-encryption-between-processes.md) (proposed).**
+> mTLS between processes arrives before Phase 2 and protects the channel only. The per-request header is kept under it
+> until the SPIFFE phase.
 
 Two responsibilities are deliberately split:
 
