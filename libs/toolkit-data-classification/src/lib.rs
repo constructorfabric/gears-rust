@@ -219,6 +219,7 @@ pub struct Issue {
 /// Where an [`Issue`] is. The two kinds of paths look alike, and `/properties/a`
 /// is valid as both.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum IssueLocation {
     /// A JSON Pointer into the schema document, from [`lint_schema`].
     Schema(String),
