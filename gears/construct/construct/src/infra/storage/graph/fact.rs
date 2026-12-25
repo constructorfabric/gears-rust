@@ -572,9 +572,12 @@ fn produced_at(node_key: &str, at: &Value) -> Option<OffsetDateTime> {
         .ok()
 }
 
-/// Whether `node` is of a person's kind that `schema` does not have: a node of a kind the host removed, which stays in
-/// graph storage, hidden, until it is forgotten. It is not a fact of the profile, and not a defect either.
+/// Whether `node` is of a person's kind that `schema` does not have: a node of a kind the host removed, or of one of
+/// the fixed person types a profile stored before the linked schema, which stays in graph storage, hidden, until it
+/// is forgotten. It is not a fact of the profile, and not a defect either: the subject sees it as an orphan and can
+/// forget it, and a write is not refused for it.
 #[must_use]
 pub fn of_removed_kind(schema: &Schema, node: &NodeView) -> bool {
-    Schema::node_kind_name(&node.type_id).is_some_and(|name| schema.node(name).is_none())
+    Schema::is_legacy_node_type(&node.type_id)
+        || Schema::node_kind_name(&node.type_id).is_some_and(|name| schema.node(name).is_none())
 }

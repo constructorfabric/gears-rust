@@ -153,6 +153,17 @@ impl Schema {
         is_a_person_s.then_some(name)
     }
 
+    /// Whether `type_id` is one of the four fixed person types (identity, role, skill, preference) that profiles
+    /// stored before the linked schema. They name no node kind of any person's schema.
+    #[must_use]
+    pub fn is_legacy_node_type(type_id: &str) -> bool {
+        type_id
+            .strip_prefix(NODE_BASE)
+            .and_then(|rest| rest.strip_prefix("cf.construct.person."))
+            .and_then(|rest| rest.strip_suffix(".v1~"))
+            .is_some_and(|name| matches!(name, "identity" | "role" | "skill" | "preference"))
+    }
+
     /// The type id of the node kind `name` for `prefix`.
     #[must_use]
     pub fn node_type_id(prefix: &SchemaPrefix, name: &str) -> String {

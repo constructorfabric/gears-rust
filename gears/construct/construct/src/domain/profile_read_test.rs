@@ -1004,6 +1004,49 @@ impl StoredProfiles for FullProfileStore {
     }
 }
 
+/// Nothing readable, but facts kept that no kind of the schema names.
+struct OnlyUnshownFacts;
+
+#[async_trait]
+impl StoredProfiles for OnlyUnshownFacts {
+    async fn stored(
+        &self,
+        _ctx: &SecurityContext,
+        _key: SubjectKey,
+    ) -> Result<Vec<StoredFact>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    async fn unshown(
+        &self,
+        _ctx: &SecurityContext,
+        _key: SubjectKey,
+    ) -> Result<usize, DomainError> {
+        Ok(3)
+    }
+}
+
+#[tokio::test]
+async fn a_profile_of_only_facts_that_cannot_be_shown_says_so_instead_of_looking_empty() {
+    let db = inmem_db().await;
+    let service = profile_service_over(
+        &db,
+        Arc::new(AllowResolver),
+        Arc::new(OnlyUnshownFacts),
+        Uuid::new_v4(),
+        Arc::default(),
+        CategoryCheck::OneCall,
+    );
+
+    let view = service
+        .read(&caller_in(Uuid::new_v4()), None, Uuid::new_v4())
+        .await
+        .unwrap();
+
+    assert!(view.categories.is_empty());
+    assert_eq!(view.unshown, 3);
+}
+
 #[tokio::test]
 async fn a_profile_too_large_to_read_is_the_gears_own_failure_not_a_precondition() {
     let db = inmem_db().await;
