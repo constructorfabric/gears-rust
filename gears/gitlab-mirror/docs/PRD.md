@@ -76,7 +76,7 @@ A local copy that is updated in small steps and served in GitLab's own format so
 - Keep the copy cheap to maintain: a repeat sync of an unchanged project with 1,000 or more merge requests uses at least 90% fewer requests than the first sync
 - Let programs written for GitLab's REST API read from the mirror by changing only the base URL and the credentials
 - Support gitlab.com and self-hosted servers side by side in one tenant
-- Never show one tenant's GitLab data, or confidential GitLab data, to someone who is not supposed to see it
+- Never show one tenant's GitLab data to another tenant
 
 ### 1.4 Glossary
 
@@ -84,14 +84,12 @@ A local copy that is updated in small steps and served in GitLab's own format so
 |------|------------|
 | Project | A GitLab repository together with its issues, merge requests and pipelines; GitHub calls it a repository |
 | Project Path | The full path of a project with all its groups, for example `group/subgroup/project`; GitLab allows up to 20 levels of groups |
-| Connection | A named link from a tenant to one GitLab server: the server's base URL, the credential to read it with, and whether confidential data is mirrored |
+| Connection | A named link from a tenant to one GitLab server: the server's base URL and the credential to read it with |
 | `id` and `iid` | GitLab's two numbers for an item: `id` is unique on the whole server, `iid` is unique inside one project and is the number people see (`#42`, `!42`) |
 | Merge Request | A proposed change to be merged; GitHub calls it a pull request |
 | Note | One comment in GitLab |
 | Discussion | A comment together with its replies, as GitLab groups them |
 | System Note | A note that GitLab writes by itself, for example "changed the milestone" |
-| Internal Note | A comment on a public item that only project members can read |
-| Confidential Issue | An issue that only project members with a high enough role can read, also inside a public project |
 | Activity Events | System notes plus GitLab's state, label and milestone events; together they replace GitHub's timeline |
 | Synchronization Session | One run of the sync for one project, with its settings, progress and result |
 | Conditional Request | A request that sends back a stored `ETag`; GitLab answers `304` when nothing changed |
@@ -184,7 +182,7 @@ A local copy that is updated in small steps and served in GitLab's own format so
 - A REST API with GitLab's own addresses, fields and ids
 - A small REST API of the gear's own for connections, syncs, sync status, sessions and telemetry
 - An SDK for other gears, a Rust library and a CLI
-- Tenant isolation, access control and separate handling of confidential data
+- Tenant isolation and access control
 - Raw response storage in the database or in files
 
 ### 4.2 Out of Scope
@@ -222,7 +220,7 @@ These are useful but not part of the first version. None of them is built in Git
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-fr-connection`
 
-A tenant **MUST** be able to have several connections, each with a name, the base URL of one GitLab server, a reference to a credential in the credential store, and a switch for confidential data. Connections **MUST** be created, listed, changed and deleted through the gear's REST API and the library.
+A tenant **MUST** be able to have several connections, each with a name, the base URL of one GitLab server, and a reference to a credential in the credential store. Connections **MUST** be created, listed, changed and deleted through the gear's REST API and the library.
 
 - The name **MUST** be unique inside the tenant and safe to use in a URL. The name `v1` **MUST** be refused, because the gear's own API uses it.
 - Every mirrored item **MUST** belong to exactly one connection, because GitLab ids are unique only inside one server: gitlab.com and a company's own server can both have a project 5.
@@ -445,9 +443,9 @@ After a sync the system **MUST** check that nothing is missing, read missing par
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-fr-removed-items`
 
-An item that was deleted in GitLab, or that the token can no longer see, **MUST** be removed from the mirror no later than the next full listing. The time between two full listings of a project **MUST** be configurable, with a default of 24 hours. A list that was not read to its end **MUST NOT** remove anything. An item that still exists in GitLab **MUST NOT** be removed because the list changed while it was read. Everything that belongs to a removed item, such as its comments, **MUST** go with it.
+An item that GitLab no longer returns **MUST** be removed from the mirror no later than the next full listing, whatever the reason. The time between two full listings of a project **MUST** be configurable, with a default of 24 hours. A list that was not read to its end **MUST NOT** remove anything. An item that still exists in GitLab **MUST NOT** be removed because the list changed while it was read. Everything that belongs to a removed item, such as its comments, **MUST** go with it.
 
-The same holds for a whole project. When a sync finds that GitLab no longer shows a mirrored project, because it was deleted or the token lost access to it, the system **MUST**:
+The same holds for a whole project. When a sync finds that GitLab no longer shows a mirrored project, whatever the reason, the system **MUST**:
 
 - make sure that the project did not only move, and that the answer is not a passing error
 - stop returning the project and its data through any interface, in the same sync
@@ -462,7 +460,7 @@ Two kinds of data are kept longer:
 - **Pipelines**: the full listing covers the newest 1,000 of a project. An older pipeline stays until the project is deleted from the mirror.
 - **Commits**: a commit that a force push took out of the branch stays, because merge requests and comments still refer to it.
 
-- **Rationale**: A list of changed items never shows what is gone. Without a regular full listing, a deleted issue, or one that became confidential, would stay readable in the mirror forever. The same is true for a deleted project.
+- **Rationale**: A list of changed items never shows what is gone. Without a regular full listing, an issue that GitLab no longer returns would stay readable in the mirror forever. The same is true for a deleted project.
 - **Actors**: `cpt-cf-gitlab-mirror-actor-gitlab-rest`
 
 ### 5.6 Storage and Persistence
@@ -475,7 +473,7 @@ The system **MUST** keep raw GitLab responses with their URL, status, time, vali
 
 Raw responses **MUST** be stored per tenant and connection and **MUST NOT** be shared between tenants, also for public projects. They **MUST NOT** be readable through any API.
 
-- **Rationale**: GitHub Mirror shares responses of public repositories between tenants. In GitLab a public project can hold confidential issues and internal notes, so a shared response could show them to another tenant.
+- **Rationale**: GitHub Mirror shares responses of public repositories between tenants. In GitLab two tokens can get different answers for the same public project, so a shared response could show a tenant what its own token does not get.
 - **Actors**: `cpt-cf-gitlab-mirror-actor-storage-backend`, `cpt-cf-gitlab-mirror-actor-filesystem-cache`
 
 #### Normalized Entity Storage
@@ -574,24 +572,10 @@ Connections, mirrored items, raw responses, sessions and settings **MUST** belon
 
 Every REST, SDK and CLI operation **MUST** be authenticated and authorized by the platform. Inside a tenant, everyone who is allowed to read a project **MUST** see the same mirrored data; the mirror does not rebuild GitLab's own roles. A GitLab token sent to the mirror's API **MUST NOT** be accepted as a login, forwarded or logged.
 
-- **Rationale**: The platform decides who may read. Clients written for GitLab may send a GitLab token by mistake.
+The system **MUST** treat every item that GitLab returns for the token of a connection in the same way, whoever can read it in GitLab, and **MUST NOT** depend on the reason why GitLab does not return an item.
+
+- **Rationale**: The platform decides who may read, and GitLab decides what the token gets. Clients written for GitLab may send a GitLab token by mistake.
 - **Actors**: `cpt-cf-gitlab-mirror-actor-platform-admin`, `cpt-cf-gitlab-mirror-actor-api-consumer`, `cpt-cf-gitlab-mirror-actor-cli-operator`
-
-#### Confidential Data
-
-- [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-fr-confidential-data`
-
-Confidential issues and internal notes **MUST NOT** be mirrored unless the connection turns them on. The switch is off by default.
-
-- With the switch off, they **MUST NOT** be stored in any form, raw responses included.
-- A sync that is running while the switch is turned off **MUST NOT** store confidential data after that moment.
-- When an issue becomes confidential, or the switch is turned off, data that was mirrored before **MUST** be removed, raw responses included. This **MUST** happen in the next sync when the token can see the issue, and no later than the next full listing (`cpt-cf-gitlab-mirror-fr-removed-items`) when it cannot.
-- After the switch is turned on, the next sync of a project **MUST** bring in the confidential issues and internal notes that the token can see, also those that did not change since the last sync.
-- With the switch on, the items **MUST** keep GitLab's `confidential` and `internal` marks in every answer.
-- Confidential data **MUST NOT** reach another tenant in any case.
-
-- **Rationale**: Everyone in the tenant can read what is mirrored, but in GitLab only some project members can read confidential issues. Showing them more widely has to be a deliberate choice.
-- **Actors**: `cpt-cf-gitlab-mirror-actor-platform-admin`, `cpt-cf-gitlab-mirror-actor-api-consumer`
 
 ### 5.9 Public Library API
 
@@ -683,7 +667,7 @@ The CLI **MUST** be a separate program that uses the library. Only the CLI reads
 
 - `sync <PROJECT_PATH>` **MUST** sync one project and accept a path of any depth, for example `sync group/subgroup/project`.
 - `resume <PROJECT_PATH>` **MUST** continue a stopped sync.
-- Options **MUST** exist for: a full re-read (`--force-full`), ignoring stored responses (`--force`), a date limit (`--since`), the kinds of data (`--include`, `--exclude`), the scopes of `cpt-cf-gitlab-mirror-fr-sync-scope` (`--jobs-scope`, `--reactions-scope`, `--activity-scope`), confidential data (`--include-confidential`), parallel tasks (`--max-concurrent`) and the storage location (`--storage-dir`, `--database-url`).
+- Options **MUST** exist for: a full re-read (`--force-full`), ignoring stored responses (`--force`), a date limit (`--since`), the kinds of data (`--include`, `--exclude`), the scopes of `cpt-cf-gitlab-mirror-fr-sync-scope` (`--jobs-scope`, `--reactions-scope`, `--activity-scope`), parallel tasks (`--max-concurrent`) and the storage location (`--storage-dir`, `--database-url`).
 
 - **Rationale**: Operators get the same control on the command line as library callers.
 - **Actors**: `cpt-cf-gitlab-mirror-actor-cli-operator`
@@ -802,7 +786,7 @@ GitLab tokens **MUST** be kept in the platform's credential store. The gear **MU
 
 A secret that GitLab itself puts in an answer **MUST NOT** be stored or returned, raw responses included. With a maintainer's token, for example, a project comes with `runners_token`, which registers CI runners. Of a project, the gear **MUST** store only the fields on a fixed list.
 
-Confidential issues, internal notes and raw responses **MUST NOT** cross tenant borders.
+Mirrored items and raw responses **MUST NOT** cross tenant borders.
 
 - **Threshold**: Zero tokens in any output, and zero items of another tenant in any answer, in the automated security tests
 - **Rationale**: One leaked token opens every project its owner can read.
@@ -1003,7 +987,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 - [ ] An issue and a merge request with the same number are stored and served as two items, each with its own comments
 - [ ] Two connections to different servers with the same project id keep their data apart
 - [ ] A project five groups deep syncs by its path, and keeps its data after it is moved to another group
-- [ ] A confidential issue in a public project is not in the mirror while the switch is off, and an issue that becomes confidential disappears from it, raw responses included
+- [ ] An issue that GitLab no longer returns is gone from the mirror after the next full listing, raw responses included
 - [ ] The same GitLab client program reads a merge request from GitLab and from the mirror with only the base URL and the credentials changed, and gets the same `id`, `iid` and fields
 - [ ] A sync works against a server that reports no rate limit, and the cap on requests in flight still holds
 - [ ] A connection to a server that is not allowed is refused, and a token never reaches another host
@@ -1041,7 +1025,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 |------|--------|------------|
 | GitLab changes or removes one of the two experimental GraphQL lists | Commit authors lose their accounts, or reactions cost more requests | REST as a second way to read both (`cpt-cf-gitlab-mirror-contract-gitlab-graphql`) |
 | A comment is missed because `updated_at` did not change | The mirror is wrong without any error | `cpt-cf-gitlab-mirror-fr-change-detection` and regular full listings |
-| Confidential data is shown to people who cannot read it in GitLab | Data leak | Off by default, removed when an issue becomes confidential, never shared between tenants |
+| The token of a connection can read more in GitLab than some people of the tenant can | They read it in the mirror | The tenant chooses the token; nothing is shared between tenants |
 | A tenant points a connection at an internal or hostile address | Internal services are reached, or a token is stolen | `cpt-cf-gitlab-mirror-fr-allowed-servers` |
 | GitLab.com turns on its planned limit per top-level group | Syncs of large groups become slower | Limits are read from the server's answers; repeat syncs are cheap |
 | Self-hosted servers run old or unusual versions | A sync fails halfway | Version check before any work |

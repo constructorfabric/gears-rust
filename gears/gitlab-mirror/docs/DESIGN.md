@@ -89,8 +89,7 @@ The numbers in this document were measured without a token on the public project
 | `cpt-cf-gitlab-mirror-fr-gitlab-api` | Routes under `/gitlab-mirror/{connection}/api/v4` |
 | `cpt-cf-gitlab-mirror-fr-extended-api` | Routes under `/gitlab-mirror/v1` |
 | `cpt-cf-gitlab-mirror-fr-multi-tenancy` | `tenant_id` in every table, added to every query by the secure ORM |
-| `cpt-cf-gitlab-mirror-fr-access-control` | Policy check per operation; `PRIVATE-TOKEN` from callers is dropped unread |
-| `cpt-cf-gitlab-mirror-fr-confidential-data` | Server-side filter, `ContentFilter`, and a version check on every write; see [3.8.6](#386-confidential-data) |
+| `cpt-cf-gitlab-mirror-fr-access-control` | Policy check per operation; `PRIVATE-TOKEN` from callers is dropped unread; every item that GitLab returns for the token is treated in the same way, see [2.2](#22-constraints) |
 | `cpt-cf-gitlab-mirror-fr-public-api` | `Service` in Rust, and `GitlabMirrorClientV1` in the SDK |
 | `cpt-cf-gitlab-mirror-fr-env-independence` | Settings come only from the gear's config; only the CLI crate reads the environment |
 | `cpt-cf-gitlab-mirror-fr-logging` | `tracing` spans that carry the session id |
@@ -185,6 +184,8 @@ The framework starts and stops the gear. `stop()` cancels the pool and waits for
 
 A connection holds the name of a secret, never the token. The secret is read for every sync, as the caller, so a changed token is used from the next sync on. One check runs without a caller, the last question before a project that is gone is deleted; it reads the secret as the gear's own service account, see [3.8.4](#384-full-listing-and-removed-items). A secret that is private to one user is refused, because everyone in the tenant can read what it brings in.
 
+The gear treats every item that GitLab returns for this token in the same way, whoever can read it in GitLab. It does not look for the reason when GitLab does not return an item.
+
 #### Tenant Isolation in Storage
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-constraint-tenant-isolation`
@@ -220,7 +221,7 @@ A name has at most 63 bytes. The gear macro cannot declare a `db_namespace` yet,
 
 | Type | What it is |
 |---|---|
-| `Connection` | Name, server URL, secret name, `include_confidential` |
+| `Connection` | Name, server URL, secret name |
 | `ItemRef` | `{ item_type: ItemType, iid }`, where `ItemType` is `Issue` or `MergeRequest` |
 | `ProjectRef` | `Id(278964)` or `Path("group/subgroup/project")` |
 | `SyncSession` | One run: project, status, progress, error, summary, times |
@@ -313,7 +314,7 @@ Decides when a request may start. One controller exists for each pair of server 
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-component-content-filter`
 
-Every GitLab answer passes through it before anything is stored. It removes confidential issues and internal notes when the connection does not include them, and removes erased people. It has no access to the database other than the list of erased people.
+Every GitLab answer passes through it before anything is stored. It replaces the names of people who were erased with `POST /people/erase`, and drops secrets such as `runners_token` from a project. It has no access to the database other than the list of erased people.
 
 Of a project it keeps only the fields on a fixed list. With a maintainer's token, `GET /projects/:id` also returns `runners_token`, a secret that registers CI runners, and everybody who can read the project in the mirror would see it. These fields are kept:
 
@@ -528,8 +529,7 @@ All keys start with `tenant_id`. `connection_id` is a UUID of the gear; all othe
 | `name` | Unique inside the tenant; part of the URL |
 | `server_url` | Base URL, stored in one form: host in lower case, no port 443, no `/` at the end; cannot change once a project was synced |
 | `credential_key` | Name of the secret in the credential store |
-| `include_confidential` | `false` by default |
-| `version` | Raised by every change that removes data and by every change of `include_confidential`; see [3.8.6](#386-confidential-data) |
+| `version` | Raised by an erasure and by `DELETE /data`; see [3.8.6](#386-writes-during-a-deletion) |
 | `state` | `active` or `deleting`; no sync starts on a connection that is being deleted |
 
 #### Table: gitlab_mirror__projects
@@ -708,7 +708,7 @@ query($path: ID!, $iids: [String!]) {
 fragment person on User { id username name state avatarUrl webUrl }
 ```
 
-The batch for issues has `issues(iids: $iids, confidential: false)` with `discussions`. When the connection has `include_confidential` on, `confidential: false` is left out, see [3.8.6](#386-confidential-data). GraphQL has no reactions on `Issue`, so the same query also asks `workItems(iids: $iids)` for its award emoji widget. It must not filter by `types`: with `ISSUE`, 4 of 50 issues were missing.
+The batch for issues has `issues(iids: $iids)` with `discussions`. GraphQL has no reactions on `Issue`, so the same query also asks `workItems(iids: $iids)` for its award emoji widget. It must not filter by `types`: with `ISSUE`, 4 of 50 issues were missing.
 
 Measured, unauthenticated:
 
@@ -806,7 +806,7 @@ A first page is read with its stored `ETag`. A change on a later page is seen wi
 | Comments | REST `/repository/commits/:sha/comments`, once with the commit, and again when a new comment is found |
 | Statuses | REST `/repository/commits/:sha/statuses`: with `jobs` set to `open`, for the head commits of open merge requests; with `all`, for every commit; read again when a pipeline of the commit changes |
 
-A commit has no `updated_at`. New comments on commits are found through `GET /projects/:id/events?action=commented`, one request per sync, newest first, read back to the last sync. Only the commit's sha is taken from it, and the answer is not stored, because it can hold internal notes.
+A commit has no `updated_at`. New comments on commits are found through `GET /projects/:id/events?action=commented`, one request per sync, newest first, read back to the last sync. Only the commit's sha is taken from it, and the answer is not stored.
 
 #### 3.8.3 Item Identity
 
@@ -834,16 +834,14 @@ A caller who gives a path is answered through `gitlab_mirror__projects.path_with
 `updated_after` never shows what was deleted. When a family's `last_full_listing_at` is older than `full_listing_hours` (default 24), the sync also reads that family to its end. For issues and merge requests it reads only the numbers:
 
 ```graphql
-issues(first: 100, sort: CREATED_ASC, after: $a, confidential: false) { pageInfo { hasNextPage endCursor } nodes { iid updatedAt userNotesCount } }
+issues(first: 100, sort: CREATED_ASC, after: $a) { pageInfo { hasNextPage endCursor } nodes { iid updatedAt userNotesCount } }
 mergeRequests(first: 100, sort: CREATED_ASC, after: $b) { pageInfo { hasNextPage endCursor } nodes { iid updatedAt userNotesCount } }
 ```
-
-`confidential: false` is in this query only while `include_confidential` is off. With the switch on it is left out, so stored confidential issues are listed too and are not taken for deleted ones.
 
 Both lists fit in one request (complexity 44, 0.8 seconds), so a project with 10,000 issues and 5,000 merge requests needs 100 requests. The order is by creation date, which never changes, and paging is by cursor, so an item that changes during the walk does not move.
 
 1. A listed item goes through the change gate. This finds deleted comments, whose count changed without a new `updated_at`.
-2. A stored item that was not listed is asked for once more by number, in batches of 100. This query has `confidential: false` only when the listing had it. Only items GitLab still does not return are deleted.
+2. A stored item that was not listed is asked for once more by number, in batches of 100. Only items GitLab still does not return are deleted.
 3. A walk that did not reach the end deletes nothing, and `last_full_listing_at` stays.
 
 What else the full listing covers:
@@ -876,7 +874,7 @@ So a stored row that was not listed is asked for by itself before it is deleted:
 
 A list that fits on one page cannot lose a row in this way, so its missing rows are deleted without a question. For longer lists it costs one request per missing row.
 
-Removing an item deletes in one transaction its row, its comments, reactions, events, approvals and marks. The raw responses of its family and project are deleted too, because GitLab may have hidden the item and not deleted it. This costs no requests later: a stored response saves only bandwidth.
+Removing an item deletes in one transaction its row, its comments, reactions, events, approvals and marks. The raw responses of its family and project are deleted too, so nothing of the item stays. This costs no requests later: a stored response saves only bandwidth.
 
 **A project that is gone.** Project 7 is deleted in GitLab, or the token loses access to it. GitLab answers `404` in both cases, so a sync cannot get to its lists, and the rules above never run. This happens instead:
 
@@ -923,47 +921,30 @@ GitLab also has limits that no header shows, for example for some project endpoi
 
 `max_concurrent_requests` (default 8) counts across all syncs and servers and is always on.
 
-#### 3.8.6 Confidential Data
+#### 3.8.6 Writes During a Deletion
 
-With `include_confidential` off:
+`POST /people/erase` and `DELETE /data` remove data while a sync may be running.
 
-1. REST lists of issues are asked with `confidential=false`, and GraphQL with `confidential: false`, so confidential issues do not reach the gear.
-2. Before the lists, each sync asks GraphQL for the numbers of issues with `confidential: true` that changed since the last sync, 100 per request, to the last page. The mark for this list moves only when the last page was read. Mirrored issues with these numbers are removed as in [3.8.4](#384-full-listing-and-removed-items), with their comments and all raw responses that can hold issues of the project. The answers hold only numbers and are not stored.
-3. When the token cannot see the issue, step 2 does not list it. The next full listing no longer finds it and removes it in the same way.
-4. GitLab has no filter for internal notes. `ContentFilter` drops notes with `internal: true` before the raw response and the rows are written.
+**Example.** At 10:00:00 a sync has read a comment by Alice Example and is about to store it. At 10:00:01 Alice Example is erased. Without a check, the comment would be written at 10:00:02 with the name in it.
 
-With `include_confidential` on, none of these steps is done. The `confidential` filter is left out of every query: the lists, the batches, the full listing, and the question by number for items that were not listed.
-
-**Example.** The switch is on, and the confidential issue 12 is stored. If the full listing and the question by number still had `confidential: false`, GitLab would leave out issue 12 in both answers. The sync would take it for deleted and remove it, although it still exists.
-
-**Turning the switch off while a sync runs.** At 10:00:00 a sync has read an internal note and is about to store it. At 10:00:01 the switch is turned off and the stored notes are deleted. Without a check, the note would be written at 10:00:02 and stay.
-
-- The change raises `version` in `gitlab_mirror__connections` and deletes the confidential issues, the internal notes and all raw responses of the connection, in one transaction.
+- The deletion raises `version` in `gitlab_mirror__connections` for every connection of the tenant.
 - Every write of a sync, a row or a file, happens in a transaction that first reads `version` with a shared lock on the connection's row. If it is not the version the sync started with, nothing is written and the sync ends as `interrupted`.
 - The lock is held until the write is finished, for a file until it is complete on disk. Writes of syncs do not wait for each other, but a change of `version` waits for all of them. SQLite has no row locks, but lets only one transaction write at a time. There, the transaction itself is the lock. It has to take the right to write before it reads `version`, so the database needs toolkit-db's setting `transaction_mode=immediate`.
-- Raw responses in files are kept in a folder per version. After the change is committed, the old folder is deleted. No write into it can still be running: one that began before the change is finished, and a later one reads the new version and stops.
+- Raw responses in files are kept in a folder per version. After the new version is committed, the old folder is deleted. No write into it can still be running: one that began before the change is finished, and a later one reads the new version and stops.
 - When the connection to the database breaks during a file write, the lock is lost too early. The transaction then cannot commit, and the sync deletes the file that it has just written. If the gear stops before that, the file is still in an old folder: each start of the gear and of a sync deletes the folders of old versions that are left.
 
-The change is reported as done after the old folder is deleted.
+The deletion is reported as done after the old folder is deleted.
 
 **Example with a file.** The connection has `version` 4, so its files go into the folder `4`:
 
-| Time | Sync | Change of the switch |
+| Time | Sync | Erasure |
 |---|---|---|
 | 10:00:00 | Locks the connection's row and reads `version`: 4 | |
 | 10:00:01 | Is writing a file into folder `4` | Wants to raise `version`, has to wait |
 | 10:00:02 | The file is complete, the lock is released | Raises `version` to 5 and commits |
 | 10:00:03 | Wants to write the next file, reads 5 and stops | Deletes folder `4` with the file in it, reports "done" |
 
-Without the lock, the file could land in folder `4` after the folder was deleted. The internal note would then be on disk although the change was reported as done.
-
-**Turning the switch on.** Issue 8900 was synced last week with the switch off, and it has an internal note. Now the switch is turned on. Nothing about the issue changed, so the gate would skip it, and the note would be missing until the next refresh, for a closed issue up to 30 days later. Turning the switch on therefore does this in one transaction:
-
-- It raises `version`. A running sync still has the old setting, so it stops and cannot mark items as read.
-- It deletes all raw responses of the connection, because they were stored without internal notes. Files are deleted with the old folder, as above.
-- For every project of the connection it deletes the rows of issues and merge requests in `gitlab_mirror__sync_marks` and sets those in `gitlab_mirror__item_marks` to `pending`.
-
-So the next sync of each project lists its issues and merge requests from the start and reads the details of all of them. This also brings in confidential issues that did not change. The stored rows stay readable until then. For issues and merge requests this costs as much as a first sync; commits, pipelines and the other kinds keep their marks.
+Without the lock, the file could land in folder `4` after the folder was deleted. The name would then be on disk although the erasure was reported as done.
 
 #### 3.8.7 Erasing a Person
 
@@ -979,7 +960,7 @@ So the next sync of each project lists its issues and merge requests from the st
 
 The steps:
 
-1. In the same transaction it stores the hashes in `gitlab_mirror__erased_people` and raises `version` of every connection of the tenant. As in [3.8.6](#386-confidential-data), this waits for writes that are running, files included, and stops running syncs.
+1. In the same transaction it stores the hashes in `gitlab_mirror__erased_people` and raises `version` of every connection of the tenant. As in [3.8.6](#386-writes-during-a-deletion), this waits for writes that are running, files included, and stops running syncs.
 2. In fields, such as the author of a comment or a commit, the person is replaced with a fixed placeholder.
 3. In texts, `@account`, profile links, the email and the full name are replaced. The user id and the account are looked for in the connections to that server, the email and the full name in all connections of the tenant.
 4. All raw responses of the tenant are deleted: rows in the same transaction, and files after it, with the old version folders of all connections of the tenant. They are read again when needed.
@@ -1044,14 +1025,14 @@ Estimated requests for a project with 10,000 issues (1,500 open), 5,000 merge re
 | | First sync | Repeat sync, nothing changed | Daily sync with full listing and refresh |
 |---|---|---|---|
 | Token, version, project, its groups | 4 | 4 | 4 |
-| Issue and merge request lists, confidential numbers | 151 | 3 | 103 |
+| Issue and merge request lists | 150 | 2 | 102 |
 | Details in batches | 450 | 0 | about 60 |
 | Diffs of merge requests | 5,000 | 0 | 0 |
 | Reactions, for open items that have any | about 250 | 0 | 0 |
 | Other lists, default branch, comment events | about 35 | 9 | about 35 |
-| **Total** | **about 5,900** | **about 16** | **about 200** |
+| **Total** | **about 5,900** | **about 15** | **about 200** |
 
-- The repeat sync meets the 90% of `cpt-cf-gitlab-mirror-fr-cost-efficiency` by far, also at 1,000 merge requests: 16 requests against more than 1,000.
+- The repeat sync meets the 90% of `cpt-cf-gitlab-mirror-fr-cost-efficiency` by far, also at 1,000 merge requests: 15 requests against more than 1,000.
 - The daily sync needs about 3% here. It is not part of that promise, because in a project with few merge requests and very many issues it can reach a third of the first sync.
 - With REST only, the first sync would need about 35,000 requests: one per issue for its comments, and five per merge request.
 
@@ -1064,7 +1045,7 @@ Estimated requests for a project with 10,000 issues (1,500 open), 5,000 merge re
 
 ### Deletion, Retention and Audit
 
-- **Deletion**: a project or a connection as in [3.8.8](#388-scheduling-deadline-and-liveness). `DELETE /data` removes a whole tenant: it raises the version of all its connections, which waits for running writes and stops running syncs as in [3.8.6](#386-confidential-data), then deletes all rows and files of the tenant except `gitlab_mirror__erased_people`, see [3.8.7](#387-erasing-a-person).
+- **Deletion**: a project or a connection as in [3.8.8](#388-scheduling-deadline-and-liveness). `DELETE /data` removes a whole tenant: it raises the version of all its connections, which waits for running writes and stops running syncs as in [3.8.6](#386-writes-during-a-deletion), then deletes all rows and files of the tenant except `gitlab_mirror__erased_people`, see [3.8.7](#387-erasing-a-person).
 - **Retention**: at the start of each sync, raw responses of the tenant older than `response_max_age_days` are deleted, in the database and in files.
 - **Audit**: every sync, read, deletion, erasure and change of a connection writes one log event with the target `gitlab_mirror::audit`: caller, tenant, connection, project, action and result, without content. A sync is also traceable through its session, which holds the caller. The log pipeline of the deployment keeps these events.
 
