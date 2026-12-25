@@ -97,6 +97,7 @@ impl GraphServices {
         .await
     }
 
+    /// One registered type by its GTS id.
     pub async fn get_type(
         &self,
         call: impl Into<Call<'_>>,
@@ -111,6 +112,7 @@ impl GraphServices {
         .await
     }
 
+    /// A page of the registered types the query selects; recorded with its rows.
     pub async fn list_types(
         &self,
         call: impl Into<Call<'_>>,
@@ -141,6 +143,7 @@ impl GraphServices {
         .await
     }
 
+    /// Soft-delete a node and its incident edges in one transaction.
     pub async fn delete_node(
         &self,
         call: impl Into<Call<'_>>,
@@ -155,6 +158,8 @@ impl GraphServices {
         .await
     }
 
+    /// Remove a node and every edge incident to it for good (gears-rust
+    /// #5194). Authorized as `purge`, pinned to one tenant like every write.
     pub async fn purge_node(
         &self,
         call: impl Into<Call<'_>>,
@@ -170,6 +175,7 @@ impl GraphServices {
         .await
     }
 
+    /// Soft-delete one edge.
     pub async fn delete_edge(
         &self,
         call: impl Into<Call<'_>>,
@@ -203,6 +209,12 @@ impl GraphServices {
         .await
     }
 
+    /// One edge with its payload and envelope.
+    ///
+    /// Authorized as a node read: the authorization table gives edges no
+    /// resource of their own -- an edge is reachable through its endpoints
+    /// (DESIGN § Authorization Model), and the store refuses one whose
+    /// endpoints the scope does not admit.
     pub async fn get_edge(
         &self,
         call: impl Into<Call<'_>>,
@@ -217,6 +229,11 @@ impl GraphServices {
         .await
     }
 
+    /// One page of the edges incident to a node, both endpoints visible.
+    ///
+    /// The page is `request.limit` edges at most, by default and at most
+    /// `edge_list_max_page`; the cursor is bound to the node, the direction
+    /// and the filters, and refused under any other.
     pub async fn list_node_edges(
         &self,
         call: impl Into<Call<'_>>,
@@ -231,6 +248,8 @@ impl GraphServices {
         .await
     }
 
+    /// A page of the tabular projection over declared `index` paths; recorded
+    /// with its rows.
     pub async fn project_nodes(
         &self,
         call: impl Into<Call<'_>>,
@@ -246,6 +265,8 @@ impl GraphServices {
         .await
     }
 
+    /// How many nodes `project_nodes` lists for the same `type_patterns` and
+    /// `$filter`, across all its pages; exact up to `projection_count_max`.
     pub async fn count_nodes(
         &self,
         call: impl Into<Call<'_>>,
@@ -261,6 +282,7 @@ impl GraphServices {
         .await
     }
 
+    /// Lexical, vector or hybrid search; recorded with its hits and any cut.
     pub async fn search(
         &self,
         call: impl Into<Call<'_>>,
@@ -278,6 +300,7 @@ impl GraphServices {
         .await
     }
 
+    /// The tenant's current graph revision.
     pub async fn revision(&self, call: impl Into<Call<'_>>) -> Result<GraphRevision, DomainError> {
         self.observed(
             Operation::Revision,
@@ -288,6 +311,8 @@ impl GraphServices {
         .await
     }
 
+    /// A bounded walk from seeds; recorded with the nodes it reached and the
+    /// reason it was cut, if it was.
     pub async fn traverse(
         &self,
         call: impl Into<Call<'_>>,
@@ -302,6 +327,7 @@ impl GraphServices {
         .await
     }
 
+    /// The bounded neighbourhood of one root; recorded like `traverse`.
     pub async fn neighborhood(
         &self,
         call: impl Into<Call<'_>>,

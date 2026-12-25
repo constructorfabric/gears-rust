@@ -379,6 +379,7 @@ impl GraphServices {
         .await
     }
 
+    /// The unmeasured body of [`Self::register_types_with`], which carries its contract.
     async fn register_types_with_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -732,6 +733,7 @@ impl GraphServices {
             .await?)
     }
 
+    /// The unmeasured body of [`Self::get_type`], which carries its contract.
     async fn get_type_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -747,6 +749,7 @@ impl GraphServices {
             .await?)
     }
 
+    /// The unmeasured body of [`Self::list_types`], which carries its contract.
     async fn list_types_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -764,6 +767,7 @@ impl GraphServices {
 
     // --- ingest --------------------------------------------------------------
 
+    /// The unmeasured body of [`Self::ingest`], which carries its contract.
     async fn ingest_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1018,6 +1022,7 @@ impl GraphServices {
 
     // --- deletes -------------------------------------------------------------
 
+    /// The unmeasured body of [`Self::delete_node`], which carries its contract.
     async fn delete_node_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1036,8 +1041,7 @@ impl GraphServices {
             .await?)
     }
 
-    /// Remove a node and every edge incident to it for good (gears-rust
-    /// #5194). Authorized as `purge`, pinned to one tenant like every write.
+    /// The unmeasured body of [`Self::purge_node`], which carries its contract.
     async fn purge_node_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1054,6 +1058,7 @@ impl GraphServices {
             .await?)
     }
 
+    /// The unmeasured body of [`Self::delete_edge`], which carries its contract.
     async fn delete_edge_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1074,6 +1079,7 @@ impl GraphServices {
 
     // --- reads ---------------------------------------------------------------
 
+    /// The unmeasured body of [`Self::get_node`], which carries its contract.
     async fn get_node_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1091,12 +1097,7 @@ impl GraphServices {
             .await?)
     }
 
-    /// One edge with its payload and envelope.
-    ///
-    /// Authorized as a node read: the authorization table gives edges no
-    /// resource of their own -- an edge is reachable through its endpoints
-    /// (DESIGN § Authorization Model), and the store refuses one whose
-    /// endpoints the scope does not admit.
+    /// The unmeasured body of [`Self::get_edge`], which carries its contract.
     async fn get_edge_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1112,11 +1113,7 @@ impl GraphServices {
             .await?)
     }
 
-    /// One page of the edges incident to a node, both endpoints visible.
-    ///
-    /// The page is `request.limit` edges at most, by default and at most
-    /// `edge_list_max_page`; the cursor is bound to the node, the direction
-    /// and the filters, and refused under any other.
+    /// The unmeasured body of [`Self::list_node_edges`], which carries its contract.
     async fn list_node_edges_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1184,6 +1181,7 @@ impl GraphServices {
         })
     }
 
+    /// The unmeasured body of [`Self::project_nodes`], which carries its contract.
     async fn project_nodes_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1224,8 +1222,7 @@ impl GraphServices {
         Ok(page)
     }
 
-    /// How many nodes `project_nodes` lists for the same `type_patterns` and
-    /// `$filter`, across all its pages; exact up to `projection_count_max`.
+    /// The unmeasured body of [`Self::count_nodes`], which carries its contract.
     async fn count_nodes_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1247,6 +1244,7 @@ impl GraphServices {
             .await?)
     }
 
+    /// The unmeasured body of [`Self::search`], which carries its contract.
     async fn search_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1297,6 +1295,7 @@ impl GraphServices {
         Ok(answer)
     }
 
+    /// The unmeasured body of [`Self::revision`], which carries its contract.
     async fn revision_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1309,6 +1308,7 @@ impl GraphServices {
 
     // --- traversal -------------------------------------------------------------
 
+    /// The unmeasured body of [`Self::traverse`], which carries its contract.
     async fn traverse_unobserved(
         &self,
         call: impl Into<Call<'_>>,
@@ -1347,6 +1347,7 @@ impl GraphServices {
             .await
     }
 
+    /// The unmeasured body of [`Self::neighborhood`], which carries its contract.
     async fn neighborhood_unobserved(
         &self,
         call: impl Into<Call<'_>>,
