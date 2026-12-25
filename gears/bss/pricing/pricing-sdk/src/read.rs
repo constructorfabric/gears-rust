@@ -55,13 +55,13 @@ pub enum PriceModel {
         /// Ordered half-open bands ending in one open band.
         tiers: Vec<Tier>,
     },
-    /// Historical package money, retained for reads.
+    /// Each started package of the quantity is charged whole.
     Package {
         /// Positive quantity in one package.
         package_size: Decimal,
         /// Exact amount for a package.
         package_price: Decimal,
-    }, // Read-only in this slice.
+    },
 }
 
 /// Where a price read by id stands (D-520). A cancelled price was cancelled before it started: it
