@@ -480,6 +480,14 @@ fn every_auth_declaration_classifies_as_its_operation_auth() {
         .handler(test_handler)
         .json_response(http::StatusCode::OK, "OK");
     assert_eq!(authed.spec.auth, RouteAuth::Authenticated);
+    assert_eq!(authed.spec.credential_header, None);
+    let keyed = OperationBuilder::<Missing, Missing, ()>::get("/tests/v1/a")
+        .authenticated_accepting(CredentialHeader::XApiKey);
+    assert_eq!(keyed.spec.auth, RouteAuth::Authenticated);
+    assert_eq!(
+        keyed.spec.credential_header,
+        Some(CredentialHeader::XApiKey)
+    );
     let anon = OperationBuilder::<Missing, Missing, ()>::get("/tests/v1/a")
         .anonymous()
         .handler(test_handler)

@@ -32,10 +32,16 @@ maintaining their own.
   `TenantBearerRefusal` whose response is the same at the API Gateway and an OoP listener:
   - no or malformed bearer: `401` `MISSING_BEARER` / `INVALID_BEARER`, with
     `WWW-Authenticate: Bearer realm="api"` or `Bearer error="invalid_token"`
+  - `x-api-key` malformed, or beside a different `Authorization`, on a gateway route that
+    declares it: `401` `INVALID_CREDENTIAL` / `CONFLICTING_CREDENTIALS` with
+    `Bearer error="invalid_token"`
   - a bearer AuthN rejects: `401` `AUTHN_FAILED` with `Bearer error="invalid_token"`
   - AuthN unavailable: `503` with `Retry-After: 5`; any other AuthN failure: `500`; neither
     carries a challenge
   - platform-plane, mixed-credential and configuration refusals carry no challenge
+- `adopt_credential_header` turns a declared `CredentialHeader` (`x-api-key`) into the request's
+  `Authorization: Bearer`. The API Gateway calls it before `retain_route_plane` on routes that
+  declare the header; `layer_route_auth` does not, so OoP listeners stay bearer-only
 - `admit_platform_request` validates the internal token and marks the request
   `PlatformAdmitted`; scope enforcement lets a marked request through
 - Gateway-grade layers that take neutral inputs, so they do not depend on `toolkit`:

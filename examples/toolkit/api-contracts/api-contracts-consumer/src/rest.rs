@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::http::StatusCode;
 use axum::{Extension, Json, Router};
 use toolkit::api::OpenApiRegistry;
-use toolkit::api::operation_builder::OperationBuilder;
+use toolkit::api::operation_builder::{CredentialHeader, OperationBuilder};
 use toolkit_security::SecurityContext;
 
 use api_contracts_sdk::models::{ChargeRequest, ChargeResponse};
@@ -23,7 +23,8 @@ const API_TAG: &str = "API Contracts \u{2014} Consumer";
 /// `POST /api-contracts-consumer/v1/charge` forwards to the consumed
 /// `PaymentApi` and is **exposed**: the edge publishes it. The domain service is
 /// layered by value into the handler closure (per request it resolves
-/// `Arc<dyn PaymentApi>` from the hub).
+/// `Arc<dyn PaymentApi>` from the hub). It also accepts its credential from `x-api-key`,
+/// which the edge learns from the published document.
 ///
 /// `GET /api-contracts-consumer/v1/status` is **internal** (the default): it
 /// round-trips a value through the cluster cache and is reachable only on this
@@ -44,7 +45,7 @@ pub fn register_routes(
              remote REST service; the consumer code is identical either way.",
         )
         .tag(API_TAG)
-        .authenticated()
+        .authenticated_accepting(CredentialHeader::XApiKey)
         .exposed()
         .no_license_required()
         .json_request::<ChargeRequest>(openapi, "")

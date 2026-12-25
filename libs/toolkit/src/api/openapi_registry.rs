@@ -33,6 +33,18 @@ use toolkit_contract::StreamFraming;
 /// [`toolkit_security::constants::INTERNAL_TOKEN_HEADER`].
 pub const INTERNAL_TOKEN_SECURITY_SCHEME: &str = "internalToken";
 
+/// Name of the `OpenAPI` apiKey scheme for operations that also accept their credential
+/// from [`CredentialHeader::XApiKey`](operation_builder::CredentialHeader::XApiKey).
+/// Registered only when an operation declares it.
+pub const API_KEY_SECURITY_SCHEME: &str = "apiKeyAuth";
+
+/// The security scheme name for a credential header.
+const fn credential_scheme(header: operation_builder::CredentialHeader) -> &'static str {
+    match header {
+        operation_builder::CredentialHeader::XApiKey => API_KEY_SECURITY_SCHEME,
+    }
+}
+
 /// Type alias for schema collections used in API operations.
 type SchemaCollection = Vec<(String, RefOr<Schema>)>;
 
@@ -235,6 +247,7 @@ impl OpenApiRegistryImpl {
 
         // 1) Paths
         let mut paths = PathsBuilder::new();
+        let mut credential_headers = std::collections::HashSet::new();
 
         for spec in self.operation_specs.iter().map(|e| e.value().clone()) {
             let mut op = UOperationBuilder::new()
@@ -348,12 +361,34 @@ impl OpenApiRegistryImpl {
                     Vec::<String>::new(),
                 ));
             }
+            // An alternative (OR) to the bearer. A method this document can only render as
+            // `get` (below) is skipped, or the edge would accept the header on GET.
+            if let Some(header) = spec.credential_header
+                && spec.auth == operation_builder::RouteAuth::Authenticated
+                && matches!(
+                    spec.method,
+                    Method::GET
+                        | Method::HEAD
+                        | Method::POST
+                        | Method::PUT
+                        | Method::DELETE
+                        | Method::PATCH
+                )
+            {
+                op = op.security(utoipa::openapi::security::SecurityRequirement::new(
+                    credential_scheme(header),
+                    Vec::<String>::new(),
+                ));
+                credential_headers.insert(header);
+            }
 
             let method = match spec.method {
                 Method::POST => HttpMethod::Post,
                 Method::PUT => HttpMethod::Put,
                 Method::DELETE => HttpMethod::Delete,
                 Method::PATCH => HttpMethod::Patch,
+                // Its own entry: an edge that finds none lets HEAD inherit GET's security.
+                Method::HEAD => HttpMethod::Head,
                 // GET and any other method default to Get
                 _ => HttpMethod::Get,
             };
@@ -390,6 +425,17 @@ impl OpenApiRegistryImpl {
                 "Platform-plane workload credential, validated by the receiving listener",
             ))),
         );
+
+        // Alternate tenant credential headers, only those some operation accepts
+        for header in credential_headers {
+            components = components.security_scheme(
+                credential_scheme(header),
+                SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::with_description(
+                    header.header_name(),
+                    "Tenant credential, accepted by the gateway in place of the bearer",
+                ))),
+            );
+        }
 
         // 3) Info & final OpenAPI doc
         let openapi_info = InfoBuilder::new()
@@ -767,6 +813,7 @@ mod tests {
             }],
             handler_id: handler.to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: None,
@@ -944,6 +991,7 @@ mod tests {
             }],
             handler_id: "get_test".to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: None,
@@ -1112,6 +1160,7 @@ mod tests {
             }],
             handler_id: "get_users_id".to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: None,
@@ -1175,6 +1224,7 @@ mod tests {
             }],
             handler_id: "post_upload".to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: Some(vec!["application/octet-stream"]),
@@ -1257,6 +1307,7 @@ mod tests {
             }],
             handler_id: "get_test".to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: None,
@@ -1314,6 +1365,7 @@ mod tests {
             }],
             handler_id: "register".to_owned(),
             auth: operation_builder::RouteAuth::Platform,
+            credential_header: None,
             exposed: false,
             throttling: None,
             allowed_request_content_types: None,
@@ -1349,6 +1401,61 @@ mod tests {
     }
 
     #[test]
+    fn a_credential_header_is_an_alternative_to_the_bearer_where_declared() {
+        let document = |specs: &[OperationSpec]| {
+            let registry = OpenApiRegistryImpl::new();
+            for spec in specs {
+                registry.register_operation(spec);
+            }
+            serde_json::to_value(registry.build_openapi(&OpenApiInfo::default()).unwrap()).unwrap()
+        };
+        let mut plain = spec_with_response("/plain", "plain", None);
+        plain.auth = operation_builder::RouteAuth::Authenticated;
+        let mut keyed = spec_with_response("/keyed", "keyed", None);
+        keyed.auth = operation_builder::RouteAuth::Authenticated;
+        keyed.credential_header = Some(operation_builder::CredentialHeader::XApiKey);
+
+        let json = document(&[plain.clone(), keyed.clone()]);
+        assert_eq!(
+            json["paths"]["/keyed"]["get"]["security"],
+            serde_json::json!([{ "bearerAuth": [] }, { "apiKeyAuth": [] }])
+        );
+        assert_eq!(
+            json["paths"]["/plain"]["get"]["security"],
+            serde_json::json!([{ "bearerAuth": [] }])
+        );
+        let scheme = &json["components"]["securitySchemes"][API_KEY_SECURITY_SCHEME];
+        assert_eq!(scheme["type"], "apiKey");
+        assert_eq!(scheme["in"], "header");
+        assert_eq!(scheme["name"], "x-api-key");
+
+        // A bearer-only HEAD keeps its own security beside a GET that accepts the header.
+        let mut head = keyed.clone();
+        head.method = Method::HEAD;
+        head.credential_header = None;
+        let json = document(&[keyed.clone(), head]);
+        let item = &json["paths"]["/keyed"];
+        assert_eq!(
+            item["head"]["security"],
+            serde_json::json!([{ "bearerAuth": [] }])
+        );
+        assert_eq!(item["get"]["security"].as_array().unwrap().len(), 2);
+
+        // Without an effective declaration the document has no trace of it: an OPTIONS is
+        // rendered as `get`, and only a tenant-authenticated route accepts the header.
+        let mut options = keyed.clone();
+        options.method = Method::OPTIONS;
+        let mut anonymous = keyed.clone();
+        anonymous.auth = operation_builder::RouteAuth::Anonymous;
+        let mut platform = keyed;
+        platform.auth = operation_builder::RouteAuth::Platform;
+        for spec in [plain, options, anonymous, platform] {
+            let json = document(&[spec]).to_string();
+            assert!(!json.contains(API_KEY_SECURITY_SCHEME), "{json}");
+        }
+    }
+
+    #[test]
     fn test_public_operation_emits_visibility_extension() {
         let registry = OpenApiRegistryImpl::new();
         let public = OperationSpec {
@@ -1369,6 +1476,7 @@ mod tests {
             }],
             handler_id: "get_ping".to_owned(),
             auth: operation_builder::RouteAuth::Anonymous,
+            credential_header: None,
             exposed: true,
             throttling: None,
             allowed_request_content_types: None,
@@ -1427,6 +1535,7 @@ mod tests {
             }],
             handler_id: "post_platform".to_owned(),
             auth: operation_builder::RouteAuth::Platform,
+            credential_header: None,
             exposed: true,
             throttling: None,
             allowed_request_content_types: None,

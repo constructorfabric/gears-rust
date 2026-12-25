@@ -38,6 +38,45 @@ def test_missing_bearer_rejected_at_edge(oop_cluster):
     assert r.status_code == 401, f"expected 401, got {r.status_code}: {r.text}"
 
 
+def _charge(base, headers):
+    return httpx.post(
+        f"{base}/api-contracts-consumer/v1/charge",
+        headers=headers,
+        json={"amount_cents": 1000, "currency": "USD", "description": "api-key"},
+        timeout=REQUEST_TIMEOUT,
+    )
+
+
+def test_x_api_key_accepted_on_a_route_that_declares_it(oop_cluster, auth):
+    """Seam: the edge learns `x-api-key` from the gear's published document.
+
+    The consumer's own listener is bearer-only and re-validates, and it forwards the
+    tenant context to the provider, so a 200 proves the edge handed the key on as an
+    ordinary bearer.
+    """
+    key = auth["Authorization"].removeprefix("Bearer ")
+    r = _charge(oop_cluster, {"x-api-key": key})
+    assert r.status_code == 200, f"expected 200, got {r.status_code}: {r.text}"
+
+
+def test_x_api_key_conflicting_with_the_bearer_is_refused(oop_cluster, auth):
+    """Seam: the edge never picks one of two different credentials."""
+    r = _charge(oop_cluster, {**auth, "x-api-key": "another-credential"})
+    assert r.status_code == 401, f"expected 401, got {r.status_code}: {r.text}"
+    assert "CONFLICTING_CREDENTIALS" in r.text, r.text
+
+
+def test_x_api_key_ignored_on_a_route_that_does_not_declare_it(oop_cluster, auth):
+    """Seam: `x-api-key` is not a credential on any other path the edge answers."""
+    key = auth["Authorization"].removeprefix("Bearer ")
+    r = httpx.get(
+        f"{oop_cluster}/no-such-gear/v1/nope",
+        headers={"x-api-key": key},
+        timeout=REQUEST_TIMEOUT,
+    )
+    assert r.status_code == 401, f"expected 401, got {r.status_code}: {r.text}"
+
+
 def test_unexposed_route_not_published(oop_cluster, auth):
     """Seam: a route not marked `.exposed()` is never synced into the edge table.
 

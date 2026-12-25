@@ -24,9 +24,13 @@ use authn_resolver_sdk::{AuthNResolverApi, RejectionReason};
 use secrecy::SecretString;
 use toolkit_gateway::ProxyRegistry;
 use toolkit_http_middleware::{
-    admit_platform_request, authenticate_tenant_bearer, retain_route_plane,
+    MixedCredentials, admit_platform_request, adopt_credential_header, authenticate_tenant_bearer,
+    retain_route_plane,
 };
-use toolkit_security::{AuthNError, BearerAuthenticator, RouteAuth, SecurityContext};
+use toolkit_security::constants::INTERNAL_TOKEN_HEADER;
+use toolkit_security::{
+    AuthNError, BearerAuthenticator, CredentialHeader, RouteAuth, SecurityContext,
+};
 
 /// Route matcher for a specific HTTP method (authenticated routes).
 #[derive(Clone)]
@@ -94,6 +98,10 @@ pub(crate) struct ResolvedRequirement(
     pub(crate) AuthRequirement,
 );
 
+/// Extra credential header by exact template. A declared HEAD is kept even when it accepts
+/// none, so that it does not inherit GET's.
+type CredentialHeaders = HashMap<Method, HashMap<String, Option<CredentialHeader>>>;
+
 /// Gateway-specific route policy implementation
 #[derive(Clone)]
 pub struct GatewayRoutePolicy {
@@ -101,6 +109,7 @@ pub struct GatewayRoutePolicy {
     anonymous_matchers: Arc<HashMap<Method, AnonymousRouteMatcher>>,
     /// Exact platform route templates: `/items/{id}` must not capture a declared `/items/special`.
     platform_routes: Arc<HashMap<Method, HashSet<String>>>,
+    credential_headers: Arc<CredentialHeaders>,
     require_auth_by_default: bool,
     /// Reverse-proxy route table (embedded edge). When set, dynamically-
     /// registered proxy routes are resolved against it so each is enforced
@@ -120,6 +129,7 @@ impl GatewayRoutePolicy {
             route_matchers,
             anonymous_matchers,
             platform_routes: Arc::new(HashMap::new()),
+            credential_headers: Arc::new(HashMap::new()),
             require_auth_by_default,
             proxy_registry,
         }
@@ -149,6 +159,53 @@ impl GatewayRoutePolicy {
     ) -> Self {
         self.platform_routes = platform_routes;
         self
+    }
+
+    /// The credential header each declared route accepts besides the bearer, if any.
+    #[must_use]
+    pub fn with_credential_headers(
+        mut self,
+        routes: impl IntoIterator<Item = (Method, String, Option<CredentialHeader>)>,
+    ) -> Self {
+        let mut declared = CredentialHeaders::new();
+        for (method, path, header) in routes {
+            if header.is_some() || method == Method::HEAD {
+                declared.entry(method).or_default().insert(path, header);
+            }
+        }
+        self.credential_headers = Arc::new(declared);
+        self
+    }
+
+    /// The credential header `req`'s route accepts besides the bearer; undeclared HEAD
+    /// inherits GET.
+    ///
+    /// A route this gateway serves answers from its own declaration, looked up by its exact
+    /// template: a proxy selection is pinned on every request, so a gear's document that
+    /// claims the same path must not widen a local route.
+    fn credential_header_of(&self, req: &axum::extract::Request) -> Option<CredentialHeader> {
+        if req
+            .extensions()
+            .get::<axum::extract::MatchedPath>()
+            .is_none()
+        {
+            return req
+                .extensions()
+                .get::<toolkit_gateway::ProxySelection>()
+                .and_then(toolkit_gateway::ProxySelection::credential_header);
+        }
+        if self.credential_headers.is_empty() {
+            return None;
+        }
+        let path = common::policy_path(req);
+        let declared = |method: &Method| self.credential_headers.get(method)?.get(&path).copied();
+        declared(req.method())
+            .or_else(|| {
+                (*req.method() == Method::HEAD)
+                    .then(|| declared(&Method::GET))
+                    .flatten()
+            })
+            .flatten()
     }
 
     /// Resolve method/path auth; undeclared HEAD inherits GET.
@@ -365,6 +422,10 @@ pub fn build_route_policy(
 /// Keep one plane per request before either authenticator runs, even with `auth_disabled`:
 /// [`retain_route_plane`] refuses both credentials and drops the one the route's plane
 /// does not use.
+///
+/// Before that, a route that declares a [`CredentialHeader`] has its value turned into the
+/// bearer ([`adopt_credential_header`]), so it counts as the tenant credential here and is an
+/// ordinary bearer for everything after. Only a route that requires a tenant bearer does this.
 pub async fn route_plane_middleware(
     axum::extract::State(route_policy): axum::extract::State<GatewayRoutePolicy>,
     mut req: axum::extract::Request,
@@ -376,6 +437,25 @@ pub async fn route_plane_middleware(
         AuthRequirement::Required => RouteAuth::Authenticated,
         AuthRequirement::Platform => RouteAuth::Platform,
     };
+    if requirement == AuthRequirement::Required
+        && let Some(header) = route_policy.credential_header_of(&req)
+        && req.headers().contains_key(header.header_name())
+    {
+        // As in `retain_route_plane`, the answer to both planes does not depend on the
+        // form of either credential.
+        if req.headers().contains_key(INTERNAL_TOKEN_HEADER) {
+            tracing::info!(
+                method = %req.method(),
+                path = %common::policy_path(&req),
+                reason = MixedCredentials::REASON,
+                "request refused: credentials of both auth planes"
+            );
+            return MixedCredentials.into_response();
+        }
+        if let Err(refusal) = adopt_credential_header(header, &mut req) {
+            return refusal.into_response();
+        }
+    }
     if let Err(refusal) = retain_route_plane(auth, &mut req) {
         return refusal.into_response();
     }

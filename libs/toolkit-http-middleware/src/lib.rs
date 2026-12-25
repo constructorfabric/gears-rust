@@ -48,9 +48,9 @@ pub mod throttling;
 pub use auth::{
     AnonymousRoute, MixedCredentials, PlatformAdmitted, PlatformRefusal, RouteAuth,
     RouteAuthPolicy, TenantBearerRefusal, TenantPlane, admit_platform, admit_platform_request,
-    authenticate_tenant_bearer, internal_auth_middleware, layer_route_auth, layer_route_auth_with,
-    platform_route_middleware, retain_route_plane, route_auth_middleware,
-    security_context_middleware,
+    adopt_credential_header, authenticate_tenant_bearer, internal_auth_middleware,
+    layer_route_auth, layer_route_auth_with, platform_route_middleware, retain_route_plane,
+    route_auth_middleware, security_context_middleware,
 };
 pub use common::{BearerChallenge, append_bearer_challenge};
 pub use security::{

@@ -739,3 +739,46 @@ async fn metrics_prefix_applied_to_instrument_names() -> Result<()> {
 
     Ok(())
 }
+
+/// A credential taken from `x-api-key` never becomes a metric attribute.
+#[tokio::test]
+async fn metrics_never_carry_an_x_api_key_value() -> Result<()> {
+    let _lock = METER_LOCK.lock().await;
+    let (provider, exporter) = install_test_meter_provider();
+    let ctx = create_api_gateway_ctx(base_config());
+    let api = api_gateway::ApiGateway::default();
+    api.init(&ctx).await?;
+
+    let router = OperationBuilder::get("/tests/v1/keyed")
+        .authenticated_accepting(toolkit::api::CredentialHeader::XApiKey)
+        .no_license_required()
+        .json_response(StatusCode::OK, "OK")
+        .handler(axum::routing::get(ok_handler))
+        .register(Router::new(), &api);
+    let app = api.rest_finalize(
+        &ctx,
+        router,
+        Arc::new(toolkit::RestHealthcheckRegistry::new()),
+    )?;
+
+    let key = "sk-never-a-label";
+    for (authorization, status) in [
+        (None, StatusCode::OK),
+        (Some("Bearer other"), StatusCode::UNAUTHORIZED),
+    ] {
+        let mut request = Request::builder()
+            .uri("/tests/v1/keyed")
+            .header("x-api-key", key);
+        if let Some(authorization) = authorization {
+            request = request.header("authorization", authorization);
+        }
+        let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+        assert_eq!(response.status(), status);
+    }
+    provider.force_flush().unwrap();
+
+    let recorded = format!("{:?}", exporter.get_finished_metrics().unwrap());
+    assert!(recorded.contains("/tests/v1/keyed"), "{recorded}");
+    assert!(!recorded.contains(key), "{recorded}");
+    Ok(())
+}

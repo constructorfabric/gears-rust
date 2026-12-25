@@ -462,7 +462,7 @@ pub struct LicenseReqSpec {
 pub use super::openapi_registry::INTERNAL_TOKEN_SECURITY_SCHEME;
 
 /// Per-route credential requirement, shared with listeners and the gateway.
-pub use toolkit_security::RouteAuth;
+pub use toolkit_security::{CredentialHeader, RouteAuth};
 
 /// Per-route request deadline declared on an operation.
 ///
@@ -500,6 +500,10 @@ pub struct OperationSpec {
     /// `.authenticated()`, `.anonymous()` or `.platform_authenticated()`. Independent of
     /// [`exposed`](Self::exposed).
     pub auth: RouteAuth,
+    /// Header the gateway also accepts the tenant credential from, besides
+    /// `Authorization: Bearer`. Set by `.authenticated_accepting(..)`; `None` is
+    /// bearer-only. Read only when [`auth`](Self::auth) is [`RouteAuth::Authenticated`].
+    pub credential_header: Option<CredentialHeader>,
     /// Visibility axis: whether this route is registered in the gateway for
     /// external access (`true`) or is internal-only, reachable only via
     /// inter-gear communication (`false`). Defaults to `false` (internal).
@@ -791,6 +795,7 @@ impl<S> OperationBuilder<Missing, Missing, S, AuthNotSet> {
                 responses: Vec::new(),
                 handler_id,
                 auth: RouteAuth::Anonymous,
+                credential_header: None,
                 exposed: false,
                 throttling: None,
                 allowed_request_content_types: None,
@@ -1399,6 +1404,37 @@ where
             _auth_state: PhantomData,
             _license_state: self._license_state,
         }
+    }
+
+    /// [`authenticated`](Self::authenticated), and let the gateway also take the credential
+    /// from `header`, for clients that cannot send `Authorization: Bearer`.
+    ///
+    /// The gateway turns the value into an ordinary bearer before authentication, so the
+    /// configured `AuthN` plugin must accept it, and the handler sees only the bearer. Both
+    /// headers with different values are refused with 401. An out-of-process gear's own
+    /// listener stays bearer-only.
+    ///
+    /// ```rust
+    /// # use toolkit::api::operation_builder::{CredentialHeader, OperationBuilder, RouteAuth};
+    /// let builder = OperationBuilder::<_, _, ()>::post("/llm/v1/messages")
+    ///     .authenticated_accepting(CredentialHeader::XApiKey);
+    /// assert_eq!(builder.spec().auth, RouteAuth::Authenticated);
+    /// ```
+    ///
+    /// It replaces the auth choice, so an anonymous or platform route cannot declare one:
+    ///
+    /// ```compile_fail,E0599
+    /// # use toolkit::api::operation_builder::{CredentialHeader, OperationBuilder};
+    /// OperationBuilder::<_, _, ()>::post("/llm/v1/messages")
+    ///     .anonymous()
+    ///     .authenticated_accepting(CredentialHeader::XApiKey);
+    /// ```
+    pub fn authenticated_accepting(
+        mut self,
+        header: CredentialHeader,
+    ) -> OperationBuilder<H, R, S, AuthSet, L> {
+        self.spec.credential_header = Some(header);
+        self.authenticated()
     }
 
     /// Require a validated `X-ToolKit-Internal-Token`; a bearer alone is never validated and
