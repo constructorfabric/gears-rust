@@ -83,6 +83,11 @@ A plugin system lets several implementations of one interface run side by side. 
 the public API and delegates each call to one **plugin gear**, selected at runtime from the plugin
 instances published in types-registry.
 
+> [!NOTE]
+> [ADR-0007: plugin model v1](../adrs/toolkit/0007-toolkit-plugin-model-v1.md) is proposed, not
+> implemented. It moves embedded plugin selection into each host process. This section describes
+> the current code.
+
 The reference implementation is `gears/system/tenant-resolver/`; the snippets below are taken from it:
 
 | Crate | Role |
