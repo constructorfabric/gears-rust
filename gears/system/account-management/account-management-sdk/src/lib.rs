@@ -57,6 +57,7 @@ pub use tenant_validation::{TenantInputValidationError, validate_tenant_name};
 #[cfg(test)]
 mod tenant_validation_tests;
 pub mod user_group;
+pub mod user_group_grant;
 mod user_validation;
 pub use user_validation::UserInputValidationError;
 
@@ -69,6 +70,7 @@ pub use gts::{
     CONVERSION_REQUEST_RESOURCE_TYPE, IdpPluginSpecV1, PrincipalLifecycleHookSpecV1,
     SERVICE_ACCOUNT_RESOURCE_TYPE, TENANT_METADATA_RESOURCE_TYPE, TENANT_RESOURCE_TYPE,
     TenantLifecycleHookSpecV1, USER_GROUP_RESOURCE_TYPE, USER_RESOURCE_TYPE,
+    UserGroupGrantGuardSpecV1,
 };
 pub use idp::{
     IdpDeprovisionFailure, IdpDeprovisionTenantRequest, IdpPluginClient, IdpProvisionFailure,
@@ -101,4 +103,7 @@ pub use tenant_lifecycle::{
 pub use user_group::{
     CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupFilterField,
     UserGroupQuery, UserGroupState, UserGroupWriteOptions,
+};
+pub use user_group_grant::{
+    AssignmentPolicy, MemberAddition, UserGroupGrantGuard, UserGroupGrantGuardError,
 };

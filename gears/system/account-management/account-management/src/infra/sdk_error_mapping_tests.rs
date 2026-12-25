@@ -837,9 +837,36 @@ fn feature_disabled_maps_to_failed_precondition_on_configuration() {
     assert_eq!(ctx.violations[0].type_, "FEATURE_DISABLED");
 }
 
+#[test]
+fn user_groups_disabled_maps_to_failed_precondition_on_configuration() {
+    let canonical = round_trip(DomainError::UserGroupsDisabled);
+    assert_eq!(canonical.status_code(), 400);
+    assert_eq!(canonical.resource_type(), Some(USER_GROUP_RESOURCE_TYPE));
+    let CanonicalError::FailedPrecondition { ctx, .. } = canonical else {
+        panic!("expected FailedPrecondition variant");
+    };
+    assert_eq!(ctx.violations[0].subject, "configuration");
+    assert_eq!(ctx.violations[0].type_, "USER_GROUPS_DISABLED");
+}
+
 // ---------------------------------------------------------------------------
 // PermissionDenied (HTTP 403)
 // ---------------------------------------------------------------------------
+
+#[test]
+fn user_group_grant_refused_maps_to_403_with_the_reason_of_the_authority_only() {
+    let canonical = round_trip(DomainError::UserGroupGrantRefused {
+        reason: "ROLE_NOT_ASSIGNABLE".to_owned(),
+        detail: "role owner of tenant A".to_owned(),
+    });
+    assert_eq!(canonical.status_code(), 403);
+    assert_eq!(canonical.resource_type(), Some(USER_GROUP_RESOURCE_TYPE));
+    assert!(!format!("{canonical:?}").contains("role owner"));
+    let CanonicalError::PermissionDenied { ctx, .. } = canonical else {
+        panic!("expected PermissionDenied variant");
+    };
+    assert_eq!(ctx.reason, "ROLE_NOT_ASSIGNABLE");
+}
 
 #[test]
 fn cross_tenant_denied_maps_to_403_with_reason() {

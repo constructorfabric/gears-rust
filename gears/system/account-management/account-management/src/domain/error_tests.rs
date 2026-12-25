@@ -152,6 +152,7 @@ fn precondition_variants_map_to_400() {
         status_of(DomainError::FeatureDisabled { detail: "x".into() }),
         400
     );
+    assert_eq!(status_of(DomainError::UserGroupsDisabled), 400);
 }
 
 #[test]
@@ -388,6 +389,7 @@ impl DomainError {
             Self::InvalidActorForTransition { .. } => "invalid_actor_for_transition",
             Self::AlreadyResolved => "already_resolved",
             Self::Conflict { .. } => "conflict",
+            Self::UserGroupsDisabled => "user_groups_disabled",
             Self::FeatureDisabled { .. } => "feature_disabled",
             Self::RegistryRefusedCaller(refusal) => match refusal {
                 toolkit_canonical_errors::CanonicalError::Unauthenticated { .. } => {
@@ -396,6 +398,7 @@ impl DomainError {
                 _ => "permission_denied",
             },
             Self::CrossTenantDenied { .. } => "cross_tenant_denied",
+            Self::UserGroupGrantRefused { .. } => "user_group_grant_refused",
             Self::ServiceUnavailable { .. } => "service_unavailable",
             Self::IdpUnavailable { .. } => "idp_unavailable",
             Self::UnsupportedOperation { .. } => "unsupported_operation",
@@ -439,6 +442,7 @@ impl DomainError {
             | Self::IdpPasswordPolicy { .. }
             | Self::IdpFieldNotWritable { .. }
             | Self::ServiceAccountInvalidInput { .. }
+            | Self::UserGroupsDisabled
             | Self::FeatureDisabled { .. } => 400,
             Self::NotFound { .. }
             | Self::UserNotFound { .. }
@@ -458,7 +462,7 @@ impl DomainError {
                 toolkit_canonical_errors::CanonicalError::Unauthenticated { .. } => 401,
                 _ => 403,
             },
-            Self::CrossTenantDenied { .. } => 403,
+            Self::CrossTenantDenied { .. } | Self::UserGroupGrantRefused { .. } => 403,
             Self::ServiceUnavailable { .. } | Self::IdpUnavailable { .. } => 503,
             Self::UnsupportedOperation { .. } => 501,
             Self::IntegrityCheckInProgress

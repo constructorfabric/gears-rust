@@ -493,3 +493,131 @@ async fn m0011_up_down_up_roundtrip() {
         .await
         .expect("the table works after the round trip");
 }
+
+// ────────────────────────────────────────────────────────────────────
+// m0012: members of user groups and the grant mode
+// ────────────────────────────────────────────────────────────────────
+
+async fn insert_membership(
+    db: &DatabaseConnection,
+    tenant: &str,
+    group: &str,
+    user: &str,
+) -> Result<(), sea_orm::DbErr> {
+    db.execute_raw(stmt(
+        db,
+        format!(
+            "INSERT INTO user_group_memberships (tenant_id, group_id, user_id) \
+             VALUES ('{tenant}', '{group}', '{user}')"
+        ),
+    ))
+    .await
+    .map(|_| ())
+}
+
+async fn insert_grant_mode(
+    db: &DatabaseConnection,
+    id: i16,
+    mode: i16,
+) -> Result<(), sea_orm::DbErr> {
+    db.execute_raw(stmt(
+        db,
+        format!("INSERT INTO user_group_grant_mode (id, mode) VALUES ({id}, {mode})"),
+    ))
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn m0012_links_a_user_once_to_a_group_of_the_same_tenant() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    seed_tenant_and_pending_conversion(&db).await;
+    insert_group(&db, GROUP_ID, "group", 0, 1, 0)
+        .await
+        .expect("group");
+    insert_membership(&db, TENANT_ID, GROUP_ID, REQUESTER)
+        .await
+        .expect("the first link");
+
+    for (what, tenant, group, user) in [
+        ("a second link", TENANT_ID, GROUP_ID, REQUESTER),
+        ("an unknown group", TENANT_ID, OTHER_GROUP_ID, REQUESTER),
+        ("a group of another tenant", REQUESTER, GROUP_ID, REQUESTER),
+    ] {
+        let refused = insert_membership(&db, tenant, group, user).await;
+        assert!(refused.is_err(), "{what} MUST be refused");
+    }
+    let orphaning = db
+        .execute_raw(stmt(
+            &db,
+            format!("DELETE FROM user_groups WHERE id = '{GROUP_ID}'"),
+        ))
+        .await;
+    assert!(orphaning.is_err(), "a group with a member MUST stay");
+}
+
+#[tokio::test]
+async fn m0012_finds_the_groups_of_a_user_through_an_index() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+
+    let plan = db
+        .query_one_raw(stmt(
+            &db,
+            format!(
+                "EXPLAIN QUERY PLAN SELECT group_id FROM user_group_memberships \
+                 WHERE user_id = '{REQUESTER}' AND tenant_id = '{TENANT_ID}'"
+            ),
+        ))
+        .await
+        .expect("plan")
+        .expect("one step");
+
+    let step = plan.try_get::<String>("", "detail").expect("detail");
+    assert!(
+        step.contains("idx_user_group_memberships_user (user_id=? AND tenant_id=?)"),
+        "{step}"
+    );
+}
+
+#[tokio::test]
+async fn m0012_holds_one_known_grant_mode() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+
+    for (what, id, mode) in [("another id", 2, 0), ("an unknown mode", 1, 2)] {
+        let refused = insert_grant_mode(&db, id, mode).await;
+        assert!(refused.is_err(), "{what} MUST be refused");
+    }
+    insert_grant_mode(&db, 1, 1).await.expect("the mode");
+
+    let second = insert_grant_mode(&db, 1, 0).await;
+    assert!(second.is_err(), "a second row MUST be refused");
+}
+
+#[tokio::test]
+async fn m0012_up_down_up_roundtrip() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    let steps_to_before_m0012 =
+        u32::try_from(Migrator::migrations().len() - 11).expect("the migration count fits in u32");
+
+    Migrator::down(&db, Some(steps_to_before_m0012))
+        .await
+        .expect("down to pre-m0012");
+    for table in ["user_group_memberships", "user_group_grant_mode"] {
+        let probe = db
+            .execute_raw(stmt(&db, format!("SELECT 1 FROM {table} LIMIT 0")))
+            .await;
+        assert!(probe.is_err(), "{table} MUST be gone after the rollback");
+    }
+    db.execute_raw(stmt(&db, "SELECT 1 FROM user_groups LIMIT 0"))
+        .await
+        .expect("the groups stay");
+
+    Migrator::up(&db, None).await.expect("up again");
+    insert_grant_mode(&db, 1, 0)
+        .await
+        .expect("the table works after the round trip");
+}

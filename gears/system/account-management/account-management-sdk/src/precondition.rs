@@ -70,6 +70,11 @@ pub const PRECONDITION_REQUIRED_TYPE: &str = "PRECONDITION_REQUIRED";
 /// `configuration` subject — feature gate disabled.
 pub const FEATURE_DISABLED_TYPE: &str = "FEATURE_DISABLED";
 
+/// `configuration` subject — the deployment does not use the user groups of
+/// AM (`user_groups.enabled` is off), so none can be created and no group gets
+/// a new member. Everything else about existing groups still works.
+pub const USER_GROUPS_DISABLED_TYPE: &str = "USER_GROUPS_DISABLED";
+
 /// `conversion_request` subject — approver/rejecter side mismatch.
 pub const INVALID_ACTOR_FOR_TRANSITION_TYPE: &str = "INVALID_ACTOR_FOR_TRANSITION";
 

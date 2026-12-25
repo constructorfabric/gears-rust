@@ -19,7 +19,7 @@ use crate::domain::error::DomainError;
 use crate::domain::user_group::model::{
     NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState,
 };
-use crate::domain::user_group::replay::Written;
+use crate::domain::user_group::replay::{RequestIdentity, StoredAnswer, Written};
 use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
 
 /// One call of the service to the repository.
@@ -27,6 +27,7 @@ use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
 #[derive(Debug, Clone)]
 pub enum RepoCall {
     Create(NewUserGroup, ChangeRecord),
+    FindAnswer(RequestIdentity),
     Find,
     List(ODataQuery),
     Update(Uuid, i64, UserGroupPatch, ChangeRecord),
@@ -37,6 +38,8 @@ pub enum RepoCall {
 pub struct FakeUserGroupRepo {
     groups: Mutex<Vec<UserGroupModel>>,
     calls: Mutex<Vec<RepoCall>>,
+    /// The stored answer to every request with a key.
+    pub answer: Mutex<Option<StoredAnswer>>,
 }
 
 impl FakeUserGroupRepo {
@@ -108,6 +111,15 @@ impl UserGroupRepo for FakeUserGroupRepo {
         let group = model(new.tenant_id, new.id, &new.name);
         self.groups.lock().expect("lock").push(group.clone());
         Ok(Written::Fresh(group))
+    }
+
+    async fn find_answer(
+        &self,
+        _tenant_id: Uuid,
+        request: &RequestIdentity,
+    ) -> Result<Option<StoredAnswer>, DomainError> {
+        self.record(RepoCall::FindAnswer(request.clone()));
+        Ok(self.answer.lock().expect("lock").clone())
     }
 
     async fn find(

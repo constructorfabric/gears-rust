@@ -79,6 +79,7 @@ Adding someone to a group that holds a role gives that person the role. Without 
 
 **Error Scenarios**:
 - `Idempotency-Key` is missing or malformed (400). Nothing is checked or written.
+- The deployment does not use native groups (400 with `USER_GROUPS_DISABLED`). Neither the IdP nor the grant authority is asked.
 - The user is absent, belongs to another tenant or is a service account. All give the same 404.
 - The IdP record of the user cannot be verified, the IdP is unavailable or it has no point read.
 - The grant authority refuses (403 with its reason) or cannot answer (503).
@@ -90,13 +91,14 @@ Adding someone to a group that holds a role gives that person the role. Without 
 2. [ ] - `p1` - Authorize `add` on the membership type for the tenant and compile the caller's scope - `inst-add-authorize`
 3. [ ] - `p1` - Resolve the tenant under that scope and require it to be active - `inst-add-tenant`
 4. [ ] - `p1` - Look for a stored answer through `algo-group-management-replay` and **RETURN** it if found - `inst-add-replay`
-5. [ ] - `p1` - Take the admission snapshot through `algo-direct-membership-snapshot` - `inst-add-snapshot`
-6. [ ] - `p1` - Ask the IdP for the user with one point read, outside any transaction - `inst-add-verify-user`
-7. [ ] - `p1` - Ask the grant authority through `algo-direct-membership-delegation`, outside any transaction - `inst-add-delegation`
-8. [ ] - `p1` - Commit through `algo-direct-membership-commit` - `inst-add-commit`
-9. [ ] - `p1` - **IF** the commit reports that the snapshot is out of date - `inst-add-if-stale`
-   1. [ ] - `p1` - Start again from the snapshot once, then **RETURN** 409 - `inst-add-stale`
-10. [ ] - `p1` - **RETURN** 204 - `inst-add-return`
+5. [ ] - `p1` - **IF** `user_groups.enabled` is off **RETURN** 400 with `USER_GROUPS_DISABLED` - `inst-add-disabled`
+6. [ ] - `p1` - Take the admission snapshot through `algo-direct-membership-snapshot` - `inst-add-snapshot`
+7. [ ] - `p1` - Ask the IdP for the user with one point read, outside any transaction - `inst-add-verify-user`
+8. [ ] - `p1` - Ask the grant authority through `algo-direct-membership-delegation`, outside any transaction - `inst-add-delegation`
+9. [ ] - `p1` - Commit through `algo-direct-membership-commit` - `inst-add-commit`
+10. [ ] - `p1` - **IF** the commit reports that the snapshot is out of date - `inst-add-if-stale`
+    1. [ ] - `p1` - Start again from the snapshot once, then **RETURN** 409 - `inst-add-stale`
+11. [ ] - `p1` - **RETURN** 204 - `inst-add-return`
 
 ### Remove a Member
 
@@ -121,7 +123,7 @@ Adding someone to a group that holds a role gives that person the role. Without 
 8. [ ] - `p1` - Record audit intent and the replay answer, then commit - `inst-remove-commit`
 9. [ ] - `p1` - **RETURN** 204 - `inst-remove-return`
 
-Removal never asks the IdP or the grant authority. It works for a user who no longer exists and while either of them is down.
+Removal never asks the IdP or the grant authority. It works for a user who no longer exists, while either of them is down and while `user_groups.enabled` is off.
 
 ### Look Up Links
 
@@ -216,7 +218,10 @@ An addition only compares the revision, so two people can be added to one group 
    - [ ] - `p1` - **CASE** same mode: continue - `inst-mode-same`
    - [ ] - `p1` - **CASE** `disabled` stored, `required` configured: store `required` - `inst-mode-enable`
    - [ ] - `p1` - **CASE** `required` stored, `disabled` configured: demand a bound guard that reports no blocking assignment for every group, then store `disabled` - `inst-mode-disable`
-4. [ ] - `p1` - **IF** any demand is not met, fail startup. Never fall back to `disabled` - `inst-mode-fail`
+4. [ ] - `p1` - Change the row only if it still holds the mode that was read. If another process was faster, read the row again and continue if it holds the configured mode - `inst-mode-conditional`
+5. [ ] - `p1` - **IF** any demand is not met, or another process stored a different mode, fail startup. Never fall back to `disabled` - `inst-mode-fail`
+
+This check does not depend on `user_groups.enabled`, because a group can have members while the switch is off. Replicas that store or change the mode at the same moment all start if their modes are equal. A replica that lost the race for `disabled` has finished its own check before it tried the change.
 
 ### Labels
 
@@ -242,6 +247,8 @@ None. A link exists or does not. Group and user states belong to `cpt-cf-user-gr
 - [ ] `p1` - **ID**: `cpt-cf-user-groups-dod-direct-membership-changes`
 
 The system **MUST** add and remove one link per call with the checks above. An addition **MUST** carry an `Idempotency-Key`, and the SDK **MUST** take it as a mandatory argument. A removal may carry one. It **MUST NOT** hold a database connection during an IdP or guard call. It **MUST** store no name, profile or tenant binding of a user.
+
+While `user_groups.enabled` is off, an addition **MUST** be refused as a failed precondition with the reason `USER_GROUPS_DISABLED`, unless it repeats a request that has a stored answer. Removals and lookups **MUST** keep working.
 
 **Implements**:
 - `cpt-cf-user-groups-flow-direct-membership-add`

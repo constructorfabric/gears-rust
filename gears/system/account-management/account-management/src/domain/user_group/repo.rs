@@ -36,7 +36,7 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::user_group::audit::GroupAuditEvent;
 use crate::domain::user_group::model::{NewUserGroup, UserGroupModel, UserGroupPatch};
-use crate::domain::user_group::replay::{RequestIdentity, Written};
+use crate::domain::user_group::replay::{RequestIdentity, StoredAnswer, Written};
 
 /// What a write stores next to its change.
 #[domain_model]
@@ -65,6 +65,21 @@ pub trait UserGroupRepo: Send + Sync {
         new: &NewUserGroup,
         record: &ChangeRecord,
     ) -> Result<Written<UserGroupModel>, DomainError>;
+
+    /// The answer that a request with a key got before, without a change to
+    /// anything. `None` when it is a new request or its answer has expired.
+    ///
+    /// # Errors
+    ///
+    /// * [`DomainError::UserGroupConflict`] when the caller has used the key
+    ///   for a request with another payload.
+    /// * [`DomainError::Aborted`] when the first request is not finished.
+    /// * [`DomainError`] when the store cannot be read.
+    async fn find_answer(
+        &self,
+        tenant_id: Uuid,
+        request: &RequestIdentity,
+    ) -> Result<Option<StoredAnswer>, DomainError>;
 
     /// Read one group. `None` when it is absent or outside `scope`.
     ///

@@ -27,7 +27,7 @@ use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use common::groups::UnkeyedGroups;
+use common::groups::{UnkeyedGroups, insert_membership, stored_members};
 use common::*;
 
 /// How often a race is repeated.
@@ -585,6 +585,8 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
         .create(&AccessScope::for_tenant(child), &group)
         .await
         .expect("create");
+    let user = Uuid::new_v4();
+    insert_membership(&f.harness.provider, child, group.id, user).await;
     mark_deleting(&f, group.id).await;
     f.repo
         .create(
@@ -593,7 +595,8 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
         )
         .await
         .expect("create");
-    f.create("Group of the other tenant").await;
+    let other = f.create("Group of the other tenant").await;
+    insert_membership(&f.harness.provider, f.tenant, other.id, user).await;
     let worker = Uuid::new_v4();
     let now = OffsetDateTime::now_utc();
     let conn = f.harness.provider.conn().expect("conn");
@@ -622,6 +625,8 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
     assert_eq!(tenant.expect("read tenant"), None);
     assert_eq!(count_groups(&f.harness.provider, child).await, 0);
     assert_eq!(count_groups(&f.harness.provider, f.tenant).await, 1);
+    assert!(stored_members(&f.harness.provider, child).await.is_empty());
+    assert_eq!(stored_members(&f.harness.provider, f.tenant).await, [user]);
 }
 
 // ---------------------------------------------------------------------

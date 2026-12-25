@@ -1130,6 +1130,15 @@ pub(super) async fn hard_delete_one(
                     .await
                     .map_err(map_scope_to_tx)?;
 
+                // The members of the user groups next, because they reference
+                // the groups without a cascade.
+                crate::infra::storage::entity::user_group_memberships::Entity::delete_many()
+                    .secure()
+                    .scope_with(&AccessScope::for_tenant(id))
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_to_tx)?;
+
                 // The user groups themselves next. AM refuses to delete a
                 // tenant that has one, but a replica from before user groups
                 // existed (a rolling update, or a rollback of the binary) does

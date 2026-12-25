@@ -26,7 +26,7 @@
 //! | request-shape validation — inspect [`field::ValidationReason`] | [`AccountManagementError::InvalidArgument`] | 400 |
 //! | state precondition — inspect [`precondition::Subject`] | [`AccountManagementError::FailedPrecondition`] | 400 |
 //! | concurrency / version conflict — inspect `reason` ([`reason::aborted`]) | [`AccountManagementError::Aborted`] | 409 |
-//! | cross-tenant denied — inspect `reason` ([`reason::permission`]) | [`AccountManagementError::PermissionDenied`] | 403 |
+//! | cross-tenant denied, or the grant authority refused a new group member — inspect `reason` ([`reason::permission`]) | [`AccountManagementError::PermissionDenied`] | 403 |
 //! | `IdP` operation unsupported | [`AccountManagementError::Unimplemented`] | 501 |
 //! | transient outage (infra / `IdP` transport), retry hint | [`AccountManagementError::Unavailable`] | 503 |
 //! | integrity-check single-flight gate held, or the tenant service-account limit reached — inspect `subject` ([`quota`]) | [`AccountManagementError::ResourceExhausted`] | 429 |
@@ -145,7 +145,8 @@ pub enum AccountManagementError {
 
     /// Authorization denial (HTTP 403). `reason` is one of the
     /// [`reason::permission`](crate::reason::permission) constants
-    /// (`CROSS_TENANT_DENIED`).
+    /// (`CROSS_TENANT_DENIED`), or the reason of the grant authority when it
+    /// refused a new member of a user group.
     #[error("permission denied [{reason}]: {detail}")]
     PermissionDenied { reason: String, detail: String },
 

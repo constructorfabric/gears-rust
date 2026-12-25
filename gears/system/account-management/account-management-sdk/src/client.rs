@@ -486,6 +486,9 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, the name
     ///   breaks the rules of [`CreateUserGroupRequest::name`], or the
     ///   idempotency key is not valid.
+    /// * `FailedPrecondition` (HTTP 400) -- the deployment does not use the
+    ///   user groups of AM (`USER_GROUPS_DISABLED`). A repeated request still
+    ///   gets its first answer.
     /// * `Aborted` (HTTP 409) -- another group of the tenant has the name in
     ///   any letter case (`GROUP_NAME_TAKEN`), the idempotency key belongs to
     ///   another request (`IDEMPOTENCY_KEY_REUSED`), or database contention

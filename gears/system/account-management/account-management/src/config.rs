@@ -16,6 +16,7 @@ use serde::Deserialize;
 use crate::domain::bootstrap::BootstrapConfig;
 use crate::domain::integrity_check::IntegrityCheckConfig;
 use crate::domain::root_type::RootTypeConfig;
+use crate::domain::user_group::grants::GrantMode;
 
 /// Gear configuration for `cf-gears-account-management`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -65,6 +66,9 @@ pub struct AccountManagementConfig {
 
     /// In-process Tenant Resolver plugin registration knobs.
     pub tr_plugin: TrPluginConfig,
+
+    /// Tenant-owned user groups.
+    pub user_groups: UserGroupsConfig,
 }
 
 /// Pagination knobs for collection endpoints.
@@ -477,6 +481,90 @@ impl Default for IdpConfig {
     }
 }
 
+/// Tenant-owned user groups that AM stores itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UserGroupsConfig {
+    /// Whether this deployment uses the groups of AM. A deployment has one
+    /// source of groups, so turn it on only where every gear that assigns or
+    /// evaluates roles reads the groups of AM and not those of Resource Group.
+    ///
+    /// While it is off, AM refuses to create a group and to add a member.
+    /// Existing groups can still be read, renamed and emptied.
+    pub enabled: bool,
+
+    /// The most groups that one user can be a member of, in one tenant.
+    /// 1 to 10,000.
+    pub max_groups_per_user: u32,
+
+    /// Roles that people get through a group. Independent of `enabled`,
+    /// because groups can have members while it is off.
+    pub grants: GrantsConfig,
+}
+
+impl Default for UserGroupsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_groups_per_user: 200,
+            grants: GrantsConfig::default(),
+        }
+    }
+}
+
+impl UserGroupsConfig {
+    const MAX_GROUPS_PER_USER: u32 = 10_000;
+
+    fn validate(&self) -> Result<(), String> {
+        let mut bad = Vec::new();
+        if !(1..=Self::MAX_GROUPS_PER_USER).contains(&self.max_groups_per_user) {
+            bad.push(format!(
+                "user_groups.max_groups_per_user (must be 1 to {}; got {})",
+                Self::MAX_GROUPS_PER_USER,
+                self.max_groups_per_user
+            ));
+        }
+        if self.grants.guard_timeout_ms == 0 {
+            bad.push(
+                "user_groups.grants.guard_timeout_ms (must be > 0; with zero no guard could \
+                 answer in time)"
+                    .to_owned(),
+            );
+        }
+        if bad.is_empty() {
+            Ok(())
+        } else {
+            Err(bad.join(", "))
+        }
+    }
+}
+
+/// Roles that people get through a user group.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GrantsConfig {
+    /// `required` when roles can be assigned to groups: AM starts only with
+    /// the guard of the grant authority and asks it before each new member.
+    /// `disabled` when they cannot. All replicas must have the same value.
+    ///
+    /// AM keeps the accepted mode in its database. It changes `required` to
+    /// `disabled` only if the guard confirms that no group has a role left.
+    pub mode: GrantMode,
+
+    /// How long one call to the guard may take, in milliseconds. A call that
+    /// takes longer counts as no answer and fails the request (HTTP 503).
+    pub guard_timeout_ms: u64,
+}
+
+impl Default for GrantsConfig {
+    fn default() -> Self {
+        Self {
+            mode: GrantMode::default(),
+            guard_timeout_ms: 10_000,
+        }
+    }
+}
+
 impl AccountManagementConfig {
     /// Resolve the independent root-type contract, accepting the former
     /// bootstrap fields during migration. Two supplied sources must agree.
@@ -577,6 +665,8 @@ impl AccountManagementConfig {
     /// * `hierarchy.depth_threshold > MAX_DEPTH_THRESHOLD` — guards
     ///   the saga's `parent.depth + 1` arithmetic against silent
     ///   saturation.
+    /// * `user_groups.max_groups_per_user` outside `1..=10_000`, and
+    ///   `user_groups.grants.guard_timeout_ms == 0`.
     ///
     /// # Errors
     ///
@@ -655,6 +745,7 @@ impl AccountManagementConfig {
         // interval / jitter / initial_delay surfaces here rather than
         // panicking inside the spawned loop on `tokio::time::sleep`.
         let integrity_err = self.integrity_check.validate().err();
+        let user_groups_err = self.user_groups.validate().err();
         // Root-type resolution is lifecycle-fatal independently of bootstrap's
         // strict mode: a malformed or conflicting schema contract must never be
         // downgraded to best-effort bootstrap behavior.
@@ -670,6 +761,7 @@ impl AccountManagementConfig {
         if bad.is_empty()
             && conversion_err.is_none()
             && integrity_err.is_none()
+            && user_groups_err.is_none()
             && root_type_err.is_none()
         {
             Ok(())
@@ -679,6 +771,9 @@ impl AccountManagementConfig {
                 parts.push(err);
             }
             if let Some(err) = integrity_err {
+                parts.push(err);
+            }
+            if let Some(err) = user_groups_err {
                 parts.push(err);
             }
             if let Some(err) = root_type_err {

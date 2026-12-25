@@ -37,7 +37,9 @@ use toolkit_odata::{CursorV1, ODataQuery, parse_filter_string};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use common::groups::{self, UnkeyedGroups, committed_events, fresh};
+use common::groups::{
+    self, UnkeyedGroups, committed_events, fresh, insert_membership, stored_members,
+};
 use common::pg::{PgHarness, bring_up_postgres};
 use common::*;
 
@@ -365,8 +367,11 @@ async fn a_create_that_races_the_tenant_deletion_leaves_no_group_in_a_deleted_te
 async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
     let (h, repo, root) = setup().await;
     let child = seed_child_tenant(&h, root).await;
-    create(&repo, child, "Group").await;
-    create(&repo, root, "Group of the other tenant").await;
+    let group = create(&repo, child, "Group").await;
+    let other = create(&repo, root, "Group of the other tenant").await;
+    let user = Uuid::new_v4();
+    insert_membership(&h.provider, child, group.id, user).await;
+    insert_membership(&h.provider, root, other.id, user).await;
     let worker = Uuid::new_v4();
     let now = OffsetDateTime::now_utc();
     let conn = h.provider.conn().expect("conn");
@@ -394,6 +399,8 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
     assert_eq!(tenant.expect("read tenant"), None);
     assert!(stored_groups(&h, child).await.is_empty());
     assert_eq!(stored_groups(&h, root).await.len(), 1);
+    assert!(stored_members(&h.provider, child).await.is_empty());
+    assert_eq!(stored_members(&h.provider, root).await, [user]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -512,9 +519,13 @@ async fn m0010_up_down_up_roundtrip() {
     let (h, repo, tenant) = setup().await;
     create(&repo, tenant, "Before").await;
     let manager = SchemaManager::new(&h.ddl_conn);
-    let m0010 = Migrator::migrations().remove(9);
+    let mut migrations = Migrator::migrations();
+    let m0012 = migrations.remove(11);
+    let m0010 = migrations.remove(9);
     assert_eq!(m0010.name(), "m0010_create_user_groups");
 
+    // The memberships reference the groups, so they go first.
+    m0012.down(&manager).await.expect("down");
     m0010.down(&manager).await.expect("down");
     for table in ["user_groups", "user_group_write_state"] {
         let exists = manager.has_table(table).await.expect("probe");
@@ -522,6 +533,7 @@ async fn m0010_up_down_up_roundtrip() {
     }
 
     m0010.up(&manager).await.expect("up again");
+    m0012.up(&manager).await.expect("up again");
     let group = create(&repo, tenant, "Before").await;
     assert_eq!(stored_groups(&h, tenant).await.len(), 1);
     assert_eq!(group.version, 1);

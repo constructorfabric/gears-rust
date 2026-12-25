@@ -5,6 +5,8 @@
 //! * [`model`] holds the value types and the name rules.
 //! * [`replay`] holds the identity of a keyed request and its stored answer.
 //! * [`audit`] holds the event that records a change or a refusal.
+//! * [`grants`] holds the mode of roles through groups and the question to the
+//!   grant authority.
 //! * [`repo`] is the storage port.
 //! * [`service`] authorizes the caller, resolves the tenant and calls the
 //!   port. REST and the SDK client both go through it.
@@ -13,6 +15,7 @@
 //! cleanup of the groups that the Resource Group gear stores.
 
 pub mod audit;
+pub mod grants;
 pub mod model;
 pub mod replay;
 pub mod repo;

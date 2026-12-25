@@ -51,6 +51,9 @@
 //!   the row that makes the group writers of a tenant take turns.
 //! * `m0011_create_user_group_operations`: the stored answers of keyed
 //!   user-group requests, and later the deletions of groups.
+//! * `m0012_create_user_group_memberships`: `user_group_memberships`, the
+//!   links between users and groups, and `user_group_grant_mode`, whether
+//!   roles can be assigned to groups.
 //!
 //! The tables of the user-group outbox follow. The `ToolKit` owns them, see
 //! [`crate::infra::user_group::outbox`].
@@ -68,6 +71,7 @@ pub mod m0008_drop_integrity_check_runs;
 pub mod m0009_create_pending_user_deprovisions;
 pub mod m0010_create_user_groups;
 pub mod m0011_create_user_group_operations;
+pub mod m0012_create_user_group_memberships;
 
 pub struct Migrator;
 
@@ -86,6 +90,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0009_create_pending_user_deprovisions::Migration),
             Box::new(m0010_create_user_groups::Migration),
             Box::new(m0011_create_user_group_operations::Migration),
+            Box::new(m0012_create_user_group_memberships::Migration),
         ];
         migrations.extend(crate::infra::user_group::outbox::migrations());
         migrations

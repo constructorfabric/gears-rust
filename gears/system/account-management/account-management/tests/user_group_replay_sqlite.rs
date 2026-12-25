@@ -238,6 +238,34 @@ fn assert_conflict(answer: Answer, expected: &str) {
 // Replay
 // ---------------------------------------------------------------------
 
+/// The switch stops new groups. An answer that a caller has already got, and
+/// the refusal of a reused key, do not depend on it.
+#[tokio::test]
+async fn a_repeated_create_is_answered_while_user_groups_are_off() {
+    let f = fixture().await;
+    let first = fresh(f.create("Night shift", key("k")).await.expect("create"));
+    let off = Fixture {
+        service: groups::service_with_switch(&f.harness, mock_enforcer(), false),
+        ..f
+    };
+
+    let repeated = off.create("Night shift", key("k")).await.expect("replay");
+    assert!(matches!(repeated, Written::Replayed(_)), "{repeated:?}");
+    assert_eq!(repeated.into_group().expect("group"), first);
+    assert_conflict(
+        off.create("Day shift", key("k")).await,
+        "IDEMPOTENCY_KEY_REUSED",
+    );
+
+    off.expire_answers().await;
+    for options in [key("k"), key("new"), UserGroupWriteOptions::default()] {
+        let err = off.create("Day shift", options).await.expect_err("off");
+        assert!(matches!(err, DomainError::UserGroupsDisabled), "{err:?}");
+    }
+    assert_eq!(off.stored_groups().await, 1);
+    assert_eq!(off.operations().await.len(), 1, "nothing was recorded");
+}
+
 #[tokio::test]
 async fn a_repeated_create_returns_the_first_group_and_leaves_one() {
     let f = fixture().await;

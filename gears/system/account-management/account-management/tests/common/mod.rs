@@ -42,6 +42,8 @@
     clippy::module_name_repetitions,
 )]
 
+pub mod grant_authority;
+
 use std::sync::Arc;
 use toolkit_gts::gts_id;
 
@@ -181,8 +183,13 @@ impl AuthZResolverApi for PermitWithSubtreeResolver {
 /// granted one.
 #[must_use]
 pub fn mock_enforcer() -> PolicyEnforcer {
-    let authz: Arc<dyn AuthZResolverApi> = Arc::new(PermitWithSubtreeResolver);
-    PolicyEnforcer::new(authz).with_capabilities(vec![Capability::TenantHierarchy])
+    PolicyEnforcer::new(mock_policy()).with_capabilities(vec![Capability::TenantHierarchy])
+}
+
+/// The policy behind [`mock_enforcer`].
+#[must_use]
+pub fn mock_policy() -> Arc<dyn AuthZResolverApi> {
+    Arc::new(PermitWithSubtreeResolver)
 }
 
 /// Action-aware PDP fake: permits only the actions in `allowed`, denying
@@ -1617,6 +1624,15 @@ pub fn build_services_with_group_enforcer(
     }
 }
 
+/// Default fakes in a deployment that does not use the user groups of AM.
+#[must_use]
+pub fn build_services_with_groups_off(harness: &Harness) -> TestServices {
+    TestServices {
+        user_group_service: groups::service_with_switch(harness, mock_enforcer(), false),
+        ..build_services(harness)
+    }
+}
+
 /// Build a full router with default fakes. Equivalent to
 /// `build_test_router_with(harness, fake_idp(), empty_metadata_registry())`.
 #[must_use]
@@ -1652,6 +1668,7 @@ pub mod groups {
     use account_management::domain::user_group::replay::Written;
     use account_management::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
     use account_management::domain::user_group::service::UserGroupService;
+    use account_management::infra::storage::entity::user_group_memberships;
     use account_management::infra::storage::repo_impl::{AmDbProvider, UserGroupRepoImpl};
     use account_management::infra::user_group::outbox::{
         self, AUDIT_PARTITIONS, AUDIT_QUEUE, OUTBOX_TABLE_PREFIX,
@@ -1662,6 +1679,7 @@ pub mod groups {
         EvaluationRequest, EvaluationResponse, EvaluationResponseContext,
     };
     use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
+    use sea_orm::{ActiveValue, EntityTrait};
     use tokio::sync::mpsc;
     use toolkit_canonical_errors::CanonicalError;
     use toolkit_db::Db;
@@ -1669,6 +1687,7 @@ pub mod groups {
         LeasedMessageHandler, MessageResult, Outbox, OutboxError, OutboxHandle, OutboxMessage,
         Partitions,
     };
+    use toolkit_db::secure::{SecureEntityExt, secure_insert};
     use toolkit_odata::{ODataQuery, Page};
     use toolkit_security::{AccessScope, PlatformSecurityContext, pep_properties};
     use uuid::Uuid;
@@ -1684,8 +1703,19 @@ pub mod groups {
         Ok(outbox)
     }
 
+    /// A deployment that uses the user groups of AM.
     #[must_use]
     pub fn service(harness: &Harness, enforcer: PolicyEnforcer) -> Arc<UserGroupService> {
+        service_with_switch(harness, enforcer, true)
+    }
+
+    /// `enabled` is `user_groups.enabled` of the configuration.
+    #[must_use]
+    pub fn service_with_switch(
+        harness: &Harness,
+        enforcer: PolicyEnforcer,
+        enabled: bool,
+    ) -> Arc<UserGroupService> {
         let groups =
             UserGroupRepoImpl::new(Arc::clone(&harness.provider), Arc::clone(&harness.outbox));
         Arc::new(UserGroupService::new(
@@ -1693,6 +1723,7 @@ pub mod groups {
             Arc::new(groups),
             enforcer,
             ListingConfig::default().max_top,
+            enabled,
         ))
     }
 
@@ -1746,6 +1777,38 @@ pub mod groups {
         ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
             authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
         }
+    }
+
+    /// Store a link past every check. No operation of AM adds members yet.
+    pub async fn insert_membership(
+        provider: &AmDbProvider,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) {
+        let link = user_group_memberships::ActiveModel {
+            tenant_id: ActiveValue::Set(tenant_id),
+            group_id: ActiveValue::Set(group_id),
+            user_id: ActiveValue::Set(user_id),
+        };
+        let conn = provider.conn().expect("conn");
+        secure_insert::<user_group_memberships::Entity>(link, &AccessScope::allow_all(), &conn)
+            .await
+            .expect("insert a membership");
+    }
+
+    /// The users that are in any group of the tenant.
+    pub async fn stored_members(provider: &AmDbProvider, tenant_id: Uuid) -> Vec<Uuid> {
+        let conn = provider.conn().expect("conn");
+        user_group_memberships::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::for_tenant(tenant_id))
+            .all(&conn)
+            .await
+            .expect("read memberships")
+            .into_iter()
+            .map(|link| link.user_id)
+            .collect()
     }
 
     /// What a request without an `Idempotency-Key` records.

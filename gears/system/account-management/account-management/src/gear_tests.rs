@@ -1027,7 +1027,8 @@ mod restart_tests {
         am_db: Db,
         am: Arc<toolkit::lifecycle::WithLifecycle<AccountManagementGear>>,
         /// What the runtime does for AM: publication until admitted, `init`,
-        /// then `start` and `wait_ready`. Taken by [`startup_settled`].
+        /// `post_init`, then `start` and `wait_ready`. Taken by
+        /// [`startup_settled`].
         startup: std::sync::Mutex<Option<tokio::task::JoinHandle<anyhow::Result<()>>>>,
         cancel: CancellationToken,
     }
@@ -1118,8 +1119,9 @@ mod restart_tests {
             };
             *booted.startup.lock().expect("startup lock") = Some(tokio::spawn(async move {
                 // What the runtime does for AM: publish its manifest until
-                // admitted, then `init` with the admitted manifest and
-                // `start`; then wait for its `ReadySignal` (or `serve` ending).
+                // admitted, then `init` with the admitted manifest, `post_init`
+                // and `start`; then wait for its `ReadySignal` (or `serve`
+                // ending).
                 use toolkit::gts_publication::GtsPublicationCapability as _;
                 let descriptor = am.inner().descriptor();
                 let manifest = Arc::new(descriptor.build_gts_manifest(config.as_ref())?);
@@ -1131,9 +1133,9 @@ mod restart_tests {
                 )?
                 .publish(&cancel, Arc::new(|_: &str| {}))
                 .await?;
-                am.inner()
-                    .init(&am_ctx.with_gts_publication_manifest_for_test(manifest))
-                    .await?;
+                let am_ctx = am_ctx.with_gts_publication_manifest_for_test(manifest);
+                am.inner().init(&am_ctx).await?;
+                am.inner().post_init(&am_ctx).await?;
                 am.start(cancel.clone()).await?;
                 loop {
                     match am.status() {
@@ -1615,6 +1617,53 @@ mod restart_tests {
     }
 
     // ---- User groups -----------------------------------------------------
+
+    /// The runtime calls `init` first. Without it there is no mode to check, and
+    /// the gear must not go on as if there were.
+    #[tokio::test]
+    async fn post_init_before_init_fails() {
+        let config: Arc<dyn ConfigProvider> = Arc::new(Configs {
+            account_management: json!({ "config": {} }),
+        });
+        let db = DataRoot::new()
+            .database("account_management.db", crate::Migrator::migrations())
+            .await;
+        let ctx = DataRoot::context(
+            "account-management",
+            &config,
+            &Arc::new(ClientHub::new()),
+            db,
+        );
+
+        let err = AccountManagementGear::default()
+            .post_init(&ctx)
+            .await
+            .expect_err("init has not run");
+
+        assert!(err.to_string().contains("not initialized"), "{err:#}");
+    }
+
+    /// The registry checks the instance of a grant authority against this type.
+    #[test]
+    fn am_publishes_the_type_of_the_grant_guard() {
+        use toolkit::gts_publication::GtsPublicationCapability as _;
+
+        let config = Configs {
+            account_management: json!({ "config": {} }),
+        };
+        let manifest = AccountManagementGear::default()
+            .descriptor()
+            .build_gts_manifest(&config)
+            .expect("manifest");
+
+        let guard = <account_management_sdk::UserGroupGrantGuardSpecV1 as gts::GtsSchema>::TYPE_ID;
+        assert!(
+            manifest
+                .documents()
+                .iter()
+                .any(|(id, _)| id.as_ref() == guard)
+        );
+    }
 
     /// The outbox of user groups, while the gear runs it.
     fn running_outbox(booted: &Booted) -> Option<Arc<toolkit_db::outbox::Outbox>> {

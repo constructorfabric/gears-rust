@@ -697,6 +697,11 @@ paths:
         says nothing about the other group, because the caller may not be
         allowed to see it. A group that is being deleted holds its name too.
 
+        A deployment that does not use the user groups of AM
+        (`user_groups.enabled` is off, the default) answers 400 with a
+        violation of type `USER_GROUPS_DISABLED`. Existing groups can still be
+        read and renamed there.
+
         409 with `context.reason = SERIALIZATION_CONFLICT` means that other
         changes in the tenant kept the database busy. Nothing was created and
         the request can be repeated.

@@ -74,7 +74,9 @@ pub(super) fn register_user_groups_routes(
              characters and no control character. It is unique in the tenant without regard to \
              letter case: a taken name is 409 with `context.reason = GROUP_NAME_TAKEN`, and the \
              answer says nothing about the other group. An `Idempotency-Key` that was used with \
-             another body is 409 with `IDEMPOTENCY_KEY_REUSED`. The tenant must be active.",
+             another body is 409 with `IDEMPOTENCY_KEY_REUSED`. The tenant must be active. A \
+             deployment that does not use the user groups of AM answers 400 with a violation of \
+             type `USER_GROUPS_DISABLED`.",
         )
         .tag(API_TAG)
         .authenticated()

@@ -890,6 +890,28 @@ async fn a_repeated_request_gets_the_first_answer_and_a_replay_header() {
     assert_eq!(list.names(), ["Late shift"]);
 }
 
+/// A deployment that has groups can switch them off and still look after them.
+#[tokio::test]
+async fn only_the_creation_is_refused_while_user_groups_are_off() {
+    let mut api = api().await;
+    let created = api.create(api.root, "Night shift").await;
+    let uri = item(api.root, created.id());
+    api.router = build_test_router(&build_services_with_groups_off(&api.harness));
+
+    let refused = api.post(api.root, json!({ "name": "Day shift" })).await;
+
+    let refused = refused.expect(StatusCode::BAD_REQUEST);
+    let violation = &refused.body["context"]["violations"][0];
+    assert_eq!(violation["subject"], "configuration");
+    assert_eq!(violation["type"], "USER_GROUPS_DISABLED");
+    api.get(&uri).await.expect(StatusCode::OK);
+    api.patch(&uri, &["\"1\""], json!({ "name": "Late shift" }))
+        .await
+        .expect(StatusCode::OK);
+    let list = api.get(&collection(api.root)).await;
+    assert_eq!(list.names(), ["Late shift"]);
+}
+
 /// A client may write the id of the tenant in capital letters. The group has
 /// one address all the same, in the fresh answer and in the stored one.
 #[tokio::test]

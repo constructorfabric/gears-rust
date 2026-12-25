@@ -319,6 +319,34 @@ pub struct PrincipalLifecycleHookSpecV1;
 pub struct TenantLifecycleHookSpecV1;
 
 // ---------------------------------------------------------------------------
+// User-group grant guard spec
+// ---------------------------------------------------------------------------
+
+/// GTS type definition for the instance that a grant authority publishes for
+/// its [`crate::UserGroupGrantGuard`].
+///
+/// `assignment_policy` has no default: AM refuses to start with a guard that
+/// does not declare it. `vendor` and `priority` are recorded but play no part.
+/// See [`crate::user_group_grant`] for the registration and the contract.
+///
+/// # Instance ID Format
+///
+/// ```text
+/// gts.cf.toolkit.plugins.plugin.v1~cf.core.am.user_group_grant_guard.v1~<vendor>.<package>.<namespace>.<type>.v<MAJOR>
+/// ```
+#[gts_type_schema(
+    dir_path = "schemas",
+    base = PluginV1,
+    type_id = gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.am.user_group_grant_guard.v1~"),
+    description = "Account Management user-group grant guard specification",
+    properties = "assignment_policy",
+)]
+pub struct UserGroupGrantGuardSpecV1 {
+    /// What the right to assign a role to a group depends on.
+    pub assignment_policy: crate::user_group_grant::AssignmentPolicy,
+}
+
+// ---------------------------------------------------------------------------
 // PEP resource-type registrations (RBAC target_type authorizability)
 // ---------------------------------------------------------------------------
 

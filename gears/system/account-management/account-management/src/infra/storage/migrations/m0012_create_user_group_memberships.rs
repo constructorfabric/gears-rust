@@ -1,0 +1,100 @@
+//! Migration `m0012`: who belongs to a user group, and whether roles can be
+//! assigned to groups.
+//!
+//! `user_group_memberships` holds one row per link between a user and a group:
+//!
+//! * The key is `(tenant_id, group_id, user_id)`, so a user is in a group once.
+//! * It references `user_groups(tenant_id, id)`, so a link and its group are in
+//!   the same tenant. There is no cascade: whoever deletes a group deletes its
+//!   links first and on purpose.
+//! * The user lives in the `IdP`. The row holds the id and nothing else.
+//! * The index on `(user_id, tenant_id, group_id)` serves the groups of a user.
+//!
+//! `user_group_grant_mode` holds the mode that the deployment last accepted, in
+//! the single row `id = 1`. See [`crate::domain::user_group::grants`].
+
+use sea_orm_migration::prelude::*;
+use sea_orm_migration::sea_orm::ConnectionTrait;
+
+const MYSQL_NOT_SUPPORTED: &str = "account-management migrations: MySQL is not supported \
+    (this migration set targets PostgreSQL/SQLite); add a dedicated MySQL migration set \
+    before running against MySQL";
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let backend = manager.get_database_backend();
+        let conn = manager.get_connection();
+
+        let tables = match backend {
+            sea_orm::DatabaseBackend::Postgres => [
+                r"
+CREATE TABLE IF NOT EXISTS user_group_memberships (
+    tenant_id UUID NOT NULL,
+    group_id UUID NOT NULL,
+    user_id UUID NOT NULL,
+    PRIMARY KEY (tenant_id, group_id, user_id),
+    CONSTRAINT fk_user_group_memberships_group
+        FOREIGN KEY (tenant_id, group_id) REFERENCES user_groups(tenant_id, id)
+);
+                ",
+                r"
+CREATE TABLE IF NOT EXISTS user_group_grant_mode (
+    id SMALLINT PRIMARY KEY CHECK (id = 1),
+    mode SMALLINT NOT NULL CHECK (mode IN (0, 1)),
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+                ",
+            ],
+            sea_orm::DatabaseBackend::Sqlite => [
+                // SQLite has no native UUID or TIMESTAMPTZ types; sea_orm
+                // serialises both to TEXT.
+                r"
+CREATE TABLE IF NOT EXISTS user_group_memberships (
+    tenant_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, group_id, user_id),
+    FOREIGN KEY (tenant_id, group_id) REFERENCES user_groups(tenant_id, id)
+);
+                ",
+                r"
+CREATE TABLE IF NOT EXISTS user_group_grant_mode (
+    id SMALLINT PRIMARY KEY NOT NULL CHECK (id = 1),
+    mode SMALLINT NOT NULL CHECK (mode IN (0, 1)),
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+                ",
+            ],
+            _ => {
+                return Err(DbErr::Custom(MYSQL_NOT_SUPPORTED.to_owned()));
+            }
+        };
+
+        for sql in tables {
+            conn.execute_unprepared(sql).await?;
+        }
+        conn.execute_unprepared(
+            "CREATE INDEX IF NOT EXISTS idx_user_group_memberships_user \
+             ON user_group_memberships (user_id, tenant_id, group_id);",
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let backend = manager.get_database_backend();
+        if matches!(backend, sea_orm::DatabaseBackend::MySql) {
+            return Err(DbErr::Custom(MYSQL_NOT_SUPPORTED.to_owned()));
+        }
+        let conn = manager.get_connection();
+        conn.execute_unprepared("DROP TABLE IF EXISTS user_group_grant_mode;")
+            .await?;
+        conn.execute_unprepared("DROP TABLE IF EXISTS user_group_memberships;")
+            .await?;
+        Ok(())
+    }
+}

@@ -445,6 +445,13 @@ impl From<DomainError> for CanonicalError {
                     precondition::PRECONDITION_FAILED_TYPE,
                 )
                 .create(),
+            DomainError::UserGroupsDisabled => UserGroupResource::failed_precondition()
+                .with_precondition_violation(
+                    precondition::CONFIGURATION_SUBJECT,
+                    "user groups are not enabled in this deployment",
+                    precondition::USER_GROUPS_DISABLED_TYPE,
+                )
+                .create(),
             DomainError::FeatureDisabled { detail } => TenantResource::failed_precondition()
                 .with_precondition_violation(
                     precondition::CONFIGURATION_SUBJECT,
@@ -472,6 +479,14 @@ impl From<DomainError> for CanonicalError {
                 emit_metric(AM_CROSS_TENANT_DENIAL, MetricKind::Counter, &[]);
                 TenantResource::permission_denied()
                     .with_reason(reason::permission::CROSS_TENANT_DENIED)
+                    .create()
+            }
+
+            // The reason is the one of the grant authority. Its detail can name
+            // roles that the caller may not see, so it stays in the log.
+            DomainError::UserGroupGrantRefused { reason, detail: _ } => {
+                UserGroupResource::permission_denied()
+                    .with_reason(reason)
                     .create()
             }
 

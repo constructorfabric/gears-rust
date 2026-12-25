@@ -122,6 +122,10 @@ impl GroupAuditEvent {
                 (DENIED, precondition::PRECONDITION_REQUIRED_TYPE)
             }
             DomainError::UserGroupConflict { reason, .. } => (DENIED, *reason),
+            DomainError::UserGroupGrantRefused { reason, .. } => {
+                return self.denied(reason.clone());
+            }
+            DomainError::UserGroupsDisabled => (DENIED, precondition::USER_GROUPS_DISABLED_TYPE),
             DomainError::Aborted { .. } => (FAILED, reason::aborted::SERIALIZATION_CONFLICT),
             DomainError::ServiceUnavailable { .. } => (FAILED, "SERVICE_UNAVAILABLE"),
             // Besides an internal error these are the errors that no operation

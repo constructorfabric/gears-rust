@@ -1464,6 +1464,7 @@ dependencies = [
  "cf-gears-toolkit-security",
  "cf-gears-toolkit-utils",
  "cf-gears-types-registry-sdk",
+ "figment",
  "fnv",
  "futures",
  "gts",

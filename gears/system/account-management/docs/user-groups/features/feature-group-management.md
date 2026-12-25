@@ -81,6 +81,7 @@ Every flow is available over REST and through `AccountManagementClient` with the
 **Error Scenarios**:
 - The caller may not create groups in the tenant.
 - The tenant does not exist for the caller or is not active.
+- The deployment does not use native groups (400 with `USER_GROUPS_DISABLED`).
 - The name is blank or longer than 255 characters.
 - Another group of the tenant has the name, in any letter case (409).
 
@@ -88,13 +89,18 @@ Every flow is available over REST and through `AccountManagementClient` with the
 1. [x] - `p1` - API: POST /account-management/v1/tenants/{tenant_id}/user-groups (name) - `inst-create-request`
 2. [x] - `p1` - Authorize `create` on the user group type for the tenant and compile the caller's scope - `inst-create-authorize`
 3. [x] - `p1` - Resolve the tenant under that scope and require it to be active - `inst-create-tenant`
-4. [x] - `p1` - Normalize the name through `algo-group-management-name` - `inst-create-name`
-5. [x] - `p1` - Open the tenant write transaction through `algo-group-management-tenant-write` - `inst-create-tx`
-6. [x] - `p1` - Look for a stored answer through `algo-group-management-replay` and **RETURN** it if found - `inst-create-replay`
-7. [x] - `p1` - Require a free name through `algo-group-management-name` - `inst-create-free-name`
-8. [x] - `p1` - DB: INSERT user_groups (server-issued id, name, name key, version 1, membership revision 0, state active) - `inst-create-insert`
-9. [x] - `p1` - Record audit intent and the replay answer in the same transaction, then commit - `inst-create-commit`
-10. [x] - `p1` - **RETURN** 201 with the group, its location and its ETag - `inst-create-return`
+4. [x] - `p1` - **IF** `user_groups.enabled` is off - `inst-create-if-disabled`
+   1. [x] - `p1` - Look for a stored answer through `algo-group-management-replay` and **RETURN** it if found - `inst-create-disabled-replay`
+   2. [x] - `p1` - **RETURN** 400 with `USER_GROUPS_DISABLED` - `inst-create-disabled`
+5. [x] - `p1` - Normalize the name through `algo-group-management-name` - `inst-create-name`
+6. [x] - `p1` - Open the tenant write transaction through `algo-group-management-tenant-write` - `inst-create-tx`
+7. [x] - `p1` - Look for a stored answer through `algo-group-management-replay` and **RETURN** it if found - `inst-create-replay`
+8. [x] - `p1` - Require a free name through `algo-group-management-name` - `inst-create-free-name`
+9. [x] - `p1` - DB: INSERT user_groups (server-issued id, name, name key, version 1, membership revision 0, state active) - `inst-create-insert`
+10. [x] - `p1` - Record audit intent and the replay answer in the same transaction, then commit - `inst-create-commit`
+11. [x] - `p1` - **RETURN** 201 with the group, its location and its ETag - `inst-create-return`
+
+The switch comes after authorization and the tenant check, so a caller without the permission does not learn how the deployment is configured. The other flows of this feature do not look at it.
 
 ### Read and List Groups
 
@@ -205,7 +211,7 @@ A group in state `deleting` keeps its name, because it can return to `active`. A
 4. [x] - `p1` - **IF** a record exists with the same digest **RETURN** the stored 2xx answer with `Idempotency-Replayed: true`, before any test of a fresh `If-Match` - `inst-replay-hit`
 5. [x] - `p1` - **RETURN** no answer. The flow stores its 2xx answer with an expiry of 24 hours in the same transaction as the change. Errors are not stored. - `inst-replay-store`
 
-The tenant write transaction makes two requests with one key run one after the other, so the second finds the answer of the first.
+The tenant write transaction makes two requests with one key run one after the other, so the second finds the answer of the first. While `user_groups.enabled` is off, a creation writes nothing, and its lookup is a plain read.
 
 ### Audit Capture
 
@@ -232,7 +238,7 @@ The tenant write transaction makes two requests with one key run one after the o
 **Steps**:
 1. [x] - `p1` - Inside the existing tenant soft-delete transaction, next to the check for child tenants, DB: SELECT user_groups (tenant) for any row - `inst-block-check`
 2. [x] - `p1` - **IF** a row exists refuse the deletion with the existing "tenant has resources" error and say only that a user group remains - `inst-block-refuse`
-3. [x] - `p1` - On hard deletion remove the tenant's group, write-state and operation rows with its other rows. A deleted tenant can still have a group when an AM version without user groups deleted it - `inst-block-cleanup`
+3. [x] - `p1` - On hard deletion remove the tenant's membership, group, write-state and operation rows with its other rows. A deleted tenant can still have a group when an AM version without user groups deleted it - `inst-block-cleanup`
 
 The check runs in the transaction that marks the tenant deleted. A check before it could miss a group created in between, because the group transaction reads the same tenant row.
 
@@ -261,6 +267,8 @@ The system **MUST** create the group, write-state and operation tables on Postgr
 - [x] `p1` - **ID**: `cpt-cf-user-groups-dod-group-management-operations`
 
 The system **MUST** offer the four group operations of this feature over REST and the SDK with equal checks and errors. REST routes **MUST** be registered through `OperationBuilder` and described in the AM OpenAPI document.
+
+`user_groups.enabled` says whether the deployment uses native groups and is off by default. While it is off, a creation **MUST** be refused as a failed precondition with the reason `USER_GROUPS_DISABLED`, and reading, listing and renaming **MUST** keep working.
 
 **Implements**:
 - `cpt-cf-user-groups-flow-group-management-create`
@@ -309,6 +317,7 @@ The system **MUST** refuse to delete a tenant that has a group, also when the gr
 - [x] A group in state `deleting` still holds its name. A group can change the letter case of its own name.
 - [x] The refusal for a taken name contains neither the ID nor the state of the other group.
 - [x] A repeated create with the same key returns the first group's ID and `Idempotency-Replayed: true` and leaves one group. The same key with another body gives 409. An error answer is not replayed. After 24 hours the key is free.
+- [x] While `user_groups.enabled` is off, a new creation gives 400 with `USER_GROUPS_DISABLED`, and a repeated create with a stored answer still gets that answer. Existing groups can be read, listed and renamed.
 - [x] A stale `If-Match` gives 412, a missing one 428. A patch without changes keeps the version.
 - [x] Each permission works alone and does not open another operation. A hidden group is absent from pages and gives 404 on read.
 - [x] A group and a tenant deletion that race never leave a group in a deleted tenant.

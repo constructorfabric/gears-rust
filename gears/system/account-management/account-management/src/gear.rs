@@ -9,6 +9,8 @@
 //!   constructs every service over both registry APIs (wired before the
 //!   application group, local or remote), binds the enabled TR plugin to its
 //!   admitted instance and starts the outbox of user groups; idempotent.
+//! - `post_init`: resolves the grant guard of user groups and accepts the
+//!   configured grant mode, or stops the startup.
 //! - `serve`: runs the bootstrap saga (with its `idp_wait_timeout` and `strict`
 //!   policy), then retention/reaper/integrity/conversion ticks under one shared
 //!   cancel-token, and reports ready. A panic in any tick cancels the rest so the
@@ -40,7 +42,7 @@ use tracing::info;
 
 use crate::api::rest::routes as rest_routes;
 
-use account_management_sdk::IdpPluginClient;
+use account_management_sdk::{IdpPluginClient, UserGroupGrantGuardSpecV1};
 
 use crate::config::AccountManagementConfig;
 use crate::domain::bootstrap::BootstrapService;
@@ -68,12 +70,13 @@ use crate::infra::rg::RgResourceOwnershipChecker;
 use crate::infra::storage::integrity::coordinator::IntegrityCoordinator;
 use crate::infra::storage::migrations::Migrator;
 use crate::infra::storage::repo_impl::{
-    AmDbProvider, ConversionRepoImpl, MetadataRepoImpl, TenantHierarchyReadAdapter, TenantRepoImpl,
-    UserGroupRepoImpl,
+    AmDbProvider, ConversionRepoImpl, GrantModeRepoImpl, MetadataRepoImpl,
+    TenantHierarchyReadAdapter, TenantRepoImpl, UserGroupRepoImpl,
 };
 use crate::infra::tenant_lifecycle::TenantLifecycleDispatcher;
 use crate::infra::types_registry::root_type::desired_root_schema;
 use crate::infra::types_registry::{GtsMetadataSchemaRegistry, GtsTenantTypeChecker};
+use crate::infra::user_group::guard::PublishedGrantGuard;
 use crate::tr_plugin::PluginImpl as TrPluginImpl;
 use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
 use toolkit::gts::PluginV1;
@@ -145,6 +148,9 @@ pub struct AccountManagementGear {
     /// `/tenants/{id}/user-groups`. Wired during [`Gear::init`]; remains
     /// unset until init runs.
     user_group_service: OnceLock<Arc<UserGroupService>>,
+    /// The grant authority of user groups. [`Gear::init`] collects the guards
+    /// that were published and [`Gear::post_init`] starts it.
+    user_group_grants: OnceLock<Arc<PublishedGrantGuard>>,
     /// The running outbox of user groups. [`Gear::init`] starts it and `serve`
     /// takes it to stop it.
     user_group_outbox: Mutex<Option<OutboxHandle>>,
@@ -179,6 +185,7 @@ impl Default for AccountManagementGear {
             user_service: OnceLock::new(),
             service_account_service: OnceLock::new(),
             user_group_service: OnceLock::new(),
+            user_group_grants: OnceLock::new(),
             user_group_outbox: Mutex::new(None),
             metadata_service: OnceLock::new(),
             pending_hard_delete_hooks: Mutex::new(Vec::new()),
@@ -958,6 +965,7 @@ impl Gear for AccountManagementGear {
         // tr_plugin knobs the block at the bottom of `init` reads.
         let tr_plugin_enabled = cfg.tr_plugin.enabled;
         let tr_plugin_priority = cfg.tr_plugin.priority;
+        let user_groups_cfg = cfg.user_groups.clone();
 
         // Clone the enforcer for the other services before moving the
         // original into `TenantService::new`.
@@ -1119,6 +1127,15 @@ impl Gear for AccountManagementGear {
             service_account_enforcer,
         ));
 
+        // The gears of this process published their grant guards before this
+        // `init`. Their clients are looked up in `post_init`, once every gear
+        // has bound them.
+        let user_group_grants = Arc::new(PublishedGrantGuard::new(
+            user_groups_cfg.grants.mode,
+            std::time::Duration::from_millis(user_groups_cfg.grants.guard_timeout_ms),
+            ctx.admitted_plugin_instances::<UserGroupGrantGuardSpecV1>(),
+        ));
+
         // Audit events of user groups leave the database through this
         // pipeline. If `init` fails below, dropping the handle stops it.
         let user_group_outbox = crate::infra::user_group::outbox::start(db.db())
@@ -1132,6 +1149,7 @@ impl Gear for AccountManagementGear {
             )),
             user_group_enforcer,
             listing_max_top,
+            user_groups_cfg.enabled,
         ));
 
         // Metadata always uses the request registry, independently of `idp.required`.
@@ -1224,6 +1242,12 @@ impl Gear for AccountManagementGear {
                 )
             })?;
         *self.user_group_outbox.lock() = Some(user_group_outbox);
+        self.user_group_grants.set(user_group_grants).map_err(|_| {
+            anyhow::anyhow!(
+                "{} gear already initialized (user-group grants)",
+                Self::MODULE_NAME
+            )
+        })?;
         // Publish the concrete `TenantRepoImpl` so `serve()` can
         // construct the `IntegrityCoordinator` (which needs
         // `repo.provider()` to materialize a `LeaseManager`). The
@@ -1262,6 +1286,25 @@ impl Gear for AccountManagementGear {
             .register::<dyn account_management_sdk::AccountManagementClient>(am_client);
 
         Ok(())
+    }
+
+    /// Accept the grant mode of user groups. It needs the guard of another
+    /// gear, and every gear has bound its clients by now. An error stops the
+    /// startup before AM serves a request.
+    async fn post_init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
+        let grants = self.user_group_grants.get().ok_or_else(|| {
+            anyhow::anyhow!("{} user-group grants not initialized", Self::MODULE_NAME)
+        })?;
+        let modes = GrantModeRepoImpl::new(Arc::new(AmDbProvider::new(ctx.db_required()?.db())));
+        let hub = ctx.client_hub();
+        tokio::select! {
+            () = ctx.cancellation_token().cancelled() => {
+                Err(anyhow::anyhow!("account-management: the grant mode check was cancelled"))
+            }
+            accepted = grants.start(&hub, &modes) => {
+                accepted.map_err(|err| err.context("account-management: user group grants"))
+            }
+        }
     }
 }
 

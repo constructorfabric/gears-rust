@@ -43,7 +43,9 @@ use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::resolve::find_active_tenant;
 use crate::domain::user_group::audit::{self, GroupAuditEvent};
 use crate::domain::user_group::model::{NewUserGroup, UserGroupPatch, normalize_group_name};
-use crate::domain::user_group::replay::{RequestIdentity, Written, collection_path, group_path};
+use crate::domain::user_group::replay::{
+    RequestIdentity, StoredAnswer, Written, collection_path, group_path,
+};
 use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
 
 /// The largest page a caller may ask for.
@@ -91,23 +93,29 @@ pub struct UserGroupService {
     enforcer: PolicyEnforcer,
     /// At most [`MAX_PAGE_SIZE`]. A deployment can lower it.
     max_page_size: u64,
+    /// Whether the deployment uses the user groups of AM. While it does not,
+    /// no group is created, and everything else works.
+    enabled: bool,
 }
 
 impl UserGroupService {
     /// `listing_max_top` is the page size limit of the deployment for all
-    /// lists. A page of user groups never has more than 100 groups.
+    /// lists. A page of user groups never has more than 100 groups. `enabled`
+    /// is `user_groups.enabled` of the configuration.
     #[must_use]
     pub fn new(
         tenants: Arc<dyn TenantRepo>,
         groups: Arc<dyn UserGroupRepo>,
         enforcer: PolicyEnforcer,
         listing_max_top: u32,
+        enabled: bool,
     ) -> Self {
         Self {
             tenants,
             groups,
             enforcer,
             max_page_size: u64::from(listing_max_top).min(MAX_PAGE_SIZE),
+            enabled,
         }
     }
 
@@ -120,6 +128,8 @@ impl UserGroupService {
     ///   tenant.
     /// * [`DomainError::Validation`] when the name or the idempotency key is
     ///   not valid.
+    /// * [`DomainError::UserGroupsDisabled`] when the deployment does not use
+    ///   the user groups of AM. A repeated request still gets its first answer.
     /// * The errors of [`UserGroupRepo::create`].
     pub async fn create(
         &self,
@@ -154,6 +164,12 @@ impl UserGroupService {
             .idempotency_key
             .map(|key| RequestIdentity::new(ctx.into(), "POST", target, key, &input, None))
             .transpose()?;
+        if !self.enabled {
+            return self
+                .answer_while_disabled(tenant_id, replay.as_ref())
+                .await
+                .map(Written::Replayed);
+        }
         let new = NewUserGroup {
             tenant_id,
             id: Uuid::new_v4(),
@@ -323,6 +339,28 @@ impl UserGroupService {
         let scope = self.authorize(ctx, action, tenant_id, group_id).await?;
         self.require_active_tenant(&scope, tenant_id).await?;
         Ok(scope)
+    }
+
+    /// The answer to a request that the switch stops: the first answer for a
+    /// repeated request, and a refusal for a new one. Only for a caller who has
+    /// passed the policy and the tenant check.
+    ///
+    /// # Errors
+    ///
+    /// * [`DomainError::UserGroupsDisabled`] for a new request.
+    /// * The errors of [`UserGroupRepo::find_answer`].
+    async fn answer_while_disabled(
+        &self,
+        tenant_id: Uuid,
+        replay: Option<&RequestIdentity>,
+    ) -> Result<StoredAnswer, DomainError> {
+        let Some(request) = replay else {
+            return Err(DomainError::UserGroupsDisabled);
+        };
+        self.groups
+            .find_answer(tenant_id, request)
+            .await?
+            .ok_or(DomainError::UserGroupsDisabled)
     }
 
     async fn authorize(
