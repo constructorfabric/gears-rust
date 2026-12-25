@@ -166,6 +166,7 @@ mod wire_vocabulary_round_trip {
             reason::aborted::SERIALIZATION_CONFLICT,
             reason::aborted::GROUP_DELETING,
             reason::aborted::GROUP_NAME_TAKEN,
+            reason::aborted::IDEMPOTENCY_KEY_REUSED,
         ] {
             let err = TenantScope::aborted("conflict").with_reason(r).create();
             let json = problem(err);

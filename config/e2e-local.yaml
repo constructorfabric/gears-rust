@@ -544,6 +544,10 @@ gears:
     database:
       server: "sqlite_users"
       file: "account_management.db"
+      params:
+        # Writers wait for the write lock (BEGIN IMMEDIATE) instead of failing
+        # at once beside the outbox worker; see docs/toolkit_unified_system/11_database_patterns.md.
+        transaction_mode: "immediate"
     config:
       root_tenant_type:
         gts_id: "gts.cf.core.am.tenant_type.v1~cf.core.am.platform.v1~"

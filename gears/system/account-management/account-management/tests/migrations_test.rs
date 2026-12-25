@@ -380,3 +380,116 @@ async fn m0010_up_down_up_roundtrip() {
         .await
         .expect("the table works after the round trip");
 }
+
+// ────────────────────────────────────────────────────────────────────
+// m0011: operations of user groups
+// ────────────────────────────────────────────────────────────────────
+
+/// Insert a row of `user_group_operations`. `key`, `hash` and `expires_at` are
+/// SQL expressions.
+async fn insert_operation(
+    db: &DatabaseConnection,
+    key: &str,
+    hash: &str,
+    state: i16,
+    expires_at: &str,
+) -> Result<(), sea_orm::DbErr> {
+    let id = Uuid::new_v4();
+    db.execute_raw(stmt(
+        db,
+        format!(
+            "INSERT INTO user_group_operations \
+             (operation_id, tenant_id, target_path, actor_id, actor_tenant_id, method, \
+              replay_key, payload_hash, state, expires_at) \
+             VALUES ('{id}', '{TENANT_ID}', '/path', '{REQUESTER}', '{TENANT_ID}', 'POST', \
+                     {key}, {hash}, {state}, {expires_at})"
+        ),
+    ))
+    .await
+    .map(|_| ())
+}
+
+const HASH: &str = "zeroblob(32)";
+const EXPIRY: &str = "'2026-12-25 10:00:00 +00:00'";
+
+#[tokio::test]
+async fn m0011_checks_key_hash_and_expiry() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+
+    let too_long = format!("'{}'", "k".repeat(256));
+    for (what, key, hash, state, expires_at) in [
+        ("an empty key", "''", HASH, 1, EXPIRY),
+        (
+            "a key of 256 characters",
+            too_long.as_str(),
+            HASH,
+            1,
+            EXPIRY,
+        ),
+        ("a key without a hash", "'k'", "NULL", 1, EXPIRY),
+        ("a hash without a key", "NULL", HASH, 1, EXPIRY),
+        ("a short hash", "'k'", "zeroblob(31)", 1, EXPIRY),
+        ("an unknown state", "'k'", HASH, 2, EXPIRY),
+        ("an unfinished row with an expiry", "'k'", HASH, 0, EXPIRY),
+    ] {
+        let refused = insert_operation(&db, key, hash, state, expires_at).await;
+        assert!(refused.is_err(), "{what} MUST be refused");
+    }
+
+    insert_operation(&db, "'k'", HASH, 1, EXPIRY)
+        .await
+        .expect("a stored answer");
+    insert_operation(&db, "'k2'", HASH, 0, "NULL")
+        .await
+        .expect("an unfinished operation with a key");
+    // An operation names a group or none, and the group need not exist.
+    db.execute_raw(stmt(
+        &db,
+        format!(
+            "UPDATE user_group_operations SET group_id = '{}' WHERE replay_key = 'k'",
+            Uuid::new_v4()
+        ),
+    ))
+    .await
+    .expect("a group that is gone");
+}
+
+#[tokio::test]
+async fn m0011_keeps_a_key_unique_but_not_its_absence() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    insert_operation(&db, "'k'", HASH, 1, EXPIRY)
+        .await
+        .expect("first use");
+
+    let repeated = insert_operation(&db, "'k'", HASH, 1, EXPIRY).await;
+
+    assert!(repeated.is_err(), "the same key MUST be refused");
+    for _ in 0..2 {
+        insert_operation(&db, "NULL", "NULL", 0, "NULL")
+            .await
+            .expect("rows without a key do not collide");
+    }
+}
+
+#[tokio::test]
+async fn m0011_up_down_up_roundtrip() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    let steps_to_before_m0011 =
+        u32::try_from(Migrator::migrations().len() - 10).expect("the migration count fits in u32");
+
+    Migrator::down(&db, Some(steps_to_before_m0011))
+        .await
+        .expect("down to pre-m0011");
+    let probe = db
+        .execute_raw(stmt(&db, "SELECT 1 FROM user_group_operations LIMIT 0"))
+        .await;
+    assert!(probe.is_err(), "the table MUST be gone after the rollback");
+
+    Migrator::up(&db, None).await.expect("up again");
+    insert_operation(&db, "'k'", HASH, 1, EXPIRY)
+        .await
+        .expect("the table works after the round trip");
+}

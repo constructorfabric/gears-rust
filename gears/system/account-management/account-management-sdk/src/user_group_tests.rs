@@ -6,7 +6,10 @@ use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use super::{CreateUserGroupRequest, UpdateUserGroupRequest, UserGroupFilterField, UserGroupState};
+use super::{
+    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroupFilterField, UserGroupState,
+    UserGroupWriteOptions,
+};
 use crate::{
     AccountManagementClient, CreateTenantRequest, IdpNewUser, IdpServiceAccountCredentials,
     IdpServiceAccountSummary, IdpUser, IdpUserPatch, ListUsersQuery, MetadataEntry, Tenant,
@@ -17,6 +20,13 @@ use crate::{
 fn an_update_without_a_field_is_empty() {
     assert!(UpdateUserGroupRequest::new().is_empty());
     assert!(!UpdateUserGroupRequest::new().with_name("Admins").is_empty());
+}
+
+#[test]
+fn a_request_has_no_idempotency_key_unless_the_caller_sets_one() {
+    assert_eq!(UserGroupWriteOptions::default().idempotency_key, None);
+    let options = UserGroupWriteOptions::default().with_idempotency_key("import-7");
+    assert_eq!(options.idempotency_key.as_deref(), Some("import-7"));
 }
 
 #[test]
@@ -48,7 +58,12 @@ async fn a_client_without_user_groups_answers_unimplemented() {
 
     let answers = [
         client
-            .create_user_group(&ctx, tenant, CreateUserGroupRequest::new("Admins"))
+            .create_user_group(
+                &ctx,
+                tenant,
+                CreateUserGroupRequest::new("Admins"),
+                UserGroupWriteOptions::default(),
+            )
             .await
             .err(),
         client.get_user_group(&ctx, tenant, group).await.err(),
@@ -57,7 +72,14 @@ async fn a_client_without_user_groups_answers_unimplemented() {
             .await
             .err(),
         client
-            .update_user_group(&ctx, tenant, group, 1, UpdateUserGroupRequest::new())
+            .update_user_group(
+                &ctx,
+                tenant,
+                group,
+                1,
+                UpdateUserGroupRequest::new(),
+                UserGroupWriteOptions::default(),
+            )
             .await
             .err(),
     ];

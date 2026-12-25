@@ -22,3 +22,4 @@ pub mod sdk_error_mapping;
 pub mod storage;
 pub mod tenant_lifecycle;
 pub mod types_registry;
+pub mod user_group;

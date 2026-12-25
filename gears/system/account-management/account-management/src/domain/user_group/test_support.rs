@@ -1,8 +1,8 @@
 //! In-memory [`UserGroupRepo`] for the service tests.
 //!
 //! It records every call and applies the rules the service relies on: the
-//! scope, the version, and nothing else. Unique names and the tenant write
-//! transaction are covered by the tests of the real adapter.
+//! scope, the version, and nothing else. Unique names, replay and the tenant
+//! write transaction are covered by the tests of the real adapter.
 
 #![allow(clippy::expect_used, clippy::missing_panics_doc)]
 
@@ -19,16 +19,17 @@ use crate::domain::error::DomainError;
 use crate::domain::user_group::model::{
     NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState,
 };
-use crate::domain::user_group::repo::UserGroupRepo;
+use crate::domain::user_group::replay::Written;
+use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
 
 /// One call of the service to the repository.
 #[domain_model]
 #[derive(Debug, Clone)]
 pub enum RepoCall {
-    Create(NewUserGroup),
+    Create(NewUserGroup, ChangeRecord),
     Find,
     List(ODataQuery),
-    Update(Uuid, i64, UserGroupPatch),
+    Update(Uuid, i64, UserGroupPatch, ChangeRecord),
 }
 
 #[domain_model]
@@ -101,11 +102,12 @@ impl UserGroupRepo for FakeUserGroupRepo {
         &self,
         _scope: &AccessScope,
         new: &NewUserGroup,
-    ) -> Result<UserGroupModel, DomainError> {
-        self.record(RepoCall::Create(new.clone()));
+        record: &ChangeRecord,
+    ) -> Result<Written<UserGroupModel>, DomainError> {
+        self.record(RepoCall::Create(new.clone(), record.clone()));
         let group = model(new.tenant_id, new.id, &new.name);
         self.groups.lock().expect("lock").push(group.clone());
-        Ok(group)
+        Ok(Written::Fresh(group))
     }
 
     async fn find(
@@ -150,8 +152,14 @@ impl UserGroupRepo for FakeUserGroupRepo {
         group_id: Uuid,
         expected_version: i64,
         patch: &UserGroupPatch,
-    ) -> Result<UserGroupModel, DomainError> {
-        self.record(RepoCall::Update(group_id, expected_version, patch.clone()));
+        record: &ChangeRecord,
+    ) -> Result<Written<UserGroupModel>, DomainError> {
+        self.record(RepoCall::Update(
+            group_id,
+            expected_version,
+            patch.clone(),
+            record.clone(),
+        ));
         let mut groups = self.groups.lock().expect("lock");
         let group = groups
             .iter_mut()
@@ -169,6 +177,10 @@ impl UserGroupRepo for FakeUserGroupRepo {
             group.name.clone_from(name);
             group.version += 1;
         }
-        Ok(group.clone())
+        Ok(Written::Fresh(group.clone()))
+    }
+
+    async fn delete_expired_operations(&self) -> Result<u64, DomainError> {
+        Ok(0)
     }
 }

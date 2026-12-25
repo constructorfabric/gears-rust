@@ -18,6 +18,8 @@ const ENTRY_PATH: &str = "/account-management/v1/tenants/{tenant_id}/user-groups
 const TENANT_PARAM: &str = "UUID of the tenant that owns the user groups";
 const GROUP_PARAM: &str = "User group UUID";
 const UNAVAILABLE: &str = "Policy service or database unavailable";
+const TOO_LARGE: &str = "The request body is over the size limit";
+const NOT_JSON: &str = "The `Content-Type` of the request is not `application/json`";
 
 fn etag() -> ResponseHeaderSpec {
     ResponseHeaderSpec::new(
@@ -43,6 +45,22 @@ fn if_match() -> ParamSpec {
     )
 }
 
+fn idempotency_key() -> ParamSpec {
+    ParamSpec::header("Idempotency-Key").description(
+        "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is \
+         400. For 24 hours a repeated request with the same key gets the first successful answer \
+         again and changes nothing. The key belongs to the caller, the method and the path.",
+    )
+}
+
+fn idempotency_replayed() -> ResponseHeaderSpec {
+    ResponseHeaderSpec::new(
+        "Idempotency-Replayed",
+        "`true` when this is the stored answer to a repeated request. Absent otherwise.",
+        ResponseHeaderType::String,
+    )
+}
+
 pub(super) fn register_user_groups_routes(
     mut router: Router,
     openapi: &dyn OpenApiRegistry,
@@ -51,16 +69,18 @@ pub(super) fn register_user_groups_routes(
         .operation_id("account_management.create_user_group")
         .summary("Create a user group in a tenant")
         .description(
-            "Create a user group that the tenant owns. AM issues the id. The name is trimmed \
-             and must then have 1 to 255 characters and no control character. It is unique in \
-             the tenant without regard to letter case: a taken name is 409 with \
-             `context.reason = GROUP_NAME_TAKEN`, and the answer says nothing about the other \
-             group. The tenant must be active.",
+            "Create a user group that the tenant owns. AM issues the id. The name is composed \
+             (Unicode NFC) and trimmed, is stored in that form, and must then have 1 to 255 \
+             characters and no control character. It is unique in the tenant without regard to \
+             letter case: a taken name is 409 with `context.reason = GROUP_NAME_TAKEN`, and the \
+             answer says nothing about the other group. An `Idempotency-Key` that was used with \
+             another body is 409 with `IDEMPOTENCY_KEY_REUSED`. The tenant must be active.",
         )
         .tag(API_TAG)
         .authenticated()
         .no_license_required()
         .path_param("tenant_id", TENANT_PARAM)
+        .param(idempotency_key())
         .json_request::<dto::UserGroupCreateRequestDto>(openapi, "Name of the user group")
         .handler(handlers::create_user_group)
         .json_response_with_schema::<dto::UserGroupDto>(
@@ -70,7 +90,10 @@ pub(super) fn register_user_groups_routes(
         )
         .response_header(location())
         .response_header(etag())
+        .response_header(idempotency_replayed())
         .standard_errors(openapi)
+        .problem_response(openapi, http::StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE)
+        .problem_response(openapi, http::StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_JSON)
         .problem_response(openapi, http::StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE)
         .register(router, openapi);
 
@@ -136,8 +159,10 @@ pub(super) fn register_user_groups_routes(
             "Rename a user group. The rules for the name are the same as on create. The body \
              must set `name`; `null`, an unknown field and an empty body are 400. A request \
              that changes nothing returns the group with the same ETag. 409 has \
-             `context.reason = GROUP_NAME_TAKEN` for a taken name and `GROUP_DELETING` for a \
-             group that is being deleted.",
+             `context.reason = GROUP_NAME_TAKEN` for a taken name, `GROUP_DELETING` for a group \
+             that is being deleted and `IDEMPOTENCY_KEY_REUSED` for an `Idempotency-Key` that \
+             was used with another body or another `If-Match`. A repeated request with a key \
+             gets its first answer although its `If-Match` is stale by then.",
         )
         .tag(API_TAG)
         .authenticated()
@@ -145,6 +170,7 @@ pub(super) fn register_user_groups_routes(
         .path_param("tenant_id", TENANT_PARAM)
         .path_param("group_id", GROUP_PARAM)
         .param(if_match())
+        .param(idempotency_key())
         .json_request::<dto::UserGroupUpdateRequestDto>(openapi, "Fields to change")
         .handler(handlers::update_user_group)
         .json_response_with_schema::<dto::UserGroupDto>(
@@ -153,12 +179,15 @@ pub(super) fn register_user_groups_routes(
             "User group after the change",
         )
         .response_header(etag())
+        .response_header(idempotency_replayed())
         .standard_errors(openapi)
         .problem_response(
             openapi,
             http::StatusCode::PRECONDITION_FAILED,
             "If-Match does not name the current version",
         )
+        .problem_response(openapi, http::StatusCode::PAYLOAD_TOO_LARGE, TOO_LARGE)
+        .problem_response(openapi, http::StatusCode::UNSUPPORTED_MEDIA_TYPE, NOT_JSON)
         .problem_response(
             openapi,
             http::StatusCode::PRECONDITION_REQUIRED,

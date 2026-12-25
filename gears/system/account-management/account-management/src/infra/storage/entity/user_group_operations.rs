@@ -1,0 +1,50 @@
+//! `SeaORM` entity for the AM-owned `user_group_operations` table, column for
+//! column as `m0011_create_user_group_operations` declares it.
+//!
+//! `Scopable(tenant_col = "tenant_id", resource_col = "group_id")`: the scope
+//! of a caller restricts operations by the group they belong to, as it
+//! restricts the groups themselves. That works also when the group is gone.
+
+use sea_orm::entity::prelude::*;
+use time::OffsetDateTime;
+use toolkit_db_macros::Scopable;
+use uuid::Uuid;
+
+#[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Scopable)]
+#[sea_orm(table_name = "user_group_operations")]
+#[secure(tenant_col = "tenant_id", resource_col = "group_id", no_owner, no_type)]
+pub struct Model {
+    #[sea_orm(primary_key, auto_increment = false)]
+    pub operation_id: Uuid,
+    pub tenant_id: Uuid,
+    /// The group that the operation is about, for a creation the new one.
+    /// `None` when an operation is not about one group. There is no reference
+    /// to `user_groups`, because the row can outlive the group.
+    pub group_id: Option<Uuid>,
+    /// See [`crate::domain::user_group::replay::RequestIdentity::target_path`].
+    pub target_path: String,
+    pub actor_id: Uuid,
+    pub actor_type: Option<String>,
+    pub actor_tenant_id: Uuid,
+    pub method: String,
+    pub replay_key: Option<String>,
+    pub payload_hash: Option<Vec<u8>>,
+    /// `0=unfinished, 1=completed`.
+    pub state: i16,
+    /// The result of a group deletion. Not used yet.
+    pub outcome: Option<i16>,
+    /// A [`crate::domain::user_group::replay::StoredAnswer`].
+    #[sea_orm(column_type = "JsonBinary", nullable)]
+    pub response: Option<Json>,
+    /// The deletion that the stored answer points to. Not used yet.
+    pub monitor_id: Option<Uuid>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+    /// `None` for an unfinished operation.
+    pub expires_at: Option<OffsetDateTime>,
+}
+
+#[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+pub enum Relation {}
+
+impl ActiveModelBehavior for ActiveModel {}

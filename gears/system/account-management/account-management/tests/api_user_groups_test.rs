@@ -14,27 +14,22 @@ use account_management::AccountManagementClientImpl;
 use account_management::domain::user_group::model::UserGroupState;
 use account_management::infra::storage::entity::user_groups;
 use account_management_sdk::{
-    AccountManagementClient, CreateUserGroupRequest, UpdateUserGroupRequest,
+    AccountManagementClient, CreateUserGroupRequest, UpdateUserGroupRequest, UserGroupWriteOptions,
 };
-use async_trait::async_trait;
-use authz_resolver_sdk::constraints::{Constraint, EqPredicate, Predicate};
-use authz_resolver_sdk::models::{
-    EvaluationRequest, EvaluationResponse, EvaluationResponseContext,
-};
-use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
+use authz_resolver_sdk::PolicyEnforcer;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, header};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
-use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit_db::secure::SecureUpdateExt;
 use toolkit_odata::ODataQuery;
-use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
+use toolkit_security::SecurityContext;
 use tower::ServiceExt;
 use uuid::Uuid;
 
+use common::groups::{Granted, one_group, whole_tenant};
 use common::*;
 
 /// The API over a database with an active root tenant. The caller acts in the
@@ -706,55 +701,6 @@ async fn a_hidden_tenant_is_answered_like_an_unknown_one_whatever_its_state() {
     }
 }
 
-/// Grants every action with the same constraints. They are alternatives.
-struct Granted(Vec<Constraint>);
-
-impl Granted {
-    fn enforcer(constraints: Vec<Constraint>) -> PolicyEnforcer {
-        let policy: Arc<dyn AuthZResolverApi> = Arc::new(Self(constraints));
-        PolicyEnforcer::new(policy)
-    }
-}
-
-fn whole_tenant(tenant: Uuid) -> Constraint {
-    let owner = EqPredicate::new(pep_properties::OWNER_TENANT_ID, tenant);
-    Constraint {
-        predicates: vec![Predicate::Eq(owner)],
-    }
-}
-
-fn one_group(tenant: Uuid, group: Uuid) -> Constraint {
-    let mut constraint = whole_tenant(tenant);
-    let group = EqPredicate::new(pep_properties::RESOURCE_ID, group);
-    constraint.predicates.push(Predicate::Eq(group));
-    constraint
-}
-
-#[async_trait]
-impl AuthZResolverApi for Granted {
-    async fn evaluate(
-        &self,
-        _ctx: PlatformSecurityContext,
-        _request: EvaluationRequest,
-    ) -> Result<EvaluationResponse, CanonicalError> {
-        Ok(EvaluationResponse {
-            decision: true,
-            context: EvaluationResponseContext {
-                constraints: self.0.clone(),
-                deny_reason: None,
-            },
-        })
-    }
-
-    async fn evaluate_batch(
-        &self,
-        ctx: PlatformSecurityContext,
-        req: authz_resolver_sdk::EvaluationBatchRequest,
-    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
-        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
-    }
-}
-
 #[tokio::test]
 async fn a_scope_limited_to_one_group_filters_every_answer() {
     let api = api().await;
@@ -868,29 +814,326 @@ async fn each_permission_opens_its_own_operation_only() {
     }
 }
 
-// ---- SDK client ---------------------------------------------------------
+// ---- Idempotency-Key ----------------------------------------------------
+
+const REPLAYED: header::HeaderName = header::HeaderName::from_static("idempotency-replayed");
+
+/// `request` with one `Idempotency-Key` header line per value.
+fn keyed(mut request: Request<Body>, keys: &[&[u8]]) -> Request<Body> {
+    for key in keys {
+        let key = HeaderValue::from_bytes(key).expect("header value");
+        request.headers_mut().append("Idempotency-Key", key);
+    }
+    request
+}
+
+impl Api {
+    async fn post_keyed(&self, body: Value, keys: &[&[u8]]) -> Answer {
+        let uri = collection(self.root);
+        let request = json_request("POST", &uri, Some(body), ctx_for(self.root));
+        send(&self.router, keyed(request, keys)).await
+    }
+
+    async fn patch_keyed(&self, uri: &str, tag: &str, body: Value, keys: &[&[u8]]) -> Answer {
+        let request = patch_request(uri, &[tag], body, ctx_for(self.root));
+        send(&self.router, keyed(request, keys)).await
+    }
+}
+
+/// What a client sees, without the header that only a replay has.
+fn visible(
+    answer: &Answer,
+) -> (
+    StatusCode,
+    Option<&HeaderValue>,
+    Option<&HeaderValue>,
+    &Value,
+) {
+    (
+        answer.status,
+        answer.headers.get(header::ETAG),
+        answer.headers.get(header::LOCATION),
+        &answer.body,
+    )
+}
 
 #[tokio::test]
-async fn the_sdk_client_offers_the_same_operations_and_errors() {
+async fn a_repeated_request_gets_the_first_answer_and_a_replay_header() {
     let api = api().await;
+    let name = || json!({ "name": "Night shift" });
+    let created = api.post_keyed(name(), &[b"k"]).await;
+    let created = created.expect(StatusCode::CREATED);
+    let uri = created.header(&header::LOCATION).to_owned();
+    let new_name = || json!({ "name": "Day shift" });
+    let renamed = api.patch_keyed(&uri, "\"1\"", new_name(), &[b"k"]).await;
+    let renamed = renamed.expect(StatusCode::OK);
+    // The group moves on. A repeated request still gets its own answer.
+    api.patch(&uri, &["\"2\""], json!({ "name": "Late shift" }))
+        .await
+        .expect(StatusCode::OK);
+
+    let repeats = [
+        (&created, api.post_keyed(name(), &[b"k"]).await),
+        (
+            &renamed,
+            api.patch_keyed(&uri, "\"1\"", new_name(), &[b"k"]).await,
+        ),
+    ];
+
+    for (first, second) in repeats {
+        assert_eq!(visible(first), visible(&second));
+        assert_eq!(first.headers.get(REPLAYED), None);
+        assert_eq!(second.header(&REPLAYED), "true");
+        assert_eq!(second.header(&header::CONTENT_TYPE), "application/json");
+    }
+    let list = api.get(&collection(api.root)).await;
+    assert_eq!(list.names(), ["Late shift"]);
+}
+
+/// A client may write the id of the tenant in capital letters. The group has
+/// one address all the same, in the fresh answer and in the stored one.
+#[tokio::test]
+async fn the_location_does_not_repeat_the_spelling_of_the_request() {
+    let api = api().await;
+    let uri =
+        collection(api.root).replace(&api.root.to_string(), &api.root.to_string().to_uppercase());
+    assert_ne!(uri, collection(api.root));
+    let create = || {
+        let body = Some(json!({ "name": "Night shift" }));
+        let request = json_request("POST", &uri, body, ctx_for(api.root));
+        send(&api.router, keyed(request, &[b"k"]))
+    };
+
+    let fresh = create().await.expect(StatusCode::CREATED);
+    let stored = create().await.expect(StatusCode::CREATED);
+
+    assert_eq!(stored.header(&REPLAYED), "true");
+    let location = item(api.root, fresh.id());
+    assert_eq!(fresh.header(&header::LOCATION), location);
+    assert_eq!(stored.header(&header::LOCATION), location);
+}
+
+#[tokio::test]
+async fn a_key_for_another_request_is_409() {
+    let api = api().await;
+    let created = api.post_keyed(json!({ "name": "One" }), &[b"k"]).await;
+    let uri = item(api.root, created.id());
+    let body = json!({ "name": "Two" });
+    api.patch_keyed(&uri, "\"1\"", body.clone(), &[b"k"])
+        .await
+        .expect(StatusCode::OK);
+
+    for answer in [
+        api.post_keyed(json!({ "name": "Three" }), &[b"k"]).await,
+        api.patch_keyed(&uri, "\"2\"", body, &[b"k"]).await,
+    ] {
+        let answer = answer.expect(StatusCode::CONFLICT);
+        assert_eq!(answer.body["context"]["reason"], "IDEMPOTENCY_KEY_REUSED");
+        assert_eq!(answer.headers.get(REPLAYED), None);
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_is_not_1_to_255_visible_ascii_characters_is_400() {
+    let api = api().await;
+    let group = api.create(api.root, "Night shift").await.id();
+    let uri = item(api.root, group);
+    let too_long = [b'k'; 256];
+
+    let bad: [&[&[u8]]; 7] = [
+        &[b""],
+        &[b"a b"],
+        &[b"a\tb"],
+        &["schl\u{fc}ssel".as_bytes()],
+        &[b"\xff"],
+        &[&too_long],
+        // Two keys name no request, also when they are equal.
+        &[b"k", b"k"],
+    ];
+    for keys in bad {
+        for answer in [
+            api.post_keyed(json!({ "name": "New" }), keys).await,
+            api.patch_keyed(&uri, "\"1\"", json!({ "name": "New" }), keys)
+                .await,
+        ] {
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{keys:?}");
+            let text = answer.body.to_string();
+            assert!(text.contains("Idempotency-Key"), "{text}");
+        }
+    }
+    api.post_keyed(json!({ "name": "New" }), &[&too_long[1..]])
+        .await
+        .expect(StatusCode::CREATED);
+}
+
+// ---- Audit --------------------------------------------------------------
+
+/// Every refused request leaves one line, also the one that the service never
+/// sees because a header or the body cannot be read.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn each_refused_change_leaves_one_line_without_the_name() {
+    let api = api().await;
+    let group = api.create(api.root, "Night shift").await.id();
+    let uri = item(api.root, group);
+    let body = || json!({ "name": "Secret name" });
+
+    api.patch(&uri, &[], body())
+        .await
+        .expect(StatusCode::PRECONDITION_REQUIRED);
+    api.patch(&uri, &["\"7\""], body())
+        .await
+        .expect(StatusCode::PRECONDITION_FAILED);
+    api.patch(&uri, &["\"1\""], json!({ "name": ["Secret name"] }))
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+    api.post(api.root, json!({ "Secret name": 1 }))
+        .await
+        .expect(StatusCode::BAD_REQUEST);
+
+    logs_assert(|lines| {
+        let events: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("am.events"))
+            .collect();
+        let expected = [
+            ("user_group_update", "PRECONDITION_REQUIRED"),
+            ("user_group_update", "PRECONDITION_FAILED"),
+            ("user_group_update", "VALIDATION"),
+            ("user_group_create", "VALIDATION"),
+        ];
+        if events.len() != expected.len() {
+            return Err(format!("expected {} lines, got {events:?}", expected.len()));
+        }
+        for (line, (operation, reason)) in events.iter().zip(expected) {
+            for part in [
+                format!("event=\"{operation}\""),
+                "outcome=\"denied\"".to_owned(),
+                format!("reason=\"{reason}\""),
+                format!(" tenant_id={}", api.root),
+            ] {
+                if !line.contains(&part) {
+                    return Err(format!("no `{part}` in: {line}"));
+                }
+            }
+            if line.contains("Secret name") {
+                return Err(format!("the name is in: {line}"));
+            }
+        }
+        Ok(())
+    });
+}
+
+#[tokio::test]
+async fn changes_over_rest_and_the_sdk_leave_the_same_events() {
+    let api = api().await;
+    let sdk = sdk_client(&api);
+    let caller = SecurityContext::builder()
+        .subject_id(Uuid::from_u128(0xCAFE))
+        .subject_type("user")
+        .subject_tenant_id(api.root)
+        .build()
+        .expect("ctx");
+    let post = json_request(
+        "POST",
+        &collection(api.root),
+        Some(json!({ "name": "Over REST" })),
+        caller.clone(),
+    );
+
+    let over_rest =
+        toolkit::api::with_request_id(Some("req-rest".to_owned()), send(&api.router, post))
+            .await
+            .expect(StatusCode::CREATED);
+    let create = CreateUserGroupRequest::new("Over the SDK");
+    let options = UserGroupWriteOptions::default();
+    let over_sdk = toolkit::api::with_request_id(
+        Some("req-sdk".to_owned()),
+        sdk.create_user_group(&caller, api.root, create, options),
+    )
+    .await
+    .expect("create");
+
+    let events =
+        groups::committed_events(&api.harness.provider, &api.harness.outbox, api.root).await;
+    let seen: Vec<_> = events
+        .iter()
+        .map(|event| (event.group_id, event.correlation_id.as_deref()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Some(over_rest.id()), Some("req-rest")),
+            (Some(over_sdk.id), Some("req-sdk")),
+        ]
+    );
+    for event in events {
+        assert_eq!(event.operation, "user_group_create");
+        let actor = event.actor.expect("a caller");
+        assert_eq!(actor.subject_id, caller.subject_id());
+        assert_eq!(actor.subject_type.as_deref(), Some("user"));
+        assert_eq!(actor.subject_tenant_id, api.root);
+    }
+}
+
+// ---- SDK client ---------------------------------------------------------
+
+fn sdk_client(api: &Api) -> Arc<dyn AccountManagementClient> {
     let services = build_services(&api.harness);
-    let client: Arc<dyn AccountManagementClient> = Arc::new(AccountManagementClientImpl::new(
+    Arc::new(AccountManagementClientImpl::new(
         services.tenant_service,
         services.user_service,
         services.service_account_service,
         services.user_group_service,
         services.metadata_service,
-    ));
+    ))
+}
+
+#[tokio::test]
+async fn a_key_names_the_same_request_over_rest_and_the_sdk() {
+    let api = api().await;
+    let sdk = sdk_client(&api);
+    let ctx = ctx_for(api.root);
+    let key = || UserGroupWriteOptions::default().with_idempotency_key("k");
+    let new = CreateUserGroupRequest::new("Night shift");
+    let first = api
+        .post_keyed(json!({ "name": "Night shift" }), &[b"k"])
+        .await;
+    let first = first.expect(StatusCode::CREATED);
+
+    let second = sdk
+        .create_user_group(&ctx, api.root, new.clone(), key())
+        .await
+        .expect("replay");
+    let other = sdk
+        .create_user_group(&ctx, api.root, CreateUserGroupRequest::new("Other"), key())
+        .await
+        .expect_err("the key belongs to another request");
+    let bad = sdk
+        .create_user_group(&ctx, api.root, new, key().with_idempotency_key(""))
+        .await
+        .expect_err("an empty key");
+
+    assert_eq!((second.id, second.version), (first.id(), 1));
+    assert_eq!(second.name, "Night shift");
+    assert_eq!((other.status_code(), bad.status_code()), (409, 400));
+}
+
+#[tokio::test]
+async fn the_sdk_client_offers_the_same_operations_and_errors() {
+    let api = api().await;
+    let client = sdk_client(&api);
     let ctx = ctx_for(api.root);
     let new = |name: &str| CreateUserGroupRequest::new(name);
     let rename = |name: &str| UpdateUserGroupRequest::new().with_name(name);
+    let no_key = UserGroupWriteOptions::default;
 
     let created = client
-        .create_user_group(&ctx, api.root, new(" Night shift "))
+        .create_user_group(&ctx, api.root, new(" Night shift "), no_key())
         .await
         .expect("create");
     let renamed = client
-        .update_user_group(&ctx, api.root, created.id, 1, rename("Day shift"))
+        .update_user_group(&ctx, api.root, created.id, 1, rename("Day shift"), no_key())
         .await
         .expect("update");
     let read = client
@@ -912,28 +1155,35 @@ async fn the_sdk_client_offers_the_same_operations_and_errors() {
         (
             409,
             client
-                .create_user_group(&ctx, api.root, new("DAY shift"))
+                .create_user_group(&ctx, api.root, new("DAY shift"), no_key())
                 .await
                 .err(),
         ),
         (
             400,
             client
-                .create_user_group(&ctx, api.root, new(" "))
+                .create_user_group(&ctx, api.root, new(" "), no_key())
                 .await
                 .err(),
         ),
         (
             412,
             client
-                .update_user_group(&ctx, api.root, created.id, 1, rename("Late"))
+                .update_user_group(&ctx, api.root, created.id, 1, rename("Late"), no_key())
                 .await
                 .err(),
         ),
         (
             400,
             client
-                .update_user_group(&ctx, api.root, created.id, 2, UpdateUserGroupRequest::new())
+                .update_user_group(
+                    &ctx,
+                    api.root,
+                    created.id,
+                    2,
+                    UpdateUserGroupRequest::new(),
+                    no_key(),
+                )
                 .await
                 .err(),
         ),

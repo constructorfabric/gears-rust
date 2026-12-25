@@ -100,5 +100,5 @@ pub use tenant_lifecycle::{
 };
 pub use user_group::{
     CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupFilterField,
-    UserGroupQuery, UserGroupState,
+    UserGroupQuery, UserGroupState, UserGroupWriteOptions,
 };
