@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
 use toolkit_security::AccessScope;
 
-use crate::config::{GraphStorageConfig, ValidatedConfig};
+use crate::config::{GraphStorageConfig, OperationClass, ValidatedConfig};
 use crate::domain::authz::Call;
 use crate::domain::diagnostics::logged;
 use crate::domain::embedding;
@@ -32,6 +32,19 @@ use crate::domain::traversal::{Retention, WalkPlan, walk};
 use crate::domain::{admission, authz, identity, ontology};
 
 mod observed;
+
+/// Which deadline an authorized action runs under. Offboarding keeps the
+/// interactive one: its calls only fence and report, and the worker that
+/// deletes has its own step timeout.
+fn class_of(action: &str) -> OperationClass {
+    match action {
+        authz::actions::WRITE | authz::actions::DELETE | authz::actions::PURGE => {
+            OperationClass::Write
+        }
+        authz::actions::ADMIN => OperationClass::Admin,
+        _ => OperationClass::Read,
+    }
+}
 
 #[domain_model]
 pub struct GraphServices {
@@ -195,6 +208,9 @@ impl GraphServices {
         // Before the policy call, which is itself work: a request whose
         // deadline is already gone should not spend a PDP round trip either.
         //
+        // The deadline is the action's class: a write or an administration
+        // call may be configured longer than a read (`deadline_for`).
+        //
         // This is the only place the clock starts, and the only place an
         // operation is refused for being out of time. Everything below --
         // the hop loop, the catalogue passes, the ingest item loops -- is a
@@ -202,7 +218,7 @@ impl GraphServices {
         // them can abort a statement already issued to the server; that needs
         // a server-side bound toolkit-db does not offer yet (gears-rust
         // #4761).
-        let budget = RemainingBudget::starting_now(self.config.deadline_interactive());
+        let budget = RemainingBudget::starting_now(self.config.deadline_for(class_of(action)));
         if budget.is_exhausted() {
             return Err(DomainError::Deadline);
         }

@@ -2975,6 +2975,19 @@ every signature.
 
 The same rules apply during shutdown.
 
+**The configured default depends on the operation's class.** Reads get
+`deadline_interactive_secs`. Writes (`ingest`, `delete_node`, `delete_edge`,
+`purge_node`, and a type registration that revalidates or migrates stored rows)
+get `deadline_write_secs`. Administration (a registration that touches only the
+catalogue, a source namespace transfer) gets `deadline_admin_secs`. The two
+class deadlines are optional, run from 1 to 3 600 seconds, and fall back to the
+interactive one, so a deployment that sets neither behaves as before. The class
+is decided where the clock starts (`authorize_any`), from the action being
+authorized. One deadline did not fit both kinds of work: an embedded ingest of
+thousands of nodes on a slow disk outlasted ten seconds and failed with
+`deadline_exceeded`, and raising the one deadline
+for it raised it for every read too.
+
 **Expired idempotency receipts.** **Status, found while building the prototype: specified, not built.** No cleanup runs (`idempotency_retention_days` exists as a key and is read by nothing) and no compact tombstone is written; a receipt lives until the source epoch changes (§ Capacity and Admission Contract, the note under the table; #4874). As specified: retention deletes the recorded response, not the guarantee: a compact tombstone (tenant, producer, key, request hash, committed revision) outlives the full record. A retry whose key matches only a tombstone is answered with `IDEMPOTENCY_KEY_EXPIRED` (`failed_precondition`) — the caller must reconcile and issue a new logical request. Absence of a full response record never by itself grants permission to re-execute an uncertain key.
 
 ### Readiness Matrix

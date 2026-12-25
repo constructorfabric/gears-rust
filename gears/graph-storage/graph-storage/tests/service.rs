@@ -1230,6 +1230,51 @@ async fn each_operation_is_observed_with_its_outcome_items_and_cut() {
     assert_eq!(of(Operation::RegisterTypes).outcome, "ok");
 }
 
+/// A write runs under `deadline_write_secs` and a registration under
+/// `deadline_admin_secs`, not under the interactive deadline.
+///
+/// The interactive deadline is spent (zero, past validation, as above), so
+/// any call still running under it is refused before it starts: what goes
+/// through is exactly what the per-class deadlines govern, and a read on the
+/// same service is still refused.
+#[tokio::test]
+async fn writes_and_registrations_run_under_their_own_deadlines() {
+    let config = GraphStorageConfig {
+        deadline_interactive_secs: 0,
+        deadline_write_secs: Some(60),
+        deadline_admin_secs: Some(60),
+        ..GraphStorageConfig::default()
+    };
+    let harness = Harness::configured(Arc::new(support::AllowInOwnTenant), config);
+    let ctx = harness.ctx();
+
+    harness
+        .services
+        .register_types(&ctx, conformance::ontology_batch())
+        .await
+        .expect("a registration runs under the admin deadline");
+    harness
+        .services
+        .ingest(
+            &ctx,
+            conformance::batch(vec![conformance::node("timely", "t")], Vec::new()),
+        )
+        .await
+        .expect("an ingest runs under the write deadline");
+    harness
+        .services
+        .delete_node(&ctx, &"timely".to_owned())
+        .await
+        .expect("a delete runs under the write deadline");
+
+    let refused = harness
+        .services
+        .get_node(&ctx, &"timely".to_owned(), Some(10))
+        .await
+        .expect_err("a read still runs under the interactive deadline");
+    assert_eq!(refused, DomainError::Deadline, "got {refused}");
+}
+
 /// A store that declares it has no snapshots is taken at its word.
 ///
 /// The declaration existed and the service ignored it: it opened a handle

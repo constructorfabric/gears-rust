@@ -44,6 +44,22 @@ pub enum HopStrategy {
     TwoQuery,
 }
 
+/// Which deadline an operation runs under (`deadline_interactive_secs`,
+/// `deadline_write_secs`, `deadline_admin_secs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OperationClass {
+    /// Reads, and anything without a deadline of its own.
+    Read,
+    /// What changes the rows: ingest, delete, purge, a type update that
+    /// revalidates or migrates stored rows.
+    Write,
+    /// What changes only the catalogue or its ownership.
+    Admin,
+}
+
+/// The ceiling of `deadline_write_secs` and `deadline_admin_secs`.
+const OPERATION_DEADLINE_MAX_SECS: u64 = 3_600;
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GraphStorageConfig {
@@ -163,8 +179,24 @@ pub struct GraphStorageConfig {
     /// tenant: the database counts at most this many rows plus one and
     /// answers one number.
     pub projection_count_max: u32,
-    /// Absolute deadline for interactive operations, seconds.
+    /// Absolute deadline for interactive operations, seconds: every read,
+    /// and every operation whose own deadline below is unset.
     pub deadline_interactive_secs: u64,
+    /// Absolute deadline for writes, seconds: `ingest`, `delete_node`,
+    /// `delete_edge`, `purge_node`, and a type registration that revalidates
+    /// or migrates stored rows. Unset, a write gets
+    /// `deadline_interactive_secs`.
+    ///
+    /// A separate number because one deadline cannot fit both: an embedded
+    /// ingest of thousands of nodes on a slow disk takes longer than any
+    /// bound a point read should have, and raising the one deadline for the
+    /// writes raised it for every read, which is the bound that keeps a bad
+    /// read from holding a connection.
+    pub deadline_write_secs: Option<u64>,
+    /// Absolute deadline for administration, seconds: a type registration
+    /// that only touches the catalogue, and a source namespace transfer.
+    /// Unset, it gets `deadline_interactive_secs`.
+    pub deadline_admin_secs: Option<u64>,
     /// Idempotency receipt retention, days.
     ///
     /// Validated, and read by nothing yet: receipts are kept until the
@@ -256,6 +288,8 @@ impl Default for GraphStorageConfig {
             projection_max_page: 200,
             projection_count_max: 10_000,
             deadline_interactive_secs: 10,
+            deadline_write_secs: None,
+            deadline_admin_secs: None,
             idempotency_retention_days: 7,
             ontology_max_chain_depth: 3,
             type_update_max_rows: 100_000,
@@ -546,6 +580,7 @@ impl GraphStorageConfig {
         check_range!(errors, self, projection_max_page, 1u32, 1_000u32);
         check_range!(errors, self, projection_count_max, 1u32, 1_000_000u32);
         check_range!(errors, self, deadline_interactive_secs, 1u64, 300u64);
+        self.check_operation_deadlines(errors);
         check_range!(errors, self, idempotency_retention_days, 1u32, 365u32);
         check_range!(errors, self, ontology_max_chain_depth, 3u8, 16u8);
         check_range!(errors, self, type_update_max_rows, 1u32, 5_000_000u32);
@@ -578,6 +613,40 @@ impl GraphStorageConfig {
     #[must_use]
     pub fn deadline_interactive(&self) -> std::time::Duration {
         std::time::Duration::from_secs(self.deadline_interactive_secs)
+    }
+
+    /// The deadline one class of operation gets: its own when configured,
+    /// the interactive one otherwise.
+    #[must_use]
+    pub fn deadline_for(&self, class: OperationClass) -> std::time::Duration {
+        let own = match class {
+            OperationClass::Read => None,
+            OperationClass::Write => self.deadline_write_secs,
+            OperationClass::Admin => self.deadline_admin_secs,
+        };
+        own.map_or_else(
+            || self.deadline_interactive(),
+            std::time::Duration::from_secs,
+        )
+    }
+
+    /// The per-class deadlines take the interactive deadline's floor and a
+    /// ceiling of an hour: long enough for a bulk ingest or a revalidation
+    /// pass, short enough that a stuck statement still ends in an answer.
+    fn check_operation_deadlines(&self, errors: &mut Vec<String>) {
+        for (key, value) in [
+            ("deadline_write_secs", self.deadline_write_secs),
+            ("deadline_admin_secs", self.deadline_admin_secs),
+        ] {
+            if let Some(value) = value
+                && !(1..=OPERATION_DEADLINE_MAX_SECS).contains(&value)
+            {
+                errors.push(format!(
+                    "graph-storage.limits.{key} = {value} is outside the hard range \
+                     1..={OPERATION_DEADLINE_MAX_SECS}"
+                ));
+            }
+        }
     }
 }
 
@@ -628,6 +697,80 @@ mod tests {
         for set in accepted {
             with(set).expect("a bound itself is accepted");
         }
+    }
+
+    #[test]
+    fn an_operation_deadline_is_its_own_when_set_and_the_interactive_one_otherwise() {
+        let unset = GraphStorageConfig::default();
+        for class in [
+            OperationClass::Read,
+            OperationClass::Write,
+            OperationClass::Admin,
+        ] {
+            assert_eq!(unset.deadline_for(class), unset.deadline_interactive());
+        }
+        let set = GraphStorageConfig {
+            deadline_write_secs: Some(120),
+            deadline_admin_secs: Some(60),
+            ..GraphStorageConfig::default()
+        };
+        assert_eq!(
+            set.deadline_for(OperationClass::Read),
+            std::time::Duration::from_secs(10)
+        );
+        assert_eq!(
+            set.deadline_for(OperationClass::Write),
+            std::time::Duration::from_secs(120)
+        );
+        assert_eq!(
+            set.deadline_for(OperationClass::Admin),
+            std::time::Duration::from_secs(60)
+        );
+    }
+
+    #[test]
+    fn the_operation_deadlines_are_bounded_on_both_sides() {
+        type Set = fn(&mut GraphStorageConfig);
+        let with = |set: Set| {
+            let mut config = GraphStorageConfig::default();
+            set(&mut config);
+            config.validate()
+        };
+        let refused: [(Set, &str); 4] = [
+            (|c| c.deadline_write_secs = Some(0), "deadline_write_secs"),
+            (
+                |c| c.deadline_write_secs = Some(3_601),
+                "deadline_write_secs",
+            ),
+            (|c| c.deadline_admin_secs = Some(0), "deadline_admin_secs"),
+            (
+                |c| c.deadline_admin_secs = Some(3_601),
+                "deadline_admin_secs",
+            ),
+        ];
+        for (set, key) in refused {
+            let refused = with(set).expect_err("refused at startup");
+            assert!(refused.to_string().contains(key), "{key}: {refused}");
+        }
+        let accepted: [Set; 4] = [
+            |c| c.deadline_write_secs = Some(1),
+            |c| c.deadline_write_secs = Some(3_600),
+            |c| c.deadline_admin_secs = Some(1),
+            |c| c.deadline_admin_secs = Some(3_600),
+        ];
+        for set in accepted {
+            with(set).expect("a bound itself is accepted");
+        }
+    }
+
+    #[test]
+    fn the_operation_deadlines_load_from_configuration() {
+        let config: GraphStorageConfig = serde_json::from_value(serde_json::json!({
+            "deadline_write_secs": 90,
+        }))
+        .expect("the key is known");
+        assert_eq!(config.deadline_write_secs, Some(90));
+        assert_eq!(config.deadline_admin_secs, None);
     }
 
     #[test]
