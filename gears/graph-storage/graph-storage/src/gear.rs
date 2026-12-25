@@ -23,6 +23,7 @@ use crate::domain::offboarding::FencedTenants;
 use crate::domain::service::GraphServices;
 use crate::infra::embedding::fake::FakeEmbeddingProvider;
 use crate::infra::engine::PgGraphEngine;
+use crate::infra::metrics::GraphStorageMeter;
 use crate::infra::store::{PgGraphStore, spaces};
 use crate::infra::tenants::HubTenantDirectory;
 
@@ -102,7 +103,8 @@ impl Gear for GraphStorage {
         let services = Arc::new(
             GraphServices::new(cfg, store, engine, enforcer, embedding)
                 .with_tenant_directory(Arc::new(HubTenantDirectory::new(ctx.client_hub())))
-                .with_fenced_tenants(Arc::clone(&background.fenced)),
+                .with_fenced_tenants(Arc::clone(&background.fenced))
+                .with_metrics(Arc::new(GraphStorageMeter::from_global())),
         );
         // Both before anything is registered: `serve` needs the two, and a
         // gear that came up with one of them would serve requests while its

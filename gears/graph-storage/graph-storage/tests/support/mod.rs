@@ -505,6 +505,30 @@ impl Harness {
         }
     }
 
+    /// The default limits, recording every operation into `metrics`.
+    pub fn metered(
+        authz: Arc<dyn AuthZResolverApi>,
+        metrics: Arc<dyn graph_storage::domain::metrics::GraphMetrics>,
+    ) -> Self {
+        let store = Arc::new(FakeGraphStore::new());
+        let engine = Arc::new(HopOverStore {
+            store: Arc::clone(&store),
+        });
+        Self {
+            services: Arc::new(
+                GraphServices::new(
+                    ValidatedConfig::unchecked(GraphStorageConfig::default()),
+                    store,
+                    engine,
+                    PolicyEnforcer::new(authz),
+                    conformance::coordinator(),
+                )
+                .with_metrics(metrics),
+            ),
+            tenant: Uuid::now_v7(),
+        }
+    }
+
     /// The same, over any store, with the fake the test engine walks.
     pub fn configured_over_store(
         store: Arc<dyn GraphStoreV1>,

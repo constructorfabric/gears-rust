@@ -1143,6 +1143,93 @@ async fn no_new_work_starts_after_the_budget_is_spent() {
     );
 }
 
+/// Every operation is observed with its outcome, its items and its cut.
+///
+/// A recorder in place of the meter: what the service hands the port is the
+/// contract, and the OpenTelemetry adapter's own test covers the rest.
+#[tokio::test]
+async fn each_operation_is_observed_with_its_outcome_items_and_cut() {
+    use graph_storage::domain::metrics::{Cut, GraphMetrics, Observation, Operation};
+
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<Observation>>);
+    impl GraphMetrics for Recorder {
+        fn record(&self, observation: &Observation) {
+            self.0.lock().expect("not poisoned").push(*observation);
+        }
+    }
+
+    let recorder = Arc::new(Recorder::default());
+    let harness = Harness::metered(
+        Arc::new(support::AllowInOwnTenant),
+        Arc::clone(&recorder) as Arc<dyn GraphMetrics>,
+    );
+    let ctx = harness.ctx();
+    harness.seed_ontology(&ctx).await;
+
+    let mut nodes = vec![conformance::node("hub", "hub")];
+    let mut edges = Vec::new();
+    for index in 0..3 {
+        let leaf = format!("leaf-{index}");
+        edges.push(conformance::edge("hub", &leaf));
+        nodes.push(conformance::node(&leaf, &leaf));
+    }
+    harness
+        .services
+        .ingest(&ctx, conformance::batch(nodes, edges))
+        .await
+        .expect("the batch commits");
+    let walked = harness
+        .services
+        .traverse(
+            &ctx,
+            TraverseRequest {
+                seeds: vec!["hub".to_owned()],
+                depth: 1,
+                edge_type_patterns: Vec::new(),
+                node_type_patterns: Vec::new(),
+                max_nodes: Some(2),
+                direction: None,
+                edge_discriminators: Vec::new(),
+                include_edge_payload: false,
+            },
+        )
+        .await
+        .expect("the walk runs");
+    let reason = walked
+        .truncated
+        .expect("two nodes cannot hold a hub and three leaves");
+    harness
+        .services
+        .get_node(&ctx, &"nobody".to_owned(), None)
+        .await
+        .expect_err("an absent key is not found");
+
+    let seen = recorder.0.lock().expect("not poisoned").clone();
+    let of = |op: Operation| {
+        seen.iter()
+            .rev()
+            .find(|o| o.operation == op)
+            .copied()
+            .unwrap_or_else(|| panic!("{op:?} was observed: {seen:?}"))
+    };
+    let ingest = of(Operation::Ingest);
+    assert_eq!(
+        (ingest.outcome, ingest.items, ingest.cut),
+        ("ok", Some(7), None)
+    );
+    let traverse = of(Operation::Traverse);
+    assert_eq!(traverse.outcome, "ok");
+    assert_eq!(traverse.items, Some(walked.nodes.len() as u64));
+    assert_eq!(traverse.cut, Some(Cut::Traversal(reason)));
+    let read = of(Operation::GetNode);
+    assert_eq!(
+        (read.outcome, read.items, read.cut),
+        ("not_found", None, None)
+    );
+    assert_eq!(of(Operation::RegisterTypes).outcome, "ok");
+}
+
 /// A store that declares it has no snapshots is taken at its word.
 ///
 /// The declaration existed and the service ignored it: it opened a handle

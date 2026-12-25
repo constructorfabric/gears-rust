@@ -51,6 +51,21 @@ embedding-space identity on first use and, on a later boot with a different
 provider, blocks the vector arm until the graph is re-embedded — lexical search,
 traversal and ingest keep working.
 
+## Metrics
+
+The gear records through the host's global OpenTelemetry meter provider
+(meter `graph_storage`); without an exporter wired by the host they cost
+nothing. Every public data operation — registration, ingest, deletes, reads,
+projections, counts, search, traversal — records:
+
+| metric | kind | labels | what |
+| ------ | ---- | ------ | ---- |
+| `graph_storage_operation_duration_seconds` | histogram | `operation`, `outcome` | latency; `outcome` is `ok` or the failure's class (`invalid_argument`, `limit_exceeded`, `conflict`, `not_found`, `deadline_exceeded`, `internal`, …) |
+| `graph_storage_operation_items` | histogram | `operation` | items an operation carried (an ingest's nodes and edges, a registration's types) or returned (page rows, walked nodes, search hits, adjacency) |
+| `graph_storage_truncated_total` | counter | `operation`, `reason` | answers a bound cut short: `node_budget`, `edge_scan_cap`, `frontier_cap`, `response_bytes`, `adjacency` |
+
+There is no tenant or type label: both grow with the data.
+
 ## Features
 
 | feature  | what it links                                                  |

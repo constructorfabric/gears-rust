@@ -1,0 +1,318 @@
+//! The measured face of [`GraphServices`]: every public data operation
+//! records one [`Observation`] -- its outcome, its latency, the items it
+//! carried or returned, and the bound that cut it short -- and then answers
+//! what the unmeasured operation answered.
+//!
+//! One wrapper per operation, here rather than inside each body, so the
+//! operations keep reading as what they do and the measurement cannot
+//! change an answer: a wrapper only looks at the result it passes on.
+
+use std::future::Future;
+use std::time::Instant;
+
+use graph_storage_sdk::models::{
+    DeleteOutcome, EdgeKey, EdgeView, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest,
+    NeighborhoodRequest, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, Page,
+    PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse, TraversalResponse,
+    TraverseRequest, TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions,
+};
+
+use super::GraphServices;
+use crate::domain::authz::Call;
+use crate::domain::error::DomainError;
+use crate::domain::metrics::{Cut, Observation, Operation, outcome};
+
+/// What an answer says about its size and its cut.
+struct Shape {
+    items: Option<u64>,
+    cut: Option<Cut>,
+}
+
+impl Shape {
+    const NONE: Self = Self {
+        items: None,
+        cut: None,
+    };
+
+    fn items(count: usize) -> Self {
+        Self {
+            items: Some(count as u64),
+            cut: None,
+        }
+    }
+
+    fn walk(response: &TraversalResponse) -> Self {
+        Self {
+            items: Some(response.nodes.len() as u64),
+            cut: response.truncated.map(Cut::Traversal),
+        }
+    }
+}
+
+impl GraphServices {
+    /// Run `operation`, record it, answer its result.
+    async fn observed<T>(
+        &self,
+        op: Operation,
+        carried: Option<usize>,
+        operation: impl Future<Output = Result<T, DomainError>>,
+        shape: impl FnOnce(&T) -> Shape,
+    ) -> Result<T, DomainError> {
+        let started = Instant::now();
+        let result = operation.await;
+        let elapsed = started.elapsed();
+        let answered = result.as_ref().map_or(Shape::NONE, shape);
+        self.metrics.record(&Observation {
+            operation: op,
+            outcome: outcome(&result),
+            elapsed,
+            // What the request carried, when it says; otherwise what the
+            // answer returned.
+            items: carried.map(|count| count as u64).or(answered.items),
+            cut: answered.cut,
+        });
+        result
+    }
+
+    /// Register types, or with `options.dry_run` report what registering
+    /// them would do (recorded as `type_compatibility`).
+    pub async fn register_types_with(
+        &self,
+        call: impl Into<Call<'_>>,
+        batch: Vec<TypeRegistration>,
+        options: TypeRegistrationOptions,
+    ) -> Result<Vec<RegisteredType>, DomainError> {
+        let op = if options.dry_run {
+            Operation::TypeCompatibility
+        } else {
+            Operation::RegisterTypes
+        };
+        let carried = batch.len();
+        self.observed(
+            op,
+            Some(carried),
+            self.register_types_with_unobserved(call, batch, options),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
+    pub async fn get_type(
+        &self,
+        call: impl Into<Call<'_>>,
+        type_id: &GtsTypeId,
+    ) -> Result<TypeRecord, DomainError> {
+        self.observed(
+            Operation::GetType,
+            None,
+            self.get_type_unobserved(call, type_id),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
+    pub async fn list_types(
+        &self,
+        call: impl Into<Call<'_>>,
+        query: TypeQuery,
+    ) -> Result<Page<TypeRecord>, DomainError> {
+        self.observed(
+            Operation::ListTypes,
+            None,
+            self.list_types_unobserved(call, query),
+            |page| Shape::items(page.items.len()),
+        )
+        .await
+    }
+
+    /// Ingest a batch; its items are its nodes and edges.
+    pub async fn ingest(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: IngestRequest,
+    ) -> Result<IngestOutcome, DomainError> {
+        let carried = request.nodes.len() + request.edges.len();
+        self.observed(
+            Operation::Ingest,
+            Some(carried),
+            self.ingest_unobserved(call, request),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
+    pub async fn delete_node(
+        &self,
+        call: impl Into<Call<'_>>,
+        node_key: &NodeKey,
+    ) -> Result<DeleteOutcome, DomainError> {
+        self.observed(
+            Operation::DeleteNode,
+            None,
+            self.delete_node_unobserved(call, node_key),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
+    pub async fn purge_node(
+        &self,
+        call: impl Into<Call<'_>>,
+        node_key: &NodeKey,
+        options: PurgeOptions,
+    ) -> Result<PurgeOutcome, DomainError> {
+        self.observed(
+            Operation::PurgeNode,
+            None,
+            self.purge_node_unobserved(call, node_key, options),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
+    pub async fn delete_edge(
+        &self,
+        call: impl Into<Call<'_>>,
+        edge_key: &EdgeKey,
+    ) -> Result<DeleteOutcome, DomainError> {
+        self.observed(
+            Operation::DeleteEdge,
+            None,
+            self.delete_edge_unobserved(call, edge_key),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
+    /// Read a node; a cut adjacency is recorded as an `adjacency` cut.
+    pub async fn get_node(
+        &self,
+        call: impl Into<Call<'_>>,
+        node_key: &NodeKey,
+        adjacency_limit: Option<u32>,
+    ) -> Result<NodeView, DomainError> {
+        self.observed(
+            Operation::GetNode,
+            None,
+            self.get_node_unobserved(call, node_key, adjacency_limit),
+            |view| Shape {
+                items: Some(view.adjacency.len() as u64),
+                cut: view.adjacency_truncated.then_some(Cut::Adjacency),
+            },
+        )
+        .await
+    }
+
+    pub async fn get_edge(
+        &self,
+        call: impl Into<Call<'_>>,
+        edge_key: &EdgeKey,
+    ) -> Result<EdgeView, DomainError> {
+        self.observed(
+            Operation::GetEdge,
+            None,
+            self.get_edge_unobserved(call, edge_key),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
+    pub async fn list_node_edges(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: NodeEdgesRequest,
+    ) -> Result<Page<EdgeView>, DomainError> {
+        self.observed(
+            Operation::ListNodeEdges,
+            None,
+            self.list_node_edges_unobserved(call, request),
+            |page| Shape::items(page.items.len()),
+        )
+        .await
+    }
+
+    pub async fn project_nodes(
+        &self,
+        call: impl Into<Call<'_>>,
+        type_patterns: &[String],
+        query: toolkit_odata::ODataQuery,
+    ) -> Result<toolkit_odata::Page<NodeRow>, DomainError> {
+        self.observed(
+            Operation::ProjectNodes,
+            None,
+            self.project_nodes_unobserved(call, type_patterns, query),
+            |page| Shape::items(page.items.len()),
+        )
+        .await
+    }
+
+    pub async fn count_nodes(
+        &self,
+        call: impl Into<Call<'_>>,
+        type_patterns: &[String],
+        query: toolkit_odata::ODataQuery,
+    ) -> Result<NodeCount, DomainError> {
+        self.observed(
+            Operation::CountNodes,
+            None,
+            self.count_nodes_unobserved(call, type_patterns, query),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
+    pub async fn search(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: SearchRequest,
+    ) -> Result<SearchResponse, DomainError> {
+        self.observed(
+            Operation::Search,
+            None,
+            self.search_unobserved(call, request),
+            |response| Shape {
+                items: Some(response.hits.len() as u64),
+                cut: response.truncated.map(Cut::Traversal),
+            },
+        )
+        .await
+    }
+
+    pub async fn revision(&self, call: impl Into<Call<'_>>) -> Result<GraphRevision, DomainError> {
+        self.observed(
+            Operation::Revision,
+            None,
+            self.revision_unobserved(call),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
+    pub async fn traverse(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: TraverseRequest,
+    ) -> Result<TraversalResponse, DomainError> {
+        self.observed(
+            Operation::Traverse,
+            None,
+            self.traverse_unobserved(call, request),
+            Shape::walk,
+        )
+        .await
+    }
+
+    pub async fn neighborhood(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: NeighborhoodRequest,
+    ) -> Result<TraversalResponse, DomainError> {
+        self.observed(
+            Operation::Neighborhood,
+            None,
+            self.neighborhood_unobserved(call, request),
+            Shape::walk,
+        )
+        .await
+    }
+}

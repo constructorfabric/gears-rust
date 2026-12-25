@@ -26,9 +26,12 @@ use crate::domain::diagnostics::logged;
 use crate::domain::embedding;
 use crate::domain::embedding::EmbeddingCoordinator;
 use crate::domain::error::DomainError;
+use crate::domain::metrics::{GraphMetrics, NoMetrics};
 use crate::domain::offboarding::{FencedTenants, NoTenantDirectory, TenantDirectory, TenantState};
 use crate::domain::traversal::{Retention, WalkPlan, walk};
 use crate::domain::{admission, authz, identity, ontology};
+
+mod observed;
 
 #[domain_model]
 pub struct GraphServices {
@@ -43,6 +46,8 @@ pub struct GraphServices {
     /// The fenced tenants, which the request path checks instead of the
     /// store.
     fenced: Arc<FencedTenants>,
+    /// Where each public operation's observation goes (`observed`).
+    metrics: Arc<dyn GraphMetrics>,
 }
 
 /// One authorized call: the compiled scope plus the derived per-call context
@@ -85,7 +90,15 @@ impl GraphServices {
             embedding,
             tenants: Arc::new(NoTenantDirectory),
             fenced: Arc::new(FencedTenants::default()),
+            metrics: Arc::new(NoMetrics),
         }
+    }
+
+    /// Record every public operation into `metrics`.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<dyn GraphMetrics>) -> Self {
+        self.metrics = metrics;
+        self
     }
 
     /// Hold the fenced tenants in `fenced` rather than a set of its own: a
@@ -366,7 +379,7 @@ impl GraphServices {
         .await
     }
 
-    pub async fn register_types_with(
+    async fn register_types_with_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         batch: Vec<TypeRegistration>,
@@ -719,7 +732,7 @@ impl GraphServices {
             .await?)
     }
 
-    pub async fn get_type(
+    async fn get_type_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         type_id: &GtsTypeId,
@@ -734,7 +747,7 @@ impl GraphServices {
             .await?)
     }
 
-    pub async fn list_types(
+    async fn list_types_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         query: TypeQuery,
@@ -751,7 +764,7 @@ impl GraphServices {
 
     // --- ingest --------------------------------------------------------------
 
-    pub async fn ingest(
+    async fn ingest_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         mut request: IngestRequest,
@@ -1005,7 +1018,7 @@ impl GraphServices {
 
     // --- deletes -------------------------------------------------------------
 
-    pub async fn delete_node(
+    async fn delete_node_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         node_key: &NodeKey,
@@ -1025,7 +1038,7 @@ impl GraphServices {
 
     /// Remove a node and every edge incident to it for good (gears-rust
     /// #5194). Authorized as `purge`, pinned to one tenant like every write.
-    pub async fn purge_node(
+    async fn purge_node_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         node_key: &NodeKey,
@@ -1041,7 +1054,7 @@ impl GraphServices {
             .await?)
     }
 
-    pub async fn delete_edge(
+    async fn delete_edge_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         edge_key: &EdgeKey,
@@ -1061,7 +1074,7 @@ impl GraphServices {
 
     // --- reads ---------------------------------------------------------------
 
-    pub async fn get_node(
+    async fn get_node_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         node_key: &NodeKey,
@@ -1084,7 +1097,7 @@ impl GraphServices {
     /// resource of their own -- an edge is reachable through its endpoints
     /// (DESIGN § Authorization Model), and the store refuses one whose
     /// endpoints the scope does not admit.
-    pub async fn get_edge(
+    async fn get_edge_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         edge_key: &EdgeKey,
@@ -1104,7 +1117,7 @@ impl GraphServices {
     /// The page is `request.limit` edges at most, by default and at most
     /// `edge_list_max_page`; the cursor is bound to the node, the direction
     /// and the filters, and refused under any other.
-    pub async fn list_node_edges(
+    async fn list_node_edges_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         request: NodeEdgesRequest,
@@ -1171,7 +1184,7 @@ impl GraphServices {
         })
     }
 
-    pub async fn project_nodes(
+    async fn project_nodes_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         type_patterns: &[String],
@@ -1213,7 +1226,7 @@ impl GraphServices {
 
     /// How many nodes `project_nodes` lists for the same `type_patterns` and
     /// `$filter`, across all its pages; exact up to `projection_count_max`.
-    pub async fn count_nodes(
+    async fn count_nodes_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         type_patterns: &[String],
@@ -1234,7 +1247,7 @@ impl GraphServices {
             .await?)
     }
 
-    pub async fn search(
+    async fn search_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         request: SearchRequest,
@@ -1284,7 +1297,10 @@ impl GraphServices {
         Ok(answer)
     }
 
-    pub async fn revision(&self, call: impl Into<Call<'_>>) -> Result<GraphRevision, DomainError> {
+    async fn revision_unobserved(
+        &self,
+        call: impl Into<Call<'_>>,
+    ) -> Result<GraphRevision, DomainError> {
         let auth = self
             .authorize(call, &authz::node_resource(), authz::actions::READ)
             .await?;
@@ -1293,7 +1309,7 @@ impl GraphServices {
 
     // --- traversal -------------------------------------------------------------
 
-    pub async fn traverse(
+    async fn traverse_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         request: TraverseRequest,
@@ -1331,7 +1347,7 @@ impl GraphServices {
             .await
     }
 
-    pub async fn neighborhood(
+    async fn neighborhood_unobserved(
         &self,
         call: impl Into<Call<'_>>,
         request: NeighborhoodRequest,

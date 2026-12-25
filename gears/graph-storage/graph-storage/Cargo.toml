@@ -46,6 +46,8 @@ async-trait = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+# Operation metrics, from the host's global meter provider (`infra::metrics`).
+opentelemetry = { workspace = true, features = ["metrics"] }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -118,5 +120,7 @@ tower = { workspace = true }
 # a tenant tree from the static resolver's configuration (gears-rust #5623).
 # Captures the events a refused target tenant must log (`tests/target_tenant.rs`).
 tracing-subscriber = { workspace = true }
+# The in-memory exporter the metrics adapter's test reads back.
+opentelemetry_sdk = { workspace = true, features = ["metrics", "testing"] }
 tr-authz-plugin = { package = "cf-gears-tr-authz-plugin", path = "../../system/authz-resolver/plugins/tr-authz-plugin" }
 static-tr-plugin = { package = "cf-gears-static-tr-plugin", path = "../../system/tenant-resolver/plugins/static-tr-plugin" }
