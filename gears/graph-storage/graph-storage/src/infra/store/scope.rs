@@ -36,6 +36,7 @@ use crate::infra::projections::{
     EndpointPair, NodeIdent, TypeMeta, endpoint_pair_columns, node_ident_columns, type_meta_columns,
 };
 use crate::infra::storage::entity::{edge, gts_type, node};
+use crate::infra::storage::members::Members as _;
 use crate::infra::store::map_scope_err;
 use crate::infra::store::types::traits_from_json;
 
@@ -172,7 +173,7 @@ pub(crate) async fn remove_stale(
                     .scope_with(scope)
                     .filter(
                         Condition::all()
-                            .add(node::Column::GtsNodeTypeId.is_in(types.managed_nodes.clone()))
+                            .add(node::Column::GtsNodeTypeId.among(types.managed_nodes.clone()))
                             .add(member())
                             .add(state),
                     )
@@ -213,21 +214,21 @@ pub(crate) async fn remove_stale(
         let abandoned = Condition::all()
             .add(edge::Column::ScopeAttribute.eq(attribute.to_owned()))
             .add(edge::Column::ScopeValue.eq(value.to_owned()))
-            .add(edge::Column::EdgeKey.is_not_in(declared_edges.iter().cloned()));
+            .add(edge::Column::EdgeKey.not_among(declared_edges.iter().cloned()));
         let mut leaves = Condition::any().add(abandoned);
         if !stale_ids.is_empty() {
             // Incident to a node that is itself departing, whoever declared
             // it: the endpoint is going, so the edge cannot stay.
             leaves = leaves.add(
                 Condition::any()
-                    .add(edge::Column::SrcNodeId.is_in(stale_ids.clone()))
-                    .add(edge::Column::DstNodeId.is_in(stale_ids.clone())),
+                    .add(edge::Column::SrcNodeId.among(stale_ids.clone()))
+                    .add(edge::Column::DstNodeId.among(stale_ids.clone())),
             );
         }
         edge::Entity::delete_many()
             .filter(
                 Condition::all()
-                    .add(edge::Column::GtsEdgeTypeId.is_in(types.static_edges))
+                    .add(edge::Column::GtsEdgeTypeId.among(types.static_edges))
                     .add(leaves),
             )
             .secure()
@@ -266,8 +267,8 @@ pub(crate) async fn remove_stale(
                 .add(edge::Column::DeletedAt.is_not_null())
                 .add(
                     Condition::any()
-                        .add(edge::Column::SrcNodeId.is_in(stale_ids.clone()))
-                        .add(edge::Column::DstNodeId.is_in(stale_ids.clone())),
+                        .add(edge::Column::SrcNodeId.among(stale_ids.clone()))
+                        .add(edge::Column::DstNodeId.among(stale_ids.clone())),
                 ),
         )
         .secure()
@@ -286,8 +287,8 @@ pub(crate) async fn remove_stale(
         .scope_with(scope)
         .filter(
             Condition::any()
-                .add(edge::Column::SrcNodeId.is_in(stale_ids.clone()))
-                .add(edge::Column::DstNodeId.is_in(stale_ids.clone())),
+                .add(edge::Column::SrcNodeId.among(stale_ids.clone()))
+                .add(edge::Column::DstNodeId.among(stale_ids.clone())),
         )
         .project_all(tx, |query| {
             endpoint_pair_columns(query).into_model::<EndpointPair>()
@@ -325,7 +326,7 @@ pub(crate) async fn remove_stale(
         node::Entity::delete_many()
             .filter(
                 Condition::all()
-                    .add(node::Column::Id.is_in(removable))
+                    .add(node::Column::Id.among(removable))
                     .add(member()),
             )
             .secure()

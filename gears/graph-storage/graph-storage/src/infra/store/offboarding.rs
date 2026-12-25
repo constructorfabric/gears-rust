@@ -55,6 +55,7 @@ use crate::infra::storage::entity::{
     edge, graph_meta, gts_type, ingest_idempotency, node, scope_registry, source_namespace_owner,
     tenant_offboarding,
 };
+use crate::infra::storage::members::Members as _;
 use crate::infra::store::{PgGraphStore, TxStoreError, map_db_error, map_scope_err};
 
 /// What a write transaction's body wrote, as the fence needs to know it.
@@ -578,7 +579,7 @@ impl Kind {
                     return Ok(0);
                 }
                 edge::Entity::delete_many()
-                    .filter(Condition::all().add(edge::Column::Id.is_in(ids)))
+                    .filter(Condition::all().add(edge::Column::Id.among(ids)))
                     .secure()
                     .scope_with(scope)
                     .exec(tx)
@@ -604,7 +605,7 @@ impl Kind {
                     return Ok(0);
                 }
                 node::Entity::delete_many()
-                    .filter(Condition::all().add(node::Column::Id.is_in(ids)))
+                    .filter(Condition::all().add(node::Column::Id.among(ids)))
                     .secure()
                     .scope_with(scope)
                     .exec(tx)
@@ -630,7 +631,7 @@ impl Kind {
                     return Ok(0);
                 }
                 gts_type::Entity::delete_many()
-                    .filter(Condition::all().add(gts_type::Column::Id.is_in(ids)))
+                    .filter(Condition::all().add(gts_type::Column::Id.among(ids)))
                     .secure()
                     .scope_with(scope)
                     .exec(tx)
@@ -715,7 +716,7 @@ impl Kind {
                 source_namespace_owner::Entity::delete_many()
                     .filter(
                         Condition::all()
-                            .add(source_namespace_owner::Column::Namespace.is_in(names)),
+                            .add(source_namespace_owner::Column::Namespace.among(names)),
                     )
                     .secure()
                     .scope_with(scope)
@@ -739,7 +740,7 @@ impl Kind {
                     return Ok(0);
                 }
                 graph_meta::Entity::delete_many()
-                    .filter(Condition::all().add(graph_meta::Column::Key.is_in(keys)))
+                    .filter(Condition::all().add(graph_meta::Column::Key.among(keys)))
                     .secure()
                     .scope_with(scope)
                     .exec(tx)

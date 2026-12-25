@@ -37,6 +37,7 @@ use crate::infra::projections::{
     node_ident_columns, node_state_columns, node_typed_columns, type_meta_columns,
 };
 use crate::infra::storage::entity::{edge, graph_meta, ingest_idempotency, node, scope_registry};
+use crate::infra::storage::members::Members as _;
 use crate::infra::store::offboarding::Wrote;
 use crate::infra::store::types::interned_ids;
 use crate::infra::store::{PgGraphStore, TxStoreError, map_db_error, map_scope_err};
@@ -706,7 +707,7 @@ async fn endpoint_types(
         .scope_with(scope)
         .filter(
             Condition::all()
-                .add(crate::infra::storage::entity::gts_type::Column::Id.is_in(ids.to_vec())),
+                .add(crate::infra::storage::entity::gts_type::Column::Id.among(ids.to_vec())),
         )
         .project_all(tx, |query| {
             type_meta_columns(query).into_model::<TypeMeta>()
@@ -729,11 +730,13 @@ async fn endpoint_types(
 /// How many keys one up-front read carries, and how many rows one bulk insert
 /// carries.
 ///
-/// Both are bounded by the server's 65 535 bind parameters: a key is one, a
-/// node row about two dozen, so a thousand rows stay near a third of it. The
-/// size does not bound what a batch locks -- every row a statement writes
-/// stays locked until the transaction ends, however the batch is split -- so
-/// the one constant sets only how many statements a batch takes.
+/// The insert sets the size: the server takes 65 535 bind parameters and a
+/// node row binds about two dozen, so a thousand rows stay near a third of
+/// it. A read binds its keys as one array and shares the size, which bounds
+/// the rows one statement returns. The size does not bound what a batch
+/// locks -- every row a statement writes stays locked until the transaction
+/// ends, however the batch is split -- so the one constant sets only how many
+/// statements a batch takes.
 const PREFETCH_CHUNK: usize = 1_000;
 
 /// The live nodes named by `keys`, read in one statement per
@@ -750,7 +753,7 @@ async fn lookup_endpoints(
             .scope_with(scope)
             .filter(
                 Condition::all()
-                    .add(node::Column::NodeKey.is_in(chunk.iter().map(|key| (*key).to_owned()))),
+                    .add(node::Column::NodeKey.among(chunk.iter().map(|key| (*key).to_owned()))),
             )
             .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
             .project_all(tx, |query| {
@@ -785,7 +788,7 @@ async fn stored_nodes(
             .scope_with(scope)
             .filter(
                 Condition::all()
-                    .add(node::Column::NodeKey.is_in(chunk.iter().map(|key| (*key).to_owned()))),
+                    .add(node::Column::NodeKey.among(chunk.iter().map(|key| (*key).to_owned()))),
             )
             .all(tx)
             .await
@@ -939,7 +942,7 @@ async fn relock_edge_rows(
     let rows: Vec<edge::Model> = edge::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(Condition::all().add(edge::Column::EdgeKey.is_in(keys.to_vec())))
+        .filter(Condition::all().add(edge::Column::EdgeKey.among(keys.to_vec())))
         .project_all(tx, |query| {
             query
                 .order_by_asc(edge::Column::EdgeKey)
@@ -964,7 +967,7 @@ async fn relock_rows(
     let rows: Vec<node::Model> = node::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(Condition::all().add(node::Column::NodeKey.is_in(keys.to_vec())))
+        .filter(Condition::all().add(node::Column::NodeKey.among(keys.to_vec())))
         .project_all(tx, |query| {
             query
                 .order_by_asc(node::Column::NodeKey)
@@ -988,7 +991,7 @@ async fn relock_endpoints(
     let rows: Vec<NodeTyped> = node::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(Condition::all().add(node::Column::NodeKey.is_in(keys.to_vec())))
+        .filter(Condition::all().add(node::Column::NodeKey.among(keys.to_vec())))
         .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
         .project_all(tx, |query| {
             node_typed_columns(query)
@@ -1026,7 +1029,7 @@ async fn stored_edges(
             .scope_with(scope)
             .filter(
                 Condition::all()
-                    .add(edge::Column::EdgeKey.is_in(chunk.iter().map(|key| (*key).to_owned()))),
+                    .add(edge::Column::EdgeKey.among(chunk.iter().map(|key| (*key).to_owned()))),
             )
             .all(tx)
             .await
@@ -1119,7 +1122,7 @@ async fn revalidate_incident_edges(
         .scope_with(scope)
         .filter(
             Condition::all()
-                .add(crate::infra::storage::entity::gts_type::Column::Id.is_in(edge_type_ids)),
+                .add(crate::infra::storage::entity::gts_type::Column::Id.among(edge_type_ids)),
         )
         .project_all(tx, |query| {
             type_meta_columns(query).into_model::<TypeMeta>()
@@ -2422,7 +2425,7 @@ async fn soft_delete_in_tx(
             let visible = node::Entity::find()
                 .secure()
                 .scope_with(scope)
-                .filter(Condition::all().add(node::Column::Id.is_in(endpoints.clone())))
+                .filter(Condition::all().add(node::Column::Id.among(endpoints.clone())))
                 .filter(Condition::all().add(node::Column::DeletedAt.is_null()))
                 .project_all(tx, |query| {
                     node_ident_columns(query).into_model::<NodeIdent>()

@@ -78,7 +78,9 @@ toolkit-odata = { workspace = true, features = ["with-utoipa"] }
 thiserror = { workspace = true }
 time = { workspace = true }
 uuid = { workspace = true }
-sea-orm = { workspace = true, features = ["postgres-vector"] }
+# `postgres-array` for array parameters: id and key lists bind as one array
+# (`infra::storage::members`), so a statement's text does not change with the list's length.
+sea-orm = { workspace = true, features = ["postgres-vector", "postgres-array"] }
 sea-orm-migration = { workspace = true }
 toolkit-db = { workspace = true, features = ["pg"] }
 toolkit-db-macros = { workspace = true }

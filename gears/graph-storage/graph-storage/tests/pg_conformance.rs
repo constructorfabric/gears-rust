@@ -1385,30 +1385,44 @@ async fn the_hop_and_the_filtered_listing_have_an_index_to_use() {
     let t = format!("'{tenant}'");
     let row = tx
         .query_one_raw(statement(format!(
-            "SELECT id, gts_node_type_id FROM node WHERE tenant_id = {t} AND node_key = 'n1'"
+            "SELECT min(id), max(id), min(gts_node_type_id) FROM node \
+             WHERE tenant_id = {t} AND node_key IN ('n1', 'n2')"
         )))
         .await
-        .expect("the seed resolves")
-        .expect("n1 exists");
-    let seed: i64 = row.try_get_by_index(0).expect("an id");
-    let type_id: i32 = row.try_get_by_index(1).expect("a type id");
+        .expect("the seeds resolve")
+        .expect("n1 and n2 exist");
+    let one: i64 = row.try_get_by_index(0).expect("an id");
+    let two: i64 = row.try_get_by_index(1).expect("an id");
+    let type_id: i32 = row.try_get_by_index(2).expect("a type id");
 
+    // Two seeds bound as arrays, under the generic plan a cached statement
+    // moves to: the planner sees parameters there, not the seeds.
+    tx.execute_unprepared(
+        "SET LOCAL plan_cache_mode = force_generic_plan; \
+         PREPARE hop (uuid, bigint[], bigint[]) AS \
+         SELECT edge_key, gts_edge_type_id, src_node_id, dst_node_id FROM edge \
+         WHERE tenant_id IN ($1) \
+         AND (src_node_id = ANY($2) OR dst_node_id = ANY($3)) \
+         AND deleted_at IS NULL LIMIT 100001",
+    )
+    .await
+    .expect("the hop prepares");
     let hop = plan(format!(
-        "SELECT edge_key, gts_edge_type_id, src_node_id, dst_node_id FROM edge \
-         WHERE tenant_id IN ({t}) AND (src_node_id IN ({seed}) OR dst_node_id IN ({seed})) \
-         AND deleted_at IS NULL LIMIT 100001"
+        "EXECUTE hop ({t}, '{{{one},{two}}}', '{{{one},{two}}}')"
     ))
     .await;
     assert!(
         hop.iter()
-            .any(|line| line.contains("Index Cond") && line.contains("src_node_id")),
+            .any(|line| line.contains("Index Cond") && line.contains("src_node_id = ANY ($2)")),
         "the hop finds the frontier's edges through an index on their source:\n{}",
         hop.join("\n")
     );
 
+    // One type binds as an equality (`infra::storage::members`): only that
+    // lets the listing index supply key order; `= ANY('{t}')` would filter.
     let listing = plan(format!(
         "SELECT node_key FROM node WHERE tenant_id IN ({t}) AND deleted_at IS NULL \
-         AND gts_node_type_id IN ({type_id}) ORDER BY node_key ASC LIMIT 51"
+         AND gts_node_type_id = {type_id} ORDER BY node_key ASC LIMIT 51"
     ))
     .await;
     let reads_the_type_by_index = listing
@@ -1422,6 +1436,56 @@ async fn the_hop_and_the_filtered_listing_have_an_index_to_use() {
         reads_the_type_by_index && !sorts,
         "a listing reads one type in key order, without a sort:\n{}",
         listing.join("\n")
+    );
+}
+
+/// A scope replacement's exclusion of the edges it declared stays hashed when
+/// the server moves the statement to a generic plan.
+///
+/// The text is one for every list length (`infra::storage::members`), so a few
+/// small replacements on a connection are enough for that move. `<> ALL($1)`
+/// is not hashed there: each edge of the scope is compared with the whole
+/// list, which took seconds at 20 000 edges.
+#[tokio::test]
+async fn the_declared_edge_exclusion_is_hashed_under_a_generic_plan() {
+    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let raw = sea_orm::Database::connect(&stand.dsn)
+        .await
+        .expect("a plain connection to read plans");
+    let tx = raw.begin().await.expect("one session for the setting");
+    tx.execute_unprepared(
+        "SET LOCAL plan_cache_mode = force_generic_plan; \
+         PREPARE stale (uuid, text, text, text[]) AS \
+         DELETE FROM edge WHERE tenant_id IN ($1) \
+         AND scope_attribute = $2 AND scope_value = $3 \
+         AND edge_key NOT IN (SELECT unnest($4))",
+    )
+    .await
+    .expect("the statement prepares");
+    let plan = tx
+        .query_all_raw(sea_orm::Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            format!(
+                "EXPLAIN EXECUTE stale ('{}', 'repository', 'acme/infra', '{{a,b}}')",
+                Uuid::nil()
+            ),
+        ))
+        .await
+        .expect("the statement plans")
+        .iter()
+        .map(|row| row.try_get_by_index::<String>(0).expect("a plan line"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        plan.contains("scope_value = $3"),
+        "the plan under test is the generic one:\n{plan}"
+    );
+    assert!(
+        plan.contains("hashed SubPlan"),
+        "the exclusion is looked up in a hash, not scanned per row:\n{plan}"
     );
 }
 

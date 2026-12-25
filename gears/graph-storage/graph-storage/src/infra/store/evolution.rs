@@ -21,6 +21,7 @@ use toolkit_db::secure::{DBRunner, SecureEntityExt, SecureUpdateExt};
 use crate::domain::ontology::ChainValidator;
 use crate::infra::projections::{NodeIdent, node_ident_columns};
 use crate::infra::storage::entity::{edge, node};
+use crate::infra::storage::members::Members as _;
 use crate::infra::store::map_scope_err;
 
 /// How a re-validating scan is paced, how much of a failure it reports, and
@@ -111,7 +112,7 @@ async fn endpoint_keys(
     Ok(node::Entity::find()
         .secure()
         .scope_with(scope)
-        .filter(Condition::all().add(node::Column::Id.is_in(ids)))
+        .filter(Condition::all().add(node::Column::Id.among(ids)))
         .project_all(tx, |query| {
             node_ident_columns(query).into_model::<NodeIdent>()
         })

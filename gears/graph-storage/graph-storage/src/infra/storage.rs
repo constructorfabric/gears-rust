@@ -11,5 +11,6 @@
 //! thing.
 
 pub mod entity;
+pub(crate) mod members;
 pub mod migrations;
 pub mod odata_mapper;
