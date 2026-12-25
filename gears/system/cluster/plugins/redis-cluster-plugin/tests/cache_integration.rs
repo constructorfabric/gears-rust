@@ -1,5 +1,5 @@
 //! Layer 3 — cache integration scenarios (docs/TESTING.md §4.2), `RD-CACHE-001`
-//! through `RD-CACHE-013`.
+//! through `RD-CACHE-019`.
 //!
 //! These mirror the Layer 2 conformance scenarios but assert on the **actual
 //! Redis keyspace** rather than only through the backend trait. That is the whole
@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cluster_sdk::cache::{PutRequest, Ttl};
-use cluster_sdk::{ClusterCacheBackend, ClusterError};
+use cluster_sdk::{ClusterCacheBackend, ClusterError, ProviderErrorKind};
 use fred::interfaces::{
     ClientLike, ConfigInterface, HashesInterface, KeysInterface, LuaInterface, ServerInterface,
 };
@@ -924,6 +924,502 @@ async fn rd_cache_012_conditional_writes_wait_on_the_key_primary() {
         writes += waited;
     }
     assert_eq!(writes, 12, "one WAIT for each successful write");
+}
+
+/// The conditional writes, each of which has to survive a slot move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConditionalWrite {
+    PutIfAbsent,
+    VersionCas,
+    ValueCas,
+    ValueCasBefore,
+    CompareAndDelete,
+}
+
+impl ConditionalWrite {
+    const ALL: [Self; 5] = [
+        Self::PutIfAbsent,
+        Self::VersionCas,
+        Self::ValueCas,
+        Self::ValueCasBefore,
+        Self::CompareAndDelete,
+    ];
+
+    /// Runs the write and reports whether its condition held.
+    ///
+    /// The key is expected to be absent for a `PutIfAbsent` that should succeed,
+    /// and to hold `VALUE` at version 1 otherwise.
+    async fn run(
+        self,
+        cache: &dyn ClusterCacheBackend,
+        key: &str,
+        condition_holds: bool,
+    ) -> Result<bool, ClusterError> {
+        let ttl = Ttl::Indefinite;
+        let expected: &[u8] = if condition_holds { VALUE } else { b"other" };
+        let swapped = match self {
+            Self::PutIfAbsent => {
+                let value = VALUE;
+                let created = cache.put_if_absent(PutRequest { key, value, ttl }).await?;
+                return Ok(created.is_some());
+            }
+            Self::CompareAndDelete => return cache.compare_and_delete(key, expected).await,
+            Self::VersionCas => {
+                let version = if condition_holds { 1 } else { 99 };
+                cache.compare_and_swap(key, version, b"v2", ttl).await
+            }
+            Self::ValueCas => {
+                cache
+                    .compare_and_swap_value(key, expected, b"v2", ttl)
+                    .await
+            }
+            Self::ValueCasBefore => {
+                cache
+                    .compare_and_swap_value_before(key, expected, b"v2", ttl, u64::MAX)
+                    .await
+            }
+        };
+        match swapped {
+            Ok(_) => Ok(true),
+            Err(ClusterError::CasConflict { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+/// Starts a plugin with one write client, so the client that gets a redirect is
+/// always the one that has to act on it.
+async fn single_client_cluster(
+    overrides: serde_json::Value,
+) -> (
+    testcontainers::ContainerAsync<testcontainers_modules::redis::Redis>,
+    RedisClusterHandle,
+    common::ClusterNodes,
+    String,
+) {
+    let (container, config, ports) = common::start_redis_cluster().await;
+    let nodes = common::ClusterNodes::connect(ports).await;
+    let mut options = json!({ "pool_size": 1 });
+    let extra = overrides.as_object().expect("overrides are an object");
+    for (name, value) in extra {
+        options[name] = value.clone();
+    }
+    let config = common::cluster_config_json(&config.url, options);
+    let prefix = config.key_prefix.clone();
+    let handle = RedisClusterPlugin::builder(config)
+        .build_and_start()
+        .await
+        .expect("the plugin starts against the cluster");
+    (container, handle, nodes, prefix)
+}
+
+/// What each node counted more than in `before`.
+fn increase(before: &[u64], after: &[u64]) -> Vec<u64> {
+    after
+        .iter()
+        .zip(before)
+        .map(|(now, then)| now - then)
+        .collect()
+}
+
+/// A per-node count that is `count` on `node` and zero elsewhere.
+fn only_on(nodes: &common::ClusterNodes, node: usize, count: u64) -> Vec<u64> {
+    let mut counts = vec![0; nodes.clients.len()];
+    counts[node] = count;
+    counts
+}
+
+/// The peer addresses of the last script and the last `WAIT` in a node's
+/// SLOWLOG. The address includes the port, so it identifies one connection.
+async fn script_and_wait_peers(raw: &fred::clients::Client) -> (Option<Value>, Option<Value>) {
+    let entries: Vec<Vec<Value>> = raw
+        .custom(
+            CustomCommand::new_static("SLOWLOG GET", ClusterHash::Random, false),
+            vec![128],
+        )
+        .await
+        .expect("read Redis command history");
+    // Newest first, so the first match is the latest call.
+    let last = |names: &[&str]| {
+        entries.iter().find_map(|entry| {
+            let [_, _, _, Value::Array(args), peer, ..] = entry.as_slice() else {
+                panic!("expected command arguments and a peer address in SLOWLOG: {entry:?}");
+            };
+            let name = args[0].as_str()?.to_ascii_uppercase();
+            names.contains(&name.as_str()).then(|| peer.clone())
+        })
+    };
+    (last(&["EVALSHA", "EVAL"]), last(&["WAIT"]))
+}
+
+/// `RD-CACHE-014` — a slot that moves after the client learned its owner does
+/// not fail a conditional write. The old primary refuses the script, and the new
+/// one runs it once and gets the `WAIT`.
+#[tokio::test]
+async fn rd_cache_014_a_conditional_write_follows_a_moved_slot() {
+    let (_container, handle, nodes, prefix) =
+        single_client_cluster(json!({ "wait_replicas": 0 })).await;
+    let cache = handle.cache();
+    for raw in &nodes.clients {
+        raw.config_set("slowlog-log-slower-than", 0)
+            .await
+            .expect("record every Redis command");
+    }
+
+    for write in ConditionalWrite::ALL {
+        for condition_holds in [true, false] {
+            let key = format!("moved:{write:?}:{condition_holds}");
+            let absent = write == ConditionalWrite::PutIfAbsent && condition_holds;
+            if !absent {
+                let (value, ttl) = (VALUE, Ttl::Indefinite);
+                let key = key.as_str();
+                cache.put(PutRequest { key, value, ttl }).await.unwrap();
+            }
+            let (slot, from) = nodes.owner(&entry_key(&prefix, &key)).await;
+            let to = (from + 1) % nodes.clients.len();
+            nodes.begin_move(slot, from, to).await;
+            nodes.finish_move(slot, from, to).await;
+
+            let rejected = nodes.stats("evalsha", "rejected_calls").await;
+            let ran = nodes.scripts_run().await;
+            let waited = nodes.stats("wait", "calls").await;
+            let _: () = nodes.clients[to]
+                .custom(
+                    CustomCommand::new_static("SLOWLOG RESET", ClusterHash::Random, false),
+                    Vec::<Value>::new(),
+                )
+                .await
+                .unwrap();
+            let applied = write
+                .run(cache.as_ref(), &key, condition_holds)
+                .await
+                .unwrap_or_else(|err| panic!("{write:?} must follow the moved slot: {err}"));
+
+            assert_eq!(applied, condition_holds, "{write:?}");
+            let (script_peer, wait_peer) = script_and_wait_peers(&nodes.clients[to]).await;
+            assert!(script_peer.is_some(), "{write:?}");
+            assert_eq!(
+                wait_peer,
+                script_peer.filter(|_| condition_holds),
+                "{write:?}: WAIT uses the script's own connection"
+            );
+            assert_eq!(
+                increase(&rejected, &nodes.stats("evalsha", "rejected_calls").await),
+                only_on(&nodes, from, 1),
+                "{write:?}: the stale route has to be hit, or this proves nothing"
+            );
+            assert_eq!(
+                increase(&ran, &nodes.scripts_run().await),
+                only_on(&nodes, to, 1),
+                "{write:?}: one execution, on the new primary"
+            );
+            assert_eq!(
+                increase(&waited, &nodes.stats("wait", "calls").await),
+                only_on(&nodes, to, u64::from(condition_holds)),
+                "{write:?}: WAIT follows a write and nothing else"
+            );
+            let version = cache.get(&key).await.unwrap().map(|entry| entry.version);
+            let expected = match (write, condition_holds) {
+                (ConditionalWrite::CompareAndDelete, true) => None,
+                (ConditionalWrite::PutIfAbsent, _) | (_, false) => Some(1),
+                (_, true) => Some(2),
+            };
+            assert_eq!(version, expected, "{write:?}");
+        }
+    }
+    handle.stop().await;
+}
+
+/// `RD-CACHE-015` — a write whose outcome is unknown is never sent again,
+/// whether its reply timed out or its connection was cut.
+#[tokio::test]
+async fn rd_cache_015_an_ambiguous_conditional_write_is_not_replayed() {
+    let (_container, handle, nodes, prefix) = single_client_cluster(json!({
+        "wait_replicas": 0,
+        "command_timeout_ms": 500,
+    }))
+    .await;
+    let cache = handle.cache();
+    let key = "ambiguous";
+    let (value, ttl) = (VALUE, Ttl::Indefinite);
+    cache.put(PutRequest { key, value, ttl }).await.unwrap();
+    let (_, owner) = nodes.owner(&entry_key(&prefix, key)).await;
+    let raw = &nodes.clients[owner];
+    let command = |name| CustomCommand::new_static(name, ClusterHash::Random, false);
+    let pause = || vec![Value::from(30_000), Value::from("WRITE")];
+    // Loads the script on the owner. Cold, the held-back `EVALSHA` below would
+    // answer `NOSCRIPT` instead of running.
+    cache.compare_and_swap(key, 1, b"v2", ttl).await.unwrap();
+    let waited = nodes.stats("wait", "calls").await;
+
+    // Cut the connection while the server still holds the script back. The
+    // script never runs, so any execution counted later would be a replay.
+    let _: () = raw.custom(command("CLIENT PAUSE"), pause()).await.unwrap();
+    let cut = tokio::spawn({
+        let cache = cache.clone();
+        async move { cache.compare_and_swap(key, 2, b"v3", ttl).await }
+    });
+    wait_for_paused_writes(raw, 1).await;
+    let clients: String = raw
+        .custom(command("CLIENT LIST"), Vec::<Value>::new())
+        .await
+        .unwrap();
+    let field = |line: &str, name: &str| {
+        line.split_whitespace()
+            .find_map(|field| field.strip_prefix(name).map(str::to_owned))
+    };
+    let blocked = clients
+        .lines()
+        .find(|line| field(line, "flags=").is_some_and(|flags| flags.contains('b')))
+        .and_then(|line| field(line, "id="))
+        .expect("the held-back client is listed");
+    let killed: i64 = raw
+        .custom(command("CLIENT KILL"), vec!["ID".to_owned(), blocked])
+        .await
+        .unwrap();
+    assert_eq!(killed, 1);
+    assert!(matches!(
+        cut.await.unwrap(),
+        Err(ClusterError::Provider {
+            kind: ProviderErrorKind::ConnectionLost,
+            ..
+        })
+    ));
+    let _: () = raw
+        .custom(command("CLIENT UNPAUSE"), Vec::<Value>::new())
+        .await
+        .unwrap();
+    // A conflict answer means the write client has reconnected and has sent
+    // whatever it still had queued, so a replay would show by now.
+    let recovered = common::wait_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        async || {
+            matches!(
+                cache.compare_and_swap(key, 99, b"probe", ttl).await,
+                Err(ClusterError::CasConflict { .. })
+            )
+        },
+    )
+    .await;
+    assert!(recovered, "the write client reconnects");
+    let entry = cache.get(key).await.unwrap().expect("the entry is there");
+    assert_eq!(entry.version, 2, "the cut write was replayed");
+
+    // Now let the script run, but only after the caller gave up on it.
+    let ran = nodes.scripts_run().await;
+    let _: () = raw.custom(command("CLIENT PAUSE"), pause()).await.unwrap();
+    assert!(matches!(
+        cache.compare_and_swap(key, 2, b"v3", ttl).await,
+        Err(ClusterError::Provider {
+            kind: ProviderErrorKind::Timeout,
+            ..
+        })
+    ));
+    let _: () = raw
+        .custom(command("CLIENT UNPAUSE"), Vec::<Value>::new())
+        .await
+        .unwrap();
+    let released = common::wait_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        async || nodes.scripts_run().await != ran,
+    )
+    .await;
+    assert!(released, "the held-back script runs");
+    // Time for a second execution to show, if anything sent one.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        increase(&ran, &nodes.scripts_run().await),
+        only_on(&nodes, owner, 1),
+        "the held-back script runs once and nothing follows it"
+    );
+    let entry = cache.get(key).await.unwrap().expect("the entry is there");
+    assert_eq!(entry.version, 3);
+    assert_eq!(nodes.stats("wait", "calls").await, waited);
+    handle.stop().await;
+}
+
+/// `RD-CACHE-016` — a write the replicas did not acknowledge is reported, not
+/// repeated, even when it got there through a redirect.
+#[tokio::test]
+async fn rd_cache_016_a_failed_acknowledgement_does_not_repeat_the_write() {
+    let (_container, handle, nodes, prefix) = single_client_cluster(json!({
+        "wait_replicas": 1,
+        "wait_timeout_ms": 100,
+    }))
+    .await;
+    let cache = handle.cache();
+    let key = "unacknowledged";
+    let (value, ttl) = (VALUE, Ttl::Indefinite);
+    cache.put(PutRequest { key, value, ttl }).await.unwrap();
+    let (slot, from) = nodes.owner(&entry_key(&prefix, key)).await;
+    let to = (from + 1) % nodes.clients.len();
+    nodes.begin_move(slot, from, to).await;
+    nodes.finish_move(slot, from, to).await;
+    let ran = nodes.scripts_run().await;
+
+    // The fixture has no replicas, so one acknowledgement can never arrive.
+    let failed = cache.compare_and_swap(key, 1, b"v2", ttl).await;
+    assert!(
+        matches!(
+            failed,
+            Err(ClusterError::Provider {
+                kind: ProviderErrorKind::ResourceExhausted,
+                ..
+            })
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(
+        increase(&ran, &nodes.scripts_run().await),
+        only_on(&nodes, to, 1)
+    );
+    assert_eq!(nodes.stats("wait", "calls").await, only_on(&nodes, to, 1));
+    let entry = cache.get(key).await.unwrap().expect("the entry is there");
+    assert_eq!(entry.version, 2);
+    handle.stop().await;
+}
+
+/// `RD-CACHE-017` — two nodes that each name the other as the owner use up the
+/// attempt budget and nothing more.
+#[tokio::test]
+async fn rd_cache_017_a_redirect_loop_ends_at_the_attempt_budget() {
+    let (container, handle, nodes, prefix) =
+        single_client_cluster(json!({ "wait_replicas": 0 })).await;
+    let cache = handle.cache();
+    let key = "looped";
+    let (slot, from) = nodes.owner(&entry_key(&prefix, key)).await;
+    let to = (from + 1) % nodes.clients.len();
+    // Only the current owner hears of the handover. `to` still sends clients
+    // back to `from`, and gossip cannot settle it: no node claims the slot.
+    nodes.assign_slot(from, slot, to).await;
+    let ran = nodes.scripts_run().await;
+
+    let (value, ttl) = (VALUE, Ttl::Indefinite);
+    let refused = cache.put_if_absent(PutRequest { key, value, ttl }).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(ClusterError::Provider {
+                kind: ProviderErrorKind::Other,
+                message,
+            }) if message.contains("never executed")
+        ),
+        "{refused:?}"
+    );
+    let rejected = nodes.stats("evalsha", "rejected_calls").await;
+    assert_eq!(rejected.iter().sum::<u64>(), 5, "{rejected:?}");
+    assert_eq!(nodes.scripts_run().await, ran);
+    assert_eq!(nodes.stats("wait", "calls").await, vec![0; 3]);
+    assert_eq!(nodes.stats("wait", "rejected_calls").await, vec![0; 3]);
+    let keys = common::keys_per_node(&container, &nodes.ports).await;
+    assert_eq!(keys, vec![0; 3], "the refused write left nothing behind");
+    handle.stop().await;
+}
+
+/// `RD-CACHE-018` — `ASK` during a migration spends the same budget, and the
+/// client that received it keeps working.
+#[tokio::test]
+async fn rd_cache_018_the_client_survives_an_ask_redirect() {
+    let (_container, handle, nodes, prefix) =
+        single_client_cluster(json!({ "wait_replicas": 0 })).await;
+    let cache = handle.cache();
+    let key = "migrating";
+    let (slot, from) = nodes.owner(&entry_key(&prefix, key)).await;
+    let to = (from + 1) % nodes.clients.len();
+    nodes.begin_move(slot, from, to).await;
+
+    let (value, ttl) = (VALUE, Ttl::Indefinite);
+    let req = PutRequest { key, value, ttl };
+    let refused = cache.put_if_absent(req).await;
+    assert!(
+        matches!(
+            &refused,
+            Err(ClusterError::Provider {
+                kind: ProviderErrorKind::Other,
+                message,
+            }) if message.contains("never executed")
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(
+        nodes.stats("evalsha", "rejected_calls").await,
+        only_on(&nodes, from, 5)
+    );
+
+    // The write pool has one client. Had `ASK` ended its router, this would fail.
+    nodes.finish_move(slot, from, to).await;
+    let created = cache.put_if_absent(req).await.unwrap();
+    assert_eq!(created.map(|entry| entry.version), Some(1));
+    assert_eq!(nodes.stats("wait", "calls").await, only_on(&nodes, to, 1));
+    handle.stop().await;
+}
+
+/// `RD-CACHE-019` — the write pool is closed by `stop()` and by a startup that
+/// fails after it connected.
+#[tokio::test]
+async fn rd_cache_019_the_write_pool_does_not_outlive_the_plugin() {
+    async fn connections(nodes: &common::ClusterNodes) -> Vec<u64> {
+        let mut counts = Vec::new();
+        for client in &nodes.clients {
+            let info: String = client
+                .info(Some(fred::types::InfoKind::Clients))
+                .await
+                .unwrap();
+            let count = info
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("connected_clients:"))
+                .expect("INFO clients reports the count");
+            counts.push(count.parse().unwrap());
+        }
+        counts
+    }
+
+    let (_container, config, ports) = common::start_redis_cluster().await;
+    let nodes = common::ClusterNodes::connect(ports).await;
+    let baseline = connections(&nodes).await;
+    let back_to_baseline = async || {
+        common::wait_until(
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            async || connections(&nodes).await == baseline,
+        )
+        .await
+    };
+    let start = |options| {
+        let config = common::cluster_config_json(&config.url, options);
+        RedisClusterPlugin::builder(config).build_and_start()
+    };
+
+    // Without `WAIT` there is nothing to pin and no second pool.
+    let handle = start(json!({ "pool_size": 2 })).await.unwrap();
+    let unpinned = connections(&nodes).await;
+    handle.stop().await;
+    assert!(back_to_baseline().await);
+
+    let handle = start(json!({ "pool_size": 2, "wait_replicas": 0 }))
+        .await
+        .unwrap();
+    let pinned = connections(&nodes).await;
+    for (pinned, unpinned) in pinned.iter().zip(&unpinned) {
+        assert!(
+            *pinned >= unpinned + 2,
+            "the write pool adds two clients on every primary"
+        );
+    }
+    handle.stop().await;
+    assert!(back_to_baseline().await, "{:?}", connections(&nodes).await);
+
+    // The server runs without AOF, so this hint fails the preflight, which is
+    // after both pools connected.
+    let contradicted = json!({ "wait_replicas": 0, "durability": "fsync_always" });
+    let refused = start(contradicted).await.err();
+    assert!(
+        matches!(&refused, Some(ClusterError::InvalidConfig { reason }) if reason.contains("durability")),
+        "{refused:?}"
+    );
+    assert!(back_to_baseline().await, "{:?}", connections(&nodes).await);
 }
 
 async fn redis_time_ms(raw: &fred::clients::Client) -> u64 {

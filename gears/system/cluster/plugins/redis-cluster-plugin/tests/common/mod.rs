@@ -737,6 +737,18 @@ pub async fn keyspace_flags(client: &Client) -> String {
 /// asserting an *increase* must read a baseline first — asserting an absolute
 /// count would also be counting the plugin's own startup traffic.
 pub async fn command_calls(client: &Client, command: &str) -> u64 {
+    command_stat(client, command, "calls").await
+}
+
+/// One field of `command`'s `INFO commandstats` line, or `0` when there is no
+/// such line.
+///
+/// Beside `calls`, two fields matter to the redirect scenarios. A command the
+/// server refuses before running it, which is what `MOVED` and `ASK` are, counts
+/// under `rejected_calls` and **not** under `calls`. One that ran and returned an
+/// error, such as an `EVALSHA` answered `NOSCRIPT`, counts under both `calls` and
+/// `failed_calls`.
+pub async fn command_stat(client: &Client, command: &str, stat: &str) -> u64 {
     use fred::types::InfoKind;
     let info: String = client
         .info(Some(InfoKind::CommandStats))
@@ -748,8 +760,10 @@ pub async fn command_calls(client: &Client, command: &str) -> u64 {
             continue;
         };
         for field in rest.split(',') {
-            if let Some(calls) = field.strip_prefix("calls=") {
-                return calls.parse().unwrap_or(0);
+            if let Some((name, value)) = field.split_once('=')
+                && name == stat
+            {
+                return value.parse().unwrap_or(0);
             }
         }
     }
@@ -1440,4 +1454,139 @@ pub async fn keys_per_node<I: testcontainers::Image>(
         counts.push(raw.trim().parse().unwrap_or(0));
     }
     counts
+}
+
+/// Direct connections to each node of the Cluster fixture, for scenarios that
+/// change slot ownership behind the plugin's back.
+pub struct ClusterNodes {
+    /// One client per primary, in port order.
+    pub clients: Vec<Client>,
+    /// The port each client is connected to.
+    pub ports: Vec<u16>,
+    /// The node IDs `CLUSTER SETSLOT` takes.
+    ids: Vec<String>,
+}
+
+impl ClusterNodes {
+    /// Connects to every node [`start_redis_cluster`] returned a port for.
+    pub async fn connect(ports: Vec<u16>) -> Self {
+        let mut clients = Vec::new();
+        let mut ids = Vec::new();
+        for port in &ports {
+            let client = raw_client(&format!("redis://127.0.0.1:{port}")).await;
+            ids.push(run(&client, "CLUSTER MYID", &[]).await);
+            clients.push(client);
+        }
+        Self {
+            clients,
+            ports,
+            ids,
+        }
+    }
+
+    /// The slot of `key`, and the index of the node that says it owns that slot.
+    pub async fn owner(&self, key: &str) -> (u16, usize) {
+        let slot = fred::util::redis_keyslot(key.as_bytes());
+        for (index, client) in self.clients.iter().enumerate() {
+            // Each line is `<id> <addr> <flags> ... <slot> <first>-<last> ...`,
+            // and a node's own line carries the `myself` flag.
+            let nodes: String = run(client, "CLUSTER NODES", &[]).await;
+            let owns = nodes
+                .lines()
+                .filter(|line| line.contains("myself"))
+                .flat_map(|line| line.split_whitespace().skip(8))
+                .any(|range| {
+                    let (first, last) = range.split_once('-').unwrap_or((range, range));
+                    match (first.parse::<u16>(), last.parse::<u16>()) {
+                        (Ok(first), Ok(last)) => (first..=last).contains(&slot),
+                        _ => false,
+                    }
+                });
+            if owns {
+                return (slot, index);
+            }
+        }
+        panic!("no node owns slot {slot}");
+    }
+
+    /// Opens a migration of `slot`, after which `from` answers `ASK` for every
+    /// key of the slot it does not hold.
+    pub async fn begin_move(&self, slot: u16, from: usize, to: usize) {
+        let slot = slot.to_string();
+        let importing = [slot.as_str(), "IMPORTING", self.ids[from].as_str()];
+        let _: () = run(&self.clients[to], "CLUSTER SETSLOT", &importing).await;
+        let migrating = [slot.as_str(), "MIGRATING", self.ids[to].as_str()];
+        let _: () = run(&self.clients[from], "CLUSTER SETSLOT", &migrating).await;
+    }
+
+    /// Moves the slot's keys and hands it over on every node, so any of them
+    /// answers a client's `CLUSTER SLOTS` with the new owner.
+    pub async fn finish_move(&self, slot: u16, from: usize, to: usize) {
+        let slot_arg = slot.to_string();
+        let keys: Vec<String> = run(
+            &self.clients[from],
+            "CLUSTER GETKEYSINSLOT",
+            &[&slot_arg, "100"],
+        )
+        .await;
+        let port = self.ports[to].to_string();
+        for key in &keys {
+            let migrate = ["127.0.0.1", port.as_str(), key.as_str(), "0", "5000"];
+            let _: () = run(&self.clients[from], "MIGRATE", &migrate).await;
+        }
+        // The new owner first: it takes the slot with a fresh config epoch, so
+        // no other node's older claim can win.
+        self.assign_slot(to, slot, to).await;
+        self.assign_slot(from, slot, to).await;
+        for node in (0..self.clients.len()).filter(|node| ![from, to].contains(node)) {
+            self.assign_slot(node, slot, to).await;
+        }
+    }
+
+    /// Tells one node, and only that node, that `owner` has `slot`.
+    pub async fn assign_slot(&self, node: usize, slot: u16, owner: usize) {
+        let slot = slot.to_string();
+        let assign = [slot.as_str(), "NODE", self.ids[owner].as_str()];
+        let _: () = run(&self.clients[node], "CLUSTER SETSLOT", &assign).await;
+    }
+
+    /// `command`'s `stat` on each node (see [`command_stat`]).
+    pub async fn stats(&self, command: &str, stat: &str) -> Vec<u64> {
+        let mut counts = Vec::new();
+        for client in &self.clients {
+            counts.push(command_stat(client, command, stat).await);
+        }
+        counts
+    }
+
+    /// How many scripts each node really ran. An `EVALSHA` answered `NOSCRIPT`
+    /// is a failed call, so a cold script cache does not count twice.
+    pub async fn scripts_run(&self) -> Vec<u64> {
+        let mut counts = Vec::new();
+        for client in &self.clients {
+            let mut ran = 0;
+            for command in ["evalsha", "eval"] {
+                ran += command_stat(client, command, "calls").await
+                    - command_stat(client, command, "failed_calls").await;
+            }
+            counts.push(ran);
+        }
+        counts
+    }
+}
+
+/// Runs a command `fred`'s enabled interfaces do not cover.
+async fn run<R: fred::types::FromValue>(
+    client: &Client,
+    command: &'static str,
+    args: &[&str],
+) -> R {
+    use fred::types::{ClusterHash, CustomCommand};
+    client
+        .custom(
+            CustomCommand::new_static(command, ClusterHash::Random, false),
+            args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>(),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{command} {args:?} failed: {err}"))
 }

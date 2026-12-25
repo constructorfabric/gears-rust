@@ -570,6 +570,25 @@ pub async fn eval<E: ScriptExecutor>(
     signals: &RedisSignals,
 ) -> Result<Value, ClusterError> {
     let sha = cache.sha(script.name)?;
+    eval_unmapped(executor, sha, script, key, args, signals)
+        .await
+        .map_err(map_redis_error)
+}
+
+/// [`eval`] with the script's SHA already looked up and `fred`'s own error
+/// returned, for the caller that has to tell a refused script from one whose
+/// outcome is unknown. [`map_redis_error`] erases that difference.
+///
+/// # Errors
+/// The `fred` error of the failing `EVALSHA`, or of the failing recovery.
+pub async fn eval_unmapped<E: ScriptExecutor>(
+    executor: &E,
+    sha: &str,
+    script: &ScriptSpec,
+    key: &str,
+    args: &[Value],
+    signals: &RedisSignals,
+) -> Result<Value, Error> {
     match executor.evalsha(sha, key, args).await {
         Ok(value) => Ok(value),
         Err(err) if is_noscript(&err) => {
@@ -586,12 +605,9 @@ pub async fn eval<E: ScriptExecutor>(
                 "redis script cache miss; retrying with EVAL, which reaches the same node and \
                  caches the script there"
             );
-            executor
-                .eval_source(script.source, key, args)
-                .await
-                .map_err(map_redis_error)
+            executor.eval_source(script.source, key, args).await
         }
-        Err(err) => Err(map_redis_error(err)),
+        Err(err) => Err(err),
     }
 }
 

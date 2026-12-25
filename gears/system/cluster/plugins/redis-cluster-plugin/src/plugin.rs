@@ -23,7 +23,7 @@ use crate::preflight::{PreflightRequest, REQUIRED_KEYSPACE_FLAGS, run_preflight}
 use crate::provider::PROVIDER_NAME;
 use crate::redis_error::map_redis_error;
 use crate::scripts::{ALL_SCRIPTS, PoolScriptExecutor, load_catalog};
-use crate::shutdown::{DropDiagnosis, abandon_subscriber, cancel_and_diagnose_drop, close_pool};
+use crate::shutdown::{DropDiagnosis, abandon_subscriber, cancel_and_diagnose_drop, close_pools};
 use crate::subscriber::{
     CacheRoute, FanOutRoutes, KeyspaceNames, LockRoute, confirm_subscriptions, quit_subscriber,
     spawn_connection_watchdog, spawn_fan_out, spawn_reconnect_observer,
@@ -136,6 +136,7 @@ impl RedisClusterBuilder {
         let Connected {
             database,
             pool,
+            write_pool,
             subscriber,
             clustered,
             url_topology,
@@ -145,11 +146,12 @@ impl RedisClusterBuilder {
             pool_size: config.pool_size,
             command_timeout: config.command_timeout(),
             subscriber_buffer_capacity: config.subscriber_buffer_capacity(),
+            pinned_writes: matches!(wait, WaitPolicy::Enabled(_)),
         })
         .await?;
         if config.value_watch_notifications && clustered {
             abandon_subscriber(&subscriber.0, &subscriber.1).await;
-            close_pool(&pool).await;
+            close_pools(&pool, write_pool.as_ref()).await;
             return Err(ClusterError::InvalidConfig {
                 reason: "redis: value_watch_notifications requires a non-clustered connection"
                     .into(),
@@ -188,7 +190,7 @@ impl RedisClusterBuilder {
             Ok(outcome) => outcome,
             Err(err) => {
                 abandon_subscriber(&subscriber.0, &subscriber.1).await;
-                close_pool(&pool).await;
+                close_pools(&pool, write_pool.as_ref()).await;
                 return Err(err);
             }
         };
@@ -198,7 +200,7 @@ impl RedisClusterBuilder {
             Ok(scripts) => Arc::new(scripts),
             Err(err) => {
                 abandon_subscriber(&subscriber.0, &subscriber.1).await;
-                close_pool(&pool).await;
+                close_pools(&pool, write_pool.as_ref()).await;
                 return Err(err);
             }
         };
@@ -209,6 +211,7 @@ impl RedisClusterBuilder {
 
         let cache = Arc::new(RedisCache::new(CacheInit {
             pool: pool.clone(),
+            write_pool: write_pool.clone(),
             scripts: Arc::clone(&scripts),
             key_prefix: config.key_prefix.clone(),
             consistency: outcome.consistency,
@@ -271,19 +274,28 @@ impl RedisClusterBuilder {
         {
             Ok(subscription) => subscription,
             Err(err) => {
-                close_pool(&pool).await;
+                close_pools(&pool, write_pool.as_ref()).await;
                 return Err(err);
             }
         };
 
-        let connection_state =
-            spawn_connection_state_observer(pool.clone(), signals, shutdown.clone());
+        // The gauge has to cover the write pool too: with those clients down
+        // every conditional write fails, however healthy the command pool is.
+        let observed = match &write_pool {
+            Some(write_pool) => {
+                let clients = [pool.clients(), write_pool.clients()].concat();
+                Pool::from_clients(clients).unwrap_or_else(|_empty| pool.clone())
+            }
+            None => pool.clone(),
+        };
+        let connection_state = spawn_connection_state_observer(observed, signals, shutdown.clone());
 
         Ok(RedisClusterHandle {
             cache,
             instrumented,
             lock,
             pool,
+            write_pool,
             subscription: Some(subscription),
             connection_state: Some(connection_state),
             shutdown,
@@ -432,6 +444,9 @@ pub struct RedisClusterHandle {
     instrumented: Arc<dyn ClusterCacheBackend>,
     lock: Arc<RedisLock>,
     pool: Pool,
+    /// The pool for pinned conditional writes, when there is one
+    /// (DESIGN.md §3.3).
+    write_pool: Option<Pool>,
     /// `Option`, not a bare field, for the same reason the join handles are:
     /// this type has a `Drop` impl, so `stop` cannot move out of it and uses
     /// `.take()` to drain in place.
@@ -488,7 +503,7 @@ impl RedisClusterHandle {
     ///    noticed the cancel yet.
     /// 3. Drains the guard tasks under a bound, **before** the pool closes: a
     ///    task caught mid-`renew` still needs a connection to finish on.
-    /// 4. Quits the subscriber, then the command pool, both bounded — so an
+    /// 4. Quits the subscriber, then the pools, all bounded — so an
     ///    unresponsive server cannot spend a supervisor's whole shutdown budget.
     ///
     /// **No remote cleanup** (`cpt-cf-clst-fr-shutdown-ttl-cleanup`): held
@@ -522,7 +537,7 @@ impl RedisClusterHandle {
             let _watchdog_exited = subscription.watchdog.await;
             quit_subscriber(&subscription.client).await;
         }
-        close_pool(&self.pool).await;
+        close_pools(&self.pool, self.write_pool.as_ref()).await;
         self.stopped = true;
     }
 }

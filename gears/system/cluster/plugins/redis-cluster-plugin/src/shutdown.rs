@@ -99,6 +99,17 @@ pub async fn close_pool(pool: &Pool) {
     }
 }
 
+/// Closes the command pool and, when there is one, the write pool
+/// (DESIGN.md §3.3), side by side so the second pool does not double the
+/// shutdown budget.
+pub async fn close_pools(pool: &Pool, write_pool: Option<&Pool>) {
+    tokio::join!(close_pool(pool), async {
+        if let Some(write_pool) = write_pool {
+            close_pool(write_pool).await;
+        }
+    });
+}
+
 /// Tears down a subscriber that was connected but never subscribed — the
 /// startup steps between `connect()` and `start_subscriber` (DESIGN.md §3.2
 /// step 6).
