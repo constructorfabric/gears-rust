@@ -1,0 +1,171 @@
+//! `OperationBuilder` route registration for the
+//! `/account-management/v1/tenants/{tenant_id}/user-groups*` endpoints.
+
+use account_management_sdk::UserGroupFilterField;
+use axum::Router;
+use toolkit::api::OpenApiRegistry;
+use toolkit::api::operation_builder::{
+    OperationBuilder, OperationBuilderODataExt, ParamSpec, ResponseHeaderSpec, ResponseHeaderType,
+};
+
+use crate::api::rest::{dto, handlers};
+
+const API_TAG: &str = "User Groups";
+
+const COLLECTION_PATH: &str = "/account-management/v1/tenants/{tenant_id}/user-groups";
+const ENTRY_PATH: &str = "/account-management/v1/tenants/{tenant_id}/user-groups/{group_id}";
+
+const TENANT_PARAM: &str = "UUID of the tenant that owns the user groups";
+const GROUP_PARAM: &str = "User group UUID";
+const UNAVAILABLE: &str = "Policy service or database unavailable";
+
+fn etag() -> ResponseHeaderSpec {
+    ResponseHeaderSpec::new(
+        "ETag",
+        "Strong tag of the version of the user group, for example \"3\". Send it back as \
+         If-Match to change the group.",
+        ResponseHeaderType::String,
+    )
+}
+
+fn location() -> ResponseHeaderSpec {
+    ResponseHeaderSpec::new(
+        "Location",
+        "Address of the new user group",
+        ResponseHeaderType::String,
+    )
+}
+
+fn if_match() -> ParamSpec {
+    ParamSpec::header("If-Match").required(true).description(
+        "The ETag of the user group as exactly one strong tag. A missing header, `*`, a weak \
+         tag, a list and a malformed value are answered with 428, a stale tag with 412.",
+    )
+}
+
+pub(super) fn register_user_groups_routes(
+    mut router: Router,
+    openapi: &dyn OpenApiRegistry,
+) -> Router {
+    router = OperationBuilder::post(COLLECTION_PATH)
+        .operation_id("account_management.create_user_group")
+        .summary("Create a user group in a tenant")
+        .description(
+            "Create a user group that the tenant owns. AM issues the id. The name is trimmed \
+             and must then have 1 to 255 characters and no control character. It is unique in \
+             the tenant without regard to letter case: a taken name is 409 with \
+             `context.reason = GROUP_NAME_TAKEN`, and the answer says nothing about the other \
+             group. The tenant must be active.",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .no_license_required()
+        .path_param("tenant_id", TENANT_PARAM)
+        .json_request::<dto::UserGroupCreateRequestDto>(openapi, "Name of the user group")
+        .handler(handlers::create_user_group)
+        .json_response_with_schema::<dto::UserGroupDto>(
+            openapi,
+            http::StatusCode::CREATED,
+            "User group created",
+        )
+        .response_header(location())
+        .response_header(etag())
+        .standard_errors(openapi)
+        .problem_response(openapi, http::StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE)
+        .register(router, openapi);
+
+    router = OperationBuilder::get(COLLECTION_PATH)
+        .operation_id("account_management.list_user_groups")
+        .summary("List the user groups of a tenant")
+        .description(
+            "List the user groups of the tenant that the caller may see, also the ones that are \
+             being deleted. The default order is by `name` and then by `id`. `$filter` and \
+             `$orderby` accept `id` and `name`. On `name`, `eq`, `ne` and `in` regard letter \
+             case. `contains`, `startswith` and `endswith` regard it on PostgreSQL, and ignore \
+             it for ASCII letters on SQLite. \
+             `limit` is 1 to 100, anything else is 400. A cursor continues only the list it was \
+             issued for: with another `$filter`, tenant, caller or visibility of the caller it \
+             is 400 `FILTER_MISMATCH`.",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .no_license_required()
+        .path_param("tenant_id", TENANT_PARAM)
+        .query_param_typed(
+            "limit",
+            false,
+            "Number of user groups per page, 1 to 100. Default 50.",
+            "integer",
+        )
+        .query_param("cursor", false, "Cursor for pagination")
+        .handler(handlers::list_user_groups)
+        .json_response_with_schema::<toolkit_odata::Page<dto::UserGroupDto>>(
+            openapi,
+            http::StatusCode::OK,
+            "Page of user groups",
+        )
+        .with_odata_filter::<UserGroupFilterField>()
+        .with_odata_orderby::<UserGroupFilterField>()
+        .standard_errors(openapi)
+        .problem_response(openapi, http::StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE)
+        .register(router, openapi);
+
+    router = OperationBuilder::get(ENTRY_PATH)
+        .operation_id("account_management.get_user_group")
+        .summary("Read a user group")
+        .description(
+            "Read one user group, also while it is being deleted. A group that does not exist \
+             and a group that the caller may not see give the same 404.",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .no_license_required()
+        .path_param("tenant_id", TENANT_PARAM)
+        .path_param("group_id", GROUP_PARAM)
+        .handler(handlers::get_user_group)
+        .json_response_with_schema::<dto::UserGroupDto>(openapi, http::StatusCode::OK, "User group")
+        .response_header(etag())
+        .standard_errors(openapi)
+        .problem_response(openapi, http::StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE)
+        .register(router, openapi);
+
+    router = OperationBuilder::patch(ENTRY_PATH)
+        .operation_id("account_management.update_user_group")
+        .summary("Rename a user group")
+        .description(
+            "Rename a user group. The rules for the name are the same as on create. The body \
+             must set `name`; `null`, an unknown field and an empty body are 400. A request \
+             that changes nothing returns the group with the same ETag. 409 has \
+             `context.reason = GROUP_NAME_TAKEN` for a taken name and `GROUP_DELETING` for a \
+             group that is being deleted.",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .no_license_required()
+        .path_param("tenant_id", TENANT_PARAM)
+        .path_param("group_id", GROUP_PARAM)
+        .param(if_match())
+        .json_request::<dto::UserGroupUpdateRequestDto>(openapi, "Fields to change")
+        .handler(handlers::update_user_group)
+        .json_response_with_schema::<dto::UserGroupDto>(
+            openapi,
+            http::StatusCode::OK,
+            "User group after the change",
+        )
+        .response_header(etag())
+        .standard_errors(openapi)
+        .problem_response(
+            openapi,
+            http::StatusCode::PRECONDITION_FAILED,
+            "If-Match does not name the current version",
+        )
+        .problem_response(
+            openapi,
+            http::StatusCode::PRECONDITION_REQUIRED,
+            "If-Match is missing or is not one strong tag",
+        )
+        .problem_response(openapi, http::StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE)
+        .register(router, openapi);
+
+    router
+}

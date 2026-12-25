@@ -125,8 +125,10 @@ pub const AM_INTEGRITY_LOCK_EVENTS: &str = "am_integrity_lock_events_total";
 /// counts only in `bucket = deferred`.
 pub const AM_HIERARCHY_INTEGRITY_REPAIRED: &str = "am_hierarchy_integrity_repaired";
 
-/// SERIALIZABLE-isolation retry telemetry for the AM repo's
-/// `with_serializable_retry` helper.
+/// Transactions of the AM repo whose database contention outlasted every
+/// retry. Counts the SERIALIZABLE transactions of `with_serializable_retry`
+/// and the user-group writes of `with_tenant_write`, which run under
+/// READ COMMITTED.
 pub const AM_SERIALIZABLE_RETRY: &str = "am_serializable_retry_total";
 // @cpt-end:cpt-cf-account-management-dod-errors-observability-metric-catalog:p1:inst-dod-metric-catalog-constants
 

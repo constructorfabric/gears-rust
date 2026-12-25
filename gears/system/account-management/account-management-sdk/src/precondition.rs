@@ -63,6 +63,10 @@ pub const TENANT_HAS_RESOURCES_TYPE: &str = "TENANT_HAS_RESOURCES";
 /// `request` subject — generic precondition failure.
 pub const PRECONDITION_FAILED_TYPE: &str = "PRECONDITION_FAILED";
 
+/// `request` subject — the change needs an `If-Match` header with the
+/// current version, and the request has none that can be used.
+pub const PRECONDITION_REQUIRED_TYPE: &str = "PRECONDITION_REQUIRED";
+
 /// `configuration` subject — feature gate disabled.
 pub const FEATURE_DISABLED_TYPE: &str = "FEATURE_DISABLED";
 

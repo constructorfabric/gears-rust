@@ -148,7 +148,8 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
              the retention window elapses. Preconditions: the tenant has no non-deleted \
              children (`tenant_has_children`), owns nothing that blocks deletion \
              (`tenant_has_resources`; answered by the tenant's resource groups whose type \
-             blocks deletion and by every registered tenant-lifecycle hook), and is \
+             blocks deletion, by every registered tenant-lifecycle hook and by the tenant's \
+             user groups), and is \
              not the platform root \
              (`root_tenant_cannot_delete`). Returns 204 No Content on success; the \
              caller can re-read the post-delete projection (status=`deleted`, \

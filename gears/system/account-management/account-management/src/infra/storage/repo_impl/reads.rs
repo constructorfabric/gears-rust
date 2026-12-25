@@ -342,7 +342,7 @@ pub(super) async fn find_many(
     Ok(out)
 }
 
-/// Map a pagination failure of one tenant listing onto the domain
+/// Map a pagination failure of one listing onto the domain
 /// taxonomy. Filter / order / cursor rejections are the caller's fault
 /// (`Validation`, HTTP 400, detail forwarded); a database failure or a
 /// missing parser is ours (`Internal`, HTTP 500). Row-shape drift from
@@ -355,14 +355,17 @@ pub(super) async fn find_many(
 /// deliberately never string-matches driver text. So it is `Internal`
 /// with a fixed, redacted diagnostic; the driver text goes to the
 /// `am.db` log only, like every other AM DB read.
-fn map_listing_error(label: &'static str, e: PaginateOdataTryError<DomainError>) -> DomainError {
+pub(super) fn map_listing_error(
+    label: &'static str,
+    e: PaginateOdataTryError<DomainError>,
+) -> DomainError {
     match e {
         PaginateOdataTryError::OData(toolkit_odata::Error::Db(driver_text)) => {
             tracing::warn!(
                 target: "am.db",
                 listing = label,
                 error = %driver_text,
-                "tenant listing page query failed; mapped to DomainError::Internal"
+                "listing page query failed; mapped to DomainError::Internal"
             );
             DomainError::Internal {
                 diagnostic: format!("{label}: page query failed (driver text redacted)"),

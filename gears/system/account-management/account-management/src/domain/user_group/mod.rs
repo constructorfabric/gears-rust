@@ -4,9 +4,15 @@
 //!
 //! * [`model`] holds the value types and the name rules.
 //! * [`repo`] is the storage port.
+//! * [`service`] authorizes the caller, resolves the tenant and calls the
+//!   port. REST and the SDK client both go through it.
 //!
 //! [`crate::domain::user_groups`] (plural) is a different feature: the
 //! cleanup of the groups that the Resource Group gear stores.
 
 pub mod model;
 pub mod repo;
+pub mod service;
+
+#[cfg(test)]
+pub(crate) mod test_support;

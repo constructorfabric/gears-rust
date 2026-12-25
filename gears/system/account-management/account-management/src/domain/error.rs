@@ -253,6 +253,12 @@ pub enum DomainError {
     #[error("user group precondition failed: {detail}")]
     UserGroupPreconditionFailed { detail: String },
 
+    // ---- FailedPrecondition / missing condition (HTTP 428) ----
+    /// The request has no `If-Match` with exactly one usable version. Raised
+    /// at the REST boundary only: the SDK takes the version as an argument.
+    #[error("user group precondition required: {detail}")]
+    UserGroupPreconditionRequired { detail: String },
+
     // ---- Aborted / user-group state (HTTP 409) ----
     /// The stored groups of the tenant refuse the change. `reason` is
     /// `GROUP_DELETING` or `GROUP_NAME_TAKEN` from
@@ -312,8 +318,9 @@ pub enum DomainError {
     TenantHasChildren,
 
     /// The tenant still owns something that blocks its soft-delete;
-    /// `blocker` describes one such thing (there may be more), as reported
-    /// by the ownership checker.
+    /// `blocker` describes one such thing (there may be more). It comes from
+    /// the ownership checker, or from the storage layer when a user group of
+    /// the tenant remains.
     #[error("tenant still owns resources: {blocker}")]
     TenantHasResources { blocker: String },
 

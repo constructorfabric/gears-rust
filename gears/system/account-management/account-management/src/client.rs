@@ -1,7 +1,7 @@
 //! Newtype adapter that implements
 //! [`account_management_sdk::AccountManagementClient`] by delegating to
 //! the impl-side [`TenantService`], [`UserService`], [`ServiceAccountService`],
-//! and [`MetadataService`].
+//! [`UserGroupService`], and [`MetadataService`].
 //!
 //! Construction happens once in
 //! [`crate::gear::AccountManagementGear::init`] (or its bootstrap
@@ -39,6 +39,9 @@ use account_management_sdk::idp_service_account::{
 use account_management_sdk::idp_user::{IdpNewUser, IdpUser, IdpUserPatch, ListUsersQuery};
 use account_management_sdk::metadata::{MetadataEntry, UpsertMetadataRequest};
 use account_management_sdk::tenant::{CreateTenantRequest, Tenant, UpdateTenantRequest};
+use account_management_sdk::user_group::{
+    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup,
+};
 use async_trait::async_trait;
 use gts::GtsTypeId;
 use toolkit_canonical_errors::CanonicalError;
@@ -51,6 +54,7 @@ use crate::domain::service_account::service::ServiceAccountService;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::service::TenantService;
 use crate::domain::user::service::UserService;
+use crate::domain::user_group::service::UserGroupService;
 
 /// `ClientHub`-shaped adapter implementing
 /// [`AccountManagementClient`] for the production wiring.
@@ -67,11 +71,12 @@ pub struct AccountManagementClientImpl<R: TenantRepo> {
     tenant_service: Arc<TenantService<R>>,
     user_service: Arc<UserService>,
     service_account_service: Arc<ServiceAccountService>,
+    user_group_service: Arc<UserGroupService>,
     metadata_service: Arc<MetadataService>,
 }
 
 impl<R: TenantRepo> AccountManagementClientImpl<R> {
-    /// Build the adapter from the four already-constructed services.
+    /// Build the adapter from the five already-constructed services.
     /// `gear.rs` owns the wiring; this constructor just hooks them
     /// up behind the SDK trait.
     #[must_use]
@@ -79,12 +84,14 @@ impl<R: TenantRepo> AccountManagementClientImpl<R> {
         tenant_service: Arc<TenantService<R>>,
         user_service: Arc<UserService>,
         service_account_service: Arc<ServiceAccountService>,
+        user_group_service: Arc<UserGroupService>,
         metadata_service: Arc<MetadataService>,
     ) -> Self {
         Self {
             tenant_service,
             user_service,
             service_account_service,
+            user_group_service,
             metadata_service,
         }
     }
@@ -292,6 +299,60 @@ where
             .map_err(CanonicalError::from)
     }
     // @cpt-end:cpt-cf-account-management-dod-service-accounts-contract-trait-surface:p1:inst-dod-sa-am-client-forwarding
+
+    // -----------------------------------------------------------------
+    // User groups
+    // -----------------------------------------------------------------
+
+    async fn create_user_group(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        input: CreateUserGroupRequest,
+    ) -> Result<UserGroup, CanonicalError> {
+        self.user_group_service
+            .create(ctx, tenant_id, input)
+            .await
+            .map_err(CanonicalError::from)
+    }
+
+    async fn get_user_group(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<UserGroup, CanonicalError> {
+        self.user_group_service
+            .get(ctx, tenant_id, group_id)
+            .await
+            .map_err(CanonicalError::from)
+    }
+
+    async fn list_user_groups(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        query: ODataQuery,
+    ) -> Result<Page<UserGroup>, CanonicalError> {
+        self.user_group_service
+            .list(ctx, tenant_id, query)
+            .await
+            .map_err(CanonicalError::from)
+    }
+
+    async fn update_user_group(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        expected_version: i64,
+        input: UpdateUserGroupRequest,
+    ) -> Result<UserGroup, CanonicalError> {
+        self.user_group_service
+            .update(ctx, tenant_id, group_id, expected_version, input)
+            .await
+            .map_err(CanonicalError::from)
+    }
 
     // -----------------------------------------------------------------
     // Tenant metadata

@@ -143,6 +143,7 @@ mod wire_vocabulary_round_trip {
             precondition::TENANT_HAS_CHILDREN_TYPE,
             precondition::TENANT_HAS_RESOURCES_TYPE,
             precondition::PRECONDITION_FAILED_TYPE,
+            precondition::PRECONDITION_REQUIRED_TYPE,
             precondition::FEATURE_DISABLED_TYPE,
             precondition::INVALID_ACTOR_FOR_TRANSITION_TYPE,
             precondition::ALREADY_RESOLVED_TYPE,

@@ -70,6 +70,19 @@ pub const USER_RESOURCE_TYPE: &str = gts_id!("cf.core.am.user.v1~");
 /// classified, so neither can stand in for the other.
 pub const SERVICE_ACCOUNT_RESOURCE_TYPE: &str = gts_id!("cf.core.am.service_account.v1~");
 
+/// AM **user group** resource: a group of users that AM owns and stores
+/// itself. RBAC/PEP authorizes create / read / list / update / delete
+/// against it.
+///
+/// It is the `resource_type` of the errors about a stored group: not found,
+/// a missing or stale version, a taken name, and a group that is being
+/// deleted. A request that fails validation and a write that ran out of
+/// retries carry [`TENANT_RESOURCE_TYPE`], like the rest of AM.
+///
+/// Not to be confused with [`USER_GROUP_RG_TYPE_CODE`], the type of the
+/// groups that Resource Group stores.
+pub const USER_GROUP_RESOURCE_TYPE: &str = gts_id!("cf.core.am.user_group.v1~");
+
 /// Registry-owned RG type identifier for the AM user-group **container** type.
 ///
 /// Used by:
@@ -108,10 +121,8 @@ pub const USER_GROUP_RG_TYPE_CODE: &str = gts_id!("cf.core.rg.group.v2~cf.core.a
 //     resource shape. Fixed tenant commands validate through SDK DTO methods.
 //   * `conversion_request.v1~` -- registered via [`ConversionRequestV1`] below,
 //     with an id-only body.
-//
-// Not on the registration list (no vendor-derived extensions planned):
-//   * `user_group.v1~` -- no consumer (the SDK constant was removed in
-//     this PR); the JSON file may be deletable separately.
+//   * `user_group.v1~` -- registered via [`UserGroupV1`] below, with an
+//     id-only body.
 
 // ---------------------------------------------------------------------------
 // AM resource type schema mirrors
@@ -358,6 +369,22 @@ pub struct TenantV1 {
     base = true
 )]
 pub struct ServiceAccountV1 {
+    /// Required by the `gts-macros` base-struct contract; inert for authorization.
+    pub id: gts::GtsInstanceId,
+}
+
+/// GTS type-schema mirror for the AM **user group** PEP resource
+/// (`gts.cf.core.am.user_group.v1~`, enforced by `UserGroupService`'s
+/// `pep::USER_GROUP`). See [`TenantV1`] for the RBAC-authorizability
+/// rationale.
+#[gts_type_schema(
+    dir_path = "schemas",
+    type_id = gts_id!("cf.core.am.user_group.v1~"),
+    description = "Account Management user group — tenant-owned group of users, RBAC/PEP target type",
+    properties = "id",
+    base = true
+)]
+pub struct UserGroupV1 {
     /// Required by the `gts-macros` base-struct contract; inert for authorization.
     pub id: gts::GtsInstanceId,
 }
@@ -626,6 +653,12 @@ mod resource_type_tests {
             blob.contains(super::SERVICE_ACCOUNT_RESOURCE_TYPE),
             "service_account.v1~ type schema not registered in inventory"
         );
+        // The Resource Group container type ends in the same segment, so look
+        // for the whole id.
+        assert!(
+            blob.contains(&format!("gts://{}\"", super::USER_GROUP_RESOURCE_TYPE)),
+            "user_group.v1~ type schema not registered in inventory"
+        );
     }
 
     /// The generated `TYPE_ID` const is the source-of-truth tie between the
@@ -642,6 +675,7 @@ mod resource_type_tests {
             super::ServiceAccountV1::TYPE_ID,
             super::SERVICE_ACCOUNT_RESOURCE_TYPE
         );
+        assert_eq!(super::UserGroupV1::TYPE_ID, super::USER_GROUP_RESOURCE_TYPE);
     }
 }
 

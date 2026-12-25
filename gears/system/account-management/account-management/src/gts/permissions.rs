@@ -17,7 +17,7 @@
 
 use account_management_sdk::{
     CONVERSION_REQUEST_RESOURCE_TYPE, SERVICE_ACCOUNT_RESOURCE_TYPE, TENANT_METADATA_RESOURCE_TYPE,
-    TENANT_RESOURCE_TYPE, USER_RESOURCE_TYPE,
+    TENANT_RESOURCE_TYPE, USER_GROUP_RESOURCE_TYPE, USER_RESOURCE_TYPE,
 };
 use toolkit_gts::AuthzPermissionV1;
 use toolkit_gts::local::gts_instance;
@@ -27,6 +27,7 @@ use crate::domain::metadata::service::pep::actions as metadata_actions;
 use crate::domain::service_account::service::pep::actions as service_account_actions;
 use crate::domain::tenant::service::pep::actions as tenant_actions;
 use crate::domain::user::service::pep::actions as user_actions;
+use crate::domain::user_group::service::pep::actions as user_group_actions;
 
 // ---- tenant (gts.cf.core.am.tenant.v1~) -----------------------------------
 
@@ -243,15 +244,58 @@ gts_instance! {
 }
 // @cpt-end:cpt-cf-account-management-dod-service-accounts-independent-permissions:p1:inst-dod-sa-independent-permissions-catalog
 
+// ---- user_group (gts.cf.core.am.user_group.v1~) --------------------------
+
+gts_instance! {
+    AuthzPermissionV1 {
+        id: gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_group_create.v1"),
+        resource_type: USER_GROUP_RESOURCE_TYPE.to_owned(),
+        action: user_group_actions::CREATE.to_owned(),
+        display_name: "Create user group".to_owned(),
+    }
+}
+gts_instance! {
+    AuthzPermissionV1 {
+        id: gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_group_read.v1"),
+        resource_type: USER_GROUP_RESOURCE_TYPE.to_owned(),
+        action: user_group_actions::READ.to_owned(),
+        display_name: "Read user group".to_owned(),
+    }
+}
+gts_instance! {
+    AuthzPermissionV1 {
+        id: gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_group_list.v1"),
+        resource_type: USER_GROUP_RESOURCE_TYPE.to_owned(),
+        action: user_group_actions::LIST.to_owned(),
+        display_name: "List user groups".to_owned(),
+    }
+}
+gts_instance! {
+    AuthzPermissionV1 {
+        id: gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_group_update.v1"),
+        resource_type: USER_GROUP_RESOURCE_TYPE.to_owned(),
+        action: user_group_actions::UPDATE.to_owned(),
+        display_name: "Update user group".to_owned(),
+    }
+}
+gts_instance! {
+    AuthzPermissionV1 {
+        id: gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_group_delete.v1"),
+        resource_type: USER_GROUP_RESOURCE_TYPE.to_owned(),
+        action: user_group_actions::DELETE.to_owned(),
+        display_name: "Delete user group".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use toolkit_gts::{InventoryInstance, gts_id};
 
     use super::{
         CONVERSION_REQUEST_RESOURCE_TYPE, SERVICE_ACCOUNT_RESOURCE_TYPE,
-        TENANT_METADATA_RESOURCE_TYPE, TENANT_RESOURCE_TYPE, USER_RESOURCE_TYPE,
-        conversion_actions, metadata_actions, service_account_actions, tenant_actions,
-        user_actions,
+        TENANT_METADATA_RESOURCE_TYPE, TENANT_RESOURCE_TYPE, USER_GROUP_RESOURCE_TYPE,
+        USER_RESOURCE_TYPE, conversion_actions, metadata_actions, service_account_actions,
+        tenant_actions, user_actions, user_group_actions,
     };
 
     const PERMISSION_TYPE_ID: &str = gts_id!("cf.toolkit.authz.permission.v1~");
@@ -287,6 +331,11 @@ mod tests {
         gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.service_account_list.v1"),
         gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.service_account_rotate_secret.v1"),
         gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.service_account_revoke.v1"),
+        gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_group_create.v1"),
+        gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_group_read.v1"),
+        gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_group_list.v1"),
+        gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_group_update.v1"),
+        gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_group_delete.v1"),
     ];
 
     fn am_permission_instances() -> Vec<&'static InventoryInstance> {
@@ -325,12 +374,13 @@ mod tests {
     /// restated by hand — the vocabularies are the same constants the
     /// `PolicyEnforcer` call sites pass.
     fn enforced_permission_pairs() -> std::collections::BTreeSet<(&'static str, &'static str)> {
-        let vocabularies: [(&'static str, &'static [&'static str]); 5] = [
+        let vocabularies: [(&'static str, &'static [&'static str]); 6] = [
             (TENANT_RESOURCE_TYPE, tenant_actions::ALL),
             (TENANT_METADATA_RESOURCE_TYPE, metadata_actions::ALL),
             (CONVERSION_REQUEST_RESOURCE_TYPE, conversion_actions::ALL),
             (USER_RESOURCE_TYPE, user_actions::ALL),
             (SERVICE_ACCOUNT_RESOURCE_TYPE, service_account_actions::ALL),
+            (USER_GROUP_RESOURCE_TYPE, user_group_actions::ALL),
         ];
         vocabularies
             .into_iter()

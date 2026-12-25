@@ -25,6 +25,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
 use sea_orm_migration::MigratorTrait;
 use time::OffsetDateTime;
+use tokio::sync::Barrier;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_db::{ConnectOpts, connect_db};
@@ -32,6 +33,9 @@ use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use common::*;
+
+/// How often a race is repeated.
+const ROUNDS: u64 = 10;
 
 /// One root tenant and the repository under test.
 struct Fixture {
@@ -399,6 +403,22 @@ async fn a_scope_for_another_tenant_finds_nothing() {
     assert_eq!(found, None);
     assert_group_missing(&update, group.id);
     assert_eq!(f.stored(group.id).await, group);
+
+    // An id that no group has gives the same answers.
+    let unknown = Uuid::new_v4();
+    let found = f
+        .repo
+        .find(&f.scope(), f.tenant, unknown)
+        .await
+        .expect("find");
+    let update = f
+        .repo
+        .update(&f.scope(), f.tenant, unknown, group.version, &rename("X"))
+        .await
+        .expect_err("there is no such group");
+
+    assert_eq!(found, None);
+    assert_group_missing(&update, unknown);
 }
 
 // ---------------------------------------------------------------------
@@ -629,6 +649,76 @@ async fn file_backed(dir: &tempfile::TempDir) -> (Arc<UserGroupRepoImpl>, Arc<Am
         .expect("seed tenant");
     let repo = Arc::new(UserGroupRepoImpl::new(Arc::clone(&provider)));
     (repo, provider, tenant)
+}
+
+/// Run two writes at the same moment and require that one of them wins and
+/// the other one is refused because the name is taken.
+async fn one_wins_the_name<F>(writes: [F; 2])
+where
+    F: Future<Output = Result<UserGroupModel, DomainError>> + Send + 'static,
+{
+    let start = Arc::new(Barrier::new(2));
+    let tasks = writes.map(|write| {
+        let start = Arc::clone(&start);
+        tokio::spawn(async move {
+            start.wait().await;
+            write.await
+        })
+    });
+    let mut winners = 0;
+    for task in tasks {
+        match task.await.expect("join") {
+            Ok(_) => winners += 1,
+            Err(err) => assert_conflict(&err, "GROUP_NAME_TAKEN"),
+        }
+    }
+    assert_eq!(winners, 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_concurrent_creates_with_one_name_end_with_one_group() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (repo, provider, tenant) = file_backed(&dir).await;
+
+    for round in 0..ROUNDS {
+        let creates = ["Group", "GROUP"].map(|name| {
+            let repo = Arc::clone(&repo);
+            let group = new_group(tenant, &format!("{name} {round}"));
+            async move { repo.create(&AccessScope::for_tenant(tenant), &group).await }
+        });
+        one_wins_the_name(creates).await;
+    }
+    assert_eq!(count_groups(&provider, tenant).await, ROUNDS);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_concurrent_renames_to_one_name_end_with_one_rename() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (repo, _provider, tenant) = file_backed(&dir).await;
+    let scope = AccessScope::for_tenant(tenant);
+
+    for round in 0..ROUNDS {
+        let mut groups = Vec::new();
+        for name in ["first", "second"] {
+            let group = new_group(tenant, &format!("{name} {round}"));
+            groups.push(repo.create(&scope, &group).await.expect("create").id);
+        }
+        let renames = [(groups[0], "Shared"), (groups[1], "SHARED")].map(|(group_id, name)| {
+            let repo = Arc::clone(&repo);
+            let patch = rename(&format!("{name} {round}"));
+            async move {
+                repo.update(
+                    &AccessScope::for_tenant(tenant),
+                    tenant,
+                    group_id,
+                    1,
+                    &patch,
+                )
+                .await
+            }
+        });
+        one_wins_the_name(renames).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

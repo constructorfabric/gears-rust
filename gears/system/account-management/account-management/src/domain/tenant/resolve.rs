@@ -31,11 +31,47 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::tenant::TenantContext;
-use crate::domain::tenant::model::TenantStatus;
+use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::domain::tenant::repo::TenantRepo;
 
 const TENANT_TYPE_RESOLUTION_UNAVAILABLE: &str =
     "tenant type resolution is temporarily unavailable";
+
+/// Steps 1 and 2 of the ladder: read the tenant through `scope` and require
+/// it to be [`TenantStatus::Active`]. For a caller that does not go on to the
+/// provider, such as [`crate::domain::user_group::service::UserGroupService`].
+///
+/// # Errors
+///
+/// * [`DomainError::NotFound`] — `tenant_id` does not resolve within
+///   `scope`.
+/// * [`DomainError::Validation`] — the tenant exists but is not
+///   [`TenantStatus::Active`] (provisioning, suspended, deleted).
+/// * [`DomainError::ServiceUnavailable`] — DB transport failure.
+pub(crate) async fn find_active_tenant(
+    tenant_repo: &dyn TenantRepo,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+) -> Result<TenantModel, DomainError> {
+    let tenant = tenant_repo
+        .find_by_id(scope, tenant_id)
+        .await?
+        .ok_or_else(|| DomainError::NotFound {
+            detail: format!("tenant {tenant_id} not found"),
+            resource: tenant_id.to_string(),
+        })?;
+
+    if !matches!(tenant.status, TenantStatus::Active) {
+        return Err(DomainError::Validation {
+            detail: format!(
+                "tenant {} is not active (status={})",
+                tenant.id,
+                tenant.status.as_str()
+            ),
+        });
+    }
+    Ok(tenant)
+}
 
 /// Resolve `tenant_id` to an [`TenantStatus::Active`] tenant and build
 /// the [`TenantContext`] forwarded to the `IdP` plugin.
@@ -71,23 +107,7 @@ pub(crate) async fn resolve_active_tenant(
     scope: &AccessScope,
     tenant_id: Uuid,
 ) -> Result<TenantContext, DomainError> {
-    let tenant = tenant_repo
-        .find_by_id(scope, tenant_id)
-        .await?
-        .ok_or_else(|| DomainError::NotFound {
-            detail: format!("tenant {tenant_id} not found"),
-            resource: tenant_id.to_string(),
-        })?;
-
-    if !matches!(tenant.status, TenantStatus::Active) {
-        return Err(DomainError::Validation {
-            detail: format!(
-                "tenant {} is not active (status={})",
-                tenant.id,
-                tenant.status.as_str()
-            ),
-        });
-    }
+    let tenant = find_active_tenant(tenant_repo, scope, tenant_id).await?;
 
     // `resolve_type_id` returns the typed `GtsTypeId` directly so no
     // string round-trip is needed; an unknown type is as fatal as a

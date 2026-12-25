@@ -14,6 +14,7 @@ mod common;
 
 use std::sync::Arc;
 
+use account_management::Migrator;
 use account_management::domain::error::DomainError;
 use account_management::domain::tenant::TenantRepo;
 use account_management::domain::user_group::model::{
@@ -23,9 +24,11 @@ use account_management::domain::user_group::repo::UserGroupRepo;
 use account_management::infra::storage::entity::user_groups;
 use account_management::infra::storage::repo_impl::UserGroupRepoImpl;
 use sea_orm::{ActiveValue, EntityTrait};
+use sea_orm_migration::{MigratorTrait, SchemaManager};
 use time::OffsetDateTime;
 use tokio::sync::Barrier;
 use toolkit_db::secure::{SecureEntityExt, secure_insert};
+use toolkit_odata::{CursorV1, ODataQuery, parse_filter_string};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
@@ -368,4 +371,76 @@ async fn an_unknown_tenant_is_not_found_for_a_create_and_a_deletion() {
         };
         assert_eq!(resource, &unknown.to_string());
     }
+}
+
+/// The cursor compares names as the database sorts them, whatever its
+/// collation is.
+#[tokio::test]
+async fn pages_visit_each_group_once() {
+    let (_h, repo, tenant) = setup().await;
+    let scope = AccessScope::for_tenant(tenant);
+    let mut stored = Vec::new();
+    for name in ["delta", "Alpha", "\u{c4}rzte", "charlie", "Bravo"] {
+        stored.push(create(&repo, tenant, name).await.id);
+    }
+
+    let mut visited = Vec::new();
+    let mut query = ODataQuery::new().with_limit(2);
+    loop {
+        let page = repo.list(&scope, tenant, &query).await.expect("list");
+        assert!(page.items.len() <= 2);
+        visited.extend(page.items.into_iter().map(|group| group.id));
+        let Some(cursor) = page.page_info.next_cursor else {
+            break;
+        };
+        assert!(visited.len() <= stored.len(), "the walk does not end");
+        let cursor = CursorV1::decode(&cursor).expect("cursor");
+        query = ODataQuery::new().with_limit(2).with_cursor(cursor);
+    }
+
+    assert_eq!(visited.len(), stored.len());
+    assert_eq!(sorted(visited), sorted(stored));
+}
+
+/// `SQLite` ignores the case of ASCII letters in the last three.
+#[tokio::test]
+async fn every_filter_on_the_name_regards_letter_case() {
+    let (_h, repo, tenant) = setup().await;
+    let scope = AccessScope::for_tenant(tenant);
+    create(&repo, tenant, "alpha").await;
+
+    for (filter, matches) in [
+        ("name eq 'alpha'", 1),
+        ("name eq 'ALPHA'", 0),
+        ("name in ('ALPHA')", 0),
+        ("contains(name,'lph')", 1),
+        ("contains(name,'LPH')", 0),
+        ("startswith(name,'AL')", 0),
+        ("endswith(name,'PHA')", 0),
+    ] {
+        let parsed = parse_filter_string(filter).expect("filter").into_expr();
+        let query = ODataQuery::new().with_filter(parsed);
+        let page = repo.list(&scope, tenant, &query).await.expect("list");
+        assert_eq!(page.items.len(), matches, "{filter}");
+    }
+}
+
+#[tokio::test]
+async fn m0010_up_down_up_roundtrip() {
+    let (h, repo, tenant) = setup().await;
+    create(&repo, tenant, "Before").await;
+    let manager = SchemaManager::new(&h.ddl_conn);
+    let m0010 = Migrator::migrations().remove(9);
+    assert_eq!(m0010.name(), "m0010_create_user_groups");
+
+    m0010.down(&manager).await.expect("down");
+    for table in ["user_groups", "user_group_write_state"] {
+        let exists = manager.has_table(table).await.expect("probe");
+        assert!(!exists, "{table} MUST be gone after the rollback");
+    }
+
+    m0010.up(&manager).await.expect("up again");
+    let group = create(&repo, tenant, "Before").await;
+    assert_eq!(stored_groups(&h, tenant).await.len(), 1);
+    assert_eq!(group.version, 1);
 }

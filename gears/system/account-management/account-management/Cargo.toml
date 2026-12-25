@@ -45,6 +45,9 @@ http = { workspace = true }
 # contract declares opaque — it is percent-encoded as a path segment so a
 # reserved or non-ASCII byte cannot reshape the URL or void the header.
 percent-encoding = { workspace = true }
+# The name of a user group is unique in its tenant. Unicode can write one
+# letter in several ways, so a name is composed (NFC) before it is compared.
+unicode-normalization = { workspace = true }
 utoipa = { workspace = true, features = ["time"] }
 resource-group-sdk = { workspace = true }
 resource-group = { workspace = true }
