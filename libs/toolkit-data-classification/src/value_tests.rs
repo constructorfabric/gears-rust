@@ -224,6 +224,7 @@ fn the_openapi_schema_has_the_class() {
         ("Exposed_Pii_u16", "pii"),
         ("Exposed_Pii_bool", "pii"),
         ("Exposed_Pii_Address", "pii"),
+        ("Secret_Vec_u8", "secret"),
     ] {
         assert_eq!(
             components[name]["x-cf-data-classification"], class,
