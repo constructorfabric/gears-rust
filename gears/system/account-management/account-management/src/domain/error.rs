@@ -346,6 +346,11 @@ pub enum DomainError {
     #[error("precondition failed: {detail}")]
     Conflict { detail: String },
 
+    /// The deployment does not use native user groups, so it accepts no new
+    /// group and no new member (`user_groups.enabled`).
+    #[error("user groups are not enabled in this deployment")]
+    UserGroupsDisabled,
+
     /// A deployment-level feature gate rejected the request. Distinct
     /// from [`Self::UnsupportedOperation`] (which signals an `IdP`
     /// plugin capability gap) so callers can distinguish configuration
@@ -371,6 +376,12 @@ pub enum DomainError {
         #[source]
         cause: Option<BoxError>,
     },
+
+    /// The grant authority refused a new member of a user group, because the
+    /// caller may not hand out a role of the group. `reason` is the stable
+    /// token of the authority and goes to the client. `detail` is for logs only.
+    #[error("user group grant refused ({reason}): {detail}")]
+    UserGroupGrantRefused { reason: String, detail: String },
 
     // ---- ServiceUnavailable (HTTP 503) ----
     /// Covers transient infrastructure outages, generic `IdP` plugin

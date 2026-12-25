@@ -33548,7 +33548,7 @@
         }
       },
       "post": {
-        "description": "Create a user group that the tenant owns. AM issues the id. The name is composed (Unicode NFC) and trimmed, is stored in that form, and must then have 1 to 255 characters and no control character. It is unique in the tenant without regard to letter case: a taken name is 409 with `context.reason = GROUP_NAME_TAKEN`, and the answer says nothing about the other group. An `Idempotency-Key` that was used with another body is 409 with `IDEMPOTENCY_KEY_REUSED`. The tenant must be active.",
+        "description": "Create a user group that the tenant owns. AM issues the id. The name is composed (Unicode NFC) and trimmed, is stored in that form, and must then have 1 to 255 characters and no control character. It is unique in the tenant without regard to letter case: a taken name is 409 with `context.reason = GROUP_NAME_TAKEN`, and the answer says nothing about the other group. An `Idempotency-Key` that was used with another body is 409 with `IDEMPOTENCY_KEY_REUSED`. The tenant must be active. A deployment that does not use the user groups of AM answers 400 with a violation of type `USER_GROUPS_DISABLED`.",
         "operationId": "account_management.create_user_group",
         "parameters": [
           {

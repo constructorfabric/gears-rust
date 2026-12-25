@@ -28,7 +28,7 @@ use super::{UserGroupService, pep, tenant_scope};
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::domain::tenant::test_support::FakeTenantRepo;
-use crate::domain::user_group::replay::Written;
+use crate::domain::user_group::replay::{StoredAnswer, Written};
 use crate::domain::user_group::repo::ChangeRecord;
 use crate::domain::user_group::test_support::{FakeUserGroupRepo, RepoCall};
 
@@ -106,6 +106,15 @@ fn fixture() -> Fixture {
 }
 
 fn fixture_with(actions: &[&'static str], listing_max_top: u32) -> Fixture {
+    fixture_enabled(actions, listing_max_top, true)
+}
+
+/// A deployment that does not use the user groups of AM.
+fn fixture_off(actions: &[&'static str]) -> Fixture {
+    fixture_enabled(actions, 200, false)
+}
+
+fn fixture_enabled(actions: &[&'static str], listing_max_top: u32, enabled: bool) -> Fixture {
     let policy = Arc::new(Policy {
         actions: actions.to_vec(),
         constraints: Mutex::new(vec![all_of(vec![owner_in(&[TENANT, OTHER_TENANT])])]),
@@ -123,6 +132,7 @@ fn fixture_with(actions: &[&'static str], listing_max_top: u32) -> Fixture {
         Arc::clone(&groups) as _,
         enforcer,
         listing_max_top,
+        enabled,
     );
     let service = Arc::new(service);
     Fixture {
@@ -762,6 +772,88 @@ async fn a_caller_without_the_permission_leaves_a_line_too() {
 
     assert!(logs_contain("event=\"user_group_create\""));
     assert!(logs_contain("reason=\"CROSS_TENANT_DENIED\""));
+}
+
+// ---- User groups are off -------------------------------------------------
+
+impl Fixture {
+    async fn try_create(
+        &self,
+        name: &str,
+        options: UserGroupWriteOptions,
+    ) -> Result<Written<UserGroup>, DomainError> {
+        let input = CreateUserGroupRequest::new(name);
+        self.service.create(&ctx(), TENANT, input, options).await
+    }
+}
+
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn no_group_is_created_while_user_groups_are_off() {
+    let f = fixture_off(&["create"]);
+
+    for options in [no_key(), with_key("k")] {
+        let err = f.try_create("Admins", options).await.expect_err("off");
+        assert!(matches!(err, DomainError::UserGroupsDisabled), "{err:?}");
+    }
+
+    let calls = f.groups.take_calls();
+    assert!(
+        matches!(calls.as_slice(), [RepoCall::FindAnswer(request)] if request.key == "k"),
+        "only the key is looked up: {calls:?}"
+    );
+    assert!(logs_contain(
+        "outcome=\"denied\" reason=\"USER_GROUPS_DISABLED\""
+    ));
+}
+
+#[tokio::test]
+async fn a_repeated_create_keeps_its_answer_while_user_groups_are_off() {
+    let f = fixture_off(&["create"]);
+    let answer = StoredAnswer {
+        status: 201,
+        etag: Some("\"1\"".to_owned()),
+        location: None,
+        body: None,
+    };
+    *f.groups.answer.lock().unwrap() = Some(answer.clone());
+
+    let written = f.try_create("Admins", with_key("k")).await;
+
+    assert_eq!(written.expect("answered"), Written::Replayed(answer));
+}
+
+/// Whoever may not create a group does not learn that nobody can.
+#[tokio::test]
+async fn the_permission_and_the_tenant_come_before_the_switch() {
+    let err = fixture_off(&["read"])
+        .try_create("Admins", no_key())
+        .await
+        .expect_err("no permission");
+    assert!(
+        matches!(err, DomainError::CrossTenantDenied { .. }),
+        "{err:?}"
+    );
+
+    let f = fixture_off(&["create"]);
+    f.restrict(vec![all_of(vec![owner_in(&[OTHER_TENANT])])]);
+    let err = f
+        .try_create("Admins", no_key())
+        .await
+        .expect_err("a hidden tenant");
+    assert!(matches!(err, DomainError::NotFound { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn existing_groups_stay_manageable_while_user_groups_are_off() {
+    let f = fixture_off(&["read", "list", "update"]);
+    let group = f.groups.seed(TENANT, "Admins");
+
+    for action in ["read", "list", "update"] {
+        f.call(action, TENANT, group)
+            .await
+            .unwrap_or_else(|err| panic!("{action}: {err:?}"));
+    }
 }
 
 // ---- List ---------------------------------------------------------------

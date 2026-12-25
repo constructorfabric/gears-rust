@@ -3,7 +3,7 @@
 //! [`CanonicalError::PermissionDenied`].
 //!
 //! These categories each carry a `ctx.reason` discriminator, but AM
-//! emits only a fixed handful of values per category, so — unlike the
+//! itself emits only a fixed handful of values per category, so — unlike the
 //! multi-valued [`crate::field`] / [`crate::precondition`] families —
 //! they stay **plain constants** with no typed sub-enum (ADR 0005:
 //! single-value reasons stay consts). Consumers match the projection's
@@ -53,9 +53,18 @@ pub mod aborted {
 /// Wire `reason` values for [`CanonicalError::PermissionDenied`]
 /// (HTTP 403).
 ///
+/// A caller who may not hand out the roles of a user group usually gets a
+/// reason that is not listed here: the one that the grant authority gave, see
+/// [`crate::UserGroupGrantGuardError::Refused`].
+///
 /// [`CanonicalError::PermissionDenied`]: toolkit_canonical_errors::CanonicalError::PermissionDenied
 pub mod permission {
     /// PEP denied cross-tenant access (or the AM-side ancestry walk
-    /// rejected the call). The single denial reason AM emits.
+    /// rejected the call). The single denial reason of AM itself.
     pub const CROSS_TENANT_DENIED: &str = "CROSS_TENANT_DENIED";
+
+    /// The grant authority refused a new member of a user group and gave a
+    /// reason that AM does not pass on, see
+    /// [`crate::UserGroupGrantGuardError::Refused`].
+    pub const REFUSED_BY_GRANT_AUTHORITY: &str = "REFUSED_BY_GRANT_AUTHORITY";
 }

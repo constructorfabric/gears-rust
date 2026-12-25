@@ -230,6 +230,19 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
             "GROUP_NAME_TAKEN",
         ),
         (
+            DomainError::UserGroupGrantRefused {
+                reason: "ROLE_NOT_ASSIGNABLE".to_owned(),
+                detail: detail(),
+            },
+            "denied",
+            "ROLE_NOT_ASSIGNABLE",
+        ),
+        (
+            DomainError::UserGroupsDisabled,
+            "denied",
+            "USER_GROUPS_DISABLED",
+        ),
+        (
             DomainError::Aborted {
                 reason: detail(),
                 detail: detail(),

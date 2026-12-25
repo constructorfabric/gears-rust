@@ -56,6 +56,14 @@ impl TxError {
             Self::Domain(_) => None,
         }
     }
+
+    /// The typed error for a caller that does not retry.
+    pub(super) fn into_domain(self) -> DomainError {
+        match self {
+            Self::Db(db) => classify_db_err_to_domain(db),
+            Self::Domain(domain) => domain,
+        }
+    }
 }
 
 impl From<DomainError> for TxError {
@@ -107,10 +115,7 @@ pub fn map_scope_to_tx(err: ScopeError) -> TxError {
 /// classification is appropriate here because there is no retry helper
 /// to consult the raw `DbErr`.
 pub(super) fn map_scope_err(err: ScopeError) -> DomainError {
-    match map_scope_to_tx(err) {
-        TxError::Db(db) => classify_db_err_to_domain(db),
-        TxError::Domain(d) => d,
-    }
+    map_scope_to_tx(err).into_domain()
 }
 
 pub(super) fn entity_to_model(row: tenants::Model) -> Result<TenantModel, DomainError> {

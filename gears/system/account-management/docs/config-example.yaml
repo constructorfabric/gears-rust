@@ -16,7 +16,8 @@
 #   - every field is OPTIONAL — omitted fields fall back to the default shown here
 #   - any UNKNOWN field rejects gear init (loud misconfig surface)
 #
-# All durations are integer seconds (no humantime parsing on this gear).
+# All durations are integers, in seconds unless the name ends in `_ms` (no
+# humantime parsing on this gear).
 
 # =============================================================================
 # Listing — pagination clamps for collection endpoints
@@ -142,3 +143,42 @@ conversion:
   # 65_535-parameter prepared-statement ceiling.
   expire_batch_size: 256
   retention_batch_size: 256
+
+# =============================================================================
+# User groups — tenant-owned groups that AM stores itself
+# =============================================================================
+user_groups:
+  # Whether this deployment uses the groups of AM. A deployment has one source
+  # of groups: turn this on only where every gear that assigns or evaluates
+  # roles reads the groups of AM and not those of Resource Group.
+  #
+  # false → creating a group and adding a member are refused with
+  #         `USER_GROUPS_DISABLED`. Existing groups can still be read, renamed
+  #         and emptied.
+  enabled: false
+
+  # The most groups that one user can be a member of, in one tenant.
+  # Range: [1, 10_000].
+  max_groups_per_user: 200
+
+  # Roles that people get through a group. Checked at every start, also while
+  # `enabled` is false.
+  grants:
+    # disabled → roles cannot be assigned to groups. New members need no
+    #            permission of a grant authority.
+    # required → roles can be assigned to groups. AM starts only if exactly one
+    #            gear of this process publishes a `UserGroupGrantGuard` whose
+    #            policy is `roster_independent`, and asks it before each new
+    #            member.
+    #
+    # Every replica needs the same value. AM stores the accepted mode. To change
+    # it, stop all replicas and start them with the new value. They can start at
+    # the same moment. A replica that finds that another one has just stored a
+    # different mode does not start. The change from `required` to `disabled`
+    # also needs the guard: AM starts only if it reports no role assignment for
+    # any group.
+    mode: disabled
+
+    # How long one call to the guard may take, in milliseconds. A call that
+    # takes longer is no permission: the request fails with 503.
+    guard_timeout_ms: 10000

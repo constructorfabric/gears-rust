@@ -145,6 +145,7 @@ mod wire_vocabulary_round_trip {
             precondition::PRECONDITION_FAILED_TYPE,
             precondition::PRECONDITION_REQUIRED_TYPE,
             precondition::FEATURE_DISABLED_TYPE,
+            precondition::USER_GROUPS_DISABLED_TYPE,
             precondition::INVALID_ACTOR_FOR_TRANSITION_TYPE,
             precondition::ALREADY_RESOLVED_TYPE,
         ] {
@@ -178,11 +179,15 @@ mod wire_vocabulary_round_trip {
     }
 
     #[test]
-    fn permission_reason_constant_round_trips_to_context_reason() {
-        let r = reason::permission::CROSS_TENANT_DENIED;
-        let err = TenantScope::permission_denied().with_reason(r).create();
-        let json = problem(err);
-        assert_eq!(json["context"]["reason"], r);
+    fn permission_reason_constants_round_trip_to_context_reason() {
+        for r in [
+            reason::permission::CROSS_TENANT_DENIED,
+            reason::permission::REFUSED_BY_GRANT_AUTHORITY,
+        ] {
+            let err = TenantScope::permission_denied().with_reason(r).create();
+            let json = problem(err);
+            assert_eq!(json["context"]["reason"], r);
+        }
     }
 
     #[test]

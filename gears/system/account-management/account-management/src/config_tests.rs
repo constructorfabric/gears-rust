@@ -532,3 +532,50 @@ fn config_example_parses_and_validates() {
         .expect("config-example.yaml must deserialize into AccountManagementConfig");
     cfg.validate().expect("config-example.yaml must validate");
 }
+
+fn user_groups(section: &serde_json::Value) -> Result<AccountManagementConfig, String> {
+    let section = serde_json::json!({ "user_groups": section });
+    let cfg: AccountManagementConfig =
+        serde_json::from_value(section).map_err(|err| err.to_string())?;
+    cfg.validate().map(|()| cfg)
+}
+
+/// A deployment that says nothing gets no new groups and assigns no roles to
+/// them.
+#[test]
+fn user_groups_are_off_by_default() {
+    let cfg = AccountManagementConfig::default().user_groups;
+    assert!(!cfg.enabled);
+    assert_eq!(cfg.max_groups_per_user, 200);
+    assert_eq!(cfg.grants.mode, GrantMode::Disabled);
+    assert_eq!(cfg.grants.guard_timeout_ms, 10_000);
+}
+
+#[test]
+fn the_grant_mode_is_one_of_two_words() {
+    for (word, mode) in [
+        ("disabled", GrantMode::Disabled),
+        ("required", GrantMode::Required),
+    ] {
+        let cfg = user_groups(&serde_json::json!({ "grants": { "mode": word } })).expect(word);
+        assert_eq!(cfg.user_groups.grants.mode, mode);
+    }
+    for word in ["Required", "off", ""] {
+        user_groups(&serde_json::json!({ "grants": { "mode": word } })).expect_err(word);
+    }
+}
+
+#[test]
+fn user_group_limits_out_of_range_are_refused() {
+    for accepted in [1, 200, 10_000] {
+        user_groups(&serde_json::json!({ "max_groups_per_user": accepted })).expect("in range");
+    }
+    for refused in [0, 10_001] {
+        let err = user_groups(&serde_json::json!({ "max_groups_per_user": refused }))
+            .expect_err("out of range");
+        assert!(err.contains("user_groups.max_groups_per_user"), "{err}");
+    }
+    let err = user_groups(&serde_json::json!({ "grants": { "guard_timeout_ms": 0 } }))
+        .expect_err("no guard could answer");
+    assert!(err.contains("user_groups.grants.guard_timeout_ms"), "{err}");
+}

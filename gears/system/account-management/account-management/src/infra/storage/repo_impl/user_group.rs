@@ -2,8 +2,7 @@
 //! here. Two other files of the repository adapter delete rows of the same
 //! tables: `retention.rs` deletes expired answers from
 //! `user_group_operations`, and `lifecycle.rs` deletes the rows of a tenant
-//! that is hard-deleted from `user_groups`, `user_group_write_state` and
-//! `user_group_operations`.
+//! that is hard-deleted from all tables of user groups.
 //!
 //! Every write goes through [`with_tenant_write`], which makes the writers of
 //! a tenant take turns. The checks of a write therefore still hold when it
@@ -98,6 +97,18 @@ impl UserGroupRepo for UserGroupRepoImpl {
             })
         })
         .await
+    }
+
+    async fn find_answer(
+        &self,
+        tenant_id: Uuid,
+        request: &RequestIdentity,
+    ) -> Result<Option<StoredAnswer>, DomainError> {
+        let conn = self.db.conn()?;
+        read_request(&conn, tenant_id, request)
+            .await
+            .and_then(StoredRequest::into_answer)
+            .map_err(TxError::into_domain)
     }
 
     async fn find(
@@ -450,14 +461,33 @@ enum StoredRequest {
     Unfinished,
 }
 
+impl StoredRequest {
+    /// The answer to give again. `None` for a new request.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::Aborted`] when the first request is not finished. The
+    /// caller can repeat the request later.
+    fn into_answer(self) -> Result<Option<StoredAnswer>, TxError> {
+        match self {
+            Self::Absent => Ok(None),
+            Self::Answered(answer) => Ok(Some(answer)),
+            Self::Unfinished => Err(DomainError::Aborted {
+                reason: reason::aborted::SERIALIZATION_CONFLICT.to_owned(),
+                detail: "the first request with this Idempotency-Key is not finished yet"
+                    .to_owned(),
+            }
+            .into()),
+        }
+    }
+}
+
 /// The answer to give again, if the request of `record` is a repeated one.
 /// `None` lets the write go on, and [`store_answer`] finds the key free.
 ///
 /// # Errors
 ///
-/// * The errors of [`read_request`].
-/// * [`DomainError::Aborted`] when the first request is not finished. The
-///   caller can repeat the request later.
+/// The errors of [`read_request`] and of [`StoredRequest::into_answer`].
 async fn find_answer(
     tx: &DbTx<'_>,
     record: &ChangeRecord,
@@ -466,18 +496,11 @@ async fn find_answer(
         return Ok(None);
     };
     let tenant_id = record.event.tenant_id;
-    match read_request(tx, tenant_id, request).await? {
-        StoredRequest::Answered(answer) => Ok(Some(answer)),
-        StoredRequest::Unfinished => Err(DomainError::Aborted {
-            reason: reason::aborted::SERIALIZATION_CONFLICT.to_owned(),
-            detail: "the first request with this Idempotency-Key is not finished yet".to_owned(),
-        }
-        .into()),
-        StoredRequest::Absent => {
-            delete_expired_answer(tx, tenant_id, request).await?;
-            Ok(None)
-        }
+    let stored = read_request(tx, tenant_id, request).await?;
+    if stored == StoredRequest::Absent {
+        delete_expired_answer(tx, tenant_id, request).await?;
     }
+    stored.into_answer()
 }
 
 /// Look up what is stored for `request`. It only reads, so a read transaction

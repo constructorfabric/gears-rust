@@ -581,6 +581,10 @@ gears:
         # see the plugin — the operator then knows to investigate
         # rather than silently shipping a half-wired stack.
         required: true
+      # AM is the source of user groups in this configuration. Nothing assigns
+      # roles to them, so `user_groups.grants.mode` keeps its default `disabled`.
+      user_groups:
+        enabled: true
 
   # FX rate-provider subsystem (plugin-based): the core `bss-rate-provider` gear
   # discovers + composes source plugins; the ledger discovers the composite LAZILY
