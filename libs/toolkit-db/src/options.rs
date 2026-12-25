@@ -18,9 +18,13 @@ pub(crate) enum DbConnectOptions {
         sqlx::sqlite::SqliteConnectOptions,
         crate::sqlite::pragmas::TransactionMode,
     ),
-    /// Connect options for a PostgreSQL database.
+    /// Connect options for a PostgreSQL database, and the server runtime parameters of its
+    /// sessions.
     #[cfg(feature = "pg")]
-    Postgres(sqlx::postgres::PgConnectOptions),
+    Postgres(
+        sqlx::postgres::PgConnectOptions,
+        crate::pg_session::PgSessionSettings,
+    ),
     /// Connect options for a MySQL or MariaDB database.
     #[cfg(feature = "mysql")]
     MySql(sqlx::mysql::MySqlConnectOptions),
@@ -39,7 +43,7 @@ impl std::fmt::Display for DbConnectOptions {
                 }
             }
             #[cfg(feature = "pg")]
-            DbConnectOptions::Postgres(opts) => {
+            DbConnectOptions::Postgres(opts, _) => {
                 write!(
                     f,
                     "postgresql://<redacted>@{}:{}/{}",
@@ -126,10 +130,12 @@ impl DbConnectOptions {
                 Ok(handle)
             }
             #[cfg(feature = "pg")]
-            DbConnectOptions::Postgres(opts) => {
+            DbConnectOptions::Postgres(opts, settings) => {
                 let pool_opts = pool.apply_pg(sqlx::postgres::PgPoolOptions::new());
 
-                let sqlx_pool = pool_opts.connect_with(opts.clone()).await?;
+                let sqlx_pool = settings
+                    .connect_pool(pool_opts, opts.clone(), || {})
+                    .await?;
 
                 let host = opts.get_host();
                 let port = opts.get_port();
@@ -140,6 +146,7 @@ impl DbConnectOptions {
                 let database_scope = crate::advisory_locks::database_scope_from_identity(&identity);
                 let locks = crate::advisory_locks::LockManager::postgres_lazy(
                     opts.clone(),
+                    settings.clone(),
                     database_scope,
                     lock_keepalive,
                 )?;
@@ -483,13 +490,19 @@ fn build_sqlite_options(_: &DbConnConfig) -> Result<DbConnectOptions> {
     Err(DbError::FeatureDisabled("SQLite feature not enabled"))
 }
 
-/// Apply PostgreSQL-specific parameters, distinguishing connection-level params from runtime options.
+/// Apply the connection-level parameters to `opts` and return the rest: the server runtime
+/// parameters each session sets for itself.
 #[cfg(feature = "pg")]
 fn apply_pg_params<S: std::hash::BuildHasher>(
     mut opts: sqlx::postgres::PgConnectOptions,
     params: &std::collections::HashMap<String, String, S>,
-) -> Result<sqlx::postgres::PgConnectOptions> {
+) -> Result<(
+    sqlx::postgres::PgConnectOptions,
+    crate::pg_session::PgSessionSettings,
+)> {
     use sqlx::postgres::PgSslMode;
+
+    let mut settings = Vec::new();
 
     for (key, value) in params {
         let key_lower = key.to_lowercase();
@@ -535,16 +548,28 @@ fn apply_pg_params<S: std::hash::BuildHasher>(
                         "Invalid extra_float_digits '{value}': expected integer between -15 and 3"
                     )));
                 }
-                opts = opts.extra_float_digits(val);
+                // `sqlx` sends this one at login too, where a pooler refuses or drops it.
+                opts = opts.extra_float_digits(None);
+                settings.push((key_lower, val.to_string()));
             }
-            // Server runtime parameters go to options()
-            _ => {
-                opts = opts.options([(key.as_str(), value.as_str())]);
+            // `sqlx` sends its own values at login and reads the server's answers by them.
+            "client_encoding" | "datestyle" | "timezone" => {
+                tracing::warn!(
+                    param = %key,
+                    "ignoring a session parameter that the PostgreSQL driver sets itself"
+                );
             }
+            // The server accepts these after the login too, but loads the libraries only at it.
+            "session_preload_libraries" | "local_preload_libraries" => {
+                return Err(DbError::InvalidParameter(format!(
+                    "'{key}' takes effect only at connection start: set it in the DSN's 'options'"
+                )));
+            }
+            _ => settings.push((key.clone(), value.clone())),
         }
     }
 
-    Ok(opts)
+    Ok((opts, settings.into_iter().collect()))
 }
 
 /// Apply `MySQL`-specific parameters. `MySQL` has no runtime options like `PostgreSQL`,
@@ -695,11 +720,12 @@ fn build_server_options(cfg: &DbConnConfig, engine: DbEngineCfg) -> Result<DbCon
                 }
 
                 // Apply additional parameters
+                let mut settings = crate::pg_session::PgSessionSettings::default();
                 if let Some(params) = &cfg.params {
-                    opts = apply_pg_params(opts, params)?;
+                    (opts, settings) = apply_pg_params(opts, params)?;
                 }
 
-                Ok(DbConnectOptions::Postgres(opts))
+                Ok(DbConnectOptions::Postgres(opts, settings))
             }
             #[cfg(not(feature = "pg"))]
             {
@@ -1067,6 +1093,41 @@ pub(crate) fn unknown_dsn(dsn: &str) -> DbError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pooler such as `PgBouncer` refuses a connection whose startup options it does not know,
+    /// so only those the DSN itself asks for may be sent.
+    #[cfg(feature = "pg")]
+    #[test]
+    fn a_runtime_parameter_is_not_sent_as_a_postgres_startup_option() {
+        let params = std::collections::HashMap::from([
+            ("lock_timeout".to_owned(), "7s".to_owned()),
+            ("extra_float_digits".to_owned(), "0".to_owned()),
+        ]);
+        let startup_options = |dsn: &str| {
+            let (opts, _) = apply_pg_params(dsn.parse().unwrap(), &params).unwrap();
+            assert!(format!("{opts:?}").contains("extra_float_digits: None"));
+            opts.get_options().map(str::to_owned)
+        };
+
+        assert_eq!(startup_options("postgres://u@db/app"), None);
+        assert_eq!(
+            startup_options("postgres://u@db/app?options=-c%20geqo%3Doff").as_deref(),
+            Some("-c geqo=off")
+        );
+    }
+
+    #[cfg(feature = "pg")]
+    #[test]
+    fn a_preload_library_is_refused_as_a_session_parameter() {
+        for name in ["session_preload_libraries", "local_preload_libraries"] {
+            let params =
+                std::collections::HashMap::from([(name.to_owned(), "auto_explain".to_owned())]);
+            let error = apply_pg_params("postgres://u@db/app".parse().unwrap(), &params)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(name), "{error}");
+        }
+    }
 
     /// `transaction_mode` is a toolkit-db parameter: validated with the pragmas, never handed to
     /// the driver, and parsed (any case) into the mode the database's writers begin with.
