@@ -7,6 +7,7 @@
 //! * [`audit`] holds the event that records a change or a refusal.
 //! * [`grants`] holds the mode of roles through groups and the question to the
 //!   grant authority.
+//! * [`listing`] holds what the lists of groups and of members have in common.
 //! * [`repo`] is the storage port.
 //! * [`service`] authorizes the caller, resolves the tenant and calls the
 //!   port. REST and the SDK client both go through it.
@@ -17,6 +18,7 @@
 
 pub mod audit;
 pub mod grants;
+pub(crate) mod listing;
 pub mod membership;
 pub mod model;
 pub mod replay;

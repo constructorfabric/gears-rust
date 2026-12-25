@@ -48,6 +48,7 @@ pub mod event_lines;
 pub mod grant_authority;
 #[macro_use]
 pub mod membership;
+pub mod rest;
 
 use std::sync::Arc;
 use toolkit_gts::gts_id;
@@ -834,6 +835,7 @@ use account_management::domain::tenant::resource_checker::InertResourceOwnership
 use account_management::domain::tenant::service::TenantService;
 use account_management::domain::tenant_type::inert_tenant_type_checker;
 use account_management::domain::user::service::UserService;
+use account_management::domain::user_group::membership::service::UserGroupMembershipService;
 use account_management::domain::user_group::service::UserGroupService;
 use account_management::infra::storage::repo_impl::{ConversionRepoImpl, MetadataRepoImpl};
 use account_management_sdk::{
@@ -1455,6 +1457,7 @@ pub struct TestServices {
     pub user_service: Arc<UserService>,
     pub service_account_service: Arc<ServiceAccountService>,
     pub user_group_service: Arc<UserGroupService>,
+    pub user_group_membership_service: Arc<UserGroupMembershipService>,
     pub conversion_service: Arc<ConversionService>,
 }
 
@@ -1613,6 +1616,7 @@ pub fn build_services_with_enforcers(
         user_service,
         service_account_service,
         user_group_service: groups::service(harness, mock_enforcer()),
+        user_group_membership_service: membership::service_without_grants(harness, idp),
         conversion_service,
     }
 }
@@ -1642,15 +1646,21 @@ pub fn build_services_with_groups_off(harness: &Harness) -> TestServices {
 /// `build_test_router_with(harness, fake_idp(), empty_metadata_registry())`.
 #[must_use]
 pub fn build_test_router(services: &TestServices) -> Router {
-    let openapi = NoopOpenApiRegistry;
+    router_with(services, &NoopOpenApiRegistry)
+}
+
+/// The router, with its operations registered in `openapi`.
+#[must_use]
+pub fn router_with(services: &TestServices, openapi: &dyn OpenApiRegistry) -> Router {
     register_routes(
         Router::new(),
-        &openapi,
+        openapi,
         Arc::clone(&services.tenant_service),
         Arc::clone(&services.metadata_service),
         Arc::clone(&services.user_service),
         Arc::clone(&services.service_account_service),
         Arc::clone(&services.user_group_service),
+        Arc::clone(&services.user_group_membership_service),
         Arc::clone(&services.conversion_service),
     )
 }
@@ -1740,6 +1750,67 @@ pub mod groups {
         pub fn enforcer(constraints: Vec<Constraint>) -> PolicyEnforcer {
             let policy: Arc<dyn AuthZResolverApi> = Arc::new(Self(constraints));
             PolicyEnforcer::new(policy)
+        }
+    }
+
+    /// Grants single actions on single resource types, each with its own
+    /// constraints, and nothing else.
+    #[derive(Default)]
+    pub struct Rights(Vec<(&'static str, &'static str, Vec<Constraint>)>);
+
+    impl Rights {
+        #[must_use]
+        pub fn with(
+            mut self,
+            resource_type: &'static str,
+            action: &'static str,
+            constraints: Vec<Constraint>,
+        ) -> Self {
+            self.0.push((resource_type, action, constraints));
+            self
+        }
+
+        #[must_use]
+        pub fn enforcer(self) -> PolicyEnforcer {
+            let policy: Arc<dyn AuthZResolverApi> = Arc::new(self);
+            PolicyEnforcer::new(policy)
+        }
+    }
+
+    #[async_trait]
+    impl AuthZResolverApi for Rights {
+        async fn evaluate(
+            &self,
+            _ctx: PlatformSecurityContext,
+            request: EvaluationRequest,
+        ) -> Result<EvaluationResponse, CanonicalError> {
+            let right = self.0.iter().find(|(resource_type, action, _)| {
+                request.resource.resource_type == *resource_type && request.action.name == *action
+            });
+            Ok(EvaluationResponse {
+                decision: right.is_some(),
+                context: EvaluationResponseContext {
+                    constraints: right.map(|right| right.2.clone()).unwrap_or_default(),
+                    deny_reason: None,
+                },
+            })
+        }
+
+        async fn evaluate_batch(
+            &self,
+            ctx: PlatformSecurityContext,
+            req: authz_resolver_sdk::EvaluationBatchRequest,
+        ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+            authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+        }
+    }
+
+    /// The tenant itself, for resource types whose id is that of the tenant.
+    #[must_use]
+    pub fn this_tenant(tenant: Uuid) -> Constraint {
+        let id = EqPredicate::new(pep_properties::RESOURCE_ID, tenant);
+        Constraint {
+            predicates: vec![Predicate::Eq(id)],
         }
     }
 

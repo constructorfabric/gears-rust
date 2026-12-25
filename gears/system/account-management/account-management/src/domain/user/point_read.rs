@@ -69,6 +69,8 @@ impl UserPointRead {
     /// "not found" of the provider is `None`. Every other failure is an error,
     /// because absence must never be guessed.
     ///
+    /// A failure leaves a line in the log.
+    ///
     /// # Errors
     ///
     /// * [`DomainError::IdpUnavailable`] when the provider does not answer.
@@ -82,28 +84,46 @@ impl UserPointRead {
         user_id: Uuid,
     ) -> Result<Option<IdpUser>, DomainError> {
         let tenant_id = tenant.tenant_id;
-        let req = IdpGetUserRequest::new(IdpTenantContext::from(tenant), user_id);
-        match self.idp.get_user(ctx, &req).await {
-            Ok(user) if user.id == user_id => Ok(Some(user)),
-            Ok(user) => {
+        match self.read(ctx, tenant, user_id).await {
+            Ok(user) => Ok(user),
+            Err(PointReadFailure::AnotherRecord(returned)) => {
                 tracing::warn!(
                     target: "am.user.audit",
                     tenant_id = %tenant_id,
                     requested_user_id = %user_id,
-                    returned_user_id = %user.id,
+                    returned_user_id = %returned,
                     "get_user: provider returned a record with another id (plugin contract violation)"
                 );
                 Err(DomainError::Internal {
                     diagnostic: format!(
-                        "get_user: provider returned user {} for requested user {user_id} \
-                         (plugin contract violation)",
-                        user.id
+                        "get_user: provider returned user {returned} for requested user \
+                         {user_id} (plugin contract violation)"
                     ),
                     cause: None,
                 })
             }
+            Err(PointReadFailure::Provider(failure)) => Err(failure.into_domain_error(tenant_id)),
+        }
+    }
+
+    /// As [`Self::find`], without a line in the log. For a caller that reads
+    /// many users and reports the failures together.
+    ///
+    /// # Errors
+    ///
+    /// [`PointReadFailure`] says what went wrong.
+    pub(crate) async fn read(
+        &self,
+        ctx: &SecurityContext,
+        tenant: &TenantContext,
+        user_id: Uuid,
+    ) -> Result<Option<IdpUser>, PointReadFailure> {
+        let req = IdpGetUserRequest::new(IdpTenantContext::from(tenant), user_id);
+        match self.idp.get_user(ctx, &req).await {
+            Ok(user) if user.id == user_id => Ok(Some(user)),
+            Ok(user) => Err(PointReadFailure::AnotherRecord(user.id)),
             Err(IdpUserOperationFailure::NotFound { .. }) => Ok(None),
-            Err(failure) => Err(failure.into_domain_error(tenant_id)),
+            Err(failure) => Err(PointReadFailure::Provider(failure)),
         }
     }
 
@@ -126,5 +146,38 @@ impl UserPointRead {
                 detail: format!("user {user_id} not found in tenant {}", tenant.tenant_id),
                 resource: user_id.to_string(),
             })
+    }
+}
+
+/// Why a point read gave neither a user nor the answer that there is none.
+#[domain_model]
+pub(crate) enum PointReadFailure {
+    /// The text of the provider is in it. It must not reach a log line or an
+    /// answer.
+    Provider(IdpUserOperationFailure),
+    /// The provider returned the record with this id and not the one that was
+    /// asked for.
+    AnotherRecord(Uuid),
+}
+
+impl PointReadFailure {
+    /// A stable token for the log.
+    pub(crate) const fn kind(&self) -> &'static str {
+        match self {
+            Self::Provider(failure) => failure.as_metric_label(),
+            Self::AnotherRecord(_) => "another_record",
+        }
+    }
+
+    /// Whether the read of another user would fail in the same way at the
+    /// moment.
+    pub(crate) const fn concerns_every_user(&self) -> bool {
+        matches!(
+            self,
+            Self::Provider(
+                IdpUserOperationFailure::Unavailable { .. }
+                    | IdpUserOperationFailure::UnsupportedOperation { .. }
+            )
+        )
     }
 }

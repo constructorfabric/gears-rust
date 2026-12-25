@@ -94,7 +94,7 @@ pub async fn get_user_group(
 /// # Errors
 ///
 /// Canonical `Problem`: `invalid_argument` (400 -- inactive tenant, limit
-/// outside 1 to 100, bad `$filter` or `$orderby`, a cursor of another list),
+/// outside 1 to 100, bad `$filter` or `$orderby`, `$select`, a cursor of another list),
 /// `permission_denied` (403), `not_found` (404 -- the tenant),
 /// `service_unavailable` (503).
 #[tracing::instrument(
@@ -160,7 +160,7 @@ pub async fn update_user_group(
 /// Several `Idempotency-Key` lines are joined as HTTP defines it, and a byte
 /// that is not text becomes U+FFFD. Both results have a character that no key
 /// may have, so the service refuses them like any other bad key.
-fn write_options(headers: &HeaderMap) -> UserGroupWriteOptions {
+pub(super) fn write_options(headers: &HeaderMap) -> UserGroupWriteOptions {
     let lines: Vec<_> = headers
         .get_all(IDEMPOTENCY_KEY)
         .iter()
@@ -174,7 +174,7 @@ fn write_options(headers: &HeaderMap) -> UserGroupWriteOptions {
 }
 
 /// The answer that the first of the repeated requests got.
-fn replayed(answer: StoredAnswer) -> ApiResult<Response> {
+pub(super) fn replayed(answer: StoredAnswer) -> ApiResult<Response> {
     let mut response = answer
         .body
         .map_or_else(|| ().into_response(), |body| Json(body).into_response());

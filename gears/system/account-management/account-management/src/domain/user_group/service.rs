@@ -33,8 +33,8 @@ use authz_resolver_sdk::pep::ResourceType;
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page, short_filter_hash};
 use toolkit_security::{
-    AccessScope, InTenantSubtreeScopeFilter, ScopeConstraint, ScopeFilter, ScopeValue,
-    SecurityContext, pep_properties,
+    AccessScope, InTenantSubtreeScopeFilter, ScopeConstraint, ScopeFilter, SecurityContext,
+    pep_properties,
 };
 use uuid::Uuid;
 
@@ -42,17 +42,14 @@ use crate::domain::error::DomainError;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::resolve::find_active_tenant;
 use crate::domain::user_group::audit::{self, GroupAuditEvent};
-use crate::domain::user_group::model::{NewUserGroup, UserGroupPatch, normalize_group_name};
+use crate::domain::user_group::listing::{PageLimit, bind_cursor, refuse_select};
+use crate::domain::user_group::model::{
+    NewUserGroup, UserGroupModel, UserGroupPatch, normalize_group_name,
+};
 use crate::domain::user_group::replay::{
     RequestIdentity, StoredAnswer, Written, collection_path, group_path,
 };
 use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
-
-/// The largest page a caller may ask for.
-const MAX_PAGE_SIZE: u64 = 100;
-
-/// The page size when the caller does not ask for one.
-const DEFAULT_PAGE_SIZE: u64 = 50;
 
 /// The stored answers that one statement of the sweep deletes at most.
 const SWEEP_BATCH: u64 = 256;
@@ -97,8 +94,7 @@ pub struct UserGroupService {
     tenants: Arc<dyn TenantRepo>,
     groups: Arc<dyn UserGroupRepo>,
     enforcer: PolicyEnforcer,
-    /// At most [`MAX_PAGE_SIZE`]. A deployment can lower it.
-    max_page_size: u64,
+    page_limit: PageLimit,
     /// Whether the deployment uses the user groups of AM. While it does not,
     /// no group is created, and everything else works.
     enabled: bool,
@@ -120,7 +116,7 @@ impl UserGroupService {
             tenants,
             groups,
             enforcer,
-            max_page_size: u64::from(listing_max_top).min(MAX_PAGE_SIZE),
+            page_limit: PageLimit::new(listing_max_top),
             enabled,
         }
     }
@@ -204,14 +200,9 @@ impl UserGroupService {
         let scope = self
             .enter(ctx, pep::actions::READ, tenant_id, Some(group_id))
             .await?;
-        self.groups
-            .find(&scope, tenant_id, group_id)
-            .await?
+        find_group(&*self.groups, &scope, tenant_id, group_id)
+            .await
             .map(Into::into)
-            .ok_or_else(|| DomainError::UserGroupNotFound {
-                detail: format!("user group {group_id} not found"),
-                resource: group_id.to_string(),
-            })
     }
 
     /// Read one page of the groups the caller may see.
@@ -219,8 +210,8 @@ impl UserGroupService {
     /// # Errors
     ///
     /// * The errors of [`Self::enter`].
-    /// * [`DomainError::Validation`] when the limit is not 1 to 100 or the
-    ///   cursor was issued for another list.
+    /// * [`DomainError::Validation`] when the limit is not 1 to 100, `query`
+    ///   selects fields, or the cursor was issued for another list.
     /// * The errors of [`UserGroupRepo::list`].
     pub async fn list(
         &self,
@@ -229,9 +220,11 @@ impl UserGroupService {
         mut query: ODataQuery,
     ) -> Result<Page<UserGroup>, DomainError> {
         let scope = self.enter(ctx, pep::actions::LIST, tenant_id, None).await?;
-        query.limit = Some(self.page_size(query.limit)?);
-        let fingerprint = list_fingerprint(ctx, &scope, tenant_id, &query);
-        let query = bind_cursor(query, fingerprint)?;
+        let list = "list_user_groups";
+        refuse_select(&query, list)?;
+        query.limit = Some(self.page_limit.size(query.limit)?);
+        let filter = short_filter_hash(query.filter()).unwrap_or_default();
+        let query = bind_cursor(query, list, ctx, &scope, tenant_id, &filter)?;
         let page = self.groups.list(&scope, tenant_id, &query).await?;
         Ok(page.map_items(Into::into))
     }
@@ -376,16 +369,6 @@ impl UserGroupService {
         )
         .await
     }
-
-    fn page_size(&self, requested: Option<u64>) -> Result<u64, DomainError> {
-        let limit = requested.unwrap_or(DEFAULT_PAGE_SIZE);
-        if !(1..=MAX_PAGE_SIZE).contains(&limit) {
-            return Err(DomainError::Validation {
-                detail: format!("limit must be 1 to {MAX_PAGE_SIZE}, got {limit}"),
-            });
-        }
-        Ok(limit.min(self.max_page_size))
-    }
 }
 
 /// The answer to a request that the switch `user_groups.enabled` stops: the
@@ -408,6 +391,29 @@ pub(crate) async fn answer_while_disabled(
         .find_answer(tenant_id, request)
         .await?
         .ok_or(DomainError::UserGroupsDisabled)
+}
+
+/// A group in any state that `scope` lets the caller see. `scope` is a scope
+/// for groups or for their members.
+///
+/// # Errors
+///
+/// * [`DomainError::UserGroupNotFound`] when the group is absent or outside
+///   `scope`.
+/// * The errors of [`UserGroupRepo::find`].
+pub(crate) async fn find_group(
+    groups: &dyn UserGroupRepo,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+    group_id: Uuid,
+) -> Result<UserGroupModel, DomainError> {
+    groups
+        .find(scope, tenant_id, group_id)
+        .await?
+        .ok_or_else(|| DomainError::UserGroupNotFound {
+            detail: format!("user group {group_id} not found"),
+            resource: group_id.to_string(),
+        })
 }
 
 /// Require the tenant to exist in the caller's scope and to be active. `scope`
@@ -493,68 +499,6 @@ fn on_tenant_id(filter: &ScopeFilter) -> Option<ScopeFilter> {
         )),
         _ => None,
     }
-}
-
-/// Accept only a cursor with this fingerprint, and give it to the cursors of
-/// the next page.
-///
-/// A cursor without a fingerprint is refused too. The pagination helper would
-/// accept it, but no cursor of this list is issued without one.
-fn bind_cursor(mut query: ODataQuery, fingerprint: String) -> Result<ODataQuery, DomainError> {
-    if let Some(cursor) = &query.cursor
-        && cursor.f.as_ref() != Some(&fingerprint)
-    {
-        return Err(DomainError::Validation {
-            detail: "list_user_groups query rejected: FILTER_MISMATCH (the cursor was issued \
-                     for another filter, tenant or caller)"
-                .to_owned(),
-        });
-    }
-    query.filter_hash = Some(fingerprint);
-    Ok(query)
-}
-
-/// What a cursor depends on: the caller, what the caller may see, the tenant
-/// and the filter. It is a hash, because the client can read its cursor and
-/// must not learn the scope from it.
-fn list_fingerprint(
-    ctx: &SecurityContext,
-    scope: &AccessScope,
-    tenant_id: Uuid,
-    query: &ODataQuery,
-) -> String {
-    let source = format!(
-        "{}|{tenant_id}|{}|{}",
-        ctx.subject_id(),
-        short_filter_hash(query.filter()).unwrap_or_default(),
-        visibility(scope)
-    );
-    Uuid::new_v5(&Uuid::NAMESPACE_OID, source.as_bytes())
-        .simple()
-        .to_string()
-}
-
-/// The scope as text. The same constraints give the same text, whatever the
-/// order in which the policy returned them.
-fn visibility(scope: &AccessScope) -> String {
-    let filter_text = |filter: &ScopeFilter| match filter {
-        ScopeFilter::In(set) => {
-            let values = sorted(set.values().iter().map(ScopeValue::to_string));
-            format!("{} in {values:?}", set.property())
-        }
-        other => format!("{other:?}"),
-    };
-    let constraints = scope
-        .constraints()
-        .iter()
-        .map(|constraint| format!("{:?}", sorted(constraint.filters().iter().map(filter_text))));
-    format!("{} {:?}", scope.is_unconstrained(), sorted(constraints))
-}
-
-fn sorted(texts: impl Iterator<Item = String>) -> Vec<String> {
-    let mut texts: Vec<_> = texts.collect();
-    texts.sort_unstable();
-    texts
 }
 
 #[cfg(test)]

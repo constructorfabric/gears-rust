@@ -122,9 +122,10 @@ The switch comes after authorization and the tenant check, so a caller without t
 2. [x] - `p1` - Authorize `list` for the collection or `read` for one group and compile the caller's scope - `inst-read-authorize`
 3. [x] - `p1` - Resolve the tenant under that scope and require it to be active - `inst-read-tenant`
 4. [x] - `p1` - Check the cursor against the normalized filter, the tenant and the caller's scope - `inst-read-cursor`
-5. [x] - `p1` - DB: SELECT user_groups (tenant, filter, caller scope) ordered by name and then id - `inst-read-select`
-6. [x] - `p1` - **IF** one group was asked for and no row is visible **RETURN** 404 - `inst-read-missing`
-7. [x] - `p1` - **RETURN** the group with its ETag, or the page with the next cursor - `inst-read-return`
+5. [x] - `p1` - Bring a text that the filter compares with the name into Unicode NFC, for every operator, because the stored names have that form - `inst-read-compose`
+6. [x] - `p1` - DB: SELECT user_groups (tenant, filter, caller scope) ordered by name and then id - `inst-read-select`
+7. [x] - `p1` - **IF** one group was asked for and no row is visible **RETURN** 404 - `inst-read-missing`
+8. [x] - `p1` - **RETURN** the group with its ETag, or the page with the next cursor - `inst-read-return`
 
 ### Rename a Group
 

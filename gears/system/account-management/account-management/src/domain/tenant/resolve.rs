@@ -17,7 +17,8 @@
 //!    caller (types-registry SPEC §8.4); a Types Registry outage is a
 //!    [`DomainError::ServiceUnavailable`], not an `Option` leaking
 //!    through the plugin contract.
-//! 4. Replay the plugin's own opaque per-tenant `metadata`.
+//! 4. Replay the plugin's own opaque per-tenant `metadata`. It is read for
+//!    the tenant that step 1 has found, not through the scope again.
 //!
 //! It lives here as one free function rather than as a private method
 //! per service because the ladder is security-critical and reviewers
@@ -146,7 +147,13 @@ pub(crate) async fn resolve_active_tenant(
     // AM does not interpret the plugin-private blob; the value flows
     // verbatim into `TenantContext::metadata` so the plugin sees its own
     // state.
-    let metadata = tenant_repo.find_idp_metadata(scope, tenant.id).await?;
+    //
+    // `scope` has let the caller see this tenant, and the blob belongs to
+    // it. A scope for the `tenants` table filters on the id of the resource,
+    // which the table of the blobs does not have, so the row would be hidden
+    // and the plugin told that the tenant has no state.
+    let own = AccessScope::for_tenant(tenant.id);
+    let metadata = tenant_repo.find_idp_metadata(&own, tenant.id).await?;
     Ok(TenantContext::new(
         tenant.id,
         tenant.name,

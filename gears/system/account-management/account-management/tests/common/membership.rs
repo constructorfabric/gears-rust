@@ -6,17 +6,19 @@
 //! end while the addition waits for the answer. So no scenario depends on the
 //! speed of the machine.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use account_management::config::ListingConfig;
 use account_management::domain::error::DomainError;
 use account_management::domain::user::pending_deprovision::PendingDeprovisionRepo;
 use account_management::domain::user::point_read::UserPointRead;
 use account_management::domain::user_group::grants::GrantMode::{self, Disabled, Required};
-use account_management::domain::user_group::grants::GrantModeRepo;
-use account_management::domain::user_group::membership::model::AdmissionLimits;
+use account_management::domain::user_group::grants::StoredGrantMode;
+use account_management::domain::user_group::membership::model::{AdmissionLimits, LinkFilter};
+use account_management::domain::user_group::membership::repo::UserGroupMembershipRepo;
 use account_management::domain::user_group::membership::service::UserGroupMembershipService;
 use account_management::domain::user_group::model::{NewUserGroup, UserGroupPatch, UserGroupState};
 use account_management::domain::user_group::replay::Written;
@@ -24,29 +26,33 @@ use account_management::infra::storage::entity::{
     user_group_grant_mode, user_group_memberships, user_groups,
 };
 use account_management::infra::storage::repo_impl::{
-    GrantModeRepoImpl, PendingDeprovisionRepoImpl, UserGroupMembershipRepoImpl, UserGroupRepoImpl,
+    PendingDeprovisionRepoImpl, UserGroupMembershipRepoImpl, UserGroupRepoImpl,
 };
 use account_management::infra::user_group::guard::PublishedGrantGuard;
 use account_management_sdk::{
-    IdpGetUserRequest, IdpPluginClient, IdpUser, IdpUserOperationFailure,
+    IdpGetUserRequest, IdpPluginClient, IdpUser, IdpUserOperationFailure, MembershipSelector,
 };
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
 use sea_orm::sea_query::{Expr, ExprTrait};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use tokio::sync::Barrier;
-use toolkit::ClientHub;
+use tokio_util::sync::CancellationToken;
 use toolkit_db::secure::{SecureDeleteExt, SecureEntityExt, SecureUpdateExt};
-use toolkit_security::{AccessScope, SecurityContext};
+use toolkit_odata::{CursorV1, ODataQuery};
+use toolkit_security::{
+    AccessScope, ScopeConstraint, ScopeFilter, SecurityContext, pep_properties,
+};
 use uuid::Uuid;
 
 use super::grant_authority::{
     AssignError, Behavior, Decision, Meanwhile, ROLE_NOT_ASSIGNABLE, TestGrantAuthority,
+    start_beside, start_unless, store_mode, stored_mode,
 };
 use super::groups::{Granted, UnkeyedGroups, committed_events, one_group};
 use super::{
-    Harness, allow_all, ctx_for_with_subject, mock_enforcer, seed_active_child, seed_root, sorted,
-    types_registry_for_users,
+    Harness, TestServices, allow_all, build_services, ctx_for_with_subject, mock_enforcer,
+    seed_active_child, seed_root, sorted, types_registry_for_users,
 };
 
 /// Adds and removes the members, and may assign no role.
@@ -63,8 +69,10 @@ const ROUNDS: usize = 20;
 /// Knows users by tenant and has no listing.
 #[derive(Default)]
 pub struct TestIdp {
-    users: Mutex<HashSet<(Uuid, Uuid)>>,
+    users: Mutex<HashMap<(Uuid, Uuid), IdpUser>>,
     down: AtomicBool,
+    /// The users whose record cannot be read, with the text of the failure.
+    broken: Mutex<HashMap<Uuid, String>>,
     reads: AtomicUsize,
     meanwhile: Mutex<VecDeque<Meanwhile>>,
 }
@@ -72,9 +80,26 @@ pub struct TestIdp {
 impl TestIdp {
     /// Create a user of the tenant.
     pub fn user(&self, tenant_id: Uuid) -> Uuid {
-        let user_id = Uuid::new_v4();
-        self.users.lock().unwrap().insert((tenant_id, user_id));
+        let user = IdpUser::new(Uuid::new_v4(), "user");
+        let user_id = user.id;
+        self.insert(tenant_id, user);
         user_id
+    }
+
+    pub fn insert(&self, tenant_id: Uuid, user: IdpUser) {
+        let key = (tenant_id, user.id);
+        self.users.lock().unwrap().insert(key, user);
+    }
+
+    /// Forget the user, as after a deletion that AM does not know of.
+    pub fn delete(&self, tenant_id: Uuid, user_id: Uuid) {
+        self.users.lock().unwrap().remove(&(tenant_id, user_id));
+    }
+
+    /// Fail every read of the user with this text.
+    pub fn break_record(&self, user_id: Uuid, detail: &str) {
+        let mut broken = self.broken.lock().unwrap();
+        broken.insert(user_id, detail.to_owned());
     }
 
     pub fn set_down(&self, down: bool) {
@@ -109,14 +134,16 @@ impl IdpPluginClient for TestIdp {
                 detail: "down".to_owned(),
             });
         }
-        let key = (req.tenant_context.tenant_id, req.user_id);
-        if self.users.lock().unwrap().contains(&key) {
-            Ok(IdpUser::new(req.user_id, "user"))
-        } else {
-            Err(IdpUserOperationFailure::NotFound {
-                detail: "no such user".to_owned(),
-            })
+        if let Some(detail) = self.broken.lock().unwrap().get(&req.user_id) {
+            return Err(IdpUserOperationFailure::Unavailable {
+                detail: detail.clone(),
+            });
         }
+        let key = (req.tenant_context.tenant_id, req.user_id);
+        let user = self.users.lock().unwrap().get(&key).cloned();
+        user.ok_or_else(|| IdpUserOperationFailure::NotFound {
+            detail: "no such user".to_owned(),
+        })
     }
 }
 
@@ -127,6 +154,8 @@ impl IdpPluginClient for TestIdp {
 pub struct Settings {
     pub mode: GrantMode,
     pub limits: AdmissionLimits,
+    /// `user_groups.enabled` of the configuration.
+    pub enabled: bool,
 }
 
 impl Default for Settings {
@@ -134,6 +163,7 @@ impl Default for Settings {
         Self {
             mode: Required,
             limits: AdmissionLimits::new(200),
+            enabled: true,
         }
     }
 }
@@ -164,22 +194,21 @@ impl Members {
         seed_root(&harness, tenant).await;
         seed_active_child(&harness, child, tenant, "child", 1).await;
 
-        let authority = TestGrantAuthority::for_every_group();
+        let authority = TestGrantAuthority::over(&harness.provider);
         authority.allow(OWNER_ADMIN, OWNER);
-        let hub = ClientHub::new();
-        authority.bind(&hub, "guard");
-        let grants = PublishedGrantGuard::new(
-            settings.mode,
-            std::time::Duration::from_secs(30),
-            vec![authority.instance("guard")],
-        );
-        let modes = GrantModeRepoImpl::new(Arc::clone(&harness.provider));
-        grants.start(&hub, &modes).await.expect("start");
+        let grants = start_beside(&authority, &harness.provider, settings.mode).await;
+        let grants = grants.expect("start");
 
         let harness = Arc::new(harness);
         let idp = Arc::new(TestIdp::default());
         let grants = Arc::new(grants);
-        let service = service(&harness, &idp, &grants, settings, mock_enforcer());
+        let service = service(
+            &harness,
+            Arc::clone(&idp) as _,
+            &grants,
+            settings,
+            mock_enforcer(),
+        );
         Self {
             harness,
             service,
@@ -198,7 +227,7 @@ impl Members {
         Self {
             service: service(
                 &self.harness,
-                &self.idp,
+                Arc::clone(&self.idp) as _,
                 &self.grants,
                 self.settings,
                 enforcer,
@@ -207,8 +236,62 @@ impl Members {
         }
     }
 
-    pub fn modes(&self) -> GrantModeRepoImpl {
-        GrantModeRepoImpl::new(Arc::clone(&self.harness.provider))
+    /// The service with another identity provider.
+    pub fn service_over(&self, idp: Arc<dyn IdpPluginClient>) -> Arc<UserGroupMembershipService> {
+        let (harness, grants) = (&self.harness, &self.grants);
+        service(harness, idp, grants, self.settings, mock_enforcer())
+    }
+
+    /// The same process with `user_groups.enabled` switched off.
+    #[must_use]
+    pub fn switched_off(&self) -> Self {
+        let settings = Settings {
+            enabled: false,
+            ..self.settings
+        };
+        Self {
+            settings,
+            ..self.clone()
+        }
+        .seen_through(mock_enforcer())
+    }
+
+    /// Every service of the process, for the router and the SDK client.
+    pub fn services(&self) -> TestServices {
+        TestServices {
+            user_group_membership_service: Arc::clone(&self.service),
+            ..build_services(&self.harness)
+        }
+    }
+
+    /// Store this mode, as another process would.
+    pub async fn store_mode(&self, mode: StoredGrantMode) {
+        store_mode(&self.harness.provider, mode).await;
+    }
+
+    async fn delete_mode(&self) {
+        let conn = self.harness.provider.conn().expect("conn");
+        user_group_grant_mode::Entity::delete_many()
+            .secure()
+            .scope_with(&allow_all())
+            .exec(&conn)
+            .await
+            .expect("delete the mode");
+    }
+
+    /// Another process with the same database, started with this mode.
+    async fn restarted(&self, mode: GrantMode) -> Self {
+        let started = start_beside(&self.authority, &self.harness.provider, mode).await;
+        let settings = Settings {
+            mode,
+            ..self.settings
+        };
+        Self {
+            grants: Arc::new(started.expect("start")),
+            settings,
+            ..self.clone()
+        }
+        .seen_through(mock_enforcer())
     }
 
     pub fn deletions(&self) -> PendingDeprovisionRepoImpl {
@@ -333,9 +416,14 @@ impl Members {
     }
 }
 
+fn store(harness: &Harness, settings: Settings) -> UserGroupMembershipRepoImpl {
+    let (provider, outbox) = (Arc::clone(&harness.provider), Arc::clone(&harness.outbox));
+    UserGroupMembershipRepoImpl::new(provider, outbox, settings.limits)
+}
+
 fn service(
     harness: &Harness,
-    idp: &Arc<TestIdp>,
+    idp: Arc<dyn IdpPluginClient>,
     grants: &Arc<PublishedGrantGuard>,
     settings: Settings,
     enforcer: PolicyEnforcer,
@@ -343,11 +431,10 @@ fn service(
     let (provider, outbox) = (&harness.provider, &harness.outbox);
     let users = UserPointRead::new(
         Arc::clone(&harness.repo) as _,
-        Arc::clone(idp) as _,
+        idp,
         types_registry_for_users(),
     );
-    let memberships =
-        UserGroupMembershipRepoImpl::new(Arc::clone(provider), Arc::clone(outbox), settings.limits);
+    let memberships = store(harness, settings);
     Arc::new(UserGroupMembershipService::new(
         Arc::clone(&harness.repo) as _,
         Arc::new(UserGroupRepoImpl::new(
@@ -358,8 +445,70 @@ fn service(
         users,
         Arc::clone(grants) as _,
         enforcer,
-        true,
+        ListingConfig::default().max_top,
+        settings.enabled,
     ))
+}
+
+/// The service of a process without a grant authority, for tests about
+/// something else.
+pub fn service_without_grants(
+    harness: &Harness,
+    idp: Arc<dyn IdpPluginClient>,
+) -> Arc<UserGroupMembershipService> {
+    let settings = Settings {
+        mode: Disabled,
+        ..Settings::default()
+    };
+    let grants = PublishedGrantGuard::new(
+        settings.mode,
+        std::time::Duration::from_secs(30),
+        Vec::new(),
+    );
+    service(harness, idp, &Arc::new(grants), settings, mock_enforcer())
+}
+
+impl Members {
+    /// Store a link past every check.
+    pub async fn link(&self, tenant: Uuid, group: Uuid, user: Uuid) {
+        super::groups::insert_membership(&self.harness.provider, tenant, group, user).await;
+    }
+
+    /// One page of a lookup in the root tenant, as pairs of user and group, and
+    /// the cursor of the next one.
+    async fn page(
+        &self,
+        selector: &MembershipSelector,
+        limit: u64,
+        cursor: Option<String>,
+    ) -> (Vec<(Uuid, Uuid)>, Option<String>) {
+        let ctx = ctx_for_with_subject(self.tenant, ADMIN);
+        let mut query = ODataQuery::new().with_limit(limit);
+        query.cursor = cursor.map(|cursor| CursorV1::decode(&cursor).expect("a cursor"));
+        let links = self
+            .service
+            .list_memberships(&ctx, self.tenant, selector.clone(), query)
+            .await
+            .expect("a page");
+        let items = links.items.iter();
+        let pairs = items.map(|link| (link.user_id, link.group_id)).collect();
+        (pairs, links.page_info.next_cursor)
+    }
+
+    /// Every page of a lookup in the root tenant.
+    async fn walk(&self, selector: MembershipSelector, limit: u64) -> Vec<Vec<(Uuid, Uuid)>> {
+        let mut pages = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (page, next) = self.page(&selector, limit, cursor).await;
+            pages.push(page);
+            if next.is_none() {
+                return pages;
+            }
+            assert!(pages.len() < 50, "the walk does not end");
+            cursor = next;
+        }
+    }
 }
 
 #[track_caller]
@@ -412,8 +561,7 @@ macro_rules! membership_scenarios {
             a_member_is_added_and_removed
             a_request_that_changes_nothing_leaves_no_event
             two_users_added_at_once_are_both_members
-            a_removal_outdates_an_addition_in_progress
-            a_removal_before_each_commit_ends_the_addition
+            a_removal_ends_every_addition_in_progress
             a_rename_and_another_member_do_not_disturb_an_addition
             an_addition_past_its_deadline_is_not_committed
             two_additions_for_one_free_place_end_with_one
@@ -430,7 +578,12 @@ macro_rules! membership_scenarios {
             a_removal_works_while_nobody_answers
             nobody_is_added_while_the_stored_mode_differs
             a_mode_that_changes_during_an_addition_stops_it
+            a_cancelled_switch_lets_an_old_process_add_members_again
             without_grants_the_authority_is_not_asked
+            pages_of_links_are_complete_and_ordered_by_user_and_group
+            a_walk_goes_on_where_it_was_when_links_come_and_go
+            a_lookup_shows_only_what_the_scope_covers
+            the_store_keeps_to_the_scope_by_itself
         }
     };
     ($setup:path => $($scenario:ident)+) => {
@@ -509,51 +662,40 @@ pub async fn two_users_added_at_once_are_both_members(harness: Harness) {
     assert_eq!(m.asked(), (2, 2), "one question each");
 }
 
-pub async fn a_removal_outdates_an_addition_in_progress(harness: Harness) {
+/// Whoever got the answer to a removal must be able to rely on it. So an
+/// addition that was sent before does not start again by itself.
+pub async fn a_removal_ends_every_addition_in_progress(harness: Harness) {
     let m = Members::new(harness).await;
-    let group = m.group().await;
-    // The removal can come before or after the decision of the authority, and
-    // be about another user.
-    for case in 0..3 {
-        let (user, other) = (m.user(), m.user());
-        let (reads, questions) = m.asked();
-        let removing = m.clone();
-        let removed = if case == 1 { other } else { user };
-        let removal = async move { assert_fresh(removing.remove(group, removed).await) };
-        if case == 2 {
-            m.authority.meanwhile(removal);
-        } else {
-            m.idp.meanwhile(removal);
+    // Before AM gets the answer of the provider, or the one of the authority.
+    for authority_has_decided in [false, true] {
+        for (was_member, removes_another) in [(false, false), (true, false), (false, true)] {
+            let case = format!("{authority_has_decided} {was_member} {removes_another}");
+            let (group, user, other) = (m.group().await, m.user(), m.user());
+            if was_member {
+                assert_fresh(m.add(group, user).await);
+            }
+            let (reads, questions) = m.asked();
+            let removing = m.clone();
+            let removed = if removes_another { other } else { user };
+            let removal = async move { assert_fresh(removing.remove(group, removed).await) };
+            if authority_has_decided {
+                m.authority.meanwhile(removal);
+            } else {
+                m.idp.meanwhile(removal);
+            }
+
+            let added = m.add_with(group, user, "k").await;
+
+            assert_conflict(added, "GROUP_CHANGED");
+            assert!(m.of(group).await.is_empty(), "{case}: the removal stays");
+            assert_eq!(m.asked(), (reads + 1, questions + 1), "{case}: once each");
+
+            // The answer is not stored, so the same request can be sent again.
+            assert_fresh(m.add_with(group, user, "k").await);
+            assert_eq!(m.of(group).await, [user], "{case}");
+            assert_eq!(m.asked(), (reads + 2, questions + 2), "{case}: once each");
         }
-
-        assert_fresh(m.add(group, user).await);
-
-        assert_eq!(
-            m.asked(),
-            (reads + 2, questions + 2),
-            "case {case}: both were asked again"
-        );
-        assert!(m.of(group).await.contains(&user), "case {case}");
     }
-}
-
-pub async fn a_removal_before_each_commit_ends_the_addition(harness: Harness) {
-    let m = Members::new(harness).await;
-    let (group, user) = (m.group().await, m.user());
-    for _ in 0..2 {
-        let removing = m.clone();
-        m.authority
-            .meanwhile(async move { assert_fresh(removing.remove(group, user).await) });
-    }
-
-    let added = m.add_with(group, user, "k").await;
-
-    assert_conflict(added, "GROUP_CHANGED");
-    assert!(m.of(group).await.is_empty());
-    assert_eq!(m.asked(), (2, 2), "there is no third attempt");
-    // A refusal is not stored, so the same request can be sent again.
-    assert_fresh(m.add_with(group, user, "k").await);
-    assert_eq!(m.of(group).await, [user]);
 }
 
 pub async fn a_rename_and_another_member_do_not_disturb_an_addition(harness: Harness) {
@@ -591,16 +733,14 @@ pub async fn an_addition_past_its_deadline_is_not_committed(harness: Harness) {
     };
     let m = Members::with(harness, settings).await;
     let (group, user) = (m.group().await, m.user());
-    for _ in 0..2 {
-        // Nothing else happens, only time passes.
-        m.authority
-            .meanwhile(async { tokio::time::sleep(2 * LIFETIME).await });
-    }
+    // Nothing else happens, only time passes.
+    m.authority
+        .meanwhile(async { tokio::time::sleep(2 * LIFETIME).await });
 
     let added = m.add(group, user).await;
 
     assert_conflict(added, "GROUP_CHANGED");
-    assert_eq!(m.asked(), (2, 2));
+    assert_eq!(m.asked(), (1, 1));
     assert!(m.of(group).await.is_empty());
 }
 
@@ -952,50 +1092,87 @@ pub async fn a_removal_works_while_nobody_answers(harness: Harness) {
     assert!(m.of(group).await.is_empty());
 }
 
+/// The process has started with `required`, and another one has changed the mode
+/// since. `closing` is the mode of no process, so no process adds anybody then.
 pub async fn nobody_is_added_while_the_stored_mode_differs(harness: Harness) {
     let m = Members::new(harness).await;
     let (group, user) = (m.group().await, m.user());
 
-    // Another process has switched grants off.
-    let changed = m.modes().change(Required, Disabled).await;
-    assert!(changed.expect("change"));
-    assert_unavailable(&m.add(group, user).await);
-    assert_fresh(m.remove(group, user).await);
-
-    // Nobody has stored a mode.
-    let conn = m.harness.provider.conn().expect("conn");
-    user_group_grant_mode::Entity::delete_many()
-        .secure()
-        .scope_with(&allow_all())
-        .exec(&conn)
-        .await
-        .expect("delete the mode");
+    for stored in [StoredGrantMode::Closing, StoredGrantMode::Disabled] {
+        m.store_mode(stored).await;
+        assert_unavailable(&m.add(group, user).await);
+        assert_fresh(m.remove(group, user).await);
+    }
+    m.delete_mode().await;
     assert_unavailable(&m.add(group, user).await);
 
     assert_eq!(m.asked(), (0, 0));
     assert!(m.of(group).await.is_empty());
 }
 
+/// It is no conflict: the same request would fail on this process every time.
 pub async fn a_mode_that_changes_during_an_addition_stops_it(harness: Harness) {
-    let settings = Settings {
-        mode: Disabled,
-        ..Settings::default()
-    };
-    let m = Members::with(harness, settings).await;
+    let m = Members::new(harness).await;
     let (group, user) = (m.group().await, m.user());
-    let modes = m.modes();
-    // From now on roles can be assigned to groups, and this process would not
-    // ask anybody.
-    m.idp.meanwhile(async move {
-        let changed = modes.change(Disabled, Required).await;
-        assert!(changed.expect("change"));
+    for changed_to in [
+        Some(StoredGrantMode::Closing),
+        Some(StoredGrantMode::Disabled),
+        None,
+    ] {
+        m.store_mode(StoredGrantMode::Required).await;
+        let (reads, questions) = m.asked();
+        let elsewhere = m.clone();
+        m.authority.meanwhile(async move {
+            match changed_to {
+                Some(mode) => elsewhere.store_mode(mode).await,
+                None => elsewhere.delete_mode().await,
+            }
+        });
+
+        let added = m.add(group, user).await;
+
+        assert_unavailable(&added);
+        assert_eq!(m.asked(), (reads + 1, questions + 1), "{changed_to:?}");
+    }
+
+    // A process that asks nobody. From now on roles can be assigned to groups.
+    let m = m.restarted(Disabled).await;
+    for changed_to in [StoredGrantMode::Required, StoredGrantMode::Closing] {
+        m.store_mode(StoredGrantMode::Disabled).await;
+        let (reads, questions) = m.asked();
+        let elsewhere = m.clone();
+        m.idp
+            .meanwhile(async move { elsewhere.store_mode(changed_to).await });
+
+        let added = m.add(group, user).await;
+
+        assert_unavailable(&added);
+        assert_eq!(m.asked(), (reads + 1, questions), "{changed_to:?}");
+    }
+    assert!(m.of(group).await.is_empty());
+}
+
+/// Another process switches grants off, and somebody stops it while it waits for
+/// the authority.
+pub async fn a_cancelled_switch_lets_an_old_process_add_members_again(harness: Harness) {
+    let m = Members::new(harness).await;
+    let (group, user) = (m.group().await, m.user());
+    let cancel = CancellationToken::new();
+    let (old, stop) = (m.clone(), cancel.clone());
+    m.authority.during_check(async move {
+        assert_unavailable(&old.add(group, user).await);
+        stop.cancel();
+        std::future::pending::<()>().await;
     });
 
-    let added = m.add(group, user).await;
+    let started = start_unless(&cancel, &m.authority, &m.harness.provider, Disabled).await;
 
-    assert_unavailable(&added);
-    assert!(m.of(group).await.is_empty());
-    assert_eq!(m.asked(), (1, 0), "there is no second attempt");
+    let err = started.err().expect("cancelled");
+    assert!(err.contains("cancelled"), "{err}");
+    let stored = stored_mode(&m.harness.provider).await;
+    assert_eq!(stored, Some(StoredGrantMode::Required));
+    assert_fresh(m.add(group, user).await);
+    assert_eq!(m.of(group).await, [user]);
 }
 
 pub async fn without_grants_the_authority_is_not_asked(harness: Harness) {
@@ -1011,4 +1188,127 @@ pub async fn without_grants_the_authority_is_not_asked(harness: Harness) {
 
     assert_eq!(m.of(group).await, [user]);
     assert_eq!(m.asked(), (1, 0));
+}
+
+/// The ids are random, so the order of the database must be the order of the
+/// cursors.
+pub async fn pages_of_links_are_complete_and_ordered_by_user_and_group(harness: Harness) {
+    let m = Members::new(harness).await;
+    let users: Vec<_> = (0..5).map(|_| Uuid::new_v4()).collect();
+    let mut expected = Vec::new();
+    let mut groups = Vec::new();
+    for _ in 0..3 {
+        let group = m.group().await;
+        groups.push(group);
+        for user in &users {
+            m.link(m.tenant, group, *user).await;
+            expected.push((*user, group));
+        }
+    }
+    expected.sort_unstable();
+    // Not asked for, but in the same groups.
+    m.link(m.tenant, groups[0], Uuid::new_v4()).await;
+
+    let pages = m.walk(MembershipSelector::Users(users.clone()), 4).await;
+
+    let sizes: Vec<_> = pages.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [4, 4, 4, 3]);
+    assert_eq!(pages.concat(), expected);
+
+    let pages = m.walk(MembershipSelector::Group(groups[1]), 2).await;
+    expected.retain(|(_, group)| *group == groups[1]);
+    assert_eq!(pages.concat(), expected);
+    assert_eq!(pages.len(), 3);
+}
+
+/// The cursor names a place in the order and not a row. The last row of a page
+/// can be gone when the next page is read, and a later one can be new.
+pub async fn a_walk_goes_on_where_it_was_when_links_come_and_go(harness: Harness) {
+    let m = Members::new(harness).await;
+    let users = sorted((0..5).map(|_| Uuid::new_v4()).collect());
+    let group = m.group().await;
+    for user in [users[0], users[1], users[4]] {
+        m.link(m.tenant, group, user).await;
+    }
+    for selector in [
+        MembershipSelector::Group(group),
+        MembershipSelector::Users(users.clone()),
+    ] {
+        let (first, cursor) = m.page(&selector, 2, None).await;
+        assert_eq!(first, [(users[0], group), (users[1], group)]);
+
+        assert_fresh(m.remove(group, users[1]).await);
+        m.link(m.tenant, group, users[2]).await;
+
+        let (second, end) = m.page(&selector, 2, cursor).await;
+        assert_eq!(second, [(users[2], group), (users[4], group)]);
+        assert_eq!(end, None);
+
+        // As before, for the other lookup.
+        assert_fresh(m.remove(group, users[2]).await);
+        m.link(m.tenant, group, users[1]).await;
+    }
+}
+
+pub async fn a_lookup_shows_only_what_the_scope_covers(harness: Harness) {
+    let m = Members::new(harness).await;
+    let (visible, hidden) = (m.group().await, m.group().await);
+    let foreign = m.group_in(m.child).await;
+    let users = sorted((0..3).map(|_| Uuid::new_v4()).collect());
+    for user in &users {
+        m.link(m.tenant, hidden, *user).await;
+        m.link(m.child, foreign, *user).await;
+    }
+    m.link(m.tenant, visible, users[1]).await;
+    let of_users = || MembershipSelector::Users(users.clone());
+    let limited = m.seen_through(Granted::enforcer(vec![one_group(m.tenant, visible)]));
+
+    let all = m.walk(of_users(), 100).await;
+    let pages = limited.walk(of_users(), 1).await;
+
+    assert_eq!(all.concat().len(), 4, "one tenant only");
+    assert_eq!(pages, [[(users[1], visible)]]);
+    let ctx = ctx_for_with_subject(m.tenant, ADMIN);
+    for group in [hidden, foreign] {
+        let members = limited
+            .service
+            .list_members(&ctx, m.tenant, group, ODataQuery::new())
+            .await;
+        assert!(
+            matches!(members, Err(DomainError::UserGroupNotFound { .. })),
+            "{members:?}"
+        );
+    }
+}
+
+/// Whether or not the service looked for the group before.
+pub async fn the_store_keeps_to_the_scope_by_itself(harness: Harness) {
+    let m = Members::new(harness).await;
+    let (visible, hidden) = (m.group().await, m.group().await);
+    let foreign = m.group_in(m.child).await;
+    let users = [Uuid::new_v4(), Uuid::new_v4()];
+    for user in users {
+        m.link(m.tenant, hidden, user).await;
+        m.link(m.child, foreign, user).await;
+    }
+    m.link(m.tenant, visible, users[0]).await;
+    let only_visible = ScopeConstraint::new(vec![
+        ScopeFilter::eq(pep_properties::OWNER_TENANT_ID, m.tenant),
+        ScopeFilter::eq(pep_properties::RESOURCE_ID, visible),
+    ]);
+    let scope = AccessScope::single(only_visible);
+    let store = store(&m.harness, m.settings);
+    for (filter, rows) in [
+        (LinkFilter::Group(hidden), 0),
+        (LinkFilter::Group(foreign), 0),
+        (LinkFilter::Group(visible), 1),
+        (LinkFilter::Users(users.into()), 1),
+        (LinkFilter::Users(BTreeSet::new()), 0),
+    ] {
+        let links = store
+            .list(&scope, m.tenant, &filter, &ODataQuery::new())
+            .await
+            .expect("a page");
+        assert_eq!(links.items.len(), rows, "{filter:?}");
+    }
 }

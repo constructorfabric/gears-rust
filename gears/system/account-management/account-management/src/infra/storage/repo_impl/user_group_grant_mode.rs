@@ -1,7 +1,9 @@
 //! `SeaORM` adapter for [`GrantModeRepo`].
 //!
 //! Every write is one statement that names what it expects to find, so two
-//! processes that start at the same moment cannot overwrite each other.
+//! processes that start at the same moment cannot overwrite each other. A change
+//! names the revision that was read, so it fails also when the mode has changed
+//! and come back since.
 //!
 //! No caller stands behind these statements, so they run under
 //! `AccessScope::allow_all()`.
@@ -21,7 +23,9 @@ use uuid::Uuid;
 use super::AmDbProvider;
 use super::helpers::{TxError, map_scope_err, map_scope_to_tx};
 use crate::domain::error::DomainError;
-use crate::domain::user_group::grants::{GrantMode, GrantModeRepo, GroupRef};
+use crate::domain::user_group::grants::{
+    GrantModeRecord, GrantModeRepo, GroupRef, StoredGrantMode,
+};
 use crate::infra::storage::entity::user_group_grant_mode::ROW_ID;
 use crate::infra::storage::entity::{user_group_grant_mode, user_groups};
 
@@ -43,7 +47,7 @@ impl GrantModeRepoImpl {
 /// The stored mode, `None` before the first start. A transaction can call it
 /// too: the mode of another process counts only together with what else the
 /// transaction reads.
-pub(super) async fn load_mode(runner: &impl DBRunner) -> Result<Option<GrantMode>, TxError> {
+pub(super) async fn load_mode(runner: &impl DBRunner) -> Result<Option<GrantModeRecord>, TxError> {
     let row = user_group_grant_mode::Entity::find()
         .secure()
         .scope_with(&AccessScope::allow_all())
@@ -53,26 +57,30 @@ pub(super) async fn load_mode(runner: &impl DBRunner) -> Result<Option<GrantMode
     let Some(row) = row else {
         return Ok(None);
     };
-    let mode = GrantMode::from_smallint(row.mode).ok_or_else(|| {
+    let mode = StoredGrantMode::from_smallint(row.mode).ok_or_else(|| {
         DomainError::internal(format!(
             "user_group_grant_mode.mode out-of-domain value: {}",
             row.mode
         ))
     })?;
-    Ok(Some(mode))
+    Ok(Some(GrantModeRecord {
+        mode,
+        revision: row.revision,
+    }))
 }
 
 #[async_trait]
 impl GrantModeRepo for GrantModeRepoImpl {
-    async fn load(&self) -> Result<Option<GrantMode>, DomainError> {
+    async fn load(&self) -> Result<Option<GrantModeRecord>, DomainError> {
         let conn = self.db.conn()?;
         load_mode(&conn).await.map_err(TxError::into_domain)
     }
 
-    async fn store_first(&self, mode: GrantMode) -> Result<GrantMode, DomainError> {
+    async fn store_first(&self, mode: StoredGrantMode) -> Result<GrantModeRecord, DomainError> {
         let row = user_group_grant_mode::ActiveModel {
             id: ActiveValue::Set(ROW_ID),
             mode: ActiveValue::Set(mode.as_smallint()),
+            revision: ActiveValue::Set(1),
             updated_at: ActiveValue::Set(OffsetDateTime::now_utc()),
         };
         let mut keep_the_other = SecureOnConflict::<user_group_grant_mode::Entity>::columns([
@@ -99,12 +107,24 @@ impl GrantModeRepo for GrantModeRepoImpl {
         })
     }
 
-    async fn change(&self, from: GrantMode, to: GrantMode) -> Result<bool, DomainError> {
+    async fn change(
+        &self,
+        from: GrantModeRecord,
+        to: StoredGrantMode,
+    ) -> Result<Option<GrantModeRecord>, DomainError> {
+        let changed = GrantModeRecord {
+            mode: to,
+            revision: from.revision + 1,
+        };
         let conn = self.db.conn()?;
         let updated = user_group_grant_mode::Entity::update_many()
             .col_expr(
                 user_group_grant_mode::Column::Mode,
-                Expr::value(to.as_smallint()),
+                Expr::value(changed.mode.as_smallint()),
+            )
+            .col_expr(
+                user_group_grant_mode::Column::Revision,
+                Expr::value(changed.revision),
             )
             .col_expr(
                 user_group_grant_mode::Column::UpdatedAt,
@@ -113,14 +133,15 @@ impl GrantModeRepo for GrantModeRepoImpl {
             .filter(
                 Condition::all()
                     .add(user_group_grant_mode::Column::Id.eq(ROW_ID))
-                    .add(user_group_grant_mode::Column::Mode.eq(from.as_smallint())),
+                    .add(user_group_grant_mode::Column::Mode.eq(from.mode.as_smallint()))
+                    .add(user_group_grant_mode::Column::Revision.eq(from.revision)),
             )
             .secure()
             .scope_with(&AccessScope::allow_all())
             .exec(&conn)
             .await
             .map_err(map_scope_err)?;
-        Ok(updated.rows_affected == 1)
+        Ok((updated.rows_affected == 1).then_some(changed))
     }
 
     async fn groups_after(&self, after: Option<Uuid>) -> Result<Vec<GroupRef>, DomainError> {

@@ -49,8 +49,8 @@ tags:
       users never confers machine-credential minting.
   - name: user-groups
     description: |
-      Groups of users that a tenant owns. AM stores them. Groups are flat:
-      a group has no parent and no child groups.
+      Groups of users that a tenant owns, and their members. AM stores them.
+      Groups are flat: a group has no parent and no child groups.
   - name: conversions
     description: |
       Managed / self-managed mode conversion request lifecycle. Both
@@ -472,6 +472,14 @@ paths:
         delete such a user in the IdP. 500 (`code=internal`): the provider has
         a record with this id but cannot verify its tenant or type; a retry
         does not help until the record is repaired in the IdP.
+
+        AM records the start of the deletion first, and takes turns for that
+        with the changes of user groups in the tenant. If they keep the
+        database busy, the answer is 409 (`context.reason =
+        SERIALIZATION_CONFLICT`), and if too many of them wait, it is 503. The
+        IdP was not asked to delete the user then, and the request can be
+        repeated. Both can happen also in a deployment that does not use user
+        groups, when many users are deleted at once.
       responses:
         '204':
           description: User deprovisioned (idempotent — same response on already-absent user)
@@ -661,9 +669,11 @@ paths:
         `$filter` operators by field: `id` — `eq`, `ne`, `in`; `name` — `eq`,
         `ne`, `in`, `contains(name,'…')`, `startswith(name,'…')`,
         `endswith(name,'…')`; combinators `and`, `or`, `not`, parentheses.
-        On `name`, `eq`, `ne` and `in` regard letter case. `contains`,
+        A text that is compared with `name` is composed (Unicode NFC) like
+        the stored names. `eq`, `ne` and `in` regard letter case. `contains`,
         `startswith` and `endswith` regard it on PostgreSQL, and ignore it
         for ASCII letters on SQLite. `$orderby` accepts `id` and `name`.
+        `$select` is 400.
 
         A cursor continues only the list it was issued for. With another
         `$filter`, tenant or caller, or after the visibility of the caller
@@ -816,6 +826,193 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '415':
           $ref: '#/components/responses/UnsupportedMediaType'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}/members:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/UserGroupId'
+    get:
+      operationId: listUserGroupMembers
+      tags: [user-groups]
+      summary: List the members of a user group
+      description: |
+        Lists the users of the group, ordered by `user_id`. The group may be
+        in any state. A group that does not exist and a group that the caller
+        may not see give the same 404 as a read of the group. The tenant must
+        be active.
+
+        AM stores the ids of its members and no names. `display_name` and
+        `username` are read from the identity provider for this answer. They
+        need `list` on `gts.cf.core.am.user.v1~`. Without that permission, or
+        when the identity provider does not give them within two seconds for
+        the whole page, they are absent and the member is there all the same.
+
+        There is no `$filter`, no `$orderby` and no `$select`: they are 400. A
+        cursor continues only the list it was issued for. With another group,
+        tenant or caller, or after the visibility of the caller has changed, it
+        is `400 FILTER_MISMATCH`.
+
+        Works also in a deployment that does not use the user groups of AM.
+
+        Required permission: `list` on
+        `gts.cf.core.am.user_group_membership.v1~`.
+      parameters:
+        - $ref: '#/components/parameters/UserGroupMemberLimit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Page of members
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserGroupMemberPage'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}/members/{user_id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/UserGroupId'
+      - $ref: '#/components/parameters/UserId'
+    put:
+      operationId: addUserGroupMember
+      tags: [user-groups]
+      summary: Add a user to a user group
+      description: |
+        Makes the user a member of the group. The answer is the same for a user
+        who is a member already. The tenant must be active.
+
+        Whoever adds a member hands out the roles of the group. So AM confirms
+        with the identity provider that the tenant has this user, and asks the
+        grant authority whether the caller may assign those roles.
+
+        `Idempotency-Key` is required. The answer to an addition can get lost,
+        and the user can be removed since. Without the key a repeated request
+        would undo that removal. With it, a repeated request gets the first
+        answer again and changes nothing, for 24 hours. Do not repeat a request
+        later than that: read the members and send a new request with a new key.
+
+        Errors next to the common ones:
+          * 400 — no usable `Idempotency-Key`; or a violation of type
+            `USER_GROUPS_DISABLED` when the deployment does not use the user
+            groups of AM (`user_groups.enabled` is off, the default). A
+            repeated request still gets its first answer there;
+          * 403 — `context.reason` is `CROSS_TENANT_DENIED` when the caller may
+            not add members, and the reason of the grant authority when the
+            caller may not assign a role of the group. It is
+            `REFUSED_BY_GRANT_AUTHORITY` if the authority gave no reason that
+            can be passed on;
+          * 404 — the tenant, the group or the user. A user of another tenant
+            and a service account give the same answer as an absent user;
+          * 409 — `context.reason` is `GROUP_DELETING` for a group and
+            `USER_DELETION_PENDING` for a user that is being deleted. It is
+            `GROUP_CHANGED` when a member was removed from the group while the
+            user was checked, or the checks took longer than 60 seconds. AM
+            does not start again by itself, because a removal that was
+            confirmed must stay. After `GROUP_CHANGED` and
+            `SERIALIZATION_CONFLICT` nothing was changed, and the same request
+            can be sent again with the same key;
+          * 429 — a violation with the subject `user_group_memberships`: the
+            user is in as many groups of the tenant as the deployment allows.
+            Waiting does not help;
+          * 500 — the identity provider has a record of the user that it cannot
+            vouch for;
+          * 501 — the identity provider cannot read a single user;
+          * 503 — the identity provider, the grant authority, the policy
+            service or the database gives no answer, too many changes in the
+            tenant are waiting, or the grant mode of the deployment is being
+            changed (`user_groups.grants.mode`).
+
+        Required permission: `add` on
+        `gts.cf.core.am.user_group_membership.v1~`.
+      parameters:
+        - $ref: '#/components/parameters/RequiredIdempotencyKey'
+      responses:
+        '204':
+          description: The user is a member
+          headers:
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+        default:
+          $ref: '#/components/responses/Problem'
+    delete:
+      operationId: removeUserGroupMember
+      tags: [user-groups]
+      summary: Remove a user from a user group
+      description: |
+        Makes sure that the user is not a member of the group. The answer is
+        the same for a user who is not a member or does not exist. The tenant
+        must be active.
+
+        Neither the identity provider nor the grant authority is asked. It
+        works while the group is being deleted, and in a deployment that does
+        not use the user groups of AM any more.
+
+        409 with `context.reason = SERIALIZATION_CONFLICT` and 503 can mean
+        that other changes in the tenant kept the database busy. Nothing was
+        changed and the request can be repeated.
+
+        Required permission: `remove` on
+        `gts.cf.core.am.user_group_membership.v1~`.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204':
+          description: The user is not a member
+          headers:
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /account-management/v1/tenants/{tenant_id}/user-group-memberships:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+    get:
+      operationId: listUserGroupMemberships
+      tags: [user-groups]
+      summary: List the links between users and user groups
+      description: |
+        Lists the groups of 1 to 100 users, or the members of one group, as
+        pairs of ids ordered by `user_id` and then by `group_id`. The tenant
+        must be active.
+
+        `$filter` is required. There is no way to ask for all links of the
+        tenant.
+
+        A link to a group that the caller may not see is left out. A user
+        without a visible link gives no row, and the answer does not tell why.
+        A group in `$filter` that the caller may not see gives the same 404 as
+        one that does not exist.
+
+        `user_display_name` needs `list` on `gts.cf.core.am.user.v1~`, and
+        `group_name` needs `read` on that group (`gts.cf.core.am.user_group.v1~`).
+        A name that is not permitted is absent, and so is one that cannot be
+        read within two seconds for the whole page. The link is there all the
+        same.
+
+        `$orderby` and `$select` are 400. A cursor continues only the list it
+        was issued for. With another `$filter`, tenant or caller, or after the
+        visibility of the caller has changed, it is `400 FILTER_MISMATCH`. The
+        order of the user ids does not matter.
+
+        Works also in a deployment that does not use the user groups of AM.
+
+        Required permission: `list` on
+        `gts.cf.core.am.user_group_membership.v1~`.
+      parameters:
+        - $ref: '#/components/parameters/UserGroupMembershipFilter'
+        - $ref: '#/components/parameters/UserGroupMemberLimit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Page of links
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserGroupMembershipPage'
         default:
           $ref: '#/components/responses/Problem'
 
@@ -1205,6 +1402,29 @@ components:
         minimum: 1
         maximum: 100
         default: 50
+    UserGroupMemberLimit:
+      name: limit
+      in: query
+      required: false
+      description: |
+        Number of rows per page. Anything outside 1..100 is 400. A deployment
+        can apply a lower maximum; `page_info.limit` shows the applied size.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    UserGroupMembershipFilter:
+      name: $filter
+      in: query
+      required: true
+      description: |
+        Exactly one of `user_id in (<id>, …)` with 1 to 100 ids and
+        `group_id eq <id>`. The bound counts repeated ids too. Anything else,
+        also a missing or empty filter, is 400.
+      schema:
+        type: string
+      example: user_id in (7d0f6c1e-7c55-4a53-9d0e-0a4f0a3f5a10, 1b7a6f5e-2f0b-4b53-8a58-3f7f7a0f9c22)
     UserGroupIfMatch:
       name: If-Match
       in: header
@@ -1229,6 +1449,19 @@ components:
         no answer and can be repeated with its key. The key belongs to the
         caller, the method and the path. A repeated request still needs the
         permission and an active tenant.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 255
+        pattern: '^[!-~]+$'
+      example: 5f0c1a9e-3a57-4a0c-9d55-0a5b8f3f6f0e
+    RequiredIdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        As `Idempotency-Key` of the other operations, but a request without it
+        is 400.
       schema:
         type: string
         minLength: 1
@@ -2086,6 +2319,63 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/UserGroup'
+        page_info:
+          $ref: '#/components/schemas/PageInfo'
+
+    UserGroupMember:
+      type: object
+      additionalProperties: false
+      required: [user_id]
+      description: A member of a user group. A name that is not permitted or cannot be read is absent, never `null`.
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+          description: Also absent when the identity provider has none for the user.
+        username:
+          type: string
+
+    UserGroupMembership:
+      type: object
+      additionalProperties: false
+      required: [user_id, group_id]
+      description: The link between a user and a user group. A name that is not permitted or cannot be read is absent, never `null`.
+      properties:
+        user_id:
+          type: string
+          format: uuid
+        group_id:
+          type: string
+          format: uuid
+        group_name:
+          type: string
+        user_display_name:
+          type: string
+          description: Also absent when the identity provider has none for the user.
+
+    UserGroupMemberPage:
+      type: object
+      additionalProperties: false
+      required: [items, page_info]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserGroupMember'
+        page_info:
+          $ref: '#/components/schemas/PageInfo'
+
+    UserGroupMembershipPage:
+      type: object
+      additionalProperties: false
+      required: [items, page_info]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserGroupMembership'
         page_info:
           $ref: '#/components/schemas/PageInfo'
 

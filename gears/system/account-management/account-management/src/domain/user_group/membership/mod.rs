@@ -1,5 +1,5 @@
-//! Members of the user groups of a tenant: adding a user to a group and
-//! removing one.
+//! Members of the user groups of a tenant: adding a user to a group, removing
+//! one, and looking up who is in which group.
 //!
 //! Contract: `docs/user-groups/features/feature-direct-membership.md`.
 //!
@@ -16,11 +16,19 @@
 //!
 //! A removal takes rights away. It asks nobody and always works.
 //!
+//! A lookup reads the links that the caller may see. AM stores ids only, so the
+//! names in the answer are read for it, and only for a caller who may read
+//! them.
+//!
 //! * [`model`] holds the value types.
+//! * [`query`] reads the `$filter` of a lookup.
+//! * [`labels`] reads the names.
 //! * [`repo`] is the storage port.
 //! * [`service`] authorizes the caller and runs the steps.
 
+mod labels;
 pub mod model;
+pub mod query;
 pub mod repo;
 pub mod service;
 

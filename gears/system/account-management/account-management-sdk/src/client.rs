@@ -67,6 +67,7 @@ use crate::tenant::{CreateTenantRequest, Tenant, UpdateTenantRequest};
 use crate::user_group::{
     self, CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupWriteOptions,
 };
+use crate::user_group_membership::{MembershipSelector, UserGroupMember, UserGroupMembership};
 
 /// Public inter-gear client trait for the Account Management gear.
 ///
@@ -544,8 +545,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `PermissionDenied` / `NotFound` / `ServiceUnavailable` -- as on
     ///   [`Self::create_user_group`].
     /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, the limit
-    ///   is out of range, the filter or the order is not supported, or the
-    ///   cursor was issued for another list.
+    ///   is out of range, the filter or the order is not supported, `query`
+    ///   selects fields, or the cursor was issued for another list.
     async fn list_user_groups(
         &self,
         ctx: &SecurityContext,
@@ -584,6 +585,168 @@ pub trait AccountManagementClient: Send + Sync + 'static {
         options: UserGroupWriteOptions,
     ) -> Result<UserGroup, CanonicalError> {
         let _ = (ctx, tenant_id, group_id, expected_version, input, options);
+        Err(user_group::not_implemented())
+    }
+
+    // -----------------------------------------------------------------
+    // Members of user groups — PEP-gated inside the impl by
+    // `UserGroupMembershipService`
+    // -----------------------------------------------------------------
+    //
+    // Default bodies as for user groups.
+
+    /// Make the user a member of the group. A user who is one already stays
+    /// one, and the answer does not tell the two cases apart.
+    ///
+    /// Whoever adds a member hands out the roles of the group. So AM confirms
+    /// with the identity provider that the tenant has this user, and asks the
+    /// grant authority whether the caller may assign those roles.
+    ///
+    /// `idempotency_key` has the rules of
+    /// [`UserGroupWriteOptions::idempotency_key`] and is mandatory here. The
+    /// answer to an addition can get lost, and the user can be removed since.
+    /// Without the key a repeated request would undo that removal. With it,
+    /// AM gives the first answer again and changes nothing, for 24 hours. Do
+    /// not repeat a request later than that: read the members and send a new
+    /// request with a new key.
+    ///
+    /// # Errors
+    ///
+    /// * `PermissionDenied` (HTTP 403) -- the caller may not add members, or
+    ///   may not assign a role of the group. In the second case `reason` comes
+    ///   from the grant authority, or is `REFUSED_BY_GRANT_AUTHORITY`.
+    /// * `NotFound` (HTTP 404) -- the tenant or the group, as on
+    ///   [`Self::get_user_group`], or the user. A user of another tenant and a
+    ///   service account give the same error as an absent user.
+    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, or the
+    ///   idempotency key is not valid.
+    /// * `FailedPrecondition` (HTTP 400) -- the deployment does not use the
+    ///   user groups of AM (`USER_GROUPS_DISABLED`). A repeated request still
+    ///   gets its first answer.
+    /// * `Aborted` (HTTP 409) -- the group is being deleted
+    ///   (`GROUP_DELETING`), the user is being deleted
+    ///   (`USER_DELETION_PENDING`), a member was removed from the group while
+    ///   the user was checked or the checks took longer than 60 seconds
+    ///   (`GROUP_CHANGED`), or database contention outlasted the retries
+    ///   (`SERIALIZATION_CONFLICT`). After the last two nothing was changed,
+    ///   and the same request can be sent again with the same key. AM does not
+    ///   do that by itself: the user can have been removed in the meantime,
+    ///   and only the caller knows whether the addition is still wanted.
+    /// * `ResourceExhausted` (HTTP 429) -- the user is in as many groups of the
+    ///   tenant as the deployment allows (subject
+    ///   [`USER_GROUP_MEMBERSHIPS`](crate::quota::USER_GROUP_MEMBERSHIPS)).
+    /// * `Internal` (HTTP 500) -- the identity provider has a record of the
+    ///   user that it cannot vouch for, as on [`Self::get_user`].
+    /// * `Unimplemented` (HTTP 501) -- the identity provider cannot read a
+    ///   single user.
+    /// * `ServiceUnavailable` (HTTP 503) -- the policy service, the database,
+    ///   the identity provider or the grant authority gives no answer, too many
+    ///   changes in the tenant are waiting, or the grant mode of the deployment
+    ///   is being changed.
+    async fn add_user_group_member(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+        idempotency_key: String,
+    ) -> Result<(), CanonicalError> {
+        let _ = (ctx, tenant_id, group_id, user_id, idempotency_key);
+        Err(user_group::not_implemented())
+    }
+
+    /// Make sure that the user is not a member of the group. It succeeds also
+    /// when the user is not a member or does not exist.
+    ///
+    /// Neither the identity provider nor the grant authority is asked. It works
+    /// while the group is being deleted, and in a deployment that does not use
+    /// the user groups of AM any more.
+    ///
+    /// # Errors
+    ///
+    /// * `PermissionDenied` (HTTP 403) -- the caller may not remove members.
+    /// * `NotFound` (HTTP 404) -- the tenant or the group, as on
+    ///   [`Self::get_user_group`].
+    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, or the
+    ///   idempotency key is not valid.
+    /// * `Aborted` (HTTP 409) -- database contention outlasted the retries
+    ///   (`SERIALIZATION_CONFLICT`). The request can be sent again.
+    /// * `ServiceUnavailable` (HTTP 503) -- the policy service or the database
+    ///   is not available, or too many changes in the tenant are waiting.
+    async fn remove_user_group_member(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+        options: UserGroupWriteOptions,
+    ) -> Result<(), CanonicalError> {
+        let _ = (ctx, tenant_id, group_id, user_id, options);
+        Err(user_group::not_implemented())
+    }
+
+    /// List the members of a group, ordered by user id. The group may be in any
+    /// state.
+    ///
+    /// `query` takes a limit of 1 to 100 and a cursor, and no filter, no order
+    /// and no selection of fields. A cursor continues only the list it was
+    /// issued for: the same caller, visibility, tenant and group.
+    ///
+    /// The names of the users need the permission to list users. Without it the
+    /// list is the same and has no names. All names of a page have two seconds.
+    /// The ones that the identity provider does not give in that time are absent
+    /// too.
+    ///
+    /// # Errors
+    ///
+    /// * `PermissionDenied` (HTTP 403) -- the caller may not list members.
+    /// * `NotFound` (HTTP 404) -- the tenant or the group, as on
+    ///   [`Self::get_user_group`].
+    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, the limit is
+    ///   out of range, `query` has something that it does not take, or the
+    ///   cursor was issued for another list.
+    /// * `ServiceUnavailable` (HTTP 503) -- the policy service or the database
+    ///   is not available. A name that cannot be read is no error.
+    async fn list_user_group_members(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        query: ODataQuery,
+    ) -> Result<Page<UserGroupMember>, CanonicalError> {
+        drop(query);
+        let _ = (ctx, tenant_id, group_id);
+        Err(user_group::not_implemented())
+    }
+
+    /// List the links of 1 to 100 users, or of one group, ordered by user id
+    /// and then by group id. A link to a group that the caller may not see is
+    /// left out.
+    ///
+    /// A user without a link that the caller may see gives no row, and nothing
+    /// tells why: the user can be absent, in no group, or in hidden groups
+    /// only.
+    ///
+    /// `query` and the names of the users are as on
+    /// [`Self::list_user_group_members`]. The name of a group needs the
+    /// permission to read that group. It is absent too if it cannot be read
+    /// within the two seconds.
+    ///
+    /// # Errors
+    ///
+    /// * The errors of [`Self::list_user_group_members`]. `NotFound` for a group
+    ///   only if `selector` names it.
+    /// * `InvalidArgument` (HTTP 400) -- `selector` has no user or more than
+    ///   100.
+    async fn list_user_group_memberships(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        selector: MembershipSelector,
+        query: ODataQuery,
+    ) -> Result<Page<UserGroupMembership>, CanonicalError> {
+        drop((selector, query));
+        let _ = (ctx, tenant_id);
         Err(user_group::not_implemented())
     }
 

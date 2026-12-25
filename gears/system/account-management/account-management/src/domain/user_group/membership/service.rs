@@ -1,21 +1,32 @@
-//! `UserGroupMembershipService`: add a user to a user group and remove one.
+//! `UserGroupMembershipService`: add a user to a user group, remove one, and
+//! look up the links between users and groups.
 //!
 //! An addition needs a clear yes from the identity provider and from the grant
 //! authority, for this user, this group and this state of the group. The steps
 //! are in the module docs of [`crate::domain::user_group::membership`]. If the
-//! snapshot is out of date at the commit, both are asked again with a new
-//! snapshot, once.
+//! snapshot is out of date at the commit, the addition ends with a conflict. It
+//! does not start again by itself: somebody can have removed the user in the
+//! meantime, and a removal that was confirmed must not be undone by a request
+//! that was sent before it. Only the client can decide to send a new one.
 //!
-//! A refusal and a failure leave one audit line here. The line of a change
+//! A lookup needs a group or 1 to 100 users. It never answers for a whole
+//! tenant, and the caller's scope limits every row and every cursor.
+//!
+//! A refused or failed change leaves one audit line here. The line of a change
 //! comes from the outbox, see [`crate::domain::user_group::audit`].
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
-use account_management_sdk::reason;
+use account_management_sdk::{
+    IdpUser, MembershipSelector, USER_GROUP_MEMBERSHIP_RESOURCE_TYPE, UserGroupMember,
+    UserGroupMembership,
+};
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::ResourceType;
-use toolkit_gts::gts_id;
+use tokio::time::Instant;
 use toolkit_macros::domain_model;
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -24,25 +35,25 @@ use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::user::point_read::UserPointRead;
 use crate::domain::user_group::audit::{self, GroupAuditEvent};
 use crate::domain::user_group::grants::GrantAuthority;
-use crate::domain::user_group::membership::model::AdditionOutcome;
+use crate::domain::user_group::listing::{PageLimit, bind_cursor, refuse_select};
+use crate::domain::user_group::membership::labels;
+use crate::domain::user_group::membership::model::{LinkFilter, MembershipLink};
 use crate::domain::user_group::membership::repo::UserGroupMembershipRepo;
 use crate::domain::user_group::replay::{RequestIdentity, Written, member_path};
 use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
 use crate::domain::user_group::service::{
-    answer_while_disabled, require_active_tenant, tenant_scope,
+    answer_while_disabled, find_group, require_active_tenant, tenant_scope,
 };
-
-/// How often an addition takes a snapshot and asks, at most.
-const ADMISSION_ATTEMPTS: u32 = 2;
 
 /// What the policy is asked.
 pub(crate) mod pep {
-    use super::{ResourceType, gts_id, pep_properties};
+    use super::{ResourceType, USER_GROUP_MEMBERSHIP_RESOURCE_TYPE, pep_properties};
 
     /// The members of a user group. `OWNER_TENANT_ID` is the tenant of the path
-    /// and `RESOURCE_ID` is the group, so that a grant can cover one group.
+    /// and `RESOURCE_ID` is the group, when the operation names one. So a grant
+    /// can cover one group.
     pub const USER_GROUP_MEMBERSHIP: ResourceType = ResourceType::from_static(
-        gts_id!("cf.core.am.user_group_membership.v1~"),
+        USER_GROUP_MEMBERSHIP_RESOURCE_TYPE,
         &[pep_properties::OWNER_TENANT_ID, pep_properties::RESOURCE_ID],
     );
 
@@ -52,6 +63,13 @@ pub(crate) mod pep {
         pub const ADD: &str = "add";
         /// Remove a user from a group.
         pub const REMOVE: &str = "remove";
+        /// Look up members and links.
+        pub const LIST: &str = "list";
+
+        /// Every action. The permission catalog test compares it with the
+        /// registered permissions.
+        #[cfg(test)]
+        pub const ALL: &[&str] = &[ADD, REMOVE, LIST];
     }
 }
 
@@ -64,14 +82,21 @@ pub struct UserGroupMembershipService {
     users: UserPointRead,
     grants: Arc<dyn GrantAuthority>,
     enforcer: PolicyEnforcer,
+    page_limit: PageLimit,
     /// Whether the deployment uses the user groups of AM. While it does not,
-    /// nobody is added. Removals work.
+    /// nobody is added. Removals and lookups work.
     enabled: bool,
 }
 
 impl UserGroupMembershipService {
-    /// `enabled` is `user_groups.enabled` of the configuration.
+    /// `listing_max_top` is the page size limit of the deployment for all
+    /// lists. A page never has more than 100 rows. `enabled` is
+    /// `user_groups.enabled` of the configuration.
     #[must_use]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "each dependency has its own type, and there is one caller"
+    )]
     pub fn new(
         tenants: Arc<dyn TenantRepo>,
         groups: Arc<dyn UserGroupRepo>,
@@ -79,6 +104,7 @@ impl UserGroupMembershipService {
         users: UserPointRead,
         grants: Arc<dyn GrantAuthority>,
         enforcer: PolicyEnforcer,
+        listing_max_top: u32,
         enabled: bool,
     ) -> Self {
         Self {
@@ -88,6 +114,7 @@ impl UserGroupMembershipService {
             users,
             grants,
             enforcer,
+            page_limit: PageLimit::new(listing_max_top),
             enabled,
         }
     }
@@ -110,7 +137,8 @@ impl UserGroupMembershipService {
     /// * [`DomainError::UserGroupGrantRefused`] when the caller may not hand
     ///   out a role of the group.
     /// * [`DomainError::UserGroupConflict`] with `GROUP_CHANGED` when the
-    ///   checks were out of date twice.
+    ///   checks were out of date at the commit. That answer is not stored, so
+    ///   the caller can send the same request with the same key again.
     /// * The errors of [`UserPointRead`], [`GrantAuthority::admit_addition`],
     ///   [`UserGroupMembershipRepo::snapshot`] and
     ///   [`UserGroupMembershipRepo::commit_addition`].
@@ -140,7 +168,7 @@ impl UserGroupMembershipService {
     ) -> Result<Written<()>, DomainError> {
         let request = member_request(ctx, "PUT", tenant_id, group_id, user_id, key)?;
         let scope = self
-            .enter(ctx, pep::actions::ADD, tenant_id, group_id)
+            .enter(ctx, pep::actions::ADD, tenant_id, Some(group_id))
             .await?;
         let record = ChangeRecord {
             event,
@@ -151,48 +179,34 @@ impl UserGroupMembershipService {
                 .await
                 .map(Written::Replayed);
         }
-        for _ in 0..ADMISSION_ATTEMPTS {
-            let mode = self.grants.mode();
-            let snapshot = match self
-                .memberships
-                .snapshot(&scope, tenant_id, group_id, user_id, mode, &record)
-                .await?
-            {
-                Written::Fresh(snapshot) => snapshot,
-                Written::Replayed(answer) => return Ok(Written::Replayed(answer)),
-            };
-            // No transaction is open and no connection is held here.
-            let tenant = self
-                .users
-                .resolve_tenant(ctx, &tenant_scope(&scope), tenant_id)
-                .await?;
-            self.users.require(ctx, &tenant, user_id).await?;
-            self.grants
-                .admit_addition(ctx, tenant_id, group_id, user_id)
-                .await?;
-            let outcome = self
-                .memberships
-                .commit_addition(
-                    &scope, tenant_id, group_id, user_id, mode, &snapshot, &record,
-                )
-                .await?;
-            match outcome {
-                AdditionOutcome::Committed => return Ok(Written::Fresh(())),
-                AdditionOutcome::Replayed(answer) => return Ok(Written::Replayed(answer)),
-                AdditionOutcome::OutOfDate => {}
-            }
-        }
-        Err(DomainError::UserGroupConflict {
-            reason: reason::aborted::GROUP_CHANGED,
-            detail: format!(
-                "user group {group_id} changed while the new member was checked, or the checks \
-                 took too long"
-            ),
-        })
+        let mode = self.grants.mode();
+        let snapshot = match self
+            .memberships
+            .snapshot(&scope, tenant_id, group_id, user_id, mode, &record)
+            .await?
+        {
+            Written::Fresh(snapshot) => snapshot,
+            Written::Replayed(answer) => return Ok(Written::Replayed(answer)),
+        };
+        // No transaction is open and no connection is held here.
+        let tenant = self
+            .users
+            .resolve_tenant(ctx, &tenant_scope(&scope), tenant_id)
+            .await?;
+        self.users.require(ctx, &tenant, user_id).await?;
+        self.grants
+            .admit_addition(ctx, tenant_id, group_id, user_id)
+            .await?;
+        self.memberships
+            .commit_addition(
+                &scope, tenant_id, group_id, user_id, mode, &snapshot, &record,
+            )
+            .await
     }
 
-    /// Make sure that the user is not a member of the group. An addition of the
-    /// user that is in progress cannot commit any more.
+    /// Make sure that the user is not a member of the group. An addition to the
+    /// group that is being checked at the moment ends with a conflict, so only a
+    /// new request can make the user a member again.
     ///
     /// Neither the identity provider nor the grant authority is asked, so it
     /// works while they are down and for a user who does not exist any more. It
@@ -235,7 +249,7 @@ impl UserGroupMembershipService {
             .map(|key| member_request(ctx, "DELETE", tenant_id, group_id, user_id, key))
             .transpose()?;
         let scope = self
-            .enter(ctx, pep::actions::REMOVE, tenant_id, group_id)
+            .enter(ctx, pep::actions::REMOVE, tenant_id, Some(group_id))
             .await?;
         let record = ChangeRecord { event, replay };
         self.memberships
@@ -243,14 +257,153 @@ impl UserGroupMembershipService {
             .await
     }
 
-    /// Authorize `action` on the members of the group and resolve the tenant.
-    /// Returns the scope that the repository applies to the group.
+    /// Read one page of the members of a group in any state, ordered by user.
+    ///
+    /// The names of the users are there if the caller may list users and the
+    /// identity provider gives them.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::list_memberships`].
+    pub async fn list_members(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        query: ODataQuery,
+    ) -> Result<Page<UserGroupMember>, DomainError> {
+        let selector = MembershipSelector::Group(group_id);
+        let links = self
+            .links(ctx, tenant_id, selector, "list_user_group_members", query)
+            .await?;
+        let deadline = labels::deadline_of_page();
+        let users = self.names_of_users(ctx, tenant_id, &links, deadline).await;
+        Ok(links.map_items(|link| {
+            let user = users.get(&link.user_id);
+            UserGroupMember::new(
+                link.user_id,
+                user.and_then(|user| user.display_name.clone()),
+                user.map(|user| user.username.clone()),
+            )
+        }))
+    }
+
+    /// Read one page of the links of 1 to 100 users or of one group, ordered by
+    /// user and then by group.
+    ///
+    /// A link to a group outside the caller's scope is left out. A user without
+    /// a visible link gives no row, whether or not the user exists.
+    ///
+    /// The names of the users are there as in [`Self::list_members`], and the
+    /// name of a group if the caller may read that group.
+    ///
+    /// # Errors
+    ///
+    /// * [`DomainError::CrossTenantDenied`] when the policy refuses.
+    /// * [`DomainError::NotFound`] when the tenant is absent or outside the
+    ///   caller's scope.
+    /// * [`DomainError::UserGroupNotFound`] when the group that the caller asks
+    ///   for is absent or outside the caller's scope.
+    /// * [`DomainError::Validation`] when the tenant is not active, the
+    ///   selector has no user or more than 100, the limit is not 1 to 100,
+    ///   `query` has a filter, an order or a selection of fields, or the cursor
+    ///   was issued for another list.
+    /// * [`DomainError::ServiceUnavailable`] when the policy service or the
+    ///   database is not available.
+    pub async fn list_memberships(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        selector: MembershipSelector,
+        query: ODataQuery,
+    ) -> Result<Page<UserGroupMembership>, DomainError> {
+        let links = self
+            .links(
+                ctx,
+                tenant_id,
+                selector,
+                "list_user_group_memberships",
+                query,
+            )
+            .await?;
+        let groups = links.items.iter().map(|link| link.group_id).collect();
+        let deadline = labels::deadline_of_page();
+        let (users, groups) = tokio::join!(
+            self.names_of_users(ctx, tenant_id, &links, deadline),
+            labels::read_group_names(
+                &*self.groups,
+                &self.enforcer,
+                ctx,
+                tenant_id,
+                groups,
+                deadline
+            ),
+        );
+        Ok(links.map_items(|link| {
+            let user = users.get(&link.user_id);
+            UserGroupMembership::new(
+                link.user_id,
+                link.group_id,
+                groups.get(&link.group_id).cloned(),
+                user.and_then(|user| user.display_name.clone()),
+            )
+        }))
+    }
+
+    /// The links of a lookup, without names. `list` names the operation in an
+    /// error.
+    async fn links(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        selector: MembershipSelector,
+        list: &str,
+        mut query: ODataQuery,
+    ) -> Result<Page<MembershipLink>, DomainError> {
+        let group_id = match &selector {
+            MembershipSelector::Group(group_id) => Some(*group_id),
+            _ => None,
+        };
+        let scope = self
+            .enter(ctx, pep::actions::LIST, tenant_id, group_id)
+            .await?;
+        let filter = LinkFilter::try_from(selector)?;
+        if query.has_filter() || !query.order.is_empty() {
+            return Err(DomainError::Validation {
+                detail: format!("{list} takes no other filter and no order"),
+            });
+        }
+        refuse_select(&query, list)?;
+        query.limit = Some(self.page_limit.size(query.limit)?);
+        let query = bind_cursor(query, list, ctx, &scope, tenant_id, &format!("{filter:?}"))?;
+        if let Some(group_id) = group_id {
+            find_group(&*self.groups, &scope, tenant_id, group_id).await?;
+        }
+        self.memberships
+            .list(&scope, tenant_id, &filter, &query)
+            .await
+    }
+
+    async fn names_of_users(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        links: &Page<MembershipLink>,
+        deadline: Instant,
+    ) -> HashMap<Uuid, IdpUser> {
+        let users: BTreeSet<_> = links.items.iter().map(|link| link.user_id).collect();
+        labels::read_users(&self.users, &self.enforcer, ctx, tenant_id, users, deadline).await
+    }
+
+    /// Authorize `action` on the members of the group, or of all groups that
+    /// the caller may see, and resolve the tenant. Returns the scope that the
+    /// repository applies to groups and links.
     async fn enter(
         &self,
         ctx: &SecurityContext,
         action: &str,
         tenant_id: Uuid,
-        group_id: Uuid,
+        group_id: Option<Uuid>,
     ) -> Result<AccessScope, DomainError> {
         let scope = crate::domain::authz::authz_scope(
             &self.enforcer,
@@ -258,7 +411,7 @@ impl UserGroupMembershipService {
             &pep::USER_GROUP_MEMBERSHIP,
             action,
             tenant_id,
-            Some(group_id),
+            group_id,
             |request| request,
         )
         .await?;

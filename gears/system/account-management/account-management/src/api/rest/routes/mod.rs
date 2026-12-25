@@ -16,6 +16,7 @@ use crate::api::rest::handlers::tenants::ConcreteTenantService;
 use crate::domain::metadata::service::MetadataService;
 use crate::domain::service_account::service::ServiceAccountService;
 use crate::domain::user::service::UserService;
+use crate::domain::user_group::membership::service::UserGroupMembershipService;
 use crate::domain::user_group::service::UserGroupService;
 
 mod conversions;
@@ -23,6 +24,7 @@ mod me;
 mod metadata;
 mod service_accounts;
 mod tenants;
+mod user_group_members;
 mod user_groups;
 mod users;
 
@@ -41,6 +43,7 @@ pub fn register_routes(
     user_service: Arc<UserService>,
     service_account_service: Arc<ServiceAccountService>,
     user_group_service: Arc<UserGroupService>,
+    user_group_membership_service: Arc<UserGroupMembershipService>,
     conversion_service: Arc<ConcreteConversionService>,
 ) -> Router {
     router = tenants::register_tenants_routes(router, openapi);
@@ -48,6 +51,7 @@ pub fn register_routes(
     router = users::register_users_routes(router, openapi);
     router = service_accounts::register_service_accounts_routes(router, openapi);
     router = user_groups::register_user_groups_routes(router, openapi);
+    router = user_group_members::register_user_group_members_routes(router, openapi);
     router = conversions::register_conversions_routes(router, openapi);
     router = me::register_me_routes(router, openapi);
     router = router.layer(axum::Extension(tenant_service));
@@ -55,6 +59,7 @@ pub fn register_routes(
     router = router.layer(axum::Extension(user_service));
     router = router.layer(axum::Extension(service_account_service));
     router = router.layer(axum::Extension(user_group_service));
+    router = router.layer(axum::Extension(user_group_membership_service));
     router = router.layer(axum::Extension(conversion_service));
     router
 }

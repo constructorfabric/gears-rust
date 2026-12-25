@@ -6,7 +6,9 @@
 //! themselves, and `pending_deprovision.rs` records the deletion of a user in
 //! the same way. So everything that the commit of an addition reads still holds
 //! when it ends, except the grant mode: no writer takes a turn for it, and it
-//! changes only while a process starts.
+//! changes while a process starts. An addition that has read the old mode and
+//! ends after the change counts as one before the change. A role that is
+//! assigned since was allowed for every member that the group has or gets.
 //!
 //! Each addition compares the membership revision and leaves it as it is. Each
 //! removal adds one to it. So additions of different users do not disturb each
@@ -15,6 +17,7 @@
 //! The deadline of an addition is a time of the database. Replicas with
 //! different clocks agree on it.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use account_management_sdk::reason;
@@ -25,27 +28,32 @@ use sea_orm::{
     QuerySelect,
 };
 use time::OffsetDateTime;
+use toolkit_db::odata::sea_orm_filter::{FieldToColumn, ODataFieldMapping, paginate_odata};
 use toolkit_db::outbox::Outbox;
 use toolkit_db::secure::{
     DbTx, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureUpdateExt, TxAccessMode,
     TxConfig, TxIsolationLevel,
 };
+use toolkit_odata::filter::FilterField;
+use toolkit_odata::{ODataOrderBy, ODataQuery, Page, SortDir};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::AmDbProvider;
 use super::helpers::{TxError, id_eq, map_scope_to_tx};
 use super::pending_deprovision::deletion_recorded;
+use super::reads::map_listing_error;
 use super::user_group::{
-    StoredRequest, find_answer, group_key, read_request, refuse_deleting, store_answer,
-    visible_group, with_tenant_write,
+    LIST_LIMITS, StoredRequest, find_answer, group_key, read_request, refuse_deleting,
+    store_answer, visible_group, with_tenant_write,
 };
 use super::user_group_grant_mode::load_mode;
 use crate::domain::error::DomainError;
 use crate::domain::user_group::grants::GrantMode;
 use crate::domain::user_group::membership::model::{
-    AdditionOutcome, AdmissionLimits, AdmissionSnapshot,
+    AdmissionLimits, AdmissionSnapshot, LinkFilter, MembershipLink,
 };
+use crate::domain::user_group::membership::query::MembershipField;
 use crate::domain::user_group::membership::repo::UserGroupMembershipRepo;
 use crate::domain::user_group::model::UserGroupModel;
 use crate::domain::user_group::replay::{StoredAnswer, Written};
@@ -101,9 +109,7 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
                     return Ok(Written::Replayed(answer));
                 }
                 let group = admissible_group(tx, &scope, link).await?;
-                if load_mode(tx).await? != Some(mode) {
-                    return Err(mode_differs(mode).into());
-                }
+                demand_stored_mode(tx, mode).await?;
                 Ok(Written::Fresh(AdmissionSnapshot {
                     membership_revision: group.membership_revision,
                     deadline: database_time(tx, backend, tenant_id).await? + lifetime,
@@ -123,7 +129,7 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
         mode: GrantMode,
         snapshot: &AdmissionSnapshot,
         record: &ChangeRecord,
-    ) -> Result<AdditionOutcome, DomainError> {
+    ) -> Result<Written<()>, DomainError> {
         let backend = self.db.db().backend();
         let max = self.limits.max_groups_per_user;
         let snapshot = *snapshot;
@@ -141,16 +147,15 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
                     // The same request can have finished while this one was
                     // checked.
                     if let Some(answer) = find_answer(tx, &record).await? {
-                        return Ok(AdditionOutcome::Replayed(answer));
+                        return Ok(Written::Replayed(answer));
                     }
-                    if database_time(tx, backend, tenant_id).await? > snapshot.deadline {
-                        return Ok(AdditionOutcome::OutOfDate);
-                    }
+                    let now = database_time(tx, backend, tenant_id).await?;
                     let group = admissible_group(tx, &scope, link).await?;
-                    if group.membership_revision != snapshot.membership_revision
-                        || load_mode(tx).await? != Some(mode)
+                    demand_stored_mode(tx, mode).await?;
+                    if now > snapshot.deadline
+                        || group.membership_revision != snapshot.membership_revision
                     {
-                        return Ok(AdditionOutcome::OutOfDate);
+                        return Err(out_of_date(group_id).into());
                     }
                     if !link_exists(tx, link).await? {
                         refuse_too_many_groups(tx, link, max).await?;
@@ -158,7 +163,7 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
                         outbox::enqueue(&outbox, tx, &record.event).await?;
                     }
                     store_answer(tx, &record, group_id, || Ok(StoredAnswer::no_content())).await?;
-                    Ok(AdditionOutcome::Committed)
+                    Ok(Written::Fresh(()))
                 })
             })
         })
@@ -200,6 +205,78 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
             })
         })
         .await
+    }
+
+    async fn list(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        filter: &LinkFilter,
+        query: &ODataQuery,
+    ) -> Result<Page<MembershipLink>, DomainError> {
+        let conn = self.db.conn()?;
+        let links = user_group_memberships::Entity::find()
+            .secure()
+            .scope_with(scope)
+            .filter(selection(tenant_id, filter));
+        // The order of a later page comes from its cursor.
+        let mut query = Cow::Borrowed(query);
+        if query.cursor.is_none() {
+            query.to_mut().order = ODataOrderBy::empty()
+                .ensure_tiebreaker(MembershipField::UserId.name(), SortDir::Asc);
+        }
+        paginate_odata::<MembershipField, MembershipODataMapper, _, _, _, _>(
+            links,
+            &conn,
+            &query,
+            (MembershipField::GroupId.name(), SortDir::Asc),
+            LIST_LIMITS,
+            |link| MembershipLink {
+                user_id: link.user_id,
+                group_id: link.group_id,
+            },
+        )
+        .await
+        .map_err(|err| map_listing_error("list_user_group_memberships", err.into()))
+    }
+}
+
+/// The links of one tenant that `filter` selects.
+fn selection(tenant_id: Uuid, filter: &LinkFilter) -> Condition {
+    let in_tenant = Condition::all().add(user_group_memberships::Column::TenantId.eq(tenant_id));
+    in_tenant.add(match filter {
+        LinkFilter::Users(users) => {
+            user_group_memberships::Column::UserId.is_in(users.iter().copied())
+        }
+        LinkFilter::Group(group_id) => user_group_memberships::Column::GroupId.eq(*group_id),
+    })
+}
+
+/// The columns behind the order of the pages.
+struct MembershipODataMapper;
+
+impl FieldToColumn<MembershipField> for MembershipODataMapper {
+    type Column = user_group_memberships::Column;
+
+    fn map_field(field: MembershipField) -> user_group_memberships::Column {
+        match field {
+            MembershipField::UserId => user_group_memberships::Column::UserId,
+            MembershipField::GroupId => user_group_memberships::Column::GroupId,
+        }
+    }
+}
+
+impl ODataFieldMapping<MembershipField> for MembershipODataMapper {
+    type Entity = user_group_memberships::Entity;
+
+    fn extract_cursor_value(
+        link: &user_group_memberships::Model,
+        field: MembershipField,
+    ) -> sea_orm::Value {
+        match field {
+            MembershipField::UserId => link.user_id.into(),
+            MembershipField::GroupId => link.group_id.into(),
+        }
     }
 }
 
@@ -256,15 +333,38 @@ async fn admissible_group(
     Ok(group)
 }
 
-/// AM cannot tell which of the two modes is right, and a wrong one would hand
-/// out roles without a check. The log has the mode, the client does not get it.
-fn mode_differs(mode: GrantMode) -> DomainError {
+/// Refuse an addition while another mode is stored than the one of this
+/// process, or none. AM cannot tell which of the two is right, and a wrong one
+/// would hand out roles without a check.
+///
+/// It is no conflict: the same request would fail here until the operator has
+/// started every process with the same mode. The log has both modes, the client
+/// does not get them.
+async fn demand_stored_mode(tx: &DbTx<'_>, mode: GrantMode) -> Result<(), TxError> {
+    let stored = load_mode(tx).await?.map(|stored| stored.mode);
+    if stored == Some(mode.into()) {
+        return Ok(());
+    }
     tracing::error!(
-        configured = %mode,
-        "the stored grant mode is not the one of this process; no member can be added. All \
-         replicas need the same `user_groups.grants.mode`"
+        process = %mode,
+        stored = %stored.map_or_else(|| "none".to_owned(), |stored| stored.to_string()),
+        "the stored grant mode is not the one of this process; no member can be added. Restart \
+         one replica with the wanted `user_groups.grants.mode` to settle it, also when all \
+         replicas have that setting already"
     );
-    DomainError::service_unavailable("the user group grant mode is being changed")
+    Err(DomainError::service_unavailable("the user group grant mode is being changed").into())
+}
+
+/// The snapshot of an addition is not true any more.
+fn out_of_date(group_id: Uuid) -> DomainError {
+    DomainError::UserGroupConflict {
+        reason: reason::aborted::GROUP_CHANGED,
+        detail: format!(
+            "user group {group_id} changed while the new member was checked, or the checks took \
+             too long. Nothing was changed, and the request can be sent again with the same \
+             `Idempotency-Key`"
+        ),
+    }
 }
 
 #[derive(FromQueryResult)]

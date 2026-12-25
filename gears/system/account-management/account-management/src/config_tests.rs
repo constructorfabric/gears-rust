@@ -560,7 +560,8 @@ fn the_grant_mode_is_one_of_two_words() {
         let cfg = user_groups(&serde_json::json!({ "grants": { "mode": word } })).expect(word);
         assert_eq!(cfg.user_groups.grants.mode, mode);
     }
-    for word in ["Required", "off", ""] {
+    // `closing` can be stored, and nobody can ask for it.
+    for word in ["Required", "closing", "off", ""] {
         user_groups(&serde_json::json!({ "grants": { "mode": word } })).expect_err(word);
     }
 }

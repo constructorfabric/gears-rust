@@ -7,6 +7,7 @@
 
 #![allow(clippy::expect_used, clippy::missing_panics_doc)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -39,6 +40,10 @@ pub struct Policy {
     actions: Vec<&'static str>,
     pub constraints: Mutex<Vec<Constraint>>,
     pub asked: Mutex<Vec<EvaluationRequest>>,
+    /// Whether the policy service says that it cannot answer.
+    pub down: AtomicBool,
+    /// The resource types about which it takes a question and never answers.
+    pub hangs_about: Mutex<Vec<&'static str>>,
 }
 
 impl Policy {
@@ -48,6 +53,8 @@ impl Policy {
             actions: actions.to_vec(),
             constraints: Mutex::new(vec![all_of(vec![owner_in(tenants)])]),
             asked: Mutex::default(),
+            down: AtomicBool::default(),
+            hangs_about: Mutex::default(),
         })
     }
 
@@ -65,7 +72,17 @@ impl AuthZResolverApi for Policy {
         request: EvaluationRequest,
     ) -> Result<EvaluationResponse, CanonicalError> {
         let decision = self.actions.contains(&request.action.name.as_str());
+        let hangs = {
+            let hangs_about = self.hangs_about.lock().expect("lock");
+            hangs_about.contains(&request.resource.resource_type.as_str())
+        };
         self.asked.lock().expect("lock").push(request);
+        if hangs {
+            std::future::pending::<()>().await;
+        }
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CanonicalError::service_unavailable().create());
+        }
         Ok(EvaluationResponse {
             decision,
             context: EvaluationResponseContext {
@@ -144,17 +161,22 @@ pub struct FakeUserGroupRepo {
     pub answer: Mutex<Option<StoredAnswer>>,
     /// How many expired answers there are.
     pub expired: Mutex<u64>,
+    /// Whether the database does not answer a listing.
+    pub down: AtomicBool,
 }
 
 impl FakeUserGroupRepo {
     /// Store an active group at version 1 and return its id.
     pub fn seed(&self, tenant_id: Uuid, name: &str) -> Uuid {
         let id = Uuid::new_v4();
-        self.groups
-            .lock()
-            .expect("lock")
-            .push(model(tenant_id, id, name));
+        self.seed_as(tenant_id, id, name);
         id
+    }
+
+    /// Like [`Self::seed`], with a given id.
+    pub fn seed_as(&self, tenant_id: Uuid, id: Uuid, name: &str) {
+        let group = model(tenant_id, id, name);
+        self.groups.lock().expect("lock").push(group);
     }
 
     /// The calls since the last time this was asked.
@@ -247,6 +269,9 @@ impl UserGroupRepo for FakeUserGroupRepo {
         query: &ODataQuery,
     ) -> Result<Page<UserGroupModel>, DomainError> {
         self.record(RepoCall::List(query.clone()));
+        if self.down.load(Ordering::SeqCst) {
+            return Err(DomainError::service_unavailable("no database"));
+        }
         let groups = self.groups.lock().expect("lock");
         let items = groups
             .iter()

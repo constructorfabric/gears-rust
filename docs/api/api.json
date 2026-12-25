@@ -13300,6 +13300,42 @@
         ],
         "type": "object"
       },
+      "Page_UserGroupMemberDto": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UserGroupMemberDto"
+            },
+            "type": "array"
+          },
+          "page_info": {
+            "$ref": "#/components/schemas/PageInfo"
+          }
+        },
+        "required": [
+          "items",
+          "page_info"
+        ],
+        "type": "object"
+      },
+      "Page_UserGroupMembershipDto": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/UserGroupMembershipDto"
+            },
+            "type": "array"
+          },
+          "page_info": {
+            "$ref": "#/components/schemas/PageInfo"
+          }
+        },
+        "required": [
+          "items",
+          "page_info"
+        ],
+        "type": "object"
+      },
       "Page_UsersInfoUserDto": {
         "properties": {
           "items": {
@@ -28973,6 +29009,65 @@
         ],
         "type": "object"
       },
+      "UserGroupMemberDto": {
+        "description": "A member of a user group. A name that the caller may not read, or that\ncannot be read at the moment, is absent.",
+        "properties": {
+          "display_name": {
+            "description": "Needs the permission to list users.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "username": {
+            "description": "Needs the permission to list users.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "user_id"
+        ],
+        "type": "object"
+      },
+      "UserGroupMembershipDto": {
+        "description": "The link between a user and a user group. A name that the caller may not\nread, or that cannot be read at the moment, is absent.",
+        "properties": {
+          "group_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "group_name": {
+            "description": "Needs the permission to read this user group.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_display_name": {
+            "description": "Needs the permission to list users.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "group_id"
+        ],
+        "type": "object"
+      },
       "UserGroupStateDto": {
         "description": "Lifecycle state of a user group. Mirrors\n[`account_management_sdk::UserGroupState`].",
         "enum": [
@@ -33369,9 +33464,164 @@
         ]
       }
     },
+    "/account-management/v1/tenants/{tenant_id}/user-group-memberships": {
+      "get": {
+        "description": "List the groups of 1 to 100 users, or the members of one group, as pairs of ids ordered by `user_id` and then by `group_id`. `$filter` is required and is exactly one of `user_id in (...)` and `group_id eq ...`. Anything else is 400, and there is no way to ask for all links of the tenant. A link to a group that the caller may not see is left out. A user without a visible link gives no row, whether or not the user exists. A group in `$filter` that the caller may not see is the same 404 as one that does not exist. `group_name` needs the permission to read the group, and `user_display_name` the permission to list users. A name that is not permitted or cannot be read in time is absent, and the link is there all the same. `limit` is 1 to 100, anything else is 400. `$orderby` and `$select` are 400. A cursor continues only the list it was issued for: with another `$filter`, tenant, caller or visibility of the caller it is 400 `FILTER_MISMATCH`.",
+        "operationId": "account_management.list_user_group_memberships",
+        "parameters": [
+          {
+            "description": "UUID of the tenant that owns the user groups",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Number of rows per page, 1 to 100. Default 50.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Cursor for pagination",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "OData v4 filter expression\n- user_id: in\n- group_id: eq",
+            "in": "query",
+            "name": "$filter",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_UserGroupMembershipDto"
+                }
+              }
+            },
+            "description": "Page of links"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Policy service or database unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List the links between users and user groups",
+        "tags": [
+          "User Groups"
+        ],
+        "x-odata-filter": {
+          "allowedFields": {
+            "group_id": [
+              "eq"
+            ],
+            "user_id": [
+              "in"
+            ]
+          }
+        }
+      }
+    },
     "/account-management/v1/tenants/{tenant_id}/user-groups": {
       "get": {
-        "description": "List the user groups of the tenant that the caller may see, also the ones that are being deleted. The default order is by `name` and then by `id`. `$filter` and `$orderby` accept `id` and `name`. On `name`, `eq`, `ne` and `in` regard letter case. `contains`, `startswith` and `endswith` regard it on PostgreSQL, and ignore it for ASCII letters on SQLite. `limit` is 1 to 100, anything else is 400. A cursor continues only the list it was issued for: with another `$filter`, tenant, caller or visibility of the caller it is 400 `FILTER_MISMATCH`.",
+        "description": "List the user groups of the tenant that the caller may see, also the ones that are being deleted. The default order is by `name` and then by `id`. `$filter` and `$orderby` accept `id` and `name`. A text that is compared with `name` is composed (Unicode NFC) like the stored names. `eq`, `ne` and `in` regard letter case. `contains`, `startswith` and `endswith` regard it on PostgreSQL, and ignore it for ASCII letters on SQLite. `$select` is 400. `limit` is 1 to 100, anything else is 400. A cursor continues only the list it was issued for: with another `$filter`, tenant, caller or visibility of the caller it is 400 `FILTER_MISMATCH`.",
         "operationId": "account_management.list_user_groups",
         "parameters": [
           {
@@ -34067,6 +34317,452 @@
         ]
       }
     },
+    "/account-management/v1/tenants/{tenant_id}/user-groups/{group_id}/members": {
+      "get": {
+        "description": "List the users of the group, ordered by `user_id`. The group may be in any state. A group that does not exist and a group that the caller may not see give the same 404. `display_name` and `username` need the permission to list users. Without it, or when the identity provider does not give them, they are absent and the member is there all the same. `limit` is 1 to 100, anything else is 400. `$filter`, `$orderby` and `$select` are 400. A cursor continues only the list it was issued for: with another group, tenant, caller or visibility of the caller it is 400 `FILTER_MISMATCH`.",
+        "operationId": "account_management.list_user_group_members",
+        "parameters": [
+          {
+            "description": "UUID of the tenant that owns the user groups",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "User group UUID",
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Number of rows per page, 1 to 100. Default 50.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Cursor for pagination",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Page_UserGroupMemberDto"
+                }
+              }
+            },
+            "description": "Page of members"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Policy service or database unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List the members of a user group",
+        "tags": [
+          "User Groups"
+        ]
+      }
+    },
+    "/account-management/v1/tenants/{tenant_id}/user-groups/{group_id}/members/{user_id}": {
+      "delete": {
+        "description": "Make sure that the user is not a member of the group. The answer is the same for a user who is not a member or does not exist. Neither the identity provider nor the grant authority is asked. It works while the group is being deleted, and in a deployment that does not use the user groups of AM any more. An `Idempotency-Key` is optional.",
+        "operationId": "account_management.remove_user_group_member",
+        "parameters": [
+          {
+            "description": "UUID of the tenant that owns the user groups",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "User group UUID",
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "User UUID, as the identity provider issued it",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The user is not a member",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` when this is the stored answer to a repeated request. Absent otherwise.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Policy service or database unavailable, or too many changes in the tenant are waiting"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Remove a user from a user group",
+        "tags": [
+          "User Groups"
+        ]
+      },
+      "put": {
+        "description": "Make the user a member of the group. The answer is the same for a user who is a member already. AM first confirms with the identity provider that the tenant has this user, and asks the grant authority whether the caller may assign the roles of the group. A user that does not exist, a user of another tenant and a service account give the same 404. `Idempotency-Key` is required: without it a client that repeats a request after a lost answer would undo a removal in between. Do not repeat a request after 24 hours, but read the members and send a new key. 403 has `context.reason = CROSS_TENANT_DENIED` when the caller may not add members, and the reason of the grant authority when the caller may not assign a role of the group, or `REFUSED_BY_GRANT_AUTHORITY` if it gave none that can be passed on. 409 has `GROUP_DELETING` or `USER_DELETION_PENDING` for a group or a user that is being deleted. It has `GROUP_CHANGED` when a member was removed from the group while the new one was checked, or the checks took longer than 60 seconds. AM does not start again by itself, because a removal that was confirmed must stay. After `GROUP_CHANGED` and `SERIALIZATION_CONFLICT` nothing was changed, and the same request can be sent again with the same key. 429 has a violation with the subject `user_group_memberships` for a user who is in as many groups as the deployment allows. A deployment that does not use the user groups of AM answers 400 with a violation of type `USER_GROUPS_DISABLED`.",
+        "operationId": "account_management.add_user_group_member",
+        "parameters": [
+          {
+            "description": "UUID of the tenant that owns the user groups",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "User group UUID",
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "User UUID, as the identity provider issued it",
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The user is a member",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` when this is the stored answer to a repeated request. Absent otherwise.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The caller may not add members, or may not assign a role of the group"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "No such tenant, group or user for this caller"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The group or the user is being deleted, or the checks were out of date. In the second case the same request can be sent again with the same key"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The user is in as many groups as the deployment allows"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "501": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The identity provider cannot read a single user"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The identity provider, the grant authority, the policy service or the database gives no answer, too many changes in the tenant are waiting, or the grant mode is being changed"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Add a user to a user group",
+        "tags": [
+          "User Groups"
+        ],
+        "x-toolkit-request-timeout": "1m 10s"
+      }
+    },
     "/account-management/v1/tenants/{tenant_id}/users": {
       "get": {
         "description": "List users provisioned in the tenant via the configured IdP plugin. Filter via OData `$filter` over `id` (Uuid), `username`, `email`, `display_name`, `first_name`, `last_name` (String) with operators `eq`, `ne`, `in`, and `contains` / `startswith` / `endswith` on String fields (case-insensitive); combine via `and` / `or` / `not`. Sort via `$orderby` over the same fields (default: `username ASC, id ASC` with `id ASC` tiebreaker appended even when the caller supplies their own order). `$filter=id eq <uuid>` with `limit=1` (the toolkit-style page-size param; `$top` is not honoured) narrows the listing to one user; an empty page is a success, not a 404. The listing shows the users the provider keeps as members of the tenant, so an empty page is not proof that the user is absent: a user can be bound to the tenant without being such a member, for example the platform administrator bound at bootstrap. Cursor pagination is opaque; caller MUST NOT change `$filter` or `$orderby` between continuation requests with the same cursor. AM persists no local user state; every read is a pass-through to the IdP.",
@@ -34435,7 +35131,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}/users/{user_id}": {
       "delete": {
-        "description": "Deprovision a user from the tenant via the configured IdP plugin. Idempotent: returns 204 No Content whether the IdP removed the row or reported the user as already absent; a subsequent retry of the same DELETE also returns 204. Provider implementations MUST NOT silently no-op on a genuinely supported mutating operation -- unsupported deprovision surfaces as `code=idp_unsupported_operation`. Two answers mean that the user still exists and nothing was changed. 400 (`code=validation`): the provider holds the user but does not manage it, for example the platform administrator bound at bootstrap; delete such a user in the IdP. 500 (`code=internal`): the provider has a record with this id but cannot verify its tenant or type; a retry does not help until the record is repaired in the IdP.",
+        "description": "Deprovision a user from the tenant via the configured IdP plugin. Idempotent: returns 204 No Content whether the IdP removed the row or reported the user as already absent; a subsequent retry of the same DELETE also returns 204. Provider implementations MUST NOT silently no-op on a genuinely supported mutating operation -- unsupported deprovision surfaces as `code=idp_unsupported_operation`. Two answers mean that the user still exists and nothing was changed. 400 (`code=validation`): the provider holds the user but does not manage it, for example the platform administrator bound at bootstrap; delete such a user in the IdP. 500 (`code=internal`): the provider has a record with this id but cannot verify its tenant or type; a retry does not help until the record is repaired in the IdP. AM records the start of the deletion first, and takes turns for that with the changes of user groups in the tenant. If they keep the database busy, the answer is 409 (`context.reason = SERIALIZATION_CONFLICT`), and if too many of them wait, it is 503. The IdP was not asked to delete the user then, and the request can be repeated. Both can happen also in a deployment that does not use user groups, when many users are deleted at once.",
         "operationId": "account_management.delete_tenant_user",
         "parameters": [
           {
@@ -34509,7 +35205,7 @@
                 }
               }
             },
-            "description": "Conflict"
+            "description": "Other changes in the tenant kept the database busy; the IdP was not asked to delete the user, and the request can be repeated"
           },
           "429": {
             "content": {
@@ -34549,7 +35245,7 @@
                 }
               }
             },
-            "description": "IdP unavailable (transport failure or timeout)"
+            "description": "IdP unavailable (transport failure or timeout), or too many changes in the tenant are waiting; in the second case the IdP was not asked to delete the user, and the request can be repeated"
           }
         },
         "security": [

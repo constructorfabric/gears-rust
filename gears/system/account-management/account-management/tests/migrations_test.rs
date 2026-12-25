@@ -586,9 +586,16 @@ async fn m0012_holds_one_known_grant_mode() {
     let db = fresh_sqlite().await;
     Migrator::up(&db, None).await.expect("up");
 
-    for (what, id, mode) in [("another id", 2, 0), ("an unknown mode", 1, 2)] {
+    for (what, id, mode) in [("another id", 2, 0), ("an unknown mode", 1, 3)] {
         let refused = insert_grant_mode(&db, id, mode).await;
         assert!(refused.is_err(), "{what} MUST be refused");
+    }
+    // Disabled, required and closing.
+    for mode in 0..=2 {
+        insert_grant_mode(&db, 1, mode).await.expect("a known mode");
+        db.execute_raw(stmt(&db, "DELETE FROM user_group_grant_mode"))
+            .await
+            .expect("delete");
     }
     insert_grant_mode(&db, 1, 1).await.expect("the mode");
 

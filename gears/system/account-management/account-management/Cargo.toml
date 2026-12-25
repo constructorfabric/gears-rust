@@ -126,6 +126,11 @@ serde-saphyr = { workspace = true }
 # (`tests/api_users_test.rs`): what the route admits is what the plugin
 # must be able to evaluate.
 static-idp-plugin = { package = "cf-gears-static-idp-plugin", path = "../plugins/static-idp-plugin" }
+# The real Keycloak plugin over a mock of Keycloak
+# (`tests/user_point_read_keycloak.rs`): which requests AM causes there.
+keycloak-idp-plugin = { package = "cf-gears-keycloak-idp-plugin", path = "../plugins/keycloak-idp-plugin" }
+credstore-sdk = { package = "cf-gears-credstore-sdk", path = "../../../credstore/credstore-sdk" }
+wiremock = { workspace = true }
 # `no-env-filter` accepts events with `target: "am.*"` (otherwise the
 # default `{crate}=trace` filter rejects custom targets, hiding the
 # very `am.retention` events the redaction tests need to inspect).

@@ -6,6 +6,7 @@ pub mod me;
 pub mod metadata;
 pub mod service_accounts;
 pub mod tenants;
+pub mod user_group_members;
 pub mod user_groups;
 pub mod users;
 
@@ -24,6 +25,10 @@ pub(crate) use service_accounts::{
 pub(crate) use tenants::{
     create_tenant, delete_tenant, erase_tenant, get_tenant, list_tenant_children, suspend_tenant,
     unsuspend_tenant, update_tenant,
+};
+pub(crate) use user_group_members::{
+    add_user_group_member, list_user_group_members, list_user_group_memberships,
+    remove_user_group_member,
 };
 pub(crate) use user_groups::{
     create_user_group, get_user_group, list_user_groups, update_user_group,
