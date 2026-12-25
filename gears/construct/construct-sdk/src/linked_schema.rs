@@ -694,6 +694,18 @@ fn default_entries() -> Vec<NodeKind> {
                 opt("note", text("A note on the value.", 500)),
             ],
         ),
+        NodeKind {
+            name: "fact",
+            description: "A plain fact about the person that fits no other kind: where they live, an allergy, a pet, a habit or a taste. `label` is its short key, two to four words in the person's language, a Title Case noun phrase such as \"Home City\" or \"Favorite Sports Team\"; `value` is the fact. Keep one fact per key: when the profile holds a fact whose key means the same, replace its value, never add a second key.".to_owned(),
+            owner: Owner::Kinds(vec!["me"]),
+            reference: false,
+            single: false,
+            key: "label",
+            properties: vec![
+                req("label", text("The short key of the fact, as the person would name it.", 60)),
+                req("value", text("The fact itself, in the person's words.", 1000)),
+            ],
+        },
         reference(
             "ticket",
             "A ticket in a tracker, where a commitment is followed. In a chat message, a ticket the person names is one they work with, also when the message only asks the assistant to read or act on it: add it, and do not store the request. This does not change the rule for screen text.",
