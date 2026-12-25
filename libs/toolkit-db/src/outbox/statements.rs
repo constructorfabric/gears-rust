@@ -1139,17 +1139,28 @@ fn advance_processed_seq(dialect: Dialect, tables: &OutboxTables) -> String {
     }
 }
 
+/// One attempt more, up to the largest number the `SMALLINT` column and the `i16` it is read into
+/// hold. Without the ceiling a partition whose handler never succeeds fails every lease from there
+/// on, and stays stuck after the handler has recovered.
+pub(super) fn next_attempt() -> String {
+    format!(
+        "CASE WHEN attempts < {} THEN attempts + 1 ELSE attempts END",
+        i16::MAX
+    )
+}
+
 fn record_retry(dialect: Dialect, tables: &OutboxTables) -> String {
+    let next = next_attempt();
     match dialect {
         Dialect::Postgres | Dialect::Sqlite => format!(
             "UPDATE {} \
-             SET attempts = attempts + 1, last_error = $1 \
+             SET attempts = {next}, last_error = $1 \
              WHERE partition_id = $2",
             tables.processor()
         ),
         Dialect::MySql => format!(
             "UPDATE {} \
-             SET attempts = attempts + 1, last_error = ? \
+             SET attempts = {next}, last_error = ? \
              WHERE partition_id = ?",
             tables.processor()
         ),
@@ -1174,11 +1185,12 @@ fn insert_dead_letter(dialect: Dialect, tables: &OutboxTables) -> String {
 }
 
 fn lease_acquire(dialect: Dialect, tables: &OutboxTables) -> String {
+    let next = next_attempt();
     match dialect {
         Dialect::Postgres => format!(
             "UPDATE {} \
              SET locked_by = $1, locked_until = NOW() + $2 * INTERVAL '1 second', \
-                 attempts = attempts + 1 \
+                 attempts = {next} \
              WHERE partition_id = $3 \
                AND (locked_by IS NULL OR locked_until < NOW()) \
              RETURNING processed_seq, attempts",
@@ -1187,7 +1199,7 @@ fn lease_acquire(dialect: Dialect, tables: &OutboxTables) -> String {
         Dialect::Sqlite => format!(
             "UPDATE {} \
              SET locked_by = $1, locked_until = datetime('now', '+' || $2 || ' seconds'), \
-                 attempts = attempts + 1 \
+                 attempts = {next} \
              WHERE partition_id = $3 \
                AND (locked_by IS NULL OR locked_until < datetime('now')) \
              RETURNING processed_seq, attempts",
@@ -1196,7 +1208,7 @@ fn lease_acquire(dialect: Dialect, tables: &OutboxTables) -> String {
         Dialect::MySql => format!(
             "UPDATE {} \
              SET locked_by = ?, locked_until = DATE_ADD(NOW(6), INTERVAL ? SECOND), \
-                 attempts = attempts + 1 \
+                 attempts = {next} \
              WHERE partition_id = ? \
                AND (locked_by IS NULL OR locked_until < NOW(6))",
             tables.processor()
