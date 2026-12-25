@@ -24,7 +24,7 @@ use crate::domain::tenant::model::{NewTenant, TenantModel, TenantStatus, erased_
 use crate::domain::tenant::retention::{HardDeleteEligibility, HardDeleteOutcome};
 use crate::infra::storage::entity::{
     conversion_requests, pending_user_deprovisions, tenant_closure, tenant_idp_metadata,
-    tenant_metadata, tenants,
+    tenant_metadata, tenants, user_group_write_state,
 };
 
 use super::TenantRepoImpl;
@@ -1105,6 +1105,29 @@ pub(super) async fn hard_delete_one(
                     )
                     .secure()
                     .scope_with(&AccessScope::allow_all())
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_to_tx)?;
+
+                // The row that orders the tenant's user-group writes next. On
+                // SQLite `m0010_create_user_groups` declares no cascade for it.
+                user_group_write_state::Entity::delete_many()
+                    .filter(Condition::all().add(user_group_write_state::Column::TenantId.eq(id)))
+                    .secure()
+                    .scope_with(&AccessScope::allow_all())
+                    .exec(tx)
+                    .await
+                    .map_err(map_scope_to_tx)?;
+
+                // The user groups themselves next. AM refuses to delete a
+                // tenant that has one, but a replica from before user groups
+                // existed (a rolling update, or a rollback of the binary) does
+                // not look at them. The groups reference the tenant without a
+                // cascade, so a group that is left over would make every tick
+                // fail here, after the hooks and the IdP calls ran again.
+                crate::infra::storage::entity::user_groups::Entity::delete_many()
+                    .secure()
+                    .scope_with(&AccessScope::for_tenant(id))
                     .exec(tx)
                     .await
                     .map_err(map_scope_to_tx)?;

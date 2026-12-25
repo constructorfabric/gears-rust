@@ -225,6 +225,11 @@ pub enum DomainError {
     #[error("metadata entry not found: {detail}")]
     MetadataEntryNotFound { detail: String, entry: String },
 
+    /// User-group lookup miss. A group that is absent, belongs to another
+    /// tenant or is outside the caller's scope gives the same error.
+    #[error("user group not found: {detail}")]
+    UserGroupNotFound { detail: String, resource: String },
+
     // ---- Aborted / version mismatch (HTTP 409) ----
     /// `UpsertMetadataRequest::expected_version` did not match the
     /// stored row's `version`. Lifted to
@@ -239,6 +244,23 @@ pub enum DomainError {
         entry: String,
         expected: i64,
         current: i64,
+    },
+
+    // ---- FailedPrecondition / conditional request (HTTP 412) ----
+    /// The version the caller expected is not the stored version of the user
+    /// group. The caller must read the group again before it repeats the
+    /// change.
+    #[error("user group precondition failed: {detail}")]
+    UserGroupPreconditionFailed { detail: String },
+
+    // ---- Aborted / user-group state (HTTP 409) ----
+    /// The stored groups of the tenant refuse the change. `reason` is
+    /// `GROUP_DELETING` or `GROUP_NAME_TAKEN` from
+    /// [`account_management_sdk::reason::aborted`].
+    #[error("user group conflict ({reason}): {detail}")]
+    UserGroupConflict {
+        reason: &'static str,
+        detail: String,
     },
 
     // ---- AlreadyExists (HTTP 409) ----

@@ -1,0 +1,113 @@
+//! Value types of a user group.
+
+use time::OffsetDateTime;
+use toolkit_macros::domain_model;
+use uuid::Uuid;
+
+use crate::domain::error::DomainError;
+
+/// Characters (not bytes) a group name may have after trimming.
+pub const MAX_NAME_CHARS: usize = 255;
+
+/// Lifecycle state of a user group.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserGroupState {
+    Active,
+    /// The group is being deleted. It is still readable and holds its name,
+    /// but it accepts no edit.
+    Deleting,
+}
+
+impl UserGroupState {
+    /// The `SMALLINT` encoding of the `user_groups.state` column.
+    #[must_use]
+    pub const fn as_smallint(self) -> i16 {
+        match self {
+            Self::Active => 0,
+            Self::Deleting => 1,
+        }
+    }
+
+    /// Decode `user_groups.state`. `None` for a value outside `{0, 1}`.
+    #[must_use]
+    pub const fn from_smallint(value: i16) -> Option<Self> {
+        match value {
+            0 => Some(Self::Active),
+            1 => Some(Self::Deleting),
+            _ => None,
+        }
+    }
+}
+
+/// A stored user group.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserGroupModel {
+    pub tenant_id: Uuid,
+    pub id: Uuid,
+    pub name: String,
+    pub state: UserGroupState,
+    /// Starts at 1. Every change of name or state adds one.
+    pub version: i64,
+    /// Starts at 0. Invalidates a membership addition that was checked
+    /// against an older state of the group.
+    pub membership_revision: i64,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
+}
+
+/// A group to create. The caller issues `id` and passes `name` through
+/// [`normalize_group_name`] first.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewUserGroup {
+    pub tenant_id: Uuid,
+    pub id: Uuid,
+    pub name: String,
+}
+
+/// A change to a group. `None` keeps the current value.
+#[domain_model]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserGroupPatch {
+    /// The new name, already passed through [`normalize_group_name`].
+    pub name: Option<String>,
+}
+
+/// Trim a group name and check that it has 1 to [`MAX_NAME_CHARS`]
+/// characters.
+///
+/// # Errors
+///
+/// [`DomainError::Validation`] when the name is blank or too long. The
+/// detail does not repeat the name.
+pub fn normalize_group_name(raw: &str) -> Result<String, DomainError> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err(DomainError::Validation {
+            detail: "user group name must not be blank".to_owned(),
+        });
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(DomainError::Validation {
+            detail: format!("user group name must have at most {MAX_NAME_CHARS} characters"),
+        });
+    }
+    Ok(name.to_owned())
+}
+
+/// The form of a normalized name that is unique in a tenant: two names that
+/// differ only in case have the same key.
+///
+/// It is computed here and not with the `lower()` of the database, because
+/// that function covers only ASCII on `SQLite`.
+#[must_use]
+pub fn group_name_key(name: &str) -> String {
+    name.to_lowercase()
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "model_tests.rs"]
+mod model_tests;

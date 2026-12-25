@@ -36,6 +36,14 @@ pub mod aborted {
     /// and matching the name it submitted, then either rotates that
     /// entry's secret or revokes it and provisions again.
     pub const AMBIGUOUS_OUTCOME: &str = "AMBIGUOUS_OUTCOME";
+
+    /// The user group is being deleted and accepts no edit.
+    pub const GROUP_DELETING: &str = "GROUP_DELETING";
+
+    /// Another user group of the tenant has the same name, compared without
+    /// regard to case. The caller may not be allowed to see that group, so
+    /// the error says nothing about it.
+    pub const GROUP_NAME_TAKEN: &str = "GROUP_NAME_TAKEN";
 }
 
 /// Wire `reason` values for [`CanonicalError::PermissionDenied`]

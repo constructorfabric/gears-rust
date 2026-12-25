@@ -15,6 +15,9 @@ use toolkit_canonical_errors::{CanonicalError, InvalidArgument};
 
 use crate::domain::error::{DomainError, UnsupportedResource};
 
+/// The user-group resource type as it appears on the wire.
+const USER_GROUP_RESOURCE_TYPE: &str = gts_id!("cf.core.am.user_group.v1~");
+
 /// Run a `DomainError` through the single canonical ladder.
 fn round_trip(d: DomainError) -> CanonicalError {
     CanonicalError::from(d)
@@ -332,6 +335,19 @@ fn metadata_entry_not_found_uses_metadata_resource_type_with_chained_type_id_as_
     );
 }
 
+#[test]
+fn user_group_not_found_maps_to_404_with_the_user_group_resource() {
+    let group_id = "11111111-2222-3333-4444-555555555555";
+    let canonical = round_trip(DomainError::UserGroupNotFound {
+        detail: format!("user group {group_id} not found"),
+        resource: group_id.to_owned(),
+    });
+    assert_eq!(canonical.status_code(), 404);
+    assert_eq!(canonical.resource_name(), Some(group_id));
+    assert_eq!(canonical.resource_type(), Some(USER_GROUP_RESOURCE_TYPE));
+    assert!(matches!(canonical, CanonicalError::NotFound { .. }));
+}
+
 // ---------------------------------------------------------------------------
 // AlreadyExists (HTTP 409)
 // ---------------------------------------------------------------------------
@@ -602,6 +618,43 @@ fn metadata_version_mismatch_maps_to_aborted_409_with_reason() {
         ctx.reason, "METADATA_VERSION_MISMATCH",
         "envelope MUST pin the `METADATA_VERSION_MISMATCH` reason token"
     );
+}
+
+#[test]
+fn user_group_conflict_maps_to_aborted_409_with_its_reason() {
+    for reason in ["GROUP_DELETING", "GROUP_NAME_TAKEN"] {
+        let canonical = round_trip(DomainError::UserGroupConflict {
+            reason,
+            detail: "refused".to_owned(),
+        });
+        assert_eq!(canonical.status_code(), 409);
+        assert_eq!(canonical.resource_type(), Some(USER_GROUP_RESOURCE_TYPE));
+        assert_eq!(canonical.detail(), "refused");
+        let CanonicalError::Aborted { ctx, .. } = canonical else {
+            panic!("expected Aborted variant");
+        };
+        assert_eq!(ctx.reason, reason);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// FailedPrecondition (HTTP 412, conditional requests)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn user_group_precondition_failed_maps_to_412() {
+    let canonical = round_trip(DomainError::UserGroupPreconditionFailed {
+        detail: "stale version".to_owned(),
+    });
+    assert_eq!(canonical.status_code(), 412);
+    assert_eq!(canonical.resource_type(), Some(USER_GROUP_RESOURCE_TYPE));
+    let CanonicalError::FailedPrecondition { ctx, .. } = canonical else {
+        panic!("expected FailedPrecondition variant");
+    };
+    assert_eq!(ctx.violations.len(), 1);
+    assert_eq!(ctx.violations[0].subject, "request");
+    assert_eq!(ctx.violations[0].type_, "PRECONDITION_FAILED");
+    assert_eq!(ctx.violations[0].description, "stale version");
 }
 
 // ---------------------------------------------------------------------------

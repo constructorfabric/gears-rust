@@ -558,6 +558,10 @@ pub(super) async fn schedule_deletion(
         let scope = scope.clone();
         Box::new(move |tx: &DbTx<'_>| {
             Box::pin(async move {
+                // First, before any read: a user-group write holds this row
+                // until it commits. The group check below then sees its group,
+                // or the write sees the deleted tenant.
+                super::user_group::lock_tenant_writes(tx, id).await?;
                 let existing = tenants::Entity::find()
                     .secure()
                     .scope_with(&scope)
@@ -634,6 +638,12 @@ pub(super) async fn schedule_deletion(
                     .map_err(map_scope_to_tx)?;
                 if child_count > 0 {
                     return Err(DomainError::TenantHasChildren.into());
+                }
+                if super::user_group::tenant_has_group(tx, id).await? {
+                    return Err(DomainError::TenantHasResources {
+                        blocker: "a user group remains".to_owned(),
+                    }
+                    .into());
                 }
 
                 let mut upd = tenants::Entity::update_many()

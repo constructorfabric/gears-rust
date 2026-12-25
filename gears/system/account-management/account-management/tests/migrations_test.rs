@@ -250,3 +250,133 @@ async fn m0006_up_down_up_roundtrip_preserves_audit_columns() {
         "audit column MUST round-trip a written value end-to-end after up/down/up"
     );
 }
+
+// ────────────────────────────────────────────────────────────────────
+// m0010: user groups
+// ────────────────────────────────────────────────────────────────────
+
+const GROUP_ID: &str = "00000000-0000-0000-0000-00000000dddd";
+const OTHER_GROUP_ID: &str = "00000000-0000-0000-0000-00000000eeee";
+
+async fn insert_group(
+    db: &DatabaseConnection,
+    id: &str,
+    name: &str,
+    state: i16,
+    version: i64,
+    membership_revision: i64,
+) -> Result<(), sea_orm::DbErr> {
+    db.execute_raw(stmt(
+        db,
+        format!(
+            "INSERT INTO user_groups \
+             (tenant_id, id, name, name_key, state, version, membership_revision) \
+             VALUES ('{TENANT_ID}', '{id}', '{name}', '{name}', {state}, {version}, \
+                     {membership_revision})"
+        ),
+    ))
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn m0010_checks_name_state_and_versions() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    seed_tenant_and_pending_conversion(&db).await;
+
+    let too_long = "n".repeat(256);
+    for (what, name, state, version, membership_revision) in [
+        ("blank name", "", 0, 1, 0),
+        ("name of 256 characters", too_long.as_str(), 0, 1, 0),
+        ("unknown state", "group", 2, 1, 0),
+        ("version 0", "group", 0, 0, 0),
+        ("negative membership revision", "group", 0, 1, -1),
+    ] {
+        let refused = insert_group(&db, GROUP_ID, name, state, version, membership_revision).await;
+        assert!(refused.is_err(), "{what} MUST be refused");
+    }
+
+    let longest = "n".repeat(255);
+    insert_group(&db, GROUP_ID, &longest, 1, 1, 0)
+        .await
+        .expect("255 characters and state deleting are valid");
+}
+
+#[tokio::test]
+async fn m0010_keeps_a_group_id_unique_across_tenants() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    seed_tenant_and_pending_conversion(&db).await;
+    let other_tenant = REQUESTER;
+    db.execute_raw(stmt(
+        &db,
+        format!(
+            "INSERT INTO tenants (id, parent_id, name, status, self_managed, \
+             tenant_type_uuid, depth) \
+             VALUES ('{other_tenant}', '{TENANT_ID}', 'child', 1, 0, '{TENANT_ID}', 1)"
+        ),
+    ))
+    .await
+    .expect("seed second tenant");
+    insert_group(&db, GROUP_ID, "group", 0, 1, 0)
+        .await
+        .expect("first group");
+
+    let repeated = db
+        .execute_raw(stmt(
+            &db,
+            format!(
+                "INSERT INTO user_groups \
+                 (tenant_id, id, name, name_key, state, version, membership_revision) \
+                 VALUES ('{other_tenant}', '{GROUP_ID}', 'group', 'group', 0, 1, 0)"
+            ),
+        ))
+        .await;
+
+    assert!(
+        repeated.is_err(),
+        "the same group id MUST be refused in another tenant"
+    );
+}
+
+#[tokio::test]
+async fn m0010_keeps_a_name_key_unique_in_its_tenant() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    seed_tenant_and_pending_conversion(&db).await;
+    insert_group(&db, GROUP_ID, "group", 0, 1, 0)
+        .await
+        .expect("first group");
+
+    let repeated = insert_group(&db, OTHER_GROUP_ID, "group", 1, 1, 0).await;
+
+    assert!(
+        repeated.is_err(),
+        "a second group with the same name key MUST be refused, whatever its state"
+    );
+}
+
+#[tokio::test]
+async fn m0010_up_down_up_roundtrip() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    let steps_to_before_m0010 =
+        u32::try_from(Migrator::migrations().len() - 9).expect("the migration count fits in u32");
+
+    Migrator::down(&db, Some(steps_to_before_m0010))
+        .await
+        .expect("down to pre-m0010");
+    for table in ["user_groups", "user_group_write_state"] {
+        let probe = db
+            .execute_raw(stmt(&db, format!("SELECT tenant_id FROM {table} LIMIT 0")))
+            .await;
+        assert!(probe.is_err(), "{table} MUST be gone after the rollback");
+    }
+
+    Migrator::up(&db, None).await.expect("up again");
+    seed_tenant_and_pending_conversion(&db).await;
+    insert_group(&db, OTHER_GROUP_ID, "group", 0, 1, 0)
+        .await
+        .expect("the table works after the round trip");
+}

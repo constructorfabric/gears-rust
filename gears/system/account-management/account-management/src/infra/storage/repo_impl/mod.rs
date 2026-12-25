@@ -15,11 +15,13 @@ pub mod pending_deprovision;
 mod reads;
 mod retention;
 mod updates;
+pub mod user_group;
 
 pub use conversion::ConversionRepoImpl;
 pub use hierarchy_read::TenantHierarchyReadAdapter;
 pub use metadata::MetadataRepoImpl;
 pub use pending_deprovision::PendingDeprovisionRepoImpl;
+pub use user_group::UserGroupRepoImpl;
 
 use std::collections::HashMap;
 use std::sync::Arc;

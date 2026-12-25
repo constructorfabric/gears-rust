@@ -42,7 +42,7 @@
 //! [ADR 0005]: ../../../../../../docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
 
 use account_management_sdk::{field, precondition, quota, reason};
-use toolkit_canonical_errors::{CanonicalError, resource_error};
+use toolkit_canonical_errors::{CanonicalError, Http, resource_error};
 use tracing::warn;
 
 use crate::domain::error::{DomainError, UnsupportedResource};
@@ -82,6 +82,10 @@ pub(crate) struct ConversionRequestResource;
 #[resource_error(gts_id!("cf.core.am.service_account.v1~"))]
 /// Resource marker for service-account errors (`resource_type` in the canonical envelope).
 pub(crate) struct ServiceAccountResource;
+
+#[resource_error(gts_id!("cf.core.am.user_group.v1~"))]
+/// Resource marker for user-group errors.
+pub(crate) struct UserGroupResource;
 
 /// Curated public `field_violations[].description` for one
 /// [`DomainError::IdpFieldNotWritable`] attribute. Derived from the typed
@@ -297,7 +301,30 @@ impl From<DomainError> for CanonicalError {
                     .create()
             }
 
+            DomainError::UserGroupNotFound { detail, resource } => {
+                UserGroupResource::not_found(detail)
+                    .with_resource(resource)
+                    .create()
+            }
+
+            // ---- FailedPrecondition / conditional request (HTTP 412) ----
+            // The category defaults to 400, which a client cannot tell from a
+            // malformed request. RFC 9110 answers a stale `If-Match` with 412.
+            DomainError::UserGroupPreconditionFailed { detail } => {
+                UserGroupResource::failed_precondition()
+                    .with_precondition_violation(
+                        precondition::REQUEST_SUBJECT,
+                        detail,
+                        precondition::PRECONDITION_FAILED_TYPE,
+                    )
+                    .with_override(Http::status_code(412))
+                    .create()
+            }
+
             // ---- Aborted (HTTP 409 with reason) ----
+            DomainError::UserGroupConflict { reason, detail } => UserGroupResource::aborted(detail)
+                .with_reason(reason)
+                .create(),
             DomainError::MetadataVersionMismatch {
                 entry,
                 expected,

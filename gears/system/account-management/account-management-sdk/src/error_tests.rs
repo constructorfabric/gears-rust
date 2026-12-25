@@ -163,6 +163,8 @@ mod wire_vocabulary_round_trip {
         for r in [
             reason::aborted::METADATA_VERSION_MISMATCH,
             reason::aborted::SERIALIZATION_CONFLICT,
+            reason::aborted::GROUP_DELETING,
+            reason::aborted::GROUP_NAME_TAKEN,
         ] {
             let err = TenantScope::aborted("conflict").with_reason(r).create();
             let json = problem(err);
