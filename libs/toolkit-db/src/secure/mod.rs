@@ -144,7 +144,7 @@ pub use secure_conn::{SecureConn, SecureTx};
 pub use runner::DBRunner;
 
 pub(crate) use db::defer_to_commit;
-pub(crate) use runner::{DBRunnerInternal, SeaOrmRunner};
+pub(crate) use runner::{DBRunnerInternal, SeaOrmRunner, WriteRunner};
 
 // Primary database types (new secure API)
 pub use db::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};

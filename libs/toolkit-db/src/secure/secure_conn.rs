@@ -57,7 +57,7 @@ use crate::tx_begin::SqliteBeginMode;
 
 use toolkit_security::AccessScope;
 
-use crate::secure::tx_config::TxConfig;
+use crate::secure::tx_config::{TxAccessMode, TxConfig};
 
 use crate::secure::{ScopableEntity, ScopeError, Scoped, SecureEntityExt, SecureSelect};
 
@@ -69,13 +69,15 @@ use crate::secure::db_ops::{SecureDeleteExt, SecureDeleteMany, SecureUpdateExt, 
 pub struct SecureTx<'a> {
     /// Underlying transaction borrowed for the lifetime of this handle.
     pub(crate) tx: &'a DatabaseTransaction,
+    /// Mode enforced by the runner before issuing a write on this handle.
+    pub(crate) access_mode: TxAccessMode,
 }
 
 impl<'a> SecureTx<'a> {
     /// Wraps a raw transaction; only constructible inside the crate.
     #[must_use]
-    pub(crate) fn new(tx: &'a DatabaseTransaction) -> Self {
-        Self { tx }
+    pub(crate) fn new(tx: &'a DatabaseTransaction, access_mode: TxAccessMode) -> Self {
+        Self { tx, access_mode }
     }
 }
 
@@ -458,7 +460,7 @@ impl SecureConn {
             Ok(t) => t,
             Err(e) => return (self, Err(e.into())),
         };
-        let tx = SecureTx::new(&txn);
+        let tx = SecureTx::new(&txn, cfg.access_mode.unwrap_or_default());
 
         let res = f(&tx).await;
 

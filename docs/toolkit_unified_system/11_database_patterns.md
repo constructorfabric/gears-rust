@@ -96,13 +96,18 @@ self.db.transaction(TxConfig::read_write(), async |tx| {
 }).await
 ```
 
-Choose `TxConfig::read_only()` or `TxConfig::read_write()` first. The database supplies the isolation level unless the builder overrides it. Use `TxConfig::read_only().repeatable_read()` for a repeatable snapshot or `TxConfig::read_write().serializable().with_retry()` for a replayable serializable write. The builder also accepts `.read_committed()`, `.read_uncommitted()` and `.with_isolation(level)`. SQLite uses the access mode to select how to begin a transaction. It does not enforce read-only access.
+Choose `TxConfig::read_only()` or `TxConfig::read_write()` first. The database supplies the isolation level unless the builder overrides it. Use `TxConfig::read_only().repeatable_read()` for a repeatable snapshot or `TxConfig::read_write().serializable().with_retry()` for a replayable serializable write. The builder also accepts `.read_committed()`, `.read_uncommitted()` and `.with_isolation(level)`.
+
+- `read_only()` makes the transaction handle reject SecureORM mutations with `ScopeError::ReadOnlyTransaction` before the write reaches the driver. Outbox mutations return `OutboxError::ReadOnlyTransaction`. PostgreSQL and MySQL also receive `READ ONLY`. SQLite starts deferred and enforces the restriction through the handle.
+- `read_write()` allows writes through the handle subject to database permissions and session defaults. The driver receives no explicit `READ WRITE`, so a read-only session stays read-only. With default isolation this avoids a separate `SET TRANSACTION`. SQLite still honours the database's configured begin mode.
+
+The check applies to operations using the transaction handle. It does not restrict other connections or arbitrary SQL outside SecureORM.
 
 ### Retrying on contention
 
 Both `DBProvider` and `Db` accept `transaction(config, body)`. A plain `TxConfig` runs once and permits a closure that consumes owned inputs. Calling `.with_retry()` or `.with_max_attempts(n)` changes the type from `TxConfig<NoRetry>` to `TxConfig<RetryPolicy>`. Only the latter requires a `Copy` closure and an error implementing `HasRetrySource`.
 
-Each attempt runs in a fresh transaction. Borrow inputs so the closure implements `Copy`. The retry loop copies the references. Keep external effects outside the closure ([R1](14_db_behavior_testing.md#r1-a-retried-closure-is-safe-to-run-again)).
+Each attempt runs in a fresh transaction. Borrow inputs so the closure implements `Copy`. The retry loop copies the references. If a named closure owns its inputs and only borrows them during each call, pass `&body` to `transaction`. A body that consumes an input cannot be replayed. Keep external effects outside the closure ([R1](14_db_behavior_testing.md#r1-a-retried-closure-is-safe-to-run-again)).
 
 This excerpt from [file-storage](../../gears/file-storage/file-storage/src/infra/storage/store/metadata.rs) shows the version check and audit write in the same transaction.
 
@@ -119,7 +124,9 @@ self.db.transaction(TxConfig::read_write().with_retry(), async |tx| {
 }).await
 ```
 
-Implement [`HasRetrySource`](../../libs/toolkit-db/src/db_provider.rs) once on the [domain error](../../gears/file-storage/file-storage/src/domain/error_convert.rs). Return a borrowed `RetrySource` for driver errors and `None` to stop immediately. The backend classifier decides whether a failure warrants another attempt ([R2](14_db_behavior_testing.md#r2-the-retry-can-fire)). The default limit is `DEFAULT_TX_RETRY_ATTEMPTS`. `TxConfig::read_write().serializable().with_max_attempts(5)` allows five attempts including the first one. Zero is treated as one.
+The runner classifies driver errors from `BEGIN` and `COMMIT` before converting them to the service error. Only recognized contention triggers a retry. Losing the connection during commit can leave the outcome unknown.
+
+For errors returned by the body, implement [`HasRetrySource`](../../libs/toolkit-db/src/db_provider.rs) once on the [domain error](../../gears/file-storage/file-storage/src/domain/error_convert.rs). Return a borrowed `RetrySource` for driver errors and `None` to stop immediately. The built-in implementation for `anyhow::Error` recognizes typed `DbError`, `ScopeError::Db`, `OutboxError::Database` and SeaORM `DbErr` values, including those wrapped with `anyhow` context. A formatted error string has no retry source. The backend classifier decides whether a failure warrants another attempt ([R2](14_db_behavior_testing.md#r2-the-retry-can-fire)). The default limit is `DEFAULT_TX_RETRY_ATTEMPTS`. `TxConfig::read_write().serializable().with_max_attempts(5)` allows five attempts including the first one. Zero is treated as one.
 
 ### SQLite: `transaction_mode`
 

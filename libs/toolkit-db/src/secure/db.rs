@@ -31,7 +31,7 @@ use std::{
 use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
 use super::runner::SeaOrmRunner;
-use super::tx_config::{NoRetry, RetryPolicy, TxConfig, TxIsolationLevel};
+use super::tx_config::{NoRetry, RetryPolicy, TxAccessMode, TxConfig, TxIsolationLevel};
 use crate::outbox::OnCommit;
 use crate::{DbError, DbHandle};
 
@@ -162,6 +162,23 @@ enum TxPhase {
     Body,
     /// The body succeeded but `COMMIT` failed.
     Commit,
+}
+
+/// Keep driver failures intact until the retry decision. Conversion to E can lose
+/// the database cause, for example when a service formats it as a string.
+enum AttemptError<E> {
+    Begin(sea_orm::DbErr),
+    Body(E),
+    Commit(sea_orm::DbErr),
+}
+
+impl<E: From<DbError>> AttemptError<E> {
+    fn into_error(self) -> E {
+        match self {
+            Self::Begin(e) | Self::Commit(e) => E::from(DbError::from(e)),
+            Self::Body(e) => e,
+        }
+    }
 }
 
 impl std::fmt::Display for TxPhase {
@@ -549,6 +566,8 @@ impl Db {
     /// The returned future is `Send` when the concrete closure future is `Send`.
     /// A generic wrapper cannot infer this from `F: Send` alone.
     ///
+    /// A [`TxConfig::read_only`] handle rejects mutations through `SecureORM`
+    /// and the outbox. [`TxConfig::read_write`] respects session defaults.
     /// Execute once by default, or retry on contention with [`TxConfig::with_retry`].
     /// Only retryable configurations require a `Copy` closure and [`crate::HasRetrySource`].
     /// Each attempt has a fresh transaction. Keep external effects outside the closure.
@@ -574,8 +593,12 @@ impl Db {
         config.execute(self, body)
     }
 
-    /// Keep the failure phase for retry diagnostics.
-    async fn run_transaction<F, T, E>(&self, tx_config: TxConfig, f: F) -> Result<T, (E, TxPhase)>
+    /// Give the retry loop the original error and the phase that failed.
+    async fn run_transaction<F, T, E>(
+        &self,
+        tx_config: TxConfig,
+        f: F,
+    ) -> Result<T, AttemptError<E>>
     where
         E: From<DbError> + Send + 'static,
         F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Send,
@@ -584,10 +607,11 @@ impl Db {
         let txn = self
             .begin_tx_with_config(tx_config)
             .await
-            .map_err(DbError::from)
-            .map_err(E::from)
-            .map_err(|e| (e, TxPhase::Begin))?;
-        let tx = DbTx { tx: &txn };
+            .map_err(AttemptError::Begin)?;
+        let tx = DbTx {
+            tx: &txn,
+            access_mode: tx_config.access_mode.unwrap_or_default(),
+        };
 
         // Run the closure with the transaction guard set
         let (res, on_commit) =
@@ -601,13 +625,13 @@ impl Db {
                 }
                 Err(commit_err) => {
                     on_commit.discard();
-                    Err((E::from(DbError::from(commit_err)), TxPhase::Commit))
+                    Err(AttemptError::Commit(commit_err))
                 }
             },
             Err(e) => {
                 _ = txn.rollback().await;
                 on_commit.discard();
-                Err((e, TxPhase::Body))
+                Err(AttemptError::Body(e))
             }
         }
     }
@@ -630,8 +654,8 @@ impl Db {
     /// `sql_err()` classification. Deliberately not the driver's message:
     /// on `PostgreSQL` and `MySQL` a constraint violation embeds the
     /// conflicting column values, and this is shared infrastructure whose
-    /// logs every gear inherits. Only emitted when `retry_source` actually
-    /// found a `DbErr` -- a plain non-database domain error was never a retry
+    /// logs every gear inherits. Emitted for driver errors during begin or commit
+    /// and for body errors with a retry source -- a plain non-database domain error was never a retry
     /// candidate, so logging it here on every occurrence would drown both
     /// outcomes above in noise.
     ///
@@ -659,8 +683,12 @@ impl Db {
 
             match result {
                 Ok(value) => return Ok(value),
-                Err((e, phase)) => {
-                    let db_err = e.retry_source().map(|source| source.0);
+                Err(e) => {
+                    let (phase, db_err) = match &e {
+                        AttemptError::Begin(raw) => (TxPhase::Begin, Some(raw)),
+                        AttemptError::Commit(raw) => (TxPhase::Commit, Some(raw)),
+                        AttemptError::Body(err) => (TxPhase::Body, err.retry_source().map(|s| s.0)),
+                    };
                     let retryable = db_err.is_some_and(|db_err| {
                         crate::contention::is_retryable_contention(backend, db_err)
                     });
@@ -681,11 +709,6 @@ impl Db {
                         continue;
                     }
 
-                    // Giving up. `e` is returned unchanged below -- this
-                    // block only *observes* the decision already made
-                    // above, it never changes it (no behavior/backoff
-                    // change here, diagnostics only).
-                    //
                     // Only a recognized database error is worth a give-up
                     // event: a plain domain error unrelated to the database
                     // (validation failure, not-found, ...) was never a retry
@@ -745,7 +768,7 @@ impl Db {
                         }
                     }
 
-                    return Err(e);
+                    return Err(e.into_error());
                 }
             }
         }
@@ -774,7 +797,7 @@ mod sealed {
 /// The supported [`TxConfig`] states for a particular transaction body and error.
 /// The compiler selects the implementation from the configuration.
 #[diagnostic::on_unimplemented(
-    note = "Retries require a Copy closure and an error implementing HasRetrySource. Borrow shared inputs or use a one-shot TxConfig."
+    note = "Retries require a Copy closure and an error implementing HasRetrySource. Borrow captures with `async |tx| ...` or pass `&body` for a reusable closure."
 )]
 pub trait TransactionConfig<F, T, E>: sealed::Sealed {
     #[doc(hidden)]
@@ -790,10 +813,13 @@ where
     async fn execute(self, db: &Db, body: F) -> Result<T, E> {
         db.run_transaction(self, body)
             .await
-            .map_err(|(error, _)| error)
+            .map_err(AttemptError::into_error)
     }
 }
 
+// Keep the diagnostic on TransactionConfig. Otherwise rustc recommends
+// removing with_retry() when a capture fails the nested Copy bound.
+#[diagnostic::do_not_recommend]
 impl<F, T, E> TransactionConfig<F, T, E> for TxConfig<RetryPolicy>
 where
     F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Copy + Send,
@@ -873,6 +899,8 @@ impl std::fmt::Debug for DbConn<'_> {
 pub struct DbTx<'a> {
     /// Underlying transaction borrowed for the lifetime of this handle.
     pub(crate) tx: &'a DatabaseTransaction,
+    /// Mode enforced by the runner before issuing a write on this handle.
+    pub(crate) access_mode: TxAccessMode,
 }
 
 impl std::fmt::Debug for DbTx<'_> {

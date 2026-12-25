@@ -18,7 +18,7 @@ use super::trace::{TraceOutcome, TraceState};
 use super::types::{OutboxConfig, OutboxError, OutboxMessageId};
 use super::wake::Wake;
 use crate::Db;
-use crate::secure::{SeaOrmRunner, TxConfig, TxIsolationLevel};
+use crate::secure::{SeaOrmRunner, TxConfig, TxIsolationLevel, WriteRunner};
 use crate::tx_begin::SqliteBeginMode;
 
 /// Per-partition notify map shared between sequencer and processors.
@@ -92,6 +92,10 @@ struct TraceStatusRow {
 struct PartitionRow {
     id: i64,
     queue: String,
+}
+
+fn writer(db: &(impl crate::secure::DBRunner + ?Sized)) -> Result<WriteRunner<'_>, OutboxError> {
+    WriteRunner::new(db).ok_or(OutboxError::ReadOnlyTransaction)
 }
 
 impl Outbox {
@@ -271,13 +275,13 @@ impl Outbox {
     /// counts down against, so there is nothing to thread from here.
     async fn insert_trace_row(
         &self,
-        runner: &SeaOrmRunner<'_>,
+        writer: &WriteRunner<'_>,
         trace: &str,
         queue: &str,
         entities: i64,
     ) -> Result<(), OutboxError> {
         let store = OutboxStore::new(self.statements());
-        let conn = runner.executor();
+        let conn = writer.executor();
         store
             .exec_insert_trace(&conn, trace, self.instance_id(), queue, entities)
             .await?;
@@ -304,15 +308,15 @@ impl Outbox {
         trace: &str,
     ) -> Result<Option<super::trace::TraceStatus>, OutboxError> {
         let store = OutboxStore::new(self.statements());
-        let runner = db.as_seaorm();
-        let conn = runner.executor();
-        let row = TraceStatusRow::find_by_statement(Statement::from_sql_and_values(
+        let query = TraceStatusRow::find_by_statement(Statement::from_sql_and_values(
             store.backend(),
             store.trace_status(),
             [trace.into()],
-        ))
-        .one(&conn)
-        .await?;
+        ));
+        let row = match db.as_seaorm() {
+            SeaOrmRunner::Conn(conn) => query.one(conn).await?,
+            SeaOrmRunner::Tx(tx) => query.one(tx).await?,
+        };
 
         Ok(row.map(|row| super::trace::TraceStatus {
             trace: row.trace,
@@ -528,9 +532,8 @@ impl Outbox {
     /// Record one entity. Accepts `&impl DBRunner` - use within a transaction
     /// for atomicity with business data, or with a standalone connection.
     ///
-    /// Every rule that can be checked without the database was checked when the
-    /// [`Record`] was built, so the only rejections left are an unregistered
-    /// queue, a partition out of range, and the database itself.
+    /// [`Record`] validates the payload. Enqueue checks the registered queue,
+    /// partition and transaction access mode before writing.
     ///
     /// Returns a [`Wake`]: the write does not wake the sequencers on its
     /// own. On a toolkit transaction the wake is deferred: it fires after that
@@ -543,7 +546,7 @@ impl Outbox {
     /// # Errors
     ///
     /// Returns an error if the queue is not registered, the partition is out of
-    /// range, or the database rejects the write.
+    /// range, the transaction is read-only, or the database rejects the write.
     pub async fn enqueue(
         &self,
         db: &(impl crate::secure::DBRunner + Sync + ?Sized),
@@ -552,7 +555,7 @@ impl Outbox {
         let (queue, item, trace) = msg.into_parts();
         let (partition_id, series) = self.resolve_partition(queue, item.partition)?;
 
-        let runner = db.as_seaorm();
+        let runner = writer(db)?;
         if let Some(trace) = trace {
             self.insert_trace_row(&runner, trace, queue, 1).await?;
         }
@@ -572,7 +575,7 @@ impl Outbox {
             self.prioritizer.get().cloned(),
         )
         .counted(Tally::of(&series, 1));
-        Ok(crate::secure::defer_to_commit(&runner, wake))
+        Ok(crate::secure::defer_to_commit(runner.as_runner(), wake))
     }
 
     /// Enqueue a batch of entities for a single queue.
@@ -592,7 +595,7 @@ impl Outbox {
     /// # Errors
     ///
     /// Returns an error if the queue is not registered, any partition is out of
-    /// range, or the database rejects the write.
+    /// range, the transaction is read-only, or the database rejects the write.
     pub async fn enqueue_batch(
         &self,
         db: &(impl crate::secure::DBRunner + Sync + ?Sized),
@@ -615,7 +618,7 @@ impl Outbox {
             (resolved, slot.metrics.clone())
         };
 
-        let runner = db.as_seaorm();
+        let runner = writer(db)?;
         if let Some(trace) = trace {
             // Propagate rather than clamp: an i64::MAX count would write a
             // `pending` that can never reach zero, so the subscriber would wait
@@ -637,17 +640,18 @@ impl Outbox {
 
         let tally = Tally::of(&series, ids.len());
         let wake = Wake::new(ids, partitions, self.prioritizer.get().cloned()).counted(tally);
-        Ok(crate::secure::defer_to_commit(&runner, wake))
+        Ok(crate::secure::defer_to_commit(runner.as_runner(), wake))
     }
 
     /// Insert a batch of body + incoming rows using multi-row INSERTs.
     async fn insert_batch(
-        runner: &SeaOrmRunner<'_>,
+        writer: &WriteRunner<'_>,
         statements: &OutboxStatements,
         partition_ids: &[i64],
         items: &[RecordItem<'_>],
         trace: Option<&str>,
     ) -> Result<Vec<OutboxMessageId>, OutboxError> {
+        let runner = writer.as_runner();
         let backend = Self::runner_backend(runner);
         debug_assert_eq!(backend, statements.backend());
 
@@ -661,7 +665,7 @@ impl Outbox {
             return Ok(ids);
         }
 
-        let conn = runner.executor();
+        let conn = writer.executor();
         Self::insert_batch_on_conn(&conn, statements, partition_ids, items, trace).await
     }
 
@@ -707,13 +711,14 @@ impl Outbox {
 
     /// Insert body + incoming rows, returning the `incoming_id`.
     async fn insert_body_and_incoming(
-        runner: &SeaOrmRunner<'_>,
+        writer: &WriteRunner<'_>,
         statements: &OutboxStatements,
         partition_id: i64,
         payload: Vec<u8>,
         payload_type: &str,
         trace: Option<&str>,
     ) -> Result<i64, OutboxError> {
+        let runner = writer.as_runner();
         let backend = Self::runner_backend(runner);
         debug_assert_eq!(backend, statements.backend());
 
@@ -734,7 +739,7 @@ impl Outbox {
             return Ok(incoming_id);
         }
 
-        let conn = runner.executor();
+        let conn = writer.executor();
         let store = OutboxStore::new(statements);
         let incoming_id = store
             .exec_insert_body_and_incoming(&conn, partition_id, payload, payload_type, trace)
@@ -794,7 +799,7 @@ impl Outbox {
     /// Call `dead_letter_resolve()` on success or `dead_letter_reject()` on failure.
     ///
     /// # Errors
-    /// Returns error if the database operation fails.
+    /// Returns an error if the transaction is read-only or the database operation fails.
     pub async fn dead_letter_replay(
         &self,
         db: &(impl crate::secure::DBRunner + Sync),
@@ -802,7 +807,7 @@ impl Outbox {
         timeout: std::time::Duration,
     ) -> Result<Vec<super::dead_letter::DeadLetterMessage>, OutboxError> {
         super::dead_letter::dead_letter_replay(
-            db.as_seaorm(),
+            writer(db)?,
             db.sqlite_begin_mode(),
             self.statements(),
             scope,
@@ -814,39 +819,39 @@ impl Outbox {
     /// Transition claimed dead letters to `resolved`.
     ///
     /// # Errors
-    /// Returns error if the database operation fails.
+    /// Returns an error if the transaction is read-only or the database operation fails.
     pub async fn dead_letter_resolve(
         &self,
         db: &(impl crate::secure::DBRunner + Sync),
         ids: &[i64],
     ) -> Result<u64, OutboxError> {
-        super::dead_letter::dead_letter_resolve(db.as_seaorm(), self.statements(), ids).await
+        super::dead_letter::dead_letter_resolve(writer(db)?, self.statements(), ids).await
     }
 
     /// Transition claimed dead letters back to `pending` with attempts++.
     ///
     /// # Errors
-    /// Returns error if the database operation fails.
+    /// Returns an error if the transaction is read-only or the database operation fails.
     pub async fn dead_letter_reject(
         &self,
         db: &(impl crate::secure::DBRunner + Sync),
         ids: &[i64],
         reason: &str,
     ) -> Result<u64, OutboxError> {
-        super::dead_letter::dead_letter_reject(db.as_seaorm(), self.statements(), ids, reason).await
+        super::dead_letter::dead_letter_reject(writer(db)?, self.statements(), ids, reason).await
     }
 
     /// Discard pending dead letters — transitions to `discarded`.
     ///
     /// # Errors
-    /// Returns error if the database operation fails.
+    /// Returns an error if the transaction is read-only or the database operation fails.
     pub async fn dead_letter_discard(
         &self,
         db: &(impl crate::secure::DBRunner + Sync),
         scope: &super::dead_letter::DeadLetterScope,
     ) -> Result<u64, OutboxError> {
         super::dead_letter::dead_letter_discard(
-            db.as_seaorm(),
+            writer(db)?,
             db.sqlite_begin_mode(),
             self.statements(),
             scope,
@@ -857,13 +862,13 @@ impl Outbox {
     /// Delete terminal-state dead letters (`resolved` + `discarded`).
     ///
     /// # Errors
-    /// Returns error if the database operation fails.
+    /// Returns an error if the transaction is read-only or the database operation fails.
     pub async fn dead_letter_cleanup(
         &self,
         db: &(impl crate::secure::DBRunner + Sync),
         scope: &super::dead_letter::DeadLetterScope,
     ) -> Result<u64, OutboxError> {
-        super::dead_letter::dead_letter_cleanup(db.as_seaorm(), self.statements(), scope).await
+        super::dead_letter::dead_letter_cleanup(writer(db)?, self.statements(), scope).await
     }
 
     /// Install the shared prioritizer. Called once during `start()`.

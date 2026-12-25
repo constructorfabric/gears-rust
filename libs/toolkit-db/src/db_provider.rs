@@ -1,5 +1,6 @@
 use std::marker::PhantomData;
 
+use crate::outbox::OutboxError;
 use crate::secure::{DbConn, DbTx, ScopeError, TransactionConfig};
 use crate::{Db, DbError};
 
@@ -94,7 +95,10 @@ where
 
 /// An original database error that can be inspected for lock contention.
 /// The retry policy decides whether this error warrants another attempt.
-pub struct RetrySource<'a>(pub(crate) &'a sea_orm::DbErr);
+pub struct RetrySource<'a>(
+    /// Original driver error inspected by the backend contention classifier.
+    pub(crate) &'a sea_orm::DbErr,
+);
 
 impl std::fmt::Debug for RetrySource<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -111,9 +115,30 @@ impl<'a> From<&'a sea_orm::DbErr> for RetrySource<'a> {
 /// Identify database errors for [`crate::secure::TxConfig::with_retry`].
 pub trait HasRetrySource: From<DbError> {
     /// Return `Some` to let the backend classify contention, or `None` to stop retries.
-    /// Begin and commit errors arrive via `From<DbError>`. Delegate to the wrapped
-    /// [`DbError`]'s `retry_source()` to include these failures in contention checks.
+    /// Called only for errors returned by the body. The runner classifies
+    /// begin and commit failures before converting the final error to `Self`.
     fn retry_source(&self) -> Option<RetrySource<'_>>;
+}
+
+// Downcast typed causes only. A domain message that mentions a database
+// error must never cause a transaction to be replayed.
+fn erased_source(error: &anyhow::Error) -> Option<RetrySource<'_>> {
+    if let Some(OutboxError::Database(source)) = error.downcast_ref::<OutboxError>() {
+        Some(source.into())
+    } else if let Some(ScopeError::Db(source)) = error.downcast_ref::<ScopeError>() {
+        Some(source.into())
+    } else {
+        error.downcast_ref::<sea_orm::DbErr>().map(Into::into)
+    }
+}
+
+impl HasRetrySource for anyhow::Error {
+    fn retry_source(&self) -> Option<RetrySource<'_>> {
+        match self.downcast_ref::<DbError>() {
+            Some(error) => error.retry_source(),
+            None => erased_source(self),
+        }
+    }
 }
 
 impl HasRetrySource for DbError {
@@ -121,13 +146,7 @@ impl HasRetrySource for DbError {
         match self {
             Self::Sea(error) => Some(error.into()),
             // From<ScopeError> retains the typed secure-query failure in Other.
-            Self::Other(error) => {
-                if let Some(ScopeError::Db(source)) = error.downcast_ref::<ScopeError>() {
-                    Some(source.into())
-                } else {
-                    error.downcast_ref::<sea_orm::DbErr>().map(Into::into)
-                }
-            }
+            Self::Other(error) => erased_source(error),
             // The contention classifier accepts only SeaORM transaction errors.
             #[cfg(any(feature = "pg", feature = "mysql", feature = "sqlite"))]
             Self::Sqlx(_) => None,

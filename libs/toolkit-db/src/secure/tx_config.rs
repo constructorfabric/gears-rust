@@ -77,9 +77,9 @@ pub enum TxIsolationLevel {
 ///
 /// # Backend Notes
 ///
-/// - **`PostgreSQL`**: `READ ONLY` transactions reject any write operations.
+/// - **`PostgreSQL`**: The server also enforces `READ ONLY` for persistent tables.
 /// - **`MySQL`**: Supports `READ ONLY` mode for `InnoDB`.
-/// - **`SQLite`**: Read-only mode is not explicitly supported; this is a hint.
+/// - **`SQLite`**: The runner rejects mutations and uses a deferred begin for reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TxAccessMode {
     /// Transaction will only read data.
@@ -149,6 +149,17 @@ impl TxConfig {
     /// The closure must be safe to replay. Keep external effects outside it.
     /// Only a retrying transaction requires a `Copy` closure and [`crate::HasRetrySource`].
     ///
+    /// A closure that owns inputs can be passed by shared reference when
+    /// each attempt only borrows them. The reference implements `Copy`.
+    ///
+    /// ```
+    /// # use toolkit_db::{DBProvider, DbError, secure::{DbTx, TxConfig}};
+    /// # async fn run(db: DBProvider<DbError>, value: String) {
+    /// let body = async move |_tx: &DbTx<'_>| Ok(value.len());
+    /// db.transaction(TxConfig::read_write().with_retry(), &body).await.unwrap();
+    /// # }
+    /// ```
+    ///
     /// A retry cannot consume a captured string on the first attempt.
     ///
     /// ```compile_fail,E0277
@@ -162,8 +173,10 @@ impl TxConfig {
     /// An error without a retry classifier can only be used with a one-shot configuration.
     ///
     /// ```compile_fail,E0277
-    /// # use toolkit_db::{DBProvider, secure::TxConfig};
-    /// # async fn run(db: DBProvider<anyhow::Error>) {
+    /// # use toolkit_db::{DBProvider, DbError, secure::TxConfig};
+    /// # #[derive(Debug)] struct Unclassified(DbError);
+    /// # impl From<DbError> for Unclassified { fn from(e: DbError) -> Self { Self(e) } }
+    /// # async fn run(db: DBProvider<Unclassified>) {
     /// let config = TxConfig::read_write().serializable().with_max_attempts(5);
     /// db.transaction(config, async |_| Ok(())).await.unwrap();
     /// # }
@@ -186,7 +199,8 @@ impl TxConfig {
         }
     }
 
-    /// Create a read-only transaction configuration.
+    /// Reject `SecureORM` and outbox writes through the transaction handle.
+    /// PostgreSQL and MySQL also receive `READ ONLY`. SQLite begins deferred.
     #[must_use]
     pub fn read_only() -> Self {
         Self {
@@ -196,7 +210,8 @@ impl TxConfig {
         }
     }
 
-    /// Request read-write access at the database's default isolation level.
+    /// Permit writes through this handle, subject to database permissions and
+    /// the session's default access mode. Does not issue `SET TRANSACTION READ WRITE`.
     #[must_use]
     pub fn read_write() -> Self {
         Self {

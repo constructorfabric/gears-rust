@@ -12,6 +12,10 @@ use uuid::Uuid;
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
 pub enum ScopeError {
+    /// A mutation was requested on a transaction opened with `TxConfig::read_only()`.
+    #[error("cannot write in a read-only transaction")]
+    ReadOnlyTransaction,
+
     /// Database error occurred during query execution.
     #[error("database error: {0}")]
     Db(#[from] sea_orm::DbErr),

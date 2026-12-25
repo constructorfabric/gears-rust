@@ -38,7 +38,7 @@
 //! [`SqliteBeginMode::Immediate`], [`begin`] starts each transaction that may write as
 //! `BEGIN IMMEDIATE`, which takes the write lock
 //! up front and so waits for it under `busy_timeout`. A transaction declared
-//! read-only keeps the deferred `BEGIN`: it never writes, and an immediate one
+//! read-only keeps the deferred `BEGIN`: the runner rejects writes, and an immediate one
 //! would queue it behind writers it does not conflict with. Nested
 //! transactions are savepoints, where `SeaORM` ignores the mode.
 //!
@@ -79,11 +79,12 @@ pub async fn begin(
     access_mode: Option<AccessMode>,
     sqlite: SqliteBeginMode,
 ) -> Result<DatabaseTransaction, DbErr> {
-    let options = TransactionOptions {
+    let options = transaction_options(
+        conn.get_database_backend(),
         isolation_level,
         access_mode,
-        sqlite_transaction_mode: sqlite_mode(conn.get_database_backend(), access_mode, sqlite),
-    };
+        sqlite,
+    );
     let conn = conn.clone();
     let (answer, answered) = oneshot::channel();
     let task = tokio::spawn(
@@ -122,6 +123,23 @@ pub async fn begin(
     }
 }
 
+// A writer inherits the session default. Explicit READ WRITE would override
+// a read-only session and require a separate SET when isolation is inherited.
+// SQLite only supports a begin mode. SeaORM warns and ignores the other options.
+fn transaction_options(
+    backend: DbBackend,
+    isolation_level: Option<IsolationLevel>,
+    access_mode: Option<AccessMode>,
+    sqlite: SqliteBeginMode,
+) -> TransactionOptions {
+    let is_sqlite = backend == DbBackend::Sqlite;
+    TransactionOptions {
+        isolation_level: isolation_level.filter(|_| !is_sqlite),
+        access_mode: access_mode.filter(|mode| !is_sqlite && *mode == AccessMode::ReadOnly),
+        sqlite_transaction_mode: sqlite_mode(backend, access_mode, sqlite),
+    }
+}
+
 fn sqlite_mode(
     backend: DbBackend,
     access_mode: Option<AccessMode>,
@@ -144,6 +162,65 @@ mod tests {
         Some(AccessMode::ReadWrite),
         Some(AccessMode::ReadOnly),
     ];
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn legacy_transaction_handle_carries_the_access_mode() {
+        use crate::secure::{SecureConn, TxConfig, WriteRunner};
+
+        let db = crate::connect_db("sqlite::memory:", crate::ConnectOpts::default())
+            .await
+            .unwrap();
+        let conn = SecureConn {
+            conn: db.sea_internal(),
+        };
+        let (conn, result) = conn
+            .transaction(TxConfig::read_only(), async |tx| {
+                assert!(WriteRunner::new(tx).is_none());
+                Ok(())
+            })
+            .await;
+        result.unwrap();
+        let (_, result) = conn
+            .transaction(TxConfig::read_write(), async |tx| {
+                assert!(WriteRunner::new(tx).is_some());
+                Ok(())
+            })
+            .await;
+        result.unwrap();
+    }
+
+    #[test]
+    fn only_supported_options_reach_the_driver() {
+        for mode in ACCESS_MODES {
+            let isolation = Some(IsolationLevel::Serializable);
+            let sqlite = transaction_options(
+                DbBackend::Sqlite,
+                isolation,
+                mode,
+                SqliteBeginMode::Immediate,
+            );
+            assert!(sqlite.access_mode.is_none());
+            assert!(sqlite.isolation_level.is_none());
+            assert_eq!(
+                sqlite.sqlite_transaction_mode.is_some(),
+                mode != Some(AccessMode::ReadOnly)
+            );
+
+            for backend in [DbBackend::Postgres, DbBackend::MySql] {
+                for level in [None, isolation] {
+                    let opts =
+                        transaction_options(backend, level, mode, SqliteBeginMode::Immediate);
+                    assert_eq!(
+                        opts.access_mode,
+                        mode.filter(|m| *m == AccessMode::ReadOnly)
+                    );
+                    assert_eq!(opts.isolation_level, level);
+                    assert!(opts.sqlite_transaction_mode.is_none());
+                }
+            }
+        }
+    }
 
     #[test]
     fn immediate_sqlite_writers_begin_immediate() {

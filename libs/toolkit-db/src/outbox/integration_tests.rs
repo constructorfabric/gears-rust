@@ -767,6 +767,53 @@ async fn enqueue_returns_correct_id() {
 }
 
 #[tokio::test]
+async fn read_only_rejects_outbox_mutations_before_any_write() {
+    use crate::secure::TxConfig;
+
+    fn blocked<T>(result: Result<T, OutboxError>) {
+        assert!(matches!(
+            result.err(),
+            Some(OutboxError::ReadOnlyTransaction)
+        ));
+    }
+
+    let db = setup_db("ch2_read_only").await;
+    let t = make_default_test_outbox().await;
+    let outbox = &t.outbox;
+    outbox.register_queue(&db, "q", 1).await.unwrap();
+    db.transaction(TxConfig::read_only(), async |tx| {
+        let msg = Record::to("q", 0)
+            .payload(vec![1], "text/plain")
+            .trace("blocked")
+            .build()
+            .unwrap();
+        blocked(outbox.enqueue(tx, msg).await);
+        let batch = Records::to("q")
+            .payload_type("text/plain")
+            .push(0, vec![2])
+            .build()
+            .unwrap();
+        blocked(outbox.enqueue_batch(tx, batch).await);
+        let scope = DeadLetterScope::default();
+        blocked(
+            outbox
+                .dead_letter_replay(tx, &scope, Duration::from_secs(30))
+                .await,
+        );
+        blocked(outbox.dead_letter_resolve(tx, &[1]).await);
+        blocked(outbox.dead_letter_reject(tx, &[1], "reason").await);
+        blocked(outbox.dead_letter_discard(tx, &scope).await);
+        blocked(outbox.dead_letter_cleanup(tx, &scope).await);
+        assert!(outbox.trace_status(tx, "blocked").await.unwrap().is_none());
+        Ok::<(), crate::DbError>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(count_rows(&db, "toolkit_outbox_body").await, 0);
+    assert_eq!(count_rows(&db, "toolkit_outbox_incoming").await, 0);
+}
+
+#[tokio::test]
 async fn enqueue_tx_rollback_leaves_no_rows() {
     let db = setup_db("ch2_rollback").await;
     let t = make_default_test_outbox().await;
@@ -7654,7 +7701,10 @@ async fn an_enqueue_on_an_outer_transaction_stays_live_and_an_inner_commit_does_
             crate::secure::TxConfig::read_write(),
             async |_inner_tx| {
                 let outer_txn = other_db.begin_tx().await.expect("outer transaction");
-                let outer_tx = crate::secure::DbTx { tx: &outer_txn };
+                let outer_tx = crate::secure::DbTx {
+                    tx: &outer_txn,
+                    access_mode: crate::secure::TxAccessMode::ReadWrite,
+                };
                 let handle = outbox
                     .enqueue(&outer_tx, commit_wake_record(0))
                     .await

@@ -443,9 +443,8 @@ impl<'a> OutboxStore<'a> {
         instance_id: &str,
     ) -> Result<Option<super::trace::TraceOutcome>, DbErr> {
         if self.dialect().supports_returning() {
-            let runner = crate::secure::SeaOrmRunner::Conn(conn);
             return self
-                .exec_claim_trace_mail(&runner.executor(), trace, instance_id)
+                .exec_claim_trace_mail(&DatabaseExecutor::Connection(conn), trace, instance_id)
                 .await;
         }
 

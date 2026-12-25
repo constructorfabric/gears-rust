@@ -52,10 +52,18 @@ fn assert_send<T: Send>(_: &T) {}
 
 #[tokio::test]
 async fn one_shot_config_accepts_owned_input_without_a_retry_classifier() {
+    #[derive(Debug)]
+    struct Unclassified;
+    impl From<DbError> for Unclassified {
+        fn from(_: DbError) -> Self {
+            Self
+        }
+    }
+
     let db = connect_db("sqlite::memory:", ConnectOpts::default())
         .await
         .unwrap();
-    let provider = DBProvider::<anyhow::Error>::new(db);
+    let provider = DBProvider::<Unclassified>::new(db);
     let value = String::from("moved once");
     let tx = provider.transaction(TxConfig::read_write(), async move |_| Ok(value));
     assert_send(&tx);
@@ -351,4 +359,110 @@ async fn zero_max_attempts_treated_as_one() {
         "got {result:?}"
     );
     assert_eq!(counter.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn borrowed_owned_body_retries_typed_anyhow_errors_only() {
+    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+        .await
+        .unwrap();
+    let value = String::from("retained");
+    let attempts = AtomicU32::new(0);
+    let body = async move |tx: &toolkit_db::DbTx<'_>| {
+        tokio::task::yield_now().await;
+        assert_send(tx);
+        let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+        if attempt == 0 {
+            return Err(anyhow::Error::new(sqlite_busy_err()).context("saving"));
+        }
+        Ok((value.len(), attempt))
+    };
+    let operation = db.transaction(TxConfig::read_write().with_retry(), &body);
+    assert_send(&operation);
+    assert_eq!(operation.await.unwrap(), (8, 1));
+    assert!(
+        anyhow::anyhow!("{}", sqlite_busy_err())
+            .retry_source()
+            .is_none()
+    );
+    assert!(
+        anyhow::Error::new(DbError::Sea(sqlite_busy_err()))
+            .retry_source()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn busy_begin_retries_even_when_the_body_error_has_no_retry_source() {
+    use std::sync::Arc;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    // Count retries directly. A failed BEGIN never calls the body, and only the
+    // terminal error should be converted to the service's error type.
+    struct Retries(Arc<AtomicU32>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Retries {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let fields = event.metadata().fields();
+            if fields.field("max_attempts").is_some() && fields.field("delay").is_some() {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let dsn = format!(
+        "sqlite://{}/busy.db?mode=rwc&transaction_mode=immediate&busy_timeout=0",
+        dir.path().display()
+    );
+    let holder = connect_db(&dsn, ConnectOpts::default()).await.unwrap();
+    let writer = connect_db(&dsn, ConnectOpts::default()).await.unwrap();
+    let retries = Arc::new(AtomicU32::new(0));
+    let subscriber = tracing_subscriber::registry().with(Retries(Arc::clone(&retries)));
+    let (ready, locked) = tokio::sync::oneshot::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let hold = holder.transaction(TxConfig::read_write(), async move |_| {
+        ready.send(()).unwrap();
+        wait.await.unwrap();
+        Ok::<(), DbError>(())
+    });
+    let contend = async {
+        locked.await.unwrap();
+        let result = writer
+            .transaction(TxConfig::read_write().with_max_attempts(3), async |_| {
+                Err::<(), _>(TestError::Permanent)
+            })
+            .with_subscriber(subscriber)
+            .await;
+        release.send(()).unwrap();
+        result
+    };
+    let (lock_result, result) = tokio::join!(hold, contend);
+    lock_result.unwrap();
+    assert!(
+        matches!(result, Err(TestError::Db(DbError::Sea(_)))),
+        "{result:?}"
+    );
+    assert_eq!(retries.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn anyhow_preserves_typed_write_errors_but_never_retries_access_denials() {
+    use toolkit_db::{outbox::OutboxError, secure::ScopeError};
+
+    let secure = anyhow::Error::new(ScopeError::Db(sqlite_busy_err())).context("insert");
+    let outbox = anyhow::Error::new(OutboxError::Database(sqlite_busy_err())).context("enqueue");
+    assert!(secure.retry_source().is_some());
+    assert!(outbox.retry_source().is_some());
+    for denied in [
+        anyhow::Error::new(ScopeError::Denied("access denied")),
+        anyhow::Error::new(ScopeError::ReadOnlyTransaction),
+        anyhow::Error::new(OutboxError::ReadOnlyTransaction),
+    ] {
+        assert!(denied.retry_source().is_none());
+    }
 }

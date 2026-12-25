@@ -316,3 +316,102 @@ async fn sqlite_conn_succeeds_outside_transaction() {
     let conn = db.conn();
     assert!(conn.is_ok(), "conn() should succeed outside transaction");
 }
+
+#[tokio::test]
+async fn read_only_rejects_mutations_but_allows_reads_and_a_later_writer() {
+    use toolkit_db::secure::{
+        ScopeError, SecureDeleteExt, SecureInsertExt, SecureInsertManyExt, SecureUpdateExt,
+        secure_insert_many, secure_update_with_scope,
+    };
+
+    let db = setup(
+        connect_db("sqlite::memory:", ConnectOpts::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let scope = AccessScope::allow_all();
+    let row = || ent::ActiveModel {
+        tenant_id: Set(Uuid::new_v4()),
+        resource_id: Set(Uuid::new_v4()),
+        val: Set("test".into()),
+        ..Default::default()
+    };
+    let assert_read_only = |error| {
+        assert!(
+            matches!(error, ScopeError::ReadOnlyTransaction),
+            "{error:?}"
+        );
+    };
+    db.transaction(TxConfig::read_only().with_retry(), async |tx| {
+        assert_read_only(
+            secure_insert::<ent::Entity>(row(), &scope, tx)
+                .await
+                .unwrap_err(),
+        );
+        assert_read_only(
+            secure_insert_many::<ent::Entity>(vec![row()], &scope, tx)
+                .await
+                .unwrap_err(),
+        );
+        assert_read_only(
+            secure_update_with_scope::<ent::Entity>(row(), &scope, Uuid::new_v4(), tx)
+                .await
+                .unwrap_err(),
+        );
+        let insert = || {
+            ent::Entity::insert(row())
+                .secure()
+                .scope_unchecked(&scope)
+                .unwrap()
+        };
+        assert_read_only(insert().exec(tx).await.unwrap_err());
+        assert_read_only(insert().exec_with_returning(tx).await.unwrap_err());
+        let many = ent::Entity::insert_many([row()])
+            .secure()
+            .scope_unchecked(&scope)
+            .unwrap();
+        assert_read_only(many.exec_with_returning(tx).await.unwrap_err());
+        let update = || {
+            ent::Entity::update_many()
+                .col_expr(ent::Column::Val, sea_orm::sea_query::Expr::value("changed"))
+                .secure()
+                .scope_with(&scope)
+        };
+        assert_read_only(update().exec(tx).await.unwrap_err());
+        assert_read_only(update().exec_with_returning(tx).await.unwrap_err());
+        assert_read_only(
+            ent::Entity::delete_many()
+                .secure()
+                .scope_with(&scope)
+                .exec(tx)
+                .await
+                .unwrap_err(),
+        );
+        let count = ent::Entity::find()
+            .secure()
+            .scope_with(&scope)
+            .count(tx)
+            .await?;
+        assert_eq!(count, 0);
+        Ok::<(), DbError>(())
+    })
+    .await
+    .unwrap();
+
+    db.transaction(TxConfig::read_write(), async |tx| {
+        secure_insert::<ent::Entity>(row(), &scope, tx).await?;
+        Ok::<(), DbError>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        ent::Entity::find()
+            .secure()
+            .scope_with(&scope)
+            .count(&db.conn().unwrap())
+            .await
+            .unwrap(),
+        1
+    );
+}

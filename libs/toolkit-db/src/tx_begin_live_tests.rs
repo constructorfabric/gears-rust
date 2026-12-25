@@ -394,3 +394,144 @@ async fn postgres_a_subscriber_set_for_the_caller_sees_the_begins_statements() {
     );
     assert!(seen.iter().any(|summary| summary == "SELECT 1"), "{seen:?}");
 }
+
+/// A writer must respect a session configured for read-only access. The pool
+/// has one connection so the session setting applies to the tested transaction.
+async fn check_session_default(dsn: &str, set_default: &'static str) {
+    let db = connect_db(
+        dsn,
+        ConnectOpts {
+            max_conns: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let conn = db.sea_internal();
+    conn.execute_unprepared("CREATE TABLE access_probe (id INT)")
+        .await
+        .unwrap();
+    conn.execute_unprepared(set_default).await.unwrap();
+    for config in [
+        TxConfig::read_write(),
+        TxConfig::read_write().serializable(),
+    ] {
+        let result = db
+            .transaction(config, async |tx| {
+                tx.tx
+                    .execute_unprepared("INSERT INTO access_probe VALUES (1)")
+                    .await?;
+                Ok::<_, DbError>(())
+            })
+            .await;
+        let error = result.unwrap_err().to_string().to_ascii_lowercase();
+        assert!(
+            error.contains("read-only") || error.contains("read only"),
+            "{error}"
+        );
+    }
+    assert_eq!(count(&conn, "SELECT count(*) FROM access_probe").await, 0);
+}
+
+#[cfg(feature = "mysql")]
+#[tokio::test]
+async fn mysql_respects_read_only_session_default() {
+    let container = test_containers::mysql()
+        .with_env_var("MYSQL_ROOT_PASSWORD", "root")
+        .with_env_var("MYSQL_DATABASE", "app")
+        .start()
+        .await
+        .unwrap();
+    let host = container.get_host().await.unwrap();
+    let port = container.get_host_port_ipv4(3306).await.unwrap();
+    let dsn = format!("mysql://root:root@{host}:{port}/app");
+    drop(mysql_login(&dsn).await);
+    check_session_default(&dsn, "SET SESSION TRANSACTION READ ONLY").await;
+}
+
+#[cfg(feature = "pg")]
+#[tokio::test]
+async fn postgres_respects_read_only_session_default() {
+    let container = test_containers::postgres().start().await.unwrap();
+    let host = container.get_host().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    check_session_default(
+        &format!("postgres://postgres:postgres@{host}:{port}/postgres"),
+        "SET default_transaction_read_only = on",
+    )
+    .await;
+}
+
+/// Both transactions read both rows and update different rows. Once the peer
+/// commits, PostgreSQL aborts the first transaction at COMMIT. The service
+/// cannot recover a driver error from its domain error.
+#[cfg(feature = "pg")]
+#[tokio::test]
+async fn postgres_retries_commit_before_converting_to_domain_error() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[derive(Debug)]
+    struct DomainError;
+    impl From<DbError> for DomainError {
+        fn from(_: DbError) -> Self {
+            Self
+        }
+    }
+    impl crate::HasRetrySource for DomainError {
+        fn retry_source(&self) -> Option<crate::RetrySource<'_>> {
+            None
+        }
+    }
+
+    let container = test_containers::postgres().start().await.unwrap();
+    let host = container.get_host().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let db = connect_db(
+        &format!("postgres://postgres:postgres@{host}:{port}/postgres"),
+        ConnectOpts::default(),
+    )
+    .await
+    .unwrap();
+    let conn = db.sea_internal();
+    conn.execute_unprepared("CREATE TABLE counters (id INT PRIMARY KEY, n INT)")
+        .await
+        .unwrap();
+    conn.execute_unprepared("INSERT INTO counters VALUES (1,0),(2,0)")
+        .await
+        .unwrap();
+    let cfg = TxConfig::read_write().serializable();
+    let attempts = AtomicU32::new(0);
+    db.transaction(cfg.with_max_attempts(2), async |tx| {
+        tx.tx
+            .execute_unprepared("SELECT * FROM counters")
+            .await
+            .unwrap();
+        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            let peer = db.begin_tx_with_config(cfg).await.unwrap();
+            peer.execute_unprepared("SELECT * FROM counters")
+                .await
+                .unwrap();
+            tx.tx
+                .execute_unprepared("UPDATE counters SET n=n+1 WHERE id=1")
+                .await
+                .unwrap();
+            peer.execute_unprepared("UPDATE counters SET n=n+1 WHERE id=2")
+                .await
+                .unwrap();
+            peer.commit().await.unwrap();
+        } else {
+            tx.tx
+                .execute_unprepared("UPDATE counters SET n=n+1 WHERE id=1")
+                .await
+                .unwrap();
+        }
+        Ok::<(), DomainError>(())
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        count(&conn, "SELECT count(*) FROM counters WHERE n=1").await,
+        2
+    );
+}

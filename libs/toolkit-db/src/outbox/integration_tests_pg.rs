@@ -198,7 +198,10 @@ async fn an_enqueue_on_an_outer_transaction_stays_live_and_an_inner_commit_does_
             crate::secure::TxConfig::read_write(),
             async |_inner_tx| {
                 let outer_txn = other_db.begin_tx().await.expect("outer transaction");
-                let outer_tx = crate::secure::DbTx { tx: &outer_txn };
+                let outer_tx = crate::secure::DbTx {
+                    tx: &outer_txn,
+                    access_mode: crate::secure::TxAccessMode::ReadWrite,
+                };
                 let handle = outbox
                     .enqueue(&outer_tx, commit_wake_record(0))
                     .await

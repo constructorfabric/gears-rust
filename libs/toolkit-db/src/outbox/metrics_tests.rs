@@ -3773,7 +3773,15 @@ async fn live_wakes_count_at_their_fire(db: TestDb) {
                         crate::secure::TxConfig::read_write(),
                         async |_inner| {
                             let outer = pool.begin_tx().await?;
-                            let wake = body.enqueue(&crate::secure::DbTx { tx: &outer }, 0).await?;
+                            let wake = body
+                                .enqueue(
+                                    &crate::secure::DbTx {
+                                        tx: &outer,
+                                        access_mode: crate::secure::TxAccessMode::ReadWrite,
+                                    },
+                                    0,
+                                )
+                                .await?;
                             outer.commit().await?;
                             Ok(wake)
                         },
