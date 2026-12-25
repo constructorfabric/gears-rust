@@ -60,7 +60,7 @@ How it works:
 
 ### Consequences
 
-* Each instance must handle many idle connections (target 5,000 per node). The request path keeps waiting claims away from the database pool and admission permits.
+* Each instance must handle many idle connections (target 12,000 per node, of which 10,000 waiting claims). The request path keeps waiting claims away from the database pool and admission permits.
 * Cross-instance delivery can take up to one poll interval.
 * Workers claim several tasks per request when they have free capacity (`max_tasks`) and send one heartbeat per worker session for all their leases.
 * A streaming transport can be added later as an extra transport beside REST (DESIGN §4.8). That needs a new ADR.
@@ -69,7 +69,7 @@ How it works:
 
 * Tests check that a task created on one instance is claimed by a worker waiting on another instance within the poll interval.
 * Tests check that a requested timeout above the cap is shortened.
-* Load tests check 5,000 waiting claims per node with the database pool in its normal range.
+* Load tests check 10,000 waiting claims per node with the database pool in its normal range.
 
 ## Pros and Cons of the Options
 
@@ -113,5 +113,5 @@ This decision directly addresses the following requirements or design elements:
 * `cpt-cf-task-engine-fr-heartbeat` — heartbeat interval and batch heartbeat.
 * `cpt-cf-task-engine-fr-rest-api` — the REST API is the worker transport.
 * `cpt-cf-task-engine-nfr-latency` — claim latency targets.
-* `cpt-cf-task-engine-nfr-capacity` — 5,000 parallel client connections.
+* `cpt-cf-task-engine-nfr-capacity` — 12,000 parallel client connections.
 * `cpt-cf-task-engine-design-api-contracts` — the claim and heartbeat endpoints.

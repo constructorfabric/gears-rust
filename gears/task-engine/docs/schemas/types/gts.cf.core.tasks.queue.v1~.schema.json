@@ -1,7 +1,7 @@
 {
   "$id": "gts://gts.cf.core.tasks.queue.v1~",
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "description": "Queue base type. A queue is a named dispatch channel; every queue is registered as a GTS well-known instance of this type. The registration carries concurrency limits, a default priority, default timeout values, a default retry policy, optional queue-depth and worker-blacklist settings, optional default progress settings, and an optional dead-letter queue reference. A queue of kind 'dead_letter' is not a dispatch channel: it only holds parked dead_lettered tasks, is never claimable, and declares no dispatch settings. Task domains route by queue; dead-letter queues are not routed, so one dead-letter queue can serve queues in several domains (PRD cpt-cf-task-engine-fr-task-domains). Values declared here are defaults that operators MAY override in the Task Engine config file by GTS queue pattern (most specific pattern wins). Trait/field keys use snake_case per platform GTS convention.",
+  "description": "Queue base type. A queue is a named dispatch channel; every queue is registered as a GTS well-known instance of this type. The registration carries concurrency limits, a default priority, default timeout values, a default retry policy, optional queue-depth and worker-blacklist settings, optional default progress settings, and an optional dead-letter queue reference. A queue of kind 'dead_letter' is not a dispatch channel: it only holds parked dead_lettered tasks, is never claimable, and declares no dispatch settings. Task domains route by queue; dead-letter queues are not routed, so one dead-letter queue can serve queues in several domains. Values declared here are defaults that operators MAY override in the Task Engine config file by GTS queue pattern (most specific pattern wins). Trait/field keys use snake_case per platform GTS convention.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -17,7 +17,7 @@
       "pattern": "^[\\x20-\\x7E]*$"
     },
     "kind": {
-      "description": "'dispatch' (default): a normal queue that workers claim from. 'dead_letter': holds parked dead_lettered tasks only (PRD cpt-cf-task-engine-fr-dead-letter); it is never dispatched, a claim naming it is rejected 400 invalid_argument, and it MUST NOT declare any dispatch setting (concurrency, priority, timeouts, retry, depth, blacklist, progress, fairness, dead_letter_queue, operated_by, accepted_types).",
+      "description": "'dispatch' (default): a normal queue that workers claim from. 'dead_letter': holds parked dead_lettered tasks only; it is never dispatched, a claim naming it is rejected 400 invalid_argument, and it MUST NOT declare any dispatch setting (concurrency, priority, timeouts, retry, depth, blacklist, progress, fairness, dead_letter_queue, operated_by, accepted_types).",
       "type": "string",
       "enum": [
         "dispatch",
@@ -26,7 +26,7 @@
       "default": "dispatch"
     },
     "global_concurrency_limit": {
-      "description": "Maximum number of simultaneously executing (claimed + running) tasks from this queue across all tenants. 0 means unlimited (PRD cpt-cf-task-engine-fr-queue-concurrency).",
+      "description": "Maximum number of simultaneously executing (claimed + running) tasks from this queue across all tenants. 0 means unlimited.",
       "type": "integer",
       "minimum": 0
     },
@@ -36,7 +36,7 @@
       "minimum": 0
     },
     "default_priority": {
-      "description": "Default task priority for tasks enqueued to this queue when the creator supplies none. Range 0 (highest) to 1000 (lowest), the same range as task priority (PRD cpt-cf-task-engine-fr-priority-dispatch). Priority orders one tenant's own tasks only; it never ranks one tenant above another.",
+      "description": "Default task priority for tasks enqueued to this queue when the creator supplies none. Range 0 (highest) to 1000 (lowest), the same range as task priority. Priority orders one tenant's own tasks only; it never ranks one tenant above another.",
       "type": "integer",
       "minimum": 0,
       "maximum": 1000
@@ -65,7 +65,7 @@
           "default": null
         },
         "execution_timeout_secs": {
-          "description": "Maximum running time per attempt (execution_deadline, re-armed on each start so time spent waiting is never counted). Terminal, task-attributed, never retried. Every task has an execution timeout: null/absent here falls through to the next level (task request, then type trait, then queue) and finally to the engine default default_execution_timeout_secs; it never means 'no limit'. Values above the engine trust limit (trust_limits max_execution_timeout_secs, tighter for tenant-owned types) make the type non-creatable or the queue refuse new tasks (PRD cpt-cf-task-engine-fr-timeouts, cpt-cf-task-engine-fr-type-trust).",
+          "description": "Maximum running time per attempt (execution_deadline, re-armed on each start so time spent waiting is never counted). Terminal, task-attributed, never retried. Every task has an execution timeout: null/absent here falls through to the next level (task request, then type trait, then queue) and finally to the engine default default_execution_timeout_secs; it never means 'no limit'. Values above the engine trust limit (trust_limits max_execution_timeout_secs, tighter for tenant-owned types) make the type non-creatable or the queue refuse new tasks.",
           "type": [
             "integer",
             "null"
@@ -74,7 +74,7 @@
           "default": null
         },
         "heartbeat_timeout_secs": {
-          "description": "Lease duration: the maximum interval between worker heartbeats before the lease expires; falls back to default_lease_duration_secs when null. Workers MUST heartbeat at the heartbeat_interval_secs returned on claim (one third of this value, rounded down, minimum 1) so a single delayed heartbeat does not expire the lease. A lease below the engine minimum (config trust_limits.min_lease_secs, default 10) makes the queue refuse new tasks (PRD cpt-cf-task-engine-fr-type-trust). An expired lease is a liveness failure: the task is requeued with backoff against max_liveness_requeues (not max_retries).",
+          "description": "Lease duration: the maximum interval between worker heartbeats before the lease expires; falls back to default_lease_duration_secs when null. Workers MUST heartbeat at the heartbeat_interval_secs returned on claim (one third of this value, rounded down, minimum 1) so a single delayed heartbeat does not expire the lease. A lease below the engine minimum (config trust_limits.min_lease_secs, default 10) makes the queue refuse new tasks. An expired lease is a liveness failure: the task is requeued with backoff against max_liveness_requeues (not max_retries).",
           "type": [
             "integer",
             "null"
@@ -129,7 +129,7 @@
           "minimum": 0
         },
         "jitter_factor": {
-          "description": "Fractional jitter (0.0-1.0) to de-synchronize retries. Jitter only shortens a wait: each wait is drawn from [d * (1 - jitter_factor), d], where d is the capped backoff, so it never exceeds max_interval_secs. 1.0 gives full jitter (PRD cpt-cf-task-engine-fr-retry, Backoff).",
+          "description": "Fractional jitter (0.0-1.0) to de-synchronize retries. Jitter only shortens a wait: each wait is drawn from [d * (1 - jitter_factor), d], where d is the capped backoff, so it never exceeds max_interval_secs. 1.0 gives full jitter.",
           "type": "number",
           "minimum": 0,
           "maximum": 1,
@@ -157,7 +157,7 @@
       "minimum": 0
     },
     "blacklist_failure_threshold": {
-      "description": "Consecutive worker failures on this queue that trigger a worker blacklisting (PRD cpt-cf-task-engine-fr-worker-blacklist). When omitted, the config default blacklist_failure_threshold applies; the schema default shows the shipped value.",
+      "description": "Consecutive worker failures on this queue that trigger a worker blacklisting. When omitted, the config default blacklist_failure_threshold applies; the schema default shows the shipped value.",
       "type": "integer",
       "minimum": 1,
       "default": 10
@@ -169,7 +169,7 @@
       "default": 60
     },
     "progress_events": {
-      "description": "Default progress event mode for tasks on this queue (PRD cpt-cf-task-engine-fr-progress-events): 'none', 'milestones', or 'all'. Lower precedence than task-type traits and config overrides. When omitted, the global default applies ('none').",
+      "description": "Default progress event mode for tasks on this queue: 'none', 'milestones', or 'all'. Lower precedence than task-type traits and config overrides. When omitted, the global default applies ('none').",
       "type": "string",
       "default": "none",
       "enum": [
@@ -185,7 +185,7 @@
       "default": 5
     },
     "tenant_fairness": {
-      "description": "How tasks of different tenants are ordered within one urgency class (PRD cpt-cf-task-engine-fr-tenant-fairness, cpt-cf-task-engine-fr-priority-dispatch). 'round_robin' (default): tenants take turns; each turn takes that tenant's best task (highest priority, then oldest), so priority only reorders a tenant's own tasks. 'fifo': all tenants' tasks ordered together by priority, then age; because priority then ranks tenants against each other, use it only for single-tenant or trusted queues. Urgency 'critical' always comes first. Overridable in config by queue pattern.",
+      "description": "How tasks of different tenants are ordered within one urgency class. 'round_robin' (default): tenants take turns; each turn takes that tenant's best task (highest priority, then oldest), so priority only reorders a tenant's own tasks. 'fifo': all tenants' tasks ordered together by priority, then age; because priority then ranks tenants against each other, use it only for single-tenant or trusted queues. Urgency 'critical' always comes first. Overridable in config by queue pattern.",
       "type": "string",
       "enum": [
         "round_robin",
@@ -203,7 +203,7 @@
       "default": null
     },
     "operated_by": {
-      "description": "Who runs this queue's workers (PRD cpt-cf-task-engine-fr-worker-principals). 'tenant' (default): tenant workers; claims respect tenant barriers. 'platform': platform workers; a claim may cross tenant barriers if the PDP allows it, and tenant-owned task types cannot be placed here (PRD cpt-cf-task-engine-fr-type-trust).",
+      "description": "Who runs this queue's workers. 'tenant' (default): tenant workers; claims respect tenant barriers. 'platform': platform workers; a claim may cross tenant barriers if the PDP allows it, and tenant-owned task types cannot be placed here.",
       "type": "string",
       "enum": [
         "tenant",
@@ -212,7 +212,7 @@
       "default": "tenant"
     },
     "accepted_types": {
-      "description": "Optional task types this queue accepts. Each entry is a GTS task type identifier and also covers the types derived from it (GTS §10). Create, bulk move, and re-enqueue of another type are rejected 400 invalid_argument (PRD cpt-cf-task-engine-fr-type-trust).",
+      "description": "Optional task types this queue accepts. Each entry is a GTS task type identifier and also covers the types derived from it (GTS §10). Create, bulk move, and re-enqueue of another type are rejected 400 invalid_argument.",
       "type": "array",
       "items": {
         "type": "string",
