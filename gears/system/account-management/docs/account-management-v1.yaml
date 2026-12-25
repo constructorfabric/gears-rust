@@ -339,11 +339,14 @@ paths:
       summary: List users provisioned in a tenant
       description: |
         Lists users provisioned in the tenant via the configured IdP plugin.
-        There is no per-user GET. A point lookup is
-        `?$filter=id eq <uuid>&limit=1`, which is an authoritative existence
-        check — the page contains at most one element and an empty page is the
-        canonical "user absent" signal (no 404). AM persists no local user
-        state; every read is a pass-through to the IdP.
+        There is no per-user GET. `?$filter=id eq <uuid>&limit=1` narrows the
+        listing to one user: the page contains at most one element, and an
+        empty page is a success, not a 404. The listing shows the users the
+        provider keeps as members of the tenant (in Keycloak, the tenant
+        group). An empty page is therefore not proof that the user is absent:
+        a user can be bound to the tenant without being such a member, for
+        example the platform administrator bound at bootstrap. AM persists no
+        local user state; every read is a pass-through to the IdP.
 
         With `id eq` the caller MUST supply `limit=1` and MUST NOT supply a
         `cursor`; either violation is rejected with 400 rather than silently
@@ -456,6 +459,13 @@ paths:
         DELETE also returns 204. Provider implementations MUST NOT silently
         no-op on a genuinely supported mutating operation — unsupported
         deprovision surfaces as `code=idp_unsupported_operation`.
+
+        Two answers mean that the user still exists and nothing was changed.
+        400 (`code=validation`): the provider holds the user but does not
+        manage it, for example the platform administrator bound at bootstrap;
+        delete such a user in the IdP. 500 (`code=internal`): the provider has
+        a record with this id but cannot verify its tenant or type; a retry
+        does not help until the record is repaired in the IdP.
       responses:
         '204':
           description: User deprovisioned (idempotent — same response on already-absent user)

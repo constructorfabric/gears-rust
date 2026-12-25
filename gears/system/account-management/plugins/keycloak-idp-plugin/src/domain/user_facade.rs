@@ -2,13 +2,13 @@
 //! per DESIGN "Interactions & Sequences".
 //!
 //! Implements `provision_user_inner`, `update_user_inner`,
-//! `deprovision_user_inner`, and `list_users_inner` across all three
-//! [`RealmBinding`] modes (Shared / Adopted / Created). Metadata decode,
+//! `deprovision_user_inner`, `get_user_inner`, and `list_users_inner` across
+//! all three [`RealmBinding`] modes (Shared / Adopted / Created). Metadata decode,
 //! secret-source selection (DESIGN "Domain Model"), and user-operation audit events
 //! are handled within this facade; the SDK boundary in `idp_impl.rs`
 //! translates [`PluginError`] into the typed `IdpUserOperationFailure`
 //! variants (`Rejected` / `Unavailable` / `UnsupportedOperation` /
-//! `NotFound` / `FieldNotWritable`).
+//! `NotFound` / `FieldNotWritable` / `InvalidRecord`).
 //!
 //! Both mutating paths that take a `user_id` from the caller
 //! (`update_user_inner`, `deprovision_user_inner`) MUST verify the user's
@@ -18,6 +18,10 @@
 //! and that attribute check is the only thing standing between a
 //! tenant-scoped caller and another tenant's user records.
 //!
+//! `deprovision_user_inner` also requires membership in the tenant group:
+//! the attributes mark users this plugin does not manage as well, first of
+//! all the platform administrator bound at bootstrap.
+//!
 //! [`TenantFacade`]: crate::domain::tenant_facade::TenantFacade
 
 use std::collections::HashSet;
@@ -25,8 +29,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use account_management_sdk::idp_user::{
-    IdpDeprovisionUserRequest, IdpListUsersRequest, IdpProvisionUserRequest, IdpUpdateUserRequest,
-    IdpUser, IdpUserAttribute, IdpUserFilterField, IdpUserPagination, IdpUserPatch,
+    IdpDeprovisionUserRequest, IdpGetUserRequest, IdpListUsersRequest, IdpProvisionUserRequest,
+    IdpUpdateUserRequest, IdpUser, IdpUserAttribute, IdpUserFilterField, IdpUserPagination,
+    IdpUserPatch,
 };
 use credstore_sdk::SecretRef;
 use serde::Deserialize;
@@ -35,7 +40,7 @@ use toolkit_odata::{CursorV1, ODataOrderBy, OrderKey, Page, PageInfo, SortDir};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use crate::config::{RealmAdminConfig, UserFacadeConfig};
+use crate::config::{PROVISIONED_USER_TYPE, RealmAdminConfig, UserFacadeConfig, is_service_type};
 use crate::domain::audit;
 use crate::domain::error::{KcStatusKind, PluginError, redact_secrets};
 use crate::domain::kc::KcAdminClient;
@@ -47,9 +52,58 @@ use crate::domain::ports::metrics::{
     FailureMetricsPort, FailureVariant, MetadataCodecMetricsPort, OrphanCompensationOutcome,
     PluginOp, UserOp, UserOpMetricsPort, VersionObserved,
 };
+use crate::domain::service_account_facade::KC_SA_USERNAME_PREFIX;
 use toolkit_macros::domain_model;
 
 // `failure_variant_label` lives in `crate::domain::error` (single source of truth).
+
+/// The one answer for an absent user and for a record the caller's tenant
+/// does not own, so the two cannot be told apart.
+fn user_not_found(user_id: Uuid) -> PluginError {
+    PluginError::UserOpNotFound {
+        detail: format!("user {user_id} not found in this tenant scope"),
+    }
+}
+
+/// The value of a user attribute that has exactly one. Keycloak stores user
+/// attributes as lists; an absent, empty or multi-valued one has no single
+/// value to trust.
+fn single_attribute<'a>(record: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+    match record.get("attributes")?.get(name)?.as_array()?.as_slice() {
+        [only] => only.as_str(),
+        _ => None,
+    }
+}
+
+/// Whether the record does not have the user attribute: it is absent or an
+/// empty list. A value that cannot be used, a JSON `null` included, is there.
+fn attribute_is_unset(record: &serde_json::Value, name: &str) -> bool {
+    match record.get("attributes").and_then(|all| all.get(name)) {
+        None => true,
+        Some(values) => values.as_array().is_some_and(Vec::is_empty),
+    }
+}
+
+/// Refuse a record that exists but cannot be vouched for. `reason` goes to
+/// the operator and names what to fix.
+fn invalid_user_record(
+    user_id: Uuid,
+    tenant_id: Uuid,
+    realm_name: &str,
+    reason: &str,
+) -> PluginError {
+    tracing::warn!(
+        target: "keycloak_idp_plugin.user_binding",
+        user_id = %user_id,
+        expected_tenant_id = %tenant_id,
+        realm_name = %realm_name,
+        reason,
+        "user record cannot be verified; fix it in Keycloak"
+    );
+    PluginError::UserOpInvalidRecord {
+        detail: format!("user {user_id}: {reason}"),
+    }
+}
 
 /// Re-tag any [`PluginError::KcRest`] surfaced inside the user-op saga as a
 /// [`PluginError::UserOpUnavailable`] per DESIGN "API Contracts" — transport / timeout /
@@ -300,6 +354,26 @@ fn classify_kc_read_only_reject(
         fields.push(*only);
     }
     fields
+}
+
+/// A record of the requested tenant that passed
+/// [`UserFacade::verify_tenant_user`].
+#[domain_model]
+enum TenantRecord {
+    /// The type of the record says that it is a user.
+    User(UserRep),
+    /// The record has no type. It is a user only if it is in the tenant group.
+    Untyped(UserRep),
+}
+
+/// The part of Keycloak's `GroupRepresentation` that the membership check
+/// needs. The id stays a string: a realm may hold groups whose ids are not
+/// UUIDs, and one of them must not fail the read.
+#[allow(unknown_lints, de0101_no_serde_in_contract)]
+#[domain_model]
+#[derive(Deserialize)]
+struct GroupRep {
+    id: String,
 }
 
 /// Subset of Keycloak's `UserRepresentation` the facade needs:
@@ -1001,7 +1075,7 @@ impl UserFacade {
             "attributes".into(),
             serde_json::json!({
                 "tenant_id": [req.tenant_context.tenant_id.to_string()],
-                "user_type": ["user"],
+                "user_type": [PROVISIONED_USER_TYPE],
             }),
         );
         // Required actions: start from the plugin-level default and append
@@ -1243,7 +1317,10 @@ impl UserFacade {
     /// Sequences" and "API Contracts").
     ///
     /// 1. Decode tenant metadata.
-    /// 2. Resolve realm-admin secret source (env vs `OpenBaoRef`).
+    /// 2. Resolve realm-admin secret source (env vs `OpenBaoRef`), then check
+    ///    the user: an absent user and a user of another tenant end the call
+    ///    with `Ok(())`, and a user of this tenant that is not in its group
+    ///    is refused, because the plugin does not manage it.
     /// 3. *(Optional)* `POST /admin/realms/{realm}/users/{id}/logout` to
     ///    revoke active sessions when
     ///    [`UserFacadeConfig::session_revoke_on_deprovision`] is `true`.
@@ -1257,9 +1334,10 @@ impl UserFacade {
     ///
     /// # Errors
     ///
-    /// * [`PluginError::UserOpRejected`] — malformed metadata.
+    /// * [`PluginError::UserOpRejected`] — malformed metadata, or a user
+    ///   outside the tenant group.
     /// * [`PluginError::UserOpUnavailable`] — KC 5xx / transport /
-    ///   timeout on the delete step (re-tagged from
+    ///   timeout on the checks or the delete step (re-tagged from
     ///   [`PluginError::KcRest`] by [`user_translate_kc`]).
     pub async fn deprovision_user_inner(
         &self,
@@ -1360,6 +1438,53 @@ impl UserFacade {
             // Content to the caller, identical to the genuine
             // already-absent path.
             return Ok((metadata.realm_name, metadata.realm_binding));
+        }
+
+        // ---- Step 2.6: only a member of the tenant group is deleted. ----
+        //
+        // The attributes alone also mark users this plugin does not manage:
+        // the platform administrator bound at bootstrap
+        // (`bind_admin_user_to_tenant` writes them and joins no group),
+        // imported users and orphans of a failed group join. A deletion
+        // cannot be undone, and deleting that administrator can lock out the
+        // platform, so such a user is refused before anything touches it.
+        let tenant_group_id = metadata.tenant_group_id;
+        let is_member = self
+            .kc_factory
+            .with_reactive_401(
+                &metadata.realm_name,
+                &metadata.admin_client_id,
+                &secret_source,
+                |realm_admin| {
+                    let realm_name = metadata.realm_name.clone();
+                    async move {
+                        self.user_is_in_group(
+                            &realm_admin,
+                            &realm_name,
+                            req.user_id,
+                            tenant_group_id,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await
+            .map_err(user_translate_kc)?;
+        if !is_member {
+            tracing::warn!(
+                target: "keycloak_idp_plugin.user_binding",
+                user_id = %req.user_id,
+                tenant_id = %expected_tid,
+                %tenant_group_id,
+                realm_name = %metadata.realm_name,
+                "user deprovision refused: the user carries the tenant's attributes but is not in the tenant group; delete it in Keycloak if that is intended"
+            );
+            return Err(PluginError::UserOpRejected {
+                detail: format!(
+                    "user {} is not a member of the tenant group and is not managed by this plugin",
+                    req.user_id
+                ),
+            });
         }
 
         // ---- Steps 3-5: realm-admin work wrapped in reactive-401.
@@ -1519,9 +1644,7 @@ impl UserFacade {
             // Deliberately indistinguishable from a genuine absence: a
             // caller must not be able to probe for users in other
             // tenants by comparing 403 against 404.
-            return Err(PluginError::UserOpNotFound {
-                detail: format!("user {} not found in this tenant scope", req.user_id),
-            });
+            return Err(user_not_found(req.user_id));
         }
 
         // ---- Step 3b: refuse attributes KC reports as non-writable. ----
@@ -1747,9 +1870,7 @@ impl UserFacade {
         }
         let redacted = redact_secrets(&truncate_2kb(&body_text));
         if status == 404 || status == 410 {
-            return Err(PluginError::UserOpNotFound {
-                detail: format!("user {} not found in this tenant scope", req.user_id),
-            });
+            return Err(user_not_found(req.user_id));
         }
         if status == 409 {
             // On this endpoint a 409 can only be a uniqueness collision
@@ -1836,9 +1957,7 @@ impl UserFacade {
         }
         let redacted = redact_secrets(&truncate_2kb(&body_text));
         if status == 404 || status == 410 {
-            return Err(PluginError::UserOpNotFound {
-                detail: format!("user {user_id} not found in this tenant scope"),
-            });
+            return Err(user_not_found(user_id));
         }
         if status == 400 || status == 422 {
             if is_kc_password_policy_reject(&body_text) {
@@ -1967,6 +2086,22 @@ impl UserFacade {
         realm_name: &str,
         user_id: Uuid,
     ) -> Result<UserRep, PluginError> {
+        let record = self
+            .read_user_record(realm_admin, realm_name, user_id)
+            .await?;
+        serde_json::from_value(record).map_err(|e| PluginError::UserOpUnavailable {
+            detail: format!("kc:GET /admin/realms/{{realm}}/users/{{user_id}} json decode: {e}"),
+        })
+    }
+
+    /// `GET /admin/realms/{realm}/users/{user_id}` as Keycloak sent it. An
+    /// absent user is [`PluginError::UserOpNotFound`].
+    async fn read_user_record(
+        &self,
+        realm_admin: &KcAdminClient,
+        realm_name: &str,
+        user_id: Uuid,
+    ) -> Result<serde_json::Value, PluginError> {
         const PATH: &str = "/admin/realms/{realm}/users/{user_id}";
         let url = format!(
             "{}admin/realms/{}/users/{}",
@@ -1987,9 +2122,7 @@ impl UserFacade {
             });
         }
         if status == 404 || status == 410 {
-            return Err(PluginError::UserOpNotFound {
-                detail: format!("user {user_id} not found in this tenant scope"),
-            });
+            return Err(user_not_found(user_id));
         }
         if !(200..=299).contains(&status) {
             return Err(PluginError::UserOpUnavailable {
@@ -1999,9 +2132,165 @@ impl UserFacade {
                 ),
             });
         }
-        serde_json::from_str::<UserRep>(&body_text).map_err(|e| PluginError::UserOpUnavailable {
+        serde_json::from_str(&body_text).map_err(|e| PluginError::UserOpUnavailable {
             detail: format!("kc:GET {PATH} json decode: {e}"),
         })
+    }
+
+    /// Read one user of the tenant with a single `GET /users/{id}`, whatever
+    /// the size of the tenant. The binding is the `tenant_id` attribute
+    /// (`ADR-0006`), and `user_type` tells a user from a service account.
+    ///
+    /// Imported and federated users may have no `user_type`. Only for such a
+    /// record a second request reads the groups of the user: a member of the
+    /// tenant group is a user, because a service account never joins it.
+    ///
+    /// # Errors
+    ///
+    /// * [`PluginError::UserOpNotFound`] — no such user, or the record belongs
+    ///   to another tenant or to a service account.
+    /// * [`PluginError::UserOpInvalidRecord`] — the record exists but
+    ///   [`Self::verify_tenant_user`] cannot vouch for it, or it has no type
+    ///   and the user is not in the tenant group.
+    /// * [`PluginError::UserOpUnavailable`] — KC failure, transport error,
+    ///   timeout or a body that is not JSON, on either request. A failed read
+    ///   of the groups never decides about the user.
+    pub async fn get_user_inner(
+        &self,
+        _ctx: &SecurityContext, // read-only, so no audit event — as `list_users_inner`
+        req: &IdpGetUserRequest,
+    ) -> Result<IdpUser, PluginError> {
+        let started = Instant::now();
+        let result = self.get_user_impl(req).await;
+        let elapsed = started.elapsed().as_secs_f64();
+        self.user_metrics.user_op_duration(UserOp::GetUser, elapsed);
+        // "No such user" is one of the two ordinary answers to this read, so
+        // it does not count as a failure of the operation.
+        if let Err(e) = &result
+            && !matches!(e, PluginError::UserOpNotFound { .. })
+        {
+            self.record_user_op_failure(PluginOp::GetUser, e);
+        }
+        result
+    }
+
+    async fn get_user_impl(&self, req: &IdpGetUserRequest) -> Result<IdpUser, PluginError> {
+        let metadata = self.decode_tenant_metadata(req.tenant_context.metadata.as_ref())?;
+        let secret_source = self.build_secret_source(&metadata)?;
+        let record = self
+            .kc_factory
+            .with_reactive_401(
+                &metadata.realm_name,
+                &metadata.admin_client_id,
+                &secret_source,
+                |realm_admin| {
+                    let realm_name = metadata.realm_name.clone();
+                    async move {
+                        self.read_user_record(&realm_admin, &realm_name, req.user_id)
+                            .await
+                    }
+                },
+            )
+            .await
+            .map_err(user_translate_kc)?;
+        let tenant_id = req.tenant_context.tenant_id;
+        let rep =
+            match self.verify_tenant_user(record, tenant_id, req.user_id, &metadata.realm_name)? {
+                TenantRecord::User(rep) => return Ok(Self::user_rep_to_idp_user(rep)),
+                TenantRecord::Untyped(rep) => rep,
+            };
+
+        let is_member = self
+            .kc_factory
+            .with_reactive_401(
+                &metadata.realm_name,
+                &metadata.admin_client_id,
+                &secret_source,
+                |realm_admin| {
+                    let realm_name = metadata.realm_name.clone();
+                    async move {
+                        self.user_is_in_group(
+                            &realm_admin,
+                            &realm_name,
+                            req.user_id,
+                            metadata.tenant_group_id,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await
+            .map_err(user_translate_kc)?;
+        if !is_member {
+            return Err(invalid_user_record(
+                req.user_id,
+                tenant_id,
+                &metadata.realm_name,
+                "no user_type attribute, and the user is not in the tenant group",
+            ));
+        }
+        Ok(Self::user_rep_to_idp_user(rep))
+    }
+
+    /// Accept `record` only if it is the requested record of exactly the
+    /// requested tenant and not one of a service account.
+    ///
+    /// The binding is decided before the type, so nothing about a record of
+    /// another tenant but its absence reaches the caller.
+    ///
+    /// A record without a type is [`TenantRecord::Untyped`]: the caller still
+    /// has to check the tenant group. The user of a client is refused here,
+    /// because somebody could have put it into that group.
+    fn verify_tenant_user(
+        &self,
+        record: serde_json::Value,
+        tenant_id: Uuid,
+        user_id: Uuid,
+        realm_name: &str,
+    ) -> Result<TenantRecord, PluginError> {
+        let invalid = |reason: &str| invalid_user_record(user_id, tenant_id, realm_name, reason);
+
+        let bound_tenant = single_attribute(&record, "tenant_id")
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or_else(|| invalid("no single valid tenant_id attribute"))?;
+        if bound_tenant != tenant_id {
+            tracing::warn!(
+                target: "keycloak_idp_plugin.user_binding",
+                user_id = %user_id,
+                expected_tenant_id = %tenant_id,
+                actual_tenant_id = %bound_tenant,
+                realm_name = %realm_name,
+                "user read refused: stored tenant_id attribute does not match request"
+            );
+            return Err(user_not_found(user_id));
+        }
+
+        let untyped = attribute_is_unset(&record, "user_type");
+        match single_attribute(&record, "user_type") {
+            Some(user_type) if self.cfg.admits_user_type(user_type) => {}
+            Some(user_type) if is_service_type(user_type) => return Err(user_not_found(user_id)),
+            None if untyped => {}
+            _ => return Err(invalid("no single known user_type attribute")),
+        }
+
+        let rep: UserRep = serde_json::from_value(record)
+            .map_err(|_| invalid("the representation cannot be decoded"))?;
+        if rep.id != user_id {
+            return Err(invalid("the record carries another id"));
+        }
+        if !untyped {
+            return Ok(TenantRecord::User(rep));
+        }
+        // Keycloak names the user of every client this way.
+        match rep.username.as_deref() {
+            Some(username) if !username.starts_with(KC_SA_USERNAME_PREFIX) => {
+                Ok(TenantRecord::Untyped(rep))
+            }
+            Some(_) => Err(invalid(
+                "no user_type attribute, and the username is one of a service account",
+            )),
+            None => Err(invalid("neither a user_type attribute nor a username")),
+        }
     }
 
     /// List users from the tenant's bound realm (DESIGN "Interactions & Sequences").
@@ -2429,6 +2718,62 @@ impl UserFacade {
             // idempotent-absent contract for the deprovision endpoint.
             None => Ok(None),
         }
+    }
+
+    /// Whether the user is a member of `group_id`, read with one
+    /// `GET /admin/realms/{realm}/users/{user_id}/groups`, so the work depends
+    /// on the groups of the user and not on the size of the tenant.
+    ///
+    /// The request has no `first` and `max`: Keycloak then returns every group
+    /// of the user. Paging would not end, because Keycloak 26.2 and later
+    /// ignores both without a search term and returns the full list each time.
+    ///
+    /// `Ok(false)` means that Keycloak listed the groups and `group_id` was not
+    /// among them. Everything else that is not a hit is
+    /// [`PluginError::UserOpUnavailable`], a 404 included: the user was there
+    /// a moment ago, so the caller repeats the operation and learns the state
+    /// from the first read.
+    async fn user_is_in_group(
+        &self,
+        realm_admin: &KcAdminClient,
+        realm_name: &str,
+        user_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<bool, PluginError> {
+        const PATH: &str = "/admin/realms/{realm}/users/{user_id}/groups";
+        let url = format!(
+            "{}admin/realms/{}/users/{}/groups",
+            self.kc_factory.base_url_str(),
+            encode_component(realm_name),
+            user_id,
+        );
+        let (status, body_text) = realm_admin
+            .raw_request("GET", &url, None, PATH)
+            .await
+            .map_err(user_translate_kc)?;
+        if status == 401 {
+            return Err(PluginError::KcRest {
+                method: "GET",
+                path_template: PATH.into(),
+                status: KcStatusKind::Http(401),
+                body_first_2kb: redact_secrets(&truncate_2kb(&body_text)),
+            });
+        }
+        if !(200..=299).contains(&status) {
+            return Err(PluginError::UserOpUnavailable {
+                detail: format!(
+                    "kc:GET {PATH} -> {status}: {}",
+                    redact_secrets(&truncate_2kb(&body_text)),
+                ),
+            });
+        }
+        let groups: Vec<GroupRep> =
+            serde_json::from_str(&body_text).map_err(|e| PluginError::UserOpUnavailable {
+                detail: format!("kc:GET {PATH} json decode: {e}"),
+            })?;
+        Ok(groups
+            .iter()
+            .any(|group| Uuid::parse_str(&group.id).is_ok_and(|id| id == group_id)))
     }
 
     /// `GET /admin/realms/{realm}/groups/{tenant_group_id}/members?first={offset}&max={limit}`

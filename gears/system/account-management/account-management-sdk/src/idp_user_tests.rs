@@ -86,6 +86,22 @@ fn user_operation_failure_metric_labels_are_stable() {
         .as_metric_label(),
         "field_not_writable"
     );
+    assert_eq!(
+        IdpUserOperationFailure::InvalidRecord { detail: "x".into() }.as_metric_label(),
+        "invalid_record"
+    );
+}
+
+/// `InvalidRecord` keeps its provider detail for AM's redacting boundary,
+/// and is a variant of its own: a record the provider cannot vouch for is
+/// neither an absent user nor a rejected request.
+#[test]
+fn invalid_record_exposes_detail() {
+    let f = IdpUserOperationFailure::InvalidRecord {
+        detail: "tenant binding is ambiguous".into(),
+    };
+    assert_eq!(f.detail(), "tenant binding is ambiguous");
+    assert_eq!(f.to_string(), "invalid_record: tenant binding is ambiguous");
 }
 
 /// The attribute tokens are a wire contract: they land in

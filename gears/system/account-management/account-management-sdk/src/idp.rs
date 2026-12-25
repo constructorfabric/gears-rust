@@ -96,8 +96,8 @@ use crate::idp_service_account::{
     IdpServiceAccountCredentials, IdpServiceAccountFailure, IdpServiceAccountSummary,
 };
 use crate::idp_user::{
-    IdpDeprovisionUserRequest, IdpListUsersRequest, IdpProvisionUserRequest, IdpTenantContext,
-    IdpUpdateUserRequest, IdpUser, IdpUserOperationFailure,
+    IdpDeprovisionUserRequest, IdpGetUserRequest, IdpListUsersRequest, IdpProvisionUserRequest,
+    IdpTenantContext, IdpUpdateUserRequest, IdpUser, IdpUserOperationFailure,
 };
 
 /// Whether the tenant being provisioned is the platform root or a
@@ -453,6 +453,8 @@ impl core::error::Error for IdpDeprovisionFailure {}
 /// * `provision_user` / `update_user` / `deprovision_user` /
 ///   `list_users` — exactly one call per public REST request (or
 ///   sibling SDK consumer).
+/// * `get_user` — one call per user read, and one before a
+///   `deprovision_user` to decide whether the tenant has the user.
 ///
 /// Plugins MUST own their transport-level resilience: retries with
 /// vendor-appropriate backoff, ratelimit handling, circuit breaking
@@ -599,6 +601,15 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     /// stays retry-safe per
     /// `cpt-cf-account-management-fr-idp-user-deprovision`.
     ///
+    /// A user of the tenant that the provider does not manage is refused
+    /// with [`IdpUserOperationFailure::Rejected`] before anything about it
+    /// changes, never reported as `Ok(())`.
+    ///
+    /// A deletion through AM also needs [`Self::get_user`]: AM asks it first
+    /// and calls this method only for a user the tenant has, or to finish an
+    /// earlier deletion. A provider that implements only this method answers
+    /// every deletion with "unsupported".
+    ///
     /// Default impl returns
     /// [`IdpUserOperationFailure::UnsupportedOperation`].
     async fn deprovision_user(
@@ -609,6 +620,43 @@ pub trait IdpPluginClient: Send + Sync + 'static {
         let _ = (ctx, req);
         Err(IdpUserOperationFailure::UnsupportedOperation {
             detail: "deprovision_user not implemented".to_owned(),
+        })
+    }
+
+    /// Read one user of the supplied tenant by id.
+    ///
+    /// This is the authoritative answer to "is `user_id` a user of this
+    /// tenant". AM uses it for single-user reads and before it admits a
+    /// user deletion.
+    ///
+    /// Invariants:
+    /// * The work MUST NOT depend on how many users the tenant has. A
+    ///   provider that can only enumerate the tenant returns
+    ///   [`IdpUserOperationFailure::UnsupportedOperation`] instead of
+    ///   enumerating; AM does not fall back to [`Self::list_users`].
+    /// * `Ok` vouches for the whole record: the returned id is the requested
+    ///   one, the record is bound to exactly this tenant, and it is a user,
+    ///   not a service account.
+    /// * An absent user, a user of another tenant and a service account are
+    ///   all [`IdpUserOperationFailure::NotFound`], so the answer does not
+    ///   tell whether the id exists elsewhere.
+    /// * A record the provider cannot vouch for is
+    ///   [`IdpUserOperationFailure::InvalidRecord`], never `NotFound`. That
+    ///   includes a record without any tenant binding, also when it belongs
+    ///   to a service account. It tells the caller that the id exists, which
+    ///   is acceptable: ids are random, and the caller already administers
+    ///   the tenant.
+    ///
+    /// Default impl returns
+    /// [`IdpUserOperationFailure::UnsupportedOperation`].
+    async fn get_user(
+        &self,
+        ctx: &SecurityContext,
+        req: &IdpGetUserRequest,
+    ) -> Result<IdpUser, IdpUserOperationFailure> {
+        let _ = (ctx, req);
+        Err(IdpUserOperationFailure::UnsupportedOperation {
+            detail: "get_user not implemented".to_owned(),
         })
     }
 
@@ -630,12 +678,12 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     /// [`crate::IdpUserPagination`] for the forward-compat notes on
     /// vendor-native tokens.
     ///
-    /// The canonical existence-check shape is `$filter = id eq <uuid>`
+    /// A listing can be narrowed to one user with `$filter = id eq <uuid>`
     /// (constructed at the AM-client side via
-    /// [`crate::ListUsersQuery::with_id`]). An empty page is the
-    /// authoritative absent signal AM consumes for downstream features
-    /// (e.g. `feature-user-groups` membership checks); both the
-    /// one-element and empty outcomes are success.
+    /// [`crate::ListUsersQuery::with_id`]). Both the one-element and the
+    /// empty page are success. The empty page is not proof of absence: a
+    /// provider may list fewer users than it can read by id. Whether the
+    /// tenant has a user is answered by [`Self::get_user`].
     ///
     /// Default impl returns
     /// [`IdpUserOperationFailure::UnsupportedOperation`].

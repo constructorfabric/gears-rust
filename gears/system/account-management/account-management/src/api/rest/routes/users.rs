@@ -27,10 +27,13 @@ pub(super) fn register_users_routes(mut router: Router, openapi: &dyn OpenApiReg
              String fields (case-insensitive); combine via `and` / `or` / `not`. \
              Sort via `$orderby` over the same fields (default: `username ASC, id ASC` \
              with `id ASC` tiebreaker appended even when the caller supplies their own \
-             order). Point lookup is `$filter=id eq <uuid>` with `limit=1` (the \
-             toolkit-style page-size param; `$top` is not honoured): empty page \
-             is the canonical \"user absent\" signal (no 404). Cursor pagination is \
-             opaque; caller MUST NOT change `$filter` or `$orderby` between \
+             order). `$filter=id eq <uuid>` with `limit=1` (the toolkit-style \
+             page-size param; `$top` is not honoured) narrows the listing to one \
+             user; an empty page is a success, not a 404. The listing shows the \
+             users the provider keeps as members of the tenant, so an empty page is \
+             not proof that the user is absent: a user can be bound to the tenant \
+             without being such a member, for example the platform administrator \
+             bound at bootstrap. Cursor pagination is opaque; caller MUST NOT change `$filter` or `$orderby` between \
              continuation requests with the same cursor. AM persists no local user \
              state; every read is a pass-through to the IdP.",
         )
@@ -118,7 +121,12 @@ pub(super) fn register_users_routes(mut router: Router, openapi: &dyn OpenApiReg
              already absent; a subsequent retry of the same DELETE also returns 204. \
              Provider implementations MUST NOT silently no-op on a genuinely supported \
              mutating operation -- unsupported deprovision surfaces as \
-             `code=idp_unsupported_operation`.",
+             `code=idp_unsupported_operation`. Two answers mean that the user still exists \
+             and nothing was changed. 400 (`code=validation`): the provider holds the user \
+             but does not manage it, for example the platform administrator bound at \
+             bootstrap; delete such a user in the IdP. 500 (`code=internal`): the provider \
+             has a record with this id but cannot verify its tenant or type; a retry does \
+             not help until the record is repaired in the IdP.",
         )
         .tag(API_TAG)
         .authenticated()

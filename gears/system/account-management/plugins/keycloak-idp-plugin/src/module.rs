@@ -142,6 +142,9 @@ impl Gear for KeycloakIdpPluginGear {
         cfg.service_account
             .validate()
             .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: {e}"))?;
+        cfg.user_facade
+            .validate()
+            .map_err(|e| anyhow::anyhow!("keycloak-idp-plugin: {e}"))?;
         let realm_create_timeout_set = cfg.keycloak.realm_create_timeout_ms.is_some();
         let realm_create_timeout_ms = cfg
             .resolve_realm_create_timeout()

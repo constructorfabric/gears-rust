@@ -15,7 +15,7 @@
 //! transient-status retries surface to `pre_warm` instead of being absorbed
 //! one layer down. Backoff is dialled to 1ms so the test suite stays fast.
 
-use super::{is_pre_warm_retryable, pre_warm_bootstrap_admin_with_retry};
+use super::{KeycloakIdpPluginGear, is_pre_warm_retryable, pre_warm_bootstrap_admin_with_retry};
 use crate::config::{
     BootstrapAdminConfig, BootstrapPreWarmConfig, HttpRetryPolicy, KeycloakConfig,
     KeycloakMetricsConfig, RealmAdminConfig, SecretFromEnv,
@@ -31,6 +31,7 @@ use credstore_sdk::CredStoreClientV1;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use toolkit::{Gear as _, context::GearCtx};
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -244,6 +245,53 @@ async fn pre_warm_exhausts_budget_on_persistent_transient() {
     assert!(
         msg.contains("503"),
         "error message must surface the underlying status, got: {msg}",
+    );
+}
+
+// -----------------------------------------------------------------
+// Startup checks of the configuration.
+// -----------------------------------------------------------------
+
+/// `init` refuses a configuration that would turn service accounts into
+/// users. The check itself is covered beside the configuration; this pins
+/// that `init` makes it, before it needs `CredStore` or Keycloak.
+#[tokio::test]
+async fn init_refuses_a_service_type_among_the_user_types() {
+    struct Config(serde_json::Value);
+    impl toolkit::ConfigProvider for Config {
+        fn get_gear_config(&self, _gear: &str) -> Option<&serde_json::Value> {
+            Some(&self.0)
+        }
+    }
+    let config = serde_json::json!({ "config": {
+        "security_context": {},
+        "keycloak": {
+            "base_url": "http://127.0.0.1:1/",
+            "bootstrap_admin": { "client_secret": "unused" },
+            "realm_admin": { "default_shared_realm_secret": "unused" },
+        },
+        "tenant_facade": {},
+        "user_facade": {
+            "additional_user_types": ["gts.cf.core.security.subject_service.v1~"],
+        },
+    }});
+    let ctx = GearCtx::new(
+        "keycloak-idp-plugin",
+        Uuid::new_v4(),
+        Arc::new(Config(config)),
+        Arc::new(toolkit::ClientHub::new()),
+        tokio_util::sync::CancellationToken::new(),
+    );
+
+    let err = KeycloakIdpPluginGear
+        .init(&ctx)
+        .await
+        .expect_err("the configuration must stop the start");
+
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("user_facade.additional_user_types"),
+        "the start must stop at this key: {text}"
     );
 }
 

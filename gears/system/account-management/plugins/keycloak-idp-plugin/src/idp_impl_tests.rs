@@ -391,6 +391,18 @@ fn translate_user_op_unavailable_is_unavailable() {
     assert!(f.detail().contains("503"));
 }
 
+// An unusable record must not turn into `NotFound` (AM would treat the user
+// as absent) or into the retryable `Unavailable` catch-all.
+#[test]
+fn translate_user_op_invalid_record_is_invalid_record() {
+    let e = PluginError::UserOpInvalidRecord {
+        detail: "no single valid tenant_id attribute".into(),
+    };
+    let f = translate_user_op_failure(e);
+    assert!(matches!(f, IdpUserOperationFailure::InvalidRecord { .. }));
+    assert_eq!(f.detail(), "no single valid tenant_id attribute");
+}
+
 #[test]
 fn translate_user_op_unsupported_is_unsupported() {
     let e = PluginError::UserOpUnsupported {
@@ -493,6 +505,7 @@ mod deprovision_cascade {
                 list_users_page_limit_default: 50,
                 list_users_page_limit_max: 200,
                 session_revoke_on_deprovision: true,
+                additional_user_types: Vec::new(),
             },
             realm_admin_cfg,
             factory,

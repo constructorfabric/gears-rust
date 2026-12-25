@@ -1087,6 +1087,22 @@ impl IdpPluginClient for FakeIdpPlugin {
         Ok(user.clone())
     }
 
+    async fn get_user(
+        &self,
+        _ctx: &SecurityContext,
+        req: &account_management_sdk::IdpGetUserRequest,
+    ) -> Result<IdpUser, IdpUserOperationFailure> {
+        let tenant_id = req.tenant_context.tenant_id;
+        self.users
+            .lock()
+            .get(&tenant_id)
+            .and_then(|scope| scope.get(&req.user_id))
+            .cloned()
+            .ok_or_else(|| IdpUserOperationFailure::NotFound {
+                detail: format!("user {} not found in tenant {tenant_id}", req.user_id),
+            })
+    }
+
     async fn list_users(
         &self,
         _ctx: &SecurityContext,

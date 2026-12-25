@@ -79,10 +79,10 @@ pub use idp_service_account::{
     IdpServiceAccountCredentials, IdpServiceAccountFailure, IdpServiceAccountSummary,
 };
 pub use idp_user::{
-    IdpDeprovisionUserRequest, IdpListUsersRequest, IdpNewUser, IdpProvisionUserRequest,
-    IdpTenantContext, IdpUpdateUserRequest, IdpUser, IdpUserAttribute, IdpUserDuplicateField,
-    IdpUserFilterField, IdpUserOperationFailure, IdpUserPagination, IdpUserPaginationError,
-    IdpUserPatch, IdpUserQuery, ListUsersQuery, NewUserPassword,
+    IdpDeprovisionUserRequest, IdpGetUserRequest, IdpListUsersRequest, IdpNewUser,
+    IdpProvisionUserRequest, IdpTenantContext, IdpUpdateUserRequest, IdpUser, IdpUserAttribute,
+    IdpUserDuplicateField, IdpUserFilterField, IdpUserOperationFailure, IdpUserPagination,
+    IdpUserPaginationError, IdpUserPatch, IdpUserQuery, ListUsersQuery, NewUserPassword,
 };
 pub use metadata::{
     MetadataEntry, MetadataEntryFilterField, MetadataEntryQuery, UpsertMetadataRequest,

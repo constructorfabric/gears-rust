@@ -4,7 +4,10 @@
 use super::*;
 use toolkit_gts::gts_id;
 
-use crate::{IdpNewUser, IdpTenantContext, IdpUpdateUserRequest, IdpUserPagination, IdpUserPatch};
+use crate::{
+    IdpGetUserRequest, IdpNewUser, IdpTenantContext, IdpUpdateUserRequest, IdpUserPagination,
+    IdpUserPatch,
+};
 use async_trait::async_trait;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -59,6 +62,22 @@ async fn provision_tenant_default_impl_returns_unsupported_operation() {
     assert!(matches!(
         err,
         IdpProvisionFailure::UnsupportedOperation { .. }
+    ));
+}
+
+/// A provider without the point read says so. It must not be answered by
+/// an empty or absent result, which AM would read as "no such user".
+#[tokio::test]
+async fn get_user_default_impl_returns_unsupported_operation() {
+    let s = Stub;
+    let req = IdpGetUserRequest::new(sample_tenant_context(), Uuid::nil());
+    let err = s
+        .get_user(&sample_security_context(), &req)
+        .await
+        .expect_err("default impl must err");
+    assert!(matches!(
+        err,
+        IdpUserOperationFailure::UnsupportedOperation { .. }
     ));
 }
 

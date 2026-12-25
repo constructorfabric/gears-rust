@@ -1,8 +1,9 @@
 use super::*;
 use account_management_sdk::{
     IdpDeprovisionFailure, IdpDeprovisionTenantRequest, IdpDeprovisionUserRequest,
-    IdpListUsersRequest, IdpNewUser, IdpProvisionFailure, IdpProvisionTenantRequest,
-    IdpProvisionUserRequest, IdpTenantContext, IdpUserOperationFailure, IdpUserPagination,
+    IdpGetUserRequest, IdpListUsersRequest, IdpNewUser, IdpProvisionFailure,
+    IdpProvisionTenantRequest, IdpProvisionUserRequest, IdpTenantContext, IdpUserOperationFailure,
+    IdpUserPagination,
 };
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
@@ -87,6 +88,20 @@ async fn noop_provider_list_users_reports_unsupported_operation() {
     let req = IdpListUsersRequest::new(sample_tenant_context(), IdpUserPagination::default());
     let err = p
         .list_users(&sec_ctx(), &req)
+        .await
+        .expect_err("noop must err");
+    assert!(matches!(
+        err,
+        IdpUserOperationFailure::UnsupportedOperation { .. }
+    ));
+}
+
+#[tokio::test]
+async fn noop_provider_get_user_reports_unsupported_operation() {
+    let p = NoopIdpProvider;
+    let req = IdpGetUserRequest::new(sample_tenant_context(), Uuid::nil());
+    let err = p
+        .get_user(&sec_ctx(), &req)
         .await
         .expect_err("noop must err");
     assert!(matches!(

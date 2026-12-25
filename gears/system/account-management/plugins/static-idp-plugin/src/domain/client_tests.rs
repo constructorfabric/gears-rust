@@ -9,12 +9,12 @@ use std::collections::HashSet;
 use toolkit_gts::gts_id;
 
 use account_management_sdk::{
-    IdpDeprovisionTenantRequest, IdpDeprovisionUserRequest, IdpListServiceAccountsRequest,
-    IdpListUsersRequest, IdpNewUser, IdpPluginClient, IdpProvisionServiceAccountRequest,
-    IdpProvisionTenantRequest, IdpProvisionUserRequest, IdpRevokeServiceAccountRequest,
-    IdpRotateServiceAccountSecretRequest, IdpServiceAccountFailure, IdpTenantContext,
-    IdpUpdateUserRequest, IdpUserDuplicateField, IdpUserFilterField, IdpUserOperationFailure,
-    IdpUserPagination, IdpUserPatch,
+    IdpDeprovisionTenantRequest, IdpDeprovisionUserRequest, IdpGetUserRequest,
+    IdpListServiceAccountsRequest, IdpListUsersRequest, IdpNewUser, IdpPluginClient,
+    IdpProvisionServiceAccountRequest, IdpProvisionTenantRequest, IdpProvisionUserRequest,
+    IdpRevokeServiceAccountRequest, IdpRotateServiceAccountSecretRequest, IdpServiceAccountFailure,
+    IdpTenantContext, IdpUpdateUserRequest, IdpUserDuplicateField, IdpUserFilterField,
+    IdpUserOperationFailure, IdpUserPagination, IdpUserPatch,
 };
 use serde_json::{Value, json};
 use toolkit_odata::filter::{FilterNode, FilterOp, ODataValue};
@@ -48,6 +48,39 @@ fn seed(svc: &Service, tenant_id: Uuid, count: usize) {
         let payload = IdpNewUser::new(format!("user-{i:03}"));
         let user = Service::echo_user(tenant_id, &payload);
         svc.record_user(tenant_id, user);
+    }
+}
+
+#[tokio::test]
+async fn get_user_answers_for_the_requested_tenant_only() {
+    let svc = Service::new();
+    let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
+    let alice = Service::echo_user(tenant, &IdpNewUser::new("alice"));
+    svc.record_user(tenant, alice.clone());
+    svc.record_user(other, Service::echo_user(other, &IdpNewUser::new("bob")));
+
+    let found = svc
+        .get_user(
+            &ctx(),
+            &IdpGetUserRequest::new(tenant_ctx(tenant), alice.id),
+        )
+        .await
+        .expect("alice is a user of the tenant");
+    assert_eq!((found.id, found.username), (alice.id, alice.username));
+
+    // Alice exists, but not in the other tenant; an unknown id looks the same.
+    for (tenant_id, user_id) in [(other, alice.id), (tenant, Uuid::new_v4())] {
+        let err = svc
+            .get_user(
+                &ctx(),
+                &IdpGetUserRequest::new(tenant_ctx(tenant_id), user_id),
+            )
+            .await
+            .expect_err("not a user of this tenant");
+        assert!(
+            matches!(err, IdpUserOperationFailure::NotFound { .. }),
+            "{err:?}"
+        );
     }
 }
 

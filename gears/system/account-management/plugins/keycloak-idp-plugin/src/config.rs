@@ -542,6 +542,57 @@ pub struct UserFacadeConfig {
     pub list_users_page_limit_max: u32,
     #[serde(default = "default_session_revoke")]
     pub session_revoke_on_deprovision: bool,
+    /// Values of the `user_type` attribute that mark a user besides
+    /// [`PROVISIONED_USER_TYPE`], for realms whose users are not all created
+    /// by this plugin. Keep it equal to what the authentication side accepts
+    /// as a user: `get_user` refuses a record with any other type. A record
+    /// without a type needs no entry here: `get_user` returns it if the user
+    /// is in the tenant group.
+    #[serde(default)]
+    pub additional_user_types: Vec<String>,
+}
+
+/// Value of the `user_type` attribute on every user this plugin creates.
+pub const PROVISIONED_USER_TYPE: &str = "user";
+
+impl UserFacadeConfig {
+    /// Whether a record with this `user_type` is a user.
+    pub(crate) fn admits_user_type(&self, user_type: &str) -> bool {
+        user_type == PROVISIONED_USER_TYPE
+            || self
+                .additional_user_types
+                .iter()
+                .any(|admitted| admitted == user_type)
+    }
+
+    /// Init-time validation; called from module init.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PluginError::Config`] if an entry of
+    /// [`Self::additional_user_types`] is blank, has surrounding whitespace
+    /// (it could never match a stored value) or is a service-account type.
+    pub(crate) fn validate(&self) -> Result<(), PluginError> {
+        for user_type in &self.additional_user_types {
+            if user_type.is_empty() || user_type.trim() != user_type {
+                return Err(PluginError::Config {
+                    detail: format!(
+                        "user_facade.additional_user_types: '{user_type}' must be non-empty \
+                         and without surrounding whitespace"
+                    ),
+                });
+            }
+            if is_service_type(user_type) {
+                return Err(PluginError::Config {
+                    detail: format!(
+                        "user_facade.additional_user_types: '{user_type}' is a \
+                         service-account type and cannot be admitted as a user"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 fn default_user_required_actions() -> Vec<String> {
@@ -589,6 +640,20 @@ fn default_session_revoke() -> bool {
 /// under a previous value stays rotatable. See
 /// `ServiceAccountFacade::sa_user` for why.
 pub const SUBJECT_SERVICE_TYPE: &str = gts_id!("cf.core.security.subject_service.v1~");
+
+/// Every `user_type` value that marks a service account: the current one and
+/// the value that older accounts still carry. An account keeps the value it
+/// was created with, so a value never leaves this list while such accounts
+/// can exist.
+const SERVICE_TYPES: [&str; 2] = [
+    SUBJECT_SERVICE_TYPE,
+    gts_id!("cf.core.security.subject_service_principal.v1~"),
+];
+
+/// Whether a record with this `user_type` is a service account.
+pub(crate) fn is_service_type(user_type: &str) -> bool {
+    SERVICE_TYPES.contains(&user_type)
+}
 
 /// `service_account` — tenant-scoped machine-identity lifecycle
 /// (confidential `client_credentials` clients in the platform realm).

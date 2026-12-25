@@ -47,7 +47,7 @@ const SA_LIST_PAGE_SIZE: usize = 100;
 /// deletes and one that finds nothing.
 const SA_PURGE_MAX_PASSES: usize = 10;
 /// Prefix Keycloak puts before the client id to name a service-account user.
-const KC_SA_USERNAME_PREFIX: &str = "service-account-";
+pub const KC_SA_USERNAME_PREFIX: &str = "service-account-";
 /// How many accounts that the user search did not settle are read at a time.
 const SA_SUBJECT_READ_CONCURRENCY: usize = 4;
 const SA_TENANT_ID_ATTR: &str = "tenant_id";

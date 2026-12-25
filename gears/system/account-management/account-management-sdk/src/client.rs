@@ -278,15 +278,12 @@ pub trait AccountManagementClient: Send + Sync + 'static {
         payload: IdpNewUser,
     ) -> Result<IdpUser, CanonicalError>;
 
-    /// Fetch a single user by id from `tenant_id` via the configured
-    /// `IdP` plugin. Thin wrapper over [`Self::list_users`] with the
-    /// canonical existence-check shape — `$filter = id eq <user_id>`,
-    /// `top = 1`, `cursor = None` — constructed via
-    /// [`crate::ListUsersQuery::with_id`]. Returns `NotFound` when the
-    /// user is not present in the plugin's response (empty page is
-    /// success on `list_users`; the `get_user` shape collapses it to
-    /// `NotFound` for REST semantics — `GET /users/{id}` is either 200
-    /// or 404).
+    /// Fetch a single user by id from `tenant_id` with
+    /// [`crate::IdpPluginClient::get_user`], a point read of the configured
+    /// `IdP` plugin. It does not go through [`Self::list_users`] and does not
+    /// fall back to it, so the two can disagree about a user that is bound to
+    /// the tenant but that the provider does not list. Use this method to
+    /// learn whether the tenant has a user.
     ///
     /// Profile mutation is exposed through [`Self::update_user`] as a
     /// pure pass-through to the `IdP` (AM persists nothing per
@@ -295,8 +292,20 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// * `PermissionDenied` / `NotFound` -- as on [`Self::create_user`].
-    /// * All other categories surfaced by [`Self::list_users`].
+    /// * `PermissionDenied` (HTTP 403) -- as on [`Self::create_user`].
+    /// * `NotFound` (HTTP 404) -- the tenant as on [`Self::create_user`], or
+    ///   the tenant has no such user. A user of another tenant and a service
+    ///   account read the same as an absent user.
+    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, or the
+    ///   `IdP` plugin rejected the request.
+    /// * `Internal` (HTTP 500) -- the provider has a record with this id but
+    ///   cannot verify its tenant, its type or its id. The user is not
+    ///   absent, a retry does not help, and the record has to be repaired in
+    ///   the `IdP`.
+    /// * `Unimplemented` (HTTP 501) -- the `IdP` plugin has no point read. AM
+    ///   cannot delete a user through such a plugin either.
+    /// * `ServiceUnavailable` (HTTP 503) -- mandatory tenant-type/DB
+    ///   resolution or `IdP` transport failure.
     async fn get_user(
         &self,
         ctx: &SecurityContext,
@@ -306,9 +315,9 @@ pub trait AccountManagementClient: Send + Sync + 'static {
 
     /// List users in `tenant_id` via the configured `IdP` plugin.
     /// `$filter = id eq <uuid>` (via [`crate::ListUsersQuery::with_id`])
-    /// is the authoritative existence signal consumed by sibling
-    /// features (e.g. user-groups membership writes): the empty page
-    /// is success-with-absence, NOT `NotFound`.
+    /// narrows the listing to one user: the empty page is a success, NOT
+    /// `NotFound`. It says that the provider does not list the user, not
+    /// that the tenant does not have it; ask [`Self::get_user`] for that.
     ///
     /// When the filter has that shape the AM seam enforces
     /// `pagination.top == 1` and `pagination.cursor == None` so the

@@ -24,8 +24,8 @@ use account_management_sdk::idp_service_account::{
     IdpServiceAccountCredentials, IdpServiceAccountFailure, IdpServiceAccountSummary,
 };
 use account_management_sdk::idp_user::{
-    IdpDeprovisionUserRequest, IdpListUsersRequest, IdpProvisionUserRequest, IdpUpdateUserRequest,
-    IdpUser, IdpUserOperationFailure,
+    IdpDeprovisionUserRequest, IdpGetUserRequest, IdpListUsersRequest, IdpProvisionUserRequest,
+    IdpUpdateUserRequest, IdpUser, IdpUserOperationFailure,
 };
 use async_trait::async_trait;
 use toolkit_odata::Page;
@@ -104,6 +104,17 @@ impl IdpPluginClient for KeycloakIdpPlugin {
     ) -> Result<IdpUser, IdpUserOperationFailure> {
         self.user_facade
             .update_user_inner(ctx, req)
+            .await
+            .map_err(translate_user_op_failure)
+    }
+
+    async fn get_user(
+        &self,
+        ctx: &SecurityContext,
+        req: &IdpGetUserRequest,
+    ) -> Result<IdpUser, IdpUserOperationFailure> {
+        self.user_facade
+            .get_user_inner(ctx, req)
             .await
             .map_err(translate_user_op_failure)
     }
@@ -413,6 +424,7 @@ fn translate_deprovision_failure(e: PluginError) -> IdpDeprovisionFailure {
 ///   [`IdpUserOperationFailure::Unavailable`] (provider unreachable — AM
 ///   surfaces `idp_unavailable`).
 /// * `UserOpUnsupported` → [`IdpUserOperationFailure::UnsupportedOperation`].
+/// * `UserOpInvalidRecord` → [`IdpUserOperationFailure::InvalidRecord`].
 /// * Anything else leaking through (e.g. `CredStoreRead`) is treated as
 ///   `Unavailable` so the existing `idp_unavailable` lane carries the
 ///   operational signal rather than misreporting as `Rejected`.
@@ -439,6 +451,9 @@ fn translate_user_op_failure(e: PluginError) -> IdpUserOperationFailure {
         // reaches the deprovision path, which folds absence into success
         // before an error is constructed.
         PluginError::UserOpNotFound { detail } => IdpUserOperationFailure::NotFound { detail },
+        PluginError::UserOpInvalidRecord { detail } => {
+            IdpUserOperationFailure::InvalidRecord { detail }
+        }
         // Provider-managed attributes: AM turns this into a 400 with one
         // `field_violations[]` entry per refused property, each with
         // `reason=IDP_MANAGED_FIELD`, so a client can disable every locked

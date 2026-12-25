@@ -28,7 +28,8 @@ use std::sync::Arc;
 use toolkit_gts::gts_id;
 
 use account_management_sdk::{
-    IdpNewUser, IdpUser, IdpUserFilterField, IdpUserPagination, IdpUserPatch, ListUsersQuery,
+    IdpNewUser, IdpUser, IdpUserFilterField, IdpUserOperationFailure, IdpUserPagination,
+    IdpUserPatch, ListUsersQuery,
 };
 use serde_json::json;
 use time::OffsetDateTime;
@@ -561,6 +562,12 @@ async fn delete_user_happy_path_removed() {
     assert_eq!(idp.delete_call_count(), 1);
     let calls = idp.delete_calls_snapshot();
     assert_eq!(calls[0], (tenant_id, user_id));
+    assert_eq!(idp.get_calls_snapshot(), vec![(tenant_id, user_id)]);
+    assert_eq!(
+        idp.list_call_count(),
+        0,
+        "a deletion never lists the tenant"
+    );
 }
 
 #[tokio::test]
@@ -902,7 +909,7 @@ async fn get_user_happy_path_returns_user() {
     let idp = Arc::new(FakeIdpUserProvisioner::new());
     let target = Uuid::from_u128(0xB1);
     idp.set_list_items(vec![IdpUser::new(target, "alice")]);
-    let svc = make_service(tenants, idp);
+    let svc = make_service(tenants, idp.clone());
 
     let user = svc
         .get_user(&ctx(), tenant_id, target)
@@ -910,6 +917,70 @@ async fn get_user_happy_path_returns_user() {
         .expect("get_user returns the matching user");
     assert_eq!(user.id, target);
     assert_eq!(user.username, "alice");
+    assert_eq!(idp.get_calls_snapshot(), vec![(tenant_id, target)]);
+    assert_eq!(idp.list_call_count(), 0, "one user never lists the tenant");
+}
+
+/// A provider without the point read is reported as such. Falling back to
+/// a listing would make one read cost as much as the whole tenant.
+#[tokio::test]
+async fn get_user_unsupported_by_the_provider_does_not_fall_back_to_a_listing() {
+    let tenants = Arc::new(FakeTenantRepo::new());
+    let tenant_id = Uuid::from_u128(0x58);
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    let target = Uuid::from_u128(0xB3);
+    idp.set_list_items(vec![IdpUser::new(target, "alice")]);
+    idp.set_get_failure(IdpUserOperationFailure::UnsupportedOperation {
+        detail: "no point read".into(),
+    });
+    let svc = make_service(tenants, idp.clone());
+
+    let err = svc
+        .get_user(&ctx(), tenant_id, target)
+        .await
+        .expect_err("unsupported must surface unchanged");
+    assert!(
+        matches!(err, DomainError::UnsupportedOperation { .. }),
+        "{err:?}"
+    );
+    assert_eq!(idp.list_call_count(), 0);
+}
+
+/// A provider that answers with somebody else's record breaks its
+/// contract. Neither the record nor "not found" may reach the caller.
+#[tokio::test]
+async fn get_user_rejects_a_record_with_another_id() {
+    let tenants = Arc::new(FakeTenantRepo::new());
+    let tenant_id = Uuid::from_u128(0x59);
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    idp.set_get_projection(IdpUser::new(Uuid::from_u128(0xBAD), "mallory"));
+    let svc = make_service(tenants, idp);
+
+    let err = svc
+        .get_user(&ctx(), tenant_id, Uuid::from_u128(0xB4))
+        .await
+        .expect_err("another user's record must not be returned");
+    assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn get_user_with_an_invalid_record_is_not_reported_as_absent() {
+    let tenants = Arc::new(FakeTenantRepo::new());
+    let tenant_id = Uuid::from_u128(0x5A);
+    seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    idp.set_get_failure(IdpUserOperationFailure::InvalidRecord {
+        detail: "no tenant binding".into(),
+    });
+    let svc = make_service(tenants, idp);
+
+    let err = svc
+        .get_user(&ctx(), tenant_id, Uuid::from_u128(0xB5))
+        .await
+        .expect_err("a broken record is an error");
+    assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
 }
 
 #[tokio::test]
@@ -918,7 +989,7 @@ async fn get_user_absent_user_id_collapses_to_not_found() {
     let tenant_id = Uuid::from_u128(0x56);
     seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
     let idp = Arc::new(FakeIdpUserProvisioner::new());
-    // No items configured -- list_users returns an empty page.
+    // No users configured -- the point read answers `NotFound`.
     let svc = make_service(tenants, idp);
 
     let absent = Uuid::from_u128(0xBEEF);
@@ -947,7 +1018,7 @@ async fn get_user_rejects_unknown_tenant_no_idp_call() {
         .expect_err("unknown tenant must reject before IdP call");
     assert!(matches!(err, DomainError::NotFound { .. }));
     assert_eq!(
-        idp.list_call_count(),
+        idp.get_call_count(),
         0,
         "tenant guard runs before the IdP plugin call"
     );
@@ -1260,7 +1331,7 @@ async fn create_user_rejects_nil_projection_id_from_plugin() {
 /// `UserService::resolve_active_tenant` MUST load
 /// `tenant_idp_metadata` via `TenantRepo::find_idp_metadata` and
 /// forward it verbatim into `TenantContext::metadata` on each `IdP`
-/// method (`create_user`, `delete_user`, `list_users`).
+/// method (`create_user`, `delete_user`, `list_users`, `get_user`).
 /// Closes deep-review #1 — without this seam, a regression dropping
 /// the metadata-load step would pass every existing test (all of
 /// which seed `idp_metadata = None`).
@@ -1287,6 +1358,9 @@ async fn user_ops_forward_tenant_idp_metadata_into_tenant_context_on_every_call(
     svc.list_users(&ctx(), tenant_id, ListUsersQuery::new(pagination()))
         .await
         .expect("list happy path");
+    svc.get_user(&ctx(), tenant_id, user_id)
+        .await
+        .expect("get happy path");
 
     let expected = vec![Some(plugin_blob)];
     assert_eq!(
@@ -1299,12 +1373,17 @@ async fn user_ops_forward_tenant_idp_metadata_into_tenant_context_on_every_call(
         expected,
         "delete_user MUST forward tenant_idp_metadata blob on the IdP call"
     );
-    // Two list calls reach the IdP: `delete_user`'s membership check, then
-    // the listing itself. Both must carry the blob.
     assert_eq!(
         idp.list_metadata_snapshots(),
+        expected,
+        "list_users MUST forward tenant_idp_metadata blob on the IdP call"
+    );
+    // Two point reads reach the IdP: `delete_user`'s membership check, then
+    // `get_user` itself. Both must carry the blob.
+    assert_eq!(
+        idp.get_metadata_snapshots(),
         vec![expected[0].clone(), expected[0].clone()],
-        "delete_user's membership check and list_users MUST forward \
+        "delete_user's membership check and get_user MUST forward \
          tenant_idp_metadata blob on the IdP call"
     );
 }
@@ -1373,6 +1452,7 @@ mod cleanup {
     use toolkit_odata::{ODataQuery, Page, PageInfo};
     use toolkit_security::SecurityContext;
 
+    use crate::domain::user::pending_deprovision::PendingDeprovisionRepo as _;
     use crate::domain::user::test_support::FakeUserOutcome;
 
     // The RG trait boundary is `CanonicalError` (ADR 0005); synthesize the
@@ -1832,6 +1912,99 @@ mod cleanup {
             other => panic!("expected ServiceUnavailable, got {other:?}"),
         }
     }
+
+    /// The provider refuses to delete a user it does not manage. That user
+    /// still exists, so it keeps its group memberships and no other gear
+    /// hears that it is gone.
+    #[tokio::test]
+    async fn a_refused_deletion_runs_no_cleanup_and_no_hook() {
+        let tenant_id = Uuid::from_u128(0xB4);
+        let user_id = Uuid::from_u128(0xB5);
+        let idp = Arc::new(FakeIdpUserProvisioner::new());
+        seed_member(&idp, user_id);
+        idp.set_delete_outcome(FakeUserOutcome::RejectPayload);
+        let lifecycle = RecordingLifecycle::answering(Ok(()));
+        let rg = Arc::new(FakeMembershipRgClient::with_groups(vec![user_group(
+            Uuid::from_u128(0xB6),
+            tenant_id,
+        )]));
+        let svc = gated_service(
+            tenant_id,
+            Arc::clone(&idp),
+            Arc::clone(&lifecycle),
+            Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default()),
+        )
+        .with_rg_membership_cleanup(Arc::clone(&rg) as Arc<dyn ResourceGroupClient + Send + Sync>);
+
+        let err = svc
+            .delete_user(&ctx(), tenant_id, user_id)
+            .await
+            .expect_err("a refusal is not a deletion");
+
+        assert!(matches!(err, DomainError::Validation { .. }), "{err:?}");
+        assert_eq!(idp.delete_call_count(), 1);
+        assert_eq!(rg.list_call_count(), 0, "no membership cleanup");
+        assert!(rg.removed_snapshot().is_empty());
+        assert_eq!(lifecycle.seen(), Vec::new(), "no hook");
+    }
+
+    /// An earlier attempt recorded the deletion, and the retry cannot learn
+    /// whether the tenant still has the user. The record alone does not
+    /// answer that: only "not found" lets the retry carry on.
+    #[tokio::test]
+    async fn a_recorded_deletion_does_not_replace_an_unanswered_membership_check() {
+        type Expect = fn(&DomainError) -> bool;
+        let tenant_id = Uuid::from_u128(0xB7);
+        let user_id = Uuid::from_u128(0xB8);
+        let idp = Arc::new(FakeIdpUserProvisioner::new());
+        let lifecycle = RecordingLifecycle::answering(Ok(()));
+        let pending =
+            Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+        pending
+            .record(tenant_id, user_id)
+            .await
+            .expect("record the first attempt");
+        let rg = Arc::new(FakeMembershipRgClient::with_groups(vec![user_group(
+            Uuid::from_u128(0xB9),
+            tenant_id,
+        )]));
+        let svc = gated_service(
+            tenant_id,
+            Arc::clone(&idp),
+            Arc::clone(&lifecycle),
+            Arc::clone(&pending),
+        )
+        .with_rg_membership_cleanup(Arc::clone(&rg) as Arc<dyn ResourceGroupClient + Send + Sync>);
+
+        let failures: [(IdpUserOperationFailure, Expect); 2] = [
+            (
+                IdpUserOperationFailure::InvalidRecord {
+                    detail: "no tenant binding".into(),
+                },
+                |err| matches!(err, DomainError::Internal { .. }),
+            ),
+            (
+                IdpUserOperationFailure::Unavailable {
+                    detail: "timeout".into(),
+                },
+                |err| matches!(err, DomainError::IdpUnavailable { .. }),
+            ),
+        ];
+        for (failure, expected) in failures {
+            idp.set_get_failure(failure);
+
+            let err = svc
+                .delete_user(&ctx(), tenant_id, user_id)
+                .await
+                .expect_err("the failed read surfaces");
+
+            assert!(expected(&err), "{err:?}");
+            assert!(pending.contains(tenant_id, user_id), "the record stays");
+            assert_eq!(idp.delete_call_count(), 0, "no IdP delete");
+            assert_eq!(rg.list_call_count(), 0, "no membership cleanup");
+            assert_eq!(lifecycle.seen(), Vec::new(), "no hook");
+        }
+    }
 }
 
 // ---- who registry reads are made for --------------------------
@@ -2037,6 +2210,56 @@ async fn delete_user_of_another_tenant_is_a_silent_no_op() {
     assert_eq!(idp.delete_call_count(), 0, "no IdP delete for a stranger");
     assert_eq!(lifecycle.seen(), Vec::new(), "no event for a stranger");
     assert!(!pending.contains(tenant_id, stranger));
+}
+
+/// The membership check could not be answered: the user may well be in the
+/// tenant. Reporting success, recording a deletion or telling other gears
+/// to drop the user would all act on a guess.
+#[tokio::test]
+async fn an_unanswered_membership_check_fails_the_deletion_and_changes_nothing() {
+    type Expect = fn(&DomainError) -> bool;
+    let cases: [(IdpUserOperationFailure, Expect); 3] = [
+        (
+            IdpUserOperationFailure::InvalidRecord {
+                detail: "no tenant binding".into(),
+            },
+            |err| matches!(err, DomainError::Internal { .. }),
+        ),
+        (
+            IdpUserOperationFailure::Unavailable {
+                detail: "timeout".into(),
+            },
+            |err| matches!(err, DomainError::IdpUnavailable { .. }),
+        ),
+        (
+            IdpUserOperationFailure::UnsupportedOperation {
+                detail: "no point read".into(),
+            },
+            |err| matches!(err, DomainError::UnsupportedOperation { .. }),
+        ),
+    ];
+    for (failure, expected) in cases {
+        let tenant_id = Uuid::from_u128(0x54);
+        let user_id = Uuid::from_u128(0x5454);
+        let idp = Arc::new(FakeIdpUserProvisioner::new());
+        seed_member(&idp, user_id);
+        idp.set_get_failure(failure);
+        let lifecycle = RecordingLifecycle::answering(Ok(()));
+        let pending =
+            Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+        let svc = gated_service(tenant_id, idp.clone(), lifecycle.clone(), pending.clone());
+
+        let err = svc
+            .delete_user(&ctx(), tenant_id, user_id)
+            .await
+            .expect_err("an unanswered check must not look like a deletion");
+
+        assert!(expected(&err), "{err:?}");
+        assert_eq!(idp.delete_call_count(), 0);
+        assert_eq!(idp.list_call_count(), 0);
+        assert_eq!(lifecycle.seen(), Vec::new());
+        assert!(!pending.contains(tenant_id, user_id));
+    }
 }
 
 #[tokio::test]
