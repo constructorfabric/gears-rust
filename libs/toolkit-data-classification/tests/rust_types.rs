@@ -172,6 +172,83 @@ fn a_field_cannot_weaken_the_class_of_its_type() {
     assert_eq!(value["pii_blob"], Value::Null);
 }
 
+/// A mark that cannot be read counts as `secret`. Another mark, of the field or of
+/// the type, must not replace it.
+#[test]
+fn a_mark_that_cannot_be_read_is_not_replaced() {
+    // A pointer starts with `/`. A text cannot be flattened, so its mark is not
+    // also in an `allOf`.
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(inline, transform = classify::opaque(&["a"]))]
+    struct Broken(String);
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(inline, transform = classify::pii)]
+    struct Phone(String);
+    #[derive(Serialize, JsonSchema)]
+    #[schemars(inline, transform = classify::public)]
+    struct Plain(Value);
+    #[derive(Serialize, JsonSchema)]
+    struct Holder {
+        #[schemars(transform = classify::public)]
+        public_broken: Broken,
+        #[schemars(transform = classify::pii)]
+        pii_broken: Broken,
+        #[schemars(transform = classify::opaque(&["/a"]))]
+        opaque_broken: Broken,
+        #[schemars(transform = classify::opaque(&["a"]))]
+        broken_phone: Phone,
+        #[schemars(transform = classify::opaque(&["/a"]))]
+        opaque_plain: Plain,
+    }
+    let fields = [
+        "public_broken",
+        "pii_broken",
+        "opaque_broken",
+        "broken_phone",
+    ];
+    let blob = || json!({ "a": 1, "b": 2 });
+    let mut value = serde_json::to_value(Holder {
+        public_broken: Broken("x".to_owned()),
+        pii_broken: Broken("x".to_owned()),
+        opaque_broken: Broken("x".to_owned()),
+        broken_phone: Phone("1".to_owned()),
+        opaque_plain: Plain(blob()),
+    })
+    .unwrap();
+    let classification = SchemaClassification::of::<Holder>();
+
+    classification
+        .redact("", &mut value, DataClass::Pii, &Value::Null)
+        .unwrap();
+
+    for field in fields {
+        assert_eq!(value[field], Value::Null, "{field}");
+    }
+    assert_eq!(value["opaque_plain"], blob());
+    let mut invalid: Vec<_> = classification
+        .inspect("")
+        .issues
+        .into_iter()
+        .filter(|issue| matches!(issue.kind, IssueKind::InvalidMark(_)))
+        .map(|issue| issue.location.as_str().to_owned())
+        .collect();
+    invalid.sort_unstable();
+    assert_eq!(
+        invalid,
+        [
+            "/broken_phone",
+            "/opaque_broken",
+            "/pii_broken",
+            "/public_broken"
+        ]
+    );
+
+    classification
+        .redact("", &mut value, DataClass::Public, &Value::Null)
+        .unwrap();
+    assert_eq!(value["opaque_plain"], json!({ "a": null, "b": 2 }));
+}
+
 /// This documents a limit of `schemars`, see the README. If the test fails, the
 /// limit is gone.
 #[test]
