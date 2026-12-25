@@ -47,7 +47,7 @@ use std::sync::Arc;
 
 use account_management_sdk::gts::{USER_GROUP_RG_TYPE_CODE, USER_RESOURCE_TYPE};
 use account_management_sdk::{
-    IdpDeprovisionUserRequest, IdpGetUserRequest, IdpListUsersRequest, IdpNewUser, IdpPluginClient,
+    IdpDeprovisionUserRequest, IdpListUsersRequest, IdpNewUser, IdpPluginClient,
     IdpProvisionUserRequest, IdpTenantContext, IdpUpdateUserRequest, IdpUser, IdpUserFilterField,
     IdpUserOperationFailure, IdpUserPatch, ListUsersQuery, PrincipalLifecycleEvent,
 };
@@ -72,6 +72,7 @@ use crate::domain::principal_lifecycle::{self, PrincipalLifecycleNotifier};
 use crate::domain::tenant::TenantContext;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::user::pending_deprovision::PendingDeprovisionRepo;
+use crate::domain::user::point_read::UserPointRead;
 
 /// AM username whitespace policy, applied after authorization/tenant guards.
 /// Trim in place so oversized input is not cloned before DTO length validation.
@@ -159,11 +160,9 @@ pub(crate) mod pep {
 /// contract has no AM-side lifecycle state.
 #[domain_model]
 pub struct UserService {
-    tenant_repo: Arc<dyn TenantRepo>,
+    /// Resolves the tenant of a request and reads one user of it.
+    point_read: UserPointRead,
     idp_user: Arc<dyn IdpPluginClient>,
-    /// Resolves the tenant's mandatory type under the request caller.
-    /// Fixed user command fields are validated by the SDK DTO contract.
-    types_registry: Arc<dyn TypesRegistryApi>,
     /// PEP gate run before any `IdP` / RG round trip.
     enforcer: PolicyEnforcer,
     /// RG client for `delete_user` membership cleanup. `None` in
@@ -242,9 +241,8 @@ impl UserService {
         enforcer: PolicyEnforcer,
     ) -> Self {
         Self {
-            tenant_repo,
+            point_read: UserPointRead::new(tenant_repo, Arc::clone(&idp_user), types_registry),
             idp_user,
-            types_registry,
             enforcer,
             rg_client: None,
             lifecycle: None,
@@ -856,18 +854,14 @@ impl UserService {
         // Same guard order as `list_users`: PEP first, then the tenant.
         let scope = self.authorize(ctx, pep::actions::LIST, tenant_id).await?;
         let tenant_context = self.resolve_active_tenant(ctx, &scope, tenant_id).await?;
-        self.read_tenant_user(ctx, &tenant_context, tenant_id, user_id)
-            .await?
-            .ok_or_else(|| DomainError::UserNotFound {
-                detail: format!("user {user_id} not found in tenant {tenant_id}"),
-                resource: user_id.to_string(),
-            })
+        self.point_read.require(ctx, &tenant_context, user_id).await
     }
 
     /// List users in `tenant_id` via the configured `IdP` plugin.
     /// A top-level `$filter = id eq <uuid>` clause (the shape produced
-    /// by [`ListUsersQuery::with_id`]) is an existence signal for REST
-    /// callers; inside AM use [`Self::get_user`], which does not list.
+    /// by [`ListUsersQuery::with_id`]) narrows the listing to one user. An
+    /// empty page then means that the provider does not list the user. Only
+    /// [`Self::get_user`] proves that the tenant does not have it.
     ///
     /// Implements
     /// `cpt-cf-account-management-flow-idp-user-operations-contract-list-users`.
@@ -876,8 +870,8 @@ impl UserService {
     ///
     /// * [`DomainError::Validation`] -- pagination shape: `cursor`
     ///   present or `top != 1` combined with the `id eq <uuid>` filter
-    ///   shape (the filtered point-lookup is an authoritative existence
-    ///   check, not a paginated query).
+    ///   shape (the filtered listing has at most one row, so there is
+    ///   nothing to page through).
     /// * [`DomainError::NotFound`] -- `tenant_id` does not resolve.
     /// * [`DomainError::Validation`] -- tenant exists but is not
     ///   [`crate::domain::tenant::model::TenantStatus::Active`].
@@ -905,7 +899,7 @@ impl UserService {
             order,
             ..
         } = query;
-        let existence_check_id: Option<Uuid> = extract_top_level_id_eq(filter.as_ref());
+        let single_user_id: Option<Uuid> = extract_top_level_id_eq(filter.as_ref());
         // PEP gate FIRST. `get_user` asks for the same `LIST` action, so
         // one policy decision governs both reads. The compiled scope
         // clamps the tenant-existence guard below.
@@ -922,24 +916,22 @@ impl UserService {
         // @cpt-end:cpt-cf-account-management-flow-idp-user-operations-contract-list-users:p1:inst-flow-luser-resolve-tenant
 
         // When the filter is exactly a top-level `id eq <uuid>` clause
-        // the call is an existence check (empty page = authoritative
-        // absent). Reject cursor/top>1: a continuation cursor turns
-        // existence into a false negative; top>1 lets a vendor that
+        // the page has at most one row. Reject cursor/top>1: a
+        // continuation cursor can step past that row; top>1 lets a vendor that
         // ignores the filter return unrelated rows and surface a caller
         // bug as Internal 500 instead of Validation 400.
-        if existence_check_id.is_some() {
+        if single_user_id.is_some() {
             if pagination.cursor().is_some() {
                 return Err(DomainError::Validation {
                     detail: "list_users: cursor MUST be absent when filtering by `id eq` \
-                        (filtered point-lookup is an authoritative existence check, not \
-                        paginated)"
+                        (the filtered list has at most one user and is not paginated)"
                         .to_owned(),
                 });
             }
             if pagination.top() != 1 {
                 return Err(DomainError::Validation {
-                    detail: "list_users: top MUST be 1 when filtering by `id eq` (filtered \
-                        point-lookup is an authoritative existence check, not paginated)"
+                    detail: "list_users: top MUST be 1 when filtering by `id eq` (the \
+                        filtered list has at most one user and is not paginated)"
                         .to_owned(),
                 });
             }
@@ -982,10 +974,10 @@ impl UserService {
             // @cpt-begin:cpt-cf-account-management-algo-idp-user-operations-contract-idp-contract-invocation:p1:inst-algo-ici-success-return-luser
             Ok(page) => {
                 // Provider contract guard: surface `id eq` filter drift
-                // as Internal 500 — downstream existence checks and
-                // RBAC mapping treat this page as authoritative, so
-                // silent drift is security-relevant.
-                if let Some(filter_id) = existence_check_id
+                // as Internal 500 — a caller takes the row for the
+                // user it asked for, so silent drift is
+                // security-relevant.
+                if let Some(filter_id) = single_user_id
                     && (page.items.len() > 1 || page.items.iter().any(|u| u.id != filter_id))
                 {
                     let bad_ids: Vec<Uuid> = page.items.iter().map(|u| u.id).collect();
@@ -1027,27 +1019,15 @@ impl UserService {
     // Helpers
     // ----------------------------------------------------------------
 
-    /// Build an active tenant's [`TenantContext`] through the shared tenant guard.
-    /// Reads the mandatory chained type for `ctx` and includes the plugin's opaque
-    /// `tenant_idp_metadata`. Registry outages return [`DomainError::service_unavailable`].
+    /// The [`TenantContext`] of an active tenant, see
+    /// [`UserPointRead::resolve_tenant`].
     async fn resolve_active_tenant(
         &self,
         ctx: &SecurityContext,
         scope: &AccessScope,
         tenant_id: Uuid,
     ) -> Result<TenantContext, DomainError> {
-        // The ladder itself lives in
-        // [`crate::domain::tenant::resolve::resolve_active_tenant`] so
-        // the service-account pass-through applies a byte-identical
-        // guard rather than a second copy that can drift.
-        crate::domain::tenant::resolve::resolve_active_tenant(
-            &*self.tenant_repo,
-            &*self.types_registry,
-            ctx,
-            scope,
-            tenant_id,
-        )
-        .await
+        self.point_read.resolve_tenant(ctx, scope, tenant_id).await
     }
 
     // ----------------------------------------------------------------
@@ -1078,7 +1058,8 @@ impl UserService {
         user_id: Uuid,
     ) -> Result<bool, DomainError> {
         if self
-            .read_tenant_user(ctx, tenant_context, tenant_id, user_id)
+            .point_read
+            .find(ctx, tenant_context, user_id)
             .await?
             .is_some()
         {
@@ -1099,44 +1080,6 @@ impl UserService {
             "user is not in this tenant and no deletion of it is unfinished; nothing to do"
         );
         Ok(false)
-    }
-
-    /// `user_id` as a user of `tenant_id`, or `None` when the tenant has no
-    /// such user. Only the provider's explicit "not found" is `None`; every
-    /// other failure is an error, because absence must never be guessed.
-    ///
-    /// The caller authorizes the operation it performs: a caller allowed to
-    /// delete a user need not be allowed to list users.
-    async fn read_tenant_user(
-        &self,
-        ctx: &SecurityContext,
-        tenant_context: &TenantContext,
-        tenant_id: Uuid,
-        user_id: Uuid,
-    ) -> Result<Option<IdpUser>, DomainError> {
-        let req = IdpGetUserRequest::new(IdpTenantContext::from(tenant_context), user_id);
-        match self.idp_user.get_user(ctx, &req).await {
-            Ok(user) if user.id == user_id => Ok(Some(user)),
-            Ok(user) => {
-                tracing::warn!(
-                    target: "am.user.audit",
-                    tenant_id = %tenant_id,
-                    requested_user_id = %user_id,
-                    returned_user_id = %user.id,
-                    "get_user: provider returned a record with another id (plugin contract violation)"
-                );
-                Err(DomainError::Internal {
-                    diagnostic: format!(
-                        "get_user: provider returned user {} for requested user {user_id} \
-                         (plugin contract violation)",
-                        user.id
-                    ),
-                    cause: None,
-                })
-            }
-            Err(IdpUserOperationFailure::NotFound { .. }) => Ok(None),
-            Err(failure) => Err(failure.into_domain_error(tenant_id)),
-        }
     }
 
     /// Whether an earlier attempt recorded an unfinished deletion of

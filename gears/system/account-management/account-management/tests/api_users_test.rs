@@ -158,9 +158,10 @@ async fn list_users_returns_200_with_page() {
 #[tokio::test]
 async fn list_users_filtered_by_user_id_returns_200() {
     // Per the OData lowering in `lower_odata_to_list_users_query`:
-    // `$filter=id eq <uuid>` is the canonical point-lookup / existence-
-    // check shape; with `$top=1` the handler emits an empty page for an
-    // absent id (authoritative absent signal per FEATURE §5.5 DoD).
+    // `$filter=id eq <uuid>` narrows the listing to one user; with
+    // `$top=1` the handler emits an empty page for a user that the
+    // provider does not list. That is no proof that the user is absent:
+    // `GET /users/{user_id}` gives it.
     // The populated-uid filter is exercised by
     // `user_lifecycle_round_trip_against_stateful_fake` below.
     let h = setup_sqlite().await.expect("sqlite");

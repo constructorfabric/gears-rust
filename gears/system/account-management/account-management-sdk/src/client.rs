@@ -325,8 +325,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///
     /// When the filter has that shape the AM seam enforces
     /// `pagination.top == 1` and `pagination.cursor == None` so the
-    /// filtered lookup keeps single-row existence semantics; either
-    /// violation surfaces as `InvalidArgument`.
+    /// filtered listing has at most one row; either violation surfaces as
+    /// `InvalidArgument`.
     ///
     /// # Errors
     ///

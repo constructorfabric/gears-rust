@@ -20,6 +20,8 @@
 //!   `list_users` to the configured plugin. Maps SDK
 //!   `IdpUserOperationFailure` variants onto [`crate::domain::error::DomainError`]
 //!   through the boundary helper in [`crate::domain::idp`].
+//! * [`point_read`] -- the verified read of one user. The user groups use it
+//!   too, before they add a member.
 //!
 //! The REST surface for `/tenants/{id}/users` and
 //! `/tenants/{id}/users/{user_id}` is intentionally not wired in this
@@ -29,6 +31,7 @@
 //! are REST-ready so that drop-in is a thin handler wiring step.
 
 pub mod pending_deprovision;
+pub mod point_read;
 pub mod service;
 
 #[cfg(test)]

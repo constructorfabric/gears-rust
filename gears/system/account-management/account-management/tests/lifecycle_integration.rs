@@ -592,6 +592,14 @@ async fn hard_delete_one_cleans_tenant_and_closure_rows() {
     seed_root_directly(&h, root).await;
     create_active_child(&h, leaf, root, "leaf", false, 1).await;
 
+    // An unfinished user deletion in the leaf, and one in the root that
+    // must survive: the teardown removes the leaf's records explicitly
+    // because SQLite does not enforce the cascade.
+    let pending = PendingDeprovisionRepoImpl::new(std::sync::Arc::clone(&h.provider));
+    let (leaf_user, root_user) = (Uuid::new_v4(), Uuid::new_v4());
+    pending.record(leaf, leaf_user).await.expect("record leaf");
+    pending.record(root, root_user).await.expect("record root");
+
     // Soft-delete the leaf so it enters the `Deleted` state with
     // `deleted_at` stamped — the structural precondition both
     // `check_hard_delete_eligibility` and `hard_delete_one` verify.
@@ -621,14 +629,6 @@ async fn hard_delete_one_cleans_tenant_and_closure_rows() {
     stamp_retention_claim(&h.provider, leaf, worker_id, scheduled_at)
         .await
         .expect("stamp retention claim");
-
-    // An unfinished user deletion in the leaf, and one in the root that
-    // must survive: the teardown removes the leaf's records explicitly
-    // because SQLite does not enforce the cascade.
-    let pending = PendingDeprovisionRepoImpl::new(std::sync::Arc::clone(&h.provider));
-    let (leaf_user, root_user) = (Uuid::new_v4(), Uuid::new_v4());
-    pending.record(leaf, leaf_user).await.expect("record leaf");
-    pending.record(root, root_user).await.expect("record root");
 
     let eligibility = h
         .repo

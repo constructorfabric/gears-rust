@@ -14,8 +14,8 @@
 //!   `Ok(())` from the service (plugins map vendor "user does not
 //!   exist" responses to `Ok(())` themselves); `Unavailable` and
 //!   `UnsupportedOperation` pass through unchanged.
-//! * `list_users` filter: `$filter=id eq <uuid>` returns 0 or 1 results
-//!   matching the authoritative existence signal contract.
+//! * `list_users` filter: `$filter=id eq <uuid>` returns 0 or 1 results. An
+//!   empty page is no proof that the user is absent; `get_user` gives that.
 
 #![allow(
     clippy::expect_used,
@@ -1026,14 +1026,11 @@ async fn get_user_rejects_unknown_tenant_no_idp_call() {
 
 #[tokio::test]
 async fn list_users_with_id_eq_filter_and_cursor_rejects_validation_no_idp_call() {
-    // The `$filter = id eq <uuid>` call is an authoritative
-    // existence check (see SDK doc on `ListUsersQuery::with_id`).
-    // Forwarding a continuation cursor would let the provider step
-    // past the matching row and turn the existence check into a
-    // false negative (downstream feature-user-groups would think the
-    // user does not exist). The service guard rejects this
-    // combination at the AM boundary so the misuse surfaces as HTTP
-    // 400 instead of silent miscorrelation.
+    // `$filter = id eq <uuid>` asks for at most one row. A
+    // continuation cursor would let the provider step past that row
+    // and answer with an empty page although it lists the user. The
+    // service guard rejects this combination at the AM boundary so
+    // the misuse surfaces as HTTP 400 instead of a wrong answer.
     use toolkit_odata::filter::{FilterNode, FilterOp, ODataValue};
 
     let tenants = Arc::new(FakeTenantRepo::new());
@@ -1096,8 +1093,8 @@ async fn list_users_with_id_eq_filter_and_no_cursor_passes_through() {
 
 #[tokio::test]
 async fn list_users_with_id_eq_filter_and_top_gt_one_rejects_validation_no_idp_call() {
-    // Existence-check semantics require `top = 1` when an
-    // `id eq <uuid>` filter is set; an oversized `top` would forward
+    // An `id eq <uuid>` filter matches at most one row, so it
+    // requires `top = 1`; an oversized `top` would forward
     // to a vendor that ignores the filter, returning up to `top`
     // unrelated rows, and surface the caller-side bug as `Internal`
     // (HTTP 500) downstream instead of catching it at the AM seam.
@@ -2345,6 +2342,30 @@ async fn a_retry_finishes_a_deletion_the_idp_already_carried_out() {
         2,
         "no event after the deletion finished"
     );
+}
+
+/// The provider refuses for good, so the user stays and nothing finishes the
+/// deletion. Its record stays all the same: without an id of the attempt, the
+/// answer to an old attempt could clear the record of a newer one. So nobody
+/// can add this user to a user group, which is the safe side.
+#[tokio::test]
+async fn a_refused_deletion_keeps_its_record() {
+    let tenant_id = Uuid::from_u128(0x55);
+    let user_id = Uuid::from_u128(0x5555);
+    let idp = Arc::new(FakeIdpUserProvisioner::new());
+    seed_member(&idp, user_id);
+    idp.set_delete_outcome(FakeUserOutcome::RejectPayload);
+    let lifecycle = RecordingLifecycle::answering(Ok(()));
+    let pending = Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+    let svc = gated_service(tenant_id, idp, lifecycle, pending.clone());
+
+    let err = svc
+        .delete_user(&ctx(), tenant_id, user_id)
+        .await
+        .expect_err("refused");
+
+    assert!(matches!(err, DomainError::Validation { .. }), "{err:?}");
+    assert!(pending.contains(tenant_id, user_id));
 }
 
 #[tokio::test]

@@ -22,9 +22,16 @@ pub trait PendingDeprovisionRepo: Send + Sync {
     /// Record that deleting `user_id` from `tenant_id` has started.
     /// Idempotent: recording a deletion that is already recorded succeeds.
     ///
+    /// The record and every write to the user groups of the tenant take turns.
+    /// Once it is stored, the user cannot be added to a group.
+    ///
     /// # Errors
     ///
-    /// [`DomainError`] when the store cannot be reached.
+    /// * [`DomainError::NotFound`] when the tenant does not exist.
+    /// * [`DomainError::Validation`] when the tenant is not active.
+    /// * [`DomainError::Aborted`] when database contention outlasts the
+    ///   retries.
+    /// * [`DomainError`] when the store cannot be reached.
     async fn record(&self, tenant_id: Uuid, user_id: Uuid) -> Result<(), DomainError>;
 
     /// Whether a deletion of `user_id` from `tenant_id` is recorded.
