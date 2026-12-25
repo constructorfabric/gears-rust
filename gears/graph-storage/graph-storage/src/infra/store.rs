@@ -423,6 +423,16 @@ impl GraphStoreV1 for PgGraphStore {
         purge::purge_node(self, ctx, key, options).await
     }
 
+    async fn purge_scope_batch(
+        &self,
+        ctx: &StoreCtx<'_>,
+        attribute: &str,
+        value: &str,
+        max_nodes: u32,
+    ) -> Result<graph_storage_sdk::models::PurgeScopeOutcome, GraphStoreError> {
+        purge::purge_scope_batch(self, ctx, attribute, value, max_nodes).await
+    }
+
     async fn fence_tenant(
         &self,
         ctx: &StoreCtx<'_>,

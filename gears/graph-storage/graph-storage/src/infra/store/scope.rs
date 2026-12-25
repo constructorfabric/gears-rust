@@ -45,7 +45,7 @@ use crate::infra::store::types::traits_from_json;
 /// It is rendered into the extraction expression as a literal, exactly like a
 /// declared `index` path, so the alphabet is closed here rather than escaped
 /// there.
-fn plain(attribute: &str) -> bool {
+pub(crate) fn plain(attribute: &str) -> bool {
     !attribute.is_empty()
         && attribute.len() <= 128
         && attribute

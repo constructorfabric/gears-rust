@@ -13,9 +13,9 @@ use crate::models::{
     DeleteEdgeOptions, DeleteOutcome, EdgeKey, EdgeRef, EdgeTraversalResponse, EdgeView,
     EdgesAmongRequest, GraphRevision, GtsTypeId, IngestOutcome, IngestRequest, NeighborhoodRequest,
     NodeBatch, NodeCount, NodeEdgesRequest, NodeKey, NodeRow, NodeView, OffboardRequest, Page,
-    PurgeOptions, PurgeOutcome, RegisteredType, SearchRequest, SearchResponse, TenantOffboarding,
-    TraversalResponse, TraverseRequest, TypeQuery, TypeRecord, TypeRegistration,
-    TypeRegistrationOptions,
+    PurgeOptions, PurgeOutcome, PurgeScopeOutcome, PurgeScopeRequest, RegisteredType,
+    SearchRequest, SearchResponse, TenantOffboarding, TraversalResponse, TraverseRequest,
+    TypeQuery, TypeRecord, TypeRegistration, TypeRegistrationOptions,
 };
 
 /// Object-safe client for in-process consumption by other gears (version 1).
@@ -205,6 +205,27 @@ pub trait GraphStorageClientV1: Send + Sync {
         let _ = (ctx, node_key, options);
         Err(no_target::unimplemented(
             "this GraphStorageClientV1 implementation does not support purge",
+        ))
+    }
+
+    /// Remove for good every node whose payload carries `attribute = value`
+    /// -- the membership a scope replacement uses, such as a project id --
+    /// and every edge incident to one, in batches. The REST surface has it
+    /// as `POST /scopes:purge`.
+    ///
+    /// Authorized as `purge`, in the caller's tenant (or the client's target
+    /// tenant). Idempotent: `complete` false means rows are left and another
+    /// call continues; a scope with nothing left answers zero counts.
+    ///
+    /// The provided implementation refuses as `unimplemented`.
+    async fn purge_scope(
+        &self,
+        ctx: &SecurityContext,
+        request: PurgeScopeRequest,
+    ) -> Result<PurgeScopeOutcome, CanonicalError> {
+        let _ = (ctx, request);
+        Err(no_target::unimplemented(
+            "this GraphStorageClientV1 implementation does not support the scope purge",
         ))
     }
 

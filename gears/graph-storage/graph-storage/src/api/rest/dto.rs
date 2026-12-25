@@ -469,6 +469,36 @@ pub struct GraphDeleteResultDto {
     pub tombstoned_edges: u64,
 }
 
+/// `POST /scopes:purge`: the scope whose nodes to remove for good.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(request)]
+pub struct GraphPurgeScopeRequest {
+    /// A plain payload field name, as a scope replacement's attribute.
+    pub attribute: String,
+    pub value: String,
+}
+
+/// What one scope purge removed; `complete` false means call again.
+#[derive(Debug)]
+#[toolkit_macros::api_dto(response)]
+pub struct GraphPurgeScopeResultDto {
+    pub revision: GraphRevisionDto,
+    pub purged_nodes: u64,
+    pub purged_edges: u64,
+    pub complete: bool,
+}
+
+impl From<m::PurgeScopeOutcome> for GraphPurgeScopeResultDto {
+    fn from(value: m::PurgeScopeOutcome) -> Self {
+        Self {
+            revision: value.revision.into(),
+            purged_nodes: value.purged_nodes,
+            purged_edges: value.purged_edges,
+            complete: value.complete,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Reads
 // ---------------------------------------------------------------------------

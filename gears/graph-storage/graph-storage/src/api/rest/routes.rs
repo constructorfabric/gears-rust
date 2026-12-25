@@ -41,6 +41,7 @@ pub fn register_routes(
 ) -> Router {
     let router = ontology_routes(router, openapi);
     let router = write_routes(router, openapi);
+    let router = purge_scope_route(router, openapi);
     let router = read_routes(router, openapi);
     let router = query_routes(router, openapi);
     let router = offboarding_routes(router, openapi);
@@ -294,6 +295,38 @@ fn ontology_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
         .error_401(openapi)
         .error_403(openapi)
         .error_404(openapi)
+        .error_500(openapi)
+        .error_503(openapi)
+        .register(router, openapi)
+}
+
+/// `POST /scopes:purge`: a scope's nodes and their edges, removed for good.
+fn purge_scope_route(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
+    OperationBuilder::post(format!("{BASE}/scopes:purge"))
+        .operation_id("graph_storage.purge_scope")
+        .summary("Remove a scope's nodes and their edges for good")
+        .description(
+            "Every node of the tenant whose payload carries `attribute = value`, live or \
+             soft-deleted, and every edge incident to one, in batches of \
+             offboarding_batch nodes. `complete` false means rows are left: call again. \
+             Authorized as `purge`",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .require_license_features::<License>([])
+        .json_request::<dto::GraphPurgeScopeRequest>(openapi, "The scope")
+        .query_param_typed("tenant", false, TENANT_PARAM, "string")
+        .handler(handlers::purge_scope)
+        .json_response_with_schema::<dto::GraphPurgeScopeResultDto>(
+            openapi,
+            http::StatusCode::OK,
+            "What was removed, and whether the scope is empty",
+        )
+        .error_400(openapi)
+        .error_401(openapi)
+        .error_403(openapi)
+        .error_404(openapi)
+        .error_409(openapi)
         .error_500(openapi)
         .error_503(openapi)
         .register(router, openapi)
@@ -857,6 +890,7 @@ mod tests {
         let router = Router::new();
         let router = ontology_routes(router, &registry);
         let router = write_routes(router, &registry);
+        let router = purge_scope_route(router, &registry);
         let router = read_routes(router, &registry);
         drop(query_routes(router, &registry));
     }

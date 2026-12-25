@@ -922,6 +922,35 @@ pub struct PurgeOutcome {
     pub purged_edges: u64,
 }
 
+/// What `purge_scope` removes: every node whose payload carries
+/// `attribute = value` -- the membership scope replacement uses -- with
+/// every edge incident to one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PurgeScopeRequest {
+    /// A plain payload field name (`[A-Za-z0-9_.-]`, at most 128 characters),
+    /// as a scope replacement's attribute.
+    pub attribute: String,
+    pub value: String,
+}
+
+/// What one `purge_scope` call removed.
+///
+/// The call removes in batches of `offboarding_batch` nodes, one
+/// transaction each, until the scope is empty or the operation's deadline is
+/// near. `complete` false means rows are left: call again, which continues
+/// where this one stopped. A scope with nothing left answers `complete`
+/// with zero counts, so a retry after an unknown outcome is safe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PurgeScopeOutcome {
+    /// The revision after the last batch.
+    pub revision: GraphRevision,
+    pub purged_nodes: u64,
+    /// Every edge incident to a purged node, live, tombstoned and analysis
+    /// edges alike, as `purge_node` removes them.
+    pub purged_edges: u64,
+    pub complete: bool,
+}
+
 // ---------------------------------------------------------------------------
 // Node read / projection
 // ---------------------------------------------------------------------------

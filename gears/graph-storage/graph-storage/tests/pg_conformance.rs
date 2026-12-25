@@ -2275,6 +2275,95 @@ async fn a_hop_past_the_bind_parameter_limit_answers_every_edge_once() {
     assert_eq!(everyone.truncated, None, "within budget, so complete");
 }
 
+/// A scope purge batch removes members live and tombstoned, every edge
+/// incident to them, only up to its batch size, and nothing else.
+#[tokio::test]
+async fn a_scope_purge_batch_removes_members_and_their_edges() {
+    let Some(stand) = stand().await else {
+        return;
+    };
+    let tenant = tenant_on(&stand).await;
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    stand
+        .store
+        .register_types(&ctx, conformance::ontology_batch())
+        .await
+        .expect("ontology registers");
+    let in_project = |key: &str, project: &str| graph_storage_sdk::models::NodeSpec {
+        payload: Some(serde_json::json!({ "project": project })),
+        ..conformance::node(key, key)
+    };
+    conformance::ingest_batch(
+        stand.store.as_ref(),
+        &ctx,
+        conformance::batch(
+            vec![
+                in_project("p1-a", "p1"),
+                in_project("p1-b", "p1"),
+                in_project("p1-c", "p1"),
+                in_project("p2-a", "p2"),
+            ],
+            vec![
+                conformance::edge("p1-a", "p1-b"),
+                conformance::edge("p1-c", "p2-a"),
+            ],
+        ),
+    )
+    .await
+    .expect("the batch commits");
+    stand
+        .store
+        .soft_delete(
+            &ctx,
+            graph_storage_sdk::models::DeleteRequest::Node("p1-c".to_owned()),
+        )
+        .await
+        .expect("p1-c is tombstoned");
+
+    let first = stand
+        .store
+        .purge_scope_batch(&ctx, "project", "p1", 2)
+        .await
+        .expect("a batch runs");
+    assert_eq!(first.purged_nodes, 2, "the batch size, live members first");
+    assert!(!first.complete, "a full batch may have left members");
+    let second = stand
+        .store
+        .purge_scope_batch(&ctx, "project", "p1", 2)
+        .await
+        .expect("a batch runs");
+    assert_eq!(second.purged_nodes, 1, "the tombstoned member");
+    assert!(
+        second.complete,
+        "fewer than the batch size: the scope is empty"
+    );
+    assert_eq!(
+        first.purged_edges + second.purged_edges,
+        2,
+        "the member-to-member edge and the tombstoned member's edge to another scope"
+    );
+    assert!(second.revision.revision > first.revision.revision);
+
+    let ids = stand
+        .store
+        .resolve_node_ids(&ctx, &["p1-a", "p1-b", "p1-c", "p2-a"].map(str::to_owned))
+        .await
+        .expect("resolves");
+    let left: Vec<&str> = ids.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(left, vec!["p2-a"], "only the other scope's node is left");
+    let empty = stand
+        .store
+        .purge_scope_batch(&ctx, "project", "p1", 2)
+        .await
+        .expect("an empty scope runs");
+    assert_eq!((empty.purged_nodes, empty.purged_edges), (0, 0));
+    assert_eq!(
+        empty.revision, second.revision,
+        "nothing removed, nothing moved"
+    );
+}
+
 /// Asking for degrees does not buy a second edge budget.
 ///
 /// `max_edges_scanned` is documented as the bound on one hop. The incidence

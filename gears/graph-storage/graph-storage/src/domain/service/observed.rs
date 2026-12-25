@@ -259,6 +259,23 @@ impl GraphServices {
         .await
     }
 
+    /// Remove for good every node of the caller's tenant whose payload
+    /// carries `attribute = value`, and every edge incident to one, in
+    /// batches of `offboarding_batch` nodes, one transaction each.
+    pub async fn purge_scope(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: graph_storage_sdk::models::PurgeScopeRequest,
+    ) -> Result<graph_storage_sdk::models::PurgeScopeOutcome, DomainError> {
+        self.observed(
+            Operation::PurgeScope,
+            None,
+            self.purge_scope_unobserved(call, request),
+            |_| Shape::NONE,
+        )
+        .await
+    }
+
     /// Soft-delete one edge, under `options`' condition if it has one.
     pub async fn delete_edge(
         &self,

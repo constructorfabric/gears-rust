@@ -372,6 +372,26 @@ pub trait GraphStoreV1: Send + Sync + 'static {
         Err(GraphStoreError::Unsupported { what: "purge" })
     }
 
+    /// One batch of a scope purge: up to `max_nodes` nodes -- live or
+    /// tombstoned -- of the tenant whose payload carries `attribute =
+    /// value`, removed in one transaction with every edge incident to them.
+    /// `complete` is set when fewer than `max_nodes` were found, so nothing
+    /// of the scope is left.
+    ///
+    /// Provided as unsupported, so a store that predates it keeps compiling.
+    async fn purge_scope_batch(
+        &self,
+        ctx: &StoreCtx<'_>,
+        attribute: &str,
+        value: &str,
+        max_nodes: u32,
+    ) -> Result<crate::models::PurgeScopeOutcome, GraphStoreError> {
+        let _ = (ctx, attribute, value, max_nodes);
+        Err(GraphStoreError::Unsupported {
+            what: "scope purge",
+        })
+    }
+
     // --- labels -----------------------------------------------------------
     // Labels are deferred: no store in this release provides them and the
     // gear routes nothing to these methods. The slots are in the contract so

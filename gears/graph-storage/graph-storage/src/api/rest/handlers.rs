@@ -590,6 +590,26 @@ pub async fn delete_node(
     }
 }
 
+/// Remove a scope's nodes and their edges for good, in batches.
+#[tracing::instrument(skip_all, fields(user.id = %ctx.subject_id(), target_tenant = ?target.tenant))]
+pub async fn purge_scope(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(services): Extension<Arc<GraphServices>>,
+    Query(target): Query<dto::TargetTenantParam>,
+    Json(request): Json<dto::GraphPurgeScopeRequest>,
+) -> ApiResult<Json<dto::GraphPurgeScopeResultDto>> {
+    let outcome = services
+        .purge_scope(
+            target.call(&ctx),
+            graph_storage_sdk::models::PurgeScopeRequest {
+                attribute: request.attribute,
+                value: request.value,
+            },
+        )
+        .await?;
+    Ok(Json(outcome.into()))
+}
+
 /// What `DELETE /nodes/{node_key}` does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeleteMode {

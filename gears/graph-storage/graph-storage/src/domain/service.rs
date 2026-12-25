@@ -1101,6 +1101,65 @@ impl GraphServices {
             .await?)
     }
 
+    /// The unmeasured body of [`Self::purge_scope`], which carries its contract.
+    ///
+    /// It stops when the scope is empty (`complete`) or when the operation's
+    /// remaining deadline no longer holds twice the slowest batch so far, so
+    /// a batch is never started that the deadline would cut. A deadline
+    /// reached inside a batch after earlier ones committed answers what was
+    /// removed, not `deadline_exceeded`: those rows are gone either way, and
+    /// the next call continues from what is left.
+    async fn purge_scope_unobserved(
+        &self,
+        call: impl Into<Call<'_>>,
+        request: graph_storage_sdk::models::PurgeScopeRequest,
+    ) -> Result<graph_storage_sdk::models::PurgeScopeOutcome, DomainError> {
+        let auth = self
+            .authorize(call, &authz::node_resource(), authz::actions::PURGE)
+            .await?;
+        admission::admit_identifier(&self.config, "attribute", &request.attribute)?;
+        admission::admit_identifier(&self.config, "value", &request.value)?;
+        let ctx = Self::store_ctx(&auth, None);
+        let mut total: Option<graph_storage_sdk::models::PurgeScopeOutcome> = None;
+        let mut slowest = std::time::Duration::ZERO;
+        loop {
+            let started = std::time::Instant::now();
+            let batch = match self
+                .store
+                .purge_scope_batch(
+                    &ctx,
+                    &request.attribute,
+                    &request.value,
+                    self.config.offboarding_batch,
+                )
+                .await
+            {
+                Ok(batch) => batch,
+                Err(graph_storage_sdk::plugin_api::GraphStoreError::Deadline)
+                    if total.is_some() =>
+                {
+                    break;
+                }
+                Err(error) => return Err(error.into()),
+            };
+            slowest = slowest.max(started.elapsed());
+            let sum = total.get_or_insert(graph_storage_sdk::models::PurgeScopeOutcome {
+                revision: batch.revision,
+                purged_nodes: 0,
+                purged_edges: 0,
+                complete: false,
+            });
+            sum.revision = batch.revision;
+            sum.purged_nodes += batch.purged_nodes;
+            sum.purged_edges += batch.purged_edges;
+            sum.complete = batch.complete;
+            if batch.complete || auth.budget.remaining() < slowest.saturating_mul(2) {
+                break;
+            }
+        }
+        total.ok_or(DomainError::Deadline)
+    }
+
     /// The unmeasured body of [`Self::delete_edge`], which carries its contract.
     async fn delete_edge_unobserved(
         &self,

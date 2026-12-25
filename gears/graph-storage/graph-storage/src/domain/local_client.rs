@@ -141,6 +141,17 @@ impl GraphStorageClientV1 for GraphStorageLocalClient {
             .map_err(Into::into)
     }
 
+    async fn purge_scope(
+        &self,
+        ctx: &SecurityContext,
+        request: graph_storage_sdk::models::PurgeScopeRequest,
+    ) -> Result<graph_storage_sdk::models::PurgeScopeOutcome, CanonicalError> {
+        self.services
+            .purge_scope(self.call(ctx), request)
+            .await
+            .map_err(Into::into)
+    }
+
     async fn get_node(
         &self,
         ctx: &SecurityContext,

@@ -818,6 +818,11 @@ mod rest {
                 "/graph/edges:among".into(),
                 Some(serde_json::json!({"node_keys": ["k"]})),
             ),
+            (
+                "POST",
+                "/scopes:purge".into(),
+                Some(serde_json::json!({"attribute": "project", "value": "p"})),
+            ),
             ("GET", "/edges/missing".into(), None),
             ("GET", "/nodes:count".into(), None),
             ("GET", "/nodes".into(), None),
@@ -908,7 +913,7 @@ mod rest {
             .iter()
             .filter(|spec| spec.params.iter().any(|param| param.name == "tenant"))
             .collect();
-        assert_eq!(targeted.len(), 21, "the routes that take ?tenant=");
+        assert_eq!(targeted.len(), 22, "the routes that take ?tenant=");
         for spec in targeted {
             assert!(
                 spec.responses.iter().any(|response| response.status == 404),

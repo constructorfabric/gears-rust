@@ -1183,6 +1183,63 @@ impl GraphStoreV1 for FakeGraphStore {
         })
     }
 
+    async fn purge_scope_batch(
+        &self,
+        ctx: &StoreCtx<'_>,
+        attribute: &str,
+        value: &str,
+        max_nodes: u32,
+    ) -> Result<graph_storage_sdk::models::PurgeScopeOutcome, GraphStoreError> {
+        if !crate::infra::store::scope::plain(attribute) {
+            return Err(GraphStoreError::InvalidQuery {
+                what: format!("scope attribute `{attribute}` is not a plain payload field name"),
+            });
+        }
+        let mut tenants = self.tenants.lock().map_err(|_| poisoned())?;
+        let tenant = tenants.writable(ctx.tenant)?;
+        // Membership as the built-in store asks it: the payload contains the
+        // attribute as that string.
+        let member = |node: &FakeNode| {
+            node.payload
+                .as_ref()
+                .and_then(|payload| payload.get(attribute))
+                .and_then(serde_json::Value::as_str)
+                == Some(value)
+        };
+        // Live members first, then tombstoned ones, as the built-in store
+        // reads them.
+        let mut ids: Vec<i64> = Vec::new();
+        for tombstoned in [false, true] {
+            ids.extend(
+                tenant
+                    .nodes
+                    .iter()
+                    .filter(|node| node.deleted == tombstoned && member(node))
+                    .map(|node| node.id),
+            );
+        }
+        ids.truncate(max_nodes as usize);
+        let complete = ids.len() < max_nodes as usize;
+        let doomed: std::collections::BTreeSet<i64> = ids.into_iter().collect();
+        let edges_before = tenant.edges.len();
+        tenant
+            .edges
+            .retain(|edge| !doomed.contains(&edge.src) && !doomed.contains(&edge.dst));
+        let purged_edges = (edges_before - tenant.edges.len()) as u64;
+        let nodes_before = tenant.nodes.len();
+        tenant.nodes.retain(|node| !doomed.contains(&node.id));
+        let purged_nodes = (nodes_before - tenant.nodes.len()) as u64;
+        if purged_nodes + purged_edges > 0 {
+            tenant.revision += 1;
+        }
+        Ok(graph_storage_sdk::models::PurgeScopeOutcome {
+            revision: self.revision_of(tenant),
+            purged_nodes,
+            purged_edges,
+            complete,
+        })
+    }
+
     async fn begin_read(&self, ctx: &StoreCtx<'_>) -> Result<ReadSnapshot, GraphStoreError> {
         assert!(
             !self.declines_snapshots,

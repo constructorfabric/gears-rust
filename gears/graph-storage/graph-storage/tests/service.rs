@@ -1816,6 +1816,125 @@ async fn a_batch_cut_by_the_response_budget_lists_the_rest_as_unread() {
     assert!(batch.missing.is_empty());
 }
 
+/// A scope purge removes the scope's nodes, live and tombstoned, and every
+/// edge incident to them, in batches, and leaves every other node.
+#[tokio::test]
+async fn a_scope_purge_removes_the_scope_and_only_the_scope() {
+    let small_batches = GraphStorageConfig {
+        offboarding_batch: 2,
+        ..GraphStorageConfig::default()
+    };
+    let harness = Harness::configured(Arc::new(support::AllowInOwnTenant), small_batches);
+    let ctx = harness.ctx();
+    harness.seed_ontology(&ctx).await;
+    let in_project = |key: &str, project: &str| NodeSpec {
+        payload: Some(serde_json::json!({ "project": project })),
+        ..conformance::node(key, key)
+    };
+    harness
+        .services
+        .ingest(
+            &ctx,
+            conformance::batch(
+                vec![
+                    in_project("p1-a", "p1"),
+                    in_project("p1-b", "p1"),
+                    in_project("p1-c", "p1"),
+                    in_project("p2-a", "p2"),
+                ],
+                vec![
+                    conformance::edge("p1-a", "p1-b"),
+                    conformance::edge("p1-c", "p2-a"),
+                ],
+            ),
+        )
+        .await
+        .expect("the batch commits");
+    harness
+        .services
+        .delete_node(&ctx, &"p1-c".to_owned())
+        .await
+        .expect("a tombstoned member is purged too");
+
+    let request = || graph_storage_sdk::models::PurgeScopeRequest {
+        attribute: "project".to_owned(),
+        value: "p1".to_owned(),
+    };
+    let outcome = harness
+        .services
+        .purge_scope(&ctx, request())
+        .await
+        .expect("the purge runs");
+    assert_eq!(outcome.purged_nodes, 3, "three members, in batches of two");
+    assert_eq!(outcome.purged_edges, 2, "each edge incident to a member");
+    assert!(outcome.complete, "nothing of the scope is left");
+
+    for key in ["p1-a", "p1-b", "p1-c"] {
+        let gone = harness
+            .services
+            .get_node(&ctx, &key.to_owned(), None)
+            .await
+            .expect_err("a purged node is gone");
+        assert_eq!(gone, DomainError::NotFound, "{key}");
+    }
+    let kept = harness
+        .services
+        .get_node(&ctx, &"p2-a".to_owned(), Some(10))
+        .await
+        .expect("a node of another scope stays");
+    assert!(
+        kept.adjacency.is_empty(),
+        "its edge to a member went with it"
+    );
+    // The key is free again, as after a node purge.
+    harness
+        .services
+        .ingest(
+            &ctx,
+            conformance::batch(vec![in_project("p1-c", "p1")], Vec::new()),
+        )
+        .await
+        .expect("a purged key can be written again");
+
+    let again = harness
+        .services
+        .purge_scope(&ctx, request())
+        .await
+        .expect("a repeat runs");
+    assert_eq!((again.purged_nodes, again.complete), (1, true));
+    let empty = harness
+        .services
+        .purge_scope(&ctx, request())
+        .await
+        .expect("an empty scope is not an error");
+    assert_eq!(
+        (empty.purged_nodes, empty.purged_edges, empty.complete),
+        (0, 0, true)
+    );
+}
+
+/// A scope attribute that is not a plain field name is the caller's mistake.
+#[tokio::test]
+async fn a_scope_purge_refuses_an_attribute_that_is_not_a_field_name() {
+    let harness = Harness::allowed();
+    let ctx = harness.ctx();
+    let refused = harness
+        .services
+        .purge_scope(
+            &ctx,
+            graph_storage_sdk::models::PurgeScopeRequest {
+                attribute: "a'; drop".to_owned(),
+                value: "x".to_owned(),
+            },
+        )
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(refused, DomainError::InvalidQuery { .. }),
+        "got {refused}"
+    );
+}
+
 /// A store that declares it has no snapshots is taken at its word.
 ///
 /// The declaration existed and the service ignored it: it opened a handle
