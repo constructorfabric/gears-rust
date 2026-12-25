@@ -148,7 +148,7 @@ pub(crate) use db::defer_to_commit;
 pub(crate) use runner::{DBRunnerInternal, SeaOrmRunner};
 
 // Primary database types (new secure API)
-pub use db::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
+pub use db::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx, PoolStats};
 #[cfg(feature = "test-support")]
 pub use db::{
     in_transaction_for_testing, transaction_id_for_testing, transaction_isolation_for_testing,

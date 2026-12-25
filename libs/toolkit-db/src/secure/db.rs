@@ -1182,6 +1182,38 @@ impl Db {
         }
     }
 
+    /// How full the connection pool is now, for a gauge or a log line: open
+    /// connections, how many of them are idle, and the configured ceiling.
+    ///
+    /// Cheap enough to call on every metrics collection: it reads the pool's
+    /// counters, takes no connection and runs no query. `None` when the
+    /// handle holds no `sqlx` pool (a disconnected or mock connection, or a
+    /// backend whose feature is off).
+    #[must_use]
+    pub fn pool_stats(&self) -> Option<PoolStats> {
+        use sea_orm::DatabaseConnectionType as Inner;
+
+        let sea = self.handle.sea_internal_ref();
+        // The variant is matched first so the accessor below, which panics on
+        // any other kind of connection, is only reached for its own.
+        match &sea.inner {
+            #[cfg(feature = "pg")]
+            Inner::SqlxPostgresPoolConnection(_) => {
+                Some(PoolStats::of(sea.get_postgres_connection_pool()))
+            }
+            #[cfg(feature = "mysql")]
+            Inner::SqlxMySqlPoolConnection(_) => {
+                Some(PoolStats::of(sea.get_mysql_connection_pool()))
+            }
+            #[cfg(feature = "sqlite")]
+            Inner::SqlxSqlitePoolConnection(_) => {
+                Some(PoolStats::of(sea.get_sqlite_connection_pool()))
+            }
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     /// Return database engine identifier for logging/tracing.
     #[must_use]
     pub fn db_engine(&self) -> &'static str {
@@ -1192,6 +1224,38 @@ impl Db {
             DbBackend::MySql => "mysql",
             DbBackend::Sqlite => "sqlite",
             _ => "unknown",
+        }
+    }
+}
+
+/// A snapshot of a [`Db`]'s connection pool, from [`Db::pool_stats`].
+///
+/// `size - idle` connections are checked out. A pool that sits at `size ==
+/// max` with `idle == 0` is saturated: the next caller waits, up to the
+/// configured acquire timeout, for one to come back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolStats {
+    /// Connections open now, idle or checked out.
+    pub size: u32,
+    /// Open connections nobody holds.
+    pub idle: u32,
+    /// The configured ceiling (`max_conns`).
+    pub max: u32,
+}
+
+impl PoolStats {
+    /// Connections checked out now.
+    #[must_use]
+    pub fn in_use(&self) -> u32 {
+        self.size.saturating_sub(self.idle)
+    }
+
+    #[cfg(any(feature = "pg", feature = "mysql", feature = "sqlite"))]
+    fn of<DB: sqlx::Database>(pool: &sqlx::Pool<DB>) -> Self {
+        Self {
+            size: pool.size(),
+            idle: u32::try_from(pool.num_idle()).unwrap_or(u32::MAX),
+            max: pool.options().get_max_connections(),
         }
     }
 }

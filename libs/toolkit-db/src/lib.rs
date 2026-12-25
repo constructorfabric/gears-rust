@@ -124,7 +124,7 @@ pub use options::{redact_credentials_in_dsn, redact_dsn_for_dump};
 pub use sqlite::sqlite_file_dsn;
 
 // Re-export secure database types for convenience
-pub use secure::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
+pub use secure::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx, PoolStats};
 
 // Re-export service-friendly provider
 pub use db_provider::DBProvider;
