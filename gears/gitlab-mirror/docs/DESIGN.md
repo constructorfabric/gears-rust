@@ -391,6 +391,7 @@ The fields of a merge request's commit come from the batch too. What GraphQL nam
 - `parent_ids`, `trailers` and `extended_trailers` of a merge request's commit, unless the commit is also in `gitlab_mirror__commits`
 - `tag` of `head_pipeline`
 - `detailed_status` of `head_pipeline`, because it would take the second query of [3.8.1](#381-reading-comments-in-batches) above the limit of 200 without a token
+- `archived` of `head_pipeline`, and `locked` of a person, such as the pipeline's `user` or the author of a comment. Only GitLab's REST API returns them, and reading them there would take one more request for every merge request
 - `_links` of an issue, because its addresses lead to GitLab's API and not to the mirror. **Example:** issue 8901 comes with `"notes": "https://gitlab.com/api/v4/projects/34675721/issues/8901/notes"`. A program that follows it leaves the mirror and may send its platform token to GitLab. The `_links` of a release stay, because they are web pages, like `web_url`
 
 #### Gear API
