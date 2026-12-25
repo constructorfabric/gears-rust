@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use sea_orm::{ColumnTrait, Condition, DbErr};
+use sea_orm::{ColumnTrait, Condition, DbBackend, DbErr};
 use toolkit_db::DbError;
 use toolkit_db::contention::is_retryable_contention;
 use toolkit_db::secure::{DbTx, ScopeError, TxConfig};
@@ -210,6 +210,16 @@ where
             },
         )
         .await;
+    map_retry_result(backend, result)
+}
+// @cpt-end:cpt-cf-account-management-dod-tenant-hierarchy-management-concurrency-serializability:p1:inst-dod-concurrency-serializable-retry
+
+/// Turn the outcome of a retried transaction into the error domain code sees,
+/// and count the retryable contention that survived every attempt.
+pub(super) fn map_retry_result<T>(
+    backend: DbBackend,
+    result: Result<T, TxError>,
+) -> Result<T, DomainError> {
     match result {
         Ok(value) => Ok(value),
         Err(TxError::Db(db_err)) => {
@@ -231,7 +241,6 @@ where
         Err(TxError::Domain(d)) => Err(d),
     }
 }
-// @cpt-end:cpt-cf-account-management-dod-tenant-hierarchy-management-concurrency-serializability:p1:inst-dod-concurrency-serializable-retry
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

@@ -80,6 +80,32 @@ fn not_found_variants_map_to_404() {
         }),
         404
     );
+    assert_eq!(
+        status_of(DomainError::UserGroupNotFound {
+            detail: "user group g not found".into(),
+            resource: "g".into(),
+        }),
+        404
+    );
+}
+
+#[test]
+fn a_stale_user_group_version_maps_to_412() {
+    assert_eq!(
+        status_of(DomainError::UserGroupPreconditionFailed { detail: "x".into() }),
+        412
+    );
+}
+
+#[test]
+fn a_user_group_conflict_maps_to_409() {
+    assert_eq!(
+        status_of(DomainError::UserGroupConflict {
+            reason: account_management_sdk::reason::aborted::GROUP_NAME_TAKEN,
+            detail: "x".into(),
+        }),
+        409
+    );
 }
 
 #[test]
@@ -336,6 +362,9 @@ impl DomainError {
             Self::ServiceAccountNotFound { .. } => "service_account_not_found",
             Self::ConversionRequestNotFound { .. } => "conversion_request_not_found",
             Self::MetadataEntryNotFound { .. } => "metadata_entry_not_found",
+            Self::UserGroupNotFound { .. } => "user_group_not_found",
+            Self::UserGroupPreconditionFailed { .. } => "user_group_precondition_failed",
+            Self::UserGroupConflict { .. } => "user_group_conflict",
             Self::MetadataVersionMismatch { .. } => "metadata_version_mismatch",
             Self::AlreadyExists { .. } => "already_exists",
             Self::UserAlreadyExists { .. } => "user_already_exists",
@@ -406,12 +435,15 @@ impl DomainError {
             | Self::UserNotFound { .. }
             | Self::ConversionRequestNotFound { .. }
             | Self::ServiceAccountNotFound { .. }
-            | Self::MetadataEntryNotFound { .. } => 404,
+            | Self::MetadataEntryNotFound { .. }
+            | Self::UserGroupNotFound { .. } => 404,
+            Self::UserGroupPreconditionFailed { .. } => 412,
             Self::AlreadyExists { .. }
             | Self::UserAlreadyExists { .. }
             | Self::Aborted { .. }
             | Self::ServiceAccountAmbiguous { .. }
-            | Self::MetadataVersionMismatch { .. } => 409,
+            | Self::MetadataVersionMismatch { .. }
+            | Self::UserGroupConflict { .. } => 409,
             Self::RegistryRefusedCaller(refusal) => match refusal {
                 toolkit_canonical_errors::CanonicalError::Unauthenticated { .. } => 401,
                 _ => 403,
