@@ -161,6 +161,11 @@ The following architecture decisions are adopted in this DESIGN:
 | Tenant hierarchy closure ownership | AM owns both the canonical tenant tree and the platform-canonical `tenant_closure` table `(ancestor_id, descendant_id, barrier, descendant_status)`. Closure maintenance is transactional with tenant writes in `TenantService` and `ConversionService::approve`. AM does not expose a sync capability (canonical enumeration or revision/change token); Tenant Resolver reads AM-owned storage directly via a **dedicated SecureConn connection pool** bound to a read-only database role — distinct from AM's writer pool, so plugin hot-path reads and AM writer traffic are isolated at the pool layer and cannot starve each other. | `cpt-cf-tr-plugin-adr-p1-tenant-hierarchy-closure-ownership` — [ADR-001](tr-plugin/ADR/ADR-001-tenant-hierarchy-closure-ownership.md) |
 | Provisioning tenants excluded from `tenant_closure` | Closure rows are inserted transactionally with the `provisioning → active` transition (saga step 3) and removed with hard-deletion. Provisioning tenants never appear in `tenant_closure`; `descendant_status` domain tightens to `{active, suspended, deleted}`. The Tenant Resolver Plugin's unconditional `descendant_status <> 'provisioning'` filter goes away — provisioning invisibility becomes structural on closure-driven reads. | `cpt-cf-account-management-adr-provisioning-excluded-from-closure` — [ADR-0007](ADR/0007-cpt-cf-account-management-adr-provisioning-excluded-from-closure.md) |
 
+The [User Groups proposal](user-groups/DESIGN.md) introduces two decisions under review.
+
+- `cpt-cf-account-management-adr-user-group-ownership` — [ADR-0009](ADR/0009-cpt-cf-account-management-adr-user-group-ownership.md) proposes AM ownership of native groups and memberships.
+- `cpt-cf-account-management-adr-flat-user-groups` — [ADR-0011](ADR/0011-cpt-cf-account-management-adr-flat-user-groups.md) keeps native groups flat.
+
 Rejected prospective direction: `cpt-cf-account-management-adr-resource-group-tenant-hierarchy-source` — [ADR-0004](ADR/0004-cpt-cf-account-management-adr-resource-group-tenant-hierarchy-source.md) considered moving canonical tenant hierarchy storage from the AM `tenants` table to Resource Group, but rejected it because it splits tenant structure and tenant lifecycle ownership across gears. This DESIGN intentionally retains the dedicated `tenants` table as the AM source of truth.
 
 ### 1.3 Architecture Layers
@@ -221,6 +226,8 @@ AM does not enforce access-control barriers. It stores the `self_managed` flag o
 #### Delegation to Resource Group
 
 - [ ] `p2` - **ID**: `cpt-cf-account-management-principle-delegation-to-rg`
+
+> **Under review.** The [proposed design](user-groups/DESIGN.md) describes the transition to AM-owned user groups. The delegation rules below still apply to the existing implementation.
 
 Resource Group owns hierarchy, membership storage, cycle detection and tenant isolation. AM publishes the user-group schemas and triggers RG cleanup at tenant hard-deletion. Consumers pair `GET /tenants/{id}/users` with `ResourceGroupClient` for membership writes.
 

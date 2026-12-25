@@ -417,6 +417,28 @@ name = "CEL Engine tests"
 path = "{system_root}/plugins/{system}-engine-cel/tests"
 extensions = [".rs"]
 
+# AM User Groups is a design proposal with no implementation of its own.
+# Its architecture decisions belong to the parent Account Management gear.
+[[systems.autodetect.children]]
+kit = "gears"
+system_root = "{project_root}/gears/system/account-management/docs/user-groups"
+artifacts_root = "{system_root}"
+
+[systems.autodetect.children.artifacts.PRD]
+pattern = "PRD.md"
+traceability = "DOCS-ONLY"
+required = true
+
+[systems.autodetect.children.artifacts.DESIGN]
+pattern = "DESIGN.md"
+traceability = "DOCS-ONLY"
+required = true
+
+[systems.autodetect.children.validation]
+require_kind_registered_in_kit = true
+require_md_extension = true
+fail_on_unmatched_markdown = true
+
 # Nested sub-plugin scope: account-management/docs/tr-plugin/ carries its own PRD/DESIGN/ADR.
 # Declared as a child of the `gears/system/$system` autodetect rule so the sub-plugin
 # artifacts are detected as belonging to tr-plugin, not to account-management.
