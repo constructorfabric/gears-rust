@@ -1487,9 +1487,10 @@ async fn catalog_rules_fail_the_slot_even_when_it_resolves() {
     for reason in [R::UnsupportedModel, R::IncompleteCommercialInputs] {
         let f = AcceptanceFixture::new().await;
         if reason == R::UnsupportedModel {
-            f.execute("UPDATE pricing_price_book_entry SET model='package'")
+            f.execute("UPDATE pricing_price_book_entry SET model='flat'")
                 .await;
-            f.execute(r#"UPDATE pricing_price SET price_json='{"package_size":"10","package_price":"5"}'"#).await;
+            f.execute(r#"UPDATE pricing_price SET price_json='{"amount":"5"}'"#)
+                .await;
         } else {
             f.execute("UPDATE pricing_price_book_entry SET charge_kind='one_time', usage_policy_id=NULL, usage_policy_version=NULL, usage_policy_digest=NULL, usage_sku_version=NULL").await;
             let mut versions = f.catalog.versions.lock().unwrap();

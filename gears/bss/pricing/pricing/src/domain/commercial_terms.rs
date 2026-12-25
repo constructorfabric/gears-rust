@@ -361,6 +361,7 @@ fn validate_model_and_policy(
                 PriceModel::PerUnit { .. }
                     | PriceModel::Volume { .. }
                     | PriceModel::Graduated { .. }
+                    | PriceModel::Package { .. }
             ) {
                 return Err(R::UnsupportedModel.into());
             }

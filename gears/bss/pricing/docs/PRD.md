@@ -519,11 +519,11 @@ D-504 defines the pure new-sale profile, narrower than the readable catalog:
 | --- | --- | --- |
 | Recurring | Flat or PerUnit; month/year equal to BillingTerms | UnsupportedModel / BillingCycleMismatch |
 | One-time | Flat or PerUnit; no recurring period or usage policy | UnsupportedModel / UnsupportedTerms |
-| Usage BillingCycle | PerUnit, Volume or Graduated; period null; immutable explicit policy | MissingRatingPolicy / MeterPolicyMismatch |
+| Usage BillingCycle | PerUnit, Volume, Graduated or Package; period null; immutable explicit policy | MissingRatingPolicy / MeterPolicyMismatch |
 | Usage CalendarHour | Same usage models; UTC, SUM, subscription_line or resource scope; a non-negative minimum fee is supported (D-525) | UnsupportedTerms for a window or zone outside this set |
 | Price book window | The revision's book sells on the acceptance day and on the start day (D-524) | NotSellable |
 | FX / cross-currency sale | Currency must equal the selected price currency | CURRENCY_MISMATCH |
-| Package, promotions, phases, allowances, quarter | Not part of new-sale terms; historical catalog reads remain intact | UnsupportedModel / UnsupportedTerms |
+| Promotions, phases, allowances, quarter | Not part of new-sale terms; historical catalog reads remain intact | UnsupportedTerms |
 
 Invoice terms must be schema version 1, month/year and UTC, with explicit order or positive,
 non-nil seller-policy provenance. Orders resolves this Subscriptions-owned snapshot before Pricing

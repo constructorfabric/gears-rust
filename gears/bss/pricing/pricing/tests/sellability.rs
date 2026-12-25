@@ -112,6 +112,7 @@ fn complete_model_window_cycle_scope_matrix() {
                                 PriceModel::PerUnit { .. }
                                     | PriceModel::Volume { .. }
                                     | PriceModel::Graduated { .. }
+                                    | PriceModel::Package { .. }
                             ),
                             _ => matches!(
                                 model,
@@ -327,9 +328,8 @@ fn each_binding_mutation_has_one_stable_refusal() {
         ),
         (
             |b| {
-                b.price.model = PriceModel::Package {
-                    package_size: Decimal::ONE,
-                    package_price: Decimal::ONE,
+                b.price.model = PriceModel::Flat {
+                    amount: Decimal::ONE,
                 }
             },
             R::UnsupportedModel,
