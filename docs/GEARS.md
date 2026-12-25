@@ -604,7 +604,37 @@ Track and enforce quotas, rate limits, and consumption policies across tenants, 
 - [ ] p2 - reconcile quota usage from Usage Collector
 - [ ] p3 - support soft and hard limit policies with alerts
 #### More details
-- TODO: PRD link
+- [PRD](../gears/system/quota-enforcement/docs/PRD.md)
+- [Design](../gears/system/quota-enforcement/docs/DESIGN.md)
+- [API](../gears/system/quota-enforcement/quota-enforcement/README.md)
+- [SDK](../gears/system/quota-enforcement/quota-enforcement-sdk/README.md)
+
+### License Enforcer
+#### Responsibility
+The system of record for what has been licensed to whom. Stores license Grants and Packs, manages their lifecycle (issue, bind, delegate, suspend, reinstate, revoke, renew, replace), and answers License Resolver checks as its backend.
+#### High Level Scenarios
+- [ ] p1 - answer license checks as a License Resolver backend
+- [ ] p1 - issue Grants and Packs and manage their lifecycle
+- [ ] p1 - bind named subjects to seats and delegate to sub-tenants
+- [ ] p2 - verify signed license artifacts in untrusted (on-premise) installations
+#### More details
+- [PRD](../gears/system/license-enforcement/docs/PRD.md)
+- [Design](../gears/system/license-enforcement/docs/DESIGN.md)
+- [API](../gears/system/license-enforcement/license-enforcement/README.md)
+- [SDK](../gears/system/license-enforcement/license-enforcement-sdk/README.md)
+
+### License Manager
+#### Responsibility
+Turns what was sold or issued into licenses and quotas. It receives Entitlement sets from BSS or from administrators, writes Packs and Grants to License Enforcer and Quotas to Quota Enforcer, keeps the two in step, and lets administrators hand seats and capacity on to users and child tenants. It holds no enforcement state: License Enforcer and Quota Enforcer stay the systems of record. It depends on License Enforcer, Quota Enforcer, Types Registry, the tenant registry, the PDP and Audit through their contracts. BSS depends on License Manager, never the reverse.
+#### High Level Scenarios
+- [ ] p1 - provision what BSS sold as Packs and Quotas
+- [ ] p1 - issue, change, suspend, reinstate and revoke by administrators
+- [ ] p2 - named seats, vendor attributes, lifecycle events and a cross-tenant list
+- [ ] p3 - per-user shares of capacity
+- [ ] p4 - delegation of seats and capacity to direct child tenants
+- [ ] p5 - scheduled replacement
+#### More details
+- [PRD](../gears/system/license-manager/docs/PRD.md)
 - TODO: Design link
 - TODO: API link
 - TODO: SDK link
@@ -640,7 +670,7 @@ Fetch remote files and stage them for parsing, storage, and workflow execution u
 
 ## Core Platform Integration Gears
 
-**Core Platform Integration Gears** provide a thin abstraction layer between Gears and external or enterprise-grade platform services such as identity providers, license managers, credential stores, and outbound traffic governance systems. These gears expose minimal, stable interfaces that Gears can depend on without being coupled to a specific vendor, protocol, or deployment environment.
+**Core Platform Integration Gears** provide a thin abstraction layer between Gears and external or enterprise-grade platform services such as identity providers, licensing systems, credential stores, and outbound traffic governance systems. These gears expose minimal, stable interfaces that Gears can depend on without being coupled to a specific vendor, protocol, or deployment environment.
 
 The primary role of these adapter gears is decoupling: they allow Gears to operate either as a standalone platform (using local implementations) or as a component embedded into a larger enterprise ecosystem. Adapter gears do not own authoritative state or business rules; instead, they translate Gears’s internal contracts into calls to external core platform services, handling protocol adaptation, caching, and integration-specific concerns.
 
@@ -672,7 +702,7 @@ Introduces an abstraction layer behind real token validation and claims extracti
 
 ### License Resolver
 #### Responsibility
-Introduces an abstraction layer over the upstream License Manager service. The goal is to provide a single entry point for one yes/no question — is this Subject licensed for this Resource — without coupling feature code to a specific subscription & billing system. Check-only and read-only by design: exactly one `is_licensed` method, no license retrieval, no listing, and no grant store of its own.
+Introduces an abstraction layer over the licensing backend: License Enforcer in a standalone platform, or an external licensing system through a backend plugin. The goal is to provide a single entry point for one yes/no question — is this Subject licensed for this Resource — without coupling feature code to a specific subscription & billing system. Check-only and read-only by design: exactly one `is_licensed` method, no license retrieval, no listing, and no grant store of its own.
 #### High Level Scenarios
 - [x] p1 - license check for a subject/resource pair
 - [ ] p2 - helpers for registering the well-known `SecurityContext` subject contracts (user, tenant)
@@ -1047,14 +1077,11 @@ Core platform service managing authorization policies for resources and actions.
 - TODO: API link
 - TODO: SDK link
 
-### License Manager
+### External Licensing System
 #### Responsibility
-Core platform service responsible for local license state, quota enforcement, feature gating hooks, and integration with License Resolver.
+An external licensing or entitlement service that an organization already runs as its system of record. License Resolver reaches it through a backend plugin. It is a different component from the License Manager gear of this repository, which is listed under Core Functionality together with License Enforcer and Quota Enforcer.
 #### High Level Scenarios
-- [ ] p1 - features and quota provisioning on tenants/users/resources
-- [ ] p3 - per-resource feature check and assignment
-- [ ] p2 - integrate with Usage Tracker for quota enforcement
-- [ ] p3 - manage plan tiers and feature bundles
+- [ ] p3 - answer license checks for License Resolver through a backend plugin
 - [ ] p4 - support offline/air-gapped license operation
 #### More details
 - TODO: PRD link
@@ -1319,7 +1346,7 @@ sequenceDiagram
 
   box "External Core Platform"
     participant IdP as IdP / JWKS endpoint
-    participant LICM as License Manager
+    participant LICM as Licensing backend
   end
 
   box "Gears"
