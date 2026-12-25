@@ -1,6 +1,6 @@
 ---
 description: "Records why the Audit gear searches common fields with OData and leaves payload search to storage plugins."
-status: proposed
+status: accepted
 date: 2026-12-22
 ---
 
@@ -51,7 +51,7 @@ Chosen option: "OData for common fields, plugin capabilities for all other searc
 
 * Every plugin must support the same list of common fields and operators.
 * A time range is optional. Every plugin must search all stored events, and return a cursor when one request takes too long.
-* A plugin publishes each extra search as a capability with a registered schema. The Audit gear checks the query against this schema.
+* A plugin publishes each extra search as a capability with a registered schema. The Audit gear checks the query against this schema. This part is `p2` and not implemented: today a plugin only returns the list of its capabilities, and the list is empty.
 * A client that uses a capability depends on plugins that offer it. A client that uses only common fields works with every plugin.
 * Gears and enrichers use tags for important values. This makes payload search less necessary.
 * `toolkit-odata` must learn to search inside a list, because tags are a list.
@@ -59,8 +59,8 @@ Chosen option: "OData for common fields, plugin capabilities for all other searc
 ### Confirmation
 
 * The shared plugin tests cover every common field and operator, with and without a time range.
-* A test calls a capability that the plugin does not have and checks the error.
-* A test checks that a capability never returns events of another tenant.
+* With `p2`: A test calls a capability that the plugin does not have and checks the error.
+* With `p2`: A test checks that a capability never returns events of another tenant.
 
 ## Pros and Cons of the Options
 

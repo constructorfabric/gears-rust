@@ -92,7 +92,7 @@ The `p1` items of this document are implemented. DECOMPOSITION.md shows what is 
 | `cpt-cf-audit-fr-search-common` | OData filter over a fixed list of fields (section 3.3) |
 | `cpt-cf-audit-fr-search-full-period` | The time range is optional. The plugin searches month by month and continues on the next page if a search takes too long (section 3.3) |
 | `cpt-cf-audit-fr-get-event` | REST endpoint that reads one event by ID |
-| `cpt-cf-audit-fr-search-capabilities` | The plugin lists its capabilities. Query Service checks each query against the capability schema |
+| `cpt-cf-audit-fr-search-capabilities` | `p2`: The plugin lists its capabilities. Query Service checks each query against the capability schema |
 | `cpt-cf-audit-fr-names` | Query Service asks Tenant Resolver for the names of tenants. Names of people come from the client or from an enricher (section 3.3) |
 | `cpt-cf-audit-fr-access-control` | Query Service gets an access filter from AuthZ Resolver, and checks the results again |
 | `cpt-cf-audit-fr-barriers` | Query Service asks AuthZ Resolver with `barrier_mode: respect`. Only an explicit request uses `ignore`. It needs the separate permission `read_ignore_barrier` and the setting `allow_ignore_barriers` (section 3.3) |
@@ -205,7 +205,7 @@ A Rust gear depends only on `audit-service-sdk`. It does not use Event Broker or
 
 - [x] `p1` - **ID**: `cpt-cf-audit-constraint-event-size`
 
-Event Broker accepts events up to 60 KiB. This is the limit for an original event. An enrichment event has a smaller limit of 32 KiB, because it contains only added data. The largest allowed list of tags needs about 17 KiB, and the rest is for attributes. The SDK and Event Broker check the first limit. The SDK checks the second one, and Storage Writer checks it again.
+Event Broker accepts events up to 60 KiB. This is the limit for an original event. An enrichment event has a smaller limit of 32 KiB, because it contains only added data. The largest allowed list of tags needs about 17 KiB, and the rest is for attributes. The SDK and Event Broker check the first limit. The reader of the SDK for enrichments checks the second one. Both SQL storage plugins read an enrichment with it, so an enrichment above the limit is rejected when it is saved.
 
 An event above the limit is rejected before the transaction is committed, so the business change is not saved either. The SDK does not cut an event and does not split it. A gear must not send only the difference between two values to stay below the limit. Larger payloads are in the future scope of the PRD.
 
@@ -251,14 +251,16 @@ In Event Broker, an event type belongs to exactly one topic. Original events and
 | Audit record | The original event with all its enrichments | `gts.cf.core.audit.record.v1~` |
 | Audit access event | Event type of the Audit gear for searches and reads | Base audit event ID + `cf.core.audit.access.v1~` |
 | Audit query | The object of an access event: one search, or one reading of new events | `gts.cf.core.audit.query.v1~` |
+| Audit settings event | Event type of the Audit gear for changed settings (section 3.8). The payload is a list of changes, each with the name, the old value, and the new value | Base audit event ID + `cf.core.audit.settings_changed.v1~` |
+| Audit settings | The object of a settings event | `gts.cf.core.audit.settings.v1~` |
 | Storage plugin | Plugin type for storage | `gts.cf.toolkit.plugins.plugin.v1~cf.core.audit.storage_plugin.v1~` |
-| Search capability | Base type for extra search. The schema of a derived type describes the query | `gts.cf.core.audit.search_capability.v1~` |
+| Search capability (`p2`) | Base type for extra search. The schema of a derived type describes the query | `gts.cf.core.audit.search_capability.v1~` |
 
 **Relationships**:
 
 - Base audit event → Gear audit event: one base type has many gear types
 - Gear audit event → Enricher type: one event has zero or one enrichment from each enricher
-- Storage plugin → Search capability: one plugin has zero or more capabilities
+- Storage plugin → Search capability (`p2`): one plugin has zero or more capabilities
 
 #### Original Event
 
@@ -324,8 +326,8 @@ The fields outside `data` belong to every Event Broker event. We call them the e
 | Nearest self-managed tenant | `subject_self_managed_id`, `actor.self_managed_id`, `on_behalf_of.self_managed_id` | Audit | Audit SDK, from Tenant Resolver |
 | Actor kind, ID, tenant | `actor.kind`, `actor.id`, `actor.tenant_id` | Audit | Audit SDK, from `SecurityContext`. For a program that works on behalf of a person, from the verified token after a later task is done (section 4.1) |
 | Client ID, login method, on behalf of | `actor.client_id`, `actor.auth_method`, `on_behalf_of.kind`, `on_behalf_of.id`, `on_behalf_of.tenant_id` | Audit | Audit SDK, from the verified token. `null` until a later task is done (section 4.1) |
-| Origin kind, client IP address, user agent | `origin.kind`, `origin.ip`, `origin.user_agent` | Audit | Audit SDK, from `RequestOrigin` (section 4.1) |
-| Request ID | `origin.request_id` | Audit | Audit SDK, from the current request in ToolKit |
+| Origin kind, client IP address, user agent | `origin.kind`, `origin.ip`, `origin.user_agent` | Audit | Audit SDK, from `RequestOrigin` (section 4.1). Until then, the gear gives them. `origin.kind` is `http`, `grpc`, `job`, or `internal`. The SDK cuts the user agent after 512 characters, which is also the limit in the schema |
+| Request ID | `origin.request_id` | Audit | Gear, from the current request, for example with `extract_request_id` of ToolKit. The SDK cuts it after 256 characters |
 | Action, outcome, denied by, reason code | `action`, `outcome`, `denied_by`, `reason_code` | Audit | Gear |
 | Correlation ID | `correlation_id` | Audit | Gear. `null` if the action is not part of a bigger change |
 | Tags | `tags` | Audit | Gear. The SDK sends an empty list if the gear sets none |
@@ -407,7 +409,7 @@ Some fields look similar but have different meanings:
 
 Rules:
 
-- If the SDK does not know the subject type in `SecurityContext`, `actor.kind` is `unknown`.
+- If the SDK does not know the subject type in `SecurityContext`, `actor.kind` is `unknown`. It knows `user` and `service`, also as the GTS IDs `gts.cf.core.security.subject_user.v1~` and `gts.cf.core.security.subject_service.v1~`. A subject type that ends with `.system`, for example `am.system`, is a background job of a platform gear and counts as `service`.
 - A background job without a caller uses the service identity of its gear, and `actor.kind` is `system`.
 - `actor`, `origin`, and `on_behalf_of` are objects with several fields. Only `on_behalf_of` can be `null` as a whole.
 - `on_behalf_of` is the user whose rights are used, if this user is not the actor. Its fields have the same meaning as in `actor`. `kind` is always `user` today. The tenant is needed because the user and the actor can be from different tenants, for example when a support engineer works for a customer. The actor is always the one who really did the action.
@@ -468,7 +470,8 @@ Rules:
 - The Audit SDK asks Tenant Resolver for the path in `prepare` (section 3.3). The gear calls it before it opens its database transaction, so the transaction does not wait for another gear.
 - The SDK calls `get_ancestors` with `BarrierMode::Ignore` and the service identity of the gear. The default mode stops at a self-managed tenant, and the path would then not start at the root tenant. This gives nobody more access: a reader sees the path only from the own tenant down (section 3.3).
 - A gear can give the path itself, together with `subject_self_managed_id`. A gear that creates a tenant needs this, because the new tenant is in the tree only after the transaction. If the new tenant is self-managed, `subject_self_managed_id` is its own ID. If not, it is the value of its parent. The SDK then does not ask Tenant Resolver for the affected tenant.
-- If Tenant Resolver does not answer, or the gear never had its service identity since the start, the event is recorded with the path `null`. A missing path is better than a missing event. Nothing fills it in later, because the tree can already be different.
+- The SDK waits at most 2 seconds for Tenant Resolver. It keeps an answer for 5 seconds, for up to 1024 tenants, so a path can be 5 seconds old.
+- If Tenant Resolver does not answer, the answer does not reach the root tenant, or the gear never had its service identity since the start, the event is recorded with the path `null`. A missing path is better than a missing event. Nothing fills it in later, because the tree can already be different.
 - A sender without the SDK asks Tenant Resolver itself, or sends `null`.
 - The Audit gear ignores a path that does not end with the affected tenant, together with `subject_self_managed_id`. The path decides who is an outsider, so a wrong one could show a hidden actor. The event then counts as an event without a path (section 4.2).
 - The path contains only IDs. The name of a tenant can change and is not stored.
@@ -477,7 +480,7 @@ Rules:
 
 **The nearest self-managed tenant.** The three fields `self_managed_id` contain the first self-managed tenant on the way up, starting with the tenant itself. They are `null` if there is none or if the tree is not available. Only the setting `inside_scope` uses them (section 3.3). They are stored from the first version, because old events cannot be changed later.
 
-- The answer of `get_ancestors` already contains this information for the affected tenant. If the tenant of the actor is not on this path, the SDK asks once more.
+- The answer of `get_ancestors` already contains this information for the affected tenant. If the tenant of the actor is not on this path, or the gear gave the path itself, the SDK asks once more for the tenant of the actor.
 - The REST API never returns these fields, because they would show the tree above the reader. They cannot be used in `$filter`.
 
 #### Audit Event ID
@@ -664,7 +667,7 @@ It moves original events and enrichments to the audit storage.
 - Saves each event with the storage plugin. After that, it saves the reading position with the position store of the Event Broker SDK.
 - `p2`: Reads and saves events in batches of up to 100 events, or after 1 second (`cpt-cf-audit-constraint-broker-limits`).
 - If the plugin rejects an event or enrichment, skips it, writes an error log, and continues with the next one.
-- Runs the daily retention job.
+- The daily retention job runs beside it in the same instance of the gear. It starts after the settings are recorded (section 3.8).
 
 ##### Responsibility boundaries: Storage Writer
 
@@ -689,8 +692,9 @@ It gives safe access to stored events.
 - Provides the REST API.
 - Checks permissions, filter fields, and page size.
 - Hides actors from outside, and with `p2` also personal data.
-- Records an audit event for every request.
-- Checks capability queries against the capability schema.
+- Refuses a caller who sends more requests in a minute than `requests_per_minute` (section 3.3).
+- Records an audit event for every request within this limit.
+- `p2`: Checks capability queries against the capability schema.
 - Checks every event returned by a plugin against the access filter again. If one event is outside the filter, the whole request fails and an alert is raised.
 
 ##### Responsibility boundaries: Query Service
@@ -714,6 +718,7 @@ It is the default audit storage.
 
 - Implements the storage plugin interface for PostgreSQL.
 - Owns its database connection, tables, partitions, indexes, and migrations.
+- Shares the code for rows, filters, and search with the SQLite plugin, in the crate `audit-storage-sql`. Only partitions and the time limit of a statement are its own.
 
 ##### Responsibility boundaries: PostgreSQL Plugin
 
@@ -758,7 +763,7 @@ A Rust gear always uses the Audit SDK. A program that cannot use the SDK sends a
 | `record` | The event is saved in the outbox | The event is sent at once |
 | Event Broker is down | The gear does not notice. The event waits in the outbox, and the SDK repeats | `record` returns an error, and the gear must handle it |
 | The delivery client answers `Rejected`: the event can never be accepted | The event goes to the dead-letter table and stays there until the operator decides. An alert is raised | `record` returns an error |
-| The delivery client answers `Denied`: a permission is missing | The event goes to the dead-letter table, so it does not stop the next events. An alert is raised. The SDK sends it again every 10 minutes until it is accepted. One run takes at most 5 minutes, and the next run continues behind the last event of the run before | `record` returns an error |
+| The delivery client answers `Denied`: a permission is missing, or the system does not know the event type yet | The event goes to the dead-letter table, so it does not stop the next events. An alert is raised. The SDK sends it again every 10 minutes until it is accepted. One run takes at most 5 minutes, and the next run continues behind the last event of the run before | `record` returns an error |
 
 - With a database, `prepare` also works when the service identity of the gear is not available, for example during an outage of the identity provider. The SDK then uses the last known identity to find out if the gear itself is the actor. If there was none since the start, `actor.kind` of such an action is the kind of its subject type, for example `service`, and not `system`. The delivery needs the current identity and waits in the outbox. Without a database, `prepare` returns an error.
 - With a database, every event goes through the outbox. `record` saves it separately from any business transaction. So a gear can record a denied or failed action, and the event stays also when the business transaction is rolled back.
@@ -884,7 +889,7 @@ The outbox is not a part of the delivery client for two reasons:
 - It can get the same event again after a crash or a timeout. The audit event ID stays the same, and the client or the system behind it must remove duplicates.
 - It does not change the event. If its audit system needs another format, it converts a copy.
 - `Rejected` is only for an event that can never be accepted. The SDK moves it to the dead-letter table. A temporary problem is an error, and the SDK tries again.
-- `Denied` is only for a missing permission. The event itself is correct, so the SDK sends it again later. The default client uses it for the answer 403 of Event Broker.
+- `Denied` is for a correct event that the system cannot accept now: a permission is missing, or the system does not know the event type yet. The SDK sends it again later. The default client uses it when Event Broker refuses the identity or the permission of the sender, and for an unknown event type or topic later than 5 minutes after the start (section 4.2).
 - It is used only for original events. Enrichers work with the topics of Event Broker directly.
 
 A shared test suite checks these rules. Every delivery client must pass it.
@@ -940,7 +945,7 @@ The rejected options are in [ADR 0005](./ADR/0005-cpt-cf-audit-adr-pluggable-del
 | `POST` | `/audit/v1/events/search` | Search with a plugin capability (`p2`) | unstable |
 | `POST` | `/audit/v1/deletions` | Delete the events of one tenant, single events, or the events about one person (`p2`) | unstable |
 
-Both event lists use platform cursor pages. The default page has 50 items, and the maximum is 200.
+Both event lists use platform cursor pages. The default page has 50 items, and the maximum is 200. A larger `limit` counts as 200.
 
 **Permissions**:
 
@@ -950,7 +955,7 @@ Both event lists use platform cursor pages. The default page has 50 items, and t
 | See personal data: people in the common fields, and marked payload fields (`p2`) | Auditor | `read_personal_data` on `gts.cf.core.audit.record.v1~`, together with `read` | Affected tenants that AuthZ Resolver allows |
 | Read events behind the barrier of a self-managed tenant | Auditor | `read_ignore_barrier` on `gts.cf.core.audit.record.v1~`, together with `read`. The operator must also set `allow_ignore_barriers` | Affected tenants that AuthZ Resolver allows for both permissions |
 | Read events of a deleted tenant | Administrator of the root tenant | `read_deleted_tenant` on `gts.cf.core.audit.record.v1~`, together with `read`. The operator must also set `allow_deleted_tenants` | One tenant that no longer exists |
-| List capabilities | Auditor | `read` on `gts.cf.core.audit.record.v1~` | No tenant data in the answer |
+| List capabilities (`p2`) | Auditor | `read` on `gts.cf.core.audit.record.v1~` | No tenant data in the answer |
 | Delete selected events (`p2`) | Platform operator | `delete` on `gts.cf.core.audit.record.v1~` | Tenants that AuthZ Resolver allows |
 | Publish original events | Service identity of the gear | `produce` and `produce_ignore_barrier` on its event types | Tenants that the gear can write to, also behind barriers |
 | Read the raw topic, publish enrichments | Service identity of the enricher | `consume` on the raw topic, `produce` on its own enricher type. For tenants behind barriers also `consume_ignore_barrier` and `produce_ignore_barrier` | Tenants that the operator allows |
@@ -960,7 +965,7 @@ A gear without `produce_ignore_barrier` gets the answer 403 for every event abou
 
 In `p1`, `read` shows everything, also personal data. The operator must give it only to people who may see this data. With `p2`, a tenant administrator normally gets both `read` and `read_personal_data`. With `read` alone, the reader then sees what happened, but not who did it, and cannot search by a user.
 
-The access filter can use the affected tenant (`owner_tenant_id`), the actor ID (`actor_id`), and the event type (`event_type`). A filter with any other field is not supported, so the request is denied.
+The access filter can use the affected tenant (`owner_tenant_id`), the actor ID (`actor_id`), and the event type (`event_type`). A filter with any other field is not supported, so the request is denied. The same applies to an answer without any condition, and to a condition with another operator than `eq` or `in`.
 
 #### Access and Visibility
 
@@ -983,7 +988,7 @@ Account Management removes a deleted tenant from the tree, by default after 90 d
 1. The operator has set `allow_deleted_tenants` to `true`, the home tenant of the caller is the root tenant, and AuthZ Resolver allows `read_deleted_tenant`. The request to AuthZ Resolver contains the ID of the removed tenant as `owner_tenant_id`, so a policy can depend on it. If not, the answer is `permission_denied`.
 2. Query Service asks Tenant Resolver for the tenant. If the tenant still exists, the answer is `invalid_argument`, because the normal rules apply to it. If Tenant Resolver is not available, the answer is `service_unavailable`.
 3. The access filter then contains exactly this one tenant.
-4. With `barrier_mode=ignore`, the conditions for self-managed tenants must be met too.
+4. With `barrier_mode=ignore`, the conditions for self-managed tenants must be met too. No copy of the access event is recorded then, because a deleted tenant is not behind a barrier, and nobody there can read a copy.
 
 - Before the removal, a soft-deleted tenant is still in the tree, and the normal rules apply.
 - The barrier of a self-managed tenant is gone together with the tenant. The operator must give this permission with care.
@@ -996,7 +1001,7 @@ After a move or a new barrier, the former parent cannot read any event of the te
 
 **Events about access to audit data**
 
-Query Service records an event of the type `cf.core.audit.access.v1` for every request, also for a refused one. Every page of a search is a request. The event is saved before the answer is sent.
+Query Service records an event of the type `cf.core.audit.access.v1` for every request, also for a refused one. The only exception is a request above the request limit (see below). Every page of a search is a request. The event is saved before the answer is sent.
 
 | Field | Value |
 |-------|-------|
@@ -1005,9 +1010,11 @@ Query Service records an event of the type `cf.core.audit.access.v1` for every r
 | `action` | `audit.get`, `audit.search`, or `audit.read_new` |
 | `outcome` | `success`, `denied`, or `failure`. An event that is not found is a `failure` with the reason code `not_found` |
 | `denied_by` | `actor` if the outcome is `denied`, else `null` |
-| `payload` | Filter, capability and its query, sort order, number of returned events, `barrier_mode`, and `deleted_tenant`. The filter and the query can contain user IDs, so with `p2` the event type marks both as personal data |
+| `payload` | Filter, capability and its query, sort order, number of returned events, `barrier_mode`, and `deleted_tenant`. The filter and the query can contain user IDs, so with `p2` the event type marks both as personal data. A request that is denied or has a wrong argument is recorded without the filter: the caller chooses this text, and it would make the event of a request that returns nothing large. A filter above 16 KiB or with a control character, and an `$orderby` above 100 bytes, are never recorded |
 
 **Copy for a tenant behind a barrier.** With `barrier_mode=ignore`, Query Service also gets the access filter for `respect` and compares every returned event with it. An event that only `ignore` allows is behind a barrier. For each such tenant in the answer, Query Service records one more event with this tenant as `subject_tenant`. It contains the number of returned events, but not the filter. The reader is an actor from outside for this tenant, so `outside_actor_visibility` applies. The event of the reader and all copies are saved in one transaction.
+
+**Request limit.** Every recorded request creates an audit event, so one caller could fill the storage with requests alone. Each instance of the gear therefore counts the requests of each caller in periods of one minute. The setting `requests_per_minute` is the limit (section 3.8). It applies to search and to the read of one event, before any permission check. A request above the limit gets `resource_exhausted` (429) with the quota `requests_per_minute` and the number of seconds to wait. It is not recorded as an audit event, because the events are what the limit protects. The gear raises the alert `too_many_requests` and writes a warning with the tenant of the caller for the first such request of a caller in a minute, and the search metric counts all of them. The limit is for each instance, so with several instances a caller can send more.
 
 **Reading of new events (`p2`).** A client can ask for new events every few seconds. If every request created an event, the next request would always find it, and the reading would never end. One reading is therefore a **session**:
 
@@ -1043,6 +1050,7 @@ First, Query Service decides if the actor is **inside** or **outside** for this 
 - Actors of the kinds `service` and `system` are always inside.
 - Settings Service has a similar rule, but it uses the tree of today. After a tenant has moved, the two can give different answers.
 - `inside_scope` is `path` by default, and the rule for `self_managed` is then not used. With `self_managed`, the stored `self_managed_id` of the actor and of the affected tenant are compared with the one of the reader today. If one of them is `null` or not known, the rule does not match. The rule only decides who is named, not which events a reader can open.
+- Query Service asks Tenant Resolver if the home tenant of the reader is the root tenant, and for the self-managed tenant of the reader. Each instance keeps the answer for 30 seconds for each home tenant, so a change in the tree works for readers up to 30 seconds later. If Tenant Resolver does not answer, the reader counts as not from the root tenant and without a self-managed tenant. The reader then sees fewer actors, never more. Such an answer is not kept. A request with `deleted_tenant` always asks.
 
 Then the setting `outside_actor_visibility` decides what the reader sees of an outside actor:
 
@@ -1095,7 +1103,7 @@ The Audit gear does not look up the names of people. Account Management sends au
 
 **Search by common fields**
 
-Search uses the platform parameters `$filter`, `$orderby`, `limit`, and `cursor`.
+Search uses the platform parameters `$filter`, `$orderby`, `limit`, and `cursor`. `$top` and `$skiptoken` are accepted as other names for `limit` and `cursor`. A request with an unknown parameter, or with the same parameter twice, is refused.
 
 | Field in `$filter` | Operators |
 |--------------------|-----------|
@@ -1105,9 +1113,9 @@ Search uses the platform parameters `$filter`, `$orderby`, `limit`, and `cursor`
 | `on_behalf_of/kind`, `on_behalf_of/id`, `on_behalf_of/tenant_id` | `eq`, `in` |
 | `correlation_id` | `eq`, `in` |
 | `origin/kind`, `origin/ip`, `origin/request_id` | `eq`, `in` |
-| `origin/user_agent` | `eq`, `contains` |
+| `origin/user_agent` | `eq`, `in`, `contains` |
 | `action` | `eq`, `in`, `startswith` |
-| `subject_label` | `eq`, `contains`. Both ignore upper and lower case |
+| `subject_label` | `eq`, `in`, `contains`. `eq` and `contains` ignore upper and lower case |
 | `outcome`, `denied_by`, `reason_code` | `eq`, `in` |
 | `tags` | `any` with `eq`. Finds tags of the original event and of enrichments |
 | `enrichers` | `any` with `eq`. Finds events with a `done` enrichment of this enricher type |
@@ -1139,13 +1147,15 @@ Rules:
 - The time range is optional, and there is no maximum. Without it, the search covers all stored events. A time range makes a search faster if it is at the top level of the filter and joined with `and`.
 - The plugin searches in the order of `$orderby`, one time period after another, and stops when the page is full.
 - A search request has a time limit. The plugin checks it after each time period. If the database needs too long for one period, the plugin reads this period in smaller parts. If the limit is reached, the answer contains the events that were found so far, even none, and `next_cursor`. The client continues with this cursor. The search is complete only when `next_cursor` is `null`. The order by `stored_at` is different (see Read new events).
-- `$orderby` accepts only `occurred_at asc` and `occurred_at desc`, and with `p2` also `stored_at asc` (see Read new events). The default is `desc`. Events with the same time are sorted by ID.
+- `$orderby` accepts only `occurred_at asc` and `occurred_at desc`, and with `p2` also `stored_at asc` (see Read new events). Upper and lower case do not matter, and `occurred_at` alone means `asc`. Without `$orderby`, the order is `desc`. Events with the same time are sorted by ID.
 - Tags from enrichers appear later than the event. A repeated search can therefore return more events. The API description must say this.
 - `toolkit-odata` parses `any` with every condition inside. The Audit gear accepts it only with one `eq`, for `tags`, `enrichers`, and `failed_enrichers`.
+- `$filter` has at most 16 KiB, 2000 nodes, and 200 levels, and no control characters.
+- A cursor works only with the same filter, order, `barrier_mode`, and `deleted_tenant` as the request that returned it.
 
 **Result format**
 
-Each result has the audit event ID, the time when the event was stored, the relation of the actor to the affected tenant, who is from outside for this reader, the names of hidden fields, the current names of tenants, the original event, and a list of enrichments. The event is the same as the stored one, except for hidden fields. Each enrichment shows the enricher type, its creation time, its status, its reason code, its tags, and its attributes.
+Each result has the audit event ID, the time when the event was stored, the relation of the actor to the affected tenant, who is from outside for this reader, the names of hidden fields, the current names of tenants, the original event, and a list of enrichments. The event is the same as the stored one, except for hidden fields and for the `self_managed_id` fields, which are never returned (section 3.1). Each enrichment shows the enricher type, its creation time, its status, its reason code, its tags, and its attributes.
 
 ```json
 {
@@ -1242,12 +1252,14 @@ All errors use the platform `Problem` format.
 
 | Situation | Error category | HTTP status |
 |-----------|----------------|-------------|
-| Wrong filter, query does not match the schema, or `deleted_tenant` names a tenant that still exists | `invalid_argument` | 400 |
+| Wrong filter, order, `limit`, or cursor, an unknown or repeated parameter, an event ID that is not a UUID, a query that does not match the schema, or `deleted_tenant` names a tenant that still exists | `invalid_argument` | 400 |
 | A deletion names a person, but `person_deletion` is `disabled` | `failed_precondition` | 400 |
 | The caller has no permission for the operation, for `barrier_mode=ignore`, or for `deleted_tenant` | `permission_denied` | 403 |
 | The event does not exist or is not visible to the caller | `not_found` | 404 |
-| The active plugin does not have this capability | `unimplemented` | 501 |
-| The storage, the permission check, or Tenant Resolver (only for `deleted_tenant`) is not available | `service_unavailable` | 503 |
+| The caller sent more requests in a minute than `requests_per_minute` | `resource_exhausted` | 429 |
+| A stored event cannot be read, the storage returned an event outside the access filter, or the access event is wrong. All three need an operator or a fix | `internal` | 500 |
+| The active plugin does not have this capability (`p2`) | `unimplemented` | 501 |
+| The storage, the permission check, or Tenant Resolver (only for `deleted_tenant`) is not available, the storage does not answer in time, the access event cannot be saved, or the settings are not recorded yet | `service_unavailable` | 503 |
 
 #### Storage Plugin Interface
 
@@ -1263,7 +1275,7 @@ All errors use the platform `Problem` format.
 | Get one event | Receives the audit event ID and the access filter. Returns the complete event. The Query Service hides fields |
 | Search | Receives the parsed filter, sort order, page, access filter, time limit, home tenant and self-managed tenant of the reader, and all settings that hide fields. With `p2`, also the access filter for personal data and the marked fields of each event type. The filter can have no time range. A field that is hidden from the reader counts as `null` in the filter (section 3.3). Returns complete events. With `p2`, it also supports the order by `stored_at` and its guarantee (section 3.3) |
 | List capabilities | Returns the GTS IDs of the capabilities |
-| Search with a capability | Receives the same data as Search, plus the capability and its query. A field that is marked as personal data counts as `null` in the query if the event does not match the access filter for personal data |
+| Search with a capability (`p2`) | Receives the same data as Search, plus the capability and its query. A field that is marked as personal data counts as `null` in the query if the event does not match the access filter for personal data |
 | Delete selected events (`p2`) | Receives a tenant ID, or a list of audit event IDs or a user ID with a latest event time, both with the access filter. Deletes these events and their enrichments and tags. Can delete less than asked and continue in the next call. Returns the number of deleted events |
 | Delete old events | Receives a date, and with `p2` also a list of tenants with their own dates. Deletes only events older than this date, and enrichments whose original event is older than this date. Can delete less than asked and finish on a later day |
 
@@ -1289,7 +1301,7 @@ A serverless function, a workflow, or a program in another language does not hav
 
 | Dependency Gear | Interface Used | Purpose |
 |-------------------|----------------|----------|
-| `event-broker` | `event-broker-sdk` | Raw and enrichment topics. Used by the Audit gear and the default delivery client, not by producing gears |
+| `event-broker` | `event-broker-sdk` | Raw and enrichment topics. Used by the Audit gear and the default delivery client, not by producing gears. `audit-service-sdk` takes only the base event type from it |
 | `types-registry` | `types-registry-sdk` | Plugin discovery. With `p2` also the event types with their marks of personal data, and the capability schemas |
 | `authz-resolver` | `authz-resolver-sdk` | Permissions and access filters |
 | `tenant-resolver` | `tenant-resolver-sdk` | Path of the affected tenant, used by `audit-service-sdk` in the producing gear. Query Service checks with it that a tenant was deleted, and gets names of tenants and the self-managed tenant of the reader |
@@ -1422,7 +1434,7 @@ Used to find changed settings at startup (section 3.8).
 
 | Column | Type | Description |
 |--------|------|-------------|
-| `name` | text | Name of the setting |
+| `name` | text, up to 64 characters | Name of the setting |
 | `version` | integer | Number of the change of this setting, from 1 |
 | `value` | text | The value after the change |
 | `recorded_at` | timestamp | Time when the change was recorded |
@@ -1458,7 +1470,7 @@ Used for reading new events (`p2`).
 
 **ID**: `cpt-cf-audit-dbtable-postgres-events`
 
-This table belongs to the storage plugin. The PostgreSQL and the SQLite plugin have the same tables. It contains original events and is never updated.
+This table belongs to the storage plugin. The PostgreSQL and the SQLite plugin have the same three tables. Partitions, the table `audit_storage__partitions`, and the time limit of a statement exist only in the PostgreSQL plugin. The SQLite plugin keeps all events in one period and deletes old events one by one. It contains original events and is never updated.
 
 **Schema**:
 
@@ -1488,12 +1500,12 @@ This table belongs to the storage plugin. The PostgreSQL and the SQLite plugin h
 
 **Additional info**:
 
-- All three tables of the plugin have one partition for each month of `occurred_at`. With the default retention of 7 years, each table has about 85 partitions. The plugin creates partitions in advance. A default partition takes events with an unexpected date.
+- In PostgreSQL, all three tables of the plugin have one partition for each month of `occurred_at`. With the default retention of 7 years, each table has about 85 partitions. The plugin creates partitions in advance, for 2 months ahead and 120 months back. A default partition takes events with another date. When the plugin later creates the partition of such a month, it moves these events there.
 - The plugin is designed for 1 billion events. With 2 KiB for each event, this is about 2 TB, without enrichments and indexes, and about 12 million events for each month.
 - Indexes start with `tenant_id` and end with `occurred_at`. They cover `actor_id`, `on_behalf_of_id`, `correlation_id`, `subject`, and `action`. There are two more indexes: on `id`, and on (`occurred_at`, `id`).
 - `p2`: Two more indexes, on (`actor_id`, `occurred_at`, `id`) and on (`on_behalf_of_id`, `occurred_at`, `id`), support the search by one actor across many tenants. The plugin reads the events of the actor in time order and keeps those that the access filter allows. The indexes that start with `tenant_id` do not help here, because the plugin would have to read and merge every tenant. The planner of PostgreSQL chooses the index, so the load test must cover both cases: few tenants and many tenants.
 - `p2`: An index on (`tenant_id`, `stored_at`, `id`) supports reading new events. The partitions follow `occurred_at`, so this read must look into every partition.
-- A search without a time range reads the partitions one by one in the sort order, and stops when the page is full. In each partition it uses an index, if the filter has a condition on an indexed field. Other filters are slower, and the time limit of the search protects the database. PostgreSQL stops a statement that takes more than half of the time that is left. The plugin then continues with one day at a time, and after that with one hour. The answer is an error only if not even the first hour can be read.
+- A search without a time range reads the partitions one by one in the sort order, and stops when the page is full. In each partition it uses an index, if the filter has a condition on an indexed field. Other filters are slower, and the time limit of the search protects the database. PostgreSQL stops a statement that takes more than half of the time that is left, counted with 5 more seconds than the limit. With the default limit, the first statement has 7.5 seconds. The plugin then continues with one day at a time, and after that with one hour. The answer is an error only if not even the first hour can be read.
 - `contains` on `subject_label` has no index. The plugin reads the events of the tenant by time, and the time limit applies. The column is in lowercase, so the search ignores upper and lower case.
 - The plugin deletes a whole month when all its events are older than the retention date. In the default partition, it deletes single events.
 - The table `audit_storage__partitions` lists the months that have a partition. The plugin changes it in the same transaction as the partitions.
@@ -1576,6 +1588,7 @@ Main settings:
 | Vendor of the storage plugin | none, required |
 | Retention period | 7 years |
 | Time limit of one search request | 10 seconds |
+| `requests_per_minute`: requests of one caller to one instance in a minute, from 1 to 100000 (section 3.3) | 120 |
 | `outside_actor_visibility`: `full`, `organization`, or `hidden` (section 3.3) | `organization` |
 | `inside_scope`: `path` or `self_managed` (section 3.3) | `path` |
 | `outside_organization_name`: `true` or `false` (section 3.3) | `false` |
@@ -1585,11 +1598,11 @@ Main settings:
 | `person_deletion` (`p2`): `enabled` or `disabled` (section 3.3) | `disabled` |
 | Partitions for each topic (Event Broker setting) | 32 |
 
-The gear saves the last known values of the storage plugin and of all settings from the retention period to `person_deletion`, except for the time limit, in its own database. At startup, it compares them with the configuration. If a value is different, it records an audit event of the root tenant with the old and the new value, and only then uses the new value. The new value is saved in the same transaction as the event, so several instances record the change only once. The first start records the initial values. The actor is `system`, because the gear does not know who changed the configuration file.
+The gear saves the last known values of the storage vendor, of the storage plugin, and of all settings from the retention period to `person_deletion`, except for the time limit and the request limit, in its own database. These two cannot hide or remove an event. At startup, it compares them with the configuration. If a value is different, it records an audit event of the root tenant with the old and the new value, and only then uses the new value. The new value is saved in the same transaction as the event, so several instances record the change only once. The first start records the initial values. The actor is `system`, because the gear does not know who changed the configuration file.
 
 **The active storage plugin.** One vendor can have several plugins, and each has its own events. So the gear records the GTS ID of the plugin that it uses, not only the vendor. This is a separate audit event, and no search is possible before it is recorded. If the vendor has several plugins, the one with the lowest `priority` is used. If two plugins share the lowest `priority`, none is used, because two instances of the gear could choose different ones. The gear does not notice if the same plugin gets another database.
 
-**A shorter retention period.** The gear uses it only 7 days after it recorded the change, and raises an alert at once. Until then, the retention job uses the old period, and the gear raises the alert again at every start. So a crash directly after the change cannot hide it. If the operator sets the old value back in this time, nothing is deleted. A longer period works at once.
+**A shorter retention period.** The gear uses it only 7 days after it recorded the change, and raises an alert (`shorter_retention`) at once. Until then, the retention job uses the old period, and the gear raises the alert again at every start. So a crash directly after the change cannot hide it. If the operator sets the old value back in this time, nothing is deleted. A longer period works at once.
 
 **Retention for one tenant (`p2`).** This is a first sketch. The settings contain a list of tenants with their own period, and all rules above apply to each entry. The PostgreSQL plugin deletes a whole month only when it is too old for every tenant. Before that, it deletes the events of tenants with a shorter period one by one. If one tenant has a longer period, the events of the other tenants are deleted one by one too, and the month stays for this tenant. This is slower, so the feature is for few tenants. The period stays valid after the tenant is deleted.
 
@@ -1624,7 +1637,7 @@ Until these tasks are done, an HTTP handler can give the SDK the data that it kn
 | Problem | What happens | Signal for the operator |
 |---------|--------------|-------------------------|
 | Event Broker, or the audit system behind another delivery client, is down | Gears with a database: events wait in the outbox. Gears without a database and POST requests get an error | Age of the oldest outbox event |
-| The delivery client answers `Denied`, for example because the gear has no `produce_ignore_barrier` | The event waits in the dead-letter table of the producing gear, and the next events continue. The SDK sends it again every 10 minutes until it is accepted | Dead-letter count of that gear. An alert is raised when it is above zero |
+| The delivery client answers `Denied`, for example because the gear has no `produce_ignore_barrier` | The event waits in the dead-letter table of the producing gear, and the next events continue. The SDK sends it again every 10 minutes until it is accepted | Dead-letter count of that gear, and an error log of the SDK. The operator needs an alert rule for a count above zero |
 | The delivery client answers `Rejected` for an event from an outbox | The event stays in the dead-letter table. The operator fixes the reason and sends it again, or removes it. The SDK never removes it | The same alert |
 | A gear records an event above 60 KiB | `prepare` returns an error, and the business change is not saved | Number of events that are too large, for each gear |
 | No delivery client is linked, or more than one | The process does not start | Startup error |
@@ -1637,13 +1650,16 @@ Until these tasks are done, an HTTP handler can give the SDK the data that it kn
 | The storage reports an internal error, for example a missing table | The same. A retry alone does not help, so an operator must look at it | An alert (`storage_internal_error`) |
 | The vendor has more than one storage plugin | The plugin with the lowest `priority` is used. If two plugins share it, none is used: events wait in their topics, and searches fail | An alert (`several_storage_plugins`), and the log names the plugins |
 | A topic cannot be read, for example because Event Broker is down or the permission is missing | The gear starts the reading again without a limit. The delay grows up to 1 minute, with a random part | Number of failures, and the time since the reading worked. An alert (`consumer_down`) after 15 minutes |
-| The plugin rejects an event or enrichment, for example because the ID is already used by an event with different content | Storage Writer skips it and continues. The error log has the reason, the audit event ID, and the topic, partition, and sequence. The event itself stays in its topic for up to 30 days, so its content can be examined there. An outage never causes a rejection | Number of rejected events. An alert is raised for each one |
-| AuthZ Resolver is down | Search requests are denied | Number of failed requests |
+| The plugin rejects an event or enrichment, for example because the ID is already used by an event with different content | Storage Writer skips it and continues. The error log has the reason, the audit event ID, and the topic, partition, and sequence. The event itself stays in its topic for up to 30 days, so its content can be examined there. An outage never causes a rejection | Number of rejected events. An alert (`rejected_event`) is raised for each one |
+| AuthZ Resolver is down | Search and read requests return no data and get `service_unavailable`. The access event has the outcome `failure` | Number of failed requests |
+| A caller sends more requests in a minute than `requests_per_minute` | The requests above the limit get `resource_exhausted` and are not recorded (section 3.3) | An alert (`too_many_requests`) for the first one of a caller in a minute, and the number of such requests |
+| The storage returns an event that the access filter does not allow | The whole request fails with `internal`, and no event is returned | An alert (`storage_ignored_access_filter`) |
+| The retention job fails, a delete step takes more than 10 minutes, or the storage deletes nothing although older events are left | The job runs again after 10 minutes, not after a day | An alert (`retention_failed`), and an error log |
 | Types Registry is down | A running gear has already found its plugin and continues. After a start, Storage Writer and Query Service wait for it. With `p2`, Query Service uses the schemas that it already knows, and hides the whole payload of an unknown event type | Age of the oldest event that is not stored |
 | A sender without the SDK sends a wrong tenant path | The event is stored, but the path is not used and not shown. Readers then see fewer actors, never more | A warning in the log with the audit event ID and the sending gear |
 | Tenant Resolver is down | Events are recorded with the path `null`. Readers then see fewer actors, never more. Requests with `deleted_tenant` fail | Number of events without a path |
 
-The operator must get an alert when the oldest waiting event is older than 24 hours. This leaves enough time before the topic deletes it.
+The operator must get an alert when the oldest waiting event is older than 24 hours. The gear raises it as `events_wait_too_long`. This leaves enough time before the topic deletes it.
 
 ### 4.3 Security and Privacy
 
@@ -1657,7 +1673,7 @@ The operator must get an alert when the oldest waiting event is older than 24 ho
 - An enricher can read all audit events of the tenants that it is allowed to read. The operator must trust it as much as an auditor of these tenants.
 - The type of an enrichment shows who created it. Event Broker checks that the enricher has permission for this type, so one enricher cannot act as another.
 - The final configuration, encryption, network protection, and backup of the databases are the job of the operator. The gear adds nothing of its own. Section 3.7 says which database permissions the audit storage needs.
-- If recording the access to audit data fails, the request fails too. The caller gets `service_unavailable`.
+- If recording the access to audit data fails, the request fails too. The caller gets `service_unavailable`, or `internal` if the access event itself is wrong, which is a bug of the gear. Only a request above the request limit is answered without a record, and its answer has no audit data (section 3.3).
 
 #### Secret Strings in the Payload: a Later Task
 
@@ -1683,12 +1699,16 @@ This does not weaken `cpt-cf-audit-fr-no-secret-types`: the SDK still does not a
 | Number of processed events and enrichments | topic, result |
 | Age of the oldest waiting event | topic |
 | Number of stored enrichments | enricher, status |
-| Storage batch time and failures | plugin |
+| Storage batch time and failures | plugin (the value is the vendor of the storage) |
 | Number of rejected events and enrichments | topic, reason |
 | Number of stored events without a tenant path | source |
 | Number of events with a hidden payload, because the schema is not known (`p2`) | event type |
 | Number of events in the dead-letter table, and number of events that are too large (in the producing gear) | gear, reason |
-| Search time and failures | operation |
+| Time of search and read requests | operation, result. The result is `success` or the error category, also `resource_exhausted` |
+| Number of alerts | reason |
+| Number of failed readings of a topic, and time since the reading worked | topic |
+| Number of delivered events (in the producing gear) | gear, result |
+| Age of the oldest outbox event (in the producing gear) | gear, partition |
 
 ### 4.5 Not Applicable
 
@@ -1699,8 +1719,8 @@ This does not weaken `cpt-cf-audit-fr-no-secret-types`: the SDK still does not a
 
 - **Unit tests**: common fields, `denied_by` with every outcome, tag limits, size limits, filter rules, and the audit event ID with the example from section 3.1.
 - **Shared plugin tests**: every storage rule, every search field, tenant isolation, barriers of self-managed tenants, hidden fields in filters and in capability queries, search over the whole retention period, duplicates, and enrichments in any order.
-- **Shared delivery client tests**: durable `Accepted`, repeated events, temporary and permanent errors, unchanged events. They run for the default client and for a test client without Event Broker.
-- **Build test**: the same producing gear, without changes, works in two applications with different delivery clients.
+- **Shared delivery client tests**: durable `Accepted`, repeated events, temporary and permanent errors, unchanged events. They run for the default client. Another delivery client runs the same suite in its own tests.
+- **Delivery client test**: the same producing gear, without changes, works with the default client and with a test client without Event Broker.
 - **Integration tests**: every row of the failure table, both ways to send, an event about a self-managed tenant, an event about a new tenant, a deleted tenant, a service that works on behalf of a person, an affected person from another tenant, the copy of an access event for a tenant behind a barrier, and with `p2` a reading of new events that ends.
 - **Tests for personal data (`p2`)**: the cases from the section Confirmation of [ADR 0008](./ADR/0008-cpt-cf-audit-adr-data-classification.md).
 - **Tests for settings that hide fields or allow deletion**: every value, also with a search for a hidden field, and with a path or a `self_managed_id` that is `null`.

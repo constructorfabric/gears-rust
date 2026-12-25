@@ -1,6 +1,6 @@
 ---
 description: "Records why enrichers publish small enrichment events to a second topic, and why the Audit gear stores them next to the original event."
-status: proposed
+status: accepted
 date: 2026-12-22
 ---
 

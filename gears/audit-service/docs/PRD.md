@@ -223,7 +223,7 @@ Every audit event **MUST** contain all fields from this table. A field marked "c
 | On behalf of | Yes | Another user whose rights the actor used: kind, ID, and home tenant. Example: a script uses the API key of a person. The actor is the API client, and this field is the person |
 | Origin kind | No | `http`, `grpc`, `job`, or `internal` |
 | Client IP address | Yes | IP address of the caller |
-| User agent | Yes | Program name that the caller reported, up to 512 bytes |
+| User agent | Yes | Program name that the caller reported, up to 512 characters |
 | Request ID | Yes | ID of the request, used to find related logs |
 | Action | No | What was done, for example `setting.update` |
 | Outcome | No | `success`, `failure`, or `denied` |
@@ -558,7 +558,7 @@ The operator **MUST** be able to allow the deletion of all events in which one p
 
 - [x] `p1` - **ID**: `cpt-cf-audit-fr-rejected-event`
 
-If a problem is temporary, for example the database is down, the system **MUST** keep retrying and **MUST NOT** skip any event.
+If a problem is temporary, for example the database is down, the system **MUST** keep retrying and **MUST NOT** skip any event. This holds as long as the topic keeps the event, which is 30 days. The operator gets an alert after 24 hours.
 
 If the storage can never accept an event or an enrichment, for example because another event with the same ID and different content is already stored, the system **MUST** skip it, write an error log with the reason, and continue with the next events. The operator **MUST** get an alert. The event that was stored first stays unchanged.
 
@@ -576,7 +576,7 @@ The delivery client can also refuse an event, for example because the gear has n
 An auditor **MUST** be able to search with any combination of these fields, with every storage plugin:
 
 - event time, event type, sending gear, affected tenant, and affected object
-- every field from `cpt-cf-audit-fr-common-fields`, including tags
+- every field from `cpt-cf-audit-fr-common-fields`, including tags. The exceptions are the home tenant of the object, the place of the affected tenant in the tenant tree, and the nearest self-managed tenants: they explain an event, and a search by them could show the tree above the reader
 - the enrichers that finished, and the enrichers that failed
 - a part of the object name, in upper or lower case. The time limits in `cpt-cf-audit-nfr-search-latency` do not apply to this
 
@@ -639,7 +639,7 @@ An API client **MUST** be able to read events in the order in which the Audit ge
 
 - [x] `p1` - **ID**: `cpt-cf-audit-fr-access-control`
 
-The system **MUST** check the permission of the caller for every read. It **MUST** return only events that the caller is allowed to see, including results of plugin search. If the permission check is not available, the system **MUST** deny the request.
+The system **MUST** check the permission of the caller for every read. It **MUST** return only events that the caller is allowed to see, including results of plugin search. If the permission check is not available, the system **MUST** refuse the request with an error and return no data.
 
 If an event exists but the caller cannot see it, the answer **MUST** be the same as for an event that does not exist.
 
@@ -724,6 +724,9 @@ A reader **MUST NOT** be able to find a hidden value with a search. If the hidde
 - [x] `p1` - **ID**: `cpt-cf-audit-fr-audit-access`
 
 The system **MUST** record an audit event for every search and every read of one event, also when it is refused. These rules apply:
+
+- The system **MUST** limit the number of requests that one caller can send in a minute, so that a caller cannot fill the storage with these events. A request above the limit is refused and is the only one that is not recorded. The operator **MUST** get an alert.
+- The event of a request that is denied or has a wrong argument does not contain the search filter.
 
 - The event belongs to the tenant of the reader.
 - If the reader crossed a barrier (`cpt-cf-audit-fr-barriers`), every tenant behind the barrier whose events were returned **MUST** also get an event about it. This event does not contain the search filter. The rules for actors from outside apply to it.
@@ -853,7 +856,7 @@ A search for the actions of one user across many tenants **MUST** be fast.
 
 - **Type**: REST API
 - **Stability**: unstable
-- **Description**: Search, get one event, list search capabilities, and delete selected events (`p2`).
+- **Description**: Search and get one event. With `p2`, also list search capabilities and delete selected events.
 - **Breaking Change Policy**: Follows the project versioning rules
 
 #### Storage Plugin Interface

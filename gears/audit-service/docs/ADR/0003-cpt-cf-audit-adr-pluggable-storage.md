@@ -1,6 +1,6 @@
 ---
 description: "Records why the Audit gear stores events through one active storage plugin."
-status: proposed
+status: accepted
 date: 2026-12-22
 ---
 
@@ -54,7 +54,7 @@ Chosen option: "One active storage plugin for the whole installation", because i
 * Each plugin owns its connection, tables, and migrations.
 * Each plugin decides how to combine original events and enrichments in search. This needs careful design in databases where updates are slow.
 * The Audit gear still needs a small database of its own for its work state, such as reading positions. This database does not depend on the plugin.
-* When the operator changes the plugin, only events and enrichments that are still in the two topics can be loaded into the new database. Older data needs a separate migration.
+* When the operator changes the plugin, the new database starts empty, and a search no longer finds the events in the old one. The Audit gear records the change and continues to read the topics from its last position. It does not load anything again. The events and enrichments that are still in the two topics, which keep them for 30 days, could be loaded into the new database, but the gear has no operation for this today. Older data needs a separate migration.
 * Several active plugins can be added later. The plugin interface does not change for this.
 
 ### Confirmation

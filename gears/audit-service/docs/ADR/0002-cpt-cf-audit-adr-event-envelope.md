@@ -1,6 +1,6 @@
 ---
 description: "Records why Audit gear events use a three-level event type with a common audit part and a separate payload."
-status: proposed
+status: accepted
 date: 2026-12-22
 ---
 

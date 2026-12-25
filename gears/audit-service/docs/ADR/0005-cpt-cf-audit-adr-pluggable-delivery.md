@@ -1,6 +1,6 @@
 ---
 description: "Records why the Audit SDK keeps the outbox and delivers events through one replaceable client, chosen when the application is built."
-status: proposed
+status: accepted
 date: 2026-12-22
 ---
 
@@ -51,15 +51,15 @@ Different vendors build applications from the same gears, for example Settings S
 
 Chosen option: "One delivery client in ClientHub, linked at build time", because the vendor already builds the application, and the gears need no changes.
 
-Only the delivery is replaceable. `audit-service-sdk` itself builds and checks events, writes the outbox, and repeats after failures. The outbox table is in the database of the producing gear, so the gear must include its migrations. If each delivery client had its own tables, the gear would depend on the client.
+Only the delivery is replaceable. `audit-service-sdk` itself builds and checks events, writes the outbox, and repeats after failures. The outbox table is in the database of the producing gear, so the gear must include its migrations. A gear without a database has no outbox: the SDK calls the delivery client directly, and the gear gets every refusal and failure as an error. If each delivery client had its own tables, the gear would depend on the client.
 
 ### Consequences
 
 * Rust gears record events with the Audit SDK and no longer use the producer library of Event Broker for this.
 * The platform includes a delivery client for Event Broker as the default. It is a separate crate.
-* The default client cannot use `OutboxProducer` of Event Broker, because this producer has an outbox of its own. The publishing mode is still open. Duplicates are removed by the audit event ID.
-* `audit-service-sdk` must check the payload and the event size before the transaction is committed, because it cannot rely on Event Broker for this. It reads the schemas from Types Registry.
-* A delivery client tells a missing permission (`Denied`) apart from an event that can never be accepted (`Rejected`). In both cases, the event stays in the database of the gear and does not stop the next events. The SDK sends a denied event again until it is accepted.
+* The default client cannot use `OutboxProducer` of Event Broker, because this producer has an outbox of its own. It publishes in the stateless mode, without a producer ID. Duplicates are removed by the audit event ID.
+* `audit-service-sdk` must check the payload and the event size before the transaction is committed, because it cannot rely on Event Broker for this. It takes the schemas from the type declarations in the code of the gear, once at startup, so it does not need Types Registry for this.
+* A delivery client tells a correct event that cannot be accepted now (`Denied`: a permission is missing, or the system does not know the event type yet) apart from an event that can never be accepted (`Rejected`). In both cases, the event of a gear with a database stays in this database and does not stop the next events. The SDK sends a denied event again until it is accepted.
 * A process with a producing gear does not start if it has no delivery client or more than one. `ClientHub` replaces an earlier registration without an error, so `audit-service-sdk` needs a helper function that detects this.
 * Changing the delivery client needs a new build of the application.
 * If a client does not send events to the raw topic, the storage, search, and enrichment of the Audit gear do not apply to them. The vendor is responsible for the events that its client accepted.
@@ -68,8 +68,8 @@ Only the delivery is replaceable. `audit-service-sdk` itself builds and checks e
 
 ### Confirmation
 
-* The shared delivery client tests run for the default client and for a test client without Event Broker.
-* A build test runs the same producing gear, without changes, in two applications with different delivery clients.
+* The shared delivery client tests run for the default client. Another delivery client runs the same suite in its own tests.
+* A test runs the same producing gear, without changes, with the default client and with a test client without Event Broker.
 * A test checks that startup fails with no client and with two clients.
 * A code review checks that producing gears and `audit-service-sdk` do not depend on any delivery client crate.
 
