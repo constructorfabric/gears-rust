@@ -1,0 +1,58 @@
+[package]
+name = "cf-gears-static-identity-plugin"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Identity resolver plugin with users and groups from the configuration, for development and testing"
+repository.workspace = true
+readme = "README.md"
+keywords = ["constructorfabric", "cf-gears", "identity"]
+categories = ["authentication"]
+metadata.docs.rs.all-features = true
+
+[lib]
+name = "static_identity_plugin"
+
+[lints]
+workspace = true
+
+[dependencies]
+# Local dependencies
+identity-resolver-sdk = { workspace = true }
+# The plugin instance is published through the platform API: the registry of this
+# process, or a remote one through its REST client.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
+
+# ToolKit dependencies
+toolkit = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
+# `gts_id!` for the error scope of the plugin.
+toolkit-gts = { workspace = true }
+toolkit-macros = { workspace = true }
+toolkit-security = { workspace = true }
+
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+# The place of a wrong value, without the value.
+serde_path_to_error = { workspace = true }
+# The published instance document.
+serde_json = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+# Required by toolkit::gear macro
+inventory = { workspace = true }
+
+[dev-dependencies]
+identity-resolver-sdk = { workspace = true, features = ["test-util"] }
+# The resolver beside the plugin on one Hub. Path only: this crate can be published
+# before that release of the gear.
+identity-resolver = { package = "cf-gears-identity-resolver", path = "../../identity-resolver" }
+types-registry-sdk = { workspace = true, features = ["test-util"] }
+toolkit = { workspace = true, features = ["test-support"] }
+tokio = { workspace = true, features = ["macros", "rt"] }
+tokio-util = { workspace = true }
+# All crates: no line of the toolkit may have a name in it either.
+tracing-test = { workspace = true, features = ["no-env-filter"] }

@@ -158,6 +158,9 @@ members = [
     "gears/system/authn-resolver/plugins/static-authn-plugin",
     "gears/system/authn-resolver/plugins/firebase-authn-plugin",
     "gears/system/authn-resolver/plugins/oidc-authn-plugin",
+    "gears/system/identity-resolver/identity-resolver-sdk",
+    "gears/system/identity-resolver/identity-resolver",
+    "gears/system/identity-resolver/plugins/static-identity-plugin",
     "gears/system/authz-resolver/authz-resolver-sdk",
     "gears/system/authz-resolver/authz-resolver",
     "gears/system/authz-resolver/plugins/static-authz-plugin",
@@ -435,6 +438,7 @@ service-discovery = { package = "cf-gears-service-discovery", version = "0.4.8",
 types-registry = { package = "cf-gears-types-registry", version = "0.9.3", path = "gears/system/types-registry/types-registry" }
 authn-resolver = { package = "cf-gears-authn-resolver", version = "0.4.1", path = "gears/system/authn-resolver/authn-resolver" }
 authz-resolver = { package = "cf-gears-authz-resolver", version = "0.6.3", path = "gears/system/authz-resolver/authz-resolver" }
+identity-resolver = { package = "cf-gears-identity-resolver", version = "0.1.0", path = "gears/system/identity-resolver/identity-resolver" }
 tenant-resolver = { package = "cf-gears-tenant-resolver", version = "0.2.9", path = "gears/system/tenant-resolver/tenant-resolver" }
 resource-group = { package = "cf-gears-resource-group", version = "0.8.1", path = "gears/system/resource-group/resource-group" }
 credstore = { package = "cf-gears-credstore", version = "0.9.3", path = "gears/credstore/credstore" }
@@ -460,6 +464,7 @@ account-management-sdk = { package = "cf-gears-account-management-sdk", version 
 cluster-sdk = { package = "cf-gears-cluster-sdk", version = "0.3.12", path = "gears/system/cluster/cluster-sdk" }
 authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.4.1", path = "gears/system/authn-resolver/authn-resolver-sdk" }
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.3", path = "gears/system/types-registry/types-registry-sdk" }
+identity-resolver-sdk = { package = "cf-gears-identity-resolver-sdk", version = "0.1.0", path = "gears/system/identity-resolver/identity-resolver-sdk" }
 tenant-resolver-sdk = { package = "cf-gears-tenant-resolver-sdk", version = "0.4.18", path = "gears/system/tenant-resolver/tenant-resolver-sdk" }
 authz-resolver-sdk = { package = "cf-gears-authz-resolver-sdk", version = "0.8.3", path = "gears/system/authz-resolver/authz-resolver-sdk" }
 resource-group-sdk = { package = "cf-gears-resource-group-sdk", version = "0.5.1", path = "gears/system/resource-group/resource-group-sdk" }
