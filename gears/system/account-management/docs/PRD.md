@@ -755,6 +755,8 @@ The system **MUST NOT** expose any path that reads back an existing plaintext cl
 
 ### 5.6 User Groups Management
 
+> **Under review.** The [User Groups proposal](user-groups/PRD.md) describes a transition to AM-owned management. The requirements below remain in force until that proposal is accepted.
+
 User groups are implemented as [Resource Group](../../resource-group/docs/PRD.md) entities. AM ensures the required Resource Group type exists and coordinates cleanup at tenant retirement, but consumers use Resource Group directly for group hierarchy and membership operations.
 
 #### User Group Resource Group Type Publication
