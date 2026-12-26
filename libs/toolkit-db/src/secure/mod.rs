@@ -106,7 +106,11 @@ mod cond;
 pub mod pgq;
 
 mod cte;
-mod db;
+pub(crate) mod db;
+pub(crate) mod legacy;
+
+pub use db::Db;
+pub use legacy::{InfraError, TxError};
 mod db_ops;
 pub mod docs;
 #[allow(clippy::module_inception)]
@@ -122,7 +126,7 @@ pub mod schema;
 mod secure_conn;
 mod select;
 mod tests;
-mod tx_config;
+pub(crate) mod tx_config;
 
 // Public API re-exports
 
@@ -137,7 +141,7 @@ pub use toolkit_security::{
 };
 
 // Ergonomic secure connection API (no raw SeaORM types leaked)
-pub use secure_conn::{SecureConn, SecureTx};
+pub use secure_conn::{OwnedTransactions, SecureConn, SecureTx};
 
 // Hidden runner capability used by repositories.
 #[doc(hidden)]
@@ -147,7 +151,7 @@ pub(crate) use db::defer_to_commit;
 pub(crate) use runner::{DBRunnerInternal, SeaOrmRunner, WriteRunner};
 
 // Primary database types (new secure API)
-pub use db::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
+pub use db::{DEFAULT_TX_RETRY_ATTEMPTS, DbConn, DbTx};
 #[cfg(feature = "test-support")]
 pub use db::{
     in_transaction_for_testing, transaction_id_for_testing, transaction_isolation_for_testing,

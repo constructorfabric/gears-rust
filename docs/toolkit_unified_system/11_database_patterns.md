@@ -61,7 +61,10 @@ Rules (API contract and reasons: [ADR-0001 § API shape](../arch/secure-orm/ADR/
 
 ## Executors: `DBRunner`
 
-A gear obtains a `DBProvider<DbError>` from `GearCtx::db()` / `db_required()` in `init()` (`toolkit_db::DBProvider`, [`db_provider.rs`](../../libs/toolkit-db/src/db_provider.rs)). It hands out two runners, both implementing the sealed `toolkit_db::secure::DBRunner` trait:
+During migration, `GearCtx::db()` and `db_required()` return a
+`toolkit_db::legacy::DBProvider<DbError>`. Convert it once at service
+construction as shown below. Both provider types share the same pool and
+use the same two runners implementing the sealed `toolkit_db::secure::DBRunner` trait:
 
 - `DBProvider::conn()` returns a `DbConn` for non-transactional work.
 - Inside `DBProvider::transaction(..)` the closure receives a `&DbTx`.
@@ -85,6 +88,59 @@ pub async fn create_user(
 
 ## Transactions
 
+### Migrating a gear
+
+The async API lives at the crate root. Keep the old provider and its
+configuration together in a service until its callbacks have migrated.
+
+```rust
+use toolkit_db::legacy::{DBProvider, TxConfig};
+```
+
+For existing `transaction_ref*` and `transaction_with_retry*` calls on a raw
+`Db`, import `toolkit_db::legacy::DbExt` in the module making the call.
+There is just one `Db` type. The older consuming methods are in
+`legacy::OwnedDbExt`. Avoid bringing that trait into modules that call
+the new `db.transaction(config, body)` since its by-value receiver takes
+precedence over the new borrowed method. Use `legacy::in_transaction` for
+the boxed outbox helper. Update fully qualified paths as well as imports.
+
+Choose the API when constructing a service. The existing `GearCtx` and
+`connect_db` return values can move into the new types without creating
+another pool or cloning the handle.
+
+```rust
+use toolkit_db::{DBProvider, TxConfig};
+
+let provider = DBProvider::<DomainError>::new(ctx.db_required()?);
+provider.transaction(TxConfig::read_only(), async |tx| {
+    repo.find(tx, &scope, id).await
+}).await
+```
+
+A service that needs a different error type on each operation can store
+a raw handle. A shared legacy provider behind `Arc` can supply one handle
+via `provider.db()` at construction.
+
+```rust
+use toolkit_db::{Db, TxConfig};
+
+let db: Db = ctx.db_required()?.into();
+db.transaction(TxConfig::read_write().with_retry(), async |tx| {
+    repo.save(tx, &input).await
+}).await
+```
+
+Both APIs share the same pool, task-local guard, transaction runners,
+commit notifications, contention classifier and backoff. The legacy retry
+extractor sees the converted error from every phase. Returning `None`
+stops retries, including on `BEGIN` and `COMMIT`. The async API classifies
+those two phases from the original driver error and calls `retry_source()`
+only for body errors. Keep the two configuration imports
+distinct. The legacy type accepts struct literals, while the async type
+tracks retry capability in its type parameter. Use `toolkit_db::outbox::in_transaction`
+for the async outbox helper.
+
 ### Async transaction closures
 
 A `DBProvider<E>` converts begin and commit failures using `E: From<DbError>`. A service can use `DBProvider::<DomainError>::new(provider.db())` to share the gear's pool. Pass the transaction runner to every repository operation in the closure. Returning `Ok` commits the transaction. Returning `Err` rolls it back.
@@ -105,7 +161,7 @@ The check applies to operations using the transaction handle. It does not restri
 
 ### Retrying on contention
 
-Both `DBProvider` and `Db` accept `transaction(config, body)`. A plain `TxConfig` runs once and permits a closure that consumes owned inputs. Calling `.with_retry()` or `.with_max_attempts(n)` changes the type from `TxConfig<NoRetry>` to `TxConfig<RetryPolicy>`. Only the latter requires a `Copy` closure and an error implementing `HasRetrySource`.
+The async provider and the borrowed transaction view accept `transaction(config, body)`. A plain `TxConfig` runs once and permits a closure that consumes owned inputs. Calling `.with_retry()` or `.with_max_attempts(n)` changes the type from `TxConfig<NoRetry>` to `TxConfig<RetryPolicy>`. Only the latter requires a `Copy` closure and an error implementing `HasRetrySource`.
 
 Each attempt runs in a fresh transaction. Borrow inputs so the closure implements `Copy`. The retry loop copies the references. If a named closure owns its inputs and only borrows them during each call, pass `&body` to `transaction`. A body that consumes an input cannot be replayed. Keep external effects outside the closure ([R1](14_db_behavior_testing.md#r1-a-retried-closure-is-safe-to-run-again)).
 

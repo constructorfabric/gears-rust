@@ -15,7 +15,7 @@
 //! # Example
 //!
 //! ```ignore
-//! use toolkit_db::secure::{Db, TxConfig};
+//! use toolkit_db::{Db, TxConfig};
 //!
 //! // In a domain service:
 //! pub async fn transfer_funds(
@@ -108,7 +108,7 @@ pub struct RetryPolicy {
 /// Isolation defaults to the database setting. Retries are opt-in.
 ///
 /// ```
-/// use toolkit_db::secure::TxConfig;
+/// use toolkit_db::TxConfig;
 ///
 /// let write = TxConfig::read_write().serializable().with_retry();
 /// let snapshot = TxConfig::read_only().repeatable_read();
@@ -117,14 +117,14 @@ pub struct RetryPolicy {
 /// Isolation requires an access mode.
 ///
 /// ```compile_fail,E0061
-/// use toolkit_db::secure::TxConfig;
+/// use toolkit_db::TxConfig;
 /// let config = TxConfig::serializable();
 /// ```
 ///
 /// `TxConfig` deliberately has no public default.
 ///
 /// ```compile_fail,E0277
-/// use toolkit_db::secure::TxConfig;
+/// use toolkit_db::TxConfig;
 /// let config: TxConfig = Default::default();
 /// ```
 #[derive(Debug, Clone, Copy)]
@@ -153,7 +153,7 @@ impl TxConfig {
     /// each attempt only borrows them. The reference implements `Copy`.
     ///
     /// ```
-    /// # use toolkit_db::{DBProvider, DbError, secure::{DbTx, TxConfig}};
+    /// # use toolkit_db::{DBProvider, DbError, secure::DbTx, TxConfig};
     /// # async fn run(db: DBProvider<DbError>, value: String) {
     /// let body = async move |_tx: &DbTx<'_>| Ok(value.len());
     /// db.transaction(TxConfig::read_write().with_retry(), &body).await.unwrap();
@@ -163,7 +163,7 @@ impl TxConfig {
     /// A retry cannot consume a captured string on the first attempt.
     ///
     /// ```compile_fail,E0277
-    /// # use toolkit_db::{DBProvider, DbError, secure::TxConfig};
+    /// # use toolkit_db::{DBProvider, DbError, TxConfig};
     /// # async fn run(db: DBProvider<DbError>, value: String) {
     /// let config = TxConfig::read_write().with_retry();
     /// db.transaction(config, async move |_| Ok(value)).await.unwrap();
@@ -173,7 +173,7 @@ impl TxConfig {
     /// An error without a retry classifier can only be used with a one-shot configuration.
     ///
     /// ```compile_fail,E0277
-    /// # use toolkit_db::{DBProvider, DbError, secure::TxConfig};
+    /// # use toolkit_db::{DBProvider, DbError, TxConfig};
     /// # #[derive(Debug)] struct Unclassified(DbError);
     /// # impl From<DbError> for Unclassified { fn from(e: DbError) -> Self { Self(e) } }
     /// # async fn run(db: DBProvider<Unclassified>) {

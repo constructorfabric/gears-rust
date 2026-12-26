@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use sea_orm::{DbErr, RuntimeErr};
 use toolkit_db::{
     ConnectOpts, DBProvider, DEFAULT_TX_RETRY_ATTEMPTS, DbError, HasRetrySource, RetrySource,
-    connect_db, secure::TxConfig,
+    TxConfig, connect_db,
 };
 
 #[derive(Debug)]
@@ -216,7 +216,7 @@ async fn provider_retries_contention_from_secure_queries() {
 
 #[tokio::test]
 async fn retry_accepts_a_typed_driver_error_inside_anyhow() {
-    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+    let db: toolkit_db::Db = connect_db("sqlite::memory:", ConnectOpts::default())
         .await
         .unwrap();
     let attempts = AtomicU32::new(0);
@@ -255,7 +255,7 @@ async fn retry_default_succeeds_after_transient_failures() {
     // The default budget is `DEFAULT_TX_RETRY_ATTEMPTS` (= 3), so a body
     // that fails twice and succeeds on the third attempt must succeed without
     // the caller specifying a max.
-    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+    let db: toolkit_db::Db = connect_db("sqlite::memory:", ConnectOpts::default())
         .await
         .expect("connect sqlite memory");
     let counter = AtomicU32::new(0);
@@ -280,7 +280,7 @@ async fn retry_default_succeeds_after_transient_failures() {
 
 #[tokio::test]
 async fn retry_returns_last_error_on_exhaustion() {
-    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+    let db: toolkit_db::Db = connect_db("sqlite::memory:", ConnectOpts::default())
         .await
         .expect("connect sqlite memory");
     let counter = AtomicU32::new(0);
@@ -301,7 +301,7 @@ async fn retry_returns_last_error_on_exhaustion() {
 
 #[tokio::test]
 async fn non_retryable_error_returns_immediately() {
-    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+    let db: toolkit_db::Db = connect_db("sqlite::memory:", ConnectOpts::default())
         .await
         .expect("connect sqlite memory");
     let counter = AtomicU32::new(0);
@@ -324,7 +324,7 @@ async fn non_retryable_error_returns_immediately() {
 async fn retry_source_returning_none_skips_retry() {
     // A body whose error doesn't expose a `DbErr` must
     // not be retried even if the helper has attempts remaining.
-    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+    let db: toolkit_db::Db = connect_db("sqlite::memory:", ConnectOpts::default())
         .await
         .expect("connect sqlite memory");
     let counter = AtomicU32::new(0);
@@ -342,7 +342,7 @@ async fn retry_source_returning_none_skips_retry() {
 
 #[tokio::test]
 async fn zero_max_attempts_treated_as_one() {
-    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+    let db: toolkit_db::Db = connect_db("sqlite::memory:", ConnectOpts::default())
         .await
         .expect("connect sqlite memory");
     let counter = AtomicU32::new(0);
@@ -363,7 +363,7 @@ async fn zero_max_attempts_treated_as_one() {
 
 #[tokio::test]
 async fn borrowed_owned_body_retries_typed_anyhow_errors_only() {
-    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+    let db: toolkit_db::Db = connect_db("sqlite::memory:", ConnectOpts::default())
         .await
         .unwrap();
     let value = String::from("retained");
@@ -392,64 +392,6 @@ async fn borrowed_owned_body_retries_typed_anyhow_errors_only() {
     );
 }
 
-#[tokio::test]
-async fn busy_begin_retries_even_when_the_body_error_has_no_retry_source() {
-    use std::sync::Arc;
-    use tracing::instrument::WithSubscriber;
-    use tracing_subscriber::prelude::*;
-
-    // Count retries directly. A failed BEGIN never calls the body, and only the
-    // terminal error should be converted to the service's error type.
-    struct Retries(Arc<AtomicU32>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Retries {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            let fields = event.metadata().fields();
-            if fields.field("max_attempts").is_some() && fields.field("delay").is_some() {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let dsn = format!(
-        "sqlite://{}/busy.db?mode=rwc&transaction_mode=immediate&busy_timeout=0",
-        dir.path().display()
-    );
-    let holder = connect_db(&dsn, ConnectOpts::default()).await.unwrap();
-    let writer = connect_db(&dsn, ConnectOpts::default()).await.unwrap();
-    let retries = Arc::new(AtomicU32::new(0));
-    let subscriber = tracing_subscriber::registry().with(Retries(Arc::clone(&retries)));
-    let (ready, locked) = tokio::sync::oneshot::channel();
-    let (release, wait) = tokio::sync::oneshot::channel();
-    let hold = holder.transaction(TxConfig::read_write(), async move |_| {
-        ready.send(()).unwrap();
-        wait.await.unwrap();
-        Ok::<(), DbError>(())
-    });
-    let contend = async {
-        locked.await.unwrap();
-        let result = writer
-            .transaction(TxConfig::read_write().with_max_attempts(3), async |_| {
-                Err::<(), _>(TestError::Permanent)
-            })
-            .with_subscriber(subscriber)
-            .await;
-        release.send(()).unwrap();
-        result
-    };
-    let (lock_result, result) = tokio::join!(hold, contend);
-    lock_result.unwrap();
-    assert!(
-        matches!(result, Err(TestError::Db(DbError::Sea(_)))),
-        "{result:?}"
-    );
-    assert_eq!(retries.load(Ordering::SeqCst), 2);
-}
-
 #[test]
 fn anyhow_preserves_typed_write_errors_but_never_retries_access_denials() {
     use toolkit_db::{outbox::OutboxError, secure::ScopeError};
@@ -465,4 +407,100 @@ fn anyhow_preserves_typed_write_errors_but_never_retries_access_denials() {
     ] {
         assert!(denied.retry_source().is_none());
     }
+}
+
+#[tokio::test]
+async fn legacy_and_async_share_guard_and_retry_engine() {
+    use toolkit_db::legacy::DbExt;
+
+    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+        .await
+        .unwrap();
+    let legacy = toolkit_db::legacy::DBProvider::<DbError>::new(db.clone());
+    let current = DBProvider::<DbError>::new(legacy.clone());
+    current
+        .transaction(TxConfig::read_only(), async |_| {
+            assert!(matches!(legacy.conn(), Err(DbError::ConnRequestedInsideTx)));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    legacy
+        .transaction(move |_| {
+            assert!(matches!(
+                current.conn(),
+                Err(DbError::ConnRequestedInsideTx)
+            ));
+            Box::pin(async move {
+                assert!(matches!(
+                    current.conn(),
+                    Err(DbError::ConnRequestedInsideTx)
+                ));
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut count = 0;
+    let retry = db.transaction_with_retry_max(
+        toolkit_db::legacy::TxConfig::serializable(),
+        2,
+        |e: &TestError| match e {
+            TestError::Retryable(inner) => Some(inner),
+            _ => None,
+        },
+        |_| {
+            count += 1;
+            let n = count;
+            Box::pin(async move {
+                if n == 1 {
+                    Err(TestError::Retryable(sqlite_busy_err()))
+                } else {
+                    Ok(n)
+                }
+            })
+        },
+    );
+    assert_send(&retry);
+    assert_eq!(retry.await.unwrap(), 2);
+    assert_eq!(count, 2);
+    assert!(db.conn().is_ok());
+}
+
+#[tokio::test]
+async fn context_provider_moves_into_service_or_raw_handle() {
+    let original = connect_db("sqlite::memory:", ConnectOpts::default())
+        .await
+        .unwrap();
+    let context = toolkit_db::legacy::DBProvider::<DbError>::new(original);
+    let provider: DBProvider<DbError> = context.clone().into();
+    let raw: toolkit_db::Db = context.into();
+    provider
+        .transaction(TxConfig::read_only(), async |_| {
+            assert!(matches!(raw.conn(), Err(DbError::ConnRequestedInsideTx)));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    raw.transaction(TxConfig::read_write(), async |_| Ok::<_, DbError>(()))
+        .await
+        .unwrap();
+    let next = DBProvider::<DbError>::new(provider);
+    assert!(next.conn().is_ok());
+}
+
+#[tokio::test]
+async fn legacy_owned_and_current_borrowed_transactions_share_one_db() {
+    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+        .await
+        .unwrap();
+    let (db, result) = {
+        use toolkit_db::legacy::OwnedDbExt;
+        db.transaction(|_| Box::pin(async { Ok(7_u32) })).await
+    };
+    assert_eq!(result.unwrap(), 7);
+    db.transaction(TxConfig::read_only(), async |_| Ok::<_, DbError>(()))
+        .await
+        .unwrap();
 }

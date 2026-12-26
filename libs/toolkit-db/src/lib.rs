@@ -126,8 +126,16 @@ pub use sqlite::sqlite_file_dsn;
 // Re-export secure database types for convenience
 pub use secure::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
 
-// Re-export service-friendly provider
 pub use db_provider::{DBProvider, HasRetrySource, RetrySource};
+pub use secure::{OwnedTransactions as SecureConn, TxConfig};
+
+/// Temporary boxed transaction API for services that have not yet migrated.
+pub mod legacy {
+    pub use crate::Db;
+    pub use crate::outbox::transaction::legacy::in_transaction;
+    pub use crate::secure::SecureConn;
+    pub use crate::secure::legacy::{DBProvider, DbExt, InfraError, OwnedDbExt, TxConfig, TxError};
+}
 
 /// Connect and return a secure `Db` (no `DbHandle` exposure).
 ///

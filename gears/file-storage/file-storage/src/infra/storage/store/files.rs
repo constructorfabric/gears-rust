@@ -9,6 +9,7 @@ use file_storage_sdk::{File, NewFile, OwnerFilter};
 
 use crate::domain::audit::{AuditEntry, FileEvent};
 use crate::domain::error::DomainError;
+use crate::domain::error_convert::db_err;
 use crate::infra::storage::store::{IdempotencyInsert, Store, pending_version};
 
 impl Store {
@@ -18,7 +19,7 @@ impl Store {
         scope: &AccessScope,
         file_id: Uuid,
     ) -> Result<Option<File>, DomainError> {
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
         self.repos.files.get(&conn, scope, file_id).await
     }
 
@@ -53,7 +54,7 @@ impl Store {
             .map(|cursor| pagination::seek(cursor, pagination::FILES_ID_FIELD, binding.as_deref()))
             .transpose()?;
 
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
         let rows = self
             .repos
             .files
@@ -78,13 +79,23 @@ impl Store {
         file_id: Uuid,
         audit: AuditEntry,
     ) -> Result<bool, DomainError> {
+        let files = self.repos.files.clone();
+        let audit_repo = self.repos.audit.clone();
+        let del_scope = scope.clone();
         self.db
-            .transaction(TxConfig::read_write().with_retry(), async |tx| {
-                let removed = self.repos.files.delete(tx, scope, file_id).await?;
-                if removed {
-                    self.repos.audit.insert(tx, &audit).await?;
-                }
-                Ok(removed)
+            .db()
+            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
+                let files = files.clone();
+                let audit_repo = audit_repo.clone();
+                let del_scope = del_scope.clone();
+                let audit = audit.clone();
+                Box::pin(async move {
+                    let removed = files.delete(tx, &del_scope, file_id).await?;
+                    if removed {
+                        audit_repo.insert(tx, &audit).await?;
+                    }
+                    Ok::<bool, DomainError>(removed)
+                })
             })
             .await
     }
@@ -103,19 +114,62 @@ impl Store {
         now: OffsetDateTime,
         audit: AuditEntry,
     ) -> Result<(), DomainError> {
-        self.create_file_with_pending_version_and_event(
-            new,
+        let file = File {
+            file_id,
+            tenant_id,
+            owner_kind: new.owner_kind,
+            owner_id: new.owner_id,
+            name: new.name.clone(),
+            gts_file_type: new.gts_file_type.clone(),
+            content_id: None,
+            meta_version: 0,
+            created_at: now,
+            last_modified_at: now,
+        };
+        let pending = pending_version(
             file_id,
             version_id,
-            tenant_id,
+            &new.mime_type,
             backend_id,
             backend_path,
             now,
-            audit,
-            None,
-            None,
-        )
-        .await
+        );
+        let metadata_entries: Vec<(String, String)> = new
+            .custom_metadata
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
+
+        let files = self.repos.files.clone();
+        let versions = self.repos.versions.clone();
+        let metadata = self.repos.metadata.clone();
+        let audit_repo = self.repos.audit.clone();
+        self.db
+            .db()
+            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
+                let file = file.clone();
+                let pending = pending.clone();
+                let metadata_entries = metadata_entries.clone();
+                let files = files.clone();
+                let versions = versions.clone();
+                let metadata = metadata.clone();
+                let audit_repo = audit_repo.clone();
+                let audit = audit.clone();
+                Box::pin(async move {
+                    files.create(tx, &AccessScope::allow_all(), &file).await?;
+                    versions
+                        .insert(tx, &AccessScope::allow_all(), &pending)
+                        .await?;
+                    for (key, value) in &metadata_entries {
+                        metadata
+                            .upsert(tx, &AccessScope::allow_all(), file_id, key, value, now)
+                            .await?;
+                    }
+                    audit_repo.insert(tx, &audit).await?;
+                    Ok::<(), DomainError>(())
+                })
+            })
+            .await
     }
 
     /// Delete a file row (FK cascade removes versions and custom metadata), optionally
@@ -128,16 +182,29 @@ impl Store {
         audit: AuditEntry,
         event: Option<FileEvent>,
     ) -> Result<bool, DomainError> {
+        let files = self.repos.files.clone();
+        let audit_repo = self.repos.audit.clone();
+        let events_repo = self.repos.events_outbox.clone();
+        let del_scope = scope.clone();
         self.db
-            .transaction(TxConfig::read_write().with_retry(), async |tx| {
-                let removed = self.repos.files.delete(tx, scope, file_id).await?;
-                if removed {
-                    self.repos.audit.insert(tx, &audit).await?;
-                    if let Some(ev) = &event {
-                        self.repos.events_outbox.enqueue(tx, ev).await?;
+            .db()
+            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
+                let files = files.clone();
+                let audit_repo = audit_repo.clone();
+                let events_repo = events_repo.clone();
+                let del_scope = del_scope.clone();
+                let audit = audit.clone();
+                let event = event.clone();
+                Box::pin(async move {
+                    let removed = files.delete(tx, &del_scope, file_id).await?;
+                    if removed {
+                        audit_repo.insert(tx, &audit).await?;
+                        if let Some(ev) = event {
+                            events_repo.enqueue(tx, &ev).await?;
+                        }
                     }
-                }
-                Ok(removed)
+                    Ok::<bool, DomainError>(removed)
+                })
             })
             .await
     }
@@ -154,33 +221,42 @@ impl Store {
         audit: AuditEntry,
         event: Option<FileEvent>,
     ) -> Result<bool, DomainError> {
+        let files = self.repos.files.clone();
+        let versions = self.repos.versions.clone();
+        let audit_repo = self.repos.audit.clone();
+        let events_repo = self.repos.events_outbox.clone();
         self.db
-            .transaction(TxConfig::read_write().with_retry(), async |tx| {
-                let scope = AccessScope::allow_all();
-                // Re-check the orphan guard inside the transaction, not on the
-                // caller's earlier snapshot.
-                let Some(file) = self.repos.files.get(tx, &scope, file_id).await? else {
-                    return Ok(false);
-                };
-                if file.content_id.is_some() {
-                    return Ok(false);
-                }
-                let remaining = self
-                    .repos
-                    .versions
-                    .list_by_file(tx, &scope, file_id, 1, 0)
-                    .await?;
-                if !remaining.is_empty() {
-                    return Ok(false);
-                }
-                let removed = self.repos.files.delete(tx, &scope, file_id).await?;
-                if removed {
-                    self.repos.audit.insert(tx, &audit).await?;
-                    if let Some(ev) = &event {
-                        self.repos.events_outbox.enqueue(tx, ev).await?;
+            .db()
+            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
+                let files = files.clone();
+                let versions = versions.clone();
+                let audit_repo = audit_repo.clone();
+                let events_repo = events_repo.clone();
+                let audit = audit.clone();
+                let event = event.clone();
+                Box::pin(async move {
+                    let scope = AccessScope::allow_all();
+                    // Re-check the orphan guard inside the transaction, not on the
+                    // caller's earlier snapshot.
+                    let Some(file) = files.get(tx, &scope, file_id).await? else {
+                        return Ok::<bool, DomainError>(false);
+                    };
+                    if file.content_id.is_some() {
+                        return Ok(false);
                     }
-                }
-                Ok(removed)
+                    let remaining = versions.list_by_file(tx, &scope, file_id, 1, 0).await?;
+                    if !remaining.is_empty() {
+                        return Ok(false);
+                    }
+                    let removed = files.delete(tx, &scope, file_id).await?;
+                    if removed {
+                        audit_repo.insert(tx, &audit).await?;
+                        if let Some(ev) = event {
+                            events_repo.enqueue(tx, &ev).await?;
+                        }
+                    }
+                    Ok(removed)
+                })
             })
             .await
     }
@@ -201,6 +277,18 @@ impl Store {
         event: Option<FileEvent>,
         idempotency: Option<IdempotencyInsert>,
     ) -> Result<(), DomainError> {
+        let file = File {
+            file_id,
+            tenant_id,
+            owner_kind: new.owner_kind,
+            owner_id: new.owner_id,
+            name: new.name.clone(),
+            gts_file_type: new.gts_file_type.clone(),
+            content_id: None,
+            meta_version: 0,
+            created_at: now,
+            last_modified_at: now,
+        };
         let pending = pending_version(
             file_id,
             version_id,
@@ -209,43 +297,54 @@ impl Store {
             backend_path,
             now,
         );
+        let metadata_entries: Vec<(String, String)> = new
+            .custom_metadata
+            .iter()
+            .map(|e| (e.key.clone(), e.value.clone()))
+            .collect();
 
+        let files = self.repos.files.clone();
+        let versions = self.repos.versions.clone();
+        let metadata = self.repos.metadata.clone();
+        let audit_repo = self.repos.audit.clone();
+        let events_repo = self.repos.events_outbox.clone();
+        let idempotency_repo = self.repos.idempotency_keys.clone();
         self.db
-            .transaction(TxConfig::read_write().with_retry(), async |tx| {
-                self.repos
-                    .files
-                    .create_new(tx, &AccessScope::allow_all(), new, file_id, tenant_id, now)
-                    .await?;
-                self.repos
-                    .versions
-                    .insert(tx, &AccessScope::allow_all(), &pending)
-                    .await?;
-                for entry in &new.custom_metadata {
-                    self.repos
-                        .metadata
-                        .upsert(
-                            tx,
-                            &AccessScope::allow_all(),
-                            file_id,
-                            &entry.key,
-                            &entry.value,
-                            now,
-                        )
+            .db()
+            .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
+                let file = file.clone();
+                let pending = pending.clone();
+                let metadata_entries = metadata_entries.clone();
+                let files = files.clone();
+                let versions = versions.clone();
+                let metadata = metadata.clone();
+                let audit_repo = audit_repo.clone();
+                let events_repo = events_repo.clone();
+                let idempotency_repo = idempotency_repo.clone();
+                let audit = audit.clone();
+                let event = event.clone();
+                let idempotency = idempotency.clone();
+                Box::pin(async move {
+                    files.create(tx, &AccessScope::allow_all(), &file).await?;
+                    versions
+                        .insert(tx, &AccessScope::allow_all(), &pending)
                         .await?;
-                }
-                self.repos.audit.insert(tx, &audit).await?;
-                if let Some(ev) = &event {
-                    self.repos.events_outbox.enqueue(tx, ev).await?;
-                }
-                // Same transaction, so a committed create always has a replay record;
-                // a live-key conflict (concurrent duplicate) rolls the creation back.
-                if let Some(idem) = &idempotency {
-                    self.repos
-                        .idempotency_keys
-                        .insert(tx, idem, file_id, now)
-                        .await?;
-                }
-                Ok(())
+                    for (key, value) in &metadata_entries {
+                        metadata
+                            .upsert(tx, &AccessScope::allow_all(), file_id, key, value, now)
+                            .await?;
+                    }
+                    audit_repo.insert(tx, &audit).await?;
+                    if let Some(ev) = event {
+                        events_repo.enqueue(tx, &ev).await?;
+                    }
+                    // Same transaction, so a committed create always has a replay record;
+                    // a live-key conflict (concurrent duplicate) rolls the creation back.
+                    if let Some(idem) = idempotency {
+                        idempotency_repo.insert(tx, &idem, file_id, now).await?;
+                    }
+                    Ok::<(), DomainError>(())
+                })
             })
             .await
     }
@@ -255,7 +354,7 @@ impl Store {
         &self,
         file_id: Uuid,
     ) -> Result<Vec<crate::infra::storage::repo::FileEventRow>, DomainError> {
-        let conn = self.db.conn()?;
+        let conn = self.db.conn().map_err(DomainError::from)?;
         self.repos.events_outbox.list_for_file(&conn, file_id).await
     }
 }

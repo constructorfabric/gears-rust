@@ -18,7 +18,8 @@ use super::trace::{TraceOutcome, TraceState};
 use super::types::{OutboxConfig, OutboxError, OutboxMessageId};
 use super::wake::Wake;
 use crate::Db;
-use crate::secure::{SeaOrmRunner, TxConfig, TxIsolationLevel, WriteRunner};
+use crate::TxConfig;
+use crate::secure::{SeaOrmRunner, TxIsolationLevel, WriteRunner};
 use crate::tx_begin::SqliteBeginMode;
 
 /// Per-partition notify map shared between sequencer and processors.

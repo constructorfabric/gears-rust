@@ -101,22 +101,22 @@ async fn smoke_secure_tx(db: toolkit_db::Db) -> Result<()> {
     let scope_for_tx = scope.clone();
     let id = Uuid::new_v4();
 
-    let res = db
-        .transaction::<_, _, anyhow::Error>(
-            toolkit_db::secure::TxConfig::read_write(),
-            async |tx| {
-                let scope = scope_for_tx.clone();
+    let res = toolkit_db::Db::transaction::<_, _, anyhow::Error>(
+        &db,
+        toolkit_db::TxConfig::read_write(),
+        async |tx| {
+            let scope = scope_for_tx.clone();
 
-                let am = ent::ActiveModel {
-                    id: Set(id),
-                    tenant_id: Set(tenant_id),
-                    name: Set("ok".to_owned()),
-                };
-                let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
-                Ok::<(), anyhow::Error>(())
-            },
-        )
-        .await;
+            let am = ent::ActiveModel {
+                id: Set(id),
+                tenant_id: Set(tenant_id),
+                name: Set("ok".to_owned()),
+            };
+            let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
+            Ok::<(), anyhow::Error>(())
+        },
+    )
+    .await;
     res?;
 
     let conn = db.conn().expect("conn");

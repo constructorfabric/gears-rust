@@ -15,7 +15,7 @@ use std::time::Duration;
 use sea_orm::DatabaseExecutor;
 use toolkit_db::outbox::{
     HandlerResult, Outbox, OutboxMessage, Partitions, Record, TransactionalMessageHandler, Wake,
-    WorkerTuning, in_transaction, outbox_migrations,
+    WorkerTuning, outbox_migrations,
 };
 use toolkit_db::{ConnectOpts, connect_db, migration_runner::run_migrations_for_testing};
 
@@ -70,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
     // handle never crosses the commit boundary by hand. Enqueue accumulates
     // into one handle with `+=`, returned as the closure's final value.
     let outbox = Arc::clone(handle.outbox());
-    in_transaction::<_, (), anyhow::Error>(&db, async |tx| {
+    toolkit_db::outbox::in_transaction::<_, (), anyhow::Error>(&db, async |tx| {
         let mut wake = Wake::empty();
         for i in 0..5u32 {
             let payload = format!(r#"{{"order_id": {i}}}"#);

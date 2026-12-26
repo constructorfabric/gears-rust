@@ -25,7 +25,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::secure::TxConfig;
+use crate::TxConfig;
 use crate::{ConnectOpts, DbError, DbTx, connect_db};
 
 /// Upper bound on each wait, so that a hang fails the test instead of stalling the run.
@@ -187,12 +187,16 @@ async fn drop_a_transaction_in_its_begin(
     .await
     .unwrap();
     // Open the pool's one connection, so the next transaction only has to send BEGIN.
-    db.transaction(TxConfig::DATABASE_DEFAULTS, noop)
+    crate::Db::transaction(&db, TxConfig::DATABASE_DEFAULTS, noop)
         .await
         .unwrap();
 
     gate.arm();
-    let mut tx = Box::pin(db.transaction(TxConfig::DATABASE_DEFAULTS, noop));
+    let mut tx = Box::pin(crate::Db::transaction(
+        &db,
+        TxConfig::DATABASE_DEFAULTS,
+        noop,
+    ));
     tokio::select! {
         () = gate.begin_held() => {}
         ended = &mut tx => panic!("the transaction ended while its BEGIN answer was held: {ended:?}"),
@@ -208,8 +212,7 @@ async fn drop_a_transaction_in_its_begin(
         .unwrap();
     let open_transactions = count(watch, open_transactions).await;
     let insert_seen = count(watch, "SELECT count(*) FROM t").await;
-    let snapshot_begin = db
-        .transaction(TxConfig::read_only().repeatable_read(), noop)
+    let snapshot_begin = crate::Db::transaction(&db, TxConfig::read_only().repeatable_read(), noop)
         .await
         .map_err(|e| e.to_string());
     let insert_kept = count(watch, "SELECT count(*) FROM t").await;
@@ -382,7 +385,7 @@ async fn postgres_a_subscriber_set_for_the_caller_sees_the_begins_statements() {
     .await
     .unwrap();
     let statements = Statements::default();
-    db.transaction(TxConfig::read_only().repeatable_read(), select_one)
+    crate::Db::transaction(&db, TxConfig::read_only().repeatable_read(), select_one)
         .with_subscriber(tracing::Dispatch::new(statements.clone()))
         .await
         .unwrap();
@@ -416,14 +419,13 @@ async fn check_session_default(dsn: &str, set_default: &'static str) {
         TxConfig::read_write(),
         TxConfig::read_write().serializable(),
     ] {
-        let result = db
-            .transaction(config, async |tx| {
-                tx.tx
-                    .execute_unprepared("INSERT INTO access_probe VALUES (1)")
-                    .await?;
-                Ok::<_, DbError>(())
-            })
-            .await;
+        let result = crate::Db::transaction(&db, config, async |tx| {
+            tx.tx
+                .execute_unprepared("INSERT INTO access_probe VALUES (1)")
+                .await?;
+            Ok::<_, DbError>(())
+        })
+        .await;
         let error = result.unwrap_err().to_string().to_ascii_lowercase();
         assert!(
             error.contains("read-only") || error.contains("read only"),
@@ -501,7 +503,7 @@ async fn postgres_retries_commit_before_converting_to_domain_error() {
         .unwrap();
     let cfg = TxConfig::read_write().serializable();
     let attempts = AtomicU32::new(0);
-    db.transaction(cfg.with_max_attempts(2), async |tx| {
+    crate::Db::transaction(&db, cfg.with_max_attempts(2), async |tx| {
         tx.tx
             .execute_unprepared("SELECT * FROM counters")
             .await

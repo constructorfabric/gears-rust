@@ -166,7 +166,8 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn legacy_transaction_handle_carries_the_access_mode() {
-        use crate::secure::{SecureConn, TxConfig, WriteRunner};
+        use crate::TxConfig;
+        use crate::secure::{SecureConn, WriteRunner};
 
         let db = crate::connect_db("sqlite::memory:", crate::ConnectOpts::default())
             .await
@@ -174,6 +175,8 @@ mod tests {
         let conn = SecureConn {
             conn: db.sea_internal(),
         };
+        let conn = crate::SecureConn::from(conn);
+        assert!(WriteRunner::new(&conn).is_some());
         let (conn, result) = conn
             .transaction(TxConfig::read_only(), async |tx| {
                 assert!(WriteRunner::new(tx).is_none());
@@ -259,7 +262,7 @@ mod tests {
     /// transaction with no retries.
     #[cfg(feature = "sqlite")]
     async fn read_then_write(db: crate::Db) -> Result<(), crate::DbError> {
-        db.transaction(crate::secure::TxConfig::read_write(), async |tx| {
+        crate::Db::transaction(&db, crate::TxConfig::read_write(), async |tx| {
             tx.tx
                 .query_one_raw(sea_orm::Statement::from_string(
                     DbBackend::Sqlite,
@@ -357,7 +360,7 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn async_provider_honors_immediate_params_for_writers_only() {
-        use crate::secure::TxConfig;
+        use crate::TxConfig;
         use std::sync::atomic::{AtomicU32, Ordering};
         use std::time::Duration;
         use tokio::time::timeout;

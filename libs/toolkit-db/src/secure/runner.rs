@@ -133,6 +133,14 @@ impl DBRunnerInternal for SecureConn {
 }
 impl DBRunner for SecureConn {}
 
+impl sealed::Sealed for super::OwnedTransactions {}
+impl DBRunnerInternal for super::OwnedTransactions {
+    fn as_seaorm(&self) -> SeaOrmRunner<'_> {
+        self.0.as_seaorm()
+    }
+}
+impl DBRunner for super::OwnedTransactions {}
+
 impl sealed::Sealed for SecureTx<'_> {}
 impl DBRunnerInternal for SecureTx<'_> {
     fn as_seaorm(&self) -> SeaOrmRunner<'_> {

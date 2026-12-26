@@ -12,8 +12,9 @@
 use sea_orm::Set;
 use sea_orm::entity::prelude::*;
 use sea_orm_migration::prelude as mig;
+use toolkit_db::TxConfig;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::secure::{Db, SecureEntityExt, TxConfig, secure_insert};
+use toolkit_db::secure::{Db, SecureEntityExt, secure_insert};
 use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
 use toolkit_security::access_scope::{ScopeConstraint, ScopeFilter};
 use toolkit_security::{AccessScope, pep_properties};
@@ -113,7 +114,7 @@ async fn async_transactions_borrow_inputs_and_return_send_futures() {
         .await
         .unwrap();
     let mut trace = Vec::new();
-    let first = db.transaction(TxConfig::read_write(), async |tx| {
+    let first = toolkit_db::Db::transaction(&db, TxConfig::read_write(), async |tx| {
         tokio::task::yield_now().await;
         assert_send(&tx);
         trace.push("db");
@@ -149,18 +150,17 @@ async fn sqlite_with_tx_commit_persists_changes() {
     let resource_id = Uuid::new_v4();
 
     // The transaction borrows db so it remains usable after commit.
-    let result = db
-        .transaction(TxConfig::read_write(), async |tx| {
-            let am = ent::ActiveModel {
-                tenant_id: Set(tenant_id),
-                resource_id: Set(resource_id),
-                val: Set("committed".to_owned()),
-                ..Default::default()
-            };
-            let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
-            Ok::<(), anyhow::Error>(())
-        })
-        .await;
+    let result = toolkit_db::Db::transaction(&db, TxConfig::read_write(), async |tx| {
+        let am = ent::ActiveModel {
+            tenant_id: Set(tenant_id),
+            resource_id: Set(resource_id),
+            val: Set("committed".to_owned()),
+            ..Default::default()
+        };
+        let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
     result.expect("Transaction failed");
 
     // After transaction, use conn() to query
@@ -189,8 +189,8 @@ async fn sqlite_with_tx_error_rolls_back() {
     let scope = AccessScope::for_tenants(vec![tenant_id]);
     let resource_id = Uuid::new_v4();
 
-    let res: anyhow::Result<()> = db
-        .transaction(TxConfig::read_write(), async |tx| {
+    let res: anyhow::Result<()> =
+        toolkit_db::Db::transaction(&db, TxConfig::read_write(), async |tx| {
             let am = ent::ActiveModel {
                 tenant_id: Set(tenant_id),
                 resource_id: Set(resource_id),
@@ -230,18 +230,17 @@ async fn sqlite_with_tx_returns_value() {
     let scope = AccessScope::for_tenants(vec![tenant_id]);
     let resource_id = Uuid::new_v4();
 
-    let inserted_id = db
-        .transaction(TxConfig::read_write(), async |tx| {
-            let am = ent::ActiveModel {
-                tenant_id: Set(tenant_id),
-                resource_id: Set(resource_id),
-                val: Set("test_value".to_owned()),
-                ..Default::default()
-            };
-            let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
-            Ok::<Uuid, anyhow::Error>(resource_id)
-        })
-        .await;
+    let inserted_id = toolkit_db::Db::transaction(&db, TxConfig::read_write(), async |tx| {
+        let am = ent::ActiveModel {
+            tenant_id: Set(tenant_id),
+            resource_id: Set(resource_id),
+            val: Set("test_value".to_owned()),
+            ..Default::default()
+        };
+        let _ = secure_insert::<ent::Entity>(am, &scope, tx).await?;
+        Ok::<Uuid, anyhow::Error>(resource_id)
+    })
+    .await;
     let inserted_id = inserted_id.expect("Transaction failed");
 
     assert_eq!(inserted_id, resource_id);
@@ -278,8 +277,8 @@ async fn sqlite_task_local_guard_prevents_conn_in_tx() {
     // Clone a second `Db` value to attempt bypass inside the transaction.
     let db_for_tx = db.clone();
 
-    let result: anyhow::Result<()> = db
-        .transaction(TxConfig::read_write(), async |_tx| {
+    let result: anyhow::Result<()> =
+        toolkit_db::Db::transaction(&db, TxConfig::read_write(), async |_tx| {
             // Attempt to get a non-transactional connection - this MUST fail
             let err = db_for_tx
                 .conn()
@@ -343,7 +342,7 @@ async fn read_only_rejects_mutations_but_allows_reads_and_a_later_writer() {
             "{error:?}"
         );
     };
-    db.transaction(TxConfig::read_only().with_retry(), async |tx| {
+    toolkit_db::Db::transaction(&db, TxConfig::read_only().with_retry(), async |tx| {
         assert_read_only(
             secure_insert::<ent::Entity>(row(), &scope, tx)
                 .await
@@ -399,7 +398,7 @@ async fn read_only_rejects_mutations_but_allows_reads_and_a_later_writer() {
     .await
     .unwrap();
 
-    db.transaction(TxConfig::read_write(), async |tx| {
+    toolkit_db::Db::transaction(&db, TxConfig::read_write(), async |tx| {
         secure_insert::<ent::Entity>(row(), &scope, tx).await?;
         Ok::<(), DbError>(())
     })

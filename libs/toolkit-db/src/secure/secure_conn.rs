@@ -131,7 +131,7 @@ impl SecureConn {
 
     /// Begin a top-level transaction through [`crate::tx_begin::begin`]. A `SecureConn` does not
     /// know its database's `transaction_mode`, so on `SQLite` it begins deferred, as it always has.
-    async fn begin_top_level(
+    pub(super) async fn begin_top_level(
         &self,
         isolation: Option<IsolationLevel>,
         access_mode: Option<AccessMode>,
@@ -438,11 +438,23 @@ impl SecureConn {
 
         Ok(result.rows_affected > 0)
     }
+}
 
-    // ========================================================================
-    // Transaction support
-    // ========================================================================
+/// Async transaction entry point for an owned secure connection.
+pub struct OwnedTransactions(pub(super) SecureConn);
+impl From<SecureConn> for OwnedTransactions {
+    fn from(conn: SecureConn) -> Self {
+        Self(conn)
+    }
+}
+impl std::ops::Deref for OwnedTransactions {
+    type Target = SecureConn;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
 
+impl OwnedTransactions {
     /// Run one transaction on the owned connection with an explicit access mode.
     ///
     /// # Errors
@@ -456,7 +468,7 @@ impl SecureConn {
         let isolation: Option<IsolationLevel> = cfg.isolation.map(Into::into);
         let access_mode: Option<AccessMode> = cfg.access_mode.map(Into::into);
 
-        let txn = match self.begin_top_level(isolation, access_mode).await {
+        let txn = match self.0.begin_top_level(isolation, access_mode).await {
             Ok(t) => t,
             Err(e) => return (self, Err(e.into())),
         };

@@ -21,6 +21,12 @@ pub struct DBProvider<E> {
     _error: PhantomData<fn() -> E>,
 }
 
+impl From<DBProvider<DbError>> for Db {
+    fn from(provider: DBProvider<DbError>) -> Self {
+        provider.db
+    }
+}
+
 impl<E> Clone for DBProvider<E> {
     fn clone(&self) -> Self {
         Self {
@@ -34,18 +40,18 @@ impl<E> DBProvider<E>
 where
     E: From<DbError> + Send + 'static,
 {
+    /// Accept a database handle or the provider returned by `GearCtx::db_required`.
     #[must_use]
-    pub fn new(db: Db) -> Self {
+    pub fn new(db: impl Into<Db>) -> Self {
         Self {
-            db,
+            db: db.into(),
             _error: PhantomData,
         }
     }
 
     /// Returns a clone of the inner [`Db`] handle.
     ///
-    /// Cheap (clones an inner `Arc`). Useful when the caller needs the raw
-    /// `Db` — e.g. to pass to [`Outbox::builder`](crate::outbox::Outbox::builder).
+    /// This shares the pool through an `Arc`.
     #[must_use]
     pub fn db(&self) -> Db {
         self.db.clone()
@@ -60,8 +66,8 @@ where
         self.db.conn().map_err(E::from)
     }
 
-    /// Set isolation, access mode and optional retries via [`crate::secure::TxConfig`].
-    /// [`crate::secure::TxConfig::with_retry`] requires a `Copy` closure and [`HasRetrySource`].
+    /// Set isolation, access mode and optional retries via [`crate::TxConfig`].
+    /// [`crate::TxConfig::with_retry`] requires a `Copy` closure and [`HasRetrySource`].
     /// Borrow shared inputs and keep external effects outside a replayable body.
     ///
     /// The configuration is mandatory.
@@ -112,7 +118,7 @@ impl<'a> From<&'a sea_orm::DbErr> for RetrySource<'a> {
     }
 }
 
-/// Identify database errors for [`crate::secure::TxConfig::with_retry`].
+/// Identify database errors for [`crate::TxConfig::with_retry`].
 pub trait HasRetrySource: From<DbError> {
     /// Return `Some` to let the backend classify contention, or `None` to stop retries.
     /// Called only for errors returned by the body. The runner classifies
