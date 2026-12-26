@@ -51,9 +51,12 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use sea_orm_migration::MigratorTrait;
 use testcontainers::{ImageExt, runners::AsyncRunner};
 use testcontainers_modules::postgres::Postgres;
-use toolkit_db::secure::{SecureEntityExt, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::SecureEntityExt;
 use toolkit_db::{
-    ConnectOpts, DBProvider, DbError, connect_db, migration_runner::run_migrations_for_testing,
+    ConnectOpts, DbError, connect_db, legacy::DBProvider,
+    migration_runner::run_migrations_for_testing,
 };
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;

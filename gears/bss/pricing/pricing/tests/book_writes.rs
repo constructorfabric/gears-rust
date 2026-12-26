@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use toolkit::contracts::DatabaseCapability;
 use toolkit_db::migration_runner::{MigrationError, MigrationResult, run_migrations_for_testing};
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 async fn fixture() -> (Fixture, Arc<Script>) {

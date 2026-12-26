@@ -16,7 +16,7 @@ pub use storage_support::{TestDsn, toolkit_dsn};
 /// A migrated file-backed database: provider, tenant scope, tenant and its [`TestDsn`], which the
 /// caller holds for the test's life.
 pub async fn test_db() -> (
-    toolkit_db::DBProvider<toolkit_db::DbError>,
+    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     toolkit_db::secure::AccessScope,
     Uuid,
     TestDsn,
@@ -101,7 +101,7 @@ impl authz_resolver_sdk::AuthZResolverApi for Resolver {
 /// database layer, as the Settings Service's own reader does.
 pub fn settings_reader_in(
     hub: &toolkit::ClientHub,
-    db: &toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: &toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
 ) -> Arc<FakeSettingsReader> {
     FakeSettingsReader::new()
         .refusing_reads_in_transactions(db.db())
@@ -113,7 +113,7 @@ pub fn settings_reader_of(hub: &toolkit::ClientHub) -> Arc<FakeSettingsReader> {
 }
 /// Authoring state over any database, with the scripted registry in its hub.
 pub async fn state_on(
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
 ) -> Arc<bss_pricing::api::rest::authoring::AuthoringState> {
     state_with_clock(
@@ -125,7 +125,7 @@ pub async fn state_on(
 }
 /// [`state_on`] whose approval doors read `clock`.
 pub async fn state_with_clock(
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
     clock: Arc<dyn bss_pricing::infra::reference_work::Clock>,
 ) -> Arc<bss_pricing::api::rest::authoring::AuthoringState> {
@@ -196,7 +196,7 @@ pub struct Fixture {
     pub app: Router,
     pub denied: Router,
     pub ctx: SecurityContext,
-    pub db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    pub db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
 }
 /// The policy the fixture's routers run under, for a caller outside the router (the SKU usage
 /// port, D-428): every `user` of `tenant` holds every grant, another subject type holds the one
@@ -281,7 +281,7 @@ pub fn counting_enforcer_for(tenant: Uuid) -> (authz_resolver_sdk::PolicyEnforce
 /// (toolkit-db `QueryRecorder`): provider, recorder, tenant and DSN. The migrations' own
 /// statements are cleared.
 pub async fn recorded_db() -> (
-    toolkit_db::DBProvider<toolkit_db::DbError>,
+    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     toolkit_db::test_support::QueryRecorder,
     Uuid,
     TestDsn,
@@ -306,7 +306,7 @@ pub async fn recorded_db() -> (
     .unwrap();
     recorder.clear();
     (
-        toolkit_db::DBProvider::new(db),
+        toolkit_db::legacy::DBProvider::new(db),
         recorder,
         Uuid::new_v4(),
         dsn,
@@ -319,7 +319,7 @@ impl Fixture {
     }
     /// The fixture over a database the caller opened (a recorded one, [`recorded_db`]).
     pub async fn on(
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         tenant: Uuid,
         dsn: TestDsn,
         registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
@@ -363,7 +363,7 @@ impl Fixture {
     /// [`Fixture::on`] over a currency table that adds the non-ISO codes of `scales` (code to
     /// scale) to the ISO one: a database of either backend.
     pub async fn on_with_currency_scales(
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         tenant: Uuid,
         dsn: TestDsn,
         registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
@@ -380,7 +380,7 @@ impl Fixture {
     }
     /// [`Fixture::on`] with the actor names `names`, or the hub's when `None`.
     pub async fn on_named(
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         tenant: Uuid,
         dsn: TestDsn,
         registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
@@ -391,7 +391,7 @@ impl Fixture {
     /// The fixture over a state with the actor names `names`, the currency table `scales` and
     /// doors that read `clock`, or the hub's names, the ISO table and the wall clock when `None`.
     async fn build(
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         tenant: Uuid,
         dsn: TestDsn,
         registry: Arc<dyn bss_products_sdk::ReferenceRegistryV1>,
@@ -497,7 +497,7 @@ impl Fixture {
         .unwrap();
         let state = Arc::new(
             bss_pricing::api::rest::authoring::AuthoringState::new(
-                toolkit_db::DBProvider::new(db),
+                toolkit_db::legacy::DBProvider::new(db),
                 self.state.hub.clone(),
             )
             .await

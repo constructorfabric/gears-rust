@@ -23,7 +23,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use time::OffsetDateTime;
 use time::macros::datetime;
 use toolkit_db::secure::SecureEntityExt;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use common::allow_all;

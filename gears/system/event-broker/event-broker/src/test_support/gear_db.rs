@@ -51,7 +51,7 @@ pub struct OpenedGearDb {
 /// dropping it removes a `SQLite` file even while a connection still has it
 /// open.
 pub struct MigratedGearDb {
-    pub(crate) db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    pub(crate) db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     pub(crate) dsn: String,
     /// The `SQLite` file this database lives in; `None` on a server engine.
     pub(crate) file: Option<SqliteFile>,
@@ -60,7 +60,7 @@ pub struct MigratedGearDb {
 impl MigratedGearDb {
     /// The pool over the migrated database.
     #[must_use]
-    pub fn db(&self) -> &Arc<toolkit_db::DBProvider<toolkit_db::DbError>> {
+    pub fn db(&self) -> &Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>> {
         &self.db
     }
 }
@@ -190,7 +190,7 @@ impl GearDb {
         .await
         .expect("migrations");
         MigratedGearDb {
-            db: Arc::new(toolkit_db::DBProvider::new(db)),
+            db: Arc::new(toolkit_db::legacy::DBProvider::new(db)),
             dsn,
             file,
         }
@@ -203,7 +203,7 @@ impl GearDb {
 /// effort, as [`SqliteFile`] does.
 #[cfg(test)]
 pub(crate) struct ScratchSqlite {
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     dsn: String,
     /// Declared last, so it is dropped after this value's own pool handle.
     _file: SqliteFile,
@@ -231,14 +231,14 @@ impl ScratchSqlite {
         .await
         .expect("migrations");
         Self {
-            db: Arc::new(toolkit_db::DBProvider::new(db)),
+            db: Arc::new(toolkit_db::legacy::DBProvider::new(db)),
             dsn,
             _file: file,
         }
     }
 
     /// The pool over the database.
-    pub(crate) fn db(&self) -> &Arc<toolkit_db::DBProvider<toolkit_db::DbError>> {
+    pub(crate) fn db(&self) -> &Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>> {
         &self.db
     }
 

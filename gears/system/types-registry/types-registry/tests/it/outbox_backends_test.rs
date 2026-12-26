@@ -11,7 +11,7 @@ use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 use time::OffsetDateTime;
 use time::macros::datetime;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::gts_id;
 
 use common::{PausePoint, TestStores, await_delivery, metrics, provider_for_with_outbox, stores};

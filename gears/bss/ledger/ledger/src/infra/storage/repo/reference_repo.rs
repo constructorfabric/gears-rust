@@ -5,12 +5,13 @@
 use bss_ledger_sdk::CurrencySpec;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::odata::sea_orm_filter::{LimitCfg, paginate_odata};
 use toolkit_db::secure::{
-    AccessScope, DBRunner, DbTx, ScopeError, SecureEntityExt, SecureInsertExt, TxConfig,
-    secure_insert,
+    AccessScope, DBRunner, DbTx, ScopeError, SecureEntityExt, SecureInsertExt, secure_insert,
 };
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_odata::{ODataQuery, Page, SortDir};
 use uuid::Uuid;
 

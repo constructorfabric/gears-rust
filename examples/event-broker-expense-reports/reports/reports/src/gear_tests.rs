@@ -112,7 +112,7 @@ async fn run_role(role: Role) -> anyhow::Result<()> {
         process.clone(),
         CancellationToken::new(),
     )
-    .with_db(toolkit_db::DBProvider::new(db));
+    .with_db(toolkit_db::legacy::DBProvider::new(db));
     let gear = ReportsGear {
         replica_id_override: Some(ReplicaId::try_new("worker-test".into())?),
         ..Default::default()

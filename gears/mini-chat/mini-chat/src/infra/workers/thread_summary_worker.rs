@@ -6,7 +6,7 @@
 use std::sync::{Arc, LazyLock};
 
 use async_trait::async_trait;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::outbox::{LeasedMessageHandler, MessageResult, OutboxMessage};
 use toolkit_security::AccessScope;
 use tracing::{debug, error, info, warn};

@@ -13,7 +13,7 @@ use authz_resolver_sdk::{
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::ScopeError;
-use toolkit_db::{ConnectOpts, DBProvider, Db, connect_db};
+use toolkit_db::{ConnectOpts, Db, connect_db, legacy::DBProvider};
 use toolkit_security::{AccessScope, PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
 
@@ -648,7 +648,7 @@ impl IntakeFixture {
         use crate::infra::storage::record_ids_repo::SeaOrmRecordIdRepository;
         use crate::infra::storage::subject_settings_repo::SeaOrmSubjectSettingsRepository;
 
-        let db = Arc::new(toolkit_db::DBProvider::new(db.clone()));
+        let db = Arc::new(toolkit_db::legacy::DBProvider::new(db.clone()));
         let mut enforcer = PolicyEnforcer::new(Arc::clone(&self.resolver));
         if let Some(deadline) = self.policy_deadline {
             enforcer = enforcer.with_deadline(deadline);

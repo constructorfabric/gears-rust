@@ -11,6 +11,7 @@ use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::json;
 use time::OffsetDateTime;
 use toolkit_db::DbError;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::odata::LimitCfg;
 use toolkit_db::secure::{AccessScope, DbConn, SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_odata::{CursorV1, ODataOrderBy, ODataQuery, OrderKey, SortDir};

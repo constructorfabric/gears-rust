@@ -5,7 +5,7 @@ use event_broker_sdk::{
     ConsumerError, Delivery, EventBrokerError, EventV1, GtsTypeId, HandlerOutcome,
     LocalDbOffsetManager, OutboxProducer, Sequence, TxCommitHandle, TxEventHandler, gts_id,
 };
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use reports_sdk::{

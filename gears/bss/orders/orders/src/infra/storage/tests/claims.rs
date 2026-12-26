@@ -12,7 +12,9 @@ use crate::infra::storage::repo::audit as writer;
 use crate::infra::storage::repo::claims::{ProposalAuthority, transition_tx_config};
 use bss_orders_sdk::catalog::{OrderState, Trigger};
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
-use toolkit_db::secure::{TxConfig, TxIsolationLevel};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::TxIsolationLevel;
 use toolkit_security::AccessScope;
 
 pub(super) fn scope(id: u128) -> AccessScope {

@@ -25,7 +25,7 @@ use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, Transact
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::Duration;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 use super::{

@@ -8,9 +8,13 @@ use std::marker::PhantomData;
 use crate::secure::cond::build_scope_condition;
 use crate::secure::error::ScopeError;
 use crate::secure::{
-    AccessScope, DBRunner, DBRunnerInternal, ScopableEntity, Scoped, SeaOrmRunner, SecureEntityExt,
-    Unscoped,
+    AccessScope, DBRunner, DBRunnerInternal, ScopableEntity, Scoped, SecureEntityExt, Unscoped,
+    WriteRunner,
 };
+
+fn writer(runner: &impl DBRunner) -> Result<WriteRunner<'_>, ScopeError> {
+    WriteRunner::new(runner).ok_or(ScopeError::ReadOnlyTransaction)
+}
 
 /// Convert a `sea_orm::Value` to a [`ScopeValue`] for comparison with scope filter values.
 ///
@@ -199,10 +203,7 @@ where
 
     validate_insert_scope(&am, scope)?;
 
-    match DBRunnerInternal::as_seaorm(runner) {
-        SeaOrmRunner::Conn(db) => Ok(am.insert(db).await?),
-        SeaOrmRunner::Tx(tx) => Ok(am.insert(tx).await?),
-    }
+    Ok(am.insert(&writer(runner)?.executor()).await?)
 }
 
 /// Secure batch-insert helper for `Scopable` entities -- the multi-row
@@ -279,9 +280,7 @@ where
         validate_insert_scope(am, scope)?;
     }
 
-    let backend = sea_orm::ConnectionTrait::get_database_backend(
-        &DBRunnerInternal::as_seaorm(runner).executor(),
-    );
+    let backend = DBRunnerInternal::as_seaorm(runner).backend();
     let rows_per_statement = rows_per_insert::<E>(backend);
 
     let mut rest = models;
@@ -415,9 +414,7 @@ where
 
     // SeaORM 2.0's `execute` takes the `StatementBuilder` itself and builds it
     // against the connection's own backend, so there is nothing to build here.
-    let result =
-        sea_orm::ConnectionTrait::execute(&DBRunnerInternal::as_seaorm(runner).executor(), stmt)
-            .await?;
+    let result = sea_orm::ConnectionTrait::execute(&writer(runner)?.executor(), stmt).await?;
     Ok(result.rows_affected())
 }
 
@@ -449,9 +446,7 @@ const fn max_bind_params(backend: sea_orm::DbBackend) -> usize {
 /// number or discovering it as a driver error on a large enough input.
 #[must_use]
 pub fn max_bind_params_for(runner: &impl DBRunner) -> usize {
-    let backend = sea_orm::ConnectionTrait::get_database_backend(
-        &DBRunnerInternal::as_seaorm(runner).executor(),
-    );
+    let backend = DBRunnerInternal::as_seaorm(runner).backend();
     max_bind_params(backend)
 }
 
@@ -488,6 +483,7 @@ where
     E::ActiveModel: ActiveModelTrait<Entity = E> + Send,
     E::Model: sea_orm::IntoActiveModel<E::ActiveModel> + sea_orm::ModelTrait<Entity = E>,
 {
+    let writer = writer(runner)?;
     let existing = E::find()
         .secure()
         .scope_with(scope)
@@ -526,10 +522,7 @@ where
         }
     }
 
-    match DBRunnerInternal::as_seaorm(runner) {
-        SeaOrmRunner::Conn(db) => Ok(am.update(db).await?),
-        SeaOrmRunner::Tx(tx) => Ok(am.update(tx).await?),
-    }
+    Ok(am.update(&writer.executor()).await?)
 }
 
 /// Helper to validate a tenant ID is in the scope.
@@ -732,10 +725,7 @@ where
         C: DBRunner,
         A: Send,
     {
-        match DBRunnerInternal::as_seaorm(runner) {
-            SeaOrmRunner::Conn(db) => Ok(self.inner.exec(db).await?),
-            SeaOrmRunner::Tx(tx) => Ok(self.inner.exec(tx).await?),
-        }
+        Ok(self.inner.exec(&writer(runner)?.executor()).await?)
     }
 
     /// Execute the insert and return the inserted model.
@@ -755,10 +745,10 @@ where
         A: Send,
         <A::Entity as EntityTrait>::Model: IntoActiveModel<A>,
     {
-        match DBRunnerInternal::as_seaorm(runner) {
-            SeaOrmRunner::Conn(db) => Ok(self.inner.exec_with_returning(db).await?),
-            SeaOrmRunner::Tx(tx) => Ok(self.inner.exec_with_returning(tx).await?),
-        }
+        Ok(self
+            .inner
+            .exec_with_returning(&writer(runner)?.executor())
+            .await?)
     }
 
     /// Unwrap the inner `SeaORM` `Insert` for advanced use cases.
@@ -897,10 +887,7 @@ where
         C: DBRunner,
         A: Send,
     {
-        match DBRunnerInternal::as_seaorm(runner) {
-            SeaOrmRunner::Conn(db) => Ok(self.inner.exec(db).await?),
-            SeaOrmRunner::Tx(tx) => Ok(self.inner.exec(tx).await?),
-        }
+        Ok(self.inner.exec(&writer(runner)?.executor()).await?)
     }
 
     /// Execute the batch insert and return the inserted models.
@@ -917,10 +904,10 @@ where
         A: Send,
         <A::Entity as EntityTrait>::Model: IntoActiveModel<A>,
     {
-        match DBRunnerInternal::as_seaorm(runner) {
-            SeaOrmRunner::Conn(db) => Ok(self.inner.exec_with_returning(db).await?),
-            SeaOrmRunner::Tx(tx) => Ok(self.inner.exec_with_returning(tx).await?),
-        }
+        Ok(self
+            .inner
+            .exec_with_returning(&writer(runner)?.executor())
+            .await?)
     }
 
     /// Unwrap the inner `SeaORM` `InsertMany` for advanced use cases.
@@ -1191,10 +1178,7 @@ where
         if self.tenant_update_attempted {
             return Err(ScopeError::Denied("tenant_id is immutable"));
         }
-        match DBRunnerInternal::as_seaorm(runner) {
-            SeaOrmRunner::Conn(db) => Ok(self.inner.exec(db).await?),
-            SeaOrmRunner::Tx(tx) => Ok(self.inner.exec(tx).await?),
-        }
+        Ok(self.inner.exec(&writer(runner)?.executor()).await?)
     }
 
     /// Execute the update and return the rows it wrote, as written (`UPDATE … RETURNING`, on the
@@ -1212,10 +1196,10 @@ where
         if self.tenant_update_attempted {
             return Err(ScopeError::Denied("tenant_id is immutable"));
         }
-        match DBRunnerInternal::as_seaorm(runner) {
-            SeaOrmRunner::Conn(db) => Ok(self.inner.exec_with_returning(db).await?),
-            SeaOrmRunner::Tx(tx) => Ok(self.inner.exec_with_returning(tx).await?),
-        }
+        Ok(self
+            .inner
+            .exec_with_returning(&writer(runner)?.executor())
+            .await?)
     }
 
     /// Unwrap the inner `SeaORM` `UpdateMany` for advanced use cases.
@@ -1316,10 +1300,7 @@ where
     /// Returns `ScopeError::Db` if the database operation fails.
     #[allow(clippy::disallowed_methods)]
     pub async fn exec(self, runner: &impl DBRunner) -> Result<sea_orm::DeleteResult, ScopeError> {
-        match DBRunnerInternal::as_seaorm(runner) {
-            SeaOrmRunner::Conn(db) => Ok(self.inner.exec(db).await?),
-            SeaOrmRunner::Tx(tx) => Ok(self.inner.exec(tx).await?),
-        }
+        Ok(self.inner.exec(&writer(runner)?.executor()).await?)
     }
 
     /// Unwrap the inner `SeaORM` `DeleteMany` for advanced use cases.

@@ -9,6 +9,7 @@ use construct_sdk::gts::{RecordTraits, check_type_rules};
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
 use toolkit_macros::domain_model;
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};

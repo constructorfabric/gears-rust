@@ -39,7 +39,7 @@ pub const IDEMPOTENCY_KEY_MAX_BYTES: usize = 255;
 
 /// Dependencies shared by the registry routes.
 pub struct ApiState {
-    pub db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    pub db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     pub sink: crate::infra::broker::EventSink,
     pub usage_type_catalog: std::sync::Arc<dyn bss_products_sdk::usage_types::UsageTypeCatalog>,
     pub usage_type_catalog_source: &'static str,
@@ -318,19 +318,19 @@ fn tx_to_canonical_coded(e: TxError, unit: bool) -> CanonicalError {
     }
 }
 /// Category assignment and retirement must not write-skew on `PostgreSQL`.
-pub(crate) fn category_tx_config(state: &ApiState) -> toolkit_db::secure::TxConfig {
+pub(crate) fn category_tx_config(state: &ApiState) -> toolkit_db::legacy::TxConfig {
     if state.db.db().backend() == sea_orm::DbBackend::Postgres {
-        toolkit_db::secure::TxConfig::serializable()
+        toolkit_db::legacy::TxConfig::serializable()
     } else {
-        toolkit_db::secure::TxConfig::default()
+        toolkit_db::legacy::TxConfig::default()
     }
 }
 
 /// [`category_tx_config`] for a transaction that only reads. On a database whose writers begin
 /// `IMMEDIATE` (`transaction_mode`) it keeps `SQLite`'s deferred `BEGIN`, so it never queues for
 /// the write lock; Postgres refuses any write in it.
-pub(crate) fn read_tx_config(state: &ApiState) -> toolkit_db::secure::TxConfig {
-    toolkit_db::secure::TxConfig {
+pub(crate) fn read_tx_config(state: &ApiState) -> toolkit_db::legacy::TxConfig {
+    toolkit_db::legacy::TxConfig {
         access_mode: Some(toolkit_db::secure::TxAccessMode::ReadOnly),
         ..category_tx_config(state)
     }

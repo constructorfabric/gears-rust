@@ -28,7 +28,8 @@ use settings_service_sdk::SettingKey;
 use settings_service_sdk::api::SettingsContributionClient;
 use settings_service_sdk::models::{ContributedDeclaration, ContributionError, ReconcileResult};
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 
 use crate::domain::category::CategoryRepository;

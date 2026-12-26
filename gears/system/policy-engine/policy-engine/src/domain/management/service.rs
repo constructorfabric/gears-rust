@@ -29,7 +29,7 @@ use policy_engine_sdk::management::{
 };
 use time::OffsetDateTime;
 use toolkit_db::secure::{DBRunner, DbConn, DbTx};
-use toolkit_db::{DBProvider, Db};
+use toolkit_db::{Db, legacy::DBProvider};
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::{AccessScope, SecurityContext};

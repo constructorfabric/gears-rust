@@ -434,6 +434,7 @@ async fn release(
 
 // Shared transaction operations: REST adds replay envelopes, local callers add owner binding.
 use crate::infra::storage::entity::sku_reference;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, DBRunner};
 
 /// Who acts on a reference: the caller's context, and whether the in-process registry trusted it as

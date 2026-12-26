@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use gts::{GtsId, GtsIdPattern, GtsInstanceId};
 use serde_json::{Value, json};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::gts_id;
 use toolkit_security::PlatformSecurityContext;
 use types_registry::config::TypesRegistryConfig;

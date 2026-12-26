@@ -48,7 +48,9 @@ use opentelemetry::KeyValue;
 use opentelemetry::metrics::Counter;
 use serde::Deserialize;
 use toolkit_db::Db;
-use toolkit_db::secure::{TxAccessMode, TxConfig, TxIsolationLevel};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{TxAccessMode, TxIsolationLevel};
 use uuid::Uuid;
 
 use crate::authz::{Action, AuthzFailure, Caller, Pep, Prefetch};

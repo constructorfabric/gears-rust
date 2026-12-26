@@ -3,7 +3,7 @@ use crate::infra::db::Migrator;
 use sea_orm_migration::MigratorTrait;
 use serde_json::json;
 use time::Duration;
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 
 async fn buffer() -> SeaStreamEventBuffer {
     let opts = ConnectOpts {

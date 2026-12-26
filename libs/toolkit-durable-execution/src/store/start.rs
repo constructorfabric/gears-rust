@@ -12,6 +12,7 @@ use crate::state::journal::Journal;
 use crate::{RunId, StartOptions, StartResult};
 use chrono::Utc;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, sea_query::Expr};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_security::AccessScope;
 use toolkit_security::crypto::hash::Sha256;

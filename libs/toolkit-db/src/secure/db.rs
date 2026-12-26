@@ -2,49 +2,25 @@
 //!
 //! This gear provides the primary entry point for secure database access:
 //!
-//! - [`Db`]: The database handle. NOT Clone, NOT storable by services.
-//! - [`DbConn`]: Non-transactional runner (borrows from `Db`).
-//! - [`DbTx`]: Transactional runner (lives inside transaction closure).
+//! - [`Db`] is a shared database handle.
+//! - [`DbConn`] borrows the handle for non-transactional operations.
+//! - [`DbTx`] borrows a transaction for one invocation of its body.
 //!
-//! # Security Model
+//! # Security model
 //!
-//! The transaction bypass vulnerability is prevented by multiple layers:
-//!
-//! 1. `Db` does NOT implement `Clone`
-//! 2. `Db::transaction(self, f)` consumes `self`, making it inaccessible inside the closure
-//! 3. Services receive `&impl DBRunner`, not `Db` or any factory
-//! 4. **Task-local guard**: `Db::conn()` fails if called inside a transaction
-//!
-//! The task-local guard provides defense-in-depth: even if code obtains a `Db`
-//! reference via another path (e.g., captured `Arc<AppServices>`), calling
-//! `conn()` will fail at runtime with `DbError::ConnRequestedInsideTx`.
-//!
-//! # Example
+//! Services pass runners to repositories. A task-local guard prevents
+//! [`Db::conn`] from opening a non-transactional runner while polling a
+//! transaction body, including through another handle to the same database.
 //!
 //! ```ignore
-//! // In handler/entrypoint
-//! let db: Db = ctx.db()?;
-//!
-//! // Non-transactional path
-//! let conn = db.conn()?;  // Note: returns Result now
-//! let user = service.get_user(&conn, &scope, id).await?;
-//!
-//! // Transactional path
-//! let (db, result) = db.transaction(|tx| {
-//!     Box::pin(async move {
-//!         // Only `tx` is available here - `db` is consumed
-//!         // Calling some_db.conn() here would fail with ConnRequestedInsideTx
-//!         service.create_user(tx, &scope, data).await?;
-//!         Ok(user_id)
-//!     })
-//! }).await;
-//! let user_id = result?;
+//! let user_id = db.transaction(TxConfig::read_write(), async |tx| {
+//!     service.create_user(tx, &scope, data).await
+//! }).await?;
 //! ```
 
 use std::{
     cell::{Cell, RefCell},
     future::Future,
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -55,12 +31,11 @@ use std::{
 use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
 use super::runner::SeaOrmRunner;
-use super::tx_config::{TxConfig, TxIsolationLevel};
-use super::tx_error::TxError;
+use super::tx_config::{NoRetry, RetryPolicy, TxAccessMode, TxConfig, TxIsolationLevel};
 use crate::outbox::OnCommit;
 use crate::{DbError, DbHandle};
 
-/// Default attempt budget for [`Db::transaction_with_retry`].
+/// Default attempt budget for [`TxConfig::with_retry`].
 ///
 /// Three attempts is the canonical "small bounded retry" used across
 /// CF/Gears that wrap writes in retry-aware transactions
@@ -108,7 +83,7 @@ const RETRY_BACKOFF_MAX: Duration = Duration::from_millis(100);
 ///
 /// # Why back off at all
 ///
-/// Before this, [`Db::transaction_with_retry_max`] looped straight back to
+/// Previously a failed attempt went straight back to
 /// `BEGIN` on a retryable contention error, with no delay whatsoever. Two
 /// transactions that collide once (e.g. both inserting a first row under
 /// the same predicate lock) restart at essentially the same instant; with
@@ -175,18 +150,43 @@ fn retry_backoff_delay(next_attempt: u32) -> Duration {
 
 /// Where inside a transaction attempt an error originated.
 ///
-/// Exists only so [`Db::transaction_with_retry_max`]'s give-up diagnostics
+/// Exists only so the retry loop's give-up diagnostics
 /// can answer "did this fail inside the transactional work, or at commit?"
 /// -- the two are indistinguishable from the returned error type `E` alone,
 /// since both surface as a plain `Err(e)` to the caller.
 #[derive(Clone, Copy, Debug)]
-enum TxPhase {
+pub(super) enum TxPhase {
     /// `BEGIN` (or `BEGIN ... ISOLATION LEVEL ...`) itself failed.
     Begin,
     /// The transaction body closure returned `Err`.
     Body,
     /// The body succeeded but `COMMIT` failed.
     Commit,
+}
+
+/// Keep driver failures intact until the retry decision. Conversion to E can lose
+/// the database cause, for example when a service formats it as a string.
+pub(super) enum AttemptError<E> {
+    Begin(sea_orm::DbErr),
+    Body(E),
+    Commit(sea_orm::DbErr),
+}
+
+impl<E: From<DbError>> AttemptError<E> {
+    pub(super) fn phase(&self) -> TxPhase {
+        match self {
+            Self::Begin(_) => TxPhase::Begin,
+            Self::Body(_) => TxPhase::Body,
+            Self::Commit(_) => TxPhase::Commit,
+        }
+    }
+
+    pub(super) fn into_error(self) -> E {
+        match self {
+            Self::Begin(e) | Self::Commit(e) => E::from(DbError::from(e)),
+            Self::Body(e) => e,
+        }
+    }
 }
 
 impl std::fmt::Display for TxPhase {
@@ -301,7 +301,7 @@ pub fn transaction_id_for_testing() -> Option<u64> {
 ///
 /// - the outer `None` means "not inside a transaction at all";
 /// - `Some(None)` means "inside a transaction opened at the backend default",
-///   which is what `TxConfig::default()` asks for;
+///   as requested by `TxConfig::read_write()` without an isolation override;
 /// - `Some(Some(level))` means the transaction was opened at `level`.
 ///
 /// This records the *request*, not what the backend did with it. That is the
@@ -348,31 +348,29 @@ fn sql_err_kind(err: Option<&sea_orm::SqlErr>) -> &'static str {
 /// `test-support`, though the counter and the task-locals are compiled into
 /// every transaction. The collector comes back with the closure's output so the
 /// caller can fire it after the commit.
-async fn with_tx_guard<F, T>(
+pub(super) fn with_tx_guard<F, T>(
     tx: &DatabaseTransaction,
     isolation: Option<TxIsolationLevel>,
     f: F,
-) -> (T, OnCommit)
+) -> impl Future<Output = (T, OnCommit)>
 where
     F: Future<Output = T>,
 {
     let id = NEXT_TX_ID.fetch_add(1, Ordering::Relaxed);
-    IN_TX
-        .scope(
-            Cell::new(true),
-            TX_ID.scope(
-                Cell::new(id),
-                TX_ISOLATION.scope(
-                    Cell::new(isolation),
-                    TX_ON_COMMIT.scope(RefCell::new(OnCommit::new(tx_addr(tx))), async move {
-                        let output = f.await;
-                        let on_commit = TX_ON_COMMIT.try_with(RefCell::take).unwrap_or_default();
-                        (output, on_commit)
-                    }),
-                ),
+    IN_TX.scope(
+        Cell::new(true),
+        TX_ID.scope(
+            Cell::new(id),
+            TX_ISOLATION.scope(
+                Cell::new(isolation),
+                TX_ON_COMMIT.scope(RefCell::new(OnCommit::new(tx_addr(tx))), async move {
+                    let output = f.await;
+                    let on_commit = TX_ON_COMMIT.try_with(RefCell::take).unwrap_or_default();
+                    (output, on_commit)
+                }),
             ),
-        )
-        .await
+        ),
+    )
 }
 
 /// Database handle for secure operations.
@@ -383,25 +381,21 @@ where
 /// Transaction-bypass is still prevented by the task-local guard: any attempt to call
 /// `conn()` inside a transaction closure fails with `DbError::ConnRequestedInsideTx`.
 ///
-/// Services and repositories must NOT store this type. They should receive
-/// `&impl DBRunner` as a parameter to all methods that need database access.
+/// Store the handle at the transaction boundary. Pass `&impl DBRunner` to
+/// repository operations so that they use the caller’s transaction.
 ///
 /// # Usage
 ///
 /// ```ignore
 /// // At the entrypoint (handler/command)
-/// let db: Db = ctx.db()?;
+/// let db: toolkit_db::Db = ctx.db_required()?.into();
 ///
 /// // Pass runner to service methods
 /// let conn = db.conn()?;
 /// let result = service.do_something(&conn, &scope).await?;
 ///
 /// // Or use a transaction
-/// let (db, result) = db.transaction(|tx| {
-///     Box::pin(async move {
-///         service.do_something(tx, &scope).await
-///     })
-/// }).await;
+/// let result = db.transaction(TxConfig::read_write(), async |tx| service.do_something(tx, &scope).await).await?;
 /// ```
 #[derive(Clone)]
 pub struct Db {
@@ -455,7 +449,7 @@ impl Db {
     /// # Example
     ///
     /// ```ignore
-    /// let db: Db = ctx.db()?;
+    /// let db: toolkit_db::Db = ctx.db_required()?.into();
     /// let conn = db.conn()?;
     ///
     /// // Use conn for queries
@@ -487,10 +481,9 @@ impl Db {
         self.handle.sea_internal_ref().get_database_backend()
     }
 
-    /// Begin a transaction that may write, at the database's default isolation
-    /// ([`Self::begin_tx_with_config`] with [`TxConfig::default`]).
+    /// Begin a transaction with the database's default isolation and access mode.
     pub(crate) async fn begin_tx(&self) -> Result<DatabaseTransaction, sea_orm::DbErr> {
-        self.begin_tx_with_config(TxConfig::default()).await
+        self.begin_tx_with_config(TxConfig::DATABASE_DEFAULTS).await
     }
 
     /// Begin a transaction with `config`'s isolation and access mode. On a `SQLite`
@@ -574,164 +567,39 @@ impl Db {
         self.handle.try_lock(gear, key, config).await
     }
 
-    /// Execute a closure inside a database transaction (borrowed form).
-    ///
-    /// This variant keeps the call site ergonomic for service containers that store a
-    /// reusable DB entrypoint (e.g. `DBProvider`) without exposing `DbHandle`.
-    ///
-    /// # Security
-    ///
-    /// The task-local guard is still enforced: any call to `Db::conn()` within the closure
-    /// will fail with `DbError::ConnRequestedInsideTx`.
-    ///
-    /// # Errors
-    ///
-    /// Returns `DbError` if:
-    /// - starting the transaction fails
-    /// - the closure returns an error
-    /// - commit fails (rollback is attempted on closure error)
-    pub async fn transaction_ref<F, T>(&self, f: F) -> Result<T, DbError>
-    where
-        F: for<'a> FnOnce(
-                &'a DbTx<'a>,
-            )
-                -> Pin<Box<dyn Future<Output = Result<T, DbError>> + Send + 'a>>
-            + Send,
-        T: Send + 'static,
-    {
-        let txn = self.begin_tx().await?;
-        let tx = DbTx { tx: &txn };
-
-        // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
-
-        match res {
-            Ok(v) => {
-                txn.commit().await?;
-                on_commit.fire();
-                Ok(v)
-            }
-            Err(e) => {
-                _ = txn.rollback().await;
-                on_commit.discard();
-                Err(e)
-            }
-        }
-    }
-
-    /// Execute a closure inside a database transaction, mapping infrastructure errors into `E`.
-    ///
-    /// This is the preferred building block for service-facing entrypoints (like `DBProvider`)
-    /// that must return **domain** errors while still acquiring connections internally.
-    ///
-    /// - The transaction closure returns `Result<T, E>` (domain error).
-    /// - Begin/commit failures are `DbError` and are mapped via `E: From<DbError>`.
-    ///
-    /// # Security
-    ///
-    /// The task-local guard is enforced for the duration of the closure.
-    ///
-    /// # Errors
-    ///
-    /// Returns `E` if:
-    /// - starting the transaction fails (mapped from `DbError`)
-    /// - the closure returns an error
-    /// - commit fails (mapped from `DbError`)
-    pub async fn transaction_ref_mapped<F, T, E>(&self, f: F) -> Result<T, E>
-    where
-        E: From<DbError> + Send + 'static,
-        F: for<'a> FnOnce(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
-        T: Send + 'static,
-    {
-        let txn = self
-            .begin_tx()
-            .await
-            .map_err(DbError::from)
-            .map_err(E::from)?;
-        let tx = DbTx { tx: &txn };
-
-        // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
-
-        match res {
-            Ok(v) => {
-                txn.commit().await.map_err(DbError::from).map_err(E::from)?;
-                on_commit.fire();
-                Ok(v)
-            }
-            Err(e) => {
-                _ = txn.rollback().await;
-                on_commit.discard();
-                Err(e)
-            }
-        }
-    }
-
-    /// Execute a closure inside a database transaction with custom configuration
-    /// (isolation level, access mode), mapping infrastructure errors into `E`.
-    ///
-    /// This is the preferred building block for service-facing entrypoints (like `DBProvider`)
-    /// that must return **domain** errors and need non-default transaction settings
-    /// (e.g., `SERIALIZABLE` isolation).
-    ///
-    /// # Security
-    ///
-    /// The task-local guard is enforced for the duration of the closure.
-    ///
-    /// # Errors
-    ///
-    /// Returns `E` if:
-    /// - starting the transaction fails (mapped from `DbError`)
-    /// - the closure returns an error
-    /// - commit fails (mapped from `DbError`)
-    pub async fn transaction_ref_mapped_with_config<F, T, E>(
+    /// Give the retry loop the original error and the phase that failed.
+    async fn run_transaction<F, T, E>(
         &self,
         tx_config: TxConfig,
         f: F,
-    ) -> Result<T, E>
+    ) -> Result<T, AttemptError<E>>
     where
-        E: From<DbError> + Send + 'static,
-        F: for<'a> FnOnce(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
-        T: Send + 'static,
-    {
-        self.transaction_ref_mapped_with_config_tagged(tx_config, f)
-            .await
-            .map_err(|(e, _phase)| e)
-    }
-
-    /// Like [`Self::transaction_ref_mapped_with_config`], but also reports
-    /// *where* in the transaction lifecycle the error came from.
-    ///
-    /// Exists solely so [`Self::transaction_with_retry_max`] can distinguish
-    /// a body failure from a commit failure in its give-up diagnostics
-    /// without duplicating the begin/run/commit sequence --
-    /// `transaction_ref_mapped_with_config` above is now a thin wrapper
-    /// around this that discards the phase tag, so there is exactly one
-    /// place that knows how to run this sequence.
-    async fn transaction_ref_mapped_with_config_tagged<F, T, E>(
-        &self,
-        tx_config: TxConfig,
-        f: F,
-    ) -> Result<T, (E, TxPhase)>
-    where
-        E: From<DbError> + Send + 'static,
-        F: for<'a> FnOnce(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
+        E: Send + 'static,
+        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Send,
         T: Send + 'static,
     {
         let txn = self
-            .begin_tx_with_config(tx_config.clone())
+            .begin_tx_with_config(tx_config)
             .await
-            .map_err(DbError::from)
-            .map_err(E::from)
-            .map_err(|e| (e, TxPhase::Begin))?;
-        let tx = DbTx { tx: &txn };
+            .map_err(AttemptError::Begin)?;
+        let tx = DbTx {
+            tx: &txn,
+            access_mode: tx_config.access_mode.unwrap_or_default(),
+        };
 
         // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, tx_config.isolation, f(&tx)).await;
+        let (res, on_commit) =
+            with_tx_guard(&txn, tx_config.isolation, async { f(&tx).await }).await;
 
+        Self::finish_attempt(txn, res, on_commit).await
+    }
+
+    /// Finalize one guarded attempt from either callback interface.
+    pub(super) async fn finish_attempt<T, E>(
+        txn: DatabaseTransaction,
+        res: Result<T, E>,
+        on_commit: OnCommit,
+    ) -> Result<T, AttemptError<E>> {
         match res {
             Ok(v) => match txn.commit().await {
                 Ok(()) => {
@@ -740,118 +608,18 @@ impl Db {
                 }
                 Err(commit_err) => {
                     on_commit.discard();
-                    Err((E::from(DbError::from(commit_err)), TxPhase::Commit))
+                    Err(AttemptError::Commit(commit_err))
                 }
             },
             Err(e) => {
                 _ = txn.rollback().await;
                 on_commit.discard();
-                Err((e, TxPhase::Body))
+                Err(AttemptError::Body(e))
             }
         }
     }
 
-    /// Execute a closure inside a transaction with bounded retries on transient
-    /// lock-contention failures.
-    ///
-    /// Retry detection is delegated to [`crate::contention::is_retryable_contention`],
-    /// which is backend-aware (`PostgreSQL` serialization failure / deadlock,
-    /// `MySQL`/`InnoDB` deadlock, `SQLite` `BUSY` / `BUSY_SNAPSHOT`). The caller
-    /// supplies a small `extract_db_err` accessor that reaches into the domain
-    /// error `E` and returns the underlying [`sea_orm::DbErr`], if any — that is
-    /// the only piece of glue the helper needs from the caller.
-    ///
-    /// Uses [`DEFAULT_TX_RETRY_ATTEMPTS`] as the attempt budget. Use
-    /// [`Self::transaction_with_retry_max`] if you need to override the budget
-    /// (typically only in tests).
-    ///
-    /// # Parameters
-    ///
-    /// - `tx_config`: Transaction configuration (isolation level + access
-    ///   mode). The helper itself is isolation-agnostic — pick whichever
-    ///   level the operation needs:
-    ///   - [`TxConfig::default()`] — engine default. Right for retry on
-    ///     `SQLite` (BUSY) or `MySQL`/`InnoDB` (deadlocks happen at any
-    ///     isolation level), or for `PostgreSQL` work that doesn't need
-    ///     stronger guarantees than `READ COMMITTED`.
-    ///   - [`TxConfig::serializable()`] — full `SERIALIZABLE`. Right when
-    ///     the body relies on predicate-level invariants (closure-table
-    ///     mutations, hierarchy or uniqueness checks across rows that
-    ///     concurrent writers could insert), so that conflicting reads
-    ///     surface as `40001` and get retried by this helper.
-    ///   - Custom `TxConfig` (e.g. `RepeatableRead` + `ReadOnly`) for
-    ///     reporting paths that want repeatable snapshots without paying
-    ///     the cost of `SERIALIZABLE`.
-    /// - `extract_db_err`: Accessor returning `Some(&DbErr)` if the domain
-    ///   error wraps a database error, `None` otherwise. Returning `None`
-    ///   always short-circuits the retry loop (the failure is non-DB and
-    ///   is propagated immediately).
-    /// - `body`: The transactional work. Called with a fresh `&DbTx` per
-    ///   attempt. Each retry runs in a brand-new transaction, so the
-    ///   closure must be idempotent across attempts (any in-memory state
-    ///   mutated by an earlier attempt must be reset by the closure
-    ///   itself before re-running).
-    ///
-    /// # Behaviour
-    ///
-    /// 1. Begin a transaction with the given `tx_config` and invoke `body`.
-    /// 2. On `Ok`, commit and return.
-    /// 3. On `Err(e)`:
-    ///    - if `extract_db_err(&e)` yields a `DbErr` that
-    ///      [`crate::contention::is_retryable_contention`] flags as
-    ///      retryable for the active backend, and attempts remain, log at
-    ///      `WARN`, wait a small jittered backoff (see
-    ///      `retry_backoff_delay`), and retry;
-    ///    - otherwise, return the error.
-    ///
-    /// On exhausting all attempts the **last** error is returned. The
-    /// backoff only ever runs between a failed attempt and the next retry —
-    /// the success path (first-try or otherwise) never waits.
-    ///
-    /// # Errors
-    ///
-    /// Returns `E` if the transaction fails (after retries) or if any
-    /// infrastructure error mapped from `DbError` occurs.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let result: Result<MyType, MyError> = db
-    ///     .transaction_with_retry(
-    ///         TxConfig::serializable(),
-    ///         MyError::db_err, // fn(&MyError) -> Option<&sea_orm::DbErr>
-    ///         |tx| Box::pin(async move {
-    ///             repo.do_atomic_work(tx).await?;
-    ///             Ok(MyType::default())
-    ///         }),
-    ///     )
-    ///     .await;
-    /// ```
-    pub async fn transaction_with_retry<T, E, X, F>(
-        &self,
-        tx_config: TxConfig,
-        extract_db_err: X,
-        body: F,
-    ) -> Result<T, E>
-    where
-        E: From<DbError> + Send + 'static,
-        T: Send + 'static,
-        X: Fn(&E) -> Option<&sea_orm::DbErr> + Send,
-        F: for<'a> FnMut(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
-    {
-        self.transaction_with_retry_max(tx_config, DEFAULT_TX_RETRY_ATTEMPTS, extract_db_err, body)
-            .await
-    }
-
-    /// Like [`Self::transaction_with_retry`] but with an explicit attempt
-    /// budget. See that method for behaviour and parameter semantics.
-    ///
-    /// `max_attempts` includes the first try (so `1` disables retries). Values
-    /// below `1` are clamped to `1`. Production code should call the default
-    /// variant instead of hard-coding a number here; this method exists mainly
-    /// for tests and for the rare case where a service has a justified reason
-    /// to deviate from the workspace-wide default.
+    /// Retry with a fresh transaction and commit collector on each attempt.
     ///
     /// # Give-up diagnostics
     ///
@@ -869,8 +637,8 @@ impl Db {
     /// `sql_err()` classification. Deliberately not the driver's message:
     /// on `PostgreSQL` and `MySQL` a constraint violation embeds the
     /// conflicting column values, and this is shared infrastructure whose
-    /// logs every gear inherits. Only emitted when `extract_db_err` actually
-    /// found a `DbErr` -- a plain non-database domain error was never a retry
+    /// logs every gear inherits. Emitted for driver errors during begin or commit
+    /// and for body errors with a retry source -- a plain non-database domain error was never a retry
     /// candidate, so logging it here on every occurrence would drown both
     /// outcomes above in noise.
     ///
@@ -878,308 +646,117 @@ impl Db {
     ///
     /// Returns `E` if the transaction fails (after retries) or if any
     /// infrastructure error mapped from `DbError` occurs.
-    pub async fn transaction_with_retry_max<T, E, X, F>(
-        &self,
-        tx_config: TxConfig,
-        max_attempts: u32,
-        extract_db_err: X,
-        mut body: F,
-    ) -> Result<T, E>
+    async fn retry_transaction<T, E, F>(&self, config: TxConfig, max: u32, body: F) -> Result<T, E>
     where
-        E: From<DbError> + Send + 'static,
+        E: crate::HasRetrySource + Send + 'static,
         T: Send + 'static,
-        X: Fn(&E) -> Option<&sea_orm::DbErr> + Send,
-        F: for<'a> FnMut(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
+        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Copy + Send,
     {
-        let max = max_attempts.max(1);
-        let backend = self.backend();
-        let mut attempt: u32 = 1;
-
+        let mut attempt = 1;
         loop {
-            let result = self
-                .transaction_ref_mapped_with_config_tagged(tx_config.clone(), |tx| body(tx))
-                .await;
-
-            match result {
+            match self.run_transaction(config, body).await {
                 Ok(value) => return Ok(value),
-                Err((e, phase)) => {
-                    let db_err = extract_db_err(&e);
-                    let retryable = db_err.is_some_and(|db_err| {
-                        crate::contention::is_retryable_contention(backend, db_err)
-                    });
-                    if retryable && attempt < max {
-                        let next_attempt = attempt + 1;
-                        let delay = retry_backoff_delay(next_attempt);
-                        tracing::warn!(
-                            attempt,
-                            max_attempts = max,
-                            delay = ?delay,
-                            "retrying transaction after retryable failure"
-                        );
-                        // Small jittered backoff so two transactions that
-                        // just collided don't restart in lockstep and
-                        // collide again -- see `retry_backoff_delay`.
-                        tokio::time::sleep(delay).await;
-                        attempt = next_attempt;
-                        continue;
-                    }
-
-                    // Giving up. `e` is returned unchanged below -- this
-                    // block only *observes* the decision already made
-                    // above, it never changes it (no behavior/backoff
-                    // change here, diagnostics only).
-                    //
-                    // Only a recognized database error is worth a give-up
-                    // event: a plain domain error unrelated to the database
-                    // (validation failure, not-found, ...) was never a retry
-                    // candidate in the first place -- logging every such
-                    // exit here would drown the two outcomes this exists to
-                    // make visible in routine noise.
-                    if let Some(db_err) = db_err {
-                        if retryable {
-                            // attempt >= max here: this *was* a recognized
-                            // contention error, but the budget ran out
-                            // before another attempt was possible -- the
-                            // scenario `retry_backoff_delay`'s doc comment
-                            // diagnosed (and this backoff was meant to
-                            // prevent) for
-                            // `membership_first_write_race_exactly_one_tenant_wins`.
-                            tracing::error!(
-                                attempt,
-                                max_attempts = max,
-                                backend = ?backend,
-                                phase = %phase,
-                                retryable,
-                                // Same reasoning as the WARN arm below, and
-                                // the same two fields: neither `DbErr`'s
-                                // `Display` nor `SqlErr`'s payload may reach
-                                // a log line from shared infrastructure. This
-                                // arm runs at ERROR, so it is the more likely
-                                // of the two to be shipped and retained.
-                                sql_err = sql_err_kind(db_err.sql_err().as_ref()),
-                                "transaction retry budget exhausted"
-                            );
-                        } else {
-                            // `is_retryable_contention` looked at this exact
-                            // error and said no. Distinct from budget
-                            // exhaustion above: the fix here, if any, is in
-                            // that classifier, not in the attempt budget or
-                            // backoff.
-                            tracing::warn!(
-                                attempt,
-                                max_attempts = max,
-                                backend = ?backend,
-                                phase = %phase,
-                                retryable,
-                                // Only the classification, never the driver's
-                                // message. Both `DbErr`'s `Display` and
-                                // `SqlErr`'s payload embed the offending
-                                // values on PostgreSQL and MySQL -- a unique
-                                // violation renders as
-                                // `Key (email)=(user@example.com) already
-                                // exists`. This is shared infrastructure, so
-                                // that would put user data in the logs of
-                                // every gear that opens a transaction. The
-                                // error itself is returned to the caller,
-                                // which is where the detail belongs.
-                                sql_err = sql_err_kind(db_err.sql_err().as_ref()),
-                                "transaction failed with a database error not recognized as retryable"
-                            );
-                        }
-                    }
-
-                    return Err(e);
+                Err(error) => {
+                    let source = match &error {
+                        AttemptError::Begin(raw) | AttemptError::Commit(raw) => Some(raw),
+                        AttemptError::Body(e) => e.retry_source().map(|source| source.0),
+                    };
+                    let Some(delay) = self.retry_delay(attempt, max, error.phase(), source) else {
+                        return Err(error.into_error());
+                    };
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
                 }
             }
         }
     }
 
-    /// Execute a closure inside a database transaction.
-    ///
-    /// # Security
-    ///
-    /// This method **consumes** `self` and returns it after the transaction completes.
-    /// This is critical for security: inside the closure, the original `Db` is not
-    /// accessible, so code cannot call `db.conn()` to create a non-transactional runner.
-    ///
-    /// Additionally, a task-local guard is set during the transaction, so any call
-    /// to `conn()` on *any* `Db` instance will fail with `DbError::ConnRequestedInsideTx`.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let db: Db = ctx.db()?;
-    ///
-    /// let (db, result) = db.transaction(|tx| {
-    ///     Box::pin(async move {
-    ///         // Only `tx` is available here
-    ///         service.create_user(tx, &scope, data).await?;
-    ///         Ok(user_id)
-    ///     })
-    /// }).await;
-    ///
-    /// let user_id = result?;
-    /// ```
-    ///
-    /// # Returns
-    ///
-    /// Returns `(Self, Result<T>)` where:
-    /// - `Self` is always returned (even on error) so the connection can be reused
-    /// - `Result<T>` contains the transaction result or error
-    pub async fn transaction<F, T>(self, f: F) -> (Self, anyhow::Result<T>)
-    where
-        F: for<'a> FnOnce(
-                &'a DbTx<'a>,
-            )
-                -> Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>
-            + Send,
-        T: Send + 'static,
-    {
-        let txn = match self.begin_tx().await {
-            Ok(t) => t,
-            Err(e) => return (self, Err(e.into())),
-        };
-        let tx = DbTx { tx: &txn };
+    /// The two callback contracts share classification, budget, telemetry and backoff.
+    pub(super) fn retry_delay(
+        &self,
+        attempt: u32,
+        max: u32,
+        phase: TxPhase,
+        db_err: Option<&sea_orm::DbErr>,
+    ) -> Option<Duration> {
+        let backend = self.backend();
+        let retryable = db_err
+            .is_some_and(|db_err| crate::contention::is_retryable_contention(backend, db_err));
+        if retryable && attempt < max {
+            let next_attempt = attempt + 1;
+            let delay = retry_backoff_delay(next_attempt);
+            tracing::warn!(
+                attempt,
+                max_attempts = max,
+                delay = ?delay,
+                "retrying transaction after retryable failure"
+            );
+            // Small jittered backoff so two transactions that
+            // just collided don't restart in lockstep and
+            // collide again -- see `retry_backoff_delay`.
+            return Some(delay);
+        }
 
-        // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
-
-        match res {
-            Ok(v) => match txn.commit().await {
-                Ok(()) => {
-                    on_commit.fire();
-                    (self, Ok(v))
-                }
-                Err(e) => {
-                    on_commit.discard();
-                    (self, Err(e.into()))
-                }
-            },
-            Err(e) => {
-                _ = txn.rollback().await;
-                on_commit.discard();
-                (self, Err(e))
+        // Only a recognized database error is worth a give-up
+        // event: a plain domain error unrelated to the database
+        // (validation failure, not-found, ...) was never a retry
+        // candidate in the first place -- logging every such
+        // exit here would drown the two outcomes this exists to
+        // make visible in routine noise.
+        if let Some(db_err) = db_err {
+            if retryable {
+                // attempt >= max here: this *was* a recognized
+                // contention error, but the budget ran out
+                // before another attempt was possible -- the
+                // scenario `retry_backoff_delay`'s doc comment
+                // diagnosed (and this backoff was meant to
+                // prevent) for
+                // `membership_first_write_race_exactly_one_tenant_wins`.
+                tracing::error!(
+                    attempt,
+                    max_attempts = max,
+                    backend = ?backend,
+                    phase = %phase,
+                    retryable,
+                    // Same reasoning as the WARN arm below, and
+                    // the same two fields: neither `DbErr`'s
+                    // `Display` nor `SqlErr`'s payload may reach
+                    // a log line from shared infrastructure. This
+                    // arm runs at ERROR, so it is the more likely
+                    // of the two to be shipped and retained.
+                    sql_err = sql_err_kind(db_err.sql_err().as_ref()),
+                    "transaction retry budget exhausted"
+                );
+            } else {
+                // `is_retryable_contention` looked at this exact
+                // error and said no. Distinct from budget
+                // exhaustion above: the fix here, if any, is in
+                // that classifier, not in the attempt budget or
+                // backoff.
+                tracing::warn!(
+                    attempt,
+                    max_attempts = max,
+                    backend = ?backend,
+                    phase = %phase,
+                    retryable,
+                    // Only the classification, never the driver's
+                    // message. Both `DbErr`'s `Display` and
+                    // `SqlErr`'s payload embed the offending
+                    // values on PostgreSQL and MySQL -- a unique
+                    // violation renders as
+                    // `Key (email)=(user@example.com) already
+                    // exists`. This is shared infrastructure, so
+                    // that would put user data in the logs of
+                    // every gear that opens a transaction. The
+                    // error itself is returned to the caller,
+                    // which is where the detail belongs.
+                    sql_err = sql_err_kind(db_err.sql_err().as_ref()),
+                    "transaction failed with a database error not recognized as retryable"
+                );
             }
         }
-    }
 
-    /// Execute a transaction with typed domain errors.
-    ///
-    /// This variant separates infrastructure errors (connection issues, commit failures)
-    /// from domain errors returned by the closure.
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// let (db, result) = db.in_transaction(|tx| {
-    ///     Box::pin(async move {
-    ///         service.create_user(tx, &scope, data).await
-    ///     })
-    /// }).await;
-    ///
-    /// match result {
-    ///     Ok(user) => println!("Created: {:?}", user),
-    ///     Err(TxError::Domain(e)) => println!("Business error: {}", e),
-    ///     Err(TxError::Infra(e)) => println!("DB error: {}", e),
-    /// }
-    /// ```
-    pub async fn in_transaction<T, E, F>(self, f: F) -> (Self, Result<T, TxError<E>>)
-    where
-        T: Send + 'static,
-        E: std::fmt::Debug + std::fmt::Display + Send + 'static,
-        F: for<'a> FnOnce(&'a DbTx<'a>) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>
-            + Send,
-    {
-        use super::tx_error::InfraError;
-
-        let txn = match self.begin_tx().await {
-            Ok(txn) => txn,
-            Err(e) => return (self, Err(TxError::Infra(InfraError::new(e.to_string())))),
-        };
-
-        let tx = DbTx { tx: &txn };
-
-        // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, None, f(&tx)).await;
-
-        match res {
-            Ok(v) => match txn.commit().await {
-                Ok(()) => {
-                    on_commit.fire();
-                    (self, Ok(v))
-                }
-                Err(e) => {
-                    on_commit.discard();
-                    (self, Err(TxError::Infra(InfraError::new(e.to_string()))))
-                }
-            },
-            Err(e) => {
-                _ = txn.rollback().await;
-                on_commit.discard();
-                (self, Err(TxError::Domain(e)))
-            }
-        }
-    }
-
-    /// Execute a transaction with custom configuration (isolation level, access mode).
-    ///
-    /// # Example
-    ///
-    /// ```ignore
-    /// use toolkit_db::secure::{TxConfig, TxIsolationLevel};
-    ///
-    /// let config = TxConfig {
-    ///     isolation: Some(TxIsolationLevel::Serializable),
-    ///     access_mode: None,
-    /// };
-    ///
-    /// let (db, result) = db.transaction_with_config(config, |tx| {
-    ///     Box::pin(async move {
-    ///         // Serializable isolation
-    ///         service.reconcile(tx, &scope).await
-    ///     })
-    /// }).await;
-    /// ```
-    pub async fn transaction_with_config<T, F>(
-        self,
-        config: TxConfig,
-        f: F,
-    ) -> (Self, anyhow::Result<T>)
-    where
-        T: Send + 'static,
-        F: for<'a> FnOnce(
-                &'a DbTx<'a>,
-            )
-                -> Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>
-            + Send,
-    {
-        let txn = match self.begin_tx_with_config(config.clone()).await {
-            Ok(t) => t,
-            Err(e) => return (self, Err(e.into())),
-        };
-        let tx = DbTx { tx: &txn };
-
-        // Run the closure with the transaction guard set
-        let (res, on_commit) = with_tx_guard(&txn, config.isolation, f(&tx)).await;
-
-        match res {
-            Ok(v) => match txn.commit().await {
-                Ok(()) => {
-                    on_commit.fire();
-                    (self, Ok(v))
-                }
-                Err(e) => {
-                    on_commit.discard();
-                    (self, Err(e.into()))
-                }
-            },
-            Err(e) => {
-                _ = txn.rollback().await;
-                on_commit.discard();
-                (self, Err(e))
-            }
-        }
+        None
     }
 
     /// Return database engine identifier for logging/tracing.
@@ -1196,6 +773,59 @@ impl Db {
     }
 }
 
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for super::TxConfig {}
+    impl Sealed for super::TxConfig<super::RetryPolicy> {}
+}
+
+/// The supported [`TxConfig`] states for a particular transaction body and error.
+/// The compiler selects the implementation from the configuration.
+#[diagnostic::on_unimplemented(
+    note = "Retries require a Copy closure and an error implementing HasRetrySource. Borrow captures with `async |tx| ...` or pass `&body` for a reusable closure."
+)]
+pub trait TransactionConfig<F, T, E>: sealed::Sealed {
+    #[doc(hidden)]
+    fn execute(self, db: &Db, body: F) -> impl Future<Output = Result<T, E>>;
+}
+
+impl<F, T, E> TransactionConfig<F, T, E> for TxConfig
+where
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Send,
+    T: Send + 'static,
+    E: From<DbError> + Send + 'static,
+{
+    async fn execute(self, db: &Db, body: F) -> Result<T, E> {
+        db.run_transaction(self, body)
+            .await
+            .map_err(AttemptError::into_error)
+    }
+}
+
+// Keep the diagnostic on TransactionConfig. Otherwise rustc recommends
+// removing with_retry() when a capture fails the nested Copy bound.
+#[diagnostic::do_not_recommend]
+impl<F, T, E> TransactionConfig<F, T, E> for TxConfig<RetryPolicy>
+where
+    F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Copy + Send,
+    T: Send + 'static,
+    E: crate::HasRetrySource + Send + 'static,
+{
+    fn execute(self, db: &Db, body: F) -> impl Future<Output = Result<T, E>> {
+        let TxConfig {
+            isolation,
+            access_mode,
+            retry,
+        } = self;
+        let config = TxConfig {
+            isolation,
+            access_mode,
+            retry: NoRetry,
+        };
+        db.retry_transaction(config, retry.max_attempts, body)
+    }
+}
+
 /// Non-transactional database runner.
 ///
 /// This type borrows from a [`Db`] and can be used to execute queries outside
@@ -1204,7 +834,7 @@ impl Db {
 /// # Security
 ///
 /// - NOT `Clone`: Cannot be duplicated
-/// - Borrows from `Db`: While `DbConn` exists, the `Db` cannot start a transaction
+/// - Borrows the database handle for non-transactional work
 /// - Cannot be constructed by user code: Only `Db::conn()` creates it
 ///
 /// # Example
@@ -1246,25 +876,57 @@ impl std::fmt::Debug for DbConn<'_> {
 /// # Example
 ///
 /// ```ignore
-/// let (db, result) = db.transaction(|tx| {
-///     Box::pin(async move {
-///         Entity::insert(model)
-///             .secure()
-///             .scope_with_model(&scope, &model)?
-///             .exec(tx)
-///             .await?;
-///         Ok(())
-///     })
-/// }).await;
+/// db.transaction(TxConfig::read_write(), async |tx| {
+///     secure_insert::<Entity>(model, &scope, tx).await?;
+///     Ok::<_, DbError>(())
+/// }).await?;
 /// ```
 pub struct DbTx<'a> {
     /// Underlying transaction borrowed for the lifetime of this handle.
     pub(crate) tx: &'a DatabaseTransaction,
+    /// Mode enforced by the runner before issuing a write on this handle.
+    pub(crate) access_mode: TxAccessMode,
 }
 
 impl std::fmt::Debug for DbTx<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DbTx").finish_non_exhaustive()
+    }
+}
+
+impl Db {
+    /// Run an async closure with an explicit read-only or read-write configuration.
+    ///
+    /// The closure can borrow its inputs. Calls to [`Db::conn`] from inside the
+    /// transaction body fail with [`DbError::ConnRequestedInsideTx`].
+    /// The returned future is `Send` when the concrete closure future is `Send`.
+    /// A generic wrapper cannot infer this from `F: Send` alone.
+    ///
+    /// A [`TxConfig::read_only`] handle rejects mutations through `SecureORM`
+    /// and the outbox. [`TxConfig::read_write`] respects session defaults.
+    /// Execute once by default, or retry on contention with [`TxConfig::with_retry`].
+    /// Only retryable configurations require a `Copy` closure and [`crate::HasRetrySource`].
+    /// Each attempt has a fresh transaction. Keep external effects outside the closure.
+    ///
+    /// # Cancellation
+    ///
+    /// This operation is not cancel-safe. Dropping the future during commit can
+    /// leave the outcome unknown. Dropping it during backoff stops further attempts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the last closure, begin or commit error.
+    pub fn transaction<F, T, E>(
+        &self,
+        config: impl TransactionConfig<F, T, E>,
+        body: F,
+    ) -> impl Future<Output = Result<T, E>>
+    where
+        F: for<'a, 'b> AsyncFnOnce(&'a DbTx<'b>) -> Result<T, E> + Send,
+        T: Send + 'static,
+        E: From<DbError> + Send + 'static,
+    {
+        config.execute(self, body)
     }
 }
 

@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use toolkit_db::{DBProvider, DbError, LockConfig};
+use toolkit_db::{DbError, LockConfig, legacy::DBProvider};
 
 use crate::domain::activation::{HeldKey, KeyLocks, LockMetrics, ScanLock};
 use crate::domain::error::DomainError;

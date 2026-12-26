@@ -20,7 +20,7 @@ use bss_ledger::infra::storage::repo::ReferenceRepo;
 use sea_orm::{ConnectionTrait, Database, Statement, TransactionTrait};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 fn pg(sql: impl Into<String>) -> Statement {

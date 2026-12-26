@@ -12,7 +12,7 @@ use github_mirror::domain::scope::{ScopeConfig, SyncScope};
 use github_mirror::infra::storage::sea_orm_repo::{
     SeaOrmActiveSyncRepository, SeaOrmRepoSyncStatusRepository,
 };
-use toolkit_db::{DBProvider, Db, DbError};
+use toolkit_db::{Db, DbError, legacy::DBProvider};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 

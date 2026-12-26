@@ -467,26 +467,27 @@ async fn sqlite_busy_is_classified_as_retryable_contention() -> Result<()> {
     // blocked writer has had its turn. Committing early would release the lock.
     let holder_scope = scope.clone();
     let holder = tokio::spawn(async move {
-        let (_db, res) = db_a
-            .transaction(move |tx| {
-                let scope = holder_scope.clone();
-                Box::pin(async move {
-                    secure_insert::<ent::Entity>(
-                        ent::ActiveModel {
-                            id: Set(Uuid::new_v4()),
-                            tenant_id: Set(tenant_id),
-                        },
-                        &scope,
-                        tx,
-                    )
-                    .await?;
-                    lock_held_tx.send(()).ok();
-                    release_rx.await.ok();
-                    Ok::<(), anyhow::Error>(())
-                })
-            })
-            .await;
-        res
+        toolkit_db::Db::transaction::<_, _, anyhow::Error>(
+            &db_a,
+            toolkit_db::TxConfig::read_write(),
+            async |tx| {
+                let scope = &holder_scope;
+
+                secure_insert::<ent::Entity>(
+                    ent::ActiveModel {
+                        id: Set(Uuid::new_v4()),
+                        tenant_id: Set(tenant_id),
+                    },
+                    scope,
+                    tx,
+                )
+                .await?;
+                lock_held_tx.send(()).ok();
+                release_rx.await.ok();
+                Ok::<(), anyhow::Error>(())
+            },
+        )
+        .await
     });
 
     lock_held_rx
@@ -530,7 +531,7 @@ async fn sqlite_busy_is_classified_as_retryable_contention() -> Result<()> {
 /// abort *either* side once it sees the conflict — not necessarily "whichever
 /// commits second" — so this races both transactions and asserts on whichever
 /// one actually failed, rather than assuming which one it will be. This is the
-/// exact condition `Db::transaction_with_retry` absorbs, and it only works
+/// exact condition `TxConfig::with_retry` absorbs, and it only works
 /// because that retry helper asks `is_retryable_contention`.
 #[cfg(feature = "pg")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -553,10 +554,7 @@ async fn pg_serialization_failure_is_classified_as_retryable_contention() -> Res
 
     let tenant_id = Uuid::new_v4();
     let scope = AccessScope::for_tenants(vec![tenant_id]);
-    let serializable = || toolkit_db::secure::TxConfig {
-        isolation: Some(toolkit_db::secure::TxIsolationLevel::Serializable),
-        access_mode: None,
-    };
+    let serializable = toolkit_db::TxConfig::read_write().serializable();
 
     let (a_read_tx, a_read_rx) = oneshot::channel::<()>();
     let (b_read_tx, b_read_rx) = oneshot::channel::<()>();
@@ -567,55 +565,49 @@ async fn pg_serialization_failure_is_classified_as_retryable_contention() -> Res
     // is not guaranteed to be "whichever commits second".
     let scope_a = scope.clone();
     let a = tokio::spawn(async move {
-        let (_db, res) = db_a
-            .transaction_with_config(serializable(), move |tx| {
-                let scope = scope_a.clone();
-                Box::pin(async move {
-                    let _ = ent::Entity::find()
-                        .secure()
-                        .scope_with(&scope)
-                        .count(tx)
-                        .await?;
-                    a_read_tx.send(()).ok();
-                    b_read_rx.await.ok();
-                    secure_insert::<ent::Entity>(
-                        ent::ActiveModel {
-                            id: Set(Uuid::new_v4()),
-                            tenant_id: Set(tenant_id),
-                        },
-                        &scope,
-                        tx,
-                    )
-                    .await?;
-                    Ok::<(), anyhow::Error>(())
-                })
-            })
-            .await;
-        res
+        toolkit_db::Db::transaction::<_, _, anyhow::Error>(&db_a, serializable, async |tx| {
+            let scope = &scope_a;
+
+            let _ = ent::Entity::find()
+                .secure()
+                .scope_with(scope)
+                .count(tx)
+                .await?;
+            a_read_tx.send(()).ok();
+            b_read_rx.await.ok();
+            secure_insert::<ent::Entity>(
+                ent::ActiveModel {
+                    id: Set(Uuid::new_v4()),
+                    tenant_id: Set(tenant_id),
+                },
+                scope,
+                tx,
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
     });
 
-    let (_db_b, res_b) = db_b
-        .transaction_with_config(serializable(), move |tx| {
-            let scope = scope.clone();
-            Box::pin(async move {
-                let _ = ent::Entity::find()
-                    .secure()
-                    .scope_with(&scope)
-                    .count(tx)
-                    .await?;
-                b_read_tx.send(()).ok();
-                a_read_rx.await.ok();
-                secure_insert::<ent::Entity>(
-                    ent::ActiveModel {
-                        id: Set(Uuid::new_v4()),
-                        tenant_id: Set(tenant_id),
-                    },
-                    &scope,
-                    tx,
-                )
+    let res_b =
+        toolkit_db::Db::transaction::<_, _, anyhow::Error>(&db_b, serializable, async |tx| {
+            let _ = ent::Entity::find()
+                .secure()
+                .scope_with(&scope)
+                .count(tx)
                 .await?;
-                Ok::<(), anyhow::Error>(())
-            })
+            b_read_tx.send(()).ok();
+            a_read_rx.await.ok();
+            secure_insert::<ent::Entity>(
+                ent::ActiveModel {
+                    id: Set(Uuid::new_v4()),
+                    tenant_id: Set(tenant_id),
+                },
+                &scope,
+                tx,
+            )
+            .await?;
+            Ok::<(), anyhow::Error>(())
         })
         .await;
 
@@ -635,14 +627,14 @@ async fn pg_serialization_failure_is_classified_as_retryable_contention() -> Res
         }
     };
 
-    // Whichever transaction lost the conflict may have failed on the plain
-    // `.count()` read (a bare `sea_orm::DbErr`) or on `secure_insert` (which
-    // wraps it as `ScopeError::Db(DbErr)`). `ScopeError::Db`'s `#[from]` gives
-    // it a `source()` pointing at the `DbErr`, so walk the chain rather than
-    // assuming which shape came back.
+    // A statement can fail with a bare or nested SeaORM error. A failure at
+    // COMMIT is wrapped in DbError::Sea, whose transparent source skips DbErr.
     let db_err = failed
         .chain()
-        .find_map(|e| e.downcast_ref::<sea_orm::DbErr>())
+        .find_map(|e| match e.downcast_ref::<toolkit_db::DbError>() {
+            Some(toolkit_db::DbError::Sea(inner)) => Some(inner),
+            _ => e.downcast_ref::<sea_orm::DbErr>(),
+        })
         .ok_or_else(|| {
             anyhow::anyhow!("expected a sea_orm::DbErr in the error chain, got: {failed}")
         })?;

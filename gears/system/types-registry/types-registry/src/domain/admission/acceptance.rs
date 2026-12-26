@@ -31,7 +31,7 @@ use gts::{GTS_ID_URI_PREFIX, GtsId, GtsIdSegment};
 use serde_json::Value;
 use time::OffsetDateTime;
 use toolkit_db::secure::{AccessScope, ScopeError};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 

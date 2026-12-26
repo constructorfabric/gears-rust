@@ -9,7 +9,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
-use toolkit_db::{DBProvider, DbError, DbTx};
+use toolkit_db::{DbError, DbTx, legacy::DBProvider};
 use uuid::Uuid;
 
 use common::{PausePoint, TestDir, TestStores, allow_all, stores, test_db, test_db_file};

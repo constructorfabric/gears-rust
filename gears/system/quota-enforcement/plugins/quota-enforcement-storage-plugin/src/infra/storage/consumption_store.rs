@@ -28,6 +28,7 @@ use quota_enforcement_sdk::{
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, ScopeError};
 use toolkit_db::{Db, DbError};
 use toolkit_security::AccessScope;

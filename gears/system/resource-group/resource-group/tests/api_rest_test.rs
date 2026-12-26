@@ -29,7 +29,8 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::api::operation_builder::OperationSpec;
 use toolkit_db::{
-    ConnectOpts, DBProvider, DbError, connect_db, migration_runner::run_migrations_for_testing,
+    ConnectOpts, DbError, connect_db, legacy::DBProvider,
+    migration_runner::run_migrations_for_testing,
 };
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 

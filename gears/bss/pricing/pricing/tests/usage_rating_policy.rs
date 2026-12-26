@@ -551,7 +551,13 @@ async fn legacy_published_usage_upgrades_without_inventing_policy_and_keeps_reso
     run_migrations_for_testing(&db, BssPricingGear::default().migrations())
         .await
         .unwrap();
-    let f = Fixture::on(toolkit_db::DBProvider::new(db), tenant, dsn, catalog).await;
+    let f = Fixture::on(
+        toolkit_db::legacy::DBProvider::new(db),
+        tenant,
+        dsn,
+        catalog,
+    )
+    .await;
     let stored = price_book_entry_repo::find(&f.db.conn().unwrap(), &scope(&f), tenant, entry)
         .await
         .unwrap()
@@ -784,7 +790,7 @@ async fn a_digest_collision_is_an_integrity_error_not_content_reuse() {
 async fn postgres_policy_authoring_uses_the_same_content_key_and_receipt() {
     let pg = pg_support::Pg::applied().await;
     let f = Fixture::on(
-        toolkit_db::DBProvider::new(pg.db().await),
+        toolkit_db::legacy::DBProvider::new(pg.db().await),
         Uuid::new_v4(),
         plan_support::entry_support::TestDsn::of(pg.url(true)),
         Arc::new(Script::default()),

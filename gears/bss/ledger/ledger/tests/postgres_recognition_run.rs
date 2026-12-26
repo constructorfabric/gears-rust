@@ -58,8 +58,9 @@ use chrono::NaiveDate;
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -565,7 +566,7 @@ async fn over_recognition_blocked_at_per_schedule_check_with_sibling_positive() 
     let err = provider
         .db()
         .transaction_ref_mapped_with_config(
-            toolkit_db::secure::TxConfig::serializable(),
+            toolkit_db::legacy::TxConfig::serializable(),
             move |txn| {
                 Box::pin(async move {
                     repo.add_recognized(txn, &cap_scope, tenant, &cap_schedule, &usd_cents(1))

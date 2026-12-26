@@ -16,7 +16,7 @@ use sea_orm::EntityTrait;
 use serde_json::json;
 use tokio::sync::Notify;
 use toolkit_canonical_errors::CanonicalError;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::secure::SecureEntityExt;
 use toolkit_gts::GtsInstanceId;
 use toolkit_security::{AccessScope, PlatformSecurityContext};

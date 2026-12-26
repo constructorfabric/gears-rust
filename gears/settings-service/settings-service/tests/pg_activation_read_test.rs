@@ -28,7 +28,7 @@ use cf_gears_settings_service::audit::{
 };
 use cf_gears_settings_service::infra::storage::audit_store::{AuditStore, reports_select};
 use sea_orm::{ConnectionTrait, QueryTrait, Statement, TransactionTrait};
-use toolkit_db::{DBProvider, connect_db};
+use toolkit_db::{connect_db, legacy::DBProvider};
 use toolkit_odata::{CursorV1, ODataQuery};
 use toolkit_security::AccessScope;
 use uuid::Uuid;

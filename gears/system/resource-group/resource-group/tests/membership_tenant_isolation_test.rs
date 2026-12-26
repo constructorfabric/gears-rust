@@ -22,7 +22,7 @@ use resource_group::domain::membership_service::MembershipService;
 use resource_group::domain::repo::{MemberTypes, MembershipRepositoryTrait};
 use resource_group::infra::storage::group_repo::GroupRepository;
 use resource_group::infra::storage::membership_repo::MembershipRepository;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::GTS_ID_PREFIX;
 use toolkit_odata::ODataQuery;
 use toolkit_security::{AccessScope, ScopeConstraint, ScopeFilter, pep_properties};

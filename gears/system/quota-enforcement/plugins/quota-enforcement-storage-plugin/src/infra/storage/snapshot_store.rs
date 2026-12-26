@@ -28,7 +28,9 @@ use quota_enforcement_sdk::{
     StorageError,
 };
 use time::OffsetDateTime;
-use toolkit_db::secure::{DBRunner, TxAccessMode, TxConfig, TxIsolationLevel};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{DBRunner, TxAccessMode, TxIsolationLevel};
 use toolkit_security::AccessScope;
 
 use uuid::Uuid;

@@ -2,13 +2,14 @@
 use super::*;
 use crate::test_support::{at, test_db};
 use sea_orm::{ColumnTrait, Condition};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::SecureEntityExt;
 const TENANT: Uuid = Uuid::from_u128(0x7e_11);
 const PRODUCT: Uuid = Uuid::from_u128(0xf0_01);
 const AUDIT: Uuid = Uuid::from_u128(0xa0_01);
 /// A migrated database and its DSN, which the test holds for its life (the directory goes with it).
 async fn harness() -> (
-    toolkit_db::DBProvider<toolkit_db::DbError>,
+    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     crate::test_support::TestDsn,
 ) {
     let (db, _, _, dsn) = test_db().await;
@@ -98,7 +99,7 @@ async fn audit_rolls_back_with_the_act_and_foreign_scope_cannot_write_it() {
     let result = db
         .db()
         .transaction_with_retry::<(), toolkit_db::DbError, _, _>(
-            toolkit_db::secure::TxConfig::default(),
+            toolkit_db::legacy::TxConfig::default(),
             |_| None,
             move |tx| {
                 let scope = tx_scope.clone();

@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
-use toolkit_db::secure::{ScopeError, TxConfig, TxIsolationLevel};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{ScopeError, TxIsolationLevel};
 use toolkit_db::{Db, DbTx};
 use toolkit_security::AccessScope;
 use uuid::Uuid;

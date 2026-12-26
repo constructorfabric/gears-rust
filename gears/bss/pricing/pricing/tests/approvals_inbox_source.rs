@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, SecureUpdateExt};
 use toolkit_security::SecurityContext;
 use tower::ServiceExt;
@@ -1260,7 +1261,7 @@ async fn escalates_at_is_served_as_the_submitted_order_with_every_key_null() {
 async fn postgres_search_matches_the_served_book() {
     let pg = pg_support::Pg::applied().await;
     let f = Fixture::on(
-        toolkit_db::DBProvider::<toolkit_db::DbError>::new(pg.db().await),
+        toolkit_db::legacy::DBProvider::<toolkit_db::DbError>::new(pg.db().await),
         Uuid::new_v4(),
         entry_support::TestDsn::of(pg.url(true)),
         Arc::new(Script::default()),

@@ -50,7 +50,7 @@ use toolkit::lifecycle::WithLifecycle;
 use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx, RestApiCapability};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use types_registry_sdk::testing::MockTypesRegistryClient;
 use types_registry_sdk::{

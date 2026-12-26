@@ -545,8 +545,8 @@ async fn postgres_boot_registers_unavailable_sdk_and_shutdown_is_cooperative() -
     )
     .await?;
     let hub = dependencies();
-    let ctx =
-        context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
+    let ctx = context(Some(config()), Arc::clone(&hub))
+        .with_db(toolkit_db::legacy::DBProvider::new(db.clone()));
     let gear = Arc::new(BssOrdersGear::default());
     // The host's DB phase runs the gear's migrations before init.
     toolkit_db::migration_runner::run_migrations_for_testing(&db, gear.migrations()).await?;
@@ -705,7 +705,7 @@ async fn postgres_boot_registers_unavailable_sdk_and_shutdown_is_cooperative() -
     // Without an admitted publication, on a real DB, init cannot install the local provider.
     let hub = dependencies();
     let ctx = unpublished_context(Some(config()), Arc::clone(&hub))
-        .with_db(toolkit_db::DBProvider::new(db));
+        .with_db(toolkit_db::legacy::DBProvider::new(db));
     assert!(BssOrdersGear::default().init(&ctx).await.is_err());
     assert!(hub.get::<dyn OrdersV1>().is_err());
     Ok(())
@@ -879,7 +879,7 @@ async fn boot_promotes_the_date_policy_and_refuses_a_missing_default() -> anyhow
     for _ in 0..2 {
         let hub = dependencies();
         let ctx = context(Some(cfg.clone()), Arc::clone(&hub))
-            .with_db(toolkit_db::DBProvider::new(db.clone()));
+            .with_db(toolkit_db::legacy::DBProvider::new(db.clone()));
         let boot = BssOrdersGear::default();
         boot.init(&ctx).await?;
         boot.post_init(&ctx).await?;
@@ -893,7 +893,8 @@ async fn boot_promotes_the_date_policy_and_refuses_a_missing_default() -> anyhow
     let mut bad = cfg.clone();
     bad["date_policy"]["retired_overrides"] = json!(["00000000-0000-0000-0000-00000000000a"]);
     let hub = dependencies();
-    let ctx = context(Some(bad), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
+    let ctx = context(Some(bad), Arc::clone(&hub))
+        .with_db(toolkit_db::legacy::DBProvider::new(db.clone()));
     assert!(BssOrdersGear::default().init(&ctx).await.is_err());
     assert!(hub.get::<dyn OrdersV1>().is_err());
     // Without the platform default (removable only by bypassing the guards) startup fails.
@@ -901,7 +902,7 @@ async fn boot_promotes_the_date_policy_and_refuses_a_missing_default() -> anyhow
     for config in [config(), cfg] {
         let hub = dependencies();
         let ctx = context(Some(config), Arc::clone(&hub))
-            .with_db(toolkit_db::DBProvider::new(db.clone()));
+            .with_db(toolkit_db::legacy::DBProvider::new(db.clone()));
         let boot = BssOrdersGear::default();
         boot.init(&ctx).await?;
         let error = boot.post_init(&ctx).await.unwrap_err();
@@ -915,7 +916,8 @@ async fn boot_promotes_the_date_policy_and_refuses_a_missing_default() -> anyhow
 async fn unsupported_database_cannot_publish_a_client() -> anyhow::Result<()> {
     let hub = dependencies();
     let db = toolkit_db::connect_db("sqlite::memory:", toolkit_db::ConnectOpts::default()).await?;
-    let ctx = context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
+    let ctx =
+        context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::legacy::DBProvider::new(db));
     let error = BssOrdersGear::default().init(&ctx).await.unwrap_err();
     assert!(error.to_string().contains("PostgreSQL is required"));
     assert!(hub.get::<dyn OrdersV1>().is_err());
@@ -948,7 +950,8 @@ async fn serve_binds_the_real_producer_and_stops_its_workers() -> anyhow::Result
     hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(
         crate::infra::events::test_support::root(1_000, None),
     );
-    let ctx = context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
+    let ctx =
+        context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::legacy::DBProvider::new(db));
     gear.init(&ctx).await?;
     gear.post_init(&ctx).await?;
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -1038,7 +1041,8 @@ async fn store_loss_stops_readiness_without_a_restart_loop() -> anyhow::Result<(
     hub.register::<dyn tenant_resolver_sdk::TenantResolverClient>(
         crate::infra::events::test_support::root(1_000, None),
     );
-    let ctx = context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
+    let ctx =
+        context(Some(config()), Arc::clone(&hub)).with_db(toolkit_db::legacy::DBProvider::new(db));
     gear.init(&ctx).await?;
     gear.post_init(&ctx).await?;
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -1138,7 +1142,7 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
         "client_secret": "fixture"
     }]});
     let boot = |cfg: Value, hub: Arc<toolkit::ClientHub>| {
-        let ctx = context(Some(cfg), hub).with_db(toolkit_db::DBProvider::new(db.clone()));
+        let ctx = context(Some(cfg), hub).with_db(toolkit_db::legacy::DBProvider::new(db.clone()));
         async move {
             let gear = BssOrdersGear::default();
             gear.init(&ctx).await?;
@@ -1231,7 +1235,7 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
     let hub = dependencies();
     with_catalog(&hub);
     let ctx = context(Some(with_identities.clone()), Arc::clone(&hub))
-        .with_db(toolkit_db::DBProvider::new(db.clone()));
+        .with_db(toolkit_db::legacy::DBProvider::new(db.clone()));
     let gear = BssOrdersGear::default();
     gear.init(&ctx).await?;
     let early = hub.get::<dyn OrdersV1>()?;
@@ -1250,8 +1254,8 @@ async fn boot_binds_the_gate_ports_and_names_every_missing_provider() -> anyhow:
     // per read.
     let hub = dependencies();
     with_catalog(&hub);
-    let ctx =
-        context(Some(with_identities), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db));
+    let ctx = context(Some(with_identities), Arc::clone(&hub))
+        .with_db(toolkit_db::legacy::DBProvider::new(db));
     let gear = BssOrdersGear::default();
     gear.init(&ctx).await?;
     let early = hub
@@ -1321,7 +1325,7 @@ async fn dev_build_mounts_the_submit_route() -> anyhow::Result<()> {
     )?;
     let mut cfg = config();
     cfg["gate"] = json!({"dev_stubs": true, "dev_stub_fixture": fixture});
-    let ctx = context(Some(cfg), dependencies()).with_db(toolkit_db::DBProvider::new(db));
+    let ctx = context(Some(cfg), dependencies()).with_db(toolkit_db::legacy::DBProvider::new(db));
     gear.init(&ctx).await?;
     let booted = gear.post_init(&ctx).await;
     std::fs::remove_file(&fixture)?;
@@ -1648,8 +1652,8 @@ async fn postgres_boot_attests_class_connections_and_schedules_the_workers() -> 
     let mut excess = cfg.clone();
     excess["maintenance"]["connections"]["verifier"] = dsn("postgres", "postgres");
     let hub = dependencies();
-    let ctx =
-        context(Some(excess), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
+    let ctx = context(Some(excess), Arc::clone(&hub))
+        .with_db(toolkit_db::legacy::DBProvider::new(db.clone()));
     let error = gear.init(&ctx).await.unwrap_err().to_string();
     assert!(
         error.contains("`verifier`") && error.contains("outside"),
@@ -1663,8 +1667,8 @@ async fn postgres_boot_attests_class_connections_and_schedules_the_workers() -> 
     // A wrong-role login lacks its grants and refuses init too.
     let mut wrong = cfg.clone();
     wrong["maintenance"]["connections"]["retention"] = dsn("e2e_maintenance", "fixture");
-    let ctx =
-        context(Some(wrong), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
+    let ctx = context(Some(wrong), Arc::clone(&hub))
+        .with_db(toolkit_db::legacy::DBProvider::new(db.clone()));
     let error = gear.init(&ctx).await.unwrap_err().to_string();
     assert!(
         error.contains("`retention`") && error.contains("lacks"),
@@ -1672,7 +1676,8 @@ async fn postgres_boot_attests_class_connections_and_schedules_the_workers() -> 
     );
     // Proper provisioning boots and schedules exactly the configured workers.
     let hub = dependencies();
-    let ctx = context(Some(cfg), Arc::clone(&hub)).with_db(toolkit_db::DBProvider::new(db.clone()));
+    let ctx = context(Some(cfg), Arc::clone(&hub))
+        .with_db(toolkit_db::legacy::DBProvider::new(db.clone()));
     gear.init(&ctx).await?;
     gear.post_init(&ctx).await?;
     let cancel = tokio_util::sync::CancellationToken::new();

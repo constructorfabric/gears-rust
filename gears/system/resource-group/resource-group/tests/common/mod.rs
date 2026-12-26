@@ -20,9 +20,11 @@ use authz_resolver_sdk::{
 };
 use sea_orm_migration::MigratorTrait;
 use toolkit::api::canonical_prelude::CanonicalError;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::test_support::QueryRecorder;
 use toolkit_db::{
-    ConnectOpts, DBProvider, DbError, connect_db, migration_runner::run_migrations_for_testing,
+    ConnectOpts, DbError, connect_db, legacy::DBProvider,
+    migration_runner::run_migrations_for_testing,
 };
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 

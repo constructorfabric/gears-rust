@@ -27,7 +27,8 @@ use cluster_sdk::ClusterCacheV1;
 use cluster_sdk::cache::{PutRequest, Ttl};
 use event_broker_sdk::ConsumerGroupId;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, Set};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{Outbox, TraceSubscription};
 use toolkit_db::secure::{
     SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureOnConflict, secure_insert,

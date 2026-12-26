@@ -11,7 +11,7 @@ use authz_resolver_sdk::{
 };
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit_db::secure::DBRunner;
-use toolkit_db::{DBProvider, Db};
+use toolkit_db::{Db, legacy::DBProvider};
 use toolkit_security::{AccessScope, PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
 

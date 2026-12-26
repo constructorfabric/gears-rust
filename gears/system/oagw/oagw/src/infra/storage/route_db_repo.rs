@@ -31,11 +31,12 @@ use sea_orm::{
     QueryFilter, QuerySelect, RelationTrait, Select,
 };
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{
     AccessScope, DBRunner, DbTx, ScopeError, SecureDeleteExt, SecureEntityExt, SecureUpdateExt,
     secure_insert, secure_insert_many,
 };
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use super::entity::{

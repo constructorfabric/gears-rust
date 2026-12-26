@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use toolkit_db::{DBProvider, Db};
+use toolkit_db::{Db, legacy::DBProvider};
 use uuid::Uuid;
 
 use super::registry_state_db_repo::DbRegistryStateStore;

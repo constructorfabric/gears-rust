@@ -498,7 +498,7 @@ async fn the_hubs_declaration_read_is_products_after_the_gears_init() {
         hub.clone(),
         tokio_util::sync::CancellationToken::new(),
     )
-    .with_db(toolkit_db::DBProvider::new(db))
+    .with_db(toolkit_db::legacy::DBProvider::new(db))
     // The manifest the runtime would have published, and admitted, before `init`.
     .with_gts_publication_manifest_for_test(Arc::new(
         toolkit::gts_publication::GtsPublicationCapability::descriptor(&gear)

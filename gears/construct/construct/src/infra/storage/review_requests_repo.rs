@@ -8,7 +8,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QuerySelect};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::odata::LimitCfg;
 use toolkit_db::odata::sea_orm_filter::{
     FieldToColumn, ODataFieldMapping, PaginateOdataTryError, paginate_odata_try,

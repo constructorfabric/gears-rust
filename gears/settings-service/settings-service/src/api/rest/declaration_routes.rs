@@ -11,7 +11,7 @@ use toolkit::api::operation_builder::{
     OperationBuilderODataExt, ParamSpec, ResponseHeaderSpec, ResponseHeaderType,
 };
 use toolkit::api::{OpenApiRegistry, OperationBuilder};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 
 use toolkit::api::canonical_prelude::StatusCode;
 

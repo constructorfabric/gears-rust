@@ -120,7 +120,7 @@ pub async fn revival_report(
     Extension(ctx): Extension<SecurityContext>,
     Extension(admin): Extension<Arc<ConcreteDeclarationAdmin>>,
     Extension(resolver): Extension<Arc<ConcreteResolver>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Query(params): Query<RevivalParams>,

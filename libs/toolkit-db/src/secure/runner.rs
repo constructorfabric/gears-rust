@@ -10,6 +10,7 @@
 //! This ensures that only `DbConn` and `DbTx` can be used as database runners,
 //! preventing user code from creating custom runners that could bypass transaction isolation.
 
+use super::TxAccessMode;
 use super::db::{DbConn, DbTx};
 use super::secure_conn::{SecureConn, SecureTx};
 
@@ -28,22 +29,7 @@ pub enum SeaOrmRunner<'a> {
     Tx(&'a sea_orm::DatabaseTransaction),
 }
 
-impl<'a> SeaOrmRunner<'a> {
-    /// Erase the connection/transaction distinction into `SeaORM`'s own executor enum.
-    ///
-    /// `ConnectionTrait` gained generic methods in `SeaORM` 2.0 and is therefore no
-    /// longer dyn-compatible, so `&dyn ConnectionTrait` is not an option for code
-    /// that has to accept "either a pool or a transaction". `DatabaseExecutor` is
-    /// `SeaORM`'s replacement for exactly that: it implements `ConnectionTrait` (and
-    /// `TransactionTrait`), so callers keep using `.all(exec)` / `.exec(exec)` as
-    /// before, without this crate going generic over the executor.
-    pub(crate) fn executor(&self) -> sea_orm::DatabaseExecutor<'a> {
-        match *self {
-            Self::Conn(c) => sea_orm::DatabaseExecutor::Connection(c),
-            Self::Tx(t) => sea_orm::DatabaseExecutor::Transaction(t),
-        }
-    }
-
+impl SeaOrmRunner<'_> {
     /// Which SQL dialect to render for.
     ///
     /// `DBRunner` is deliberately method-free, so callers that must build a
@@ -58,10 +44,40 @@ impl<'a> SeaOrmRunner<'a> {
     }
 }
 
+/// A runner checked for write access before entering a mutation helper.
+/// The private field keeps construction inside this module.
+pub struct WriteRunner<'a>(SeaOrmRunner<'a>);
+
+impl<'a> WriteRunner<'a> {
+    /// Return a checked runner only when the handle allows mutations.
+    pub(crate) fn new(db: &'a (impl DBRunner + ?Sized)) -> Option<Self> {
+        (db.access_mode() == TxAccessMode::ReadWrite).then(|| Self(db.as_seaorm()))
+    }
+
+    /// Provide a `SeaORM` executor only after the runner passed the access check.
+    pub(crate) fn executor(&self) -> sea_orm::DatabaseExecutor<'a> {
+        match self.0 {
+            SeaOrmRunner::Conn(c) => sea_orm::DatabaseExecutor::Connection(c),
+            SeaOrmRunner::Tx(t) => sea_orm::DatabaseExecutor::Transaction(t),
+        }
+    }
+
+    /// Borrow the underlying executor after the write access check.
+    pub(crate) fn as_runner(&self) -> &SeaOrmRunner<'a> {
+        &self.0
+    }
+}
+
 /// Internal-only bridge to `SeaORM`'s executor types.
 pub trait DBRunnerInternal: sealed::Sealed + Send + Sync {
     /// Returns the underlying `SeaORM` executor for this runner.
     fn as_seaorm(&self) -> SeaOrmRunner<'_>;
+
+    /// Ordinary connections use the database defaults. Both transaction
+    /// handles carry the mode requested by the caller, even on SQLite.
+    fn access_mode(&self) -> TxAccessMode {
+        TxAccessMode::ReadWrite
+    }
 
     /// How a top-level transaction this runner begins starts on `SQLite`.
     ///
@@ -100,6 +116,10 @@ impl DBRunnerInternal for DbTx<'_> {
     fn as_seaorm(&self) -> SeaOrmRunner<'_> {
         SeaOrmRunner::Tx(self.tx)
     }
+
+    fn access_mode(&self) -> TxAccessMode {
+        self.access_mode
+    }
 }
 impl DBRunner for DbTx<'_> {}
 
@@ -113,10 +133,22 @@ impl DBRunnerInternal for SecureConn {
 }
 impl DBRunner for SecureConn {}
 
+impl sealed::Sealed for super::OwnedTransactions {}
+impl DBRunnerInternal for super::OwnedTransactions {
+    fn as_seaorm(&self) -> SeaOrmRunner<'_> {
+        self.0.as_seaorm()
+    }
+}
+impl DBRunner for super::OwnedTransactions {}
+
 impl sealed::Sealed for SecureTx<'_> {}
 impl DBRunnerInternal for SecureTx<'_> {
     fn as_seaorm(&self) -> SeaOrmRunner<'_> {
         SeaOrmRunner::Tx(self.tx)
+    }
+
+    fn access_mode(&self) -> TxAccessMode {
+        self.access_mode
     }
 }
 impl DBRunner for SecureTx<'_> {}

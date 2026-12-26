@@ -13,7 +13,7 @@ use testcontainers::ImageExt;
 use testcontainers::runners::AsyncRunner;
 use time::OffsetDateTime;
 use time::macros::datetime;
-use toolkit_db::{DBProvider, DbError, DbTx};
+use toolkit_db::{DbError, DbTx, legacy::DBProvider};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 

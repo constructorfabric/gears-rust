@@ -10,7 +10,9 @@ use bss_approval::{
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::Arc};
 use time::{Date, OffsetDateTime, macros::datetime};
-use toolkit_db::secure::{DbTx, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::DbTx;
 use toolkit_db::{ConnectOpts, Db, DbError, connect_db};
 use uuid::Uuid;
 

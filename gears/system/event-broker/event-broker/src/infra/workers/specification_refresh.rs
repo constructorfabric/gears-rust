@@ -49,7 +49,7 @@ pub enum ProvisioningWait {
 
 pub struct SpecificationRefreshWorker {
     client: Arc<dyn PlatformTypesRegistryApi>,
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     config: EventBrokerConfig,
     tick: Duration,
     provisioning: Option<Provisioning>,
@@ -67,7 +67,7 @@ impl SpecificationRefreshWorker {
     #[must_use]
     pub fn new(
         client: Arc<dyn PlatformTypesRegistryApi>,
-        db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+        db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
         config: EventBrokerConfig,
         tick: Duration,
     ) -> Self {

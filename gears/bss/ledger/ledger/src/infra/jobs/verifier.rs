@@ -32,8 +32,9 @@ use std::sync::Arc;
 
 use bss_ledger_sdk::SourceDocType;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, FromQueryResult, QuerySelect};
-use toolkit_db::secure::{AccessScope, SecureEntityExt, TxConfig};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{AccessScope, SecureEntityExt};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

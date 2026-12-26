@@ -126,8 +126,16 @@ pub use sqlite::sqlite_file_dsn;
 // Re-export secure database types for convenience
 pub use secure::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
 
-// Re-export service-friendly provider
-pub use db_provider::DBProvider;
+pub use db_provider::{DBProvider, HasRetrySource, RetrySource};
+pub use secure::{OwnedTransactions as SecureConn, TxConfig};
+
+/// Temporary boxed transaction API for services that have not yet migrated.
+pub mod legacy {
+    pub use crate::Db;
+    pub use crate::outbox::transaction::legacy::in_transaction;
+    pub use crate::secure::SecureConn;
+    pub use crate::secure::legacy::{DBProvider, DbExt, InfraError, OwnedDbExt, TxConfig, TxError};
+}
 
 /// Connect and return a secure `Db` (no `DbHandle` exposure).
 ///
@@ -280,13 +288,13 @@ pub enum DbError {
     ///
     /// ```ignore
     /// // Wrong - fails with ConnRequestedInsideTx
-    /// db.transaction(|_tx| {
+    /// db.transaction(TxConfig::read_write(), async |_tx| {
     ///     let conn = some_db.conn()?;  // Error!
     ///     ...
     /// });
     ///
     /// // Correct - use the transaction runner
-    /// db.transaction(|tx| {
+    /// db.transaction(TxConfig::read_write(), async |tx| {
     ///     Entity::find().secure().scope_with(&scope).one(tx).await?;
     ///     ...
     /// });
@@ -646,7 +654,7 @@ impl DbHandle {
     }
 
     // NOTE: We intentionally do not expose raw SQL transactions from `DbHandle`.
-    // Use `SecureConn::transaction` for application-level atomic operations.
+    // Use `DBProvider::transaction` for application-level atomic operations.
 
     /// **Test-only**: attach a `SeaORM` metric callback to the underlying
     /// connection. See [`connect_db_with_metric_callback`] for why this must

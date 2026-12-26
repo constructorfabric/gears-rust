@@ -47,6 +47,7 @@ mod transactional {
     //! The mutation and its record share one commit, over a real database.
 
     use std::sync::Arc;
+    use toolkit_db::legacy::DbExt;
 
     use toolkit_odata::ODataQuery;
     use toolkit_security::{AccessScope, SecurityContext};

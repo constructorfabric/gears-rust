@@ -34,7 +34,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 use toolkit_db::secure::{AccessScope, DBRunner, DbTx, SecureEntityExt, SecureInsertExt};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use crate::domain::instant::format_rfc3339;

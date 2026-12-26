@@ -22,7 +22,7 @@ use toolkit::{
     DatabaseCapability, Gear, GearCtx, Healthcheck, HealthcheckResult, HealthcheckStatus,
     RestApiCapability,
 };
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use tracing::{Instrument, error, info, info_span, warn};
 use types_registry_sdk::PlatformTypesRegistryApi;
 

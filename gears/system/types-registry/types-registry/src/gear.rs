@@ -11,7 +11,7 @@ use toolkit::lifecycle::ReadySignal;
 use toolkit::{ClientHub, Gear, GearCtx, RestApiCapability};
 use toolkit_contract::policy::PolicyStack;
 use toolkit_db::outbox::OutboxHandle;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::{all_inventory_instances, all_inventory_type_schemas};
 use tracing::{debug, info};
 use types_registry_sdk::{

@@ -44,7 +44,7 @@
 
 use std::sync::Arc;
 
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 
 use crate::infra::events::publisher::LedgerEventPublisher;
 

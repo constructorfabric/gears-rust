@@ -61,9 +61,10 @@ use sea_orm_migration::MigratorTrait;
 use secrecy::SecretString;
 use serde_json::Value;
 use settings_service_sdk::SettingKey;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::DBRunner;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 

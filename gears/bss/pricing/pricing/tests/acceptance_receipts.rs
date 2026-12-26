@@ -5,7 +5,7 @@ use bss_pricing::infra::{
     storage::repo::{acceptance_repo, commercial_command_repo, hold_repo},
 };
 use toolkit::contracts::DatabaseCapability;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, secure::AccessScope};
+use toolkit_db::{ConnectOpts, DbError, legacy::DBProvider, secure::AccessScope};
 use uuid::Uuid;
 
 async fn pool(dsn: &str) -> DBProvider<DbError> {

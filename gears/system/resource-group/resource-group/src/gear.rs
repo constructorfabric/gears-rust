@@ -13,8 +13,8 @@ use sea_orm_migration::MigrationTrait;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
 use toolkit_contract::policy::PolicyStack;
-use toolkit_db::DBProvider;
 use toolkit_db::DbError;
+use toolkit_db::legacy::DBProvider;
 use tracing::info;
 
 use crate::api::rest::routes;

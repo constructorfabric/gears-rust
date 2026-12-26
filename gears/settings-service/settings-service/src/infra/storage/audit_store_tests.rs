@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 use time::{Duration, OffsetDateTime};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_odata::ODataQuery;
 use toolkit_security::AccessScope;
 use uuid::Uuid;

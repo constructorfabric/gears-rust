@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 
 use super::*;
 use crate::infra::storage::migrations::Migrator;

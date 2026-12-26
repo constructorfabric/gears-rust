@@ -14,7 +14,7 @@ use event_broker_sdk::{
 };
 use tokio_util::sync::CancellationToken;
 use toolkit_db::outbox::{Outbox, OutboxHandle, Partitions, WorkerTuning};
-use toolkit_db::{DBProvider, Db};
+use toolkit_db::{Db, legacy::DBProvider};
 use toolkit_taskward::TaskSet;
 use uuid::Uuid;
 

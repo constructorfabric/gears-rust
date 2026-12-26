@@ -53,6 +53,7 @@ use quota_enforcement_sdk::{
     TransitionOutcome, plan_entries, plan_of, unwind,
 };
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
 use toolkit_security::AccessScope;
 use uuid::Uuid;

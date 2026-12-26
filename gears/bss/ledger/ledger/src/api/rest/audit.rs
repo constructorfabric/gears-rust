@@ -29,7 +29,9 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::api::operation_builder::{OperationBuilder, ParamSpec};
 use toolkit_db::DbError;
-use toolkit_db::secure::{AccessScope, DbTx, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{AccessScope, DbTx};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -88,7 +90,7 @@ pub struct ApiState {
     /// Database provider the erasure / re-identify services open their own
     /// `SERIALIZABLE` transaction over (the audit reader carries one too, but the
     /// erasure path holds its own to keep the dependency explicit).
-    pub db: toolkit_db::DBProvider<DbError>,
+    pub db: toolkit_db::legacy::DBProvider<DbError>,
 }
 
 /// Build the Axum router for the audit-retrieval surface and register every

@@ -25,7 +25,7 @@ use toolkit::gts_publication::GtsPublicationCapability as _;
 use toolkit::{ClientHub, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_gear;
-use toolkit_db::{ConnectOpts, DBProvider, Db, DbError, connect_db};
+use toolkit_db::{ConnectOpts, Db, DbError, connect_db, legacy::DBProvider};
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;

@@ -12,7 +12,7 @@ use github_mirror::domain::ports::github::ActionsListing;
 use github_mirror::domain::repo::{RepoRecord, SyncWriter, WorkflowRecord, WorkflowRunRecord};
 use github_mirror::infra::storage::sea_orm_repo::SeaOrmSyncWriter;
 use toolkit::api::OpenApiRegistryImpl;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_security::{AccessScope, SecurityContext};
 use tower::ServiceExt;
 use uuid::Uuid;

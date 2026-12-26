@@ -11,6 +11,7 @@ use crate::infra::maintenance::{
     lock_target_order,
 };
 use sea_orm::{EntityTrait, IntoActiveModel};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::SecureInsertExt;
 
 fn authority(tasks: &[MaintenanceTask]) -> MaintenanceAuthority {

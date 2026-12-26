@@ -29,7 +29,8 @@ use async_trait::async_trait;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait};
 use time::OffsetDateTime;
-use toolkit_db::secure::{SecureDeleteExt, SecureEntityExt, SecureInsertExt, TxConfig};
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{SecureDeleteExt, SecureEntityExt, SecureInsertExt};
 use uuid::Uuid;
 
 use crate::domain::authz::bypass;

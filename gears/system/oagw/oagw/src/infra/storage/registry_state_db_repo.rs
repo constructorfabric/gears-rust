@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use sea_orm::sea_query::{Condition, Expr, Func};
 use sea_orm::{ColumnTrait, DbBackend, EntityTrait, FromQueryResult, QueryFilter, QuerySelect};
 use time::OffsetDateTime;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::secure::{AccessScope, SecureEntityExt, SecureUpdateExt};
 use uuid::Uuid;
 

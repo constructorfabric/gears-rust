@@ -11,12 +11,12 @@ use numeric_boundary_support as walk;
 
 /// One database of the shared server with the chain applied, and its DSN.
 async fn database() -> (
-    toolkit_db::DBProvider<toolkit_db::DbError>,
+    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     plan_support::entry_support::TestDsn,
     pg_support::Pg,
 ) {
     let pg = pg_support::Pg::applied().await;
-    let db = toolkit_db::DBProvider::<toolkit_db::DbError>::new(pg.db().await);
+    let db = toolkit_db::legacy::DBProvider::<toolkit_db::DbError>::new(pg.db().await);
     let dsn = plan_support::entry_support::TestDsn::of(pg.url(true));
     (db, dsn, pg)
 }

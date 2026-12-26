@@ -30,7 +30,7 @@ use tenant_resolver_sdk::{IsAncestorOptions, TenantId, TenantResolverClient, Ten
 use time::{Duration, OffsetDateTime};
 use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::FieldViolation;
-use toolkit_db::{DBProvider, DbTx};
+use toolkit_db::{DbTx, legacy::DBProvider};
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::crypto::hash::Sha256;

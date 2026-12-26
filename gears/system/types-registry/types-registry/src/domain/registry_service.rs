@@ -10,7 +10,7 @@ use gts::{GtsId, GtsIdPattern};
 use serde_json::value::RawValue;
 use time::OffsetDateTime;
 use toolkit_db::secure::{AccessScope, ScopeError};
-use toolkit_db::{DBProvider, Db, DbError};
+use toolkit_db::{Db, DbError, legacy::DBProvider};
 use toolkit_macros::domain_model;
 use uuid::Uuid;
 

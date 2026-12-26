@@ -7761,7 +7761,7 @@ async fn resolution_rejects_an_upstream_whose_hostname_was_denied_later() {
 async fn route_create_after_its_upstream_was_deleted_is_a_validation_error() {
     use crate::infra::storage::DbRouteRepo;
     use crate::infra::storage::testing::shared_sqlite;
-    use toolkit_db::DBProvider;
+    use toolkit_db::legacy::DBProvider;
 
     let upstreams: Arc<dyn UpstreamRepository> = Arc::new(InMemoryUpstreamRepo::new());
     let db = DBProvider::<RepositoryError>::new(shared_sqlite().await);

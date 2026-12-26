@@ -1,5 +1,6 @@
 //! Owner-provided outbox exercised with the actual restricted Orders runtime role.
 use super::*;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{
     LeasedMessageHandler, MessageResult, Outbox, OutboxMessage, Partitions, Record,
 };
@@ -57,7 +58,7 @@ async fn owner_outbox_enqueue_shares_runtime_transaction_and_rolls_back() -> any
         0
     );
     let outbox = handle.outbox().clone();
-    toolkit_db::outbox::in_transaction(&db, move |tx| {
+    toolkit_db::legacy::in_transaction(&db, move |tx| {
         Box::pin(async move {
             let scope = toolkit_security::AccessScope::for_resources(vec![u(1)]);
             let row = repo::insert_order(tx, &scope, order(1)).await?;

@@ -34,6 +34,7 @@ use time::OffsetDateTime;
 use toolkit::api::{
     OpenApiRegistry, canonical_prelude::CanonicalError, operation_builder::OperationBuilder,
 };
+use toolkit_db::legacy::DbExt;
 use toolkit_db::{DbTx, secure::AccessScope};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;

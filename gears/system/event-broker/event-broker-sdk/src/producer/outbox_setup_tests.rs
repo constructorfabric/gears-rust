@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{Outbox, Partitions};
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;

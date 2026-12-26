@@ -12,6 +12,7 @@ use crate::infra::storage::repo::gate_outcome;
 pub use crate::infra::storage::repo::gate_outcome::{RunRecord, RunTarget};
 use async_trait::async_trait;
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, DBRunner, ScopeError};
 use toolkit_db::{Db, DbError, DbTx};
 use uuid::Uuid;

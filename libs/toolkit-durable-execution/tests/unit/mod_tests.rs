@@ -57,7 +57,9 @@ async fn schema_migrations_are_repeatable_and_namespaced() -> anyhow::Result<()>
     let database = isolated_url().await;
     let db = connect_db(&database, ConnectOpts::default()).await?;
     run_migrations_for_gear(&db, "durable-consumer", super::migrations()).await?;
-    let store = JournalStore::new(std::sync::Arc::new(toolkit_db::DBProvider::new(db.clone())));
+    let store = JournalStore::new(std::sync::Arc::new(toolkit_db::legacy::DBProvider::new(
+        db.clone(),
+    )));
     let handle = store.start_outbox(Park).await?;
     handle.stop().await;
     let candidate = journal();
@@ -103,7 +105,9 @@ async fn library_migrations_coexist_with_gear_migrations_and_catch_up() -> anyho
     let mut all: Vec<Box<dyn MigrationTrait>> = vec![Box::new(GearOwnMigration)];
     all.extend(super::migrations());
     run_migrations_for_gear(&db, "orders", all).await?;
-    let store = JournalStore::new(std::sync::Arc::new(toolkit_db::DBProvider::new(db.clone())));
+    let store = JournalStore::new(std::sync::Arc::new(toolkit_db::legacy::DBProvider::new(
+        db.clone(),
+    )));
     store.start_outbox(Park).await?.stop().await;
     store.insert(AccessScope::allow_all(), journal()).await?;
 

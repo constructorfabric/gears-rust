@@ -693,7 +693,7 @@ async fn recorded_categories(
         router,
         crate::test_support::resolved_usage_types(),
         "test",
-        toolkit_db::DBProvider::new(db),
+        toolkit_db::legacy::DBProvider::new(db),
     )
     .await;
     let mut first = Uuid::nil();

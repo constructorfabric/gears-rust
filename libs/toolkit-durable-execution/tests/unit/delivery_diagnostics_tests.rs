@@ -116,7 +116,7 @@ async fn failed_journal_read_logs_safe_identity_and_phase() {
     let db = toolkit_db::connect_db("sqlite::memory:", toolkit_db::ConnectOpts::default())
         .await
         .unwrap();
-    let store = JournalStore::new(Arc::new(toolkit_db::DBProvider::new(db)))
+    let store = JournalStore::new(Arc::new(toolkit_db::legacy::DBProvider::new(db)))
         .with_authorization(Arc::new(Allowed));
     let handler = handler(store, None);
     let id = uuid::Uuid::new_v4();

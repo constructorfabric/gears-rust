@@ -46,13 +46,13 @@ async fn root_type_with_memberships(
 
 /// Cleanup service whose underlying `GroupService` denies every scoped call.
 fn cleanup_service(
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
 ) -> RgTenantCleanupService<GroupRepository> {
     RgTenantCleanupService::new(Arc::new(common::make_group_service_deny(db)))
 }
 
 /// True when a group with this id still exists (read unscoped).
-async fn exists(db: &Arc<toolkit_db::DBProvider<toolkit_db::DbError>>, id: Uuid) -> bool {
+async fn exists(db: &Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>, id: Uuid) -> bool {
     common::make_group_service(db.clone())
         .get_group_unscoped(id)
         .await

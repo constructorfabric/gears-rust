@@ -11,7 +11,7 @@ use plan_support::{
     entry_support::{app_for, state_on, user_of},
 };
 use std::sync::Arc;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 async fn check(golden: &str) {

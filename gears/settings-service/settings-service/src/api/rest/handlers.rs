@@ -11,6 +11,7 @@ use std::sync::Arc;
 use axum::extract::Path;
 use axum::{Extension, Json};
 use toolkit::api::canonical_prelude::*;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -95,7 +96,7 @@ pub async fn get_category<R: CategoryRepository + 'static, S: AuditSink + 'stati
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<CategoryService<R, S>>>,
     Extension(resolver): Extension<Arc<ConcreteResolver>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -147,7 +148,7 @@ pub async fn list_categories<R: CategoryRepository + 'static, S: AuditSink + 'st
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<CategoryService<R, S>>>,
     Extension(resolver): Extension<Arc<ConcreteResolver>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     OData(query): OData,
@@ -192,7 +193,7 @@ pub async fn list_categories<R: CategoryRepository + 'static, S: AuditSink + 'st
 pub async fn create_category<R: CategoryRepository + 'static, S: AuditSink + 'static>(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<CategoryService<R, S>>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     headers: axum::http::HeaderMap,
@@ -261,7 +262,7 @@ pub async fn create_category<R: CategoryRepository + 'static, S: AuditSink + 'st
 pub async fn update_category<R: CategoryRepository + 'static, S: AuditSink + 'static>(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<CategoryService<R, S>>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -321,7 +322,7 @@ pub async fn update_category<R: CategoryRepository + 'static, S: AuditSink + 'st
 pub async fn delete_category<R: CategoryRepository + 'static, S: AuditSink + 'static>(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<CategoryService<R, S>>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(id): Path<Uuid>,
@@ -368,7 +369,7 @@ pub async fn delete_category<R: CategoryRepository + 'static, S: AuditSink + 'st
 /// # Errors
 /// As [`CategoryService::delete`].
 pub async fn delete_reporting_count<R: CategoryRepository + 'static, S: AuditSink + 'static>(
-    db: &toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: &toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     svc: &Arc<CategoryService<R, S>>,
     scope: &toolkit_security::AccessScope,
     id: Uuid,

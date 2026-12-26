@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use tenant_resolver_sdk::TenantId;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::test_support::{QueryKind, QueryRecorder};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;

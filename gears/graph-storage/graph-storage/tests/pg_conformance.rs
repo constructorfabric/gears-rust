@@ -4242,7 +4242,7 @@ async fn the_started_gear_removes_a_fenced_tenants_graph() {
         hub,
         tokio_util::sync::CancellationToken::new(),
     )
-    .with_db(toolkit_db::DBProvider::new((*stand.db).clone()));
+    .with_db(toolkit_db::legacy::DBProvider::new((*stand.db).clone()));
     let gear = Arc::new(graph_storage::gear::GraphStorage::default());
     gear.init(&ctx).await.expect("the gear starts");
 

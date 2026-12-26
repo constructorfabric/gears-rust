@@ -56,7 +56,9 @@ use toolkit::api::{
     odata::OData,
     operation_builder::OperationBuilder,
 };
-use toolkit_db::secure::{AccessScope, DBRunner, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{AccessScope, DBRunner};
 use toolkit_odata::{Error as ODataError, Page};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;

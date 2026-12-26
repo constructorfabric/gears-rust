@@ -112,3 +112,31 @@ async fn insert_from_select_denies_a_constrained_scope() {
 
     assert!(matches!(err, ScopeError::Denied(_)), "got: {err:?}");
 }
+
+#[tokio::test]
+async fn read_only_denies_insert_from_select_even_with_unconstrained_scope() {
+    use toolkit_db::{DbError, TxConfig};
+
+    let db = connect_db("sqlite::memory:", ConnectOpts::default())
+        .await
+        .unwrap();
+    // No target table exists. Reaching the driver would surface a database error.
+    toolkit_db::Db::transaction(&db, TxConfig::read_only(), async |tx| {
+        let source = sea_orm::sea_query::Query::select()
+            .expr(sea_orm::sea_query::Expr::val(1_i64))
+            .expr(sea_orm::sea_query::Expr::val(2_i64))
+            .to_owned();
+        let err = secure_insert_from_select::<link::Entity, _>(
+            [link::Column::LeftId, link::Column::RightId],
+            source,
+            &AccessScope::allow_all(),
+            tx,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ScopeError::ReadOnlyTransaction));
+        Ok::<(), DbError>(())
+    })
+    .await
+    .unwrap();
+}

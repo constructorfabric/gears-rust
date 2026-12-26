@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use axum::Router;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{Gear, GearCtx};
-use toolkit_db::DBProvider;
 use toolkit_db::DbError;
+use toolkit_db::legacy::DBProvider;
 use tracing::info;
 
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};

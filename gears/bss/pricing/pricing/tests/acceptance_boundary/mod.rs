@@ -97,7 +97,7 @@ fn ctx(kind: &str) -> SecurityContext {
         .unwrap()
 }
 async fn service(
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     pdp: Arc<Pdp>,
     clock: Arc<FixedClock>,
 ) -> Arc<CommercialTermsService> {

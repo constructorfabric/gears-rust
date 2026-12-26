@@ -8,7 +8,7 @@ For security-scoped database access (`AccessScope`, `.secure().scope_with(..)`, 
 
 - **Rule**: No plain SQL in handlers/services/repos. Raw SQL is allowed only in migration infrastructure.
 - **Rule**: Repository methods accept `runner: &impl DBRunner`, so they run on a connection or inside a transaction.
-- **Rule**: Run transactional work through `DBProvider::transaction` (or `transaction_with_config`); use `Db::transaction_with_retry` when the transaction can hit serialization or lock contention.
+- **Rule**: Run transactional work through `DBProvider::transaction`; enable `TxConfig::with_retry` when the transaction can hit serialization or lock contention.
 - **Rule**: Each gear gets its own isolated migration history table.
 - **Rule**: CTEs go through `with_ctes()` / `cte()` / `recursive_cte()`. A raw `WITH`
   string — recursive or not — is forbidden in gear code, as is reaching a raw-SQL sink
@@ -61,7 +61,10 @@ Rules (API contract and reasons: [ADR-0001 § API shape](../arch/secure-orm/ADR/
 
 ## Executors: `DBRunner`
 
-A gear obtains a `DBProvider<DbError>` from `GearCtx::db()` / `db_required()` in `init()` (`toolkit_db::DBProvider`, [`db_provider.rs`](../../libs/toolkit-db/src/db_provider.rs)). It hands out two runners, both implementing the sealed `toolkit_db::secure::DBRunner` trait:
+During migration, `GearCtx::db()` and `db_required()` return a
+`toolkit_db::legacy::DBProvider<DbError>`. Convert it once at service
+construction as shown below. Both provider types share the same pool and
+use the same two runners implementing the sealed `toolkit_db::secure::DBRunner` trait:
 
 - `DBProvider::conn()` returns a `DbConn` for non-transactional work.
 - Inside `DBProvider::transaction(..)` the closure receives a `&DbTx`.
@@ -85,52 +88,101 @@ pub async fn create_user(
 
 ## Transactions
 
-### `DBProvider::transaction`
+### Migrating a gear
 
-The closure receives `&DbTx` and returns a boxed future. The transaction commits when the closure returns `Ok` and rolls back on `Err`. The error type is the provider's `E` (which must implement `From<DbError>`). From the `users-info` smoke test ([`tests_tenant_scoping.rs`](../../examples/toolkit/users-info/users-info/src/domain/service/tests_tenant_scoping.rs), `dbprovider_transaction_smoke`):
-
-```rust
-let provider: DBProvider<toolkit_db::DbError> = DBProvider::new(db.clone());
-let scope = AccessScope::for_tenants(vec![tenant_id]);
-
-provider
-    .transaction(|tx| {
-        Box::pin(async move {
-            let user = ActiveModel { /* ... */ };
-            let _ = secure_insert::<UserEntity>(user, &scope, tx).await?;
-            Ok(())
-        })
-    })
-    .await?;
-```
-
-`DBProvider::transaction_with_config(TxConfig, ..)` takes an isolation level and access mode, for example `TxConfig::serializable()` for hierarchy mutations (`chat-engine`'s `session_repo.rs` and `variant_repo.rs`) or `TxConfig::read_only()` for pure reads (`prefetch` in `gears/bss/orders/orders/src/infra/storage/scoped.rs`, via `Db::transaction_ref_mapped_with_config`).
-
-### Retrying on contention: `Db::transaction_with_retry`
-
-Under `SERIALIZABLE`, or on any backend with lock contention, a transaction can fail with an error that succeeds on retry. `Db::transaction_with_retry(tx_config, extract_db_err, body)` ([`secure/db.rs`](../../libs/toolkit-db/src/secure/db.rs)) reruns `body` in a fresh transaction when `extract_db_err` returns a `DbErr` that `toolkit_db::contention::is_retryable_contention` classifies as retryable, up to `DEFAULT_TX_RETRY_ATTEMPTS`. The body is called once per attempt, so it must be idempotent and clone what it captures ([R1](14_db_behavior_testing.md#r1-a-retried-closure-is-safe-to-run-again), [R2](14_db_behavior_testing.md#r2-the-retry-can-fire)); retry versus reporting the abort is a choice, see [TRADEOFFS § Retrying aborted transactions](../arch/database/TRADEOFFS.md#retrying-aborted-transactions). Get the `Db` from the provider with `DBProvider::db()`. Abridged from `file-storage` ([`store/metadata.rs`](../../gears/file-storage/file-storage/src/infra/storage/store/metadata.rs)):
+The async API lives at the crate root. Keep the old provider and its
+configuration together in a service until its callbacks have migrated.
 
 ```rust
-self.db
-    .db()
-    .transaction_with_retry(TxConfig::default(), db_err, move |tx| {
-        let files = files.clone();
-        let patch_scope = patch_scope.clone();
-        Box::pin(async move {
-            let bumped = files
-                .touch_meta(tx, &patch_scope, file_id, expected_meta_version, now)
-                .await?;
-            if !bumped {
-                return Ok(false);
-            }
-            // ... upsert / delete the patched metadata keys, insert the audit record
-            Ok::<bool, DomainError>(true)
-        })
-    })
-    .await
+use toolkit_db::legacy::{DBProvider, TxConfig};
 ```
 
-`db_err` here is `fn(&DomainError) -> Option<&sea_orm::DbErr>`; returning `None` stops retrying. `transaction_with_retry_max` takes an explicit attempt budget.
+For existing `transaction_ref*` and `transaction_with_retry*` calls on a raw
+`Db`, import `toolkit_db::legacy::DbExt` in the module making the call.
+There is just one `Db` type. The older consuming methods are in
+`legacy::OwnedDbExt`. Avoid bringing that trait into modules that call
+the new `db.transaction(config, body)` since its by-value receiver takes
+precedence over the new borrowed method. Use `legacy::in_transaction` for
+the boxed outbox helper. Update fully qualified paths as well as imports.
+
+Choose the API when constructing a service. The existing `GearCtx` and
+`connect_db` return values can move into the new types without creating
+another pool or cloning the handle.
+
+```rust
+use toolkit_db::{DBProvider, TxConfig};
+
+let provider = DBProvider::<DomainError>::new(ctx.db_required()?);
+provider.transaction(TxConfig::read_only(), async |tx| {
+    repo.find(tx, &scope, id).await
+}).await
+```
+
+A service that needs a different error type on each operation can store
+a raw handle. A shared legacy provider behind `Arc` can supply one handle
+via `provider.db()` at construction.
+
+```rust
+use toolkit_db::{Db, TxConfig};
+
+let db: Db = ctx.db_required()?.into();
+db.transaction(TxConfig::read_write().with_retry(), async |tx| {
+    repo.save(tx, &input).await
+}).await
+```
+
+Both APIs share the same pool, task-local guard, transaction runners,
+commit notifications, contention classifier and backoff. The legacy retry
+extractor sees the converted error from every phase. Returning `None`
+stops retries, including on `BEGIN` and `COMMIT`. The async API classifies
+those two phases from the original driver error and calls `retry_source()`
+only for body errors. Keep the two configuration imports
+distinct. The legacy type accepts struct literals, while the async type
+tracks retry capability in its type parameter. Use `toolkit_db::outbox::in_transaction`
+for the async outbox helper.
+
+### Async transaction closures
+
+A `DBProvider<E>` converts begin and commit failures using `E: From<DbError>`. A service can use `DBProvider::<DomainError>::new(provider.db())` to share the gear's pool. Pass the transaction runner to every repository operation in the closure. Returning `Ok` commits the transaction. Returning `Err` rolls it back.
+
+```rust
+self.db.transaction(TxConfig::read_write(), async |tx| {
+    self.repos.audit.insert(tx, &audit).await?;
+    Ok(())
+}).await
+```
+
+Choose `TxConfig::read_only()` or `TxConfig::read_write()` first. The database supplies the isolation level unless the builder overrides it. Use `TxConfig::read_only().repeatable_read()` for a repeatable snapshot or `TxConfig::read_write().serializable().with_retry()` for a replayable serializable write. The builder also accepts `.read_committed()`, `.read_uncommitted()` and `.with_isolation(level)`.
+
+- `read_only()` makes the transaction handle reject SecureORM mutations with `ScopeError::ReadOnlyTransaction` before the write reaches the driver. Outbox mutations return `OutboxError::ReadOnlyTransaction`. PostgreSQL and MySQL also receive `READ ONLY`. SQLite starts deferred and enforces the restriction through the handle.
+- `read_write()` allows writes through the handle subject to database permissions and session defaults. The driver receives no explicit `READ WRITE`, so a read-only session stays read-only. With default isolation this avoids a separate `SET TRANSACTION`. SQLite still honours the database's configured begin mode.
+
+The check applies to operations using the transaction handle. It does not restrict other connections or arbitrary SQL outside SecureORM.
+
+### Retrying on contention
+
+The async provider and the borrowed transaction view accept `transaction(config, body)`. A plain `TxConfig` runs once and permits a closure that consumes owned inputs. Calling `.with_retry()` or `.with_max_attempts(n)` changes the type from `TxConfig<NoRetry>` to `TxConfig<RetryPolicy>`. Only the latter requires a `Copy` closure and an error implementing `HasRetrySource`.
+
+Each attempt runs in a fresh transaction. Borrow inputs so the closure implements `Copy`. The retry loop copies the references. If a named closure owns its inputs and only borrows them during each call, pass `&body` to `transaction`. A body that consumes an input cannot be replayed. Keep external effects outside the closure ([R1](14_db_behavior_testing.md#r1-a-retried-closure-is-safe-to-run-again)).
+
+This excerpt from [file-storage](../../gears/file-storage/file-storage/src/infra/storage/store/metadata.rs) shows the version check and audit write in the same transaction.
+
+```rust
+self.db.transaction(TxConfig::read_write().with_retry(), async |tx| {
+    let bumped = self.repos.files
+        .touch_meta(tx, scope, file_id, expected_meta_version, now).await?;
+    if !bumped {
+        return Ok(false);
+    }
+    // Apply the metadata patch using the same tx.
+    self.repos.audit.insert(tx, &audit).await?;
+    Ok(true)
+}).await
+```
+
+The runner classifies driver errors from `BEGIN` and `COMMIT` before converting them to the service error. Only recognized contention triggers a retry. Losing the connection during commit can leave the outcome unknown.
+
+For errors returned by the body, implement [`HasRetrySource`](../../libs/toolkit-db/src/db_provider.rs) once on the [domain error](../../gears/file-storage/file-storage/src/domain/error_convert.rs). Return a borrowed `RetrySource` for driver errors and `None` to stop immediately. The built-in implementation for `anyhow::Error` recognizes typed `DbError`, `ScopeError::Db`, `OutboxError::Database` and SeaORM `DbErr` values, including those wrapped with `anyhow` context. A formatted error string has no retry source. The backend classifier decides whether a failure warrants another attempt ([R2](14_db_behavior_testing.md#r2-the-retry-can-fire)). The default limit is `DEFAULT_TX_RETRY_ATTEMPTS`. `TxConfig::read_write().serializable().with_max_attempts(5)` allows five attempts including the first one. Zero is treated as one.
 
 ### SQLite: `transaction_mode`
 
@@ -261,7 +313,7 @@ Raw SQL is **allowed only in migration infrastructure** (migration runner + migr
 ## Quick checklist
 
 - [ ] Use `runner: &impl DBRunner` in repository method signatures.
-- [ ] Use `DBProvider::transaction` for multi-step mutations, and `Db::transaction_with_retry` where contention is expected.
+- [ ] Use `DBProvider::transaction` for multi-step mutations, and `TxConfig::with_retry` where contention is expected.
 - [ ] Use raw SQL only in migration infrastructure (migration runner + migration
       definitions) — including raw `WITH`.
 - [ ] Build CTEs with `with_ctes()`/`cte()`/`recursive_cte()`, and reference them with

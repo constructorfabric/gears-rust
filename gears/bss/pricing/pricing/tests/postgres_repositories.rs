@@ -7,7 +7,7 @@ use bss_pricing::infra::storage::{
     repo::{book_repo, price_book_entry_repo, price_repo},
 };
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 #[tokio::test]
 #[ignore = "needs the Postgres harness"]

@@ -7,7 +7,7 @@ use settings_service_sdk::odata::SettingFilterField;
 use toolkit::api::canonical_prelude::*;
 use toolkit::api::operation_builder::OperationBuilderODataExt;
 use toolkit::api::{OpenApiRegistry, OperationBuilder};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 
 use crate::api::rest::search_dto::SearchHitDto;
 use crate::api::rest::search_handlers::{self as handlers, ConcreteSearchService};
