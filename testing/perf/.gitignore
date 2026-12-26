@@ -1,0 +1,5 @@
+.venv/
+.work/
+__pycache__/
+# perftrackerlib copies it to the k6 scripts at the start of a run
+pt.js

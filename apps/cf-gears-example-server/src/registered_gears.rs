@@ -115,7 +115,8 @@ use clickhouse_usage_collector_plugin as _;
 #[cfg(any(
     feature = "quota-enforcement",
     feature = "oagw-embedded",
-    feature = "bss-orders"
+    feature = "bss-orders",
+    feature = "event-broker"
 ))]
 use cluster as _;
 #[cfg(feature = "quota-enforcement")]
@@ -146,9 +147,9 @@ use bss_orders as _;
 #[cfg(feature = "bss-orders-test-authz")]
 use bss_orders_test_authz_plugin as _;
 
-#[cfg(feature = "bss-orders")]
+#[cfg(any(feature = "bss-orders", feature = "event-broker"))]
 use event_broker as _;
 #[cfg(feature = "bss-orders")]
 use sqlite_event_broker_plugin as _;
-#[cfg(feature = "bss-orders")]
+#[cfg(any(feature = "bss-orders", feature = "event-broker"))]
 use standalone_cluster_plugin as _;

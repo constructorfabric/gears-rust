@@ -1,0 +1,8 @@
+# Additional metrics that postgres-exporter does not have
+pg_wal_written:
+  query: "SELECT wal_records AS records, wal_fpi AS full_page_images, wal_bytes AS bytes FROM pg_stat_wal"
+  master: true
+  metrics:
+    - records: { usage: COUNTER, description: "WAL records" }
+    - full_page_images: { usage: COUNTER, description: "Full page images in WAL" }
+    - bytes: { usage: COUNTER, description: "WAL bytes" }

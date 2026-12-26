@@ -1,0 +1,7 @@
+# Added to `perfkit/stack/server.yaml`. `lib/world.py` adds the tenants, the tokens, the topics, and the event types.
+gears:
+  # A user reaches the own tenant and the tenants below it
+  tr-authz-plugin:
+    config:
+      vendor: "constructorfabric"
+      priority: 50
