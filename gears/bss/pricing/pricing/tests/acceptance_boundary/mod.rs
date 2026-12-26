@@ -451,6 +451,7 @@ async fn assessment_needs_read_grants_never_acceptance_create() {
             start_at: Some(q.start_at),
             term: None,
             billing_terms: None,
+            trial: false,
         }],
     };
     let assessment = PricingAssessmentProvider::new(service.clone());

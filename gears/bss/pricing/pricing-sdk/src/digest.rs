@@ -3,7 +3,7 @@ use crate::{
     Digest,
     read::{
         AcceptedBinding, BindingSelection, ChargeKind, ImmutablePrice, PriceModel,
-        ResolvedBindings, Tier,
+        ResolvedBindings, Tier, TrialUnit,
     },
     terms::{
         AggregationScope, BillingCycle, BillingTiming, Fold, InputSource, InvoiceInputs,
@@ -476,7 +476,7 @@ fn sale_query(q: &crate::acceptance::NewSaleQuery) -> V {
     if let V::Object(fields) = &mut terms {
         fields.insert("digest".into(), hex(&q.billing_terms.digest));
     }
-    object([
+    let query = object([
         (
             "tenant_axes",
             object([
@@ -515,19 +515,50 @@ fn sale_query(q: &crate::acceptance::NewSaleQuery) -> V {
         ("billing_terms", terms),
         ("resolved_bindings_digest", hex(&q.resolved_bindings_digest)),
         ("hold_policy_version", text(q.hold_policy_version)),
+    ]);
+    with_member(query, "trial", q.trial.then_some(V::Bool(true)))
+}
+/// `object` with one more member when there is a `value`. Without one it is unchanged, so a document
+/// that has nothing to say about a later member keeps the bytes it had before that member existed.
+fn with_member(mut object: V, name: &str, value: Option<V>) -> V {
+    if let (V::Object(fields), Some(value)) = (&mut object, value) {
+        fields.insert(name.to_owned(), value);
+    }
+    object
+}
+fn trial(t: crate::acceptance::AcceptedTrial) -> V {
+    use crate::acceptance::TrialKind;
+    object([
+        (
+            "kind",
+            text(match t.kind {
+                TrialKind::FreePeriod => "free_period",
+            }),
+        ),
+        (
+            "unit",
+            text(match t.unit {
+                TrialUnit::Day => "day",
+                TrialUnit::Hour => "hour",
+            }),
+        ),
+        ("count", text(t.count)),
     ])
 }
-/// Commercial request identity without command metadata or tracing.
+/// Commercial request identity without command metadata or tracing. The choice of a trial is a
+/// member only when the buyer takes one (D-570).
 #[must_use]
 pub fn request_digest(query: &crate::acceptance::NewSaleQuery) -> Digest {
     hash_document("pricing.request.v1", sale_query(query))
 }
 /// Exact accepted query and binding content, excluding receipt identity and server timestamps.
-/// The plan label is outside this digest.
+/// The plan label is outside this digest. `accepted_trial` is the receipt's trial (D-570), a member
+/// only when there is one, so the digest of a sale without a trial is the one it always had.
 #[must_use]
 pub fn terms_digest(
     query: &crate::acceptance::NewSaleQuery,
     bindings: &[AcceptedBinding],
+    accepted_trial: Option<crate::acceptance::AcceptedTrial>,
 ) -> Digest {
     let mut bindings: Vec<_> = bindings.iter().collect();
     bindings.sort_by(|a, b| {
@@ -536,15 +567,16 @@ pub fn terms_digest(
             (b.item_id, b.dimension_value.as_deref()),
         )
     });
+    let terms = object([
+        ("query", sale_query(query)),
+        (
+            "bindings",
+            V::Array(bindings.into_iter().map(binding).collect()),
+        ),
+    ]);
     hash_document(
         "pricing.terms.v1",
-        object([
-            ("query", sale_query(query)),
-            (
-                "bindings",
-                V::Array(bindings.into_iter().map(binding).collect()),
-            ),
-        ]),
+        with_member(terms, "trial", accepted_trial.map(trial)),
     )
 }
 

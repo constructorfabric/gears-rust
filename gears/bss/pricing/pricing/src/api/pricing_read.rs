@@ -333,14 +333,14 @@ impl PricingReadV1 for PricingReadProvider {
                     // A selling plan always has a revision in effect (D-447); one without is
                     // skipped rather than offered with nothing to name.
                     let in_effect = plan.in_effect?;
-                    // The book of the revision in effect, from its header (D-542): the plan's
-                    // `current` revision may be a draft on another book. Every revision has a
-                    // header, so the one in effect is always found.
-                    let currency = plan
+                    // The book and the trial of the revision in effect, from its header (D-542,
+                    // D-570): the plan's `current` revision may be a draft with others. Every
+                    // revision has a header, so the one in effect is always found.
+                    let header = plan
                         .revisions
                         .iter()
-                        .find(|header| header.id == in_effect.revision_id)
-                        .map(|header| header.book.currency.clone())?;
+                        .find(|header| header.id == in_effect.revision_id)?;
+                    let (currency, trial) = (header.book.currency.clone(), header.trial);
                     Some(PublishedPlan {
                         plan_id: plan.id,
                         code: plan.code,
@@ -351,6 +351,7 @@ impl PricingReadV1 for PricingReadProvider {
                             revision_no: in_effect.rev_no,
                         },
                         currency,
+                        trial: trial.map(Into::into),
                     })
                 })
                 .collect(),
@@ -633,5 +634,6 @@ pub(crate) fn project_resolution(s: &ReadSnapshot) -> Result<ResolvedBindings, C
         plan_id: s.revision.plan_id,
         revision_id: s.revision.id,
         cells,
+        trial: plan_revisions::stored_trial(&s.revision).map_err(DoorError::from)?,
     })
 }

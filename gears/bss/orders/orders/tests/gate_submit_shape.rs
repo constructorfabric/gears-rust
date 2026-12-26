@@ -44,7 +44,7 @@ use bss_orders_sdk::commercial::{
 use bss_orders_sdk::gate_report::{CatalogSelection, GateFailure, GateOutcome, GateReport};
 use bss_orders_sdk::models::OrderVersion;
 use bss_pricing_sdk::acceptance::Term;
-use bss_pricing_sdk::acceptance::{AcceptanceReceipt, CommercialReason};
+use bss_pricing_sdk::acceptance::{AcceptanceReceipt, CommercialReason, NewSaleQuery};
 use bss_pricing_sdk::digest::{
     billing_terms_digest, money_digest, request_digest, selected_bindings_digest, template_digest,
     terms_digest,
@@ -156,6 +156,7 @@ fn resolved(items: &[(Uuid, Option<&str>)]) -> ResolvedBindings {
                 binding: Some(binding(*item, *dim)),
             })
             .collect(),
+        trial: None,
     }
 }
 fn item(item_id: Uuid, quantity: &str, dim: Option<&str>) -> SelectedItem {
@@ -922,6 +923,49 @@ fn stub_receipt(inputs: &Inputs, line: Uuid, candidate: i32) -> AcceptanceReceip
     .unwrap()
 }
 
+/// Pricing D-570: an order line has no choice of a trial, so a plan that offers one is sold without
+/// it, on the same request as a plan without one. The development double answers a query that takes
+/// one as Pricing does.
+#[test]
+fn a_line_on_a_trial_plan_is_sold_without_the_trial() {
+    let mut inputs = two_lines();
+    let untried = build_line_requests(&inputs.facts(), CANDIDATE).unwrap();
+    for plan in inputs.bindings.values_mut() {
+        Arc::make_mut(plan).trial = Some(bss_pricing_sdk::read::TrialOffer {
+            unit: bss_pricing_sdk::read::TrialUnit::Day,
+            count: 14,
+        });
+    }
+    let requests = build_line_requests(&inputs.facts(), CANDIDATE).unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| !r.query.trial));
+    assert_eq!(requests, untried);
+    let r = requests.first().unwrap();
+    let mut resolved = (*inputs.bindings[&r.line_id]).clone();
+    let issue = |query: &NewSaleQuery, resolved: &ResolvedBindings| {
+        bss_orders::domain::gate::commercial::deterministic_receipt(
+            query.clone(),
+            resolved,
+            Uuid::from_u128(0xacce),
+            anchor_at(),
+            600,
+        )
+    };
+    let plain = issue(&r.query, &resolved).unwrap();
+    assert_eq!(plain.trial, None);
+    let mut taking = r.query.clone();
+    taking.trial = true;
+    let taken = issue(&taking, &resolved).unwrap();
+    assert_eq!(taken.trial.map(|t| t.count), Some(14));
+    assert_ne!(taken.terms_digest, plain.terms_digest);
+    resolved.trial = None;
+    assert_eq!(issue(&r.query, &resolved).unwrap(), plain);
+    assert_eq!(
+        issue(&taking, &resolved).unwrap_err(),
+        CommercialReason::TrialNotOffered
+    );
+}
+
 #[test]
 fn the_stub_receipt_pins_round_trip_and_verify_against_the_frozen_request() {
     let inputs = two_lines();
@@ -964,7 +1008,7 @@ fn the_stub_receipt_pins_round_trip_and_verify_against_the_frozen_request() {
         let evidence = SelectionEvidence {
             acceptance_id: receipt.acceptance_id,
             request_digest: line.request_digest,
-            terms_digest: terms_digest(&line.query, &receipt.bindings),
+            terms_digest: terms_digest(&line.query, &receipt.bindings, None),
             evaluated_bindings: &receipt.bindings,
         };
         decoded_pin.verify_selection(&line.query, evidence).unwrap();
@@ -1198,6 +1242,8 @@ fn recorded_refusals_settle_business_failures_and_preserve_contract_defects() {
         CommercialReason::InvalidQuantity,
         CommercialReason::IncompleteCommercialInputs,
         CommercialReason::InvalidTiers,
+        // No line takes a trial yet, so this refusal would be a defect of the request.
+        CommercialReason::TrialNotOffered,
     ] {
         assert_eq!(refused(reason), None, "{reason:?}");
         assert!(

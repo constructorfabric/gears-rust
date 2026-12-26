@@ -3591,6 +3591,41 @@ async fn multiple_crashes_accumulate_attempts() {
 }
 
 #[tokio::test]
+async fn a_partition_at_the_attempts_ceiling_still_delivers() {
+    let db = setup_db("ch6_attempts_ceiling").await;
+    let t = make_default_test_outbox().await;
+    t.outbox.register_queue(&db, "q", 1).await.unwrap();
+    let pid = t.outbox.all_partition_ids()[0];
+    enqueue_and_sequence(&t, &db, "q", 0, &["msg"]).await;
+
+    // A handler that never succeeds brought the counter to the largest value of its column.
+    db.sea_internal()
+        .execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            format!(
+                "UPDATE {} SET attempts = $1 WHERE partition_id = $2",
+                OutboxTables::default().processor()
+            ),
+            [i16::MAX.into(), pid.into()],
+        ))
+        .await
+        .unwrap();
+    run_leased(&db, pid, AlwaysRetryHandler, Duration::from_secs(30), 10).await;
+    let snap = read_processor_state(&db, pid).await;
+    assert_eq!((snap.attempts, snap.processed_seq), (i16::MAX, 0));
+
+    // The handler recovers: the message goes out and the counter starts anew.
+    expire_lease(&db, pid).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let handler = AttemptsRecorder {
+        seen_attempts: seen.clone(),
+    };
+    run_leased(&db, pid, handler, Duration::from_secs(30), 10).await;
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    assert_eq!(read_processor_state(&db, pid).await.attempts, 0);
+}
+
+#[tokio::test]
 async fn retry_does_not_double_increment_attempts() {
     let db = setup_db("ch6_no_double").await;
     let t = make_default_test_outbox().await;

@@ -32,6 +32,7 @@ use crate::{
         plan::{MAX_ITEMS, RevisionState},
     },
     infra::{
+        plan_revisions::stored_trial,
         pricing_reads::{self, ReadSnapshot},
         product_reads::{Products, VersionReads, denies_caller},
         reference_work::definite_refusal,
@@ -39,7 +40,7 @@ use crate::{
     },
 };
 use bss_pricing_sdk::{
-    acceptance::CommercialReason as R,
+    acceptance::{AcceptedTrial, CommercialReason as R},
     assessment::{
         ASSESSMENT_LINES_MAX, ASSESSMENT_SELECTIONS_MAX, ASSESSMENT_TEXT_MAX, AssessmentLineQuery,
         AssessmentPredicate as P, AssessmentResult, AssessmentVerdict as V, BasketAssessment,
@@ -519,8 +520,9 @@ impl<'q> Assessed<'q> {
         }
     }
 
-    /// `revision-available` and `market-consistency`. A line whose revision is not one it may
-    /// buy has every other predicate answered here, and needs no resolution.
+    /// `revision-available`, `market-consistency` and, for a line that takes a trial,
+    /// `trial-offered`. A line whose revision is not one it may buy has every other predicate
+    /// answered here, and needs no resolution.
     fn judge_revision(&mut self, snapshot: Option<&ReadSnapshot>) -> Result<(), CanonicalError> {
         let Some(snapshot) = snapshot.filter(|s| s.revision.plan_id == self.line.plan_id) else {
             self.answer
@@ -540,6 +542,24 @@ impl<'q> Assessed<'q> {
         self.answer.rule(
             P::MarketConsistency,
             validate_book_market(&snapshot.currency, &self.line.market),
+        )?;
+        self.judge_trial(snapshot)
+    }
+
+    /// `trial-offered`, by the rule `check` applies at commit ([`AcceptedTrial::taken`]), for a
+    /// line that takes a trial (D-570). A line that takes none has no such result.
+    /// # Errors
+    /// A corrupt stored trial, which is Pricing's own failure to read.
+    fn judge_trial(&mut self, snapshot: &ReadSnapshot) -> Result<(), CanonicalError> {
+        if !self.line.trial {
+            return Ok(());
+        }
+        let offer = stored_trial(&snapshot.revision).map_err(errors::catalog_storage)?;
+        self.answer.rule(
+            P::TrialOffered,
+            AcceptedTrial::taken(true, offer)
+                .map(drop)
+                .map_err(RuleError::from),
         )
     }
 
@@ -547,6 +567,9 @@ impl<'q> Assessed<'q> {
     fn unevaluable_after_revision(&mut self) {
         let cause = V::Unevaluable(U::PrerequisiteNotMet);
         self.answer.verdict(P::MarketConsistency, cause.clone());
+        if self.line.trial {
+            self.answer.verdict(P::TrialOffered, cause.clone());
+        }
         self.answer.slots_answered(self.line, &cause);
         self.eligibility = Some(Eligibility::Decided(cause));
     }

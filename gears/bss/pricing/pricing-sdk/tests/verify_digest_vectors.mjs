@@ -40,6 +40,17 @@ for (const test of fixture.semantic_projections) {
   } else throw new Error('unknown semantic projection');
   assert.deepEqual(payload, fixture.vectors[test.vector].payload);
 }
+// A trial only adds members: without them each payload is the one of the sale without a trial.
+const commercial = key => fixture.vectors[fixture.commercial_vectors[key]].payload;
+const { trial: taken, ...request } = commercial('trial_request');
+assert.equal(taken, true);
+assert.deepEqual(request, commercial('request'));
+for (const key of ['trial_terms', 'hour_trial_terms']) {
+  const { trial, query: { trial: chosen, ...query }, ...terms } = commercial(key);
+  assert.equal(chosen, true);
+  assert.deepEqual(Object.keys(trial).sort(), ['count', 'kind', 'unit']);
+  assert.deepEqual({ ...terms, query }, commercial('terms'));
+}
 assert.throws(() => jcs({ number: 0.047 }));
 assert.throws(() => jcs('\ud800'));
 assert.throws(() => decimal('1e-3'));

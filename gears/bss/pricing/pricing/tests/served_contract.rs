@@ -184,6 +184,8 @@ async fn the_texts_name_what_the_doors_refuse() {
     ] {
         let text = description(&api, method, path);
         assert!(text.contains("ITEM_SKU_UNIT_MISSING"), "{path}: {text}");
+        // D-570: no trial on a plan with a one-time charge.
+        assert!(text.contains("TRIAL_ONE_TIME_ITEM"), "{path}: {text}");
     }
     for path in ["/bss-pricing/v1/plans", "/bss-pricing/v1/plans/{id}/clone"] {
         let text = description(&api, "post", path);
@@ -503,4 +505,27 @@ fn required_of(schema: &Value) -> Vec<String> {
         take(part);
     }
     out
+}
+
+/// D-570: the draft door says how a trial is authored, kept and removed, and names its refusals;
+/// the doors that copy a revision say that the trial is copied.
+#[tokio::test]
+async fn the_revision_doors_say_the_trial() {
+    let api = served().await;
+    let text = description(&api, "patch", "/bss-pricing/v1/plan-revisions/{id}");
+    for said in [
+        "free trial",
+        "1 to 365 day",
+        "1 to 72 hour",
+        "null removes it",
+        "TRIAL_UNIT_INVALID",
+        "TRIAL_COUNT_INVALID",
+        "TRIAL_ONE_TIME_ITEM",
+    ] {
+        assert!(text.contains(said), "the PATCH says {said}: {text}");
+    }
+    for door in ["/plans/{id}/revisions", "/plans/{id}/clone"] {
+        let text = description(&api, "post", &format!("/bss-pricing/v1{door}"));
+        assert!(text.contains("trial"), "{door}: {text}");
+    }
 }

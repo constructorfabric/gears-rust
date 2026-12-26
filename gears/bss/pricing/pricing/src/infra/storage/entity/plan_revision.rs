@@ -13,6 +13,10 @@ pub struct Model {
     pub book_id: Uuid,
     pub state: String,
     pub available_from: Option<TimeDate>,
+    /// The unit of the free trial's length, `day` or `hour` (D-570); null without a trial.
+    pub trial_unit: Option<String>,
+    /// The free trial's length in `trial_unit`s (D-570); null without a trial.
+    pub trial_count: Option<i32>,
     pub pending_unit_id: Option<Uuid>,
     pub approved_by_unit_id: Option<Uuid>,
     pub published_at: Option<TimeDateTimeWithTimeZone>,

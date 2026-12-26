@@ -22,6 +22,7 @@ const REPORT_B: Uuid = uuid!("a0000000-0000-4000-8000-0000000000a2");
 const REPORT_C: Uuid = uuid!("a0000000-0000-4000-8000-0000000000a3");
 const REPORT_REFUSED: Uuid = uuid!("a0000000-0000-4000-8000-0000000000ff");
 const TENANT: Uuid = uuid!("b0000000-0000-4000-8000-000000000001");
+const OTHER_TENANT: Uuid = uuid!("b0000000-0000-4000-8000-000000000002");
 const OWNER: Uuid = uuid!("c0000000-0000-4000-8000-000000000001");
 const COMPLETED_AT: &str = "2026-12-02T10:30:00+00:00";
 
@@ -162,7 +163,7 @@ impl StoredReport {
 
     async fn read_all(database: &ScratchDatabase) -> Vec<Self> {
         database
-            .rows("SELECT * FROM reports ORDER BY report_id")
+            .rows("SELECT * FROM reports ORDER BY report_id, tenant_id")
             .await
             .into_iter()
             .map(|row| Self {
@@ -272,8 +273,8 @@ async fn migrating_creates_every_table_of_the_reports_database() {
     assert_eq!(
         database.table_info("reports").await,
         vec![
-            column("report_id", true, 1),
-            column("tenant_id", true, 0),
+            column("report_id", true, 2),
+            column("tenant_id", true, 1),
             column("owner_id", true, 0),
             column("travel_cents", true, 0),
             column("meals_cents", true, 0),
@@ -314,7 +315,8 @@ async fn migrating_creates_every_table_of_the_reports_database() {
 }
 
 /// Amounts are 1 to 1,000,000 cents each and the total is their sum; a
-/// report id is stored once. Each refused write leaves the table as it was.
+/// report id is stored once in its tenant, and another tenant stores the same
+/// id. Each refused write leaves the table as it was.
 #[tokio::test]
 async fn the_report_checks_refuse_bad_amounts() {
     let database = ScratchDatabase::create().await;
@@ -387,6 +389,15 @@ async fn the_report_checks_refuse_bad_amounts() {
         );
     }
 
+    let other_tenants = StoredReport {
+        tenant_id: OTHER_TENANT,
+        ..StoredReport::valid(REPORT_A)
+    };
+    other_tenants
+        .insert(&conn)
+        .await
+        .expect("the same id in another tenant is accepted");
+
     let lower = StoredReport {
         travel_cents: 1,
         meals_cents: 1,
@@ -411,6 +422,10 @@ async fn the_report_checks_refuse_bad_amounts() {
         StoredReport::read_all(&database).await,
         vec![
             StoredReport::valid(REPORT_A),
+            StoredReport {
+                tenant_id: OTHER_TENANT,
+                ..StoredReport::valid(REPORT_A)
+            },
             StoredReport {
                 travel_cents: 1,
                 meals_cents: 1,

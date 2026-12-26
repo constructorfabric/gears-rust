@@ -93,6 +93,81 @@ async fn postgres_m20260926_000012_plan_item() {
     migration(13, &["pricing_plan_item"]).await;
 }
 
+/// D-570: 000025 applies, replays and reverses on the stored revisions, and its CHECK holds the
+/// trial's pair and its bounds through the repository.
+#[tokio::test]
+#[ignore = "needs the Postgres harness"]
+async fn postgres_m20261219_000025_plan_trial() {
+    let pg = pg_support::Pg::applied().await;
+    let s = seed_on(&pg).await;
+    let conn = Database::connect(pg.url(true)).await.unwrap();
+    let manager = SchemaManager::new(&conn);
+    let chain = Migrator::migrations();
+    let step = chain
+        .iter()
+        .find(|m| m.name() == "m20261219_000025_plan_trial")
+        .unwrap();
+    let applied = [
+        "chk_pricing_plan_revision_trial",
+        "trial_count",
+        "trial_unit",
+    ];
+    assert_eq!(trial_objects(&conn).await, applied);
+    for _ in 0..2 {
+        step.down(&manager).await.unwrap();
+        assert!(
+            trial_objects(&conn).await.is_empty(),
+            "the CHECK goes with its columns"
+        );
+    }
+    for _ in 0..2 {
+        step.up(&manager).await.unwrap();
+        assert_eq!(trial_objects(&conn).await, applied);
+    }
+    let mut draft = rev(&s, s.revision.id).await;
+    assert_eq!((draft.trial_unit.clone(), draft.trial_count), (None, None));
+    let db = s.provider.conn().unwrap();
+    for (unit, count, admitted) in [
+        (Some("day"), Some(365), true),
+        (Some("hour"), Some(72), true),
+        (None, None, true),
+        (Some("day"), Some(366), false),
+        (Some("hour"), Some(73), false),
+        (Some("day"), Some(0), false),
+        (Some("month"), Some(1), false),
+        (Some("day"), None, false),
+        (None, Some(14), false),
+    ] {
+        draft.trial_unit = unit.map(str::to_owned);
+        draft.trial_count = count;
+        let written = plan_revision_repo::update_draft(&db, &s.scope, draft.clone()).await;
+        assert_eq!(written.is_ok(), admitted, "{unit:?} {count:?}: {written:?}");
+        if admitted {
+            draft.version += 1;
+            let stored = rev(&s, draft.id).await;
+            assert_eq!(
+                (stored.trial_unit, stored.trial_count, stored.version),
+                (unit.map(str::to_owned), count, draft.version)
+            );
+        }
+    }
+}
+/// The trial's columns and CHECK that the database holds, by name.
+async fn trial_objects(conn: &DatabaseConnection) -> Vec<String> {
+    conn.query_all_raw(Statement::from_string(
+        DbBackend::Postgres,
+        "SELECT column_name::text AS v FROM information_schema.columns WHERE table_schema = 'bss' \
+         AND table_name = 'pricing_plan_revision' AND column_name LIKE 'trial%' \
+         UNION ALL SELECT conname::text FROM pg_constraint \
+         WHERE conname = 'chk_pricing_plan_revision_trial' ORDER BY 1",
+    ))
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.try_get("", "v").unwrap())
+    .collect()
+}
+
 struct Seed {
     provider: DBProvider<DbError>,
     scope: AccessScope,
@@ -210,6 +285,8 @@ fn revision(p: &plan_e::Model, b: &price_book::Model, rev_no: i32) -> plan_revis
         created_by: Uuid::new_v4(),
         created_at: now(),
         updated_at: now(),
+        trial_unit: None,
+        trial_count: None,
     }
 }
 async fn unit(s: &Seed, kind: &str) -> Uuid {

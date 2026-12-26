@@ -1,6 +1,8 @@
 //! Versioned receipt storage. Decoding never recalculates an issued digest and never defaults a field,
-//! except the acceptance receipt's plan label (D-564): absent on a receipt written before it, so a missing
-//! label decodes as absent and an explicit `null` is corrupt.
+//! except the acceptance receipt's plan label (D-564) and its trial (D-570). A missing label is absent,
+//! as on a receipt written before it. The trial and the buyer's choice of it on the query are there
+//! together or not at all: both missing is a sale without a trial, and one without the other is
+//! corrupt. So is an explicit `null` of the label, the trial or the choice, and a trial of zero length.
 mod scalars;
 mod v1;
 use crate::infra::storage::RepoError;
