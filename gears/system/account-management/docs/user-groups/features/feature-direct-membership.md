@@ -229,7 +229,7 @@ An addition only compares the revision, so two people can be added to one group 
    - [x] - `p1` - **DEFAULT** `disabled` configured, and `required`, `closing` or no row stored: switch grants off with steps 4 to 7 - `inst-mode-disable`
 4. [x] - `p1` - Demand a bound guard, then store `closing` unless it is stored already - `inst-mode-closing`
 5. [x] - `p1` - Ask the guard about every group of every tenant, at most 8 at the same time, and log the number of groups after each page - `inst-mode-ask`
-6. [x] - `p1` - **IF** a group has a blocking assignment, the check is not complete or the start is cancelled, change `closing` back to `required` and fail startup. If another process has changed the mode in the meantime, leave it and fail startup all the same - `inst-mode-reopen`
+6. [x] - `p1` - **IF** a group has a blocking assignment, the check is not complete or the start is cancelled, change `closing` back to `required` and fail startup. If another process has changed the mode in the meantime, leave it and fail startup all the same. When one of several checking replicas is stopped, the others therefore fail their start with "another process stored another grant mode" and succeed at the next one - `inst-mode-reopen`
 7. [x] - `p1` - Change `closing` to `disabled` - `inst-mode-disabled`
 8. [x] - `p1` - Change the row only if nobody has changed it since it was read. The row has a revision for that, because `closing` can go away and come back. If another process was faster, read the row again and continue if it holds the configured mode, or with the check if it holds `closing` - `inst-mode-conditional`
 9. [x] - `p1` - **IF** any demand is not met, or another process stored a different mode, fail startup. Never fall back to `disabled` - `inst-mode-fail`
@@ -239,7 +239,9 @@ This check does not depend on `user_groups.enabled`, because a group can have me
 
 **Why `closing`.** The proof that no group has an assignment counts only if no assignment can follow it. While `closing` is stored it is the mode of no process, so every process refuses additions, and the grant authority gets no yes from AM for a reservation. An assignment that was reserved earlier is found by the check, because the guard reports reservations too. An assignment that is reserved later never becomes active. So the replicas need not stop at the same time for the switch. During the check every replica refuses additions, and after it each one that still runs with the old mode, until the last one is restarted.
 
-A start that is cancelled during the check still has a few seconds to change the mode back. A process that dies during the check leaves `closing`. Additions stay refused until the next start, with either mode, settles it. One replica is enough for that, also when all of them have the same setting already.
+A start that is cancelled during the check still has a few seconds to change the mode back. If it is cancelled while it stores `closing` and the database does not answer in time, nobody knows whether `closing` is stored, and the log says so. A process that dies during the check leaves `closing`. Additions stay refused until the next start, with either mode, settles it. One replica is enough for that, also when all of them have the same setting already.
+
+While `closing` is stored a restart would disturb the switch. So the log line about it says that a switch is in progress, and to restart a replica only if none is starting.
 
 ### Labels
 

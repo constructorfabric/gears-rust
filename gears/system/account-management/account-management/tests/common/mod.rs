@@ -43,11 +43,14 @@
     unused_macros,
 )]
 
+pub mod driver_log;
 #[path = "../../src/test_support/event_lines.rs"]
 pub mod event_lines;
 pub mod grant_authority;
 #[macro_use]
 pub mod membership;
+#[macro_use]
+pub mod reader;
 pub mod rest;
 
 use std::sync::Arc;
@@ -318,8 +321,12 @@ pub async fn setup_sqlite() -> Result<Harness> {
 /// Like [`setup_sqlite`], but in a file under `dir` that every pooled
 /// connection opens on its own. For tests with writers that meet.
 pub async fn setup_sqlite_file(dir: &tempfile::TempDir) -> Result<Harness> {
-    let dsn = format!("sqlite://{}?mode=rwc", dir.path().join("am.db").display());
-    migrated(connect_db(&dsn, ConnectOpts::default()).await?).await
+    migrated(connect_db(&sqlite_file(dir), ConnectOpts::default()).await?).await
+}
+
+/// The DSN of the file of [`setup_sqlite_file`].
+pub fn sqlite_file(dir: &tempfile::TempDir) -> String {
+    format!("sqlite://{}?mode=rwc", dir.path().join("am.db").display())
 }
 
 /// Like [`setup_sqlite_file`], with the `transaction_mode` that
@@ -330,6 +337,16 @@ pub async fn setup_sqlite_file_immediate(dir: &tempfile::TempDir) -> Result<Harn
         dir.path().join("am.db").display()
     );
     migrated(connect_db(&dsn, ConnectOpts::default()).await?).await
+}
+
+/// A pool of its own with at most this many connections.
+pub async fn pool(dsn: &str, connections: u32) -> Arc<AmDbProvider> {
+    let opts = ConnectOpts {
+        max_conns: Some(connections),
+        ..ConnectOpts::default()
+    };
+    let db = connect_db(dsn, opts).await.expect("connect");
+    Arc::new(AmDbProvider::new(db))
 }
 
 async fn migrated(db: Db) -> Result<Harness> {
@@ -1678,12 +1695,12 @@ pub mod groups {
     use account_management::domain::tenant::TenantRepo;
     use account_management::domain::user_group::audit::{self, GroupAuditEvent};
     use account_management::domain::user_group::model::{
-        NewUserGroup, UserGroupModel, UserGroupPatch,
+        NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState,
     };
     use account_management::domain::user_group::replay::Written;
     use account_management::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
     use account_management::domain::user_group::service::UserGroupService;
-    use account_management::infra::storage::entity::user_group_memberships;
+    use account_management::infra::storage::entity::{user_group_memberships, user_groups};
     use account_management::infra::storage::repo_impl::{AmDbProvider, UserGroupRepoImpl};
     use account_management::infra::user_group::outbox::{
         self, AUDIT_PARTITIONS, AUDIT_QUEUE, OUTBOX_TABLE_PREFIX,
@@ -1695,6 +1712,7 @@ pub mod groups {
     };
     use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
     use sea_orm::{ActiveValue, EntityTrait};
+    use time::OffsetDateTime;
     use tokio::sync::mpsc;
     use toolkit_canonical_errors::CanonicalError;
     use toolkit_db::Db;
@@ -1702,7 +1720,7 @@ pub mod groups {
         LeasedMessageHandler, MessageResult, Outbox, OutboxError, OutboxHandle, OutboxMessage,
         Partitions,
     };
-    use toolkit_db::secure::{SecureEntityExt, secure_insert};
+    use toolkit_db::secure::{SecureEntityExt, secure_insert, secure_insert_many};
     use toolkit_odata::{ODataQuery, Page};
     use toolkit_security::{AccessScope, PlatformSecurityContext, pep_properties};
     use uuid::Uuid;
@@ -1747,9 +1765,13 @@ pub mod groups {
 
     impl Granted {
         #[must_use]
+        pub fn policy(constraints: Vec<Constraint>) -> Arc<dyn AuthZResolverApi> {
+            Arc::new(Self(constraints))
+        }
+
+        #[must_use]
         pub fn enforcer(constraints: Vec<Constraint>) -> PolicyEnforcer {
-            let policy: Arc<dyn AuthZResolverApi> = Arc::new(Self(constraints));
-            PolicyEnforcer::new(policy)
+            PolicyEnforcer::new(Self::policy(constraints))
         }
     }
 
@@ -1871,6 +1893,45 @@ pub mod groups {
         secure_insert::<user_group_memberships::Entity>(link, &AccessScope::allow_all(), &conn)
             .await
             .expect("insert a membership");
+    }
+
+    /// Store this many active groups of the tenant with all of these users in
+    /// them, past every check. Returns the ids in their order.
+    pub async fn insert_groups(
+        provider: &AmDbProvider,
+        tenant_id: Uuid,
+        groups: usize,
+        users: &[Uuid],
+    ) -> Vec<Uuid> {
+        let now = OffsetDateTime::now_utc();
+        let ids: Vec<_> = (0..groups).map(|_| Uuid::new_v4()).collect();
+        let rows = ids.iter().map(|id| user_groups::ActiveModel {
+            tenant_id: ActiveValue::Set(tenant_id),
+            id: ActiveValue::Set(*id),
+            name: ActiveValue::Set(id.to_string()),
+            name_key: ActiveValue::Set(id.to_string()),
+            state: ActiveValue::Set(UserGroupState::Active.as_smallint()),
+            version: ActiveValue::Set(1),
+            membership_revision: ActiveValue::Set(0),
+            created_at: ActiveValue::Set(now),
+            updated_at: ActiveValue::Set(now),
+        });
+        let links = users.iter().flat_map(|user| {
+            ids.iter().map(|id| user_group_memberships::ActiveModel {
+                tenant_id: ActiveValue::Set(tenant_id),
+                group_id: ActiveValue::Set(*id),
+                user_id: ActiveValue::Set(*user),
+            })
+        });
+        let conn = provider.conn().expect("conn");
+        let scope = AccessScope::allow_all();
+        secure_insert_many::<user_groups::Entity>(rows.collect(), &scope, &conn)
+            .await
+            .expect("insert groups");
+        secure_insert_many::<user_group_memberships::Entity>(links.collect(), &scope, &conn)
+            .await
+            .expect("insert memberships");
+        super::sorted(ids)
     }
 
     /// The users that are in any group of the tenant.
@@ -2345,6 +2406,8 @@ pub mod pg {
         /// See [`super::groups::idle_outbox`].
         pub outbox: Arc<toolkit_db::outbox::Outbox>,
         pub ddl_conn: sea_orm::DatabaseConnection,
+        /// Of the server, without the name of a database.
+        server: String,
         _container: testcontainers::ContainerAsync<Postgres>,
     }
 
@@ -2357,6 +2420,27 @@ pub mod pg {
                 provider: Arc::clone(&self.provider),
                 outbox: Arc::clone(&self.outbox),
             }
+        }
+
+        /// Another pool to the same database, as another replica has it.
+        ///
+        /// # Panics
+        ///
+        /// If the server refuses the connection.
+        pub async fn another_pool(&self, connections: u32) -> Arc<AmDbProvider> {
+            super::pool(&format!("{}/app", self.server), connections).await
+        }
+
+        /// The DSN of an empty database on the same server.
+        ///
+        /// # Panics
+        ///
+        /// If the server refuses to create it.
+        pub async fn empty_database(&self) -> String {
+            let create = "CREATE DATABASE empty";
+            let created = self.ddl_conn.execute_unprepared(create).await;
+            created.expect("create a database");
+            format!("{}/empty", self.server)
         }
     }
 
@@ -2380,7 +2464,8 @@ pub mod pg {
         let port = container.get_host_port_ipv4(5432).await?;
         wait_for_tcp("127.0.0.1", port, Duration::from_secs(30)).await?;
 
-        let dsn = format!("postgres://user:pass@127.0.0.1:{port}/app");
+        let server = format!("postgres://user:pass@127.0.0.1:{port}");
+        let dsn = format!("{server}/app");
         let db = connect_db(&dsn, ConnectOpts::default()).await?;
         let provider: Arc<AmDbProvider> = Arc::new(AmDbProvider::new(db.clone()));
 
@@ -2403,6 +2488,7 @@ pub mod pg {
             provider,
             outbox,
             ddl_conn,
+            server,
             _container: container,
         })
     }

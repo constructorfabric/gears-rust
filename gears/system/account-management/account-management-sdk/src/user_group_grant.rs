@@ -71,12 +71,13 @@
 //!   [`AssignmentPolicy::RosterIndependent`], see there for the reason.
 //! * **An assignment starts as a reservation.** The authority first stores an
 //!   inert reservation that [`UserGroupGrantGuard::has_blocking_assignments`]
-//!   already reports. Then it asks AM whether the group can get an assignment.
-//!   Only after a yes does it activate the assignment, and the reservation stays
-//!   visible until then. So a deletion of the group either sees the reservation
-//!   or happens first, and then the answer of AM is no. The same holds for the
-//!   change to `disabled`: from the moment at which AM begins to ask about all
-//!   groups, its answer is a yes for none of them.
+//!   already reports. Then it asks AM whether the group can get an assignment:
+//!   that is `PlatformUserGroupReadApi::validate_group_principal` of the crate
+//!   `identity-resolver-sdk`. Only after a yes does it activate the assignment,
+//!   and the reservation stays visible until then. So a deletion of the group
+//!   either sees the reservation or happens first, and then the answer of AM is
+//!   no. The same holds for the change to `disabled`: from the moment at which AM
+//!   begins to ask about all groups, its answer is a yes for none of them.
 //! * **Only a clear yes counts.** An error, a panic and an answer that does not
 //!   come within `user_groups.grants.guard_timeout_ms` fail the request as
 //!   unavailable (HTTP 503). AM never takes one of them for a permission.

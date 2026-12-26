@@ -43,7 +43,7 @@ Updated:  2026-08-17 by Virtuozzo International GmbH
 
 ### 1.1 Architectural Vision
 
-AM is the foundational multi-tenancy source-of-truth gear for the Gears platform. It owns the tenant hierarchy, tenant type enforcement, barrier metadata, delegated IdP user operations, and extensible tenant metadata. AM follows the standard ToolKit gear pattern under `gears/system/account-management/`: a planned SDK crate (`account-management-sdk`) exposes transport-agnostic traits and models, and a planned implementation crate (`account-management`) provides the gearifecycle, REST API, domain logic, and infrastructure adapters.
+AM is the foundational multi-tenancy source-of-truth gear for the Gears platform. It owns the tenant hierarchy, tenant type enforcement, barrier metadata, delegated IdP user operations, and extensible tenant metadata. AM follows the standard ToolKit gear pattern under `gears/system/account-management/`: a planned SDK crate (`account-management-sdk`) exposes transport-agnostic traits and models, and a planned implementation crate (`account-management`) provides the gearifecycle, REST API, domain logic, and infrastructure adapters. A second SDK crate, `identity-resolver-sdk`, holds the first version of the contract through which authorization reads user groups. The [design of user groups](user-groups/DESIGN.md#trusted-reader-for-rbac) replaces it with the Identity Resolver, a gear of its own that AM answers as a plugin.
 
 The architecture separates data ownership from enforcement. AM stores and validates the tenant tree structure, barrier flags, and type constraints. It does not evaluate authorization policies, generate SQL predicates, or validate bearer tokens on the per-request path. Tenant Resolver and AuthZ Resolver consume AM source-of-truth data for runtime enforcement. This separation keeps AM focused on administrative correctness while letting specialized resolvers optimize the hot path independently.
 
@@ -465,6 +465,10 @@ graph TD
         MODELS[Models + Errors]
     end
 
+    subgraph IRSDK["identity-resolver-sdk"]
+        UGR[PlatformUserGroupReadApi trait]
+    end
+
     subgraph MODULE["account-management (ToolKit gear)"]
         AM[AccountManagementGear]
         TS[TenantService]
@@ -520,6 +524,7 @@ graph TD
     TR -.->|tenants + tenant_closure<br>via read-only DB role| DB
     AM --> BS
     AM --> AC
+    AM --> UGR
 ```
 
 #### AccountManagementGear
@@ -532,7 +537,7 @@ Entry point for the ToolKit lifecycle. Initializes all internal services, regist
 
 ##### Responsibility scope
 
-Gear lifecycle (`init()` for wiring; `lifecycle(entry = ...)` for startup bootstrap and background jobs; `CancellationToken` for graceful shutdown), REST route registration via OperationBuilder, ClientHub registration of `AccountManagementClient` implementation, database migration registration, bootstrap orchestration on first start.
+Gear lifecycle (`init()` for wiring; `lifecycle(entry = ...)` for startup bootstrap and background jobs; `CancellationToken` for graceful shutdown), REST route registration via OperationBuilder, ClientHub registration of the `AccountManagementClient` and `PlatformUserGroupReadApi` implementations, database migration registration, bootstrap orchestration on first start.
 
 ##### Responsibility boundaries
 
@@ -914,6 +919,22 @@ This interface exposes raw and resolved tenant metadata keyed by registered GTS 
 - **Location**: `gears/system/account-management/account-management-sdk/src/client.rs`
 
 `AccountManagementClient` is the transport-agnostic in-process contract for gear-to-gear reads and administrative calls. It mirrors the public capability groups of the REST surface, including tenant-scoped service-account create, list, rotate-secret, and revoke, but does not supersede the OpenAPI file as the public wire contract. Consumers resolve it through the global ClientHub registration so that AM remains replaceable behind a stable capability interface; the implementation delegates service-account calls to the same `ServiceAccountService` used by REST, preserving authorization and canonical-error behavior without an HTTP loopback.
+
+#### PlatformUserGroupReadApi SDK Trait
+
+- **Technology**: Rust trait + ClientHub, no REST route
+- **Location**: `gears/system/account-management/identity-resolver-sdk/src/platform.rs`
+- **Status**: First version. The [Identity Resolver](https://github.com/constructorfabric/gears-rust/pull/6984) takes its place, and AM answers behind it as a plugin, see [Identity Directory](user-groups/features/feature-identity-directory.md)
+- **Behavior**: [Trusted Reads](user-groups/features/feature-trusted-reads.md)
+
+The crate `identity-resolver-sdk` (package `cf-gears-identity-resolver-sdk`) exports `PlatformUserGroupReadApi`, the ID types `UserId` and `UserGroupId`, `TenantId` of the Tenant Resolver SDK, and `UserRef`, a user named by home tenant and ID. It depends on no AM crate, no IdP plugin and not on Resource Group.
+
+The trait answers two questions of the gears that decide about access: which groups a user is a direct member of, and whether a group can get a role. AM registers its implementation in `init`, and it answers after AM has accepted the grant mode in `post_init`.
+
+- An answer is complete, or it is an error. The consumer must then refuse the request
+- AM reads its own database with one statement for each question and asks no other gear, so a policy decision can wait for the answer without calling itself
+- The answers are not filtered by what a caller may see. Only the gear that evaluates policies and the gear that assigns roles may ask. ClientHub cannot check that
+- The consumer classifies the subject and builds a `UserRef` only for a verified user
 
 #### IdP Provider Plugin
 
@@ -1524,7 +1545,7 @@ populated unconditionally by `am_error_to_problem`):
 | `Aborted` | 409 | Three distinct situations. (a) Concurrency conflict — SERIALIZABLE retry budget exhausted on a hierarchy-mutating transaction, or contention between changes of user groups (`reason = "SERIALIZATION_CONFLICT"`); the losing writer receives a deterministic 409 per `feature-tenant-hierarchy-management §6 / AC line 711`, and retrying is always safe. (b) Ambiguous IdP outcome on a service-account operation (`reason = "AMBIGUOUS_OUTCOME"`, `type = service_account.v1~`); the provider may have retained state, so retrying the same request is **not** safe — it would come back as a 400 name collision. The caller reconciles by listing the tenant and matching the name it submitted. (c) A user group cannot take the change (`type = user_group.v1~`): `GROUP_NAME_TAKEN` when another group of the tenant has the name, `GROUP_DELETING` when the group is being deleted, `USER_DELETION_PENDING` when the new member is being deleted, `IDEMPOTENCY_KEY_REUSED` when the caller used the `Idempotency-Key` for another request. Repeating the same request does not help. The exception is `GROUP_CHANGED`: a member was removed from the group while a new one was checked, or the checks took too long. Nothing was changed, and the same request can be sent again with the same key. AM does not start again by itself, because a removal that was confirmed must stay. The reasons are what separate "retry", "reconcile" and "send another request" within this category. |
 | `AlreadyExists` | 409 | Unique-constraint violation on a tenant write (Postgres `23505` / SQLite `2067`). Currently funnels through `From<DbErr>` classification at the boundary — direct domain emission is reserved for future flows. |
 | `PermissionDenied` | 403 | Barrier violation or unauthorized cross-tenant access (`reason = "CROSS_TENANT_DENIED"`). Cross-tenant denials originating from the PEP/PDP chain land here. When the grant authority refuses a new member of a user group (`type = user_group.v1~`), `reason` is the one that the authority gave, or `REFUSED_BY_GRANT_AUTHORITY` if that one is not in the form that the SDK documents. |
-| `ResourceExhausted` | 429 | Service-account create refused at the tenant account limit — `context.violations[].subject = "service_accounts"`, independently of the admission source; retry only after the quota policy or occupied capacity changes. Integrity audit single-flight refusal — the `integrity_check_runs` singleton PK gate enforces single-flight, and concurrent callers receive this category. The 429 envelope carries `quota_violations[].subject = "integrity_check"` so the client can disambiguate this contention category; the gate itself is observable via that subject token rather than a public reason discriminator. A user who is already a member of `user_groups.max_groups_per_user` user groups of the tenant cannot join another one: `context.violations[].subject = "user_group_memberships"`, `type = user_group.v1~`. Waiting does not help. Retry with backoff applies only to `integrity_check` single-flight contention. |
+| `ResourceExhausted` | 429 | Service-account create refused at the tenant account limit — `context.violations[].subject = "service_accounts"`, independently of the admission source; retry only after the quota policy or occupied capacity changes. Integrity audit single-flight refusal — the `integrity_check_runs` singleton PK gate enforces single-flight, and concurrent callers receive this category. The 429 envelope carries `quota_violations[].subject = "integrity_check"` so the client can disambiguate this contention category; the gate itself is observable via that subject token rather than a public reason discriminator. A user who is already a member of `user_groups.max_groups_per_user` user groups of the tenant cannot join another one: `context.violations[].subject = "user_group_memberships"`, `type = user_group.v1~`. Waiting does not help. The same holds for a user who is in more groups because the setting was lowered. That user stays in all of them. Retry with backoff applies only to `integrity_check` single-flight contention. |
 | `ServiceUnavailable` | 503 | Transient infrastructure outage: IdP contract call failed/timed out, AuthZ PDP transport failure, DB connectivity loss. For a new member of a user group also: the grant authority gives no answer, or the stored grant mode is not the one of this process, as during the switch from `required` to `disabled`. For a change of user groups and for the deletion of a user also: too many changes in the tenant are waiting. `retry_after_seconds` populated when the caller has a defensible retry-budget hint (e.g. IdP-supplied `Retry-After`); absent for DB outages where no SLA hint is available. |
 | `Unimplemented` | 501 | IdP plugin does not support the requested administrative operation — including the whole service-account half, which a tenant-only or user-only adapter declines through the contract's default implementations. Never a simulated success. |
 | `Internal` | 500 | Unexpected internal failure. The audit-only `diagnostic` field is recorded server-side; the public `detail` is generic. |

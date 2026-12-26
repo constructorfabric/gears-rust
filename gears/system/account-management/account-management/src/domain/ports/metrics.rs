@@ -202,6 +202,9 @@ pub enum DependencyTarget {
     MetadataUpsert,
     /// The grant guard of user groups, which another gear implements.
     GrantGuard,
+    /// AM's own answers to authorization about user groups. Authorization
+    /// depends on them, and it cannot tell why there is none.
+    UserGroupReader,
 }
 
 impl DependencyTarget {
@@ -214,6 +217,7 @@ impl DependencyTarget {
             Self::TypesRegistry => "types_registry",
             Self::MetadataUpsert => "metadata_upsert",
             Self::GrantGuard => "grant_guard",
+            Self::UserGroupReader => "user_group_reader",
         }
     }
 }
@@ -239,6 +243,8 @@ pub enum DependencyOp {
     UserCleanupRemoveMembership,
     CheckMemberAddition,
     HasBlockingAssignments,
+    GetDirectGroupIds,
+    ValidateGroupPrincipal,
 }
 
 impl DependencyOp {
@@ -262,6 +268,8 @@ impl DependencyOp {
             Self::UserCleanupRemoveMembership => "user_cleanup_remove_membership",
             Self::CheckMemberAddition => "check_member_addition",
             Self::HasBlockingAssignments => "has_blocking_assignments",
+            Self::GetDirectGroupIds => "get_direct_group_ids",
+            Self::ValidateGroupPrincipal => "validate_group_principal",
         }
     }
 }
@@ -298,6 +306,10 @@ impl DependencyOutcome {
     /// The dependency said that it cannot decide.
     pub const UNAVAILABLE: Self = Self("unavailable");
     pub const PANICKED: Self = Self("panicked");
+    /// An internal error, and asking again does not help: a user is in too many
+    /// groups, a stored value cannot be decoded, or the question came from inside
+    /// a transaction. An outage of the database is [`Self::UNAVAILABLE`].
+    pub const INCONSISTENT: Self = Self("inconsistent");
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -551,7 +563,7 @@ pub trait ConversionMetricsPort: Send + Sync + 'static {
 
 /// `am.dependency_health` — outbound dependency-call health
 /// (`IdP` / Resource Group / GTS / `AuthZ` / Types Registry / metadata upsert /
-/// grant guard).
+/// grant guard), and the answers of the user group reader to authorization.
 ///
 /// See [`crate::domain::metrics::AM_DEPENDENCY_HEALTH`]. `outcome` is
 /// optional because one call site (`infra/types_registry/checker.rs`)

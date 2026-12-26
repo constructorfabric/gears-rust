@@ -747,13 +747,14 @@ fn tenant_not_found(tenant_id: Uuid) -> DomainError {
     }
 }
 
+pub(super) fn decode_state(value: i16) -> Result<UserGroupState, DomainError> {
+    UserGroupState::from_smallint(value).ok_or_else(|| {
+        DomainError::internal(format!("user_groups.state out-of-domain value: {value}"))
+    })
+}
+
 fn entity_to_model(row: user_groups::Model) -> Result<UserGroupModel, DomainError> {
-    let state = UserGroupState::from_smallint(row.state).ok_or_else(|| {
-        DomainError::internal(format!(
-            "user_groups.state out-of-domain value: {}",
-            row.state
-        ))
-    })?;
+    let state = decode_state(row.state)?;
     Ok(UserGroupModel {
         tenant_id: row.tenant_id,
         id: row.id,

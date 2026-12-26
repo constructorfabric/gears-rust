@@ -114,6 +114,45 @@ pub struct GrantModeRecord {
     pub revision: i64,
 }
 
+/// Refuse what depends on the grant mode while another mode is stored than the
+/// one of this process, or none. AM cannot tell which of the two is right, and a
+/// wrong one would hand out roles without a check.
+///
+/// It is no conflict: the same request would fail here until the operator has
+/// started every process with the same mode. The log has both modes, the client
+/// does not get them.
+///
+/// # Errors
+///
+/// [`DomainError::ServiceUnavailable`] when the modes differ.
+pub fn demand_stored_mode(
+    process: GrantMode,
+    stored: Option<StoredGrantMode>,
+    tenant_id: Uuid,
+) -> Result<(), DomainError> {
+    if stored == Some(process.into()) {
+        return Ok(());
+    }
+    let advice = if stored == Some(StoredGrantMode::Closing) {
+        "a switch to `disabled` is in progress; no member can be added and no group can get a \
+         role until it is over. Restart one replica only if no replica is starting: then the \
+         switch was interrupted, and any start settles the mode"
+    } else {
+        "the stored grant mode is not the one of this process; no member can be added and no \
+         group can get a role. Restart one replica with the wanted `user_groups.grants.mode` to \
+         settle it, also when all replicas have that setting already"
+    };
+    tracing::error!(
+        %process,
+        stored = %stored.map_or_else(|| "none".to_owned(), |stored| stored.to_string()),
+        %tenant_id,
+        "{advice}"
+    );
+    Err(DomainError::service_unavailable(
+        "the user group grant mode is being changed",
+    ))
+}
+
 /// Decides about the roles of user groups. No database connection may be held
 /// during a call.
 #[async_trait]
@@ -314,6 +353,22 @@ async fn finish<T, E: Into<GrantModeError>>(
     }
 }
 
+/// As [`finish`], for a step that can leave `closing` stored if it is given up.
+async fn finish_closing<T, E: Into<GrantModeError>>(
+    cancel: &CancellationToken,
+    step: impl Future<Output = Result<T, E>>,
+) -> Result<T, GrantModeError> {
+    let done = finish(cancel, step).await;
+    if matches!(done, Err(GrantModeError::Cancelled)) {
+        tracing::warn!(
+            "the start was cancelled and the database did not answer in time, so `closing` may be \
+             stored as the user group grant mode. Then no member can be added until a restart of \
+             account management settles it"
+        );
+    }
+    done
+}
+
 async fn switch_on(modes: &dyn GrantModeRepo) -> Result<(), GrantModeError> {
     match modes.load().await? {
         None => store_first(modes, StoredGrantMode::Required).await,
@@ -327,7 +382,8 @@ async fn switch_off(
     guard: Result<&dyn AssignmentCheck, String>,
     cancel: &CancellationToken,
 ) -> Result<(), GrantModeError> {
-    let Some((closing, guard)) = finish(cancel, begin_closing(modes, guard)).await? else {
+    let begun = finish_closing(cancel, begin_closing(modes, guard)).await?;
+    let Some((closing, guard)) = begun else {
         return Ok(());
     };
     let checked = tokio::select! {
@@ -339,7 +395,7 @@ async fn switch_off(
         reopen(modes, closing, cancel).await;
         return Err(err);
     }
-    finish(cancel, replace(modes, closing, StoredGrantMode::Disabled)).await
+    finish_closing(cancel, replace(modes, closing, StoredGrantMode::Disabled)).await
 }
 
 /// Store `closing` if a check is needed before `disabled` can be stored. Returns

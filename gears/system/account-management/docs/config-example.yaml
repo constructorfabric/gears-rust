@@ -158,8 +158,15 @@ user_groups:
   enabled: false
 
   # The most groups that one user can be a member of, in one tenant.
-  # Range: [1, 10_000].
+  # Range: [1, 10_000]. A lower value takes no group away: a user who is in more
+  # groups stays in all of them, and only cannot join another one.
   max_groups_per_user: 200
+
+  # How long AM may take to tell authorization the groups of a user, or whether
+  # a group can get a role, in milliseconds. The wait for a database connection
+  # counts too. Without an answer in time the request that needs it is refused.
+  # Range: [1, 30_000].
+  read_timeout_ms: 2000
 
   # Roles that people get through a group. Checked at every start, also while
   # `enabled` is false.
@@ -179,7 +186,9 @@ user_groups:
     # that starts with the old value in between brings the old mode back.
     #
     # If additions stay refused with 503 although every replica has the same
-    # value, restart one replica: each start settles the mode.
+    # value and none is starting, restart one replica: each start settles the
+    # mode. While a replica is starting do not restart another one. It may be
+    # switching grants off, see below, and the log says so.
     #
     # The change from `required` to `disabled` also needs the guard, so keep its
     # gear until the change is done. The first replica that starts asks it about
@@ -188,6 +197,10 @@ user_groups:
     # answer, or if the replica is stopped meanwhile, it does not start and
     # `required` stays. If the replica dies in between, additions stay refused
     # until one replica is started again, with either value.
+    #
+    # Several replicas can ask the guard at the same time. When one of them is
+    # stopped meanwhile, the others fail their start with "another process
+    # stored another grant mode". Their next start succeeds.
     mode: disabled
 
     # How long one call to the guard may take, in milliseconds. A call that

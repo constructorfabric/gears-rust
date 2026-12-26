@@ -10,55 +10,38 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 mod common;
+#[path = "common/process.rs"]
+mod process;
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use account_management::Migrator;
 use account_management::domain::error::DomainError;
 use account_management::domain::user_group::grants::{
     GrantAuthority, GrantMode, GrantModeRepo, GroupRef, StoredGrantMode,
 };
 use account_management::domain::user_group::model::NewUserGroup;
-use account_management::infra::storage::repo_impl::{
-    AmDbProvider, GrantModeRepoImpl, TenantRepoImpl,
-};
+use account_management::infra::storage::repo_impl::GrantModeRepoImpl;
 use account_management::infra::user_group::guard::PublishedGrantGuard;
-use account_management::{AccountManagementGear, Migrator};
-use account_management_sdk::{
-    AccountManagementClient, AssignmentPolicy, UserGroupGrantGuard, UserGroupGrantGuardSpecV1,
-};
-use async_trait::async_trait;
-use authz_resolver_sdk::AuthZResolverApi;
-use figment::Figment;
-use figment::providers::Serialized;
-use resource_group::ResourceGroup;
+use account_management_sdk::{AssignmentPolicy, UserGroupGrantGuard};
 use sea_orm_migration::{MigratorTrait, SchemaManager};
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
-use toolkit::config::ConfigProvider;
-use toolkit::contracts::DatabaseCapability;
-use toolkit::gts_publication::GtsPublicationInputs;
-use toolkit::plugins::bind_plugin_instances;
-use toolkit::registry::{GearRegistry, RegistryBuilder};
-use toolkit::runtime::{DbOptions, HostRuntime};
-use toolkit::{ClientHub, DependencyChecker, Gear, GearCtx};
-use toolkit_db::{ConnectOpts, DbManager, connect_db};
+use toolkit::ClientHub;
 use toolkit_security::AccessScope;
-use types_registry_sdk::GtsId;
-use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
 use StoredGrantMode::{Closing, Disabled, Required};
 use common::grant_authority::{
     AssignError, Behavior, ROLE_NOT_ASSIGNABLE, Race, TestGrantAuthority,
     assert_a_group_without_a_mode_is_checked, assert_one_mode_is_left,
-    assert_the_mode_changes_only_from_what_was_read, guard_instance, races, start_beside,
-    store_mode, stored_mode,
+    assert_the_mode_changes_only_from_what_was_read, races, start_beside, store_mode, stored_mode,
 };
 use common::groups::UnkeyedGroups;
 use common::*;
+use process::{Data, Process};
 
 const ADMIN: Uuid = Uuid::from_u128(0xCAFE);
 const USER: Uuid = Uuid::from_u128(0xA11CE);
@@ -149,8 +132,8 @@ async fn two_processes_that_change_the_mode_at_once_end_with_one_mode() {
 // The change from `required` to `disabled`
 // ---------------------------------------------------------------------
 
-/// Processes of AM and an authority that asks them before it activates a role.
-/// `required` is stored, and there is one group.
+/// Processes of AM and an authority that asks the one that was started last
+/// before it activates a role. `required` is stored, and there is one group.
 struct Deployment {
     harness: Harness,
     authority: Arc<TestGrantAuthority>,
@@ -164,7 +147,7 @@ impl Deployment {
         let tenant = Uuid::new_v4();
         seed_root(&harness, tenant).await;
         let group = create_group(&harness, tenant, "Group").await.group_id;
-        let authority = TestGrantAuthority::over(&harness.provider);
+        let authority = TestGrantAuthority::without_am();
         authority.allow(ADMIN, OWNER);
         let deployment = Self {
             harness,
@@ -462,248 +445,6 @@ async fn a_failing_and_a_hanging_authority_permit_nothing() {
 // Startup under the runtime
 // ---------------------------------------------------------------------
 
-const AM: &str = "account-management";
-const RG: &str = "resource-group";
-const AUTHORITY: &str = "test-grant-authority";
-const OTHER_AUTHORITY: &str = "other-grant-authority";
-
-/// The gear of a grant authority as the contract describes it: it publishes the
-/// guard before any `init` and binds the client in its own `init`.
-#[toolkit::gear(name = "test-grant-authority", gts_publication(entities = Self::guard))]
-#[derive(Default)]
-struct AuthorityGear {
-    /// `None` for a gear that forgets to bind its client.
-    client: Option<Arc<TestGrantAuthority>>,
-    /// Whether AM was initialized before this gear.
-    am_was_first: OnceLock<bool>,
-}
-
-/// The configuration of [`AuthorityGear`], because a publication has no access
-/// to the gear itself.
-#[derive(Default, serde::Deserialize)]
-struct AuthorityConfig {
-    policy: Option<AssignmentPolicy>,
-}
-
-impl AuthorityGear {
-    fn guard(inputs: &GtsPublicationInputs<'_>) -> anyhow::Result<Vec<(GtsId, Value)>> {
-        let config: AuthorityConfig = inputs.config_or_default()?;
-        let policy = config.policy.expect("the test sets a policy");
-        let (id, document) = guard_instance("guard", policy);
-        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
-    }
-}
-
-#[async_trait]
-impl Gear for AuthorityGear {
-    async fn init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
-        let hub = ctx.client_hub();
-        let am = hub.get::<dyn AccountManagementClient>();
-        self.am_was_first.set(am.is_ok()).expect("one init");
-        if let Some(client) = &self.client {
-            let guard: Arc<dyn UserGroupGrantGuard> = Arc::<TestGrantAuthority>::clone(client);
-            let manifest = ctx.gts_publication_manifest()?;
-            bind_plugin_instances::<UserGroupGrantGuardSpecV1, _>(
-                &hub,
-                manifest.documents(),
-                &guard,
-            )?;
-        }
-        Ok(())
-    }
-}
-
-/// A second authority in the same process.
-#[toolkit::gear(name = "other-grant-authority", gts_publication(entities = Self::guard))]
-#[derive(Default)]
-struct OtherAuthorityGear;
-
-impl OtherAuthorityGear {
-    fn guard(_inputs: &GtsPublicationInputs<'_>) -> anyhow::Result<Vec<(GtsId, Value)>> {
-        let (id, document) = guard_instance("other_guard", AssignmentPolicy::RosterIndependent);
-        Ok(vec![(GtsId::try_new(id.as_ref())?, document)])
-    }
-}
-
-#[async_trait]
-impl Gear for OtherAuthorityGear {
-    async fn init(&self, _ctx: &GearCtx) -> anyhow::Result<()> {
-        Ok(())
-    }
-}
-
-/// A process with AM and, if wanted, the gears of grant authorities.
-struct Process {
-    /// The section `user_groups` of the configuration of AM.
-    user_groups: Value,
-    am_first: bool,
-    authority: Option<Arc<AuthorityGear>>,
-    policy: AssignmentPolicy,
-    second_authority: bool,
-    /// Stops the process at any time.
-    stop: CancellationToken,
-}
-
-impl Process {
-    fn without_authority(mode: &str) -> Self {
-        Self {
-            user_groups: json!({ "grants": { "mode": mode } }),
-            am_first: false,
-            authority: None,
-            policy: AssignmentPolicy::RosterIndependent,
-            second_authority: false,
-            stop: CancellationToken::new(),
-        }
-    }
-
-    fn with_authority(mode: &str, client: Option<&Arc<TestGrantAuthority>>) -> Self {
-        Self {
-            authority: Some(Arc::new(AuthorityGear {
-                client: client.map(Arc::clone),
-                am_was_first: OnceLock::new(),
-            })),
-            ..Self::without_authority(mode)
-        }
-    }
-}
-
-struct Config(HashMap<&'static str, Value>);
-
-impl ConfigProvider for Config {
-    fn get_gear_config(&self, gear_name: &str) -> Option<&Value> {
-        self.0.get(gear_name)
-    }
-}
-
-/// The databases of the gears. They outlive a process.
-struct Data(tempfile::TempDir);
-
-impl Data {
-    fn new() -> Self {
-        Self(tempfile::tempdir().expect("temp dir"))
-    }
-
-    fn dsn(&self, gear: &str) -> String {
-        let file = self.0.path().join(format!("{gear}.db"));
-        format!("sqlite://{}?mode=rwc", file.display())
-    }
-
-    /// The database of AM, for the time between two processes.
-    async fn am(&self) -> Harness {
-        let db = connect_db(&self.dsn(AM), ConnectOpts::default())
-            .await
-            .expect("connect");
-        let provider = Arc::new(AmDbProvider::new(db.clone()));
-        Harness {
-            repo: Arc::new(TenantRepoImpl::new(Arc::clone(&provider))),
-            provider,
-            outbox: groups::idle_outbox(db).await.expect("outbox"),
-        }
-    }
-
-    async fn stored_mode(&self) -> Option<StoredGrantMode> {
-        stored_mode(&self.am().await.provider).await
-    }
-
-    /// Run the process until it is ready, and stop it. `Err` is the reason why
-    /// it did not start.
-    ///
-    /// The databases are closed when this returns, so the caller can open them
-    /// again. A process that fails to start does not wait for its background
-    /// tasks. In production it ends with them. Here they would close their
-    /// connections some time later, and `SQLite` locks the file while they do.
-    async fn run(&self, process: &Process) -> Result<(), String> {
-        let hub = Arc::new(ClientHub::new());
-        let registry = Arc::new(MockTypesRegistry::new());
-        registry.seed_inventory();
-        registry.install(&hub);
-        hub.register::<dyn AuthZResolverApi>(mock_policy());
-
-        let database = |gear: &str| json!({ "dsn": self.dsn(gear) });
-        let databases = json!({ "gears": {
-            AM: { "database": database(AM) },
-            RG: { "database": database(RG) },
-        } });
-        let databases = Figment::new().merge(Serialized::defaults(databases));
-        let databases = DbManager::from_figment(databases, self.0.path().to_path_buf());
-        let databases = Arc::new(databases.expect("databases"));
-        let config = Config(HashMap::from([
-            (
-                AM,
-                json!({ "config": { "user_groups": process.user_groups } }),
-            ),
-            (AUTHORITY, json!({ "config": { "policy": process.policy } })),
-        ]));
-
-        let cancel = process.stop.child_token();
-        let runtime = HostRuntime::new(
-            gears(process),
-            Arc::new(config),
-            DbOptions::Manager(Arc::clone(&databases)),
-            Arc::clone(&hub),
-            cancel.clone(),
-            Uuid::new_v4(),
-            None,
-        );
-        let readiness = hub.get::<DependencyChecker>().expect("readiness");
-        let mut running = tokio::spawn(runtime.run_gear_phases());
-        let started = tokio::time::timeout(Duration::from_secs(60), async {
-            tokio::select! {
-                ended = &mut running => Err(ended.expect("join").expect_err("it does not stop")),
-                () = async {
-                    while !readiness.unresolved_deps().is_empty() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                } => Ok(()),
-            }
-        })
-        .await
-        .expect("it starts or fails in time");
-        if started.is_ok() {
-            cancel.cancel();
-            running.await.expect("join").expect("a clean stop");
-        }
-        for gear in [AM, RG] {
-            let db = databases.get(gear).await.expect("database");
-            let db = db.expect("a configured database");
-            db.close().await.expect("close");
-        }
-        started.map_err(|err| format!("{err:#}"))
-    }
-}
-
-/// The gears as `#[toolkit::gear]` registers them, without REST.
-fn gears(process: &Process) -> GearRegistry {
-    let mut gears = RegistryBuilder::default();
-    let rg = Arc::new(ResourceGroup::default());
-    gears.register_core_with_meta(RG, &[], Arc::clone(&rg) as Arc<dyn Gear>);
-    gears.register_db_with_meta(RG, rg);
-
-    let mut before_am: &[&str] = &[RG];
-    if let Some(authority) = &process.authority {
-        let after: &[&str] = if process.am_first { &[AM] } else { &[] };
-        if !process.am_first {
-            before_am = &[RG, AUTHORITY];
-        }
-        let authority = Arc::clone(authority);
-        gears.register_core_with_meta(AUTHORITY, after, Arc::clone(&authority) as Arc<dyn Gear>);
-        gears.register_gts_publication_with_meta(AUTHORITY, authority);
-    }
-    if process.second_authority {
-        let other = Arc::new(OtherAuthorityGear);
-        gears.register_core_with_meta(OTHER_AUTHORITY, &[], Arc::clone(&other) as Arc<dyn Gear>);
-        gears.register_gts_publication_with_meta(OTHER_AUTHORITY, other);
-    }
-
-    let lifecycle = Arc::new(AccountManagementGear::default().into_gear());
-    let am = lifecycle.inner_arc();
-    gears.register_core_with_meta(AM, before_am, Arc::clone(&am) as Arc<dyn Gear>);
-    gears.register_db_with_meta(AM, Arc::clone(&am) as Arc<dyn DatabaseCapability>);
-    gears.register_gts_publication_with_meta(AM, am);
-    gears.register_stateful_with_meta(AM, lifecycle);
-    gears.build_topo_sorted().expect("gears")
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn required_starts_in_both_initialization_orders() {
     for am_first in [true, false] {
@@ -718,6 +459,12 @@ async fn required_starts_in_both_initialization_orders() {
 
         let gear = process.authority.expect("the gear");
         assert_eq!(gear.am_was_first.get(), Some(&am_first));
+        // The reader is there for every `post_init`, and it answers only after
+        // AM has accepted the mode in its own.
+        let in_init = am_first.then_some(503);
+        let in_post_init = Some(if am_first { 200 } else { 503 });
+        assert_eq!(gear.reader_in_init.get(), Some(&in_init));
+        assert_eq!(gear.reader_in_post_init.get(), Some(&in_post_init));
         assert_eq!(data.stored_mode().await, Some(Required));
     }
 }
@@ -778,22 +525,29 @@ async fn a_live_assignment_stops_a_start_that_would_switch_grants_off() {
 
 async fn assert_a_live_assignment_keeps_grants_on(am_first: bool) {
     let data = Data::new();
-    let authority = TestGrantAuthority::for_every_group();
+    let authority = TestGrantAuthority::without_am();
     authority.allow(ADMIN, OWNER);
     let with_authority = |mode| Process {
         am_first,
         ..Process::with_authority(mode, Some(&authority))
     };
     data.run(&with_authority("required")).await.expect("start");
-    let harness = data.am().await;
-    let tenant = Uuid::new_v4();
-    seed_root(&harness, tenant).await;
-    create_group(&harness, tenant, "Without a role").await;
-    let group = create_group(&harness, tenant, "Owners").await.group_id;
-    let assignment = authority
-        .assign(ADMIN, tenant, group, OWNER)
-        .await
-        .expect("assign");
+    let seed = async |am: &Harness| {
+        let tenant = Uuid::new_v4();
+        seed_root(am, tenant).await;
+        create_group(am, tenant, "Without a role").await;
+        create_group(am, tenant, "Owners").await
+    };
+    let GroupRef {
+        tenant_id,
+        group_id: group,
+    } = data.in_am(seed).await;
+    let assign = async |_: &ClientHub| {
+        let assigned = authority.assign(ADMIN, tenant_id, group, OWNER).await;
+        assigned.expect("the running AM says yes")
+    };
+    let running = data.run_while(&with_authority("required"), assign).await;
+    let assignment = running.expect("start");
 
     let alone = data.run(&Process::without_authority("disabled")).await;
     let assigned = data.run(&with_authority("disabled")).await;
@@ -823,10 +577,12 @@ async fn a_startup_that_is_stopped_while_it_switches_grants_off_leaves_them_on()
     let authority = TestGrantAuthority::for_every_group();
     let required = Process::with_authority("required", Some(&authority));
     data.run(&required).await.expect("start");
-    let harness = data.am().await;
-    let tenant = Uuid::new_v4();
-    seed_root(&harness, tenant).await;
-    create_group(&harness, tenant, "Group").await;
+    let seed = async |am: &Harness| {
+        let tenant = Uuid::new_v4();
+        seed_root(am, tenant).await;
+        create_group(am, tenant, "Group").await;
+    };
+    data.in_am(seed).await;
     let disabled = Process::with_authority("disabled", Some(&authority));
     let stop = disabled.stop.clone();
     authority.during_check(async move {

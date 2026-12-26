@@ -10,7 +10,8 @@
 //!   application group, local or remote), binds the enabled TR plugin to its
 //!   admitted instance and starts the outbox of user groups; idempotent.
 //! - `post_init`: resolves the grant guard of user groups and accepts the
-//!   configured grant mode, or stops the startup.
+//!   configured grant mode, or stops the startup. Only then does the reader of
+//!   user groups that `init` has registered give answers.
 //! - `serve`: runs the bootstrap saga (with its `idp_wait_timeout` and `strict`
 //!   policy), then retention/reaper/integrity/conversion ticks under one shared
 //!   cancel-token, and reports ready. A panic in any tick cancels the rest so the
@@ -43,6 +44,7 @@ use tracing::info;
 use crate::api::rest::routes as rest_routes;
 
 use account_management_sdk::{IdpPluginClient, UserGroupGrantGuardSpecV1};
+use identity_resolver_sdk::PlatformUserGroupReadApi;
 
 use crate::config::AccountManagementConfig;
 use crate::domain::bootstrap::BootstrapService;
@@ -66,6 +68,7 @@ use crate::domain::user::point_read::UserPointRead;
 use crate::domain::user::service::UserService;
 use crate::domain::user_group::membership::model::AdmissionLimits;
 use crate::domain::user_group::membership::service::UserGroupMembershipService;
+use crate::domain::user_group::reader::UserGroupReader;
 use crate::domain::user_group::repo::UserGroupRepo;
 use crate::domain::user_group::service::UserGroupService;
 use crate::infra::idp::LazyIdpProvider;
@@ -74,7 +77,7 @@ use crate::infra::rg::RgResourceOwnershipChecker;
 use crate::infra::storage::integrity::coordinator::IntegrityCoordinator;
 use crate::infra::storage::migrations::Migrator;
 use crate::infra::storage::repo_impl::{
-    AmDbProvider, ConversionRepoImpl, GrantModeRepoImpl, MetadataRepoImpl,
+    AmDbProvider, ConversionRepoImpl, GrantModeRepoImpl, MembershipReadRepoImpl, MetadataRepoImpl,
     TenantHierarchyReadAdapter, TenantRepoImpl, UserGroupMembershipRepoImpl, UserGroupRepoImpl,
 };
 use crate::infra::tenant_lifecycle::TenantLifecycleDispatcher;
@@ -1145,8 +1148,15 @@ impl Gear for AccountManagementGear {
                 std::time::Duration::from_millis(user_groups_cfg.grants.guard_timeout_ms),
                 ctx.admitted_plugin_instances::<UserGroupGrantGuardSpecV1>(),
             )
-            .with_metrics(metrics),
+            .with_metrics(Arc::clone(&metrics) as _),
         );
+
+        let user_group_reader: Arc<dyn PlatformUserGroupReadApi> = Arc::new(UserGroupReader::new(
+            Arc::new(MembershipReadRepoImpl::new(Arc::clone(&db))),
+            Arc::clone(&user_group_grants) as _,
+            std::time::Duration::from_millis(user_groups_cfg.read_timeout_ms),
+            metrics,
+        ));
 
         // Audit events of user groups leave the database through this
         // pipeline. If `init` fails below, dropping the handle stops it.
@@ -1325,6 +1335,11 @@ impl Gear for AccountManagementGear {
             ));
         ctx.client_hub()
             .register::<dyn account_management_sdk::AccountManagementClient>(am_client);
+        // For the gears that decide about access. They resolve it in their
+        // `post_init`, and it answers when `post_init` below has accepted the
+        // grant mode.
+        ctx.client_hub()
+            .register::<dyn PlatformUserGroupReadApi>(user_group_reader);
 
         Ok(())
     }

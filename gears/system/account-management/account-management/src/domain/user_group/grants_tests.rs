@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::GrantMode::{Disabled, Required};
 use super::{
     AssignmentCheck, GrantMode, GrantModeError, GrantModeRecord, GrantModeRepo, GroupRef,
-    StoredGrantMode, settle_mode,
+    StoredGrantMode, demand_stored_mode, settle_mode,
 };
 use crate::domain::error::DomainError;
 
@@ -717,6 +717,67 @@ async fn a_cancelled_start_does_not_wait_long_for_the_database() {
     assert!(begin.elapsed() <= Duration::from_secs(5));
     assert_eq!(store.stored(), Some(CLOSING));
     assert!(logs_contain("stays `closing`"));
+}
+
+/// `closing` is stored by the first change, which can still be carried out
+/// although nobody waits for it, and stays if the second one is not. Then no
+/// replica adds a member any more, and this process stores nothing else.
+#[tracing_test::traced_test]
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_start_that_gives_up_on_closing_says_what_may_be_stored() {
+    for (change, history) in [(1, vec![]), (2, vec![CLOSING])] {
+        let cancel = CancellationToken::new();
+        let store = Store {
+            hanging: Some(Operation::Change(change)),
+            cancelled_at: Some((Operation::Change(change), cancel.clone())),
+            ..Store::with_groups(Some(REQUIRED))
+        };
+
+        let err = settle_mode(Disabled, &store, Ok(&Guard::clear(&store)), &cancel)
+            .await
+            .expect_err("cancelled");
+
+        assert!(matches!(err, GrantModeError::Cancelled), "got {err:?}");
+        assert_eq!(store.history(), history);
+    }
+    logs_assert(|lines| {
+        let warnings: Vec<_> = lines.iter().filter(|line| line.contains("WARN")).collect();
+        let complete = warnings.len() == 2
+            && warnings
+                .iter()
+                .all(|line| line.contains("`closing` may be stored") && line.contains("restart"));
+        complete
+            .then_some(())
+            .ok_or_else(|| format!("expected a warning for each change, got {warnings:?}"))
+    });
+}
+
+// ── another mode is stored ───────────────────────────────────────────
+
+/// The log line for a process that is configured with `required`.
+#[tracing_test::traced_test]
+#[test]
+fn a_switch_in_progress_is_not_to_be_disturbed_by_a_restart() {
+    for stored in [Some(CLOSING), Some(DISABLED), None] {
+        demand_stored_mode(Required, stored, TENANT).expect_err("another mode");
+    }
+
+    logs_assert(|lines| {
+        let errors: Vec<_> = lines.iter().filter(|line| line.contains("ERROR")).collect();
+        let [closing, others @ ..] = errors.as_slice() else {
+            return Err("no line".to_owned());
+        };
+        let wait = closing.contains("a switch to `disabled` is in progress")
+            && closing.contains("only if no replica is starting");
+        let act = |line: &&&str| {
+            line.contains("Restart one replica with the wanted") && !line.contains("in progress")
+        };
+        if wait && others.len() == 2 && others.iter().all(act) {
+            Ok(())
+        } else {
+            Err(format!("got {errors:?}"))
+        }
+    });
 }
 
 // ── the store fails ──────────────────────────────────────────────────

@@ -18,6 +18,7 @@ workspace = true
 
 [dependencies]
 account-management-sdk = { workspace = true }
+identity-resolver-sdk = { workspace = true }
 
 toolkit = { workspace = true }
 toolkit-macros = { workspace = true }
@@ -117,7 +118,7 @@ http-body-util = { workspace = true }
 proptest = "1.5"
 tempfile = { workspace = true }
 # The database section that the real `HostRuntime` reads in
-# `tests/user_group_grant_mode_sqlite.rs`.
+# `tests/common/process.rs`.
 figment = { workspace = true }
 # Parses `docs/config-example.yaml` in `config_tests.rs`, so the example an
 # operator copies is known to load.
@@ -135,6 +136,9 @@ wiremock = { workspace = true }
 # default `{crate}=trace` filter rejects custom targets, hiding the
 # very `am.retention` events the redaction tests need to inspect).
 tracing-test = { workspace = true, features = ["no-env-filter"] }
+# Counts the statements that the database driver logs
+# (`tests/common/driver_log.rs`).
+tracing-subscriber = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 # Postgres bring-up for the integration suite. Pulled in
 # unconditionally because `[dev-dependencies]` cannot be made

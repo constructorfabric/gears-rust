@@ -177,7 +177,7 @@ None. The plugins store nothing and keep no cache.
 
 - [ ] `p1` - **ID**: `cpt-cf-user-groups-dod-identity-directory-facts`
 
-The system **MUST** answer `IdentityResolverApi` as a plugin with the reader of `cpt-cf-user-groups-feature-trusted-reads`. What that reader guarantees **MUST** stay: one statement on the primary for each question, a time limit, no call to a policy check, the IdP or Resource Group, and never a shortened answer. The plugin **MUST** pass the conformance suite of the contract. The crate `identity-resolver-sdk` of AM and its trait `PlatformUserGroupReader` **MUST** go away.
+The system **MUST** answer `IdentityResolverApi` as a plugin with the reader of `cpt-cf-user-groups-feature-trusted-reads`. What that reader guarantees **MUST** stay: one statement on the primary for each question, a time limit, no call to a policy check, the IdP or Resource Group, and never a shortened answer. The plugin **MUST** pass the conformance suite of the contract. The crate `identity-resolver-sdk` of AM and its trait `PlatformUserGroupReadApi` **MUST** go away.
 
 **Implements**:
 - `cpt-cf-user-groups-flow-identity-directory-facts`
