@@ -213,6 +213,16 @@ impl TenantRepo for TenantRepoImpl {
         retention::scan_retention_due(self, scope, now, default_retention, limit).await
     }
 
+    async fn claim_provisioning(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        worker_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool, DomainError> {
+        retention::claim_provisioning(self, scope, tenant_id, worker_id, now).await
+    }
+
     async fn clear_retention_claim(
         &self,
         scope: &AccessScope,

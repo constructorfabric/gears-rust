@@ -55,6 +55,28 @@ pub enum NextActivationOutcome {
     #[default]
     Ok,
     InternalErr(String),
+    /// The activation is stored, and the caller gets an error all the same:
+    /// the answer to the COMMIT was lost.
+    AnswerLost(String),
+}
+
+/// Test injection — what happens to the next call of `claim_provisioning`.
+/// One-shot, as [`NextActivationOutcome`].
+#[domain_model]
+#[derive(Debug, Clone, Default)]
+pub enum NextClaimOutcome {
+    #[default]
+    Ok,
+    InternalErr(String),
+    /// Another replica activates the tenant just before the claim.
+    PeerActivatesFirst,
+    /// Another worker finishes the compensation just before the claim.
+    PeerRemovesFirst,
+    /// The row is gone, and another request has created the tenant again and
+    /// activated it before the claim.
+    CreatedAgainFirst,
+    /// The database never answers.
+    Hang,
 }
 
 /// Test injection for `run_integrity_check`. The default `Ok`
@@ -113,6 +135,11 @@ pub struct RepoState {
     /// this with [`NextActivationOutcome::InternalErr`] to drive saga
     /// step 3 down its error branch without touching the `IdP`.
     pub next_activation_outcome: NextActivationOutcome,
+    /// One-shot control over the next `claim_provisioning` call.
+    pub next_claim_outcome: NextClaimOutcome,
+    /// One-shot: the next `compensate_provisioning` call returns
+    /// `DomainError::Internal` and leaves the row.
+    pub next_compensation_failure: Option<String>,
     /// One-shot control over the next `run_integrity_check_for_scope`
     /// call (consumed via `mem::take` and reset to the default `Ok`
     /// arm). Tests that drive multiple audits within one assertion
@@ -317,6 +344,16 @@ impl FakeTenantRepo {
             .insert(tenant_id, claimed_by);
     }
 
+    /// Park the row: stamp `terminal_failure_at`, as the reaper does after
+    /// a terminal answer of the `IdP`.
+    pub fn seed_terminal_failure(&self, tenant_id: Uuid) {
+        self.state
+            .lock()
+            .expect("lock")
+            .terminal_failures
+            .insert(tenant_id, OffsetDateTime::now_utc());
+    }
+
     /// Whether the row currently has a live claim. Used by reaper
     /// concurrent-claim tests to assert the per-tick claim does (or
     /// does not) get cleared on the way out.
@@ -335,6 +372,24 @@ impl FakeTenantRepo {
     pub fn expect_next_activation_failure(&self, detail: impl Into<String>) {
         self.state.lock().expect("lock").next_activation_outcome =
             NextActivationOutcome::InternalErr(detail.into());
+    }
+
+    /// Arm the next `activate_tenant` call to store the activation and to
+    /// return `DomainError::Internal` all the same, exactly once.
+    pub fn lose_next_activation_answer(&self, detail: impl Into<String>) {
+        self.state.lock().expect("lock").next_activation_outcome =
+            NextActivationOutcome::AnswerLost(detail.into());
+    }
+
+    /// Arm the next `claim_provisioning` call.
+    pub fn expect_next_claim(&self, outcome: NextClaimOutcome) {
+        self.state.lock().expect("lock").next_claim_outcome = outcome;
+    }
+
+    /// Arm the next `compensate_provisioning` call to fail and to leave the
+    /// row, exactly once.
+    pub fn expect_next_compensation_failure(&self, detail: impl Into<String>) {
+        self.state.lock().expect("lock").next_compensation_failure = Some(detail.into());
     }
 
     /// Arm the next `upsert_idp_metadata` call to return
@@ -938,7 +993,7 @@ impl TenantRepo for FakeTenantRepo {
         // mirroring a SERIALIZABLE TX abort that leaves the
         // provisioning row in place for the reaper.
         let outcome = std::mem::take(&mut state.next_activation_outcome);
-        if let NextActivationOutcome::InternalErr(detail) = outcome {
+        if let NextActivationOutcome::InternalErr(detail) = &outcome {
             return Err(DomainError::Internal {
                 diagnostic: format!("fake activate_tenant aborted for {tenant_id}: {detail}"),
                 cause: None,
@@ -948,7 +1003,7 @@ impl TenantRepo for FakeTenantRepo {
         // production guard in
         // `repo_impl::lifecycle::activate_tenant`: the activation
         // UPDATE must reject any row whose `claimed_by` is non-NULL
-        // (the provisioning reaper grabbed it) or whose
+        // (a compensation grabbed it) or whose
         // `terminal_failure_at` is stamped (a peer reaper classified
         // the in-flight provision as `Terminal`). Without this
         // mirror, service-level tests could pass against a fake
@@ -957,7 +1012,7 @@ impl TenantRepo for FakeTenantRepo {
         if state.claims.contains_key(&tenant_id) {
             return Err(DomainError::Conflict {
                 detail: format!(
-                    "tenant {tenant_id} has been claimed by the provisioning reaper; \
+                    "tenant {tenant_id} has been claimed for compensation; \
                      refusing to activate (saga lost the race)"
                 ),
             });
@@ -986,6 +1041,12 @@ impl TenantRepo for FakeTenantRepo {
         let activated = tenant.clone();
         state.closure.extend(closure_rows.iter().cloned());
         state.idp_metadata.insert(tenant_id, idp_metadata.cloned());
+        if let NextActivationOutcome::AnswerLost(detail) = outcome {
+            return Err(DomainError::Internal {
+                diagnostic: format!("fake activate_tenant answer lost for {tenant_id}: {detail}"),
+                cause: None,
+            });
+        }
         Ok(activated)
     }
 
@@ -1027,6 +1088,53 @@ impl TenantRepo for FakeTenantRepo {
         Ok(())
     }
 
+    async fn claim_provisioning(
+        &self,
+        _scope: &AccessScope,
+        tenant_id: Uuid,
+        worker_id: Uuid,
+        _now: OffsetDateTime,
+    ) -> Result<bool, DomainError> {
+        let outcome = std::mem::take(&mut self.state.lock().expect("lock").next_claim_outcome);
+        if matches!(outcome, NextClaimOutcome::Hang) {
+            std::future::pending::<()>().await;
+        }
+        let mut state = self.state.lock().expect("lock");
+        if let NextClaimOutcome::InternalErr(detail) = outcome {
+            return Err(DomainError::Internal {
+                diagnostic: format!("fake claim_provisioning failed for {tenant_id}: {detail}"),
+                cause: None,
+            });
+        }
+        if matches!(outcome, NextClaimOutcome::PeerActivatesFirst)
+            && let Some(tenant) = state.tenants.get_mut(&tenant_id)
+        {
+            tenant.status = TenantStatus::Active;
+        }
+        if matches!(outcome, NextClaimOutcome::PeerRemovesFirst) {
+            state.tenants.remove(&tenant_id);
+        }
+        if matches!(outcome, NextClaimOutcome::CreatedAgainFirst)
+            && let Some(tenant) = state.tenants.get_mut(&tenant_id)
+        {
+            tenant.created_at += time::Duration::seconds(1);
+            tenant.status = TenantStatus::Active;
+        }
+        // Mirrors the predicate of `repo_impl::retention::claim_provisioning`.
+        let provisioning = state
+            .tenants
+            .get(&tenant_id)
+            .is_some_and(|t| matches!(t.status, TenantStatus::Provisioning));
+        if !provisioning
+            || state.terminal_failures.contains_key(&tenant_id)
+            || state.claims.contains_key(&tenant_id)
+        {
+            return Ok(false);
+        }
+        state.claims.insert(tenant_id, worker_id);
+        Ok(true)
+    }
+
     async fn compensate_provisioning(
         &self,
         _scope: &AccessScope,
@@ -1034,14 +1142,21 @@ impl TenantRepo for FakeTenantRepo {
         expected_claimed_by: Option<Uuid>,
     ) -> Result<(), DomainError> {
         let mut state = self.state.lock().expect("lock");
+        if let Some(detail) = state.next_compensation_failure.take() {
+            return Err(DomainError::Internal {
+                diagnostic: format!(
+                    "fake compensate_provisioning failed for {tenant_id}: {detail}"
+                ),
+                cause: None,
+            });
+        }
         let found = state.tenants.get(&tenant_id).cloned();
         match found {
             Some(t) if matches!(t.status, TenantStatus::Provisioning) => {
                 // Mirror the production fence: refuse the delete
                 // when a peer reaper holds (or has parked) the row.
-                // Saga path passes `None` and expects no claim;
-                // reaper path passes `Some(worker_id)` and expects
-                // its own claim.
+                // `None` expects no claim; `Some(worker_id)` expects
+                // the claim of the caller.
                 let actual_claim = state.claims.get(&tenant_id).copied();
                 if actual_claim != expected_claimed_by {
                     return Err(DomainError::Conflict {

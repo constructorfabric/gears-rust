@@ -124,12 +124,19 @@ impl BootstrapOutcome {
 pub struct BootstrapClassification(&'static str);
 
 impl BootstrapClassification {
+    /// The root that was about to be compensated is active.
+    pub const ALREADY_ACTIVE: Self = Self("already_active");
     pub const FRESH: Self = Self("fresh");
     pub const IDP_TIMEOUT: Self = Self("idp_timeout");
+    /// The row of the root is gone, and the `IdP` part that this run has
+    /// created may remain.
+    pub const IDP_UNCONFIRMED: Self = Self("idp_unconfirmed");
     pub const IN_PROGRESS_ELSEWHERE: Self = Self("in_progress_elsewhere");
     pub const INVALID_TENANT_TYPE: Self = Self("invalid_tenant_type");
     pub const INVARIANT_VIOLATION: Self = Self("invariant_violation");
     pub const NO_ROOT_POST_DEADLINE: Self = Self("no_root_post_deadline");
+    /// The root could not be claimed for a compensation.
+    pub const NOT_CLAIMED: Self = Self("not_claimed");
     pub const RACE_LOSER: Self = Self("race_loser");
     pub const ROOT_ID_DRIFT: Self = Self("root_id_drift");
     pub const SERVICE_UNAVAILABLE: Self = Self("service_unavailable");
@@ -456,6 +463,9 @@ impl TenantRetentionJob {
 pub struct TenantRetentionOutcome(&'static str);
 
 impl TenantRetentionOutcome {
+    /// The tenant that was about to be compensated is active: only the
+    /// answer of its activation was lost.
+    pub const ALREADY_ACTIVE: Self = Self("already_active");
     pub const CLAIM_CLEAR_FAILED: Self = Self("claim_clear_failed");
     pub const COMPENSATE_FAILED: Self = Self("compensate_failed");
     pub const IDP_UNCONFIRMED: Self = Self("idp_unconfirmed");

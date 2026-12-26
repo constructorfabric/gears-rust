@@ -214,6 +214,9 @@ pub trait TenantRepo: Send + Sync {
     /// provisioned. No closure rows are written — the
     /// provisioning-exclusion invariant (DESIGN §3.1) forbids any
     /// closure entry while the tenant is in `provisioning`.
+    ///
+    /// The returned row MUST be the stored one: the caller compares its
+    /// `created_at` with a later read to know the row again.
     async fn insert_provisioning(
         &self,
         scope: &AccessScope,
@@ -286,6 +289,34 @@ pub trait TenantRepo: Send + Sync {
         idp_metadata: Option<&Value>,
     ) -> Result<(), DomainError>;
 
+    /// Claim one `Provisioning` row before its `IdP` part is removed.
+    /// `true` when this call has claimed it.
+    ///
+    /// This is what tells "the activation failed" from "its answer was
+    /// lost": after an error of [`Self::activate_tenant`] the row can be
+    /// `Active` all the same. [`Self::activate_tenant`] refuses a claimed
+    /// row, and this method refuses an active one, so exactly one of the
+    /// two wins.
+    ///
+    /// The implementation MUST use one UPDATE that sets `claimed_by` and
+    /// `claimed_at` where the id matches, `status = Provisioning`,
+    /// `terminal_failure_at IS NULL` and `claimed_by IS NULL`. It MUST run
+    /// under READ COMMITTED: the UPDATE then waits for a transaction that
+    /// still holds the row, such as an activation whose COMMIT is on its
+    /// way, and looks at the row again afterwards.
+    ///
+    /// The caller then deletes the row with
+    /// [`Self::compensate_provisioning`] or gives it back with
+    /// [`Self::clear_retention_claim`]. If it does neither, the reaper takes
+    /// the claim over after `RETENTION_CLAIM_TTL`.
+    async fn claim_provisioning(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        worker_id: Uuid,
+        now: OffsetDateTime,
+    ) -> Result<bool, DomainError>;
+
     /// Saga / reaper compensation: delete a `Provisioning` row that
     /// never reached activation. Guards on `status = Provisioning` to
     /// avoid racing an unrelated row. No closure cleanup is required.
@@ -293,12 +324,15 @@ pub trait TenantRepo: Send + Sync {
     /// `expected_claimed_by` is the claim-fence selector and MUST be
     /// honored by the implementation:
     ///
-    /// * `Some(worker_id)` — reaper-compensation path. The DELETE MUST
-    ///   filter on `claimed_by = worker_id` so a peer reaper that
-    ///   re-claimed the row after a `RETENTION_CLAIM_TTL`-busting
-    ///   `IdP` round-trip does not get its work erased by this worker.
-    /// * `None` — saga-compensation path (`create_tenant` after
-    ///   `IdP` `CleanFailure` / `UnsupportedOperation`). The DELETE
+    /// * `Some(worker_id)` — the caller has claimed the row and removed
+    ///   its `IdP` part (the reaper, and the sagas after
+    ///   [`Self::claim_provisioning`]). The DELETE MUST filter on
+    ///   `claimed_by = worker_id` so a peer that re-claimed the row
+    ///   after a `RETENTION_CLAIM_TTL`-busting `IdP` round-trip does
+    ///   not get its work erased by this worker.
+    /// * `None` — the `IdP` has nothing to remove (`create_tenant` and
+    ///   the bootstrap after `CleanFailure` / `UnsupportedOperation` /
+    ///   `InvalidInput`), so nobody claimed the row. The DELETE
     ///   MUST filter on `claimed_by IS NULL` so a reaper that already
     ///   claimed the row mid-IdP-call retains exclusive ownership of
     ///   the compensation work.
@@ -429,7 +463,9 @@ pub trait TenantRepo: Send + Sync {
         limit: usize,
     ) -> Result<Vec<TenantRetentionRow>, DomainError>;
 
-    /// Clear a hard-delete scanner claim for a row that was not reclaimed.
+    /// Release a claim of [`Self::scan_retention_due`],
+    /// [`Self::scan_stuck_provisioning`] or [`Self::claim_provisioning`].
+    /// A no-op when `worker_id` does not hold the row any more.
     async fn clear_retention_claim(
         &self,
         scope: &AccessScope,
