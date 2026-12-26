@@ -364,7 +364,7 @@ Before evaluating each checklist item, the expert MUST:
 ### SEC-FDESIGN-004: Data Protection
 **Severity**: CRITICAL
 
-- [ ] Sensitive data handling documented
+- [ ] Sensitive data handling documented, with the classes of `docs/toolkit_unified_system/17_data_classification.md`
 - [ ] PII handling documented
 - [ ] Encryption requirements documented
 - [ ] Data masking documented (if applicable)

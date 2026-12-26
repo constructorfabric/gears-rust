@@ -12,6 +12,8 @@ ADRs that span the ToolKit libraries or the whole repository.
 | [0004](toolkit/0004-toolkit-http-proxy-engine.md) | Build an in-house upstream proxy engine on hyper instead of using Pingora | accepted |
 | [0005](toolkit/0005-toolkit-client-circuit-breaker.md) | Own client-side circuit breaker in `toolkit-resilience`, counted per attempt below retry | accepted |
 | [0006](toolkit/0006-toolkit-shared-macro-model.md) | Give ToolKit attributes a reusable Rust model | proposed |
+| [0007](toolkit/0007-toolkit-data-classification.md) | Classify data next to the field, with one library `toolkit-data-classification` | proposed |
+| [0008](toolkit/0008-toolkit-secret-and-pii-strings.md) | Hide secrets and personal data by type, with `SecretString`, `PiiString`, `Secret<T>`, and `Pii<T>` | proposed |
 
 ## Tests
 

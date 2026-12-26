@@ -2670,6 +2670,7 @@ dependencies = [
  "cf-gears-test-containers",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-data-classification",
  "cf-gears-toolkit-db",
  "cf-gears-toolkit-db-macros",
  "cf-gears-toolkit-gts",
@@ -2682,6 +2683,7 @@ dependencies = [
  "cf-gears-toolkit-taskward",
  "cf-gears-toolkit-utils",
  "cf-gears-tr-authz-plugin",
+ "cf-gears-types-registry",
  "cf-gears-types-registry-sdk",
  "chrono",
  "criterion",
@@ -5068,6 +5070,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cf-gears-toolkit-data-classification"
+version = "0.1.0"
+dependencies = [
+ "cf-gears-toolkit-gts",
+ "gts",
+ "percent-encoding",
+ "proptest",
+ "regex",
+ "schemars 1.2.3",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "strsim",
+ "thiserror 2.0.21",
+ "tracing",
+ "utoipa",
+ "zeroize",
+]
+
+[[package]]
 name = "cf-gears-toolkit-db"
 version = "0.20.1"
 dependencies = [
@@ -5388,16 +5410,20 @@ dependencies = [
  "anyhow",
  "async-trait",
  "cf-gears-toolkit",
+ "cf-gears-toolkit-data-classification",
  "cf-gears-toolkit-gts",
  "cf-gears-toolkit-gts-declarations-fixture",
  "cf-gears-toolkit-macros",
  "gts",
  "parking_lot",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
+ "temp-env",
  "tokio",
  "tokio-util",
  "trybuild",
+ "utoipa",
  "uuid",
 ]
 
@@ -5605,6 +5631,7 @@ dependencies = [
 name = "cf-gears-toolkit-utils"
 version = "0.7.4"
 dependencies = [
+ "cf-gears-toolkit-data-classification",
  "humantime",
  "regex",
  "schemars 1.2.3",
@@ -5650,6 +5677,7 @@ dependencies = [
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
  "cf-gears-toolkit-contract",
+ "cf-gears-toolkit-data-classification",
  "cf-gears-toolkit-db",
  "cf-gears-toolkit-db-macros",
  "cf-gears-toolkit-gts",
@@ -5669,6 +5697,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry_sdk",
  "parking_lot",
+ "schemars 1.2.3",
  "sea-orm",
  "sea-orm-migration",
  "secrecy",
@@ -13601,6 +13630,7 @@ dependencies = [
  "cf-gears-authz-resolver-sdk",
  "cf-gears-toolkit",
  "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-data-classification",
  "cf-gears-toolkit-db",
  "cf-gears-toolkit-db-macros",
  "cf-gears-toolkit-http",

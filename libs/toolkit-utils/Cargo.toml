@@ -24,6 +24,9 @@ humantime-serde = ["serde", "dep:humantime"]
 # JSON Schema reflection, so a duration field can appear in a generated GTS type
 # schema or a REST DTO while keeping its ISO 8601 string form on the wire.
 schemars = ["serde", "dep:schemars"]
+# `#[expand_vars]` for config fields of the types `SecretString` and `PiiString` of
+# `toolkit-data-classification`. That crate does not depend on this one.
+data-classification = ["dep:toolkit-data-classification"]
 
 [dependencies]
 serde = { workspace = true, optional = true }
@@ -31,6 +34,7 @@ schemars = { workspace = true, optional = true }
 humantime = { workspace = true, optional = true }
 secrecy = { workspace = true }
 regex = { workspace = true }
+toolkit-data-classification = { workspace = true, optional = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]

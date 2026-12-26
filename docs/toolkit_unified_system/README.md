@@ -34,6 +34,7 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 | Client circuit breaker (`toolkit-resilience`, generated contract clients) | | `docs/adrs/toolkit/0005-toolkit-client-circuit-breaker.md` |
 | AuthN/AuthZ, PolicyEnforcer, PEP enforcement | `06_authn_authz_secure_orm.md` | `docs/arch/authorization/DESIGN.md` |
 | Authentication (inbound JWT/OIDC policies, outbound OAuth2 client-credentials) | | `docs/adrs/toolkit/0002-toolkit-auth-oauth2-client.md` |
+| Personal data and secrets (`SecretString`, `PiiString`, data classes, redaction in logs, errors and API answers) | `17_data_classification.md` | `docs/adrs/toolkit/0007-toolkit-data-classification.md`, `docs/adrs/toolkit/0008-toolkit-secret-and-pii-strings.md` |
 | Which control catches which class of defect (inverse lookup, before merge) | `16_defect_class_to_control_map.md` | |
 
 ## Core invariants (apply everywhere)
@@ -49,6 +50,7 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 - **Cancellation**: Pass `CancellationToken` to background tasks for cooperative shutdown.
 - **Domain model enforcement**: Every `struct`/`enum` in `domain/` that is not strictly module-private must have `#[domain_model]` (`toolkit_macros::domain_model`). CI lint DE0309 enforces this.
 - **AuthZ via PolicyEnforcer**: Use `PolicyEnforcer` from `authz-resolver-sdk` for all authorization. Do not construct `AccessScope` manually — it must come from PDP constraints. The one exception is the `AccessScope::allow_all()` prefetch in the GET/UPDATE/DELETE flows described in `06_authn_authz_secure_orm.md`.
+- **Personal data and secrets**: Type them as `PiiString` and `SecretString`, or `Pii<T>` and `Secret<T>` for other types; all are hidden when printed or serialized. A field that must contain the value is `Exposed<..>`. See `17_data_classification.md`.
 - **GTS schema**: Use `gts_schema_with_refs_as_string()` for faster, correct schema generation.
 
 ## File overview
@@ -70,6 +72,7 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 - `14_db_behavior_testing.md` – DB-behavior testing as a third test layer: rules with no exceptions and the audit method; load- and guarantee-dependent choices are in `docs/arch/database/TRADEOFFS.md`.
 - `15_testing_and_ci.md` – Test pyramid, coverage thresholds and where they are enforced, unit/integration/E2E/fuzz commands, CI jobs, architecture lints.
 - `16_defect_class_to_control_map.md` – The inverse lookup: given a class of defect (tenant bypass, missing gate, global tables, wire/storage type mismatch, error classification, disclosure, in-process bypass, N+1, write-skew, API completeness, coverage that proves nothing), which control is supposed to catch it. Use it to find the class a defect belongs to, and to check that an applicable class has a control rather than an intention.
+- `17_data_classification.md` – Classes of data (`public`, `pii`, `secret`, `opaque`), `SecretString`, `PiiString`, `Secret<T>`, `Pii<T>`, `Exposed`, `Redacted`, and what happens to a value in logs, errors, API answers, events and databases.
 
 ## Designs and ADRs
 
@@ -84,4 +87,4 @@ This folder explains how to write code against ToolKit. The architecture behind 
 | Secure ORM (CTEs, property graphs) | | [ADR](../arch/secure-orm/ADR/) |
 | Database (namespacing, trade-offs) | [TRADEOFFS](../arch/database/TRADEOFFS.md) | [ADR](../arch/database/ADR/) |
 | Throttling (api-gateway) | [DESIGN](../arch/throttling/DESIGN.md) | [ADR](../arch/throttling/ADR/) |
-| ToolKit libraries (HTTP client, OAuth2, proxy, circuit breaker), test layout | | [toolkit](../adrs/toolkit/), [tests](../adrs/tests/) |
+| ToolKit libraries (HTTP client, OAuth2, proxy, circuit breaker, data classification), test layout | | [toolkit](../adrs/toolkit/), [tests](../adrs/tests/) |

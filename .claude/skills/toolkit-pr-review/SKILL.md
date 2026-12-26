@@ -305,7 +305,7 @@ directions. Keep them, and keep the table between them, wherever this section mo
 | Agent | Check IDs |
 |---|---|
 | `toolkit-pr-review-errors` (×1) | RUST-ERR-001, RUST-PANIC-001, RUST-NO-001, RUST-NO-002, RUST-NO-003 |
-| `toolkit-pr-review-security` (×1) | RUST-SEC-001, RUST-SEC-002, RUST-NO-006, RUST-DEP-001 |
+| `toolkit-pr-review-security` (×1) | RUST-SEC-001, RUST-SEC-002, RUST-SEC-003, RUST-NO-006, RUST-DEP-001 |
 | `toolkit-pr-review-async` (×1) | RUST-ASYNC-001, RUST-CONC-001, RUST-PERF-001, RUST-NO-004, RUST-NO-005 |
 | `toolkit-pr-review-design` (×1) | RUST-API-001, RUST-TYPE-001, RUST-OWN-001, RUST-DATA-001, RUST-OBS-001, RUST-OBS-002, RUST-MOD-001, RUST-LINT-001, RUST-NO-007 |
 | `toolkit-pr-review-tests` (×1) | RUST-TEST-001, TEST-QUALITY-1..10 |

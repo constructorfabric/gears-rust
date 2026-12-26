@@ -131,5 +131,8 @@ time = { workspace = true, features = ["macros"] }
 chrono = { workspace = true }
 # Database configuration for the host-runtime boot tests (T31).
 figment = { workspace = true }
+# Reads the data classes of the resolved schemas, as a gear does.
+toolkit-data-classification = { workspace = true }
+schemars = { workspace = true }
 # The `OoP` serving lifecycle for the bootstrap-endpoint test.
 toolkit = { workspace = true, features = ["bootstrap"] }

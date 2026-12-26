@@ -19,6 +19,7 @@ Problem (application/problem+json) ── canonical_error_middleware fills insta
 - **Rule** (new SDKs, per [ADR 0005](../arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md)): SDK traits return `Result<_, CanonicalError>`. An SDK may alias it (`pub use toolkit_canonical_errors::CanonicalError as UsersInfoError;` in `users-info-sdk/src/lib.rs`) and may add an opt-in typed projection with `From<CanonicalError>` (see [ADR 0005](../arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md), e.g. `gears/system/resource-group/resource-group-sdk/src/error.rs`). A new SDK has no parallel `From<DomainError> for SdkError`. Some existing SDKs still define their own error enums (tenant-resolver-sdk `TenantResolverError`, authn-resolver-sdk `AuthNResolverError`, usage-collector-sdk `UsageCollectorError`, policy-engine-sdk `ManagementError`); do not copy that pattern.
 - **Rule**: Use `toolkit::api::rest::extract::{Json, Path, Query}` instead of the axum extractors so request rejections render as `Problem` too.
 - **Rule**: The string passed to `CanonicalError::internal(..)` (and the macro's `unknown(..)`) is a server-side diagnostic: it is logged by the middleware and never serialized. Every other category's `detail` is sent to the client, so keep internals out of it.
+- **Rule**: No personal data and no secret in any error text, including the diagnostic: `detail` goes to the client, and the diagnostic goes to the log. Hold them as `PiiString`, `SecretString`, `Pii<T>`, or `Secret<T>`, and name the field instead of the value. See [17_data_classification.md](17_data_classification.md#errors).
 
 ## Resource errors and the mapping
 
@@ -40,13 +41,13 @@ impl From<DomainError> for CanonicalError {
                     .with_resource(id.to_string())
                     .create()
             }
-            DomainError::EmailAlreadyExists { email } => {
-                UserResourceError::already_exists(format!("Email '{email}' is already in use"))
-                    .with_resource(email.clone())
+            DomainError::EmailAlreadyExists { .. } => {
+                UserResourceError::already_exists("This email is already in use")
+                    .with_resource("email")
                     .create()
             }
-            DomainError::InvalidEmail { email } => UserResourceError::invalid_argument()
-                .with_field_violation("email", format!("Email '{email}' is invalid"), "INVALID_FORMAT")
+            DomainError::InvalidEmail { .. } => UserResourceError::invalid_argument()
+                .with_field_violation("email", "Email is invalid", "INVALID_FORMAT")
                 .create(),
             DomainError::Forbidden => UserResourceError::permission_denied()
                 .with_reason("ACCESS_DENIED")

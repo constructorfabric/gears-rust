@@ -9,6 +9,9 @@ use regex::Regex;
 #[derive(Debug)]
 pub enum ExpandVarsError {
     /// An environment variable referenced by the input is missing or contains invalid Unicode.
+    ///
+    /// The value of a variable can be a secret, so a `NotUnicode` source is always empty and
+    /// does not hold the value.
     Var {
         name: String,
         source: std::env::VarError,
@@ -20,6 +23,12 @@ pub enum ExpandVarsError {
 impl std::fmt::Display for ExpandVarsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            // The text of `std` quotes the value, which is left out here: it would
+            // read as an empty variable.
+            Self::Var {
+                name,
+                source: std::env::VarError::NotUnicode(_),
+            } => write!(f, "environment variable '{name}' is not valid unicode"),
             Self::Var { name, source } => {
                 write!(f, "environment variable '{name}': {source}")
             }
@@ -75,6 +84,12 @@ pub fn expand_env_vars(input: &str) -> Result<String, ExpandVarsError> {
                 {
                     return default.as_str().to_owned();
                 }
+                // The error of `std` contains the value, which can be a secret.
+                let e = if matches!(e, std::env::VarError::NotUnicode(_)) {
+                    std::env::VarError::NotUnicode(std::ffi::OsString::new())
+                } else {
+                    e
+                };
                 err = Some(ExpandVarsError::Var {
                     name: name.to_owned(),
                     source: e,
@@ -154,6 +169,22 @@ impl ExpandVars for secrecy::SecretString {
     }
 }
 
+#[cfg(feature = "data-classification")]
+impl ExpandVars for toolkit_data_classification::SecretString {
+    fn expand_vars(&mut self) -> Result<(), ExpandVarsError> {
+        *self = expand_env_vars(self.expose())?.into();
+        Ok(())
+    }
+}
+
+#[cfg(feature = "data-classification")]
+impl ExpandVars for toolkit_data_classification::PiiString {
+    fn expand_vars(&mut self) -> Result<(), ExpandVarsError> {
+        *self = expand_env_vars(self.expose())?.into();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +215,22 @@ mod tests {
                 assert_eq!(result, "localhost:5432");
             },
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_variable_that_is_not_unicode_is_reported_without_its_value() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let value = std::ffi::OsString::from_vec(b"s3cr3t\xff".to_vec());
+        temp_env::with_vars([("EXPAND_NOT_UNICODE", Some(value))], || {
+            let err = expand_env_vars("${EXPAND_NOT_UNICODE}").unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "environment variable 'EXPAND_NOT_UNICODE' is not valid unicode"
+            );
+            assert!(!format!("{err:?}").contains("s3cr3t"));
+        });
     }
 
     #[test]
@@ -288,5 +335,57 @@ mod tests {
                 assert_eq!(result, "${EXPAND_TEST_B}_val");
             },
         );
+    }
+
+    #[cfg(feature = "data-classification")]
+    #[test]
+    fn classified_texts_are_expanded_and_stay_hidden() {
+        use toolkit_data_classification::{PiiString, SecretString};
+
+        temp_env::with_vars(
+            [
+                ("EXPAND_CLASSIFIED_SECRET", Some("s3cr3t")),
+                ("EXPAND_CLASSIFIED_PII", Some("maria@example.com")),
+            ],
+            || {
+                let mut secret = Some(SecretString::from("${EXPAND_CLASSIFIED_SECRET}"));
+                let mut email = vec![PiiString::from("<${EXPAND_CLASSIFIED_PII}>")];
+                secret.expand_vars().unwrap();
+                email.expand_vars().unwrap();
+
+                assert_eq!(secret.as_ref().unwrap().expose(), "s3cr3t");
+                assert_eq!(email[0].expose(), "<maria@example.com>");
+                assert_eq!(
+                    format!("{secret:?} {email:?}"),
+                    "Some([REDACTED]) [[REDACTED]]"
+                );
+            },
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_error_of_an_unreadable_variable_does_not_contain_its_value() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let value = std::ffi::OsStr::from_bytes(b"hunter2\xff");
+        temp_env::with_var("EXPAND_NOT_UNICODE", Some(value), || {
+            let error = expand_env_vars("${EXPAND_NOT_UNICODE}").unwrap_err();
+            assert!(error.to_string().contains("EXPAND_NOT_UNICODE"));
+            assert!(!format!("{error} {error:?}").contains("hunter2"));
+        });
+    }
+
+    #[cfg(feature = "data-classification")]
+    #[test]
+    fn a_missing_variable_leaves_a_classified_text_unchanged() {
+        use toolkit_data_classification::SecretString;
+
+        temp_env::with_vars([("EXPAND_CLASSIFIED_MISSING", None::<&str>)], || {
+            let mut secret = SecretString::from("${EXPAND_CLASSIFIED_MISSING}");
+            let error = secret.expand_vars().unwrap_err();
+            assert!(error.to_string().contains("EXPAND_CLASSIFIED_MISSING"));
+            assert_eq!(secret.expose(), "${EXPAND_CLASSIFIED_MISSING}");
+        });
     }
 }

@@ -8,7 +8,7 @@ The two are unrelated and share no files.
 |---|---|---|
 | `agents/subject.md` | Shared working instructions for the six subject agents | every subject agent |
 | `agents/architecture.md` | Prompt for the PR-level pass | one agent per review |
-| `rules/*.md` | The six rule modules, 51 check IDs | one module per agent |
+| `rules/*.md` | The six rule modules, 52 check IDs | one module per agent |
 | `comment-style.md` | How a finding is worded. The only authority on comment voice | every agent |
 | `review-conventions.md` | Severity, criterion markers, reporting discipline | every agent |
 | `RULES.md` | Generated index of every rule. Not authoritative, never hand-edited | humans |

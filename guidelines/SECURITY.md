@@ -3,25 +3,34 @@
 ## Input Validation
 
 ```rust
-use validator::{Validate, ValidationError};
+use toolkit::api::canonical_prelude::*;
+use toolkit_data_classification::{PiiString, SecretString}; // with the feature `utoipa`
 
-#[derive(Deserialize, Validate)]
+#[toolkit_macros::api_dto(request)]
 pub struct CreateUserRequest {
-    #[validate(length(min = 1, max = 100))]
-    pub name: String,
-
-    #[validate(email)]
-    pub email: String,
-
-    #[validate(custom = "validate_password")]
-    pub password: String,
+    pub email: PiiString,
+    pub password: SecretString,
 }
 
-fn validate_password(password: &str) -> Result<(), ValidationError> {
-    if password.len() < 8 {
-        return Err(ValidationError::new("Password too short"));
+#[resource_error(gts_id!("cf.example1.users.user.v1~"))]
+struct UserResourceError;
+
+impl CreateUserRequest {
+    /// Names the field and the rule in the error, never the value
+    fn validate(&self) -> Result<(), CanonicalError> {
+        // Only a rough check. A message to the address shows if it is correct
+        if !self.email.expose().contains('@') {
+            return Err(UserResourceError::invalid_argument()
+                .with_field_violation("email", "must contain an @", "INVALID_FORMAT")
+                .create());
+        }
+        if self.password.expose().chars().count() < 8 {
+            return Err(UserResourceError::invalid_argument()
+                .with_field_violation("password", "is shorter than 8 characters", "TOO_SHORT")
+                .create());
+        }
+        Ok(())
     }
-    Ok(())
 }
 ```
 
@@ -30,6 +39,7 @@ fn validate_password(password: &str) -> Result<(), ValidationError> {
 - **Never commit secrets** to version control
 - **Use environment variables** for configuration
 - **Rotate secrets regularly**
+- **Hold a secret as `SecretString` and a personal text as `PiiString` from `toolkit-data-classification`**, never as `String`. For other types, use `Secret<T>` and `Pii<T>`. Existing code can keep `toolkit_utils::SecretString` or `secrecy::SecretString`, but not in a type with a JSON Schema. See [Data Classification](../docs/toolkit_unified_system/17_data_classification.md)
 - **Use secure random generation** for tokens
 
 ```rust

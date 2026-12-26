@@ -181,10 +181,8 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
 
     /// Create a new user.
     #[allow(clippy::cognitive_complexity)]
-    #[instrument(
-        skip(self, ctx),
-        fields(email = %new_user.email, display_name = %new_user.display_name)
-    )]
+    // `new_user` is personal data, so it must not be recorded.
+    #[instrument(skip(self, ctx, new_user))]
     pub async fn create_user(
         &self,
         ctx: &SecurityContext,
@@ -246,7 +244,7 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
             .await?
             > 0
         {
-            return Err(DomainError::email_already_exists(user.email.clone()));
+            return Err(DomainError::email_already_exists(user.email.as_str()));
         }
 
         let created_user = self.repo.create(&conn, &scope, user).await?;
@@ -266,7 +264,7 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
     }
 
     /// Update an existing user.
-    #[instrument(skip(self, ctx), fields(user_id = %id))]
+    #[instrument(skip(self, ctx, patch), fields(user_id = %id))]
     pub async fn update_user(
         &self,
         ctx: &SecurityContext,
@@ -307,7 +305,7 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
             let global = AccessScope::allow_all();
             let count = self.repo.count_by_email(&conn, &global, new_email).await?;
             if count > 0 {
-                return Err(DomainError::email_already_exists(new_email.clone()));
+                return Err(DomainError::email_already_exists(new_email.as_str()));
             }
         }
 
@@ -391,7 +389,7 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
 
     fn validate_email(email: &str) -> Result<(), DomainError> {
         if email.is_empty() || !email.contains('@') || !email.contains('.') {
-            return Err(DomainError::invalid_email(email.to_owned()));
+            return Err(DomainError::invalid_email(email));
         }
         Ok(())
     }

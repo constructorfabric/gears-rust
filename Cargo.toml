@@ -84,6 +84,7 @@ members = [
     "libs/toolkit-transport-grpc",
     "libs/toolkit-taskward",
     "libs/toolkit-resilience",
+    "libs/toolkit-data-classification",
     "libs/toolkit-durable-execution",
     "libs/toolkit-utils",
     "libs/ai/toolkit-onnx-runtime",
@@ -405,6 +406,7 @@ toolkit-stable-hash = { package = "cf-gears-toolkit-stable-hash", version = "0.2
 toolkit-transport-grpc = { package = "cf-gears-toolkit-transport-grpc", version = "0.10.2", path = "libs/toolkit-transport-grpc" }
 toolkit-taskward = { package = "cf-gears-toolkit-taskward", version = "0.2.0", path = "libs/toolkit-taskward" }
 toolkit-resilience = { package = "cf-gears-toolkit-resilience", version = "0.1.2", path = "libs/toolkit-resilience" }
+toolkit-data-classification = { package = "cf-gears-toolkit-data-classification", version = "0.1.0", path = "libs/toolkit-data-classification" }
 toolkit-utils = { package = "cf-gears-toolkit-utils", version = "0.7.4", path = "libs/toolkit-utils" }
 toolkit-onnx-runtime = { package = "cf-gears-toolkit-onnx-runtime", version = "0.2.0", path = "libs/ai/toolkit-onnx-runtime" }
 rustls-corecrypto-provider = { package = "cf-gears-rustls-corecrypto-provider", version = "0.2.1", path = "libs/rustls-corecrypto-provider" }

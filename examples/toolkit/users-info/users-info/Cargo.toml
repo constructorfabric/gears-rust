@@ -70,6 +70,7 @@ toolkit-canonical-errors = { workspace = true, features = ["axum", "utoipa"] }
 toolkit-odata = { workspace = true, features = ["with-utoipa"] }
 toolkit-sdk = { workspace = true }
 toolkit-macros = { workspace = true }
+toolkit-data-classification = { workspace = true }
 opentelemetry = { workspace = true }
 
 [dev-dependencies]

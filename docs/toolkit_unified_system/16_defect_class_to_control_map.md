@@ -134,6 +134,8 @@ A response that reveals the existence, name or identifier of something the calle
   an existence oracle. This applies especially to resources a gear does not own: a gear that cannot
   legitimately enumerate foreign tenants must not disclose which ones exist, so an unreachable
   target has to be indistinguishable from an absent one.
+- **Type personal data and secrets** as `PiiString` and `SecretString`, so that a log, an error or an
+  API answer cannot contain them by accident; see [17_data_classification.md](17_data_classification.md).
 - Watch for the asymmetric case: a uniqueness check that must run unscoped in order to be correct,
   and therefore has a foreign identifier in hand at the moment it fails.
 

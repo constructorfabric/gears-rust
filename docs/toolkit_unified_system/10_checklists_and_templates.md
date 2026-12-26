@@ -12,6 +12,7 @@ Reference implementation: `examples/toolkit/users-info`.
 - [ ] `#[toolkit::gear(name = "<name>", deps = [<crate_ident>, ...], capabilities = [...])]`. `deps` takes crate identifiers; prefer `#[toolkit::consumes(...)]` for contract dependencies ([03_clienthub_and_plugins.md](03_clienthub_and_plugins.md)).
 - [ ] `#[domain_model]` on every `struct`/`enum` in `domain/` that is not strictly module-private (lint DE0309).
 - [ ] `#[derive(Scopable)]` on SeaORM entities, with all four scope dimensions declared; queries go through `.secure().scope_with(&scope)` with a scope from `PolicyEnforcer` ([06_authn_authz_secure_orm.md](06_authn_authz_secure_orm.md)).
+- [ ] Personal data and secrets have a type that hides them: `PiiString`, `SecretString`, `Pii<T>`, `Secret<T>` ([17_data_classification.md](17_data_classification.md)).
 - [ ] Routes through `OperationBuilder` with an auth and a license decision ([04_rest_operation_builder.md](04_rest_operation_builder.md)).
 - [ ] Register the local client in `init()`: `ctx.client_hub().register::<dyn MyGearApi>(api)`.
 - [ ] Config: `ctx.config()` is strict, `ctx.config_or_default()` falls back to `Default`.
@@ -33,6 +34,7 @@ Reference implementation: `examples/toolkit/users-info`.
 | OData, pagination | [07 § Quick checklist](07_odata_pagination_select_filter.md#quick-checklist) |
 | Lifecycle, background tasks | [08 § Quick checklist](08_lifecycle_stateful_tasks.md#quick-checklist) |
 | Out-of-process gears | [09 § Quick checklist](09_oop_grpc_sdk_pattern.md#quick-checklist) |
+| Personal data, secrets | [17 § Checklist](17_data_classification.md#checklist) |
 | Repositories, transactions, migrations | [11 § Quick checklist](11_database_patterns.md#quick-checklist) |
 | Unit and integration tests | [12_unit_testing.md](12_unit_testing.md) |
 | E2E tests | [13_e2e_testing.md](13_e2e_testing.md) |
