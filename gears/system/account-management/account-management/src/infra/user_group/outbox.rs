@@ -6,12 +6,11 @@
 //! pipeline that [`start`] runs delivers each event at least once.
 
 use async_trait::async_trait;
-use sea_orm::DbBackend;
 use sea_orm_migration::MigrationTrait;
 use toolkit_db::Db;
 use toolkit_db::outbox::{
     LeasedMessageHandler, MessageResult, Outbox, OutboxError, OutboxHandle, OutboxMessage,
-    Partitions, Record, outbox_migrations_with_prefix,
+    Partitions, Record, Records, outbox_migrations_with_prefix,
 };
 use toolkit_db::secure::DbTx;
 use uuid::Uuid;
@@ -32,6 +31,27 @@ pub const AUDIT_PARTITIONS: u16 = 4;
 
 const PAYLOAD_TYPE: &str = "application/json";
 
+/// How many partitions are delivered at the same time. A handler only writes a
+/// log line, so one is enough. `SQLite` has one writer at a time anyway.
+const PROCESSORS: usize = 1;
+
+/// The connections for the other work on the events: to bring them in order, and
+/// to remove those that are delivered. The outbox takes no less than one that
+/// only the order may use and one for both.
+const MAINTENANCE: [usize; 2] = [1, 1];
+
+/// The connections that the pipeline can hold for as long as the database lets it
+/// wait. It shares the pool of the gear with the reads of authorization, so
+/// `infra::storage::repo_impl::tenant_writers` counts them.
+///
+/// A few more of its workers have no limit in the outbox: one looks for events
+/// without a wake once a minute, one reads the gauges every 30 seconds, and one
+/// removes old traces. Each sends short statements and holds one connection for
+/// them.
+pub(crate) const CONNECTIONS: u32 = 3;
+
+const _: () = assert!(CONNECTIONS as usize == PROCESSORS + MAINTENANCE[0] + MAINTENANCE[1]);
+
 /// The migrations of the outbox tables.
 #[must_use]
 pub fn migrations() -> Vec<Box<dyn MigrationTrait>> {
@@ -46,12 +66,11 @@ pub fn migrations() -> Vec<Box<dyn MigrationTrait>> {
 ///
 /// [`OutboxError`] when the queue cannot be registered.
 pub async fn start(db: Db) -> Result<OutboxHandle, OutboxError> {
-    let mut outbox = Outbox::builder(db.clone()).table_prefix(OUTBOX_TABLE_PREFIX)?;
-    if db.backend() == DbBackend::Sqlite {
-        // SQLite has one writer at a time.
-        outbox = outbox.processors(1);
-    }
-    outbox
+    let [for_order, shared] = MAINTENANCE;
+    Outbox::builder(db)
+        .table_prefix(OUTBOX_TABLE_PREFIX)?
+        .processors(PROCESSORS)
+        .maintenance(for_order, shared)
         .queue(AUDIT_QUEUE, Partitions::of(AUDIT_PARTITIONS))
         .leased(AuditHandler)
         .start()
@@ -67,10 +86,8 @@ pub(crate) async fn enqueue(
     tx: &DbTx<'_>,
     event: &GroupAuditEvent,
 ) -> Result<(), TxError> {
-    let payload = serde_json::to_vec(event)
-        .map_err(|err| DomainError::internal(format!("an audit event cannot be written: {err}")))?;
     let record = Record::to(AUDIT_QUEUE, partition(event.tenant_id))
-        .payload(payload, PAYLOAD_TYPE)
+        .payload(payload(event)?, PAYLOAD_TYPE)
         .build()
         .map_err(map_outbox_err)?;
     let wake = outbox.enqueue(tx, record).await.map_err(map_outbox_err)?;
@@ -78,6 +95,28 @@ pub(crate) async fn enqueue(
     // it when it rolls back. What is dropped here is only a view of it.
     drop(wake);
     Ok(())
+}
+
+/// As [`enqueue`], for many events with few statements.
+pub(crate) async fn enqueue_all(
+    outbox: &Outbox,
+    tx: &DbTx<'_>,
+    events: impl Iterator<Item = GroupAuditEvent> + Send,
+) -> Result<(), TxError> {
+    let mut records = Records::to(AUDIT_QUEUE).payload_type(PAYLOAD_TYPE);
+    for event in events {
+        records = records.push(partition(event.tenant_id), payload(&event)?);
+    }
+    let records = records.build().map_err(map_outbox_err)?;
+    let wake = outbox.enqueue_batch(tx, records).await;
+    // As in `enqueue`.
+    drop(wake.map_err(map_outbox_err)?);
+    Ok(())
+}
+
+fn payload(event: &GroupAuditEvent) -> Result<Vec<u8>, DomainError> {
+    serde_json::to_vec(event)
+        .map_err(|err| DomainError::internal(format!("an audit event cannot be written: {err}")))
 }
 
 fn partition(tenant_id: Uuid) -> u32 {

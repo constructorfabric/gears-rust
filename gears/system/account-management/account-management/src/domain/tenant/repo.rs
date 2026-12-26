@@ -31,6 +31,7 @@ use uuid::Uuid;
 use account_management_sdk::UpdateTenantRequest;
 use toolkit_odata::{ODataQuery, Page};
 
+use crate::domain::after_commit::AfterCommit;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::closure::ClosureRow;
 use crate::domain::tenant::integrity::{IntegrityCategory, Violation};
@@ -531,6 +532,13 @@ pub trait TenantRepo: Send + Sync {
     /// [`DomainError::TenantHasResources`]. The check runs in the same
     /// transaction, so a group created at the same moment cannot stay
     /// behind in a deleted tenant.
+    ///
+    /// Fails with [`DomainError::ServiceUnavailable`] when too many other
+    /// writers are waiting, in the tenant or in the process.
+    ///
+    /// The deletion goes on when the caller goes away. `after_commit` is
+    /// called when this call has deleted the tenant, and not for a tombstone
+    /// that was there already.
     async fn schedule_deletion(
         &self,
         scope: &AccessScope,
@@ -538,6 +546,7 @@ pub trait TenantRepo: Send + Sync {
         deleted_by: Uuid,
         now: OffsetDateTime,
         retention: Option<Duration>,
+        after_commit: AfterCommit,
     ) -> Result<TenantModel, DomainError>;
 
     /// Read-only preflight that verifies a row is eligible for
@@ -601,12 +610,22 @@ pub trait TenantRepo: Send + Sync {
     /// implementation MUST return [`HardDeleteOutcome::CascadeRetryable`]
     /// without writing, so the next tick delivers `TenantErased` before
     /// the tenant goes.
+    ///
+    /// Fails with [`DomainError::ServiceUnavailable`] when too many other
+    /// writers are waiting, in the tenant or in the process. The row stays
+    /// for a later tick.
+    ///
+    /// The deletion goes on when the caller goes away. `after_commit` is
+    /// called when this call has removed the row, and not when it was gone
+    /// already, although the outcome is [`HardDeleteOutcome::Cleaned`] then
+    /// too.
     async fn hard_delete_one(
         &self,
         scope: &AccessScope,
         id: Uuid,
         claimed_by: Uuid,
         erasure_seen: bool,
+        after_commit: AfterCommit,
     ) -> Result<HardDeleteOutcome, DomainError>;
 
     /// Stamp `terminal_failure_at = now` on a `Provisioning` row that

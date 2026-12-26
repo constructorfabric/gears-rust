@@ -20,22 +20,24 @@ use account_management::domain::user_group::grants::StoredGrantMode;
 use account_management::domain::user_group::membership::model::{AdmissionLimits, LinkFilter};
 use account_management::domain::user_group::membership::repo::UserGroupMembershipRepo;
 use account_management::domain::user_group::membership::service::UserGroupMembershipService;
-use account_management::domain::user_group::model::{NewUserGroup, UserGroupPatch, UserGroupState};
+use account_management::domain::user_group::model::{NewUserGroup, UserGroupPatch};
 use account_management::domain::user_group::replay::Written;
 use account_management::infra::storage::entity::{
-    user_group_grant_mode, user_group_memberships, user_groups,
+    user_group_grant_mode, user_group_memberships, user_group_removals, user_groups,
 };
 use account_management::infra::storage::repo_impl::{
     PendingDeprovisionRepoImpl, UserGroupMembershipRepoImpl, UserGroupRepoImpl,
 };
 use account_management::infra::user_group::guard::PublishedGrantGuard;
 use account_management_sdk::{
-    IdpGetUserRequest, IdpPluginClient, IdpUser, IdpUserOperationFailure, MembershipSelector,
+    IdpDeprovisionUserRequest, IdpGetUserRequest, IdpPluginClient, IdpUser,
+    IdpUserOperationFailure, MembershipSelector,
 };
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
-use sea_orm::sea_query::{Expr, ExprTrait};
+use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+use time::OffsetDateTime;
 use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
 use toolkit_db::secure::{SecureDeleteExt, SecureEntityExt, SecureUpdateExt};
@@ -75,6 +77,10 @@ pub struct TestIdp {
     broken: Mutex<HashMap<Uuid, String>>,
     reads: AtomicUsize,
     meanwhile: Mutex<VecDeque<Meanwhile>>,
+    deletions: AtomicUsize,
+    /// For each deletion whose answer gets lost, whether the user is gone.
+    lost: Mutex<VecDeque<bool>>,
+    during_deletion: Mutex<VecDeque<Meanwhile>>,
 }
 
 impl TestIdp {
@@ -110,6 +116,23 @@ impl TestIdp {
         self.reads.load(Ordering::SeqCst)
     }
 
+    /// How often AM has asked for the deletion of a user.
+    pub fn deletions(&self) -> usize {
+        self.deletions.load(Ordering::SeqCst)
+    }
+
+    /// Lose the answer to the next deletion that AM asks for. `deleted` says
+    /// whether the user is gone.
+    pub fn lose_next_answer(&self, deleted: bool) {
+        self.lost.lock().unwrap().push_back(deleted);
+    }
+
+    /// As [`Self::meanwhile`], during the next deletion that AM asks for.
+    pub fn during_deletion(&self, happens: impl Future<Output = ()> + Send + 'static) {
+        let mut during_deletion = self.during_deletion.lock().unwrap();
+        during_deletion.push_back(Box::pin(happens));
+    }
+
     /// Let this happen during the next read that has none yet, before AM gets
     /// the answer.
     pub fn meanwhile(&self, happens: impl Future<Output = ()> + Send + 'static) {
@@ -125,6 +148,9 @@ impl IdpPluginClient for TestIdp {
         req: &IdpGetUserRequest,
     ) -> Result<IdpUser, IdpUserOperationFailure> {
         self.reads.fetch_add(1, Ordering::SeqCst);
+        // The answer is on its way while something else happens.
+        let key = (req.tenant_context.tenant_id, req.user_id);
+        let user = self.users.lock().unwrap().get(&key).cloned();
         let meanwhile = self.meanwhile.lock().unwrap().pop_front();
         if let Some(meanwhile) = meanwhile {
             meanwhile.await;
@@ -139,11 +165,31 @@ impl IdpPluginClient for TestIdp {
                 detail: detail.clone(),
             });
         }
-        let key = (req.tenant_context.tenant_id, req.user_id);
-        let user = self.users.lock().unwrap().get(&key).cloned();
         user.ok_or_else(|| IdpUserOperationFailure::NotFound {
             detail: "no such user".to_owned(),
         })
+    }
+
+    async fn deprovision_user(
+        &self,
+        _ctx: &SecurityContext,
+        req: &IdpDeprovisionUserRequest,
+    ) -> Result<(), IdpUserOperationFailure> {
+        self.deletions.fetch_add(1, Ordering::SeqCst);
+        let meanwhile = self.during_deletion.lock().unwrap().pop_front();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile.await;
+        }
+        let lost = self.lost.lock().unwrap().pop_front();
+        if lost != Some(false) {
+            self.delete(req.tenant_context.tenant_id, req.user_id);
+        }
+        match lost {
+            None => Ok(()),
+            Some(_) => Err(IdpUserOperationFailure::Unavailable {
+                detail: "timeout".to_owned(),
+            }),
+        }
     }
 }
 
@@ -258,6 +304,7 @@ impl Members {
     /// Every service of the process, for the router and the SDK client.
     pub fn services(&self) -> TestServices {
         TestServices {
+            user_group_deletion_service: self.group_deletion_service(mock_enforcer()),
             user_group_membership_service: Arc::clone(&self.service),
             ..build_services(&self.harness)
         }
@@ -294,7 +341,8 @@ impl Members {
     }
 
     pub fn deletions(&self) -> PendingDeprovisionRepoImpl {
-        PendingDeprovisionRepoImpl::new(Arc::clone(&self.harness.provider))
+        let (provider, outbox) = (&self.harness.provider, &self.harness.outbox);
+        PendingDeprovisionRepoImpl::new(Arc::clone(provider), Arc::clone(outbox))
     }
 
     /// Create a group in `tenant_id`.
@@ -371,29 +419,32 @@ impl Members {
             .expect("the group is stored")
     }
 
-    /// What the deletion of a group does first.
-    pub async fn start_group_deletion(&self, group: Uuid) {
+    /// The removals that are remembered, in their order.
+    pub async fn removals(&self) -> Vec<user_group_removals::Model> {
+        super::groups::stored_removals(&self.harness.provider).await
+    }
+
+    /// Let the removal of the user be as if it had happened this much earlier.
+    async fn age_removal(&self, user: Uuid, by: std::time::Duration) {
+        use user_group_removals::{Column, Entity};
+        let removals = self.removals().await;
+        let removal = removals.iter().find(|row| row.user_id == user);
+        let removed_at = removal.expect("a removal").removed_at - by;
         let conn = self.harness.provider.conn().expect("conn");
-        user_groups::Entity::update_many()
-            .col_expr(
-                user_groups::Column::State,
-                Expr::value(UserGroupState::Deleting.as_smallint()),
-            )
-            .col_expr(
-                user_groups::Column::MembershipRevision,
-                Expr::col(user_groups::Column::MembershipRevision).add(1),
-            )
-            .filter(user_groups::Column::Id.eq(group))
+        Entity::update_many()
+            .col_expr(Column::RemovedAt, Expr::value(removed_at))
+            .filter(Column::UserId.eq(user))
             .secure()
             .scope_with(&allow_all())
             .exec(&conn)
             .await
-            .expect("mark the group");
+            .expect("change the time");
     }
 
     pub async fn start_user_deletion(&self, user: Uuid) {
-        let deletions = self.deletions();
-        deletions.record(self.tenant, user).await.expect("record");
+        let (deletions, attempt) = (self.deletions(), Uuid::new_v4());
+        let begun = deletions.begin(self.tenant, user, attempt).await;
+        begun.expect("begin");
     }
 
     /// The committed changes of members: operation, group and user.
@@ -407,6 +458,20 @@ impl Members {
                 ids.map(|(group, user)| (event.operation, group, user))
             })
             .collect()
+    }
+
+    /// Let this happen during the checks of the next addition: before AM gets the
+    /// answer of the identity provider, or the one of the authority.
+    fn before_the_commit(
+        &self,
+        authority_has_decided: bool,
+        happens: impl Future<Output = ()> + Send + 'static,
+    ) {
+        if authority_has_decided {
+            self.authority.meanwhile(happens);
+        } else {
+            self.idp.meanwhile(happens);
+        }
     }
 
     /// How often the identity provider and the authority were asked.
@@ -560,12 +625,18 @@ macro_rules! membership_scenarios {
             a_member_is_added_and_removed
             a_request_that_changes_nothing_leaves_no_event
             two_users_added_at_once_are_both_members
-            a_removal_ends_every_addition_in_progress
+            a_removal_ends_the_additions_of_this_user_in_progress
+            removals_of_others_do_not_disturb_an_addition
+            a_hundred_removals_of_strangers_do_not_disturb_an_addition
+            only_a_removal_after_the_snapshot_counts
+            the_last_removal_of_a_user_is_remembered
+            a_removal_is_forgotten_after_five_minutes
             a_rename_and_another_member_do_not_disturb_an_addition
             an_addition_past_its_deadline_is_not_committed
             two_additions_for_one_free_place_end_with_one
             a_hidden_group_counts_and_a_group_of_another_tenant_does_not
             a_user_who_is_being_deleted_is_not_added
+            a_user_whose_deletion_was_refused_can_be_added
             a_group_that_is_being_deleted_only_loses_members
             a_repeated_request_changes_nothing
             a_request_that_finished_in_the_meantime_is_answered_from_it
@@ -609,12 +680,7 @@ pub async fn a_member_is_added_and_removed(harness: Harness) {
     assert_fresh(m.remove(group, user).await);
     assert!(m.of(group).await.is_empty());
     assert_eq!(m.asked(), (1, 1), "a removal asks nobody");
-    // Only the revision: a client that holds the ETag must not see a change.
-    let after = user_groups::Model {
-        membership_revision: before.membership_revision + 1,
-        ..before
-    };
-    assert_eq!(m.stored_group(group).await, after);
+    assert_eq!(m.stored_group(group).await, before);
 
     assert_eq!(
         m.events().await,
@@ -629,7 +695,6 @@ pub async fn a_request_that_changes_nothing_leaves_no_event(harness: Harness) {
     let m = Members::new(harness).await;
     let (group, user) = (m.group().await, m.user());
     assert_fresh(m.remove(group, user).await);
-    assert_eq!(m.stored_group(group).await.membership_revision, 1);
     assert_fresh(m.add(group, user).await);
 
     // Checked like the first one, so the answer does not tell them apart.
@@ -663,25 +728,21 @@ pub async fn two_users_added_at_once_are_both_members(harness: Harness) {
 
 /// Whoever got the answer to a removal must be able to rely on it. So an
 /// addition that was sent before does not start again by itself.
-pub async fn a_removal_ends_every_addition_in_progress(harness: Harness) {
+pub async fn a_removal_ends_the_additions_of_this_user_in_progress(harness: Harness) {
     let m = Members::new(harness).await;
     // Before AM gets the answer of the provider, or the one of the authority.
     for authority_has_decided in [false, true] {
-        for (was_member, removes_another) in [(false, false), (true, false), (false, true)] {
-            let case = format!("{authority_has_decided} {was_member} {removes_another}");
-            let (group, user, other) = (m.group().await, m.user(), m.user());
+        for was_member in [false, true] {
+            let case = format!("{authority_has_decided} {was_member}");
+            let (group, user) = (m.group().await, m.user());
             if was_member {
                 assert_fresh(m.add(group, user).await);
             }
             let (reads, questions) = m.asked();
             let removing = m.clone();
-            let removed = if removes_another { other } else { user };
-            let removal = async move { assert_fresh(removing.remove(group, removed).await) };
-            if authority_has_decided {
-                m.authority.meanwhile(removal);
-            } else {
-                m.idp.meanwhile(removal);
-            }
+            m.before_the_commit(authority_has_decided, async move {
+                assert_fresh(removing.remove(group, user).await);
+            });
 
             let added = m.add_with(group, user, "k").await;
 
@@ -695,6 +756,127 @@ pub async fn a_removal_ends_every_addition_in_progress(harness: Harness) {
             assert_eq!(m.asked(), (reads + 2, questions + 2), "{case}: once each");
         }
     }
+}
+
+/// Whoever may only remove members must not be able to hold up additions.
+pub async fn removals_of_others_do_not_disturb_an_addition(harness: Harness) {
+    let m = Members::new(harness).await;
+    for authority_has_decided in [false, true] {
+        let (group, other_group) = (m.group().await, m.group().await);
+        let (user, member, stranger) = (m.user(), m.user(), m.user());
+        assert_fresh(m.add(group, member).await);
+        assert_fresh(m.add(other_group, user).await);
+        let asked = m.asked();
+        let removing = m.clone();
+        m.before_the_commit(authority_has_decided, async move {
+            for (group, user) in [(group, member), (group, stranger), (other_group, user)] {
+                assert_fresh(removing.remove(group, user).await);
+            }
+        });
+
+        assert_fresh(m.add(group, user).await);
+
+        assert_eq!(m.asked(), (asked.0 + 1, asked.1 + 1), "nothing is repeated");
+        assert_eq!(m.of(group).await, [user]);
+        assert!(m.of(other_group).await.is_empty());
+    }
+}
+
+/// A synchronization cleans up while an administrator adds somebody.
+pub async fn a_hundred_removals_of_strangers_do_not_disturb_an_addition(harness: Harness) {
+    let m = Members::new(harness).await;
+    let (group, user) = (m.group().await, m.user());
+    let removing = m.clone();
+    m.authority.meanwhile(async move {
+        for _ in 0..100 {
+            assert_fresh(removing.remove(group, Uuid::new_v4()).await);
+        }
+    });
+
+    assert_fresh(m.add(group, user).await);
+
+    assert_eq!(m.asked(), (1, 1));
+    assert_eq!(m.of(group).await, [user]);
+}
+
+pub async fn only_a_removal_after_the_snapshot_counts(harness: Harness) {
+    let m = Members::new(harness).await;
+    let (group, user) = (m.group().await, m.user());
+    for _ in 0..2 {
+        assert_fresh(m.remove(group, user).await);
+        assert_fresh(m.add(group, user).await);
+
+        // There is a removal from before already.
+        let removing = m.clone();
+        m.idp.meanwhile(async move {
+            for _ in 0..2 {
+                assert_fresh(removing.remove(group, user).await);
+            }
+        });
+        assert_conflict(m.add(group, user).await, "GROUP_CHANGED");
+        assert!(m.of(group).await.is_empty());
+    }
+}
+
+pub async fn the_last_removal_of_a_user_is_remembered(harness: Harness) {
+    let m = Members::new(harness).await;
+    let (group, member, stranger) = (m.group().await, m.user(), Uuid::new_v4());
+    assert_fresh(m.add(group, member).await);
+    let removed = async |user| {
+        assert_fresh(m.remove(group, user).await);
+        let removals = m.removals().await;
+        let mut removals = removals.into_iter().filter(|row| row.user_id == user);
+        let row = removals.next().expect("it is remembered");
+        assert_eq!(removals.next(), None, "once");
+        row
+    };
+
+    // With a link and without one.
+    for user in [member, stranger] {
+        let first = removed(user).await;
+        assert_eq!((first.tenant_id, first.group_id), (m.tenant, group));
+        let last = removed(user).await;
+        assert_eq!(last.revision, first.revision + 1);
+        assert!(last.removed_at >= first.removed_at);
+    }
+
+    // It is the clock of the database, which can differ a little from this one.
+    for removal in m.removals().await {
+        let age = OffsetDateTime::now_utc() - removal.removed_at;
+        assert!(age.abs() < time::Duration::minutes(1), "{age}");
+    }
+}
+
+pub async fn a_removal_is_forgotten_after_five_minutes(harness: Harness) {
+    const FIVE_MINUTES: std::time::Duration = std::time::Duration::from_secs(300);
+    const ALMOST: std::time::Duration = std::time::Duration::from_secs(290);
+    let m = Members::new(harness).await;
+    let (group, oldest, old) = (m.group().await, m.user(), m.user());
+    let (recent, now) = (m.user(), m.user());
+    // The oldest one is not the first one that the store meets.
+    for user in [now, old, recent, oldest] {
+        assert_fresh(m.remove(group, user).await);
+    }
+    m.age_removal(oldest, 2 * FIVE_MINUTES).await;
+    m.age_removal(old, FIVE_MINUTES).await;
+    m.age_removal(recent, ALMOST).await;
+    let left = async || {
+        let removals = m.removals().await;
+        removals.iter().map(|row| row.user_id).collect::<Vec<_>>()
+    };
+
+    let batch = store(&m.harness, m.settings).delete_old_removals(1).await;
+    assert_eq!(batch.expect("delete"), 1);
+    assert_eq!(
+        left().await,
+        [now, old, recent],
+        "one batch, the oldest first"
+    );
+    let rest = m.service.delete_old_removals().await;
+    assert_eq!(rest.expect("delete"), 1);
+    assert_eq!(left().await, [now, recent]);
+    let none = m.service.delete_old_removals().await;
+    assert_eq!(none.expect("delete"), 0);
 }
 
 pub async fn a_rename_and_another_member_do_not_disturb_an_addition(harness: Harness) {
@@ -836,10 +1018,19 @@ pub async fn a_user_who_is_being_deleted_is_not_added(harness: Harness) {
     assert_eq!(m.asked(), asked, "nobody is asked");
     assert_fresh(m.remove(group, member).await);
     assert!(m.of(group).await.is_empty());
+}
 
-    // It ended without a deletion of the user.
-    let deletions = m.deletions();
-    deletions.clear(m.tenant, user).await.expect("clear");
+pub async fn a_user_whose_deletion_was_refused_can_be_added(harness: Harness) {
+    let m = Members::new(harness).await;
+    let (group, user) = (m.group().await, m.user());
+    let (deletions, attempt) = (m.deletions(), Uuid::new_v4());
+    let begun = deletions.begin(m.tenant, user, attempt).await;
+    begun.expect("begin");
+    assert_conflict(m.add(group, user).await, "USER_DELETION_PENDING");
+
+    let refused = deletions.refused(m.tenant, user, attempt).await;
+
+    assert!(refused.expect("refused"));
     assert_fresh(m.add(group, user).await);
 }
 
@@ -849,7 +1040,7 @@ pub async fn a_group_that_is_being_deleted_only_loses_members(harness: Harness) 
     assert_fresh(m.add(group, member).await);
     let elsewhere = m.clone();
     m.authority
-        .meanwhile(async move { elsewhere.start_group_deletion(group).await });
+        .meanwhile(async move { drop(elsewhere.begin_deletion(group).await) });
 
     assert_conflict(m.add(group, user).await, "GROUP_DELETING");
     let asked = m.asked();
@@ -878,10 +1069,16 @@ pub async fn a_repeated_request_changes_nothing(harness: Harness) {
     assert!(m.of(group).await.is_empty(), "the removal stays");
 
     assert_fresh(m.add_with(group, user, "new").await);
+    let removals = m.removals().await;
     assert_replayed(m.remove_with(group, user, Some("k")).await);
     assert_eq!(m.of(group).await, [user], "the addition stays");
-    let revision = m.stored_group(group).await.membership_revision;
-    assert_eq!(revision, 1, "only the one removal counts");
+    assert_eq!(m.removals().await, removals, "only the one removal counts");
+    // Neither does it end an addition in progress.
+    let repeating = m.clone();
+    m.idp.meanwhile(async move {
+        assert_replayed(repeating.remove_with(group, user, Some("k")).await);
+    });
+    assert_fresh(m.add(group, user).await);
 
     // The key belongs to the caller, the method and the member.
     assert_fresh(m.add_as(OWNER_ADMIN, group, user, "k").await);
@@ -948,8 +1145,8 @@ pub async fn a_link_never_crosses_tenants(harness: Harness) {
     assert_eq!(m.idp.reads(), reads, "nothing is said about the user");
     for group in [group, foreign_group] {
         assert!(m.of(group).await.is_empty());
-        assert_eq!(m.stored_group(group).await.membership_revision, 0);
     }
+    assert_eq!(m.removals().await, []);
 }
 
 pub async fn a_grant_for_one_group_covers_only_that_group(harness: Harness) {
@@ -971,7 +1168,11 @@ pub async fn a_grant_for_one_group_covers_only_that_group(harness: Harness) {
     }
 
     assert_eq!(m.of(hidden).await, [user]);
-    assert_eq!(m.stored_group(hidden).await.membership_revision, 0);
+    let removals = m.removals().await;
+    assert!(
+        removals.iter().all(|row| row.group_id == group),
+        "{removals:?}"
+    );
 }
 
 pub async fn a_role_and_a_member_need_the_same_right_in_either_order(harness: Harness) {

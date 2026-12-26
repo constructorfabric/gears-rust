@@ -12,8 +12,9 @@ use uuid::Uuid;
 pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub tenant_id: Uuid,
-    /// Grows by one with each write transaction. Only the update matters: it
-    /// takes the row lock.
+    /// Grows by one with each write transaction. The update takes the row lock,
+    /// and the number tells whether a removal is newer than the snapshot of an
+    /// addition.
     pub revision: i64,
 }
 

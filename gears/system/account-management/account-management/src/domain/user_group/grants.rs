@@ -133,14 +133,27 @@ pub fn demand_stored_mode(
     if stored == Some(process.into()) {
         return Ok(());
     }
+    report_other_mode(process, stored, tenant_id);
+    Err(DomainError::service_unavailable(
+        "the user group grant mode is being changed",
+    ))
+}
+
+/// Tell the operator that another mode is stored than the one of this process,
+/// or none, and what to do about it.
+pub(crate) fn report_other_mode(
+    process: GrantMode,
+    stored: Option<StoredGrantMode>,
+    tenant_id: Uuid,
+) {
     let advice = if stored == Some(StoredGrantMode::Closing) {
-        "a switch to `disabled` is in progress; no member can be added and no group can get a \
-         role until it is over. Restart one replica only if no replica is starting: then the \
-         switch was interrupted, and any start settles the mode"
+        "a switch to `disabled` is in progress; no member can be added, no group can get a role \
+         and no deletion of a group can end until it is over. Restart one replica only if no \
+         replica is starting: then the switch was interrupted, and any start settles the mode"
     } else {
-        "the stored grant mode is not the one of this process; no member can be added and no \
-         group can get a role. Restart one replica with the wanted `user_groups.grants.mode` to \
-         settle it, also when all replicas have that setting already"
+        "the stored grant mode is not the one of this process; no member can be added, no group \
+         can get a role and no deletion of a group can end. Restart one replica with the wanted \
+         `user_groups.grants.mode` to settle it, also when all replicas have that setting already"
     };
     tracing::error!(
         %process,
@@ -148,9 +161,6 @@ pub fn demand_stored_mode(
         %tenant_id,
         "{advice}"
     );
-    Err(DomainError::service_unavailable(
-        "the user group grant mode is being changed",
-    ))
 }
 
 /// Decides about the roles of user groups. No database connection may be held

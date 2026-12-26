@@ -471,6 +471,7 @@ async fn hard_delete_cascades_metadata_rows_for_target_tenant_only() {
             Uuid::nil(),
             now,
             Some(Duration::ZERO.unsigned_abs()),
+            Box::new(|| {}),
         )
         .await
         .expect("schedule_deletion");
@@ -483,7 +484,7 @@ async fn hard_delete_cascades_metadata_rows_for_target_tenant_only() {
     // branch on `tenant_metadata` inside the same TX as the tenant-row
     // delete.
     h.repo
-        .hard_delete_one(&allow_all(), target, worker, false)
+        .hard_delete_one(&allow_all(), target, worker, false, Box::new(|| {}))
         .await
         .expect("hard_delete_one");
 

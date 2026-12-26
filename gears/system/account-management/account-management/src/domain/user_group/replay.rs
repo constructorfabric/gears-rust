@@ -5,7 +5,7 @@
 //! transaction of the change, see [`crate::domain::user_group::repo`]. A
 //! refusal is not stored, so a refused request can be repeated with its key.
 
-use account_management_sdk::UserGroup;
+use account_management_sdk::{UserGroup, UserGroupDeletion, UserGroupDeletionOutcome};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::Duration;
@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::user_group::audit::AuditActor;
+use crate::domain::user_group::deletion::model::{GroupDeletion, RETRY_AFTER_SECS};
 
 /// How long an answer is kept.
 pub const ANSWER_LIFETIME: Duration = Duration::hours(24);
@@ -104,6 +105,12 @@ pub fn group_path(tenant_id: Uuid, group_id: Uuid) -> String {
     format!("{}/{group_id}", collection_path(tenant_id))
 }
 
+/// The path of the deletion of a user group, where a client reads its outcome.
+#[must_use]
+pub fn deletion_path(tenant_id: Uuid, operation_id: Uuid) -> String {
+    format!("/account-management/v1/tenants/{tenant_id}/user-group-deletions/{operation_id}")
+}
+
 /// The path of one member of a user group.
 #[must_use]
 pub fn member_path(tenant_id: Uuid, group_id: Uuid, user_id: Uuid) -> String {
@@ -123,7 +130,14 @@ pub struct StoredAnswer {
     pub status: u16,
     pub etag: Option<String>,
     pub location: Option<String>,
+    /// The `Retry-After` in seconds.
+    pub retry_after: Option<u32>,
     pub body: Option<Value>,
+    /// The deletion of a group that the answer is about. It has a column of its
+    /// own, and a client sees it only in the address of a deletion that is not
+    /// over.
+    #[serde(skip)]
+    pub deletion: Option<Uuid>,
 }
 
 impl StoredAnswer {
@@ -152,10 +166,9 @@ impl StoredAnswer {
             fields.remove("version");
         }
         Ok(Self {
-            status: 200,
             etag: Some(group_etag(group.version)),
-            location: None,
             body: Some(body),
+            ..Self::empty(200)
         })
     }
 
@@ -163,12 +176,62 @@ impl StoredAnswer {
     /// was there before.
     #[must_use]
     pub const fn no_content() -> Self {
+        Self::empty(204)
+    }
+
+    /// The answer to the deletion of a group while it is not over.
+    ///
+    /// # Errors
+    ///
+    /// As on [`Self::created`].
+    pub fn deletion_accepted(deletion: &GroupDeletion) -> Result<Self, DomainError> {
+        let GroupDeletion {
+            operation_id,
+            tenant_id,
+            ..
+        } = *deletion;
+        Ok(Self {
+            location: Some(deletion_path(tenant_id, operation_id)),
+            retry_after: Some(RETRY_AFTER_SECS),
+            body: Some(to_json(&UserGroupDeletion::from(deletion))?),
+            deletion: Some(operation_id),
+            ..Self::empty(202)
+        })
+    }
+
+    /// The answer to the deletion of a group that is gone.
+    #[must_use]
+    pub fn group_deleted(operation_id: Uuid) -> Self {
         Self {
-            status: 204,
+            deletion: Some(operation_id),
+            ..Self::empty(204)
+        }
+    }
+
+    const fn empty(status: u16) -> Self {
+        Self {
+            status,
             etag: None,
             location: None,
+            retry_after: None,
             body: None,
+            deletion: None,
         }
+    }
+
+    /// How the deletion of the group stood when the answer was given.
+    fn into_deletion(self, group_id: Uuid) -> Option<UserGroupDeletion> {
+        let outcome = match self.status {
+            202 => UserGroupDeletionOutcome::Pending,
+            204 => UserGroupDeletionOutcome::Deleted,
+            _ => return None,
+        };
+        Some(UserGroupDeletion::new(
+            self.deletion?,
+            group_id,
+            outcome,
+            None,
+        ))
     }
 
     /// The group that the answer describes.
@@ -212,6 +275,25 @@ impl Written<UserGroup> {
             Self::Fresh(group) => Ok(group),
             Self::Replayed(answer) => answer.into_group().ok_or_else(|| {
                 DomainError::internal("the stored answer of a user group request holds no group")
+            }),
+        }
+    }
+}
+
+impl Written<GroupDeletion> {
+    /// The deletion of the answer to a request about the group `group_id`, for
+    /// a caller that does not need to know whether the request was repeated.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::Internal`] when the stored answer names no deletion.
+    pub fn into_deletion(self, group_id: Uuid) -> Result<UserGroupDeletion, DomainError> {
+        match self {
+            Self::Fresh(deletion) => Ok((&deletion).into()),
+            Self::Replayed(answer) => answer.into_deletion(group_id).ok_or_else(|| {
+                DomainError::internal(
+                    "the stored answer to the deletion of a user group names no deletion",
+                )
             }),
         }
     }

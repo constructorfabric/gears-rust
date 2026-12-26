@@ -10,7 +10,7 @@ use sysinfo::System;
 use super::Scenario;
 use super::seed::Size;
 use super::server::Facts;
-use super::stats::{Growth, Percentiles, Spread, Verdict};
+use super::stats::{Growth, MOST_PAGES, Percentiles, Spread, Verdict};
 
 /// Every latency is in milliseconds, from the planned start of a read.
 #[derive(Debug, Serialize)]
@@ -29,6 +29,8 @@ pub struct Report {
     pub profiles: Vec<Profile>,
     /// The growth of the p95 that is allowed, `0.1` for 10 %.
     pub threshold: f64,
+    /// How many times the pages of the baseline are allowed for a read.
+    pub most_pages: f64,
     /// `None` when only the baseline was measured.
     pub verdict: Option<Verdict>,
     pub growth: Vec<Comparison>,
@@ -61,6 +63,8 @@ pub struct Run {
     pub repetition: usize,
     pub calls: usize,
     pub errors: usize,
+    /// Why the first of them had no answer.
+    pub first_error: Option<String>,
     pub answered_per_second: f64,
     pub latency: Percentiles,
     /// The latency for the users with each number of groups.
@@ -90,6 +94,15 @@ pub struct Comparison {
     /// Of [`Run::server_ms`]. Most of a latency is the way to the server and back,
     /// and that part never grows. This one shows a growth that it could hide.
     pub server_ms: Option<Growth>,
+    /// How many times the pages of the baseline one read needs. The median of the
+    /// repetitions, which hardly differ: the machine has no influence on it.
+    pub pages: Option<f64>,
+}
+
+impl Run {
+    fn pages_per_call(&self) -> f64 {
+        self.hits_per_call + self.reads_per_call
+    }
 }
 
 impl Host {
@@ -127,18 +140,23 @@ pub fn growth(links: &[u64], runs: &[Run]) -> Vec<Comparison> {
         let of = move |run: &&Run| run.links == links && run.scenario == Scenario::Reads;
         runs.iter().filter(of)
     };
-    let compare = |links: u64, value: fn(&Run) -> f64| {
+    let pairs = |links: u64, value: fn(&Run) -> f64| -> Vec<_> {
         let pairs = reads(links).filter_map(|run| {
             let mut before = reads(*baseline);
             let before = before.find(|before| before.repetition == run.repetition)?;
             Some((value(before), value(run)))
         });
-        Growth::of(&pairs.collect::<Vec<_>>())
+        pairs.collect()
     };
-    let larger = larger.iter().map(|links| Comparison {
-        links: *links,
-        p95: compare(*links, |run| run.latency.p95),
-        server_ms: compare(*links, |run| run.server_ms),
+    let larger = larger.iter().map(|links| {
+        let pages = pairs(*links, Run::pages_per_call);
+        let times = pages.iter().map(|(before, now)| now / before).collect();
+        Comparison {
+            links: *links,
+            p95: Growth::of(&pairs(*links, |run| run.latency.p95)),
+            server_ms: Growth::of(&pairs(*links, |run| run.server_ms)),
+            pages: Spread::of(times).map(|times| times.median),
+        }
     });
     larger.collect()
 }
@@ -146,10 +164,19 @@ pub fn growth(links: &[u64], runs: &[Run]) -> Vec<Comparison> {
 /// Whether the p95 of the reads alone grows by no more than the threshold. `None`
 /// when only the baseline was measured. An error in one of these reads leaves no
 /// answer, because nobody knows how long it would have taken.
+///
+/// Too many pages for one read are a growth, whatever the p95 says and however
+/// few repetitions there are. Few pages prove nothing: a read can also be slow
+/// for another reason.
 pub fn verdict(growth: &[Comparison], runs: &[Run]) -> Option<Verdict> {
     let mut reads = runs.iter().filter(|run| run.scenario == Scenario::Reads);
     let without_errors = reads.all(|run| run.errors == 0);
-    let of = |larger: &Comparison| larger.p95.map_or(Verdict::Undecided, |p95| p95.verdict);
+    let of = |larger: &Comparison| {
+        if larger.pages.is_some_and(|times| times > MOST_PAGES) {
+            return Verdict::Above;
+        }
+        larger.p95.map_or(Verdict::Undecided, |p95| p95.verdict)
+    };
     let verdicts: Vec<_> = growth.iter().map(of).collect();
     if verdicts.is_empty() {
         None

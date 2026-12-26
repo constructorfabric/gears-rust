@@ -282,7 +282,8 @@ pub async fn update_user(
 /// Retry-safe: the plugin maps vendor "user does not exist" responses
 /// to `Ok(())` per
 /// `dod-idp-user-operations-contract-deprovision-idempotency`, so a
-/// repeat DELETE also returns 204.
+/// repeat DELETE also returns 204. After an error it goes on with the
+/// deletion from where it stopped.
 ///
 /// # Errors
 ///

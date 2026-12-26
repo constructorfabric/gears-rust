@@ -20,6 +20,9 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use account_management::domain::error::DomainError;
 use account_management::domain::tenant::TenantRepo;
 use account_management::domain::tenant::model::TenantStatus;
@@ -436,7 +439,14 @@ async fn schedule_deletion_not_found() {
     let h = setup_sqlite().await.expect("setup");
     let err = h
         .repo
-        .schedule_deletion(&allow_all(), Uuid::new_v4(), Uuid::nil(), now(), None)
+        .schedule_deletion(
+            &allow_all(),
+            Uuid::new_v4(),
+            Uuid::nil(),
+            now(),
+            None,
+            Box::new(|| {}),
+        )
         .await
         .expect_err("missing");
     assert!(matches!(err, DomainError::NotFound { .. }), "got {err:?}");
@@ -464,7 +474,7 @@ async fn schedule_deletion_idempotent_on_already_deleted() {
 
     let out = h
         .repo
-        .schedule_deletion(&allow_all(), id, Uuid::nil(), now(), None)
+        .schedule_deletion(&allow_all(), id, Uuid::nil(), now(), None, Box::new(|| {}))
         .await
         .expect("idempotent");
     assert_eq!(out.status, TenantStatus::Deleted);
@@ -480,6 +490,30 @@ async fn schedule_deletion_idempotent_on_already_deleted() {
     );
 }
 
+/// The caller that has deleted the tenant writes the audit line. A refused
+/// deletion and a repeated one leave none.
+#[tokio::test]
+async fn only_the_call_that_deletes_a_tenant_is_told() {
+    let h = setup_sqlite().await.expect("setup");
+    let (root, tenant) = (Uuid::new_v4(), Uuid::new_v4());
+    common::seed_root(&h, root).await;
+    common::seed_active_child(&h, tenant, root, "tenant", 1).await;
+    let told = Arc::new(AtomicUsize::new(0));
+    // The root still has a child.
+    for (id, deleted, expected) in [(root, false, 0), (tenant, true, 1), (tenant, true, 1)] {
+        let calls = Arc::clone(&told);
+        let after_commit = Box::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+        });
+        let result = h
+            .repo
+            .schedule_deletion(&allow_all(), id, Uuid::nil(), now(), None, after_commit)
+            .await;
+        assert_eq!(result.is_ok(), deleted, "{result:?}");
+        assert_eq!(told.load(Ordering::SeqCst), expected);
+    }
+}
+
 #[tokio::test]
 async fn schedule_deletion_rejects_provisioning() {
     let h = setup_sqlite().await.expect("setup");
@@ -490,7 +524,7 @@ async fn schedule_deletion_rejects_provisioning() {
 
     let err = h
         .repo
-        .schedule_deletion(&allow_all(), id, Uuid::nil(), now(), None)
+        .schedule_deletion(&allow_all(), id, Uuid::nil(), now(), None, Box::new(|| {}))
         .await
         .expect_err("provisioning cannot be soft-deleted");
     assert!(matches!(err, DomainError::Conflict { .. }), "got {err:?}");
@@ -510,7 +544,14 @@ async fn schedule_deletion_rejects_when_live_children_present() {
 
     let err = h
         .repo
-        .schedule_deletion(&allow_all(), parent, Uuid::nil(), now(), None)
+        .schedule_deletion(
+            &allow_all(),
+            parent,
+            Uuid::nil(),
+            now(),
+            None,
+            Box::new(|| {}),
+        )
         .await
         .expect_err("parent with a live child cannot be soft-deleted");
     assert!(matches!(err, DomainError::TenantHasChildren), "got {err:?}");
@@ -535,6 +576,7 @@ async fn schedule_deletion_stamps_deleted_at_and_retention_window() {
             Uuid::nil(),
             now(),
             Some(std::time::Duration::from_mins(15)),
+            Box::new(|| {}),
         )
         .await
         .expect("soft-delete");

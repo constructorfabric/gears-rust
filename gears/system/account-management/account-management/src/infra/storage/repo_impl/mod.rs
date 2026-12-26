@@ -10,6 +10,7 @@ pub(crate) mod helpers;
 mod hierarchy_read;
 pub(crate) mod integrity;
 mod lifecycle;
+mod linked_users;
 pub mod metadata;
 pub mod pending_deprovision;
 mod reads;
@@ -17,33 +18,40 @@ mod retention;
 mod tenant_writers;
 mod updates;
 pub mod user_group;
+pub mod user_group_deletion;
 pub mod user_group_grant_mode;
 pub mod user_group_membership;
 pub mod user_group_reader;
 
 pub use conversion::ConversionRepoImpl;
 pub use hierarchy_read::TenantHierarchyReadAdapter;
+pub use linked_users::LinkedUserRepoImpl;
 pub use metadata::MetadataRepoImpl;
 pub use pending_deprovision::PendingDeprovisionRepoImpl;
 pub use user_group::UserGroupRepoImpl;
+pub use user_group_deletion::GroupDeletionRepoImpl;
 pub use user_group_grant_mode::GrantModeRepoImpl;
 pub use user_group_membership::UserGroupMembershipRepoImpl;
 pub use user_group_reader::MembershipReadRepoImpl;
 
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
 use time::OffsetDateTime;
-use toolkit_db::DBProvider;
+use toolkit_db::{DBProvider, Db};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use account_management_sdk::UpdateTenantRequest;
 use toolkit_odata::{ODataQuery, Page};
 
+use tenant_writers::TenantWriters;
+
+use crate::domain::after_commit::AfterCommit;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::closure::ClosureRow;
 use crate::domain::tenant::integrity::{IntegrityCategory, Violation};
@@ -55,8 +63,34 @@ use crate::domain::tenant::retention::{
     HardDeleteEligibility, HardDeleteOutcome, TenantProvisioningRow, TenantRetentionRow,
 };
 
-/// Shared alias used by tests.
-pub type AmDbProvider = DBProvider<DomainError>;
+/// The database of AM. It is the [`DBProvider`] of the gear, and it knows how
+/// many writers its pool can take, see [`tenant_writers`].
+///
+/// The limits hold among the users of one provider. So a process has one
+/// provider, and every repository that writes gets the same one.
+pub struct AmDbProvider {
+    provider: DBProvider<DomainError>,
+    writers: TenantWriters,
+}
+
+impl AmDbProvider {
+    #[must_use]
+    pub fn new(db: Db) -> Self {
+        let writers = TenantWriters::of_pool(db.max_connections());
+        Self {
+            provider: DBProvider::new(db),
+            writers,
+        }
+    }
+}
+
+impl Deref for AmDbProvider {
+    type Target = DBProvider<DomainError>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.provider
+    }
+}
 
 /// `SeaORM` repository adapter for [`TenantRepo`].
 pub struct TenantRepoImpl {
@@ -72,7 +106,8 @@ impl TenantRepoImpl {
     /// Borrow the underlying provider. Exposed for the integrity
     /// coordinator (`domain::integrity_check::coordinator`) which
     /// needs to construct a [`crate::infra::lease::LeaseManager`]
-    /// from the same `Db` the repo writes through.
+    /// from the same `Db` the repo writes through, and for
+    /// `Gear::post_init`: a process has one [`AmDbProvider`].
     #[must_use]
     pub(crate) fn provider(&self) -> &Arc<AmDbProvider> {
         &self.db
@@ -276,8 +311,9 @@ impl TenantRepo for TenantRepoImpl {
         deleted_by: Uuid,
         now: OffsetDateTime,
         retention: Option<Duration>,
+        after_commit: AfterCommit,
     ) -> Result<TenantModel, DomainError> {
-        updates::schedule_deletion(self, scope, id, deleted_by, now, retention).await
+        updates::schedule_deletion(self, scope, id, deleted_by, now, retention, after_commit).await
     }
 
     async fn check_hard_delete_eligibility(
@@ -295,8 +331,9 @@ impl TenantRepo for TenantRepoImpl {
         id: Uuid,
         claimed_by: Uuid,
         erasure_seen: bool,
+        after_commit: AfterCommit,
     ) -> Result<HardDeleteOutcome, DomainError> {
-        lifecycle::hard_delete_one(self, scope, id, claimed_by, erasure_seen).await
+        lifecycle::hard_delete_one(self, scope, id, claimed_by, erasure_seen, after_commit).await
     }
 
     async fn mark_provisioning_terminal_failure(

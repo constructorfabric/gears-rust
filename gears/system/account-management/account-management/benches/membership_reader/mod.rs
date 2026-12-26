@@ -37,7 +37,7 @@ use replica::{POOL, Read, Replica};
 use report::{Host, Report, Run};
 use server::{ReadCounts, Server};
 use settings::Settings;
-use stats::{Percentiles, THRESHOLD};
+use stats::{MOST_PAGES, Percentiles, THRESHOLD};
 
 /// The same load before each measurement. It is not in the numbers.
 const WARM_UP: Duration = Duration::from_secs(1);
@@ -165,6 +165,7 @@ impl Bench {
             test_users: self.shape.test_users_per_size * SIZES.len(),
             profiles: profiles.collect(),
             threshold: THRESHOLD,
+            most_pages: MOST_PAGES,
             verdict: report::verdict(&growth, &runs),
             growth,
             runs,
@@ -210,7 +211,8 @@ impl Bench {
                 by_size.insert(groups, percentiles(of_size)?);
             }
         }
-        let errors = calls.iter().filter(|call| !call.result.answered).count();
+        let failures = || calls.iter().filter_map(|call| call.result.error.as_ref());
+        let errors = failures().count();
         demand_equal_counts(&calls, errors, counts)?;
         let last = calls.iter().map(|call| call.ended).max();
         let statements: u32 = calls.iter().map(|call| call.result.sent.count).sum();
@@ -221,6 +223,7 @@ impl Bench {
             repetition,
             calls: calls.len(),
             errors,
+            first_error: failures().next().cloned(),
             answered_per_second: ratio(calls.len() - errors, 1)
                 / last.unwrap_or(WARM_UP).as_secs_f64(),
             latency: percentiles(calls.iter().map(|call| call.latency))?,

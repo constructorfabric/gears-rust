@@ -78,9 +78,10 @@
 //!   either sees the reservation or happens first, and then the answer of AM is
 //!   no. The same holds for the change to `disabled`: from the moment at which AM
 //!   begins to ask about all groups, its answer is a yes for none of them.
-//! * **Only a clear yes counts.** An error, a panic and an answer that does not
-//!   come within `user_groups.grants.guard_timeout_ms` fail the request as
-//!   unavailable (HTTP 503). AM never takes one of them for a permission.
+//! * **Only a clear answer counts.** An error, a panic and an answer that does
+//!   not come within `user_groups.grants.guard_timeout_ms` are none. AM then
+//!   refuses the new member as unavailable (HTTP 503). A group that is being
+//!   deleted stays with its members, and AM asks again once a minute.
 //! * **Read-only and safe to cancel.** AM drops the call when the time is up or
 //!   the caller goes away. It holds no database connection during the call.
 
@@ -179,7 +180,8 @@ pub trait UserGroupGrantGuard: Send + Sync + 'static {
         addition: &MemberAddition,
     ) -> Result<(), UserGroupGrantGuardError>;
 
-    /// Does the group have an assignment or a reservation for one?
+    /// Does the group have an assignment or a reservation for one? AM deletes
+    /// the group only if not.
     ///
     /// `false` needs a complete check. There is no caller, because the answer
     /// must be the same whoever asks.

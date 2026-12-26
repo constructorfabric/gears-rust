@@ -8,15 +8,20 @@ use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMete
 
 use crate::domain::metrics::{
     AM_BOOTSTRAP_LIFECYCLE, AM_HIERARCHY_INTEGRITY_DURATION, AM_HIERARCHY_INTEGRITY_VIOLATIONS,
-    MetricKind, MetricsFacadeBridge,
+    AM_TENANT_WRITE_WAIT, AM_USER_DELETION_OLDEST_UNFINISHED, AM_USER_DELETION_SWEEP,
+    AM_USER_DELETIONS, AM_USER_GROUP_DELETION_OLDEST_UNFINISHED, AM_USER_GROUP_DELETION_SWEEP,
+    AM_USER_GROUP_DELETIONS, AM_USER_GROUP_ORPHAN_CHECKS, MetricKind, MetricsFacadeBridge,
 };
 use crate::domain::ports::metrics::{
     BootstrapClassification, BootstrapMetricsPort, BootstrapOutcome, BootstrapPhase,
     DependencyMetricsPort, DependencyOp, DependencyOutcome, DependencyTarget, HierarchyDepthMode,
     HierarchyDepthOutcome, IntegrityMetricsPort, IntegrityPhase, IntegrityRunOutcome,
-    TenantMetricsPort, TenantRetentionJob, TenantRetentionOutcome,
+    OrphanCheckOutcome, OrphanMetricsPort, TenantMetricsPort, TenantRetentionJob,
+    TenantRetentionOutcome, UserDeletionMetricsPort, UserDeletionSweepOutcome,
+    UserGroupDeletionMetricsPort, UserGroupDeletionSweepOutcome,
 };
 use crate::domain::tenant::integrity::IntegrityCategory;
+use crate::domain::user::pending_deprovision::DeletionPhase;
 use crate::infra::metrics::AmMetricsMeter;
 
 use account_management_sdk::idp::IdpProvisionFailure;
@@ -249,6 +254,80 @@ fn tenant_retention_counter() {
     );
 }
 
+/// The names are the ones of the catalog, and no label says whose deletion it
+/// is.
+#[test]
+fn user_deletion_metrics() {
+    let (provider, exporter) = local_provider();
+    let m = AmMetricsMeter::new(&provider.meter("account-management"), "am");
+
+    m.user_deletions(DeletionPhase::Confirmed, 3);
+    m.user_deletion_oldest_unfinished(std::time::Duration::from_secs(90));
+    m.user_deletion_sweep(UserDeletionSweepOutcome::Expired, 5);
+    m.user_deletion_sweep(UserDeletionSweepOutcome::Undecided, 1);
+    provider.force_flush().unwrap();
+
+    assert_eq!(
+        extract_i64_gauge_last(&exporter, AM_USER_DELETIONS),
+        Some(3)
+    );
+    let oldest = extract_i64_gauge_last(&exporter, AM_USER_DELETION_OLDEST_UNFINISHED);
+    assert_eq!(oldest, Some(90));
+    assert_eq!(
+        extract_u64_counter_sum(&exporter, AM_USER_DELETION_SWEEP),
+        6
+    );
+    let expired =
+        count_data_points_with_label(&exporter, AM_USER_DELETION_SWEEP, "outcome", "expired");
+    assert_eq!(expired, 5);
+}
+
+#[test]
+fn user_group_deletion_metrics() {
+    let (provider, exporter) = local_provider();
+    let m = AmMetricsMeter::new(&provider.meter("account-management"), "am");
+
+    m.user_group_deletions(3);
+    m.user_group_deletion_oldest_unfinished(std::time::Duration::from_secs(90));
+    for outcome in [
+        UserGroupDeletionSweepOutcome::Deleted,
+        UserGroupDeletionSweepOutcome::Blocked,
+        UserGroupDeletionSweepOutcome::Superseded,
+        UserGroupDeletionSweepOutcome::Undecided,
+        UserGroupDeletionSweepOutcome::Broken,
+    ] {
+        m.user_group_deletion_sweep(outcome);
+    }
+    provider.force_flush().unwrap();
+
+    let unfinished = extract_i64_gauge_last(&exporter, AM_USER_GROUP_DELETIONS);
+    assert_eq!(unfinished, Some(3));
+    let oldest = extract_i64_gauge_last(&exporter, AM_USER_GROUP_DELETION_OLDEST_UNFINISHED);
+    assert_eq!(oldest, Some(90));
+    for outcome in ["deleted", "blocked", "superseded", "undecided", "broken"] {
+        let name = AM_USER_GROUP_DELETION_SWEEP;
+        let swept = count_data_points_with_label(&exporter, name, "outcome", outcome);
+        assert_eq!(swept, 1, "{outcome}");
+    }
+}
+
+#[test]
+fn orphan_check_counter() {
+    let (provider, exporter) = local_provider();
+    let m = AmMetricsMeter::new(&provider.meter("account-management"), "am");
+
+    m.user_group_orphan_check(OrphanCheckOutcome::Present, 17);
+    m.user_group_orphan_check(OrphanCheckOutcome::Absent, 2);
+    m.user_group_orphan_check(OrphanCheckOutcome::Failed, 1);
+    provider.force_flush().unwrap();
+
+    for (outcome, number) in [("present", 17), ("absent", 2), ("failed", 1)] {
+        let name = AM_USER_GROUP_ORPHAN_CHECKS;
+        let checked = count_data_points_with_label(&exporter, name, "outcome", outcome);
+        assert_eq!(checked, number, "{outcome}");
+    }
+}
+
 #[test]
 fn hierarchy_depth_exceedance_renders_threshold() {
     let (provider, exporter) = local_provider();
@@ -396,20 +475,19 @@ fn facade_bridge_routes_histogram_emission() {
     let (provider, exporter) = local_provider();
     let m = meter(&provider);
 
-    MetricsFacadeBridge::emit_histogram(
-        &m,
-        AM_HIERARCHY_INTEGRITY_DURATION,
-        88.0,
-        &[("phase", "check")],
-    );
+    for (family, label) in [
+        (AM_HIERARCHY_INTEGRITY_DURATION, ("phase", "check")),
+        (AM_TENANT_WRITE_WAIT, ("limit", "pool")),
+    ] {
+        MetricsFacadeBridge::emit_histogram(&m, family, 88.0, &[label]);
+    }
 
     provider.force_flush().unwrap();
 
-    assert_eq!(
-        extract_f64_histogram_count(
-            &exporter,
-            "test_am_hierarchy_integrity_duration_milliseconds"
-        ),
-        1,
-    );
+    for name in [
+        "test_am_hierarchy_integrity_duration_milliseconds",
+        "test_am_tenant_write_wait_milliseconds",
+    ] {
+        assert_eq!(extract_f64_histogram_count(&exporter, name), 1, "{name}");
+    }
 }

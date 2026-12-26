@@ -3,7 +3,9 @@
 //! Holds the [`RgResourceOwnershipChecker`] adapter, the built-in
 //! resource-ownership probe consumed by
 //! [`crate::domain::tenant::service::TenantService::delete_tenant`], followed
-//! by the registered tenant-lifecycle hooks.
+//! by the registered tenant-lifecycle hooks, and [`RgUserGroupGuard`], which
+//! keeps members out of the user groups of Resource Group while the deployment
+//! uses those of AM.
 //!
 //! The `ClientHub` binding is wired in the AM gear entry-point
 //! ([`crate::gear::AccountManagementGear`]): `resource-group` is declared
@@ -18,6 +20,7 @@
 //! bypass this init path.
 
 pub(crate) mod checker;
+pub(crate) mod membership_guard;
 
 #[cfg(test)]
 pub(crate) mod test_helpers;
@@ -27,3 +30,4 @@ pub(crate) mod test_helpers;
 // `TenantService::new`. It is **not** part of the AM gear's external
 // API surface — outside consumers go through `account-management-sdk`.
 pub(crate) use checker::RgResourceOwnershipChecker;
+pub(crate) use membership_guard::RgUserGroupGuard;

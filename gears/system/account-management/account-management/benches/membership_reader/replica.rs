@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use account_management::domain::user_group::grants::GrantMode;
 use account_management::infra::storage::repo_impl::{AmDbProvider, GrantModeRepoImpl};
 use account_management::infra::user_group::guard::PublishedGrantGuard;
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use futures::future::try_join_all;
 use identity_resolver_sdk::{PlatformUserGroupReadApi, TenantId, UserGroupId, UserId, UserRef};
 use tokio::sync::Barrier;
@@ -40,7 +40,7 @@ pub struct Replica {
 
 /// A read that has ended. Its answer was right, or it was an error.
 pub struct Read {
-    pub answered: bool,
+    pub error: Option<String>,
     pub sent: Statements,
 }
 
@@ -79,7 +79,7 @@ impl Replica {
     pub async fn verify(&self, users: &[TestUser]) -> Result<()> {
         for user in users {
             let (answer, sent) = counted(ask(&*self.reader, user)).await;
-            compare(user, answer.map_err(|err| anyhow!("{err}"))?)?;
+            compare(user, answer.map_err(|err| anyhow!("{err:?}"))?)?;
             ensure!(sent.count == 1, "{} statements for one read", sent.count);
         }
         Ok(())
@@ -102,11 +102,14 @@ impl Replica {
         let calls = calls.await?.into_iter().enumerate();
         let compared = calls.map(|(number, call)| {
             call.try_map(|(answer, sent)| {
-                let answered = answer.is_ok();
-                if let Ok(groups) = answer {
-                    compare(&users[number % users.len()], groups)?;
-                }
-                Ok(Read { answered, sent })
+                let error = match answer {
+                    Ok(groups) => {
+                        compare(&users[number % users.len()], groups)?;
+                        None
+                    }
+                    Err(err) => Some(format!("{err:?}")),
+                };
+                Ok(Read { error, sent })
             })
         });
         compared.collect()
@@ -118,16 +121,31 @@ impl Replica {
         let together = Arc::new(Barrier::new(POOL as usize));
         let open = (0..POOL).map(|_| {
             let together = Arc::clone(&together);
-            self.db.transaction(move |_| {
-                Box::pin(async move {
-                    together.wait().await;
-                    Ok(())
-                })
+            hold_a_connection(&self.db, async move {
+                together.wait().await;
             })
         });
-        try_join_all(open).await?;
+        let opened = try_join_all(open).await;
+        opened.context("open every connection of the pool")?;
         Ok(())
     }
+}
+
+/// Keep a connection of the pool until `work` is done. AM's own error says only
+/// "service unavailable" when there is none, because its clients may not know
+/// more. Here the error of the driver comes out as it is.
+pub async fn hold_a_connection(
+    db: &AmDbProvider,
+    work: impl Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    let db = db.db();
+    let held = db.transaction_ref_mapped(|_| {
+        Box::pin(async {
+            work.await;
+            Ok::<_, anyhow::Error>(())
+        })
+    });
+    held.await
 }
 
 async fn ask(

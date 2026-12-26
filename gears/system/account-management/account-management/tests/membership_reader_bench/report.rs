@@ -20,6 +20,7 @@ fn run(links: u64, repetition: usize, p95: f64) -> Run {
         repetition,
         calls: 100,
         errors: 0,
+        first_error: None,
         answered_per_second: 100.0,
         latency: latency(p95),
         by_size: BTreeMap::new(),
@@ -93,4 +94,41 @@ fn a_growth_in_the_server_is_shown_and_has_no_threshold() {
     let growth = growth(&[100, 1_000], &runs);
     assert!((growth[0].server_ms.unwrap().median - 2.0).abs() < 1e-9);
     assert_eq!(result(&growth, &runs), (Some(Verdict::Within), true));
+}
+
+fn with_pages(mut runs: Vec<Run>, hits: f64, reads: f64) -> Vec<Run> {
+    for run in runs.iter_mut().filter(|run| run.links == 1_000) {
+        (run.hits_per_call, run.reads_per_call) = (hits, reads);
+    }
+    runs
+}
+
+/// The baseline needs 5 pages. The p95 has a verdict of its own from six
+/// repetitions on, and one repetition alone is enough for the pages.
+#[test]
+fn more_than_twice_the_pages_are_a_growth_whatever_the_p95_says() {
+    let one = || vec![run(100, 1, 1.0), run(1_000, 1, 1.0)];
+    for (runs, hits, reads, expected) in [
+        (runs([1.0; 6]), 6.0, 0.0, Verdict::Within),
+        (runs([1.0; 6]), 10.0, 0.0, Verdict::Within),
+        (runs([1.0; 6]), 10.5, 0.0, Verdict::Above),
+        // It does not matter where the pages come from.
+        (runs([1.0; 6]), 5.0, 5.5, Verdict::Above),
+        (one(), 6.0, 0.0, Verdict::Undecided),
+        (one(), 744.0, 0.0, Verdict::Above),
+    ] {
+        let runs = with_pages(runs, hits, reads);
+        let result = result(&growth(&[100, 1_000], &runs), &runs);
+        let succeeds = expected == Verdict::Within;
+        assert_eq!(result, (Some(expected), succeeds), "{hits} and {reads}");
+    }
+}
+
+/// The pages speak only against a profile.
+#[test]
+fn few_pages_do_not_make_a_slow_read_good() {
+    let runs = with_pages(runs([1.5; 6]), 1.0, 0.0);
+    let growth = growth(&[100, 1_000], &runs);
+    assert_eq!(growth[0].pages, Some(0.2));
+    assert_eq!(result(&growth, &runs), (Some(Verdict::Above), false));
 }

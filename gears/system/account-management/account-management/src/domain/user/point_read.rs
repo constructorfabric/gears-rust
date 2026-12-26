@@ -17,14 +17,14 @@ use account_management_sdk::{
 };
 use toolkit_macros::domain_model;
 use toolkit_security::{AccessScope, SecurityContext};
-use types_registry_sdk::TypesRegistryApi;
+use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryApi};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::idp::UserOperationFailureExt;
 use crate::domain::tenant::TenantContext;
 use crate::domain::tenant::repo::TenantRepo;
-use crate::domain::tenant::resolve::resolve_active_tenant;
+use crate::domain::tenant::resolve::{resolve_active_tenant, resolve_tenant_for_cleanup};
 
 /// Reads one user through [`IdpPluginClient::get_user`]. See the module docs.
 #[domain_model]
@@ -63,6 +63,20 @@ impl UserPointRead {
         tenant_id: Uuid,
     ) -> Result<TenantContext, DomainError> {
         resolve_active_tenant(&*self.tenants, &*self.types_registry, ctx, scope, tenant_id).await
+    }
+
+    /// As [`Self::resolve_tenant`], for a task of AM itself that finishes what
+    /// was started while the tenant was active.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`resolve_tenant_for_cleanup`].
+    pub(crate) async fn resolve_tenant_for_cleanup(
+        &self,
+        types_registry: &dyn PlatformTypesRegistryApi,
+        tenant_id: Uuid,
+    ) -> Result<TenantContext, DomainError> {
+        resolve_tenant_for_cleanup(&*self.tenants, types_registry, tenant_id).await
     }
 
     /// The user, or `None` when the tenant has no such user. Only the explicit

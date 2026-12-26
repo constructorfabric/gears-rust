@@ -65,7 +65,8 @@ use crate::idp_user::{IdpNewUser, IdpUser, IdpUserPatch, ListUsersQuery};
 use crate::metadata::{MetadataEntry, UpsertMetadataRequest};
 use crate::tenant::{CreateTenantRequest, Tenant, UpdateTenantRequest};
 use crate::user_group::{
-    self, CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupWriteOptions,
+    self, CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupDeletion,
+    UserGroupWriteOptions,
 };
 use crate::user_group_membership::{MembershipSelector, UserGroupMember, UserGroupMembership};
 
@@ -246,6 +247,11 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `PermissionDenied` / `NotFound` -- see [`Self::get_tenant`].
     /// * `FailedPrecondition` (HTTP 400) -- tenant has children OR
     ///   active resource references OR is the platform root.
+    /// * `ServiceUnavailable` (HTTP 503) -- a dependency or the database gives
+    ///   no answer, or too many changes are waiting. If the error has a time to
+    ///   wait, nothing was changed. If it has none, the tenant can be deleted
+    ///   already: AM reads the database once more after the change, and that
+    ///   read can fail. The request can be repeated in both cases.
     async fn delete_tenant(
         &self,
         ctx: &SecurityContext,
@@ -345,10 +351,16 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ) -> Result<Page<IdpUser>, CanonicalError>;
 
     /// Deprovision a user from `tenant_id` via the configured `IdP`
-    /// plugin. AM's deprovision saga additionally cleans up
-    /// dangling user-group memberships before delegating to the `IdP`
-    /// plugin teardown. Vendor-side "user already gone" responses are
-    /// mapped to success by the plugin layer (idempotent contract).
+    /// plugin. When the `IdP` has deleted the user, AM removes its links to
+    /// user groups and lets the principal-lifecycle hooks of other gears clean
+    /// up. Vendor-side "user already gone" responses are mapped to success by
+    /// the plugin layer (idempotent contract).
+    ///
+    /// After an error a repeated call goes on from where the deletion stopped.
+    /// When it is not known whether the `IdP` has deleted the user, the user
+    /// keeps its links and cannot be added to a group. If nobody repeats the
+    /// call, AM asks the `IdP` after about five minutes whether the user still
+    /// exists. It never deletes a user on its own.
     ///
     /// The actor recorded on audit lines is `ctx.subject_id()`.
     ///
@@ -358,12 +370,17 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   [`Self::create_user`].
     /// * `InvalidArgument` -- tenant inactive.
     /// * `Aborted` (HTTP 409, `SERIALIZATION_CONFLICT`) -- other changes in
-    ///   the tenant kept the database busy, so the start of the deletion could
-    ///   not be recorded. The `IdP` was not asked to delete the user, and the
-    ///   request can be repeated.
-    /// * `ServiceUnavailable` (HTTP 503) -- as on [`Self::create_user`], or too
-    ///   many changes in the tenant are waiting. In the second case the `IdP`
-    ///   was not asked to delete the user either. The request can be repeated.
+    ///   the tenant kept the database busy, so a step of the deletion could
+    ///   not be recorded. The request can be repeated.
+    /// * `ServiceUnavailable` (HTTP 503) -- as on [`Self::create_user`], the
+    ///   outcome at the `IdP` is not known after any failure of the deletion
+    ///   that does not vouch for the user (the detail says so), too many
+    ///   changes are waiting, or the cleanup after the deletion is not
+    ///   finished. The request can be repeated.
+    /// * `Internal` (HTTP 500) -- one of two, and the error does not tell
+    ///   which. The `IdP` has a record of the user that it cannot vouch for, and
+    ///   was not asked to delete it. Or the user is deleted, and a hook of
+    ///   another gear has failed for good. AM tries the hook again later.
     /// * `Unimplemented` -- as on [`Self::create_user`].
     async fn delete_user(
         &self,
@@ -588,6 +605,73 @@ pub trait AccountManagementClient: Send + Sync + 'static {
         Err(user_group::not_implemented())
     }
 
+    /// Delete a user group with its memberships, if nothing depends on it.
+    /// `expected_version` is [`UserGroup::version`] as the caller last read it.
+    ///
+    /// While a role is assigned to the group, or is about to be, the group is
+    /// not deleted and the call ends with an error. There is no way to force
+    /// it. Until AM knows, the members keep their access.
+    ///
+    /// The result is [`Deleted`](crate::UserGroupDeletionOutcome::Deleted), or
+    /// [`Pending`](crate::UserGroupDeletionOutcome::Pending) when the grant authority
+    /// gave no answer in time. AM then goes on by itself, also after a restart.
+    /// Read the outcome with [`Self::get_user_group_deletion`]. A call for a
+    /// group that is being deleted already, with its current version, returns
+    /// the deletion that is running.
+    ///
+    /// With an [`idempotency_key`](UserGroupWriteOptions::idempotency_key), a
+    /// repeated request returns the first answer, also when the group is gone.
+    /// If that answer was `Pending`, it stays so whatever has happened since.
+    ///
+    /// It works in a deployment that does not use the user groups of AM any
+    /// more.
+    ///
+    /// # Errors
+    ///
+    /// * `PermissionDenied` / `NotFound` / `ServiceUnavailable` -- as on
+    ///   [`Self::get_user_group`]. `ServiceUnavailable` also when too many
+    ///   changes are waiting. Then no deletion has started.
+    /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, or the
+    ///   idempotency key is not valid.
+    /// * `FailedPrecondition` (HTTP 412) -- the group has another version.
+    /// * `Aborted` (HTTP 409) -- a role is assigned to the group or is about to
+    ///   be (`USER_GROUP_HAS_ASSIGNMENTS`). The group is active again and has a
+    ///   new version. Or, before anything has changed, the idempotency key
+    ///   belongs to another request (`IDEMPOTENCY_KEY_REUSED`), or database
+    ///   contention outlasted the retries (`SERIALIZATION_CONFLICT`).
+    async fn delete_user_group(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        expected_version: i64,
+        options: UserGroupWriteOptions,
+    ) -> Result<UserGroupDeletion, CanonicalError> {
+        let _ = (ctx, tenant_id, group_id, expected_version, options);
+        Err(user_group::not_implemented())
+    }
+
+    /// Read how the deletion of a user group stands, also after the group is
+    /// gone. It needs the permission to delete the group.
+    ///
+    /// # Errors
+    ///
+    /// * `PermissionDenied` / `InvalidArgument` / `ServiceUnavailable` -- as on
+    ///   [`Self::get_user_group`].
+    /// * `NotFound` (HTTP 404) -- the tenant as on [`Self::get_user_group`], or
+    ///   the deletion: it does not exist, belongs to another tenant or to a
+    ///   group outside the caller's scope, or was over more than 24 hours ago.
+    ///   All of them give the same error.
+    async fn get_user_group_deletion(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        operation_id: Uuid,
+    ) -> Result<UserGroupDeletion, CanonicalError> {
+        let _ = (ctx, tenant_id, operation_id);
+        Err(user_group::not_implemented())
+    }
+
     // -----------------------------------------------------------------
     // Members of user groups — PEP-gated inside the impl by
     // `UserGroupMembershipService`
@@ -625,13 +709,15 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   gets its first answer.
     /// * `Aborted` (HTTP 409) -- the group is being deleted
     ///   (`GROUP_DELETING`), the user is being deleted
-    ///   (`USER_DELETION_PENDING`), a member was removed from the group while
-    ///   the user was checked or the checks took longer than 60 seconds
-    ///   (`GROUP_CHANGED`), or database contention outlasted the retries
+    ///   (`USER_DELETION_PENDING`), the same user was removed from the group or
+    ///   a deletion of the group began and was blocked while the user was
+    ///   checked, or the checks took longer than 60 seconds (`GROUP_CHANGED`),
+    ///   or database contention outlasted the retries
     ///   (`SERIALIZATION_CONFLICT`). After the last two nothing was changed,
     ///   and the same request can be sent again with the same key. AM does not
     ///   do that by itself: the user can have been removed in the meantime,
     ///   and only the caller knows whether the addition is still wanted.
+    ///   Removals of other users do not disturb an addition.
     /// * `ResourceExhausted` (HTTP 429) -- the user is in as many groups of the
     ///   tenant as the deployment allows (subject
     ///   [`USER_GROUP_MEMBERSHIPS`](crate::quota::USER_GROUP_MEMBERSHIPS)).
@@ -641,8 +727,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   single user.
     /// * `ServiceUnavailable` (HTTP 503) -- the policy service, the database,
     ///   the identity provider or the grant authority gives no answer, too many
-    ///   changes in the tenant are waiting, or the grant mode of the deployment
-    ///   is being changed.
+    ///   changes are waiting, or the grant mode of the deployment is being
+    ///   changed.
     async fn add_user_group_member(
         &self,
         ctx: &SecurityContext,
@@ -656,7 +742,9 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     }
 
     /// Make sure that the user is not a member of the group. It succeeds also
-    /// when the user is not a member or does not exist.
+    /// when the user is not a member or does not exist. An addition of the same
+    /// user to this group that AM is checking at the moment ends with
+    /// `GROUP_CHANGED`, and additions of other users go on.
     ///
     /// Neither the identity provider nor the grant authority is asked. It works
     /// while the group is being deleted, and in a deployment that does not use
@@ -672,7 +760,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `Aborted` (HTTP 409) -- database contention outlasted the retries
     ///   (`SERIALIZATION_CONFLICT`). The request can be sent again.
     /// * `ServiceUnavailable` (HTTP 503) -- the policy service or the database
-    ///   is not available, or too many changes in the tenant are waiting.
+    ///   is not available, or too many changes are waiting.
     async fn remove_user_group_member(
         &self,
         ctx: &SecurityContext,

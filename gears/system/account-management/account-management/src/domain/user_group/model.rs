@@ -52,8 +52,8 @@ pub struct UserGroupModel {
     pub state: UserGroupState,
     /// Starts at 1. Every change of name or state adds one.
     pub version: i64,
-    /// Starts at 0. Invalidates a membership addition that was checked
-    /// against an older state of the group.
+    /// Starts at 0. The beginning of a deletion adds one, and that invalidates
+    /// every membership addition that is being checked, also if the group stays.
     pub membership_revision: i64,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,

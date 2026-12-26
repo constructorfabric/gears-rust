@@ -8,9 +8,9 @@
 //!
 //! ## Design choices
 //!
-//! * **Trait segregation.** Six narrow traits instead of one fat trait
+//! * **Trait segregation.** Narrow traits instead of one fat trait
 //!   — each service depends on the minimum surface it needs. The
-//!   adapter struct still implements all six; only the `dyn Trait`
+//!   adapter struct still implements all of them; only the `dyn Trait`
 //!   views are split.
 //! * **Typed label values.** Each `&str` label that was previously
 //!   passed as a literal becomes a typed enum or a sealed newtype with
@@ -36,10 +36,12 @@
 
 use account_management_sdk::idp::{IdpDeprovisionFailure, IdpProvisionFailure};
 use account_management_sdk::idp_user::IdpUserOperationFailure;
+use std::time::Duration;
 use toolkit_macros::domain_model;
 
 use crate::domain::tenant::integrity::IntegrityCategory;
 use crate::domain::tenant::retention::HardDeleteOutcome;
+use crate::domain::user::pending_deprovision::DeletionPhase;
 
 // ════════════════════════════════════════════════════════════════════
 //  Label-value taxonomy
@@ -508,6 +510,103 @@ impl From<&HardDeleteOutcome> for TenantRetentionOutcome {
     }
 }
 
+// ── am.user_deletion_sweep ──────────────────────────────────────────
+
+/// `outcome` label on `am.user_deletion_sweep`.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UserDeletionSweepOutcome {
+    /// The user is gone, and everything that follows is done now.
+    Finished,
+    /// The user still exists, so the deletion was forgotten.
+    Withdrawn,
+    /// Somebody else has gone on with the deletion in the meantime.
+    Superseded,
+    /// The provider, the cleanup, a hook or the database gave no answer or was
+    /// not ready. A later pass tries again.
+    Undecided,
+    /// An internal error, for example a hook that refuses for good. A later pass
+    /// tries again and can meet it again.
+    ///
+    /// A statement that the database has ended is one too, for example by
+    /// `statement_timeout` or by a restart. The writes of a user deletion do not
+    /// tell it from other errors, as those of a group deletion do.
+    Broken,
+    /// The record of a finished deletion was removed.
+    Expired,
+}
+
+impl UserDeletionSweepOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Finished => "finished",
+            Self::Withdrawn => "withdrawn",
+            Self::Superseded => "superseded",
+            Self::Undecided => "undecided",
+            Self::Broken => "broken",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+// ── am.user_group_deletion_sweep ────────────────────────────────────
+
+/// `outcome` label on `am.user_group_deletion_sweep`.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UserGroupDeletionSweepOutcome {
+    /// The group is gone now.
+    Deleted,
+    /// The group has a role and is active again.
+    Blocked,
+    /// Somebody else has ended the deletion in the meantime.
+    Superseded,
+    /// Nobody could say whether the group can go. A later pass tries again.
+    Undecided,
+    /// The stored data contradict each other. A later pass tries again and meets
+    /// it again.
+    Broken,
+}
+
+impl UserGroupDeletionSweepOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deleted => "deleted",
+            Self::Blocked => "blocked",
+            Self::Superseded => "superseded",
+            Self::Undecided => "undecided",
+            Self::Broken => "broken",
+        }
+    }
+}
+
+// ── am.user_group_orphan_checks ─────────────────────────────────────
+
+/// `outcome` label on `am.user_group_orphan_checks`.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OrphanCheckOutcome {
+    /// The provider has the user.
+    Present,
+    /// The provider does not have the user, and AM has no deletion of it.
+    Absent,
+    /// The check ended early, because a question had no answer.
+    Failed,
+}
+
+impl OrphanCheckOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Absent => "absent",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 // ── am.serializable_retry ───────────────────────────────────────────
 
 /// `outcome` label on `am.serializable_retry`. The repo helper emits
@@ -562,8 +661,9 @@ pub trait ConversionMetricsPort: Send + Sync + 'static {
 }
 
 /// `am.dependency_health` — outbound dependency-call health
-/// (`IdP` / Resource Group / GTS / `AuthZ` / Types Registry / metadata upsert /
-/// grant guard), and the answers of the user group reader to authorization.
+/// (`IdP` / Resource Group / Types Registry / lifecycle hooks / grant guard), the
+/// races of the metadata upsert, and the answers of the user group reader to
+/// authorization.
 ///
 /// See [`crate::domain::metrics::AM_DEPENDENCY_HEALTH`]. `outcome` is
 /// optional because one call site (`infra/types_registry/checker.rs`)
@@ -633,6 +733,42 @@ pub trait TenantMetricsPort: Send + Sync + 'static {
     /// Declared today with no live emitters; the trait reserves the
     /// surface for the AuthZ-side cross-tenant denial signal.
     fn cross_tenant_denial(&self);
+}
+
+/// `am.user_deletions`, `am.user_deletion_oldest_unfinished` and
+/// `am.user_deletion_sweep`: the deletions of users that are recorded, and what
+/// the sweep did with them.
+pub trait UserDeletionMetricsPort: Send + Sync + 'static {
+    /// How many deletions are in this phase.
+    fn user_deletions(&self, phase: DeletionPhase, count: u64);
+
+    /// How long ago the oldest deletion that is not completed began. Zero when
+    /// there is none.
+    fn user_deletion_oldest_unfinished(&self, age: Duration);
+
+    /// This many deletions ended like this.
+    fn user_deletion_sweep(&self, outcome: UserDeletionSweepOutcome, deletions: u64);
+}
+
+/// `am.user_group_deletions`, `am.user_group_deletion_oldest_unfinished` and
+/// `am.user_group_deletion_sweep`: the deletions of user groups that are not
+/// over, and what the sweep did with them.
+pub trait UserGroupDeletionMetricsPort: Send + Sync + 'static {
+    /// How many deletions are not over.
+    fn user_group_deletions(&self, unfinished: u64);
+
+    /// How long ago the oldest of them began. Zero when there is none.
+    fn user_group_deletion_oldest_unfinished(&self, age: Duration);
+
+    /// The sweep has tried to end a deletion.
+    fn user_group_deletion_sweep(&self, outcome: UserGroupDeletionSweepOutcome);
+}
+
+/// `am.user_group_orphan_checks`: whether the members of user groups still
+/// exist.
+pub trait OrphanMetricsPort: Send + Sync + 'static {
+    /// This many users were checked with this outcome, or one check failed.
+    fn user_group_orphan_check(&self, outcome: OrphanCheckOutcome, number: u64);
 }
 
 /// Repo-helper telemetry. Hosts `am.serializable_retry`; reserved for
@@ -713,6 +849,22 @@ impl TenantMetricsPort for NoopMetrics {
     ) {
     }
     fn cross_tenant_denial(&self) {}
+}
+
+impl UserDeletionMetricsPort for NoopMetrics {
+    fn user_deletions(&self, _phase: DeletionPhase, _count: u64) {}
+    fn user_deletion_oldest_unfinished(&self, _age: Duration) {}
+    fn user_deletion_sweep(&self, _outcome: UserDeletionSweepOutcome, _deletions: u64) {}
+}
+
+impl UserGroupDeletionMetricsPort for NoopMetrics {
+    fn user_group_deletions(&self, _unfinished: u64) {}
+    fn user_group_deletion_oldest_unfinished(&self, _age: Duration) {}
+    fn user_group_deletion_sweep(&self, _outcome: UserGroupDeletionSweepOutcome) {}
+}
+
+impl OrphanMetricsPort for NoopMetrics {
+    fn user_group_orphan_check(&self, _outcome: OrphanCheckOutcome, _number: u64) {}
 }
 
 impl StorageMetricsPort for NoopMetrics {

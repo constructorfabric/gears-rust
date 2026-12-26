@@ -23,6 +23,7 @@ use account_management_sdk::{
     IdpDeprovisionFailure, IdpDeprovisionTenantRequest, IdpTenantContext, PrincipalLifecycleEvent,
 };
 
+use crate::domain::after_commit::AfterCommit;
 use crate::domain::metrics::{AM_DEPENDENCY_HEALTH, AM_TENANT_RETENTION, MetricKind, emit_metric};
 use crate::domain::principal_lifecycle::into_hook_error;
 use crate::domain::system_actor::{for_erasure_redelivery, for_retention_sweep};
@@ -144,34 +145,14 @@ impl<R: TenantRepo> TenantService<R> {
                     let hooks = hooks_snapshot.as_slice();
                     async move {
                         let id = row.id;
-                        let depth = row.depth;
                         let claimed_by = row.claimed_by;
                         let outcome = self.process_single_hard_delete(row, hooks).await;
-                        (id, depth, claimed_by, outcome)
+                        (id, claimed_by, outcome)
                     }
                 })
                 .buffer_unordered(concurrency);
 
-            while let Some((id, depth, claimed_by, outcome)) = stream.next().await {
-                if outcome.is_cleaned() {
-                    // TODO(events): emit AM event when platform event-bus lands.
-                    // `is_cleaned()` covers both `Cleaned` and
-                    // `IdpUnsupported`: per the variant docstring,
-                    // `IdpUnsupported` is reported only after a
-                    // successful DB teardown, so the cleanup-completed
-                    // event applies. The metric label
-                    // (`outcome.as_metric_label()` below) still
-                    // distinguishes "cleaned via IdP success" from
-                    // "cleaned via IdP no-op".
-                    tracing::info!(
-                        target: "am.events",
-                        kind = "hardDeleteCleanupCompleted",
-                        actor = "system",
-                        tenant_id = %id,
-                        depth = depth,
-                        "am tenant state changed"
-                    );
-                }
+            while let Some((id, claimed_by, outcome)) = stream.next().await {
                 emit_metric(
                     AM_TENANT_RETENTION,
                     MetricKind::Counter,
@@ -620,14 +601,14 @@ impl<R: TenantRepo> TenantService<R> {
                 row.id,
                 row.claimed_by,
                 erasure_seen,
+                hard_deletion_event(row.id, row.depth),
             )
             .await
         {
             // Translate `Cleaned` → `IdpUnsupported` when the IdP
-            // step was a no-op. `is_cleaned()` covers both, so
-            // downstream consumers (claim-clear skip,
-            // `hardDeleteCleanupCompleted` event) treat them the
-            // same; only the metric label differs.
+            // step was a no-op. `is_cleaned()` covers both, so the
+            // claim-clear skip treats them the same; only the metric
+            // label differs.
             Ok(HardDeleteOutcome::Cleaned) if idp_skipped => HardDeleteOutcome::IdpUnsupported,
             Ok(outcome) => outcome,
             Err(err) => {
@@ -647,6 +628,24 @@ impl<R: TenantRepo> TenantService<R> {
             }
         }
     }
+}
+
+/// The event of a tenant that is gone for good. It comes with the commit of the
+/// teardown, also when the tick that has started it is gone, and it is the same
+/// for a tenant whose `IdP` step was a no-op: the metric label tells the two
+/// apart.
+fn hard_deletion_event(tenant_id: Uuid, depth: u32) -> AfterCommit {
+    // It stands for an event until the platform has an event bus.
+    Box::new(move || {
+        tracing::info!(
+            target: "am.events",
+            kind = "hardDeleteCleanupCompleted",
+            actor = "system",
+            tenant_id = %tenant_id,
+            depth,
+            "am tenant state changed"
+        );
+    })
 }
 
 /// Outcome of a hard delete held back because a hook failed the repeated

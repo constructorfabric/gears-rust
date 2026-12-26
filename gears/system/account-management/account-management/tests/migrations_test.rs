@@ -385,8 +385,8 @@ async fn m0010_up_down_up_roundtrip() {
 // m0011: operations of user groups
 // ────────────────────────────────────────────────────────────────────
 
-/// Insert a row of `user_group_operations`. `key`, `hash` and `expires_at` are
-/// SQL expressions.
+/// Insert a row of `user_group_operations` about a group that does not exist.
+/// `key`, `hash` and `expires_at` are SQL expressions.
 async fn insert_operation(
     db: &DatabaseConnection,
     key: &str,
@@ -399,9 +399,9 @@ async fn insert_operation(
         db,
         format!(
             "INSERT INTO user_group_operations \
-             (operation_id, tenant_id, target_path, actor_id, actor_tenant_id, method, \
-              replay_key, payload_hash, state, expires_at) \
-             VALUES ('{id}', '{TENANT_ID}', '/path', '{REQUESTER}', '{TENANT_ID}', 'POST', \
+             (operation_id, tenant_id, group_id, target_path, actor_id, actor_tenant_id, \
+              method, replay_key, payload_hash, state, expires_at) \
+             VALUES ('{id}', '{TENANT_ID}', '{id}', '/path', '{REQUESTER}', '{TENANT_ID}', 'POST', \
                      {key}, {hash}, {state}, {expires_at})"
         ),
     ))
@@ -431,7 +431,14 @@ async fn m0011_checks_key_hash_and_expiry() {
         ("a hash without a key", "NULL", HASH, 1, EXPIRY),
         ("a short hash", "'k'", "zeroblob(31)", 1, EXPIRY),
         ("an unknown state", "'k'", HASH, 2, EXPIRY),
-        ("an unfinished row with an expiry", "'k'", HASH, 0, EXPIRY),
+        (
+            "an unfinished row with an expiry",
+            "NULL",
+            "NULL",
+            0,
+            EXPIRY,
+        ),
+        ("an unfinished row with a key", "'k'", HASH, 0, "NULL"),
     ] {
         let refused = insert_operation(&db, key, hash, state, expires_at).await;
         assert!(refused.is_err(), "{what} MUST be refused");
@@ -440,19 +447,55 @@ async fn m0011_checks_key_hash_and_expiry() {
     insert_operation(&db, "'k'", HASH, 1, EXPIRY)
         .await
         .expect("a stored answer");
-    insert_operation(&db, "'k2'", HASH, 0, "NULL")
+    insert_operation(&db, "NULL", "NULL", 0, "NULL")
         .await
-        .expect("an unfinished operation with a key");
-    // An operation names a group or none, and the group need not exist.
-    db.execute_raw(stmt(
-        &db,
-        format!(
-            "UPDATE user_group_operations SET group_id = '{}' WHERE replay_key = 'k'",
-            Uuid::new_v4()
+        .expect("an unfinished deletion");
+    let change = async |changed: &str| {
+        let sql = format!("UPDATE user_group_operations SET {changed}");
+        db.execute_raw(stmt(&db, sql)).await
+    };
+    for (what, changed) in [
+        ("no group", "group_id = NULL WHERE state = 0"),
+        ("an outcome", "outcome = 1 WHERE state = 0"),
+        ("an unknown outcome", "outcome = 2 WHERE state = 1"),
+        (
+            "an end without an expiry",
+            "state = 1, outcome = 0 WHERE state = 0",
         ),
-    ))
-    .await
-    .expect("a group that is gone");
+    ] {
+        assert!(change(changed).await.is_err(), "{what} MUST be refused");
+    }
+    let end = format!("state = 1, expires_at = {EXPIRY}");
+    let without_outcome = format!("{end} WHERE state = 0");
+    let refused = change(&without_outcome).await;
+    assert!(
+        refused.is_err(),
+        "an end without an outcome MUST be refused"
+    );
+    let ended = format!("{end}, outcome = 0 WHERE state = 0");
+    change(&ended).await.expect("the end of a deletion");
+}
+
+/// The index is partial, so it says nothing about deletions that are over.
+#[tokio::test]
+async fn m0011_allows_one_unfinished_deletion_of_a_group() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    for _ in 0..2 {
+        insert_operation(&db, "NULL", "NULL", 0, "NULL")
+            .await
+            .expect("two groups");
+    }
+    let same_group = format!("UPDATE user_group_operations SET group_id = '{TENANT_ID}'");
+
+    let refused = db.execute_raw(stmt(&db, same_group.clone())).await;
+
+    assert!(refused.is_err(), "a second one MUST be refused");
+    let over =
+        format!("UPDATE user_group_operations SET state = 1, outcome = 0, expires_at = {EXPIRY}");
+    db.execute_raw(stmt(&db, over)).await.expect("over");
+    let accepted = db.execute_raw(stmt(&db, same_group)).await;
+    accepted.expect("any number of deletions that are over");
 }
 
 #[tokio::test]
@@ -581,6 +624,86 @@ async fn m0012_finds_the_groups_of_a_user_through_an_index() {
     );
 }
 
+async fn insert_removal(
+    db: &DatabaseConnection,
+    tenant: &str,
+    group: &str,
+    user: &str,
+) -> Result<(), sea_orm::DbErr> {
+    db.execute_raw(stmt(
+        db,
+        format!(
+            "INSERT INTO user_group_removals \
+             (tenant_id, group_id, user_id, revision, removed_at) \
+             VALUES ('{tenant}', '{group}', '{user}', 1, CURRENT_TIMESTAMP)"
+        ),
+    ))
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn m0012_remembers_one_removal_for_each_pair_until_the_group_goes() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    seed_tenant_and_pending_conversion(&db).await;
+    insert_group(&db, GROUP_ID, "group", 0, 1, 0)
+        .await
+        .expect("group");
+    insert_removal(&db, TENANT_ID, GROUP_ID, REQUESTER)
+        .await
+        .expect("the first removal");
+
+    for (what, tenant, group, user) in [
+        ("a second row", TENANT_ID, GROUP_ID, REQUESTER),
+        ("an unknown group", TENANT_ID, OTHER_GROUP_ID, REQUESTER),
+        ("a group of another tenant", REQUESTER, GROUP_ID, REQUESTER),
+    ] {
+        let refused = insert_removal(&db, tenant, group, user).await;
+        assert!(refused.is_err(), "{what} MUST be refused");
+    }
+
+    db.execute_raw(stmt(
+        &db,
+        format!("DELETE FROM user_groups WHERE id = '{GROUP_ID}'"),
+    ))
+    .await
+    .expect("a removal does not hold the group");
+    let left = db
+        .query_all_raw(stmt(&db, "SELECT 1 FROM user_group_removals"))
+        .await
+        .expect("select");
+    assert!(left.is_empty(), "the row goes with its group");
+}
+
+#[tokio::test]
+async fn m0012_finds_the_old_removals_through_an_index() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+
+    let plan = db
+        .query_all_raw(stmt(
+            &db,
+            "EXPLAIN QUERY PLAN SELECT user_id FROM user_group_removals \
+             WHERE julianday(removed_at) <= julianday('now') - 300.0 / 86400.0 \
+             ORDER BY julianday(removed_at) LIMIT 256",
+        ))
+        .await
+        .expect("plan");
+
+    let steps: Vec<_> = plan
+        .iter()
+        .map(|step| step.try_get::<String>("", "detail").expect("detail"))
+        .collect();
+    let [step] = &*steps else {
+        panic!("a sort or another step: {steps:?}");
+    };
+    assert!(
+        step.contains("USING INDEX idx_user_group_removals_removed_at (<expr><?)"),
+        "{step}"
+    );
+}
+
 #[tokio::test]
 async fn m0012_holds_one_known_grant_mode() {
     let db = fresh_sqlite().await;
@@ -613,7 +736,11 @@ async fn m0012_up_down_up_roundtrip() {
     Migrator::down(&db, Some(steps_to_before_m0012))
         .await
         .expect("down to pre-m0012");
-    for table in ["user_group_memberships", "user_group_grant_mode"] {
+    for table in [
+        "user_group_memberships",
+        "user_group_removals",
+        "user_group_grant_mode",
+    ] {
         let probe = db
             .execute_raw(stmt(&db, format!("SELECT 1 FROM {table} LIMIT 0")))
             .await;
@@ -627,4 +754,113 @@ async fn m0012_up_down_up_roundtrip() {
     insert_grant_mode(&db, 1, 0)
         .await
         .expect("the table works after the round trip");
+}
+
+// ────────────────────────────────────────────────────────────────────
+// m0013: the phase of a user deletion
+// ────────────────────────────────────────────────────────────────────
+
+/// How a release before m0013 records a deletion.
+async fn insert_deletion_like_the_previous_release(db: &DatabaseConnection, user: &str) {
+    let insert = format!(
+        "INSERT INTO pending_user_deprovisions (tenant_id, user_id) \
+         VALUES ('{TENANT_ID}', '{user}') ON CONFLICT DO NOTHING"
+    );
+    db.execute_raw(stmt(db, insert)).await.expect("insert");
+}
+
+/// `user_id`, `state` and whether the two other times are there, by user.
+async fn deletions(db: &DatabaseConnection) -> Vec<(String, i16, bool, bool)> {
+    let rows = "SELECT user_id, state, attempt_id IS NULL AND confirmed_at IS NULL AS untouched, \
+                julianday('now') - julianday(updated_at) < 1.0 AS recent \
+                FROM pending_user_deprovisions ORDER BY user_id";
+    let rows = db.query_all_raw(stmt(db, rows)).await.expect("select");
+    let column = |row: &sea_orm::QueryResult, name: &str| row.try_get("", name).expect("a flag");
+    rows.iter()
+        .map(|row| {
+            (
+                row.try_get("", "user_id").expect("user_id"),
+                row.try_get("", "state").expect("state"),
+                column(row, "untouched"),
+                column(row, "recent"),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn m0013_takes_the_records_of_the_previous_release_as_pending() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, Some(12)).await.expect("m0001..m0012");
+    let very_old = format!(
+        "INSERT INTO pending_user_deprovisions (tenant_id, user_id, created_at) \
+         VALUES ('{TENANT_ID}', 'before', '2025-01-01 00:00:00')"
+    );
+    db.execute_raw(stmt(&db, very_old)).await.expect("insert");
+
+    Migrator::up(&db, None).await.expect("m0013");
+    // A replica of that release still runs.
+    insert_deletion_like_the_previous_release(&db, "beside").await;
+    insert_deletion_like_the_previous_release(&db, "before").await;
+
+    let expected = ["before", "beside"].map(|user| (user.to_owned(), 0, true, true));
+    assert_eq!(deletions(&db).await, expected);
+    let kept = "SELECT 1 FROM pending_user_deprovisions WHERE created_at = '2025-01-01 00:00:00'";
+    let kept = db.query_one_raw(stmt(&db, kept)).await.expect("select");
+    assert!(kept.is_some(), "the start of the deletion is kept");
+}
+
+#[tokio::test]
+async fn m0013_checks_the_state_and_the_time_of_the_confirmation() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    for (state, confirmed_at, accepted) in [
+        ("0", "NULL", true),
+        ("1", "CURRENT_TIMESTAMP", true),
+        ("2", "CURRENT_TIMESTAMP", true),
+        // An attempt after a confirmation.
+        ("0", "CURRENT_TIMESTAMP", true),
+        ("1", "NULL", false),
+        ("2", "NULL", false),
+        ("3", "CURRENT_TIMESTAMP", false),
+    ] {
+        let user = Uuid::new_v4();
+        let insert = format!(
+            "INSERT INTO pending_user_deprovisions (tenant_id, user_id, state, confirmed_at) \
+             VALUES ('{TENANT_ID}', '{user}', {state}, {confirmed_at})"
+        );
+        let inserted = db.execute_raw(stmt(&db, insert)).await;
+        assert_eq!(
+            inserted.is_ok(),
+            accepted,
+            "{state} {confirmed_at}: {inserted:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m0013_down_forgets_what_is_completed_and_keeps_the_rest() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    for state in 0..=2 {
+        let insert = format!(
+            "INSERT INTO pending_user_deprovisions (tenant_id, user_id, state, confirmed_at) \
+             VALUES ('{TENANT_ID}', 'state {state}', {state}, CURRENT_TIMESTAMP)"
+        );
+        db.execute_raw(stmt(&db, insert)).await.expect("insert");
+    }
+    let steps_to_before_m0013 =
+        u32::try_from(Migrator::migrations().len() - 12).expect("the migration count fits in u32");
+
+    Migrator::down(&db, Some(steps_to_before_m0013))
+        .await
+        .expect("down to pre-m0013");
+    let probe = "SELECT state FROM pending_user_deprovisions LIMIT 0";
+    let probe = db.execute_raw(stmt(&db, probe)).await;
+    assert!(probe.is_err(), "the column MUST be gone after the rollback");
+    insert_deletion_like_the_previous_release(&db, "state 3").await;
+
+    Migrator::up(&db, None).await.expect("up again");
+    let expected = ["state 0", "state 1", "state 3"].map(|user| (user.to_owned(), 0, true, true));
+    assert_eq!(deletions(&db).await, expected);
 }

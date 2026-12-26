@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 use account_management_sdk::UpdateTenantRequest;
 
+use crate::domain::after_commit::AfterCommit;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::{TenantModel, TenantStatus, erased_tenant_name};
 use crate::infra::storage::entity::{tenant_closure, tenants};
@@ -24,7 +25,9 @@ use crate::infra::storage::entity::{tenant_closure, tenants};
 use super::TenantRepoImpl;
 use super::helpers::{
     TxError, entity_to_model, id_eq, map_scope_err, map_scope_to_tx, with_serializable_retry,
+    with_serializable_retry_in_turn,
 };
+use super::tenant_writers::TenantWrite;
 
 pub(super) async fn update_tenant_mutable(
     repo: &TenantRepoImpl,
@@ -535,6 +538,7 @@ pub(super) async fn schedule_deletion(
     deleted_by: Uuid,
     now: OffsetDateTime,
     retention: Option<Duration>,
+    after_commit: AfterCommit,
 ) -> Result<TenantModel, DomainError> {
     // Fail-fast on overflow. Silently clamping a misconfigured
     // duration of e.g. `Duration::MAX` to ~292 billion years would
@@ -554,7 +558,7 @@ pub(super) async fn schedule_deletion(
         ),
     };
     let scope = scope.clone();
-    with_serializable_retry(&repo.db, move || {
+    let deletion = move || -> TenantWrite<_> {
         let scope = scope.clone();
         Box::new(move |tx: &DbTx<'_>| {
             Box::pin(async move {
@@ -601,7 +605,7 @@ pub(super) async fn schedule_deletion(
                     )
                     .await?;
                     return entity_to_model(existing)
-                        .map(|m| (m, healed))
+                        .map(|m| (m, false, healed))
                         .map_err(TxError::Domain);
                 }
                 // `Provisioning` rows have no closure entries by
@@ -724,11 +728,10 @@ pub(super) async fn schedule_deletion(
                 // `pending` row referencing a tombstone. The guarded
                 // UPDATE's `status = Pending` fence keeps concurrent /
                 // repeated deletes from re-stamping resolved rows. The
-                // count rides the closure's return value: the
-                // `am.events` emission happens AFTER the TX commits —
-                // logging in here would double-count on a serialization
-                // retry and emit a phantom event if the TX ultimately
-                // rolled back.
+                // count rides the return value: the `am.events` emission
+                // happens AFTER the TX commits — logging in here would
+                // double-count on a serialization retry and emit a phantom
+                // event if the TX ultimately rolled back.
                 let cancelled =
                     super::conversion::cancel_pending_on_tenant_delete_tx(tx, id, deleted_by, now)
                         .await?;
@@ -745,14 +748,16 @@ pub(super) async fn schedule_deletion(
                         cause: None,
                     })?;
                 entity_to_model(fresh)
-                    .map(|m| (m, cancelled))
+                    .map(|m| (m, true, cancelled))
                     .map_err(TxError::Domain)
             })
         })
-    })
-    .await
-    .map(|(model, cancelled)| {
-        if cancelled > 0 {
+    };
+    let audit = move |(_, deleted, cancelled): &(TenantModel, bool, u64)| {
+        if *deleted {
+            after_commit();
+        }
+        if *cancelled > 0 {
             tracing::info!(
                 target: "am.events",
                 kind = "conversionStateChanged",
@@ -763,6 +768,8 @@ pub(super) async fn schedule_deletion(
                 "am conversion request auto-cancelled by tenant soft-delete"
             );
         }
-        model
-    })
+    };
+    // The transaction waits for the write row of the tenant.
+    let (tenant, ..) = with_serializable_retry_in_turn(&repo.db, id, deletion, audit).await?;
+    Ok(tenant)
 }

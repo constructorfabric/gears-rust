@@ -10,16 +10,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use sea_orm::sea_query::{Expr, Query};
-use sea_orm::{
-    ColumnTrait, Condition, DbErr, EntityTrait, FromQueryResult, Order, QuerySelect, RuntimeErr,
-    SqlxError,
-};
+use sea_orm::{ColumnTrait, Condition, EntityTrait, FromQueryResult, Order, QuerySelect};
 use toolkit_db::secure::{ScopeError, SecureEntityExt};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::AmDbProvider;
-use super::helpers::map_scope_err;
+use super::helpers::{as_outage, map_scope_err};
 use super::user_group::{decode_state, group_key};
 use super::user_group_grant_mode::decode_mode;
 use crate::domain::error::DomainError;
@@ -51,21 +48,13 @@ struct Principal {
     state: Option<i16>,
 }
 
-/// A statement without an answer is an outage for authorization: a later one can
-/// succeed. The driver reports a value that cannot be decoded in the same way,
-/// and that one stays an internal error, because it is there again next time.
+/// A statement without an answer is an outage for authorization, see
+/// [`as_outage`].
 fn map_read_err(err: ScopeError) -> DomainError {
     map_scope_err(match err {
-        ScopeError::Db(DbErr::Query(err) | DbErr::Exec(err)) if !is_decoding(&err) => {
-            ScopeError::Db(DbErr::Conn(err))
-        }
+        ScopeError::Db(err) => ScopeError::Db(as_outage(err)),
         other => other,
     })
-}
-
-fn is_decoding(err: &RuntimeErr) -> bool {
-    use SqlxError::{ColumnDecode, Decode};
-    matches!(err, RuntimeErr::SqlxError(err) if matches!(**err, Decode(_) | ColumnDecode { .. }))
 }
 
 #[async_trait]

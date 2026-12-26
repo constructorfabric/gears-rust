@@ -18,6 +18,7 @@ use toolkit_db::secure::{
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
+use crate::domain::after_commit::AfterCommit;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::closure::ClosureRow;
 use crate::domain::tenant::model::{NewTenant, TenantModel, TenantStatus, erased_tenant_name};
@@ -30,7 +31,9 @@ use crate::infra::storage::entity::{
 use super::TenantRepoImpl;
 use super::helpers::{
     TxError, entity_to_model, id_eq, map_scope_err, map_scope_to_tx, with_serializable_retry,
+    with_serializable_retry_in_turn,
 };
+use super::tenant_writers::TenantWrite;
 
 pub(super) async fn insert_provisioning(
     repo: &TenantRepoImpl,
@@ -834,11 +837,9 @@ pub(super) async fn compensate_provisioning(
                         // never reached activation leaves a row that
                         // outlives its parent tenant. On Postgres the
                         // FK + `ON DELETE CASCADE` declared in m0004
-                        // hides the leak; on SQLite the migration
-                        // intentionally omits the FK clause
-                        // (toolkit-db's SQLite path does not honour
-                        // `PRAGMA foreign_keys = ON` consistently
-                        // across reconnects), so without this
+                        // hides the leak; on SQLite, which enforces
+                        // foreign keys too, the migration declares
+                        // none for this table, so without this
                         // explicit DELETE every clean SQLite
                         // compensation orphans a metadata row. Same
                         // pattern + rationale as
@@ -948,13 +949,15 @@ pub(super) async fn hard_delete_one(
     id: Uuid,
     claimed_by: Uuid,
     erasure_seen: bool,
+    after_commit: AfterCommit,
 ) -> Result<HardDeleteOutcome, DomainError> {
     // The trait keeps `scope` for symmetry with other write methods,
     // but every read/write inside the hard-delete TX runs under
     // `allow_all` (see in-tx comments). Suppress the unused-binding
     // warning explicitly so the contract remains visible.
     let _ = scope;
-    with_serializable_retry(&repo.db, move || {
+    // The outcome, and whether this transaction has removed the tenant.
+    let deletion = move || -> TenantWrite<_> {
         Box::new(move |tx: &DbTx<'_>| {
             Box::pin(async move {
                 // The entire hard-delete path runs with `allow_all`:
@@ -979,10 +982,10 @@ pub(super) async fn hard_delete_one(
                     .map_err(map_scope_to_tx)?;
                 let Some(row) = existing else {
                     // Row already gone — treat as cleaned for idempotency.
-                    return Ok(HardDeleteOutcome::Cleaned);
+                    return Ok((HardDeleteOutcome::Cleaned, false));
                 };
                 if row.status != TenantStatus::Deleted.as_smallint() || row.deleted_at.is_none() {
-                    return Ok(HardDeleteOutcome::NotEligible);
+                    return Ok((HardDeleteOutcome::NotEligible, false));
                 }
                 // Claim fence carried through the final delete. The
                 // preflight (`check_hard_delete_eligibility`) verified
@@ -994,7 +997,7 @@ pub(super) async fn hard_delete_one(
                 // becomes a duplicate (a real bug for non-idempotent
                 // hooks).
                 if row.claimed_by != Some(claimed_by) {
-                    return Ok(HardDeleteOutcome::NotEligible);
+                    return Ok((HardDeleteOutcome::NotEligible, false));
                 }
                 // Erasure fence. An erasure that committed after the
                 // pipeline checked the name (its own delivery may have
@@ -1002,7 +1005,7 @@ pub(super) async fn hard_delete_one(
                 // path) would otherwise lose its event with the row.
                 // Defer: the next tick delivers `TenantErased` first.
                 if !erasure_seen && row.name == erased_tenant_name(id) {
-                    return Ok(HardDeleteOutcome::CascadeRetryable);
+                    return Ok((HardDeleteOutcome::CascadeRetryable, false));
                 }
 
                 // In-tx child-existence guard. If any row (including
@@ -1029,8 +1032,14 @@ pub(super) async fn hard_delete_one(
                     .await
                     .map_err(map_scope_to_tx)?;
                 if children > 0 {
-                    return Ok(HardDeleteOutcome::DeferredChildPresent);
+                    return Ok((HardDeleteOutcome::DeferredChildPresent, false));
                 }
+
+                // Before any delete, because the confirmation of a user
+                // deletion can still run in this tenant: it takes this row
+                // first and the records, members and groups after it, and in
+                // another order each of the two could wait for the other.
+                super::user_group::lock_tenant_writes(tx, id).await?;
 
                 // Closure rows first (FK cascades would do this on
                 // Postgres, but we clear explicitly to remain
@@ -1059,33 +1068,29 @@ pub(super) async fn hard_delete_one(
                     .map_err(map_scope_to_tx)?;
                 // @cpt-end:cpt-cf-account-management-algo-tenant-hierarchy-management-closure-maintenance:p1:inst-algo-closmnt-repo-hard-delete
 
-                // Public-metadata rows next. Same dialect-portability
-                // rule as closure: SQLite does not enforce FK cascades
-                // because `toolkit-db` does not enable
-                // `PRAGMA foreign_keys`, so the `ON DELETE CASCADE`
-                // declared on `tenant_metadata` in `m0001_initial_schema`
-                // would silently leak orphaned rows on SQLite-backed
-                // deployments. `allow_all` matches the rest of the
-                // hard-delete path so a narrow caller scope cannot
+                // Public-metadata rows next. SQLite enforces foreign keys
+                // here like Postgres does: the driver switches
+                // `PRAGMA foreign_keys` on for each connection. So the
+                // `ON DELETE CASCADE` of `tenant_metadata` in
+                // `m0001_initial_schema` would remove them too. They are
+                // deleted explicitly, like the rows of the tables whose
+                // SQLite form has no foreign key, so that this function shows
+                // everything that goes with a tenant. `allow_all` matches the
+                // rest of the hard-delete path so a narrow caller scope cannot
                 // silently leave metadata rows behind.
                 tenant_metadata::Entity::delete_many()
                     .filter(Condition::all().add(tenant_metadata::Column::TenantId.eq(id)))
                     .secure()
-                    // Metadata cascade-cleanup; the in-TX `delete_many`
-                    // is the dialect-portable backstop (PG's FK
-                    // CASCADE + SQLite's no-FK posture). Permanent
-                    // `allow_all` — narrowing would silently leak
-                    // orphaned rows on SQLite.
+                    // Permanent `allow_all`, see above.
                     .scope_with(&AccessScope::allow_all())
                     .exec(tx)
                     .await
                     .map_err(map_scope_to_tx)?;
 
-                // Plugin-private metadata next. Same SQLite cascade-
-                // portability story as the public-metadata delete
-                // above; without an explicit DELETE here the FK
-                // declared in `m0005_create_tenant_idp_metadata`
-                // would orphan rows on SQLite-backed deployments.
+                // Plugin-private metadata next. On SQLite
+                // `m0004_create_conversion_requests` declares no foreign key
+                // for this table, so without an explicit DELETE its rows would
+                // stay there.
                 tenant_idp_metadata::Entity::delete_many()
                     .filter(Condition::all().add(tenant_idp_metadata::Column::TenantId.eq(id)))
                     .secure()
@@ -1094,11 +1099,11 @@ pub(super) async fn hard_delete_one(
                     .await
                     .map_err(map_scope_to_tx)?;
 
-                // Unfinished user deletions next. A record outlives its
-                // purpose once the tenant is gone (`delete_user` needs an
-                // active tenant to finish it), and the `ON DELETE CASCADE`
-                // declared in `m0009_create_pending_user_deprovisions` is a
-                // silent no-op on SQLite for the same reason as above.
+                // The records of user deletions next. They outlive their
+                // purpose once the tenant is gone (neither `delete_user` nor
+                // the sweep works in a deleted tenant). On SQLite
+                // `m0009_create_pending_user_deprovisions` declares no foreign
+                // key either.
                 pending_user_deprovisions::Entity::delete_many()
                     .filter(
                         Condition::all().add(pending_user_deprovisions::Column::TenantId.eq(id)),
@@ -1145,6 +1150,10 @@ pub(super) async fn hard_delete_one(
                 // not look at them. The groups reference the tenant without a
                 // cascade, so a group that is left over would make every tick
                 // fail here, after the hooks and the IdP calls ran again.
+                //
+                // The rows of `user_group_removals` go with their group, by the
+                // cascade of `m0012_create_user_group_memberships`, on SQLite
+                // too. No other statement here deletes them.
                 crate::infra::storage::entity::user_groups::Entity::delete_many()
                     .secure()
                     .scope_with(&AccessScope::for_tenant(id))
@@ -1155,15 +1164,12 @@ pub(super) async fn hard_delete_one(
                 // Conversion-request rows next. Both `tenant_id` and
                 // `parent_id` carry an `ON DELETE CASCADE` FK to
                 // `tenants.id` in `m0004_create_conversion_requests`,
-                // but `toolkit-db` does not enable
-                // `PRAGMA foreign_keys` so the cascade is a silent
-                // no-op on SQLite-backed deployments. An explicit
+                // on both databases. An explicit
                 // DELETE here mirrors the cascade on both columns
                 // (the tenant being removed may appear as either the
                 // converting tenant or the parent side of a request),
-                // matching the dialect-portability rationale used for
-                // `tenant_closure`, `tenant_metadata`, and
-                // `tenant_idp_metadata` above. `allow_all` because
+                // for the same reason as for `tenant_metadata` above.
+                // `allow_all` because
                 // this is the system-actor hard-delete sweep — even
                 // though `conversion_requests` is now declared
                 // `Scopable(tenant_col = "tenant_id", resource_col =
@@ -1199,9 +1205,17 @@ pub(super) async fn hard_delete_one(
                     .exec(tx)
                     .await
                     .map_err(map_scope_to_tx)?;
-                Ok(HardDeleteOutcome::Cleaned)
+                Ok((HardDeleteOutcome::Cleaned, true))
             })
         })
-    })
-    .await
+    };
+    let audit = move |(_, deleted): &(HardDeleteOutcome, bool)| {
+        if *deleted {
+            after_commit();
+        }
+    };
+    // The transaction waits for the write row of the tenant. Without a turn in
+    // time the tenant stays, and a later tick tries again.
+    let (outcome, _) = with_serializable_retry_in_turn(&repo.db, id, deletion, audit).await?;
+    Ok(outcome)
 }

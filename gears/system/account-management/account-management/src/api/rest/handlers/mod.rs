@@ -31,6 +31,7 @@ pub(crate) use user_group_members::{
     remove_user_group_member,
 };
 pub(crate) use user_groups::{
-    create_user_group, get_user_group, list_user_groups, update_user_group,
+    create_user_group, delete_user_group, get_user_group, get_user_group_deletion,
+    list_user_groups, update_user_group,
 };
 pub(crate) use users::{create_user, delete_user, list_users, update_user};

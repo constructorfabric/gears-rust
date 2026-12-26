@@ -52,7 +52,9 @@
 //!   class surfaces.
 //! * **At least once.** A failed operation is retried by the client, and
 //!   every hook sees the event again, including hooks that succeeded the
-//!   first time. The hard delete of an erased tenant also delivers
+//!   first time. A user deletion that nobody retries is finished by AM
+//!   itself: it delivers `UserDeprovisioned` again some minutes later, until
+//!   every hook has succeeded. The hard delete of an erased tenant also delivers
 //!   `TenantErased` once more, and on a failure delivers it again on its
 //!   next attempt. Two deliveries of one event can also overlap: a retry
 //!   that starts while the first call still runs, or an erasure that lands
@@ -100,10 +102,10 @@
 //! * **Already authorized.** AM has authorized the operation before it
 //!   delivers the event. The `SecurityContext` passed along identifies the
 //!   actor for audit only — the caller for a user delete or a tenant
-//!   erasure, AM's platform-scoped system actor when a hard delete delivers
-//!   `TenantErased` again — and a hook MUST NOT gate its cleanup on that
-//!   actor's own permissions, which typically cannot see every scope the
-//!   cleanup has to reach. Nor may a hook widen what it reads or changes
+//!   erasure, AM's system actor when AM finishes a user deletion by itself
+//!   or when a hard delete delivers `TenantErased` again — and a hook MUST
+//!   NOT gate its cleanup on that actor's own permissions, which typically
+//!   cannot see every scope the cleanup has to reach. Nor may a hook widen what it reads or changes
 //!   because of that actor: it acts on the event's ids only.
 
 use async_trait::async_trait;

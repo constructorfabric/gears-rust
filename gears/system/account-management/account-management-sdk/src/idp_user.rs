@@ -872,6 +872,11 @@ pub enum IdpUserOperationFailure {
     /// ([`Self::DuplicateUser`], [`Self::PasswordPolicy`]) whenever
     /// the vendor response identifies the cause — this catch-all is
     /// the fallback for genuinely unattributable rejections.
+    ///
+    /// As the answer to a deletion it promises that nothing was deleted and
+    /// nothing will be, and so does [`Self::UnsupportedOperation`]. A plugin
+    /// that is not sure MUST return [`Self::Unavailable`], see
+    /// [`crate::idp::IdpPluginClient::deprovision_user`].
     Rejected { detail: String },
     /// Provider rejected the operation because a uniqueness invariant
     /// on `field` is already taken (duplicate username in

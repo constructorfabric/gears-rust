@@ -20,7 +20,7 @@ use toolkit_gts::gts_id;
 use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
-use crate::common::driver_log::logged;
+use crate::common::driver_log::{listen, logged};
 use crate::common::grant_authority::TestGrantAuthority;
 use crate::common::groups::{Granted, insert_groups, whole_tenant};
 use crate::common::membership::TestIdp;
@@ -123,6 +123,7 @@ impl AuthZResolverApi for Refusing {
 /// Both groups exist in Resource Group with the same ids, and there the user is
 /// in the other one. `user_groups.enabled` has its default, which is off.
 pub async fn neither_the_policy_nor_resource_group_is_asked(data: Data) {
+    listen();
     let (tenant, user) = (Uuid::new_v4(), Uuid::new_v4());
     let filling = Process {
         authorization: Granted::policy(vec![whole_tenant(tenant)]),

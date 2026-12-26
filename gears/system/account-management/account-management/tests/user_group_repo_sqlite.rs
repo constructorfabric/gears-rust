@@ -8,9 +8,12 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use account_management::domain::error::DomainError;
+use account_management::domain::metrics::{
+    AM_TENANT_WRITE_WAIT, MetricKind, MetricsFacadeBridge, install_facade_bridge,
+};
 use account_management::domain::tenant::TenantRepo;
 use account_management::domain::tenant::model::TenantStatus;
 use account_management::domain::tenant::retention::HardDeleteOutcome;
@@ -27,7 +30,10 @@ use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use common::groups::{UnkeyedGroups, insert_membership, stored_members};
+use common::group_deletion::begin_deletion;
+use common::groups::{
+    UnkeyedGroups, insert_membership, insert_removal, stored_members, stored_removals,
+};
 use common::*;
 
 /// How often a race is repeated.
@@ -93,6 +99,7 @@ impl Fixture {
                 Uuid::nil(),
                 OffsetDateTime::now_utc(),
                 None,
+                Box::new(|| {}),
             )
             .await
             .map(|tenant| tenant.status)
@@ -111,23 +118,6 @@ fn rename(name: &str) -> UserGroupPatch {
     UserGroupPatch {
         name: Some(name.to_owned()),
     }
-}
-
-/// The repository offers no way to do this: the state belongs to deletion.
-async fn mark_deleting(f: &Fixture, group_id: Uuid) {
-    let conn = f.harness.provider.conn().expect("conn");
-    let done = user_groups::Entity::update_many()
-        .col_expr(
-            user_groups::Column::State,
-            Expr::value(UserGroupState::Deleting.as_smallint()),
-        )
-        .filter(user_groups::Column::Id.eq(group_id))
-        .secure()
-        .scope_with(&allow_all())
-        .exec(&conn)
-        .await
-        .expect("mark deleting");
-    assert_eq!(done.rows_affected, 1);
 }
 
 async fn write_revision(provider: &AmDbProvider, tenant_id: Uuid) -> Option<i64> {
@@ -236,7 +226,8 @@ async fn a_patch_without_changes_leaves_the_row_alone() {
 async fn a_deleting_group_refuses_edits() {
     let f = fixture().await;
     let group = f.create("Leaving").await;
-    mark_deleting(&f, group.id).await;
+    begin_deletion(&f.harness, f.tenant, group.id, group.version).await;
+    let group = f.stored(group.id).await;
 
     for patch in [rename("Renamed"), UserGroupPatch::default()] {
         let err = f
@@ -247,7 +238,7 @@ async fn a_deleting_group_refuses_edits() {
     }
     let stored = f.stored(group.id).await;
     assert_eq!(stored.state, UserGroupState::Deleting);
-    assert_eq!((stored.name.as_str(), stored.version), ("Leaving", 1));
+    assert_eq!((stored.name.as_str(), stored.version), ("Leaving", 2));
 }
 
 // ---------------------------------------------------------------------
@@ -340,7 +331,7 @@ async fn a_deleting_group_still_holds_its_name() {
     let f = fixture().await;
     let deleting = f.create("Leaving").await;
     let other = f.create("Other").await;
-    mark_deleting(&f, deleting.id).await;
+    begin_deletion(&f.harness, f.tenant, deleting.id, deleting.version).await;
 
     let created = f.try_create("leaving").await;
     let renamed = f.update(&other, rename("LEAVING")).await;
@@ -487,7 +478,7 @@ async fn a_tenant_with_a_group_cannot_be_deleted() {
     let f = fixture().await;
     let group = f.create("Operations").await;
     // A group on its way out still blocks.
-    mark_deleting(&f, group.id).await;
+    begin_deletion(&f.harness, f.tenant, group.id, group.version).await;
 
     let err = f
         .delete_tenant(f.tenant)
@@ -563,7 +554,7 @@ async fn hard_deletion_removes_the_write_row_of_the_tenant_only() {
     let outcome = f
         .harness
         .repo
-        .hard_delete_one(&allow_all(), child, worker, false)
+        .hard_delete_one(&allow_all(), child, worker, false, Box::new(|| {}))
         .await
         .expect("hard delete");
 
@@ -580,14 +571,14 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
     let f = fixture().await;
     let child = Uuid::new_v4();
     seed_active_child(&f.harness, child, f.tenant, "child", 1).await;
-    let group = new_group(child, "Group");
-    f.repo
-        .create(&AccessScope::for_tenant(child), &group)
+    let group = f
+        .repo
+        .create(&AccessScope::for_tenant(child), &new_group(child, "Group"))
         .await
         .expect("create");
     let user = Uuid::new_v4();
     insert_membership(&f.harness.provider, child, group.id, user).await;
-    mark_deleting(&f, group.id).await;
+    begin_deletion(&f.harness, child, group.id, group.version).await;
     f.repo
         .create(
             &AccessScope::for_tenant(child),
@@ -597,6 +588,8 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
         .expect("create");
     let other = f.create("Group of the other tenant").await;
     insert_membership(&f.harness.provider, f.tenant, other.id, user).await;
+    insert_removal(&f.harness.provider, child, group.id, user).await;
+    insert_removal(&f.harness.provider, f.tenant, other.id, user).await;
     let worker = Uuid::new_v4();
     let now = OffsetDateTime::now_utc();
     let conn = f.harness.provider.conn().expect("conn");
@@ -616,7 +609,7 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
     let outcome = f
         .harness
         .repo
-        .hard_delete_one(&allow_all(), child, worker, false)
+        .hard_delete_one(&allow_all(), child, worker, false, Box::new(|| {}))
         .await
         .expect("hard delete");
 
@@ -627,6 +620,9 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
     assert_eq!(count_groups(&f.harness.provider, f.tenant).await, 1);
     assert!(stored_members(&f.harness.provider, child).await.is_empty());
     assert_eq!(stored_members(&f.harness.provider, f.tenant).await, [user]);
+    let removals = stored_removals(&f.harness.provider).await;
+    let removals: Vec<_> = removals.iter().map(|row| row.tenant_id).collect();
+    assert_eq!(removals, [f.tenant]);
 }
 
 // ---------------------------------------------------------------------
@@ -754,4 +750,41 @@ async fn a_write_waits_for_a_writer_that_outlasts_every_retry() {
 
     holder.await.expect("join").expect("commit");
     assert_eq!(write_revision(&provider, tenant).await, Some(2));
+}
+
+/// The labels of every wait of a writer in this process.
+#[derive(Default)]
+struct Waits(Mutex<Vec<(String, String)>>);
+
+impl MetricsFacadeBridge for Waits {
+    fn emit(&self, _: &'static str, _: MetricKind, _: &[(&'static str, &str)]) {}
+
+    fn emit_gauge(&self, _: &'static str, _: i64, _: &[(&'static str, &str)]) {}
+
+    fn emit_histogram(&self, family: &'static str, _: f64, labels: &[(&'static str, &str)]) {
+        if family == AM_TENANT_WRITE_WAIT {
+            let [("limit", limit), ("outcome", outcome)] = labels else {
+                panic!("other labels: {labels:?}");
+            };
+            let wait = (limit.to_string(), outcome.to_string());
+            self.0.lock().unwrap().push(wait);
+        }
+    }
+}
+
+/// The other tests of this file write in the same process. So this one only
+/// looks for what it must find.
+#[tokio::test]
+async fn the_waits_of_a_writer_are_measured() {
+    let waits = Arc::new(Waits::default());
+    install_facade_bridge(Arc::clone(&waits) as _);
+    let f = fixture().await;
+
+    f.create("Group").await;
+
+    let waits = waits.0.lock().unwrap();
+    for limit in ["tenant", "pool"] {
+        let expected = (limit.to_owned(), "admitted".to_owned());
+        assert!(waits.contains(&expected), "{limit}: {waits:?}");
+    }
 }

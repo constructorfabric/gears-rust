@@ -2110,22 +2110,28 @@ impl<R: TenantRepo> TenantService<R> {
         } else {
             Some(Duration::from_secs(self.cfg.retention.default_window_secs))
         };
+        let (subject_id, subject_tenant_id) = (ctx.subject_id(), ctx.subject_tenant_id());
+        let retention_secs = self.cfg.retention.default_window_secs;
+        // The deletion goes on when the caller goes away, and a repeated one is
+        // silent. So the line is written with the commit and not from here.
+        // It stands for an event until the platform has an event bus.
+        let audit = Box::new(move || {
+            tracing::info!(
+                target: "am.events",
+                kind = "tenantStateChanged",
+                actor = "tenant_scoped",
+                subject_id = %subject_id,
+                subject_tenant_id = %subject_tenant_id,
+                tenant_id = %tenant_id,
+                event = "soft_delete_requested",
+                retention_secs,
+                "am tenant state changed"
+            );
+        });
         let updated = self
             .repo
-            .schedule_deletion(&scope, tenant_id, ctx.subject_id(), now, retention)
+            .schedule_deletion(&scope, tenant_id, subject_id, now, retention, audit)
             .await?;
-        // TODO(events): emit AM event when platform event-bus lands.
-        tracing::info!(
-            target: "am.events",
-            kind = "tenantStateChanged",
-            actor = "tenant_scoped",
-            subject_id = %ctx.subject_id(),
-            subject_tenant_id = %ctx.subject_tenant_id(),
-            tenant_id = %tenant_id,
-            event = "soft_delete_requested",
-            retention_secs = self.cfg.retention.default_window_secs,
-            "am tenant state changed"
-        );
         self.lower_to_tenant(&scope, updated, tenant_type).await
     }
     // @cpt-end:cpt-cf-account-management-dod-tenant-hierarchy-management-data-lifecycle:p1:inst-dod-data-lifecycle-soft-delete

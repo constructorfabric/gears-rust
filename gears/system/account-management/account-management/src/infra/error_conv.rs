@@ -6,7 +6,7 @@
 //! signals, and the redacted diagnostic helper that drops operator-
 //! supplied text (DSN, env-var values) before logging.
 
-use sea_orm::{DbBackend, DbErr};
+use sea_orm::{DbBackend, DbErr, RuntimeErr, SqlxError};
 use toolkit_db::DbError;
 use toolkit_db::contention::is_retryable_contention;
 
@@ -72,6 +72,19 @@ fn contains_anchored_sqlite_check_code(msg: &str) -> bool {
         || msg.contains("(275:")
         || msg.starts_with("275:")
         || msg.contains(" 275:")
+}
+
+/// Whether `PostgreSQL` has ended a statement that waited longer for a lock than
+/// `lock_timeout` lets it (SQLSTATE `55P03`). `SQLite` has no such error: its
+/// `busy_timeout` ends as contention.
+pub(crate) fn is_lock_timeout(err: &DbErr) -> bool {
+    let (DbErr::Exec(err) | DbErr::Query(err)) = err else {
+        return false;
+    };
+    let RuntimeErr::SqlxError(err) = err else {
+        return false;
+    };
+    matches!(&**err, SqlxError::Database(err) if err.code().as_deref() == Some("55P03"))
 }
 
 /// Returns `true` iff `err` is a typed database connectivity / outage

@@ -28973,6 +28973,44 @@
         ],
         "type": "object"
       },
+      "UserGroupDeletionDto": {
+        "description": "The deletion of a user group.",
+        "properties": {
+          "group_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "operation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/UserGroupDeletionOutcomeDto"
+          },
+          "reason": {
+            "description": "Why the group was not deleted, only with the outcome `blocked`:\n`USER_GROUP_HAS_ASSIGNMENTS`. It names no role.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "operation_id",
+          "group_id",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "UserGroupDeletionOutcomeDto": {
+        "description": "How far the deletion of a user group has come.",
+        "enum": [
+          "pending",
+          "blocked",
+          "deleted"
+        ],
+        "type": "string"
+      },
       "UserGroupDto": {
         "description": "A tenant-owned user group. Its version travels in the `ETag` header.",
         "properties": {
@@ -29999,7 +30037,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}": {
       "delete": {
-        "description": "Soft-delete a tenant. Flips `status=deleted` and stamps `deleted_at` to arm the retention sweep; the row is hard-deleted by the background reaper once the retention window elapses. Preconditions: the tenant has no non-deleted children (`tenant_has_children`), owns nothing that blocks deletion (`tenant_has_resources`; answered by the tenant's resource groups whose type blocks deletion, by every registered tenant-lifecycle hook and by the tenant's user groups), and is not the platform root (`root_tenant_cannot_delete`). Returns 204 No Content on success; the caller can re-read the post-delete projection (status=`deleted`, `deleted_at` set) via `GET /tenants/{tenant_id}`.",
+        "description": "Soft-delete a tenant. Flips `status=deleted` and stamps `deleted_at` to arm the retention sweep; the row is hard-deleted by the background reaper once the retention window elapses. Preconditions: the tenant has no non-deleted children (`tenant_has_children`), owns nothing that blocks deletion (`tenant_has_resources`; answered by the tenant's resource groups whose type blocks deletion, by every registered tenant-lifecycle hook and by the tenant's user groups), and is not the platform root (`root_tenant_cannot_delete`). Returns 204 No Content on success; the caller can re-read the post-delete projection (status=`deleted`, `deleted_at` set) via `GET /tenants/{tenant_id}`. 503 with `Retry-After` means that too many changes of user groups, users and tenants were waiting. Nothing was changed and the request can be repeated.",
         "operationId": "account_management.delete_tenant",
         "parameters": [
           {
@@ -33464,6 +33502,133 @@
         ]
       }
     },
+    "/account-management/v1/tenants/{tenant_id}/user-group-deletions/{operation_id}": {
+      "get": {
+        "description": "Read how the deletion of a user group stands, also after the group is gone. `outcome` is `pending`, `blocked` or `deleted`. `blocked` has a `reason`, which names no role. The outcome can be read for 24 hours after the end of the deletion. After that, and for a deletion that does not exist or whose group the caller may not delete, the answer is the same 404. It needs the permission to delete the group.",
+        "operationId": "account_management.get_user_group_deletion",
+        "parameters": [
+          {
+            "description": "UUID of the tenant that owns the user groups",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "UUID of the deletion, from `Location`",
+            "in": "path",
+            "name": "operation_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserGroupDeletionDto"
+                }
+              }
+            },
+            "description": "The deletion"
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Policy service or database unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Read the outcome of the deletion of a user group",
+        "tags": [
+          "User Groups"
+        ]
+      }
+    },
     "/account-management/v1/tenants/{tenant_id}/user-group-memberships": {
       "get": {
         "description": "List the groups of 1 to 100 users, or the members of one group, as pairs of ids ordered by `user_id` and then by `group_id`. `$filter` is required and is exactly one of `user_id in (...)` and `group_id eq ...`. Anything else is 400, and there is no way to ask for all links of the tenant. A link to a group that the caller may not see is left out. A user without a visible link gives no row, whether or not the user exists. A group in `$filter` that the caller may not see is the same 404 as one that does not exist. `group_name` needs the permission to read the group, and `user_display_name` the permission to list users. A name that is not permitted or cannot be read in time is absent, and the link is there all the same. `limit` is 1 to 100, anything else is 400. `$orderby` and `$select` are 400. A cursor continues only the list it was issued for: with another `$filter`, tenant, caller or visibility of the caller it is 400 `FILTER_MISMATCH`.",
@@ -33843,7 +34008,7 @@
             "description": "User group created",
             "headers": {
               "ETag": {
-                "description": "Strong tag of the version of the user group, for example \"3\". Send it back as If-Match to change the group.",
+                "description": "Strong tag of the version of the user group, for example \"3\". Send it back as If-Match to change or to delete the group.",
                 "schema": {
                   "type": "string"
                 }
@@ -33975,6 +34140,201 @@
       }
     },
     "/account-management/v1/tenants/{tenant_id}/user-groups/{group_id}": {
+      "delete": {
+        "description": "Delete a user group with its memberships, if nothing depends on it. The users remain. While a role is assigned to the group, or is about to be, the group is not deleted: 409 with `context.reason = USER_GROUP_HAS_ASSIGNMENTS`. It is then active again and has a new ETag. There is no way to force a deletion. AM asks the grant authority. If it gives no answer in time, the answer is 202 with the address of the deletion in `Location`. AM goes on by itself until it knows. Until then the members keep their access, and the group accepts neither a change nor a new member. Another request with the current ETag gets the same address. 409 has `IDEMPOTENCY_KEY_REUSED` for an `Idempotency-Key` that was used with another `If-Match`. A repeated request with a key gets its first answer, also when the group is gone. If that was 202, it stays 202: read the outcome at the address. It works also in a deployment that does not use the user groups of AM any more.",
+        "operationId": "account_management.delete_user_group",
+        "parameters": [
+          {
+            "description": "UUID of the tenant that owns the user groups",
+            "in": "path",
+            "name": "tenant_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "User group UUID",
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The ETag of the user group as exactly one strong tag. A missing header, `*`, a weak tag, a list and a malformed value are answered with 428, a stale tag with 412.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserGroupDeletionDto"
+                }
+              }
+            },
+            "description": "It is not known yet whether the group can be deleted",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` when this is the stored answer to a repeated request. Absent otherwise.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Location": {
+                "description": "Address of the deletion, where its outcome can be read",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Retry-After": {
+                "description": "Seconds to wait before the outcome is read",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "The user group is gone",
+            "headers": {
+              "Idempotency-Replayed": {
+                "description": "`true` when this is the stored answer to a repeated request. Absent otherwise.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "412": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "If-Match does not name the current version"
+          },
+          "428": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "If-Match is missing or is not one strong tag"
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Policy service or database unavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a user group",
+        "tags": [
+          "User Groups"
+        ],
+        "x-toolkit-request-timeout": "1m 10s"
+      },
       "get": {
         "description": "Read one user group, also while it is being deleted. A group that does not exist and a group that the caller may not see give the same 404.",
         "operationId": "account_management.get_user_group",
@@ -34010,7 +34370,7 @@
             "description": "User group",
             "headers": {
               "ETag": {
-                "description": "Strong tag of the version of the user group, for example \"3\". Send it back as If-Match to change the group.",
+                "description": "Strong tag of the version of the user group, for example \"3\". Send it back as If-Match to change or to delete the group.",
                 "schema": {
                   "type": "string"
                 }
@@ -34172,7 +34532,7 @@
             "description": "User group after the change",
             "headers": {
               "ETag": {
-                "description": "Strong tag of the version of the user group, for example \"3\". Send it back as If-Match to change the group.",
+                "description": "Strong tag of the version of the user group, for example \"3\". Send it back as If-Match to change or to delete the group.",
                 "schema": {
                   "type": "string"
                 }
@@ -34464,7 +34824,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}/user-groups/{group_id}/members/{user_id}": {
       "delete": {
-        "description": "Make sure that the user is not a member of the group. The answer is the same for a user who is not a member or does not exist. Neither the identity provider nor the grant authority is asked. It works while the group is being deleted, and in a deployment that does not use the user groups of AM any more. An `Idempotency-Key` is optional.",
+        "description": "Make sure that the user is not a member of the group. The answer is the same for a user who is not a member or does not exist. An addition of the same user to this group that AM is checking at the moment ends with `GROUP_CHANGED`, and additions of other users go on. Neither the identity provider nor the grant authority is asked. It works while the group is being deleted, and in a deployment that does not use the user groups of AM any more. An `Idempotency-Key` is optional.",
         "operationId": "account_management.remove_user_group_member",
         "parameters": [
           {
@@ -34594,7 +34954,7 @@
                 }
               }
             },
-            "description": "Policy service or database unavailable, or too many changes in the tenant are waiting"
+            "description": "Policy service or database unavailable, or too many changes are waiting"
           }
         },
         "security": [
@@ -34608,7 +34968,7 @@
         ]
       },
       "put": {
-        "description": "Make the user a member of the group. The answer is the same for a user who is a member already. AM first confirms with the identity provider that the tenant has this user, and asks the grant authority whether the caller may assign the roles of the group. A user that does not exist, a user of another tenant and a service account give the same 404. `Idempotency-Key` is required: without it a client that repeats a request after a lost answer would undo a removal in between. Do not repeat a request after 24 hours, but read the members and send a new key. 403 has `context.reason = CROSS_TENANT_DENIED` when the caller may not add members, and the reason of the grant authority when the caller may not assign a role of the group, or `REFUSED_BY_GRANT_AUTHORITY` if it gave none that can be passed on. 409 has `GROUP_DELETING` or `USER_DELETION_PENDING` for a group or a user that is being deleted. It has `GROUP_CHANGED` when a member was removed from the group while the new one was checked, or the checks took longer than 60 seconds. AM does not start again by itself, because a removal that was confirmed must stay. After `GROUP_CHANGED` and `SERIALIZATION_CONFLICT` nothing was changed, and the same request can be sent again with the same key. 429 has a violation with the subject `user_group_memberships` for a user who is in as many groups as the deployment allows. A deployment that does not use the user groups of AM answers 400 with a violation of type `USER_GROUPS_DISABLED`.",
+        "description": "Make the user a member of the group. The answer is the same for a user who is a member already. AM first confirms with the identity provider that the tenant has this user, and asks the grant authority whether the caller may assign the roles of the group. A user that does not exist, a user of another tenant and a service account give the same 404. `Idempotency-Key` is required: without it a client that repeats a request after a lost answer would undo a removal in between. Do not repeat a request after 24 hours, but read the members and send a new key. 403 has `context.reason = CROSS_TENANT_DENIED` when the caller may not add members, and the reason of the grant authority when the caller may not assign a role of the group, or `REFUSED_BY_GRANT_AUTHORITY` if it gave none that can be passed on. 409 has `GROUP_DELETING` or `USER_DELETION_PENDING` for a group or a user that is being deleted. It has `GROUP_CHANGED` when, while the user was checked, the same user was removed from the group or a deletion of the group began and was blocked, or the checks took longer than 60 seconds. Removals of other users do not lead to it. AM does not start again by itself, because a removal that was confirmed must stay. After `GROUP_CHANGED` and `SERIALIZATION_CONFLICT` nothing was changed, and the same request can be sent again with the same key. 429 has a violation with the subject `user_group_memberships` for a user who is in as many groups as the deployment allows. A deployment that does not use the user groups of AM answers 400 with a violation of type `USER_GROUPS_DISABLED`.",
         "operationId": "account_management.add_user_group_member",
         "parameters": [
           {
@@ -34748,7 +35108,7 @@
                 }
               }
             },
-            "description": "The identity provider, the grant authority, the policy service or the database gives no answer, too many changes in the tenant are waiting, or the grant mode is being changed"
+            "description": "The identity provider, the grant authority, the policy service or the database gives no answer, too many changes are waiting, or the grant mode is being changed"
           }
         },
         "security": [
@@ -35131,7 +35491,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}/users/{user_id}": {
       "delete": {
-        "description": "Deprovision a user from the tenant via the configured IdP plugin. Idempotent: returns 204 No Content whether the IdP removed the row or reported the user as already absent; a subsequent retry of the same DELETE also returns 204. Provider implementations MUST NOT silently no-op on a genuinely supported mutating operation -- unsupported deprovision surfaces as `code=idp_unsupported_operation`. Two answers mean that the user still exists and nothing was changed. 400 (`code=validation`): the provider holds the user but does not manage it, for example the platform administrator bound at bootstrap; delete such a user in the IdP. 500 (`code=internal`): the provider has a record with this id but cannot verify its tenant or type; a retry does not help until the record is repaired in the IdP. AM records the start of the deletion first, and takes turns for that with the changes of user groups in the tenant. If they keep the database busy, the answer is 409 (`context.reason = SERIALIZATION_CONFLICT`), and if too many of them wait, it is 503. The IdP was not asked to delete the user then, and the request can be repeated. Both can happen also in a deployment that does not use user groups, when many users are deleted at once.",
+        "description": "Deprovision a user from the tenant via the configured IdP plugin. Idempotent: returns 204 No Content whether the IdP removed the row or reported the user as already absent; a subsequent retry of the same DELETE also returns 204. Provider implementations MUST NOT silently no-op on a genuinely supported mutating operation -- unsupported deprovision surfaces as `code=idp_unsupported_operation`. 400 (`code=validation`) means that the user still exists and nothing was changed: the provider holds the user but does not manage it, for example the platform administrator bound at bootstrap; delete such a user in the IdP. 500 (`code=internal`) has two causes, and the answer does not tell which. Before the deletion the provider found a record with this id but could not verify its tenant or type: then the user still exists, and a retry does not help until the record is repaired in the IdP. Or the user is deleted, and another part of the platform has failed for good to clean up: AM tries that again later. So this answer is no proof that the user still exists. When the IdP has deleted the user, AM removes it from the user groups of the tenant, and then other parts of the platform clean up. If the deletion at the IdP fails in any other way than a clear refusal, the user may be gone or not, and the answer is 503 with a detail that says so. Until this is settled the user stays in its groups and cannot be added to another one. Repeat the request to finish the deletion. If nobody does, AM asks the IdP after about five minutes whether the user still exists; it never deletes a user on its own. AM records each step of a deletion, and takes turns for that with the changes of user groups in the tenant. If they keep the database busy, the answer is 409 (`context.reason = SERIALIZATION_CONFLICT`), and if too many of them wait, in the tenant or in all tenants together, it is 503 with `Retry-After`. The request can be repeated then, also when the IdP has deleted the user already. Both can happen also in a deployment that does not use user groups, when many users are deleted at once.",
         "operationId": "account_management.delete_tenant_user",
         "parameters": [
           {
@@ -35205,7 +35565,7 @@
                 }
               }
             },
-            "description": "Other changes in the tenant kept the database busy; the IdP was not asked to delete the user, and the request can be repeated"
+            "description": "Other changes in the tenant kept the database busy; the request can be repeated"
           },
           "429": {
             "content": {
@@ -35245,7 +35605,7 @@
                 }
               }
             },
-            "description": "IdP unavailable (transport failure or timeout), or too many changes in the tenant are waiting; in the second case the IdP was not asked to delete the user, and the request can be repeated"
+            "description": "IdP unavailable (transport failure or timeout), too many changes are waiting, or the cleanup after the deletion is not finished; the request can be repeated"
           }
         },
         "security": [

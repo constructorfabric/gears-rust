@@ -85,7 +85,7 @@ Adding someone to a group that holds a role gives that person the role. Without 
 - The grant authority refuses (403 with its reason) or cannot answer (503).
 - The stored grant mode is not the mode of this process (503). Sending the request again to this process does not help.
 - The user is being deleted or the group is being deleted (409).
-- A member was removed from the group during the checks, or they took longer than the deadline (409 with `GROUP_CHANGED`). The answer is not stored, so the caller can send the same request with the same key again.
+- During the checks the same user was removed from the group, or a deletion of the group began and was blocked, or the checks took longer than the deadline (409 with `GROUP_CHANGED`). The answer is not stored, so the caller can send the same request with the same key again.
 - The user already belongs to the maximum number of groups (429 with a quota subject).
 
 **Steps**:
@@ -122,11 +122,15 @@ An addition runs once and never starts again by itself. Somebody can have remove
 4. [x] - `p1` - Open the tenant write transaction and look for a stored answer - `inst-remove-tx`
 5. [x] - `p1` - DB: SELECT user_groups (tenant, group, caller scope), also in state `deleting` - `inst-remove-group`
 6. [x] - `p1` - DB: DELETE user_group_memberships (tenant, group, user) - `inst-remove-delete`
-7. [x] - `p1` - DB: UPDATE user_groups (membership revision plus one), also when no link existed, so that an addition already in progress cannot commit - `inst-remove-revision`
-8. [x] - `p1` - Record the replay answer, and audit intent if a link was deleted, then commit. A removal without a link changes no membership and leaves no audit event, like a rename to the same name. It still advances the revision - `inst-remove-commit`
+7. [x] - `p1` - DB: UPSERT user_group_removals (tenant, group, user, write revision of the tenant, database time), also when no link existed, so that an addition of this user already in progress cannot commit - `inst-remove-revision`
+8. [x] - `p1` - Record the replay answer, and audit intent if a link was deleted, then commit. A removal without a link changes no membership and leaves no audit event, like a rename to the same name. A stored answer writes nothing - `inst-remove-commit`
 9. [x] - `p1` - **RETURN** 204 - `inst-remove-return`
 
-Removal never asks the IdP or the grant authority. It works for a user who no longer exists, while either of them is down and while `user_groups.enabled` is off. It ends every addition whose checks have begun, that is, which has its snapshot. It cannot end a request for which AM has checked nothing yet: such an addition counts as one that was sent after the removal.
+Removal never asks the IdP or the grant authority. It works for a user who no longer exists, while either of them is down and while `user_groups.enabled` is off. It ends every addition of the same user to the same group whose checks have begun, that is, which has its snapshot. It cannot end a request for which AM has checked nothing yet: such an addition counts as one that was sent after the removal.
+
+Additions of other users go on. Otherwise somebody with nothing but the permission to remove could stop all additions to a group by removing users who are not in it, and a synchronization that adds and removes members at the same time would have to repeat its additions.
+
+A row of `user_group_removals` stays for five minutes, by the clock of the database. No addition lives as long, because its deadline is 60 seconds after its snapshot by the same clock. The retention deletes older rows in batches. The row of a pair also goes with its group.
 
 ### Look Up Links
 
@@ -161,15 +165,16 @@ Removal never asks the IdP or the grant authority. It works for a user who no lo
 
 **Input**: Tenant, group, user, caller scope
 
-**Output**: Membership revision, grant mode and deadline
+**Output**: Membership revision, write revision of the tenant, grant mode and deadline
 
 **Steps**:
 1. [x] - `p1` - Read everything below in one read transaction on the primary - `inst-snap-open`
 2. [x] - `p1` - DB: SELECT user_groups (tenant, group, caller scope), refuse an absent group as not found and a `deleting` group as a conflict - `inst-snap-group`
 3. [x] - `p1` - DB: SELECT pending_user_deprovisions (tenant, user) and refuse with a conflict if a record exists - `inst-snap-retirement`
 4. [x] - `p1` - DB: SELECT user_group_grant_mode. Fail as unavailable if it differs from the mode of this process or is not stored, and log both modes as an error - `inst-snap-mode`
-5. [x] - `p1` - Take the time from the database and set the deadline 60 seconds later - `inst-snap-deadline`
-6. [x] - `p1` - Release the connection and **RETURN** the snapshot - `inst-snap-return`
+5. [x] - `p1` - DB: SELECT user_group_write_state (tenant). The write revision is 0 when there is no row yet - `inst-snap-write-revision`
+6. [x] - `p1` - Take the time from the database and set the deadline 60 seconds later - `inst-snap-deadline`
+7. [x] - `p1` - Release the connection and **RETURN** the snapshot - `inst-snap-return`
 
 ### Delegation Check
 
@@ -198,10 +203,10 @@ Removal never asks the IdP or the grant authority. It works for a user who no lo
 **Steps**:
 1. [x] - `p1` - Open the tenant write transaction through `algo-group-management-tenant-write` - `inst-commit-tx`
 2. [x] - `p1` - Look for a stored answer through `algo-group-management-replay` a second time and **RETURN** replayed if found - `inst-commit-replay`
-3. [x] - `p1` - Take the database time after the lock is held, not the start time of the transaction - `inst-commit-time`
-4. [x] - `p1` - Read the group and the retirement record again, and refuse if the group or the user is being deleted - `inst-commit-recheck`
-5. [x] - `p1` - Read the grant mode again. **RETURN** unavailable if it differs from the mode of this process or is not stored, and log both modes as an error - `inst-commit-mode`
-6. [x] - `p1` - **IF** the time is past the deadline or the revision changed **RETURN** out of date - `inst-commit-stale`
+3. [x] - `p1` - Read the group and the retirement record again, and refuse if the group or the user is being deleted - `inst-commit-recheck`
+4. [x] - `p1` - Read the grant mode again. **RETURN** unavailable if it differs from the mode of this process or is not stored, and log both modes as an error - `inst-commit-mode`
+5. [x] - `p1` - Look for a removal of the user in user_group_removals (tenant, group, user), and only then take the database time. The retention deletes that row and the retirement record without a turn, each after the deadline of every addition that it concerns. With an earlier time the addition would miss a record that goes in between - `inst-commit-time`
+6. [x] - `p1` - **IF** the time is past the deadline, the membership revision changed, or the removal has a higher revision than the write revision of the snapshot, **RETURN** out of date - `inst-commit-stale`
 7. [x] - `p1` - **IF** the link exists, commit the replay answer and **RETURN** committed - `inst-commit-existing`
 8. [x] - `p1` - Count the user's groups in the tenant and refuse at the configured maximum - `inst-commit-capacity`
 9. [x] - `p1` - DB: INSERT user_group_memberships (tenant, group, user). Leave the membership revision as it is - `inst-commit-insert`
@@ -209,7 +214,7 @@ Removal never asks the IdP or the grant authority. It works for a user who no lo
 
 The second lookup is not a repetition of the first. A client that got no answer can send its request again while the first one is still being checked. When the first one is committed before the second one, the second one gets the answer of the first. That holds also if the user was removed in between, and then the removal stays.
 
-An addition only compares the revision, so two people can be added to one group at the same time and each needs one IdP call and one guard call.
+An addition changes neither the membership revision nor user_group_removals, so two people can be added to one group at the same time and each needs one IdP call and one guard call. The membership revision belongs to the state of the group. It advances when a deletion of the group begins, and that ends every addition in progress.
 
 ### Grant Mode at Startup
 
@@ -287,7 +292,7 @@ While `user_groups.enabled` is off, an addition **MUST** be refused as a failed 
 
 **Touches**:
 - API: `PUT, DELETE /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}/members/{user_id}`
-- DB Table: `cpt-cf-user-groups-dbtable-user-group-memberships`
+- DB Table: `cpt-cf-user-groups-dbtable-user-group-memberships`, `cpt-cf-user-groups-dbtable-user-group-removals`
 - Entities: `UserGroupMembership`
 
 ### Lookups
@@ -334,7 +339,9 @@ The repository **MUST** contain a grant authority for tests that assigns roles t
 
 - [x] Assigning a role before a user joins and after a user joined give the same decision for the same administrator. A race of the two never leaves a member with a role the administrator could not assign.
 - [x] Two users added to one group at the same time both end up in it. Each addition makes one IdP call and one guard call.
-- [x] A removal during the checks of an addition makes that addition fail with 409 `GROUP_CHANGED`, also if the user was a member before and if the removal found no link. The user is not in the group afterwards unless a new request adds the user. That request may have the same key.
+- [x] A removal of the same user during the checks of an addition makes that addition fail with 409 `GROUP_CHANGED`, also if the user was a member before and if the removal found no link. The user is not in the group afterwards unless a new request adds the user. That request may have the same key.
+- [x] Removals of other users during the checks of an addition, members or not, do not disturb it. Neither does a removal of the same user from another group, or one from before the snapshot.
+- [x] A removal is forgotten after five minutes and with its group.
 - [x] An addition that takes longer than 60 seconds does not commit.
 - [x] A lost answer followed by a repeat of the same keyed request leaves one link. Within 24 hours a removal in between is not undone by that repeat. A request with a new key adds the user again.
 - [x] An addition without a key gives 400 and calls neither the IdP nor the grant authority.

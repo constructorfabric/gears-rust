@@ -7,10 +7,10 @@
 //!
 //! Two backends are wired:
 //!
-//! * `setup_sqlite` — in-memory `SQLite`, always available. The
-//!   migration set is FK-free (`toolkit-db` does not enable
-//!   `PRAGMA foreign_keys`), so anomalous shapes (orphans, cycles,
-//!   dangling closure rows) are reachable via plain `SecureORM`
+//! * `setup_sqlite` — in-memory `SQLite`, always available. `SQLite`
+//!   enforces foreign keys there, but the migration set declares none
+//!   for `tenants` and `tenant_closure`, so anomalous shapes (orphans,
+//!   cycles, dangling closure rows) are reachable via plain `SecureORM`
 //!   inserts without DDL acrobatics.
 //! * [`pg::bring_up_postgres`] — real Postgres via `testcontainers`,
 //!   gated behind `#[cfg(feature = "integration")]`. The Postgres schema
@@ -43,15 +43,23 @@
     unused_macros,
 )]
 
+#[macro_use]
+pub mod deletion_record;
 pub mod driver_log;
 #[path = "../../src/test_support/event_lines.rs"]
 pub mod event_lines;
 pub mod grant_authority;
 #[macro_use]
+pub mod group_deletion;
+#[macro_use]
 pub mod membership;
+#[macro_use]
+pub mod orphans;
 #[macro_use]
 pub mod reader;
 pub mod rest;
+#[macro_use]
+pub mod user_retirement;
 
 use std::sync::Arc;
 use toolkit_gts::gts_id;
@@ -852,9 +860,12 @@ use account_management::domain::tenant::resource_checker::InertResourceOwnership
 use account_management::domain::tenant::service::TenantService;
 use account_management::domain::tenant_type::inert_tenant_type_checker;
 use account_management::domain::user::service::UserService;
+use account_management::domain::user_group::deletion::service::UserGroupDeletionService;
 use account_management::domain::user_group::membership::service::UserGroupMembershipService;
 use account_management::domain::user_group::service::UserGroupService;
-use account_management::infra::storage::repo_impl::{ConversionRepoImpl, MetadataRepoImpl};
+use account_management::infra::storage::repo_impl::{
+    ConversionRepoImpl, MetadataRepoImpl, PendingDeprovisionRepoImpl,
+};
 use account_management_sdk::{
     IdpDeprovisionTenantRequest, IdpDeprovisionUserRequest, IdpListServiceAccountsRequest,
     IdpListUsersRequest, IdpPluginClient, IdpProvisionFailure, IdpProvisionResult,
@@ -1474,6 +1485,7 @@ pub struct TestServices {
     pub user_service: Arc<UserService>,
     pub service_account_service: Arc<ServiceAccountService>,
     pub user_group_service: Arc<UserGroupService>,
+    pub user_group_deletion_service: Arc<UserGroupDeletionService>,
     pub user_group_membership_service: Arc<UserGroupMembershipService>,
     pub conversion_service: Arc<ConversionService>,
 }
@@ -1593,12 +1605,17 @@ pub fn build_services_with_enforcers(
         ),
     );
 
-    let user_service = Arc::new(UserService::new(
-        Arc::clone(&harness.repo) as Arc<dyn TenantRepo>,
-        Arc::clone(&idp),
-        Arc::clone(&types_registry) as _,
-        mock_enforcer(),
-    ));
+    let deletions =
+        PendingDeprovisionRepoImpl::new(Arc::clone(&harness.provider), Arc::clone(&harness.outbox));
+    let user_service = Arc::new(
+        UserService::new(
+            Arc::clone(&harness.repo) as Arc<dyn TenantRepo>,
+            Arc::clone(&idp),
+            Arc::clone(&types_registry) as _,
+            mock_enforcer(),
+        )
+        .with_pending_deprovisions(Arc::new(deletions)),
+    );
 
     let service_account_service = Arc::new(ServiceAccountService::new(
         Arc::clone(&harness.repo) as Arc<dyn TenantRepo>,
@@ -1633,6 +1650,7 @@ pub fn build_services_with_enforcers(
         user_service,
         service_account_service,
         user_group_service: groups::service(harness, mock_enforcer()),
+        user_group_deletion_service: group_deletion::service_without_grants(harness),
         user_group_membership_service: membership::service_without_grants(harness, idp),
         conversion_service,
     }
@@ -1677,6 +1695,7 @@ pub fn router_with(services: &TestServices, openapi: &dyn OpenApiRegistry) -> Ro
         Arc::clone(&services.user_service),
         Arc::clone(&services.service_account_service),
         Arc::clone(&services.user_group_service),
+        Arc::clone(&services.user_group_deletion_service),
         Arc::clone(&services.user_group_membership_service),
         Arc::clone(&services.conversion_service),
     )
@@ -1700,7 +1719,9 @@ pub mod groups {
     use account_management::domain::user_group::replay::Written;
     use account_management::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
     use account_management::domain::user_group::service::UserGroupService;
-    use account_management::infra::storage::entity::{user_group_memberships, user_groups};
+    use account_management::infra::storage::entity::{
+        user_group_memberships, user_group_removals, user_groups,
+    };
     use account_management::infra::storage::repo_impl::{AmDbProvider, UserGroupRepoImpl};
     use account_management::infra::user_group::outbox::{
         self, AUDIT_PARTITIONS, AUDIT_QUEUE, OUTBOX_TABLE_PREFIX,
@@ -1946,6 +1967,39 @@ pub mod groups {
             .into_iter()
             .map(|link| link.user_id)
             .collect()
+    }
+
+    /// Store a removal of this moment past AM.
+    pub async fn insert_removal(
+        provider: &AmDbProvider,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) {
+        let removal = user_group_removals::ActiveModel {
+            tenant_id: ActiveValue::Set(tenant_id),
+            group_id: ActiveValue::Set(group_id),
+            user_id: ActiveValue::Set(user_id),
+            revision: ActiveValue::Set(1),
+            removed_at: ActiveValue::Set(OffsetDateTime::now_utc()),
+        };
+        let conn = provider.conn().expect("conn");
+        secure_insert::<user_group_removals::Entity>(removal, &AccessScope::allow_all(), &conn)
+            .await
+            .expect("insert a removal");
+    }
+
+    /// The removals that are remembered in all tenants, by their numbers.
+    pub async fn stored_removals(provider: &AmDbProvider) -> Vec<user_group_removals::Model> {
+        let conn = provider.conn().expect("conn");
+        let mut removals = user_group_removals::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .all(&conn)
+            .await
+            .expect("read removals");
+        removals.sort_unstable_by_key(|removal| removal.revision);
+        removals
     }
 
     /// What a request without an `Idempotency-Key` records.
@@ -2385,7 +2439,7 @@ pub mod pg {
     use std::time::Duration;
 
     use anyhow::Result;
-    use sea_orm::ConnectionTrait;
+    use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
     use testcontainers::{ContainerRequest, ImageExt, runners::AsyncRunner};
     use testcontainers_modules::postgres::Postgres;
     use toolkit_db::migration_runner::run_migrations_for_testing;
@@ -2429,6 +2483,78 @@ pub mod pg {
         /// If the server refuses the connection.
         pub async fn another_pool(&self, connections: u32) -> Arc<AmDbProvider> {
             super::pool(&format!("{}/app", self.server), connections).await
+        }
+
+        /// Wait until this many sessions wait for a lock.
+        ///
+        /// # Panics
+        ///
+        /// If they do not within 20 seconds.
+        pub async fn until_waiting(&self, sessions: i64) {
+            let waiting =
+                "SELECT count(*) AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock'";
+            let seen = tokio::time::timeout(Duration::from_secs(20), async {
+                while self.count(waiting).await != sessions {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            seen.await.expect("the sessions wait in time");
+        }
+
+        /// The number that this query gives as `n`.
+        ///
+        /// # Panics
+        ///
+        /// If the query fails.
+        pub async fn count(&self, sql: &str) -> i64 {
+            let statement = Statement::from_string(DbBackend::Postgres, sql);
+            let row = self.ddl_conn.query_one_raw(statement).await;
+            let row = row.expect("query").expect("one row");
+            row.try_get("", "n").expect("a number")
+        }
+
+        /// The plan that Postgres makes for a statement with these values.
+        /// Nothing in the settings forbids another one.
+        ///
+        /// # Panics
+        ///
+        /// If the statement is wrong or there are too few values.
+        pub async fn plan(&self, sql: &str, values: &str) -> String {
+            self.explain("auto", sql, values).await
+        }
+
+        /// The plan for any values, which Postgres makes for a statement that it
+        /// runs often. It cannot use what it knows about the values.
+        ///
+        /// # Panics
+        ///
+        /// As [`Self::plan`].
+        pub async fn generic_plan(&self, sql: &str, values: &str) -> String {
+            self.explain("force_generic_plan", sql, values).await
+        }
+
+        async fn explain(&self, mode: &str, sql: &str, values: &str) -> String {
+            let tx = self.ddl_conn.begin().await.expect("begin");
+            let arguments = if values.is_empty() {
+                String::new()
+            } else {
+                format!("({values})")
+            };
+            for sql in [
+                format!("SET LOCAL plan_cache_mode = {mode}"),
+                format!("PREPARE statement AS {sql}"),
+            ] {
+                tx.execute_unprepared(&sql).await.expect("prepare");
+            }
+            let explain = format!("EXPLAIN EXECUTE statement{arguments}");
+            let explain = Statement::from_string(DbBackend::Postgres, explain);
+            let rows = tx.query_all_raw(explain).await.expect("explain");
+            let lines = rows.iter().map(|row| row.try_get_by_index::<String>(0));
+            let lines: Result<Vec<_>, _> = lines.collect();
+            tx.execute_unprepared("DEALLOCATE statement")
+                .await
+                .expect("deallocate");
+            lines.expect("text").join("\n")
         }
 
         /// The DSN of an empty database on the same server.

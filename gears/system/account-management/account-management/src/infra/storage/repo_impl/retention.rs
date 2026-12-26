@@ -8,12 +8,13 @@
 //! primitive.
 //!
 //! `delete_expired_operations` removes the stored answers of user-group
-//! requests once they have expired. It needs no claim: a row that a second
-//! replica deletes too is simply gone.
+//! requests once they have expired, and `delete_old_removals` the removals of
+//! members that no addition can have missed any more. They need no claim: a row
+//! that a second replica deletes too is simply gone.
 
 use std::time::Duration;
 
-use sea_orm::sea_query::{Expr, Query};
+use sea_orm::sea_query::{Expr, ExprTrait, Query};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, Order, QueryFilter};
 use time::OffsetDateTime;
 use toolkit_db::secure::{
@@ -25,9 +26,11 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::tenant::retention::{TenantProvisioningRow, TenantRetentionRow};
-use crate::infra::storage::entity::{tenants, user_group_operations};
+use crate::domain::user_group::membership::model::REMOVAL_LIFETIME;
+use crate::infra::storage::entity::{tenants, user_group_operations, user_group_removals};
 
 use super::helpers::{RETENTION_CLAIM_TTL, map_scope_err};
+use super::pending_deprovision::{instant, is_older};
 use super::{AmDbProvider, TenantRepoImpl};
 
 /// Apply the leaf-first ORDER BY chain used by `scan_retention_due`:
@@ -406,8 +409,8 @@ pub(super) async fn clear_retention_claim(
 }
 
 /// Delete up to `limit` rows of `user_group_operations` that
-/// expired at `now` or before. An unfinished operation has no expiry, so it
-/// is never among them.
+/// expired at `now` or before: stored answers, and deletions of groups that are
+/// over. An unfinished deletion has no expiry, so it is never among them.
 pub(super) async fn delete_expired_operations(
     db: &AmDbProvider,
     now: OffsetDateTime,
@@ -423,6 +426,35 @@ pub(super) async fn delete_expired_operations(
     let conn = db.conn()?;
     let deleted = user_group_operations::Entity::delete_many()
         .filter(user_group_operations::Column::OperationId.in_subquery(expired))
+        .secure()
+        // Rows of every tenant: this is a background task of AM itself.
+        .scope_with(&AccessScope::allow_all())
+        .exec(&conn)
+        .await
+        .map_err(map_scope_err)?;
+    Ok(deleted.rows_affected)
+}
+
+/// Delete up to `limit` rows of `user_group_removals` that are older than
+/// [`REMOVAL_LIFETIME`] by the clock of the database, the oldest first.
+pub(super) async fn delete_old_removals(db: &AmDbProvider, limit: u64) -> Result<u64, DomainError> {
+    use user_group_removals::{Column, Entity};
+    let backend = db.db().backend();
+    let key = [Column::TenantId, Column::GroupId, Column::UserId];
+    let old = Condition::all().add(is_older(backend, Column::RemovedAt, REMOVAL_LIFETIME));
+    let batch = Query::select()
+        .columns(key)
+        .from(Entity)
+        .cond_where(old.clone())
+        .order_by_expr(instant(backend, Column::RemovedAt), Order::Asc)
+        .limit(limit)
+        .to_owned();
+    let conn = db.conn()?;
+    let deleted = Entity::delete_many()
+        // The condition is there twice. Postgres checks only the outer one again
+        // for a row that another transaction has changed meanwhile, and that can
+        // be a new removal of the same user.
+        .filter(old.add(Expr::tuple(key.map(Expr::col)).in_subquery(batch)))
         .secure()
         // Rows of every tenant: this is a background task of AM itself.
         .scope_with(&AccessScope::allow_all())

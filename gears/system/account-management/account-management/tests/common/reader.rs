@@ -152,7 +152,7 @@ pub async fn a_group_that_is_being_deleted_still_counts_and_gets_no_role(harness
     assert!(answer.expect("an answer"));
     assert_eq!(log.statements().len(), 1, "{log:?}");
 
-    m.start_group_deletion(group).await;
+    m.begin_deletion(group).await;
 
     assert!(!m.can_get_a_role(group).await.expect("an answer"));
     assert_eq!(m.groups_of(user).await, [group]);
@@ -187,7 +187,7 @@ pub async fn without_group_grants_the_links_still_count(harness: Harness) {
     let (group, deleting, user) = (m.group().await, m.group().await, m.user());
     assert_fresh(m.add(group, user).await);
     m.link(m.tenant, deleting, user).await;
-    m.start_group_deletion(deleting).await;
+    m.begin_deletion(deleting).await;
 
     for group in [group, deleting, Uuid::new_v4()] {
         assert!(!m.can_get_a_role(group).await.expect("an answer"));

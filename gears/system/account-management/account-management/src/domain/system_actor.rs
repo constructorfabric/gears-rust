@@ -29,7 +29,8 @@
 //!    must add a new factory here, which is a review-magnet.
 //! 2. **Construction-site observability.** Each factory emits a
 //!    `tracing::info!(target: "am.system_actor", site = …, …)` line
-//!    on every call. A future audit pipeline can subscribe to that
+//!    on every call ([`for_orphan_report`], which only reads, at level
+//!    `debug`). A future audit pipeline can subscribe to that
 //!    target and reconcile every system-actor invocation against the
 //!    legitimate-sites list; without per-site logging there is no
 //!    wire signal to audit.
@@ -51,10 +52,16 @@
 //! * [`for_erasure_redelivery`] — the `TenantErased` the hard-delete
 //!   retention sweep delivers again to the principal-lifecycle hooks for
 //!   an erased tenant.
+//! * [`for_user_deletion_sweep`] — the point read, the Resource Group
+//!   cleanup and the principal-lifecycle hooks of a user deletion that
+//!   nobody goes on with.
+//! * [`for_orphan_report`] — the point reads of the members of user groups
+//!   that tell whether these users still exist.
 //!
 //! `delete_user`'s RG membership cleanup used to mint a `for_user_cleanup`
 //! system actor here; VHP-190 moved it to run under the caller's context
-//! (it is a caller-initiated flow), so no system actor is needed for it.
+//! (it is a caller-initiated flow). Only the sweep, which has no caller, runs
+//! it under a system actor.
 
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -156,6 +163,34 @@ pub(crate) fn for_erasure_redelivery(tenant_id: Uuid) -> SecurityContext {
     build_inner(None)
 }
 
+/// Sweep over user deletions — what is left of a deletion in `tenant_id` that
+/// nobody goes on with. AM never asks the `IdP` to delete a user under this
+/// actor.
+#[must_use]
+pub(crate) fn for_user_deletion_sweep(tenant_id: Uuid) -> SecurityContext {
+    tracing::info!(
+        target: "am.system_actor",
+        site = "user_deletion_sweep",
+        tenant_id = %tenant_id,
+        "am system actor constructed",
+    );
+    build_inner(Some(tenant_id))
+}
+
+/// Report of links without a user — the point reads of members of user groups
+/// in `tenant_id`. A pass needs one for each tenant that it meets, every minute
+/// and also when nothing is wrong. So its line has the level `debug`.
+#[must_use]
+pub(crate) fn for_orphan_report(tenant_id: Uuid) -> SecurityContext {
+    tracing::debug!(
+        target: "am.system_actor",
+        site = "orphan_report",
+        tenant_id = %tenant_id,
+        "am system actor constructed",
+    );
+    build_inner(Some(tenant_id))
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -166,7 +201,7 @@ mod tests {
     //! * Tenant-bound factories carry the supplied tenant id; the
     //!   platform-scoped factory uses [`Uuid::nil`].
     //!
-    //! A future contributor adding a fifth tenant-bound factory MUST
+    //! A future contributor adding another tenant-bound factory MUST
     //! extend this test block — otherwise the new path could drift on
     //! one of these three properties without trial-firing.
     use super::*;
@@ -178,6 +213,8 @@ mod tests {
             ("bootstrap", for_bootstrap(tenant)),
             ("provisioning_reaper", for_provisioning_reaper(tenant)),
             ("retention_sweep", for_retention_sweep(tenant)),
+            ("user_deletion_sweep", for_user_deletion_sweep(tenant)),
+            ("orphan_report", for_orphan_report(tenant)),
         ] {
             assert_eq!(
                 ctx.subject_id(),

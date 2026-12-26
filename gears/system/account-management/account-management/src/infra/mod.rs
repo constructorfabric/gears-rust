@@ -8,7 +8,8 @@
 //! compatibility barrier, and the dev / test [`idp::NoopIdpProvider`]
 //! fallback that the gear wires when no
 //! [`account_management_sdk::IdpPluginClient`] plugin is
-//! registered in `ClientHub`.
+//! registered in `ClientHub`. [`retirement`] is the background task that ends
+//! deletions which have stopped on the way.
 
 pub mod canonical_mapping;
 pub mod error_conv;
@@ -17,6 +18,7 @@ pub mod idp;
 pub mod lease;
 pub mod metrics;
 pub mod principal_lifecycle;
+pub mod retirement;
 pub mod rg;
 pub mod sdk_error_mapping;
 pub mod storage;

@@ -153,7 +153,9 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
              not the platform root \
              (`root_tenant_cannot_delete`). Returns 204 No Content on success; the \
              caller can re-read the post-delete projection (status=`deleted`, \
-             `deleted_at` set) via `GET /tenants/{tenant_id}`.",
+             `deleted_at` set) via `GET /tenants/{tenant_id}`. 503 with `Retry-After` means \
+             that too many changes of user groups, users and tenants were waiting. Nothing \
+             was changed and the request can be repeated.",
         )
         .tag(API_TAG)
         .authenticated()

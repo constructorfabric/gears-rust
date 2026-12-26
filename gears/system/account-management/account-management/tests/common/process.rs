@@ -239,6 +239,8 @@ silent! { ResourceGroupTenantOwnership:
 pub struct Process {
     /// The section `user_groups` of the configuration of AM.
     pub user_groups: Value,
+    /// The section `retention` of the same.
+    pub retention: Value,
     pub am_first: bool,
     pub authority: Option<Arc<AuthorityGear>>,
     pub policy: AssignmentPolicy,
@@ -247,6 +249,8 @@ pub struct Process {
     pub idp: Option<Arc<dyn IdpPluginClient>>,
     /// Decides about every request in the process.
     pub authorization: Arc<dyn AuthZResolverApi>,
+    /// More GTS types of other gears, with their schemas.
+    pub types: Vec<(String, Value)>,
     /// Stands for Resource Group, whose own gear runs too.
     pub silent_rg: Option<Arc<SilentResourceGroup>>,
     /// Stops the process at any time.
@@ -257,12 +261,14 @@ impl Process {
     pub fn without_authority(mode: &str) -> Self {
         Self {
             user_groups: json!({ "grants": { "mode": mode } }),
+            retention: json!({}),
             am_first: false,
             authority: None,
             policy: AssignmentPolicy::RosterIndependent,
             second_authority: false,
             idp: None,
             authorization: mock_policy(),
+            types: Vec::new(),
             silent_rg: None,
             stop: CancellationToken::new(),
         }
@@ -334,7 +340,7 @@ impl Data {
 
     /// Do `work` in the database of AM between two processes, and close it again.
     /// `SQLite` locks the file while a second pool is opened or closed, so no
-    /// process may run then, and none may start before the end.
+    /// process may run then. `work` can run a process, from its start to its end.
     pub async fn in_am<T>(&self, work: impl AsyncFnOnce(&Harness) -> T) -> T {
         let harness = self.am().await;
         let done = work(&harness).await;
@@ -367,6 +373,9 @@ impl Data {
         let hub = Arc::new(ClientHub::new());
         let registry = Arc::new(MockTypesRegistry::new());
         registry.seed_inventory();
+        for (id, schema) in &process.types {
+            registry.seed(id, schema.clone());
+        }
         registry.install(&hub);
         if let Some(idp) = &process.idp {
             registry.seed(HARNESS_TENANT_TYPE_ID, json!({ "type": "object" }));
@@ -390,7 +399,10 @@ impl Data {
         let config = Config(HashMap::from([
             (
                 AM,
-                json!({ "config": { "user_groups": process.user_groups } }),
+                json!({ "config": {
+                    "user_groups": process.user_groups,
+                    "retention": process.retention,
+                } }),
             ),
             (AUTHORITY, json!({ "config": { "policy": process.policy } })),
         ]));

@@ -8,10 +8,9 @@
 //!   lets N tasks attempt `acquire` simultaneously without the
 //!   `SQLite` single-writer serialisation; the lease primitive must
 //!   produce exactly one winner and `LeaseHeld` for every loser.
-//! * **SERIALIZABLE 40001 retry under contention.** The acquire
-//!   path's `transaction_with_retry` wraps the SELECT-then-UPDATE
-//!   pattern in a SERIALIZABLE tx; peer steals trigger 40001
-//!   aborts that retry transparently.
+//! * **An overtaken holder.** A steal can commit after the holder has
+//!   begun its transaction. The work of both then conflicts under
+//!   `SERIALIZABLE`, and only one of them commits.
 //! * **Mid-tx fence rollback.** The `with_ack_in_tx` body can be
 //!   interrupted by a peer steal between the work and the fence
 //!   SELECT — under PG, the steal can commit while the holder's
@@ -59,50 +58,55 @@ const TRACER_KEY: &str = "with-ack-tx-tracer";
 // Concurrent acquire — exactly one winner
 // ---------------------------------------------------------------------
 
+/// First for a lease that nobody has ever held, and then for one that is over.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_managers_one_wins() {
     const TASK_COUNT: usize = 16;
     let h = bring_up_postgres().await.expect("postgres testcontainer");
     let db = h.provider.db();
 
-    let barrier = Arc::new(tokio::sync::Barrier::new(TASK_COUNT));
-    let mut handles = Vec::with_capacity(TASK_COUNT);
-    for _ in 0..TASK_COUNT {
-        let db = db.clone();
-        let barrier = Arc::clone(&barrier);
-        handles.push(tokio::spawn(async move {
-            barrier.wait().await;
-            LeaseManager::new(db)
-                .acquire(KEY, Duration::from_mins(1))
-                .await
-        }));
-    }
-
-    let mut ok = 0_usize;
-    let mut held = 0_usize;
-    let mut other = Vec::new();
-    for h in handles {
-        match h.await.expect("join") {
-            Ok(_guard) => ok += 1,
-            Err(CoordError::LeaseHeld) => held += 1,
-            Err(other_err) => other.push(format!("{other_err:?}")),
+    for round in ["free", "expired"] {
+        if round == "expired" {
+            expire(&h.provider, KEY).await;
         }
+        let barrier = Arc::new(tokio::sync::Barrier::new(TASK_COUNT));
+        let mut handles = Vec::with_capacity(TASK_COUNT);
+        for _ in 0..TASK_COUNT {
+            let db = db.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                LeaseManager::new(db)
+                    .acquire(KEY, Duration::from_mins(1))
+                    .await
+            }));
+        }
+
+        let mut ok = 0_usize;
+        let mut held = 0_usize;
+        let mut other = Vec::new();
+        for h in handles {
+            match h.await.expect("join") {
+                Ok(_guard) => ok += 1,
+                Err(CoordError::LeaseHeld) => held += 1,
+                Err(other_err) => other.push(format!("{other_err:?}")),
+            }
+        }
+        assert!(
+            other.is_empty(),
+            "{round}: no acquire may fail with a non-LeaseHeld variant: {other:?}"
+        );
+        assert_eq!(
+            ok, 1,
+            "{round}: exactly one task wins acquire (got {ok} of {TASK_COUNT})"
+        );
+        assert_eq!(
+            held,
+            TASK_COUNT - 1,
+            "{round}: every other task surfaces LeaseHeld (got {held} of {})",
+            TASK_COUNT - 1
+        );
     }
-    assert!(
-        other.is_empty(),
-        "no acquire may fail with a non-LeaseHeld variant under \
-         PG SERIALIZABLE retry: {other:?}"
-    );
-    assert_eq!(
-        ok, 1,
-        "exactly one task wins acquire (got {ok} of {TASK_COUNT})"
-    );
-    assert_eq!(
-        held,
-        TASK_COUNT - 1,
-        "every other task surfaces LeaseHeld (got {held} of {})",
-        TASK_COUNT - 1
-    );
 }
 
 // ---------------------------------------------------------------------
@@ -186,6 +190,49 @@ async fn fence_blocks_orphaned_writer() {
     assert!(
         tracer.is_none(),
         "tracer row must NOT survive a LeaseLost rollback under PG"
+    );
+}
+
+/// The lease is taken over after the holder has begun its transaction, so the
+/// fence cannot see it. The new holder does the same work and commits first. The
+/// old one must not commit beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_overtaken_holder_does_not_commit_the_same_work() {
+    let h = bring_up_postgres().await.expect("postgres testcontainer");
+    let mgr = LeaseManager::new(h.provider.db());
+    let minute = Duration::from_mins(1);
+    let old = mgr.acquire(KEY, minute).await.expect("acquire");
+    let (has_read, mut old_has_read) = tokio::sync::watch::channel(false);
+    let (committed, new_has_committed) = tokio::sync::watch::channel(false);
+    let old = tokio::spawn(async move {
+        old.with_ack_in_tx(DummyErr::db_err, |tx| {
+            let (has_read, mut new_has_committed) = (has_read.clone(), new_has_committed.clone());
+            Box::pin(async move {
+                let missing = !has_tracer(tx).await?;
+                has_read.send_replace(true);
+                let go = new_has_committed.wait_for(|committed| *committed).await;
+                go.expect("the test goes on");
+                if missing {
+                    insert_tracer(tx).await?;
+                }
+                Ok(())
+            })
+        })
+        .await
+    });
+    let read = old_has_read.wait_for(|has_read| *has_read).await;
+    read.expect("the old holder reads");
+    expire(&h.provider, KEY).await;
+
+    let new = mgr.acquire(KEY, minute).await.expect("take it over");
+    let done = new.with_ack_in_tx(DummyErr::db_err, |tx| Box::pin(insert_tracer(tx)));
+    done.await.expect("the new holder commits");
+    committed.send_replace(true);
+
+    let overtaken = old.await.expect("join");
+    assert!(
+        matches!(overtaken, Err(AckError::LeaseLost)),
+        "{overtaken:?}"
     );
 }
 
@@ -408,6 +455,34 @@ async fn insert_tracer(tx: &toolkit_db::secure::DbTx<'_>) -> Result<(), DummyErr
             other => DummyErr::Custom(format!("scope error: {other:?}")),
         })?;
     Ok(())
+}
+
+async fn has_tracer(tx: &toolkit_db::secure::DbTx<'_>) -> Result<bool, DummyErr> {
+    let tracer = am_leases::Entity::find()
+        .filter(am_leases::Column::Key.eq(TRACER_KEY))
+        .secure()
+        .scope_with(&AccessScope::allow_all())
+        .one(tx)
+        .await;
+    match tracer {
+        Ok(row) => Ok(row.is_some()),
+        Err(toolkit_db::secure::ScopeError::Db(err)) => Err(DummyErr::Db(err)),
+        Err(other) => Err(DummyErr::Custom(format!("scope error: {other:?}"))),
+    }
+}
+
+/// Let the lease end now, as after a holder that did not renew it.
+async fn expire(provider: &Arc<AmDbProvider>, key: &str) {
+    let conn = provider.conn().expect("conn");
+    let past = OffsetDateTime::now_utc() - Duration::from_mins(1);
+    let expired = am_leases::Entity::update_many()
+        .col_expr(am_leases::Column::LockedUntil, Expr::value(past))
+        .filter(am_leases::Column::Key.eq(key))
+        .secure()
+        .scope_with(&AccessScope::allow_all())
+        .exec(&conn)
+        .await;
+    assert_eq!(expired.expect("expire").rows_affected, 1);
 }
 
 async fn read_row(provider: &Arc<AmDbProvider>, key: &str) -> Option<am_leases::Model> {

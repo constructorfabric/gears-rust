@@ -530,7 +530,7 @@ test-eb-kafka: install-tools
 # without it: the stub metrics, and the commit wakes that count nothing.
 TOOLKIT_DB_LANES := toolkit-db-sqlite toolkit-db-sqlite-no-otel toolkit-db-pg toolkit-db-pgq toolkit-db-mysql
 INTEGRATION_LANES := $(TOOLKIT_DB_LANES) users-info-pg usage-collector-pg usage-collector-ch \
-	types-registry-db oagw-db oagw-cluster cluster-pg cluster-redis service-discovery-storage rg-pg settings-service-pg credstore-pg credstore-vault construct-pg \
+	types-registry-db oagw-db oagw-cluster cluster-pg cluster-redis service-discovery-storage rg-pg am-pg settings-service-pg credstore-pg credstore-vault construct-pg \
 	pricing-pg coord-pg products-pg ledger-pg orders-pg eb-gear-db eb-sdk-db quota-enforcement-pg license-enforcement-pg model-registry-pg
 
 ## toolkit-db on SQLite; the examples must still build after the tests.
@@ -651,6 +651,16 @@ lane_args_service-discovery-storage = -p cf-gears-service-discovery --features i
 ## its own postgres container via testcontainers -- see
 ## gears/system/resource-group/resource-group/tests/pg_smoke_test.rs)
 lane_args_rg-pg = -p cf-gears-resource-group --features integration
+
+## The account-management gear's PostgreSQL suites (tests/*_pg.rs): the locks,
+## the plans and the constraints that SQLite does not have. Also the tests of the
+## benchmark benches/membership_reader.rs, whose statistics say whether the read
+## of authorization stays fast, with a small run of all of it. The rest of the
+## crate runs in the default test run. Docker required; every test spins up its
+## own postgres container via testcontainers. No test skips itself: without
+## Docker the container start is an error, so there is no variable that demands
+## Docker. `--test-threads 4`: at most 4 containers run at once.
+lane_args_am-pg = -p cf-gears-account-management --features integration --test-threads 4 -E 'binary(/_pg$$/) | binary(=membership_reader_bench)'
 
 ## The settings-service gear's PostgreSQL suites: the migration chain, the
 ## refused category delete, the declaration purge and the history read over a

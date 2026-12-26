@@ -453,8 +453,9 @@ impl core::error::Error for IdpDeprovisionFailure {}
 /// * `provision_user` / `update_user` / `deprovision_user` /
 ///   `list_users` — exactly one call per public REST request (or
 ///   sibling SDK consumer).
-/// * `get_user` — one call per user read, and one before a
-///   `deprovision_user` to decide whether the tenant has the user.
+/// * `get_user` — one call per user read, one before a
+///   `deprovision_user` to decide whether the tenant has the user, and one
+///   when AM settles a deletion whose outcome it does not know.
 ///
 /// Plugins MUST own their transport-level resilience: retries with
 /// vendor-appropriate backoff, ratelimit handling, circuit breaking
@@ -605,10 +606,19 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     /// with [`IdpUserOperationFailure::Rejected`] before anything about it
     /// changes, never reported as `Ok(())`.
     ///
-    /// A deletion through AM also needs [`Self::get_user`]: AM asks it first
-    /// and calls this method only for a user the tenant has, or to finish an
-    /// earlier deletion. A provider that implements only this method answers
-    /// every deletion with "unsupported".
+    /// [`IdpUserOperationFailure::Rejected`] and
+    /// [`IdpUserOperationFailure::UnsupportedOperation`] promise that nothing
+    /// was deleted and nothing will be: AM forgets the deletion, and the user
+    /// can be added to user groups again. In any doubt, for example after a
+    /// timeout, the answer MUST be [`IdpUserOperationFailure::Unavailable`].
+    /// AM treats every other failure in the same way: the user may be gone. It
+    /// then asks [`Self::get_user`] five minutes after the call began, so
+    /// no request of this call may still be on its way at that time.
+    ///
+    /// AM calls this method only inside a request of an authorized caller, and
+    /// only for a user that [`Self::get_user`] has just returned. A provider
+    /// that implements only this method answers every deletion with
+    /// "unsupported".
     ///
     /// Default impl returns
     /// [`IdpUserOperationFailure::UnsupportedOperation`].
@@ -626,8 +636,10 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     /// Read one user of the supplied tenant by id.
     ///
     /// This is the authoritative answer to "is `user_id` a user of this
-    /// tenant". AM uses it for single-user reads and before it admits a
-    /// user deletion.
+    /// tenant". AM uses it for single-user reads, before it admits a user
+    /// deletion, and to settle one whose outcome is not known. In that case
+    /// `NotFound` removes the user from every user group of the tenant, so it
+    /// MUST NOT stand for a failed read.
     ///
     /// Invariants:
     /// * The work MUST NOT depend on how many users the tenant has. A

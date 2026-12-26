@@ -270,6 +270,7 @@ async fn pg_hard_delete_one_clears_metadata_via_combined_path() {
             Uuid::nil(),
             now,
             Some(Duration::ZERO.unsigned_abs()),
+            Box::new(|| {}),
         )
         .await
         .expect("schedule_deletion");
@@ -279,7 +280,7 @@ async fn pg_hard_delete_one_clears_metadata_via_combined_path() {
         .expect("stamp claim");
 
     h.repo
-        .hard_delete_one(&allow_all(), target, worker, false)
+        .hard_delete_one(&allow_all(), target, worker, false, Box::new(|| {}))
         .await
         .expect("hard_delete_one");
 

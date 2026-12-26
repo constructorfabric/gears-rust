@@ -44,9 +44,11 @@ use arc_swap::ArcSwap;
 use toolkit_macros::domain_model;
 
 // @cpt-begin:cpt-cf-account-management-dod-errors-observability-metric-catalog:p1:inst-dod-metric-catalog-constants
-/// Dependency-call health: `IdP` / Resource Group / GTS / `AuthZ` outbound calls,
-/// the questions to the grant guard of user groups, and the questions of
-/// authorization to AM's reader of user groups.
+/// Dependency-call health by `target`: the outbound calls to the `IdP`, Resource
+/// Group, Types Registry, the tenant-lifecycle and principal-lifecycle hooks of
+/// other gears and the grant guard of user groups. Also the races of the
+/// metadata upsert in AM's own database, and the answers of AM's reader of user
+/// groups to authorization.
 pub const AM_DEPENDENCY_HEALTH: &str = "am_dependency_health_total";
 
 /// Tenant-metadata resolution operations and inheritance policy outcomes.
@@ -134,6 +136,14 @@ pub const AM_HIERARCHY_INTEGRITY_REPAIRED: &str = "am_hierarchy_integrity_repair
 pub const AM_SERIALIZABLE_RETRY: &str = "am_serializable_retry_total";
 // @cpt-end:cpt-cf-account-management-dod-errors-observability-metric-catalog:p1:inst-dod-metric-catalog-constants
 
+/// How long a write to the user groups or to a user deletion of a tenant, or the
+/// deletion of the tenant itself, waited in this process before its transaction,
+/// in milliseconds. `limit` says for what: `tenant` for the other writers of the
+/// tenant, `pool` for the writers of all tenants, who leave some connections of
+/// the pool to the reads and to the audit outbox. `outcome` ∈ `admitted` |
+/// `timeout`; after the second one a request gets 503.
+pub const AM_TENANT_WRITE_WAIT: &str = "am_tenant_write_wait_milliseconds";
+
 /// Live tenant inventory gauge: current tenant row count, broken down
 /// by `status` (provisioning | active | suspended | deleted) and
 /// `self_managed` (true | false). A bare-count gauge, so it carries no
@@ -145,6 +155,36 @@ pub const AM_TENANTS: &str = "am_tenants";
 /// reaper tick alongside [`AM_TENANTS`]. Grows ~O(tenants × depth);
 /// a divergence from that expectation flags closure bloat / stale edges.
 pub const AM_TENANT_CLOSURE_ROWS: &str = "am_tenant_closure_rows";
+
+/// Recorded user deletions by `phase` (`pending` | `confirmed` | `completed`).
+/// A bare-count gauge that every replica refreshes once a minute.
+pub const AM_USER_DELETIONS: &str = "am_user_deletions";
+
+/// Age of the oldest user deletion that is not completed, zero without one.
+/// It grows as long as a deletion cannot be finished.
+pub const AM_USER_DELETION_OLDEST_UNFINISHED: &str = "am_user_deletion_oldest_unfinished_seconds";
+
+/// What the sweep did with user deletions that nobody went on with (`outcome` ∈
+/// `finished` | `withdrawn` | `superseded` | `undecided` | `broken` | `expired`).
+pub const AM_USER_DELETION_SWEEP: &str = "am_user_deletion_sweep_total";
+
+/// User group deletions that are not over. A bare-count gauge that every replica
+/// refreshes once a minute.
+pub const AM_USER_GROUP_DELETIONS: &str = "am_user_group_deletions";
+
+/// Age of the oldest user group deletion that is not over, zero without one. It
+/// grows as long as nobody can say whether the group has a role.
+pub const AM_USER_GROUP_DELETION_OLDEST_UNFINISHED: &str =
+    "am_user_group_deletion_oldest_unfinished_seconds";
+
+/// What the sweep did with user group deletions that no request went on with
+/// (`outcome` ∈ `deleted` | `blocked` | `superseded` | `undecided` | `broken`).
+pub const AM_USER_GROUP_DELETION_SWEEP: &str = "am_user_group_deletion_sweep_total";
+
+/// What the report of links without a user found out about the members of user
+/// groups (`outcome` ∈ `present` | `absent` | `failed`). It checks a few users at
+/// a time, so a missing one is counted each time that the report meets it.
+pub const AM_USER_GROUP_ORPHAN_CHECKS: &str = "am_user_group_orphan_checks_total";
 
 /// Kinds of metric samples the emitter supports.
 #[domain_model]

@@ -142,6 +142,10 @@ pub struct RetentionConfig {
     /// single-flighting; the call site in
     /// `domain::tenant::service::retention` additionally clamps
     /// `.max(1)` as defense-in-depth for tests that bypass `validate`.
+    ///
+    /// A value above the number of places for the writers of all tenants gains
+    /// nothing (4 in a pool of 10 connections, 12 in one of 20). It only makes
+    /// the queue longer in which the requests wait too.
     pub hard_delete_concurrency: usize,
 }
 
@@ -490,8 +494,12 @@ pub struct UserGroupsConfig {
     /// source of groups, so turn it on only where every gear that assigns or
     /// evaluates roles reads the groups of AM and not those of Resource Group.
     ///
+    /// While it is on, nobody can be added to a user group in Resource Group
+    /// (`USER_GROUP_RG_TYPE_CODE` or a type derived from it). AM is asked about
+    /// that only where Resource Group runs in its process.
+    ///
     /// While it is off, AM refuses to create a group and to add a member.
-    /// Existing groups can still be read, renamed and emptied.
+    /// Existing groups can still be read, renamed, emptied and deleted.
     pub enabled: bool,
 
     /// The most groups that one user can be a member of, in one tenant.
@@ -505,6 +513,11 @@ pub struct UserGroupsConfig {
     /// request that needs it fails.
     pub read_timeout_ms: u64,
 
+    /// How many members of groups AM checks once a minute, to report those who
+    /// do not exist in the identity provider any more. 0 to 1,000. Each one is a
+    /// read at the provider, and `0` turns the check off. Nothing is removed.
+    pub orphan_check_batch: u32,
+
     /// Roles that people get through a group. Independent of `enabled`,
     /// because groups can have members while it is off.
     pub grants: GrantsConfig,
@@ -516,6 +529,7 @@ impl Default for UserGroupsConfig {
             enabled: false,
             max_groups_per_user: 200,
             read_timeout_ms: 2_000,
+            orphan_check_batch: 20,
             grants: GrantsConfig::default(),
         }
     }
@@ -523,6 +537,7 @@ impl Default for UserGroupsConfig {
 
 impl UserGroupsConfig {
     const MAX_READ_TIMEOUT_MS: u64 = 30_000;
+    const MAX_ORPHAN_CHECK_BATCH: u32 = 1_000;
 
     fn validate(&self) -> Result<(), String> {
         let mut bad = Vec::new();
@@ -537,6 +552,13 @@ impl UserGroupsConfig {
                 "user_groups.read_timeout_ms (must be 1 to {}; got {})",
                 Self::MAX_READ_TIMEOUT_MS,
                 self.read_timeout_ms
+            ));
+        }
+        if self.orphan_check_batch > Self::MAX_ORPHAN_CHECK_BATCH {
+            bad.push(format!(
+                "user_groups.orphan_check_batch (must be at most {}; got {})",
+                Self::MAX_ORPHAN_CHECK_BATCH,
+                self.orphan_check_batch
             ));
         }
         if self.grants.guard_timeout_ms == 0 {
@@ -567,7 +589,8 @@ impl UserGroupsConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct GrantsConfig {
     /// `required` when roles can be assigned to groups: AM starts only with
-    /// the guard of the grant authority and asks it before each new member.
+    /// the guard of the grant authority and asks it before each new member and
+    /// before it deletes a group.
     /// `disabled` when they cannot. All replicas must have the same value.
     ///
     /// AM keeps the accepted mode in its database. It changes `required` to
@@ -575,8 +598,10 @@ pub struct GrantsConfig {
     pub mode: GrantMode,
 
     /// How long one call to the guard may take, in milliseconds. A call that
-    /// takes longer counts as no answer and fails the request (HTTP 503).
-    /// Below 60,000, because a new member must be stored within 60 seconds.
+    /// takes longer counts as no answer. The addition of a member fails then
+    /// (HTTP 503), and the deletion of a group stays pending (HTTP 202) until
+    /// the sweep gets an answer. Below 60,000, because a new member must be
+    /// stored within 60 seconds.
     pub guard_timeout_ms: u64,
 }
 
@@ -690,7 +715,8 @@ impl AccountManagementConfig {
     ///   the saga's `parent.depth + 1` arithmetic against silent
     ///   saturation.
     /// * `user_groups.max_groups_per_user` outside `1..=10_000`,
-    ///   `user_groups.read_timeout_ms` outside `1..=30_000`, and
+    ///   `user_groups.read_timeout_ms` outside `1..=30_000`,
+    ///   `user_groups.orphan_check_batch` above 1,000, and
     ///   `user_groups.grants.guard_timeout_ms` outside `1..60_000`.
     ///
     /// # Errors

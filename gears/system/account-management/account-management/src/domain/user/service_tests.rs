@@ -12,8 +12,9 @@
 //!   `feature-errors-observability` envelope mapping.
 //! * Idempotency: every `Ok(())` from the plugin surfaces as
 //!   `Ok(())` from the service (plugins map vendor "user does not
-//!   exist" responses to `Ok(())` themselves); `Unavailable` and
-//!   `UnsupportedOperation` pass through unchanged.
+//!   exist" responses to `Ok(())` themselves); `Unavailable` stays a 503
+//!   and `UnsupportedOperation` passes through unchanged. The record of a
+//!   deletion and the steps after the `IdP` are in `retirement_tests`.
 //! * `list_users` filter: `$filter=id eq <uuid>` returns 0 or 1 results. An
 //!   empty page is no proof that the user is absent; `get_user` gives that.
 
@@ -40,7 +41,7 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::domain::tenant::test_support::{FakeTenantRepo, mock_enforcer};
-use crate::domain::user::service::UserService;
+use crate::domain::user::service::{OUTCOME_UNKNOWN, UserService};
 use crate::domain::user::test_support::{FakeIdpUserProvisioner, FakeUserOutcome};
 
 const USER_SCHEMA: &str = gts_id!("cf.core.am.user.v1~");
@@ -89,7 +90,7 @@ fn test_tenant_type_uuid() -> Uuid {
 
 /// A registry holding [`TEST_TENANT_TYPE_ID`]. `resolve_active_tenant`
 /// only reads the identifier, so the content does not affect any tests.
-fn registry_with_test_tenant_type() -> MockTypesRegistry {
+pub(super) fn registry_with_test_tenant_type() -> MockTypesRegistry {
     let registry = MockTypesRegistry::new();
     registry.seed(TEST_TENANT_TYPE_ID, json!({ "type": "object" }));
     registry
@@ -110,7 +111,7 @@ const fn ctx_subject_root() -> Uuid {
     Uuid::from_u128(0xCAFE_BABE)
 }
 
-fn ctx() -> SecurityContext {
+pub(super) fn ctx() -> SecurityContext {
     // The seeded `subject_tenant_id` matches `ctx_subject_root()` so
     // closure-row seeding in `seed_tenant` keeps every test tenant
     // visible under the compiled PEP scope. Tests asserting on the
@@ -147,7 +148,7 @@ fn make_service(tenants: Arc<FakeTenantRepo>, idp: Arc<FakeIdpUserProvisioner>) 
     )
 }
 
-fn seed_tenant(
+pub(super) fn seed_tenant(
     fake: &FakeTenantRepo,
     id: Uuid,
     parent_id: Option<Uuid>,
@@ -617,10 +618,12 @@ async fn delete_user_idp_unavailable_does_not_become_idempotent_success() {
         .delete_user(&ctx(), tenant_id, user_id)
         .await
         .expect_err("unavailable must NOT collapse to idempotent success");
-    assert!(
-        matches!(err, DomainError::IdpUnavailable { .. }),
-        "unavailable must surface unchanged; got {err:?}"
-    );
+    // As every outage of the provider a 503, with a text of its own: the user
+    // may be gone.
+    let DomainError::ServiceUnavailable { detail, .. } = &err else {
+        panic!("expected ServiceUnavailable, got {err:?}");
+    };
+    assert_eq!(detail, OUTCOME_UNKNOWN);
 }
 
 #[tokio::test]
@@ -1436,7 +1439,7 @@ async fn create_user_rejects_oversized_profile_fields_no_idp_call() {
 // `with_rg_membership_cleanup`; the tests below wire a minimal fake
 // RG client around `list_groups` + `remove_resource_memberships`.
 
-mod cleanup {
+pub(super) mod cleanup {
     use super::*;
     use account_management_sdk::gts::{USER_GROUP_RG_TYPE_CODE, USER_RESOURCE_TYPE};
     use async_trait::async_trait;
@@ -1450,7 +1453,7 @@ mod cleanup {
     use toolkit_security::SecurityContext;
 
     use crate::domain::user::pending_deprovision::PendingDeprovisionRepo as _;
-    use crate::domain::user::test_support::FakeUserOutcome;
+    use crate::domain::user::test_support::{FakeUserOutcome, Steps};
 
     // The RG trait boundary is `CanonicalError` (ADR 0005); synthesize the
     // canonical `NotFound` the real RG ladder emits so the user-cleanup
@@ -1469,6 +1472,8 @@ mod cleanup {
 
     enum ListBehaviour {
         Pages(Vec<Page<ResourceGroup>>),
+        /// This group, however often it is asked.
+        Always(ResourceGroup),
         Error(CanonicalError),
     }
 
@@ -1478,11 +1483,12 @@ mod cleanup {
         Error(CanonicalError),
     }
 
-    struct FakeMembershipRgClient {
+    pub(in crate::domain::user) struct FakeMembershipRgClient {
         list_behaviour: Mutex<ListBehaviour>,
         remove_behaviour: RemoveBehaviour,
         removed: Mutex<Vec<(Uuid, String, String)>>,
         list_calls: Mutex<u32>,
+        steps: Arc<Steps>,
     }
 
     impl FakeMembershipRgClient {
@@ -1501,6 +1507,7 @@ mod cleanup {
                 remove_behaviour: RemoveBehaviour::Ok,
                 removed: Mutex::new(Vec::new()),
                 list_calls: Mutex::new(0),
+                steps: Arc::default(),
             }
         }
 
@@ -1512,11 +1519,22 @@ mod cleanup {
                 remove_behaviour: RemoveBehaviour::Ok,
                 removed: Mutex::new(Vec::new()),
                 list_calls: Mutex::new(0),
+                steps: Arc::default(),
             }
         }
 
         fn empty() -> Self {
             Self::with_groups(Vec::new())
+        }
+
+        /// One user group, whose removal of a member is a step.
+        pub fn with_steps(tenant_id: Uuid, steps: Arc<Steps>) -> Self {
+            let group = user_group(Uuid::from_u128(0x6E), tenant_id);
+            Self {
+                list_behaviour: Mutex::new(ListBehaviour::Always(group)),
+                steps,
+                ..Self::empty()
+            }
         }
 
         fn with_remove_behaviour(mut self, behaviour: RemoveBehaviour) -> Self {
@@ -1530,6 +1548,7 @@ mod cleanup {
                 remove_behaviour: RemoveBehaviour::Ok,
                 removed: Mutex::new(Vec::new()),
                 list_calls: Mutex::new(0),
+                steps: Arc::default(),
             }
         }
 
@@ -1559,6 +1578,10 @@ mod cleanup {
                     }
                     Ok(pages.remove(0))
                 }
+                ListBehaviour::Always(group) => Ok(Page {
+                    items: vec![group.clone()],
+                    ..Page::empty(100)
+                }),
             }
         }
 
@@ -1584,6 +1607,9 @@ mod cleanup {
                 resource_type.to_owned(),
                 resource_id.to_owned(),
             ));
+            if self.steps.run("resource_group", || ()).await.is_none() {
+                return Err(CanonicalError::service_unavailable().create());
+            }
             match &self.remove_behaviour {
                 RemoveBehaviour::Ok => Ok(()),
                 RemoveBehaviour::NotFound => Err(rg_not_found("membership")),
@@ -1958,7 +1984,7 @@ mod cleanup {
         let pending =
             Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
         pending
-            .record(tenant_id, user_id)
+            .begin(tenant_id, user_id, Uuid::from_u128(0xA1))
             .await
             .expect("record the first attempt");
         let rg = Arc::new(FakeMembershipRgClient::with_groups(vec![user_group(
@@ -1996,7 +2022,10 @@ mod cleanup {
                 .expect_err("the failed read surfaces");
 
             assert!(expected(&err), "{err:?}");
-            assert!(pending.contains(tenant_id, user_id), "the record stays");
+            assert!(
+                pending.phase(tenant_id, user_id).is_some(),
+                "the record stays"
+            );
             assert_eq!(idp.delete_call_count(), 0, "no IdP delete");
             assert_eq!(rg.list_call_count(), 0, "no membership cleanup");
             assert_eq!(lifecycle.seen(), Vec::new(), "no hook");
@@ -2206,7 +2235,7 @@ async fn delete_user_of_another_tenant_is_a_silent_no_op() {
 
     assert_eq!(idp.delete_call_count(), 0, "no IdP delete for a stranger");
     assert_eq!(lifecycle.seen(), Vec::new(), "no event for a stranger");
-    assert!(!pending.contains(tenant_id, stranger));
+    assert!(pending.phase(tenant_id, stranger).is_none());
 }
 
 /// The membership check could not be answered: the user may well be in the
@@ -2255,26 +2284,8 @@ async fn an_unanswered_membership_check_fails_the_deletion_and_changes_nothing()
         assert_eq!(idp.delete_call_count(), 0);
         assert_eq!(idp.list_call_count(), 0);
         assert_eq!(lifecycle.seen(), Vec::new());
-        assert!(!pending.contains(tenant_id, user_id));
+        assert!(pending.phase(tenant_id, user_id).is_none());
     }
-}
-
-#[tokio::test]
-async fn a_finished_deletion_leaves_no_record() {
-    let tenant_id = Uuid::from_u128(0x51);
-    let user_id = Uuid::from_u128(0x5151);
-    let idp = Arc::new(FakeIdpUserProvisioner::new());
-    seed_member(&idp, user_id);
-    let lifecycle = RecordingLifecycle::answering(Ok(()));
-    let pending = Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
-    let svc = gated_service(tenant_id, idp, lifecycle.clone(), pending.clone());
-
-    svc.delete_user(&ctx(), tenant_id, user_id)
-        .await
-        .expect("delete succeeds");
-
-    assert_eq!(lifecycle.seen().len(), 1);
-    assert!(!pending.contains(tenant_id, user_id), "record cleared");
 }
 
 #[tokio::test]
@@ -2302,7 +2313,7 @@ async fn a_retry_finishes_a_deletion_the_idp_already_carried_out() {
         "{err:?}"
     );
     assert!(
-        pending.contains(tenant_id, user_id),
+        pending.phase(tenant_id, user_id).is_some(),
         "deletion still recorded"
     );
 
@@ -2328,10 +2339,9 @@ async fn a_retry_finishes_a_deletion_the_idp_already_carried_out() {
     );
     assert_eq!(
         idp.delete_call_count(),
-        2,
-        "the retry re-ran the IdP delete"
+        1,
+        "the point read has shown that the user is gone"
     );
-    assert!(!pending.contains(tenant_id, user_id), "record cleared");
 
     // Once finished, a further DELETE is the stranger case again.
     svc.delete_user(&ctx(), tenant_id, user_id)
@@ -2342,30 +2352,6 @@ async fn a_retry_finishes_a_deletion_the_idp_already_carried_out() {
         2,
         "no event after the deletion finished"
     );
-}
-
-/// The provider refuses for good, so the user stays and nothing finishes the
-/// deletion. Its record stays all the same: without an id of the attempt, the
-/// answer to an old attempt could clear the record of a newer one. So nobody
-/// can add this user to a user group, which is the safe side.
-#[tokio::test]
-async fn a_refused_deletion_keeps_its_record() {
-    let tenant_id = Uuid::from_u128(0x55);
-    let user_id = Uuid::from_u128(0x5555);
-    let idp = Arc::new(FakeIdpUserProvisioner::new());
-    seed_member(&idp, user_id);
-    idp.set_delete_outcome(FakeUserOutcome::RejectPayload);
-    let lifecycle = RecordingLifecycle::answering(Ok(()));
-    let pending = Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
-    let svc = gated_service(tenant_id, idp, lifecycle, pending.clone());
-
-    let err = svc
-        .delete_user(&ctx(), tenant_id, user_id)
-        .await
-        .expect_err("refused");
-
-    assert!(matches!(err, DomainError::Validation { .. }), "{err:?}");
-    assert!(pending.contains(tenant_id, user_id));
 }
 
 #[tokio::test]
@@ -2386,5 +2372,5 @@ async fn an_idp_failure_keeps_the_deletion_recorded() {
         .expect_err("IdP failure surfaces");
 
     assert_eq!(lifecycle.seen(), Vec::new());
-    assert!(pending.contains(tenant_id, user_id));
+    assert!(pending.phase(tenant_id, user_id).is_some());
 }

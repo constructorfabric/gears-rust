@@ -549,7 +549,7 @@ async fn a_deletion_in_progress_refuses_a_member_and_still_shows_the_links() {
     api.m.start_user_deletion(leaving).await;
 
     let user_refused = api.put(group, leaving, "k").await;
-    api.m.start_group_deletion(group).await;
+    api.m.begin_deletion(group).await;
     let group_refused = api.put(group, user, "k").await;
 
     for (refused, reason) in [
@@ -1162,6 +1162,7 @@ fn sdk_client(api: &Api) -> Arc<dyn AccountManagementClient> {
         services.user_service,
         services.service_account_service,
         services.user_group_service,
+        services.user_group_deletion_service,
         services.user_group_membership_service,
         services.metadata_service,
     ))

@@ -23,9 +23,8 @@
 //! * [`DomainError::Validation`] when the tenant is not active.
 //! * [`DomainError::UserGroupConflict`] when the caller has used the key for a
 //!   request with another payload.
-//! * [`DomainError::Aborted`] when database contention outlasts the retries,
-//!   or when the first request with the key is not finished. The caller can
-//!   repeat the request in both cases.
+//! * [`DomainError::Aborted`] when database contention outlasts the retries.
+//!   The caller can repeat the request.
 
 use async_trait::async_trait;
 use toolkit_macros::domain_model;
@@ -73,7 +72,6 @@ pub trait UserGroupRepo: Send + Sync {
     ///
     /// * [`DomainError::UserGroupConflict`] when the caller has used the key
     ///   for a request with another payload.
-    /// * [`DomainError::Aborted`] when the first request is not finished.
     /// * [`DomainError`] when the store cannot be read.
     async fn find_answer(
         &self,
@@ -131,8 +129,8 @@ pub trait UserGroupRepo: Send + Sync {
         record: &ChangeRecord,
     ) -> Result<Written<UserGroupModel>, DomainError>;
 
-    /// Delete stored answers that have expired, at most `limit` of them.
-    /// Returns their number.
+    /// Delete stored answers and finished deletions of groups that have expired,
+    /// at most `limit` of them. Returns their number.
     ///
     /// # Errors
     ///

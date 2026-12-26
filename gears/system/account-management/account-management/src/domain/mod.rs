@@ -16,6 +16,7 @@
 //! transport contract lands, an `audit`-shaped sub-gear can be
 //! reintroduced without touching the call sites that already log.
 
+pub mod after_commit;
 pub(crate) mod authz;
 pub mod bootstrap;
 pub mod conversion;

@@ -29,7 +29,8 @@ use crate::domain::tenant::test_support::{
 
 use crate::domain::bootstrap::BootstrapService;
 use crate::domain::tenant::TenantRepo;
-use crate::gear::handle_bootstrap_failure;
+use crate::gear::{handle_bootstrap_failure, join_background_tasks};
+use crate::test_support::event_lines::contains_all;
 
 /// Test-only helper that combines bootstrap config validation + saga
 /// execution in one call, mirroring the split init/serve production
@@ -168,6 +169,54 @@ async fn stateful_task_shuts_down_on_cancel() {
     let (retention_res, reaper_res) = join;
     retention_res.expect("retention task must exit without panic on cooperative cancel");
     reaper_res.expect("reaper task must exit without panic on cooperative cancel");
+}
+
+/// One tick panics. The log names it and what else stops, the others are
+/// cancelled, and `serve` gets the error that ends the gear.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_tick_that_panics_ends_the_others_and_the_log_says_what_stops() {
+    let cancel = CancellationToken::new();
+    let survivor = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { cancel.cancelled().await }
+    });
+    let broken = tokio::spawn(async { panic!("no such row") });
+
+    let ended = join_background_tasks([("reaper", survivor), ("retention", broken)], &cancel);
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), ended).await;
+
+    let err = ended.expect("nobody goes on").expect_err("the panic");
+    assert!(err.to_string().contains("retention"), "{err}");
+    logs_assert(|lines| {
+        let mut errors = lines.iter().filter(|line| line.contains("ERROR"));
+        let (Some(line), None) = (errors.next(), errors.next()) else {
+            return Err(format!("expected one error, got {lines:?}"));
+        };
+        contains_all(
+            line,
+            [
+                "task=\"retention\"",
+                "no such row",
+                "delivers no audit events of user groups",
+                "sweeps no unfinished deletions of users and user groups",
+            ],
+        )
+    });
+}
+
+#[tokio::test]
+async fn ticks_that_end_after_the_stop_are_no_error() {
+    let cancel = CancellationToken::new();
+    let tasks = ["reaper", "retention"].map(|name| {
+        let cancel = cancel.clone();
+        (name, tokio::spawn(async move { cancel.cancelled().await }))
+    });
+    cancel.cancel();
+
+    let ended = join_background_tasks(tasks, &cancel).await;
+
+    ended.expect("a clean stop");
 }
 
 // ---------------------------------------------------------------------
@@ -949,7 +998,7 @@ mod no_seed_startup_tests {
 /// AM and Resource Group restarted over their SQLite files while the SDK
 /// registry fake retains publications between AM incarnations.
 mod restart_tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use async_trait::async_trait;
     use authz_resolver_sdk::{
@@ -965,6 +1014,7 @@ mod restart_tests {
     use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx};
     use toolkit_canonical_errors::CanonicalError;
     use toolkit_db::migration_runner::run_migrations_for_testing;
+    use toolkit_db::outbox::Outbox;
     use toolkit_db::secure::{AccessScope, secure_insert};
     use toolkit_db::{ConnectOpts, DBProvider, Db, connect_db};
     use toolkit_security::{PlatformSecurityContext, SecurityContext};
@@ -1030,6 +1080,9 @@ mod restart_tests {
         /// `post_init`, then `start` and `wait_ready`. Taken by
         /// [`startup_settled`].
         startup: std::sync::Mutex<Option<tokio::task::JoinHandle<anyhow::Result<()>>>>,
+        /// The outbox of user groups that `init` has started. `serve` takes the
+        /// handle, so it is not in the gear any more.
+        outbox: Arc<OnceLock<Arc<Outbox>>>,
         cancel: CancellationToken,
     }
 
@@ -1110,11 +1163,13 @@ mod restart_tests {
             let am_ctx = Self::context("account-management", &config, &hub, am_db.clone());
             let am = Arc::new(AccountManagementGear::default().into_gear());
             let cancel = CancellationToken::new();
+            let outbox = Arc::new(OnceLock::new());
             let booted = Booted {
                 hub: Arc::clone(&hub),
                 am_db,
                 am: Arc::clone(&am),
                 startup: std::sync::Mutex::new(None),
+                outbox: Arc::clone(&outbox),
                 cancel: cancel.clone(),
             };
             *booted.startup.lock().expect("startup lock") = Some(tokio::spawn(async move {
@@ -1135,6 +1190,9 @@ mod restart_tests {
                 .await?;
                 let am_ctx = am_ctx.with_gts_publication_manifest_for_test(manifest);
                 am.inner().init(&am_ctx).await?;
+                if let Some(pipeline) = &*am.inner().user_group_outbox.lock() {
+                    outbox.get_or_init(|| Arc::clone(pipeline.outbox()));
+                }
                 am.inner().post_init(&am_ctx).await?;
                 am.start(cancel.clone()).await?;
                 loop {
@@ -1463,6 +1521,68 @@ mod restart_tests {
         again.shutdown().await;
     }
 
+    /// The running gear sweeps the user deletions of an earlier process. This
+    /// deployment has no identity provider, so nobody can say what became of
+    /// the pending one.
+    #[tokio::test]
+    async fn a_restart_goes_on_with_the_user_deletions_that_have_stopped() {
+        use crate::domain::user::pending_deprovision::{DeletionPhase, SETTLE_AFTER};
+        use crate::infra::storage::entity::pending_user_deprovisions as deletions;
+        use sea_orm::EntityTrait;
+        use toolkit_db::secure::SecureEntityExt;
+
+        let data = DataRoot::new();
+        let config = || am_config(ROOT_TENANT_TYPE, false, false);
+        let before = data.boot(config()).await.expect("first boot");
+        seed_root(&before).await;
+        let long_ago = time::OffsetDateTime::now_utc() - 2 * SETTLE_AFTER;
+        let pending = Uuid::from_u128(1);
+        for (user_id, phase) in [
+            (pending, DeletionPhase::Pending),
+            (Uuid::from_u128(2), DeletionPhase::Completed),
+        ] {
+            let deletion = deletions::ActiveModel {
+                tenant_id: ActiveValue::Set(Uuid::parse_str(ROOT_ID).expect("uuid")),
+                user_id: ActiveValue::Set(user_id),
+                created_at: ActiveValue::Set(long_ago),
+                state: ActiveValue::Set(phase.as_smallint()),
+                attempt_id: ActiveValue::Set(None),
+                updated_at: ActiveValue::Set(long_ago),
+                confirmed_at: ActiveValue::Set(Some(long_ago)),
+            };
+            let conn = before.am_db.conn().expect("conn");
+            secure_insert::<deletions::Entity>(deletion, &AccessScope::allow_all(), &conn)
+                .await
+                .expect("insert a deletion");
+        }
+        before.shutdown().await;
+
+        let after = data.boot(config()).await.expect("restart");
+
+        let swept = async {
+            loop {
+                let conn = after.am_db.conn().expect("conn");
+                let left = deletions::Entity::find()
+                    .secure()
+                    .scope_with(&AccessScope::allow_all())
+                    .all(&conn)
+                    .await
+                    .expect("read the deletions");
+                // The pass takes the pending one last and puts it at the end.
+                if left.iter().all(|deletion| deletion.updated_at > long_ago) {
+                    return left;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        let left = tokio::time::timeout(std::time::Duration::from_secs(30), swept)
+            .await
+            .expect("the sweep runs in time");
+        let left: Vec<_> = left.iter().map(|row| (row.user_id, row.state)).collect();
+        assert_eq!(left, [(pending, DeletionPhase::Pending.as_smallint())]);
+        after.shutdown().await;
+    }
+
     /// A restart under a changed plugin spec revises the stored instance:
     /// the revision advances and the stored document carries the new
     /// priority, where the legacy registration refused a different spec.
@@ -1665,10 +1785,19 @@ mod restart_tests {
         );
     }
 
-    /// The outbox of user groups, while the gear runs it.
-    fn running_outbox(booted: &Booted) -> Option<Arc<toolkit_db::outbox::Outbox>> {
-        let pipeline = booted.am.inner().user_group_outbox.lock();
-        pipeline.as_ref().map(|handle| Arc::clone(handle.outbox()))
+    /// The outbox of user groups that this gear has started.
+    fn outbox_of(booted: &Booted) -> Arc<Outbox> {
+        let outbox = booted.outbox.get();
+        Arc::clone(outbox.expect("init starts the outbox"))
+    }
+
+    /// A pipeline that runs keeps the subscriber waiting for its event. One that
+    /// has stopped, or was dropped, says that it cannot answer any more.
+    async fn assert_stopped(outbox: &Outbox) {
+        let delivery = outbox.subscribe("no-such-event").expect("subscribe");
+        let answer =
+            tokio::time::timeout(std::time::Duration::from_secs(10), delivery.completion());
+        assert!(answer.await.expect("the outbox still runs").is_none());
     }
 
     #[tokio::test]
@@ -1681,8 +1810,7 @@ mod restart_tests {
             .boot(am_config(ROOT_TENANT_TYPE, false, false))
             .await
             .expect("boot");
-        let am = Arc::clone(&booted.am);
-        let outbox = running_outbox(&booted).expect("init starts the outbox");
+        let outbox = outbox_of(&booted);
         let event = GroupAuditEvent::new(&SecurityContext::anonymous(), CREATE, Uuid::nil(), None);
         let record = toolkit_db::outbox::Record::to(AUDIT_QUEUE, 0)
             .payload(
@@ -1704,7 +1832,24 @@ mod restart_tests {
                 .expect("the pipeline runs");
         assert_eq!((delivered.entities, delivered.failures), (1, 0));
         booted.shutdown().await;
-        assert!(am.inner().user_group_outbox.lock().is_none(), "stopped");
+        assert_stopped(&outbox).await;
+    }
+
+    /// The runtime aborts `serve` when it needs too long to stop. The gear itself
+    /// lives on, and must not keep the workers of the outbox alive with it.
+    #[tokio::test]
+    async fn an_aborted_gear_stops_the_outbox_too() {
+        let data = DataRoot::new();
+        let config = am_config(ROOT_TENANT_TYPE, false, false);
+        let booted = data.boot(config).await.expect("boot");
+        let outbox = outbox_of(&booted);
+        let still_in_the_registry = booted.am.inner_arc();
+
+        // The lifecycle aborts its task when it is dropped.
+        drop(booted);
+
+        assert_stopped(&outbox).await;
+        drop(still_in_the_registry);
     }
 
     /// `serve` ends with an error here because the bootstrap fails. A
@@ -1731,7 +1876,7 @@ mod restart_tests {
 
         startup_settled(&booted).await.expect_err("serve fails");
 
-        assert!(running_outbox(&booted).is_none(), "stopped");
+        assert_stopped(&outbox_of(&booted)).await;
         booted.shutdown().await;
     }
 
@@ -1757,8 +1902,9 @@ mod restart_tests {
                 actor_type: ActiveValue::Set(None),
                 actor_tenant_id: ActiveValue::Set(Uuid::nil()),
                 method: ActiveValue::Set("POST".to_owned()),
-                replay_key: ActiveValue::Set(None),
-                payload_hash: ActiveValue::Set(None),
+                correlation_id: ActiveValue::Set(None),
+                replay_key: ActiveValue::Set(Some("key".to_owned())),
+                payload_hash: ActiveValue::Set(Some(vec![0; 32])),
                 state: ActiveValue::Set(1),
                 outcome: ActiveValue::Set(None),
                 response: ActiveValue::Set(None),

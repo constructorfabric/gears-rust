@@ -25,7 +25,9 @@ use uuid::Uuid;
 use crate::infra::storage::entity::am_leases;
 
 use super::error::{AckError, CoordError};
-use super::manager::{epoch_expr, map_scope_err, now_expr, ttl_expr, ttl_secs_i64};
+use super::manager::{
+    epoch_expr, locked_until_expr, map_scope_err, now_expr, ttl_expr, ttl_secs_i64,
+};
 
 /// Holder-side handle for an acquired lease. Always release
 /// explicitly — there is no `Drop` impl that performs async DB I/O
@@ -61,8 +63,7 @@ impl LeaseGuard {
         }
     }
 
-    /// Lease key — the coordination domain. Today only
-    /// `"hierarchy_integrity"` is used.
+    /// Lease key — the coordination domain.
     #[must_use]
     pub fn key(&self) -> &str {
         &self.key
@@ -192,7 +193,7 @@ async fn renew_once(db: &Db, key: &str, locked_by: Uuid, ttl: Duration) -> Resul
                 // already-expired row is logically lost (a peer is
                 // entitled to steal it), so renewal MUST NOT
                 // resurrect it. Zero rows → `LeaseLost` below.
-                .and(Expr::col(am_leases::Column::LockedUntil).gt(now_expr(engine))),
+                .and(locked_until_expr(engine).gt(now_expr(engine))),
         )
         .secure()
         .scope_with(&AccessScope::allow_all())
@@ -267,12 +268,13 @@ impl LeaseGuard {
                     Box::pin(async move {
                         let work_result = user_future.await.map_err(AckError::Work)?;
                         // Fence SELECT — last DB call inside the tx.
-                        // A peer steal that committed between work
-                        // and commit normally surfaces as 40001 here
-                        // (read-set conflict on the lease row) and
-                        // retries; the explicit zero-rows check
-                        // covers the case where the steal already
-                        // committed BEFORE this tx began. The
+                        // It finds a peer steal that committed BEFORE
+                        // this tx began. A later one is outside of the
+                        // snapshot. Then the work of the new holder and
+                        // this one meet in the rows that both read and
+                        // write, and SERIALIZABLE lets only one of them
+                        // commit: the other gets 40001, retries, and
+                        // finds the steal here. The
                         // `locked_until > NOW()` clause additionally
                         // fences an expired-but-unstolen lease: a
                         // lapsed TTL is logically lost even if no peer
@@ -282,10 +284,7 @@ impl LeaseGuard {
                                 am_leases::Column::Key
                                     .eq(key.as_str())
                                     .and(am_leases::Column::LockedBy.eq(locked_by))
-                                    .and(
-                                        Expr::col(am_leases::Column::LockedUntil)
-                                            .gt(now_expr(engine)),
-                                    ),
+                                    .and(locked_until_expr(engine).gt(now_expr(engine))),
                             )
                             .secure()
                             .scope_with(&AccessScope::allow_all())

@@ -16,6 +16,7 @@ use crate::api::rest::handlers::tenants::ConcreteTenantService;
 use crate::domain::metadata::service::MetadataService;
 use crate::domain::service_account::service::ServiceAccountService;
 use crate::domain::user::service::UserService;
+use crate::domain::user_group::deletion::service::UserGroupDeletionService;
 use crate::domain::user_group::membership::service::UserGroupMembershipService;
 use crate::domain::user_group::service::UserGroupService;
 
@@ -43,6 +44,7 @@ pub fn register_routes(
     user_service: Arc<UserService>,
     service_account_service: Arc<ServiceAccountService>,
     user_group_service: Arc<UserGroupService>,
+    user_group_deletion_service: Arc<UserGroupDeletionService>,
     user_group_membership_service: Arc<UserGroupMembershipService>,
     conversion_service: Arc<ConcreteConversionService>,
 ) -> Router {
@@ -59,6 +61,7 @@ pub fn register_routes(
     router = router.layer(axum::Extension(user_service));
     router = router.layer(axum::Extension(service_account_service));
     router = router.layer(axum::Extension(user_group_service));
+    router = router.layer(axum::Extension(user_group_deletion_service));
     router = router.layer(axum::Extension(user_group_membership_service));
     router = router.layer(axum::Extension(conversion_service));
     router

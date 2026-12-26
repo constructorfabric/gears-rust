@@ -1,29 +1,33 @@
 //! `LeaseManager` — acquire path for the AM-local distributed lease.
 //!
-//! The acquire algorithm runs inside a `SERIALIZABLE` retry
-//! transaction so two concurrent workers cannot both observe a free
-//! slot and both insert; the loser surfaces as
-//! [`CoordError::LeaseHeld`] (via PK unique-violation on the INSERT
-//! path or zero-rows-affected on the steal-UPDATE path). The retry
-//! helper handles transient `40001` aborts transparently.
+//! [`LeaseManager::acquire`] writes first and never reads. It takes over the row
+//! of an expired lease, and if there is none, it inserts the row, unless
+//! somebody else has it. If neither changes a row, a peer holds the lease
+//! ([`CoordError::LeaseHeld`]).
 //!
-//! Time arithmetic anchors on the DB clock — the worker's
-//! `OffsetDateTime::now_utc()` is only used as the *read-side*
-//! classification of "is this row expired?". The actual steal
-//! UPDATE filter uses `WHERE locked_until < NOW()` (DB-side), so a
-//! worker that misreads expiry due to NTP drift simply ends up with
-//! `rows_affected == 0` and returns `LeaseHeld` — a false-negative
-//! on acquire, never a false-positive on steal.
+//! Each of the two statements decides by itself, so the transaction needs no
+//! `SERIALIZABLE`. Two workers that take over the same expired lease meet at the
+//! row. The second one waits for the first, and `PostgreSQL` then looks at the
+//! condition again and finds a live lease.
+//!
+//! `SQLite` needs the write to come first. A transaction that starts with a read
+//! fails at once when it wants to write while another connection writes, without
+//! the busy timeout.
+//!
+//! A take-over uses the DB clock only (`locked_until < NOW()`), so a worker whose
+//! clock is ahead cannot take a live lease. The INSERT writes the first
+//! `locked_until` with the clock of the worker.
 
 use std::time::Duration;
 
 use sea_orm::ExprTrait;
 use sea_orm::sea_query::{Expr, SimpleExpr};
-use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{ActiveValue, ColumnTrait, DbErr, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
 use toolkit_db::Db;
 use toolkit_db::secure::{
-    ScopeError, SecureEntityExt, SecureUpdateExt, TxConfig, is_unique_violation, secure_insert,
+    DbTx, ScopeError, SecureInsertExt, SecureOnConflict, SecureUpdateExt, TxConfig,
+    TxIsolationLevel,
 };
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -31,7 +35,7 @@ use uuid::Uuid;
 use crate::infra::storage::entity::am_leases;
 
 use super::error::CoordError;
-use super::guard::LeaseGuard;
+use super::guard::{LeaseGuard, RenewalState};
 
 /// Acquire-side entry point for the AM-local lease primitive. Cheap
 /// to construct (clones an `Arc<DbHandle>` internally via `Db`) and
@@ -51,8 +55,8 @@ impl LeaseManager {
     ///
     /// On success returns a [`LeaseGuard`] bound to a fresh
     /// `locked_by` UUID; on a peer already holding the slot returns
-    /// [`CoordError::LeaseHeld`]. Transient `40001` failures are
-    /// retried by the underlying [`toolkit_db::Db::transaction_with_retry`]
+    /// [`CoordError::LeaseHeld`]. Transient contention is retried by
+    /// the underlying [`toolkit_db::Db::transaction_with_retry`]
     /// helper; persistent DB failures surface via
     /// [`CoordError::Db`].
     ///
@@ -64,13 +68,12 @@ impl LeaseManager {
     ///   retry helper's contention classification.
     pub async fn acquire(&self, key: &str, ttl: Duration) -> Result<LeaseGuard, CoordError> {
         let my_uuid = Uuid::new_v4();
-        let ttl_secs = ttl_secs_i64(ttl);
         let engine = self.db.db_engine();
         let key_owned = key.to_owned();
 
         self.db
             .transaction_with_retry::<(), CoordError, _, _>(
-                TxConfig::serializable(),
+                TxConfig::with_isolation(TxIsolationLevel::ReadCommitted),
                 CoordError::db_err,
                 move |tx| {
                     // FnMut body — clone the captured key on every
@@ -78,97 +81,12 @@ impl LeaseManager {
                     // String. `my_uuid` is `Copy`.
                     let key = key_owned.clone();
                     Box::pin(async move {
-                        let existing = am_leases::Entity::find()
-                            .filter(am_leases::Column::Key.eq(key.as_str()))
-                            .secure()
-                            .scope_with(&AccessScope::allow_all())
-                            .one(tx)
-                            .await
-                            .map_err(map_scope_err)?;
-
-                        match existing {
-                            None => {
-                                // Free slot — INSERT.
-                                //
-                                // `locked_until` is written worker-clock here
-                                // (see gear docs); the steal-path filter is
-                                // DB-clock, so drift can only shorten our own
-                                // lease, never extend it past the DB's view.
-                                let am = am_leases::ActiveModel {
-                                    key: ActiveValue::Set(key.clone()),
-                                    locked_by: ActiveValue::Set(Some(my_uuid)),
-                                    locked_until: ActiveValue::Set(
-                                        OffsetDateTime::now_utc() + ttl,
-                                    ),
-                                    attempts: ActiveValue::Set(1),
-                                };
-                                match secure_insert::<am_leases::Entity>(
-                                    am,
-                                    &AccessScope::allow_all(),
-                                    tx,
-                                )
-                                .await
-                                {
-                                    Ok(_) => Ok(()),
-                                    Err(ScopeError::Db(db)) if is_unique_violation(&db) => {
-                                        // A peer raced us between our SELECT and
-                                        // our INSERT and committed first. Their
-                                        // row is now live; surface as `LeaseHeld`.
-                                        Err(CoordError::LeaseHeld)
-                                    }
-                                    Err(err) => Err(map_scope_err(err)),
-                                }
-                            }
-                            Some(row) if row.locked_until <= OffsetDateTime::now_utc() => {
-                                // Read side says expired; the UPDATE re-checks
-                                // DB-side via `locked_until < NOW()`. If the row
-                                // is in fact still live (drift), the UPDATE
-                                // returns zero rows and we return `LeaseHeld`.
-                                let result = am_leases::Entity::update_many()
-                                    .col_expr(
-                                        am_leases::Column::LockedBy,
-                                        Expr::value(my_uuid),
-                                    )
-                                    .col_expr(
-                                        am_leases::Column::LockedUntil,
-                                        ttl_expr(engine, ttl_secs),
-                                    )
-                                    .col_expr(
-                                        am_leases::Column::Attempts,
-                                        Expr::col(am_leases::Column::Attempts).add(1),
-                                    )
-                                    .filter(
-                                        am_leases::Column::Key.eq(key.as_str()).and(
-                                            Expr::col(am_leases::Column::LockedUntil)
-                                                .lt(now_expr(engine)),
-                                        ),
-                                    )
-                                    .secure()
-                                    .scope_with(&AccessScope::allow_all())
-                                    .exec(tx)
-                                    .await
-                                    .map_err(map_scope_err)?;
-                                if result.rows_affected == 0 {
-                                    // Defensive belt: under PG SERIALIZABLE a
-                                    // concurrent steal would normally surface as
-                                    // 40001 at commit (and retry), so this branch
-                                    // is reached only when the row's
-                                    // `locked_until` advanced between our SELECT
-                                    // and UPDATE for unrelated reasons. Under
-                                    // SQLite BEGIN IMMEDIATE serialises writers
-                                    // and this branch is unreachable. Either
-                                    // way: surface as `LeaseHeld` so the caller
-                                    // backs off instead of looping silently.
-                                    tracing::warn!(
-                                        target: "am.lease",
-                                        key = %key,
-                                        "lease steal-UPDATE matched zero rows after read-side classified expired; treating as held"
-                                    );
-                                    return Err(CoordError::LeaseHeld);
-                                }
-                                Ok(())
-                            }
-                            Some(_) => Err(CoordError::LeaseHeld),
+                        if take_over_expired(tx, engine, &key, my_uuid, ttl).await?
+                            || insert_unless_there(tx, &key, my_uuid, ttl).await?
+                        {
+                            Ok(())
+                        } else {
+                            Err(CoordError::LeaseHeld)
                         }
                     })
                 },
@@ -181,6 +99,108 @@ impl LeaseManager {
             my_uuid,
             ttl,
         ))
+    }
+
+    /// Run `work` while this process holds the lease `key`. The lease is
+    /// renewed for as long as `work` takes, and released after it.
+    ///
+    /// When the lease is lost, `work` is dropped where it stands, but another
+    /// holder may have begun a moment before. So this is for work whose steps
+    /// check for themselves that they are still right.
+    ///
+    /// # Errors
+    ///
+    /// * [`CoordError::LeaseHeld`] — another process has the lease, and `work`
+    ///   has not begun.
+    /// * [`CoordError::LeaseLost`] — the lease was lost before `work` ended.
+    /// * [`CoordError::Db`] — the lease could not be acquired.
+    pub async fn run_exclusively<T>(
+        &self,
+        key: &str,
+        ttl: Duration,
+        work: impl Future<Output = T>,
+    ) -> Result<T, CoordError> {
+        let guard = self.acquire(key, ttl).await?;
+        let mut renewal = guard.spawn_renewal(ttl / 3);
+        let done = tokio::select! {
+            biased;
+            _ = renewal.state.wait_for(|state| *state == RenewalState::Lost) => None,
+            done = work => Some(done),
+        };
+        renewal.shutdown().await;
+        let done = done.ok_or(CoordError::LeaseLost)?;
+        if let Err(err) = guard.release().await {
+            tracing::warn!(
+                target: "am.lease",
+                key,
+                error = %err,
+                "a lease could not be released; it stays taken until it expires"
+            );
+        }
+        Ok(done)
+    }
+}
+
+/// Take the row of a lease that is over, or that its holder has released.
+/// `false` when there is no such row.
+async fn take_over_expired(
+    tx: &DbTx<'_>,
+    engine: &str,
+    key: &str,
+    holder: Uuid,
+    ttl: Duration,
+) -> Result<bool, CoordError> {
+    let expired = am_leases::Column::Key
+        .eq(key)
+        .and(locked_until_expr(engine).lt(now_expr(engine)));
+    let updated = am_leases::Entity::update_many()
+        .col_expr(am_leases::Column::LockedBy, Expr::value(holder))
+        .col_expr(
+            am_leases::Column::LockedUntil,
+            ttl_expr(engine, ttl_secs_i64(ttl)),
+        )
+        .col_expr(
+            am_leases::Column::Attempts,
+            Expr::col(am_leases::Column::Attempts).add(1),
+        )
+        .filter(expired)
+        .secure()
+        .scope_with(&AccessScope::allow_all())
+        .exec(tx)
+        .await
+        .map_err(map_scope_err)?;
+    Ok(updated.rows_affected > 0)
+}
+
+/// Insert the row of a lease that nobody has ever held. `false` when there is a
+/// row: its lease is live, or a peer was faster.
+async fn insert_unless_there(
+    tx: &DbTx<'_>,
+    key: &str,
+    holder: Uuid,
+    ttl: Duration,
+) -> Result<bool, CoordError> {
+    let row = am_leases::ActiveModel {
+        key: ActiveValue::Set(key.to_owned()),
+        locked_by: ActiveValue::Set(Some(holder)),
+        locked_until: ActiveValue::Set(OffsetDateTime::now_utc() + ttl),
+        attempts: ActiveValue::Set(1),
+    };
+    let mut keep_the_other =
+        SecureOnConflict::<am_leases::Entity>::columns([am_leases::Column::Key]);
+    keep_the_other.inner_mut().do_nothing();
+    let inserted = am_leases::Entity::insert(row)
+        .secure()
+        .scope_unchecked(&AccessScope::allow_all())
+        .map_err(map_scope_err)?
+        .on_conflict(keep_the_other)
+        .exec(tx)
+        .await;
+    match inserted {
+        Ok(_) => Ok(true),
+        // The `DO NOTHING` arm.
+        Err(ScopeError::Db(DbErr::RecordNotInserted)) => Ok(false),
+        Err(err) => Err(map_scope_err(err)),
     }
 }
 
@@ -195,6 +215,16 @@ pub(super) fn now_expr(engine: &str) -> SimpleExpr {
         "postgres" => Expr::cust("NOW()"),
         "sqlite" => Expr::cust("datetime('now')"),
         other => panic!("am.lease: unsupported db_engine for now_expr: {other}"),
+    }
+}
+
+/// `locked_until` in a form that can be compared with [`now_expr`]. `SQLite`
+/// compares text, and the INSERT of `acquire` writes a time in another form
+/// than `datetime` does.
+pub(super) fn locked_until_expr(engine: &str) -> SimpleExpr {
+    match engine {
+        "sqlite" => Expr::cust("datetime(locked_until)"),
+        _ => Expr::col(am_leases::Column::LockedUntil),
     }
 }
 

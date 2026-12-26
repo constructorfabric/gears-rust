@@ -622,6 +622,7 @@ fn metadata_version_mismatch_maps_to_aborted_409_with_reason() {
 fn user_group_conflict_maps_to_aborted_409_with_its_reason() {
     for reason in [
         "GROUP_DELETING",
+        "USER_GROUP_HAS_ASSIGNMENTS",
         "GROUP_NAME_TAKEN",
         "GROUP_CHANGED",
         "USER_DELETION_PENDING",

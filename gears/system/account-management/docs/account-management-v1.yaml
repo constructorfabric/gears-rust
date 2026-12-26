@@ -194,6 +194,10 @@ paths:
         the post-delete projection (status=`deleted`,
         `deleted_at` set) can be re-read via
         `GET /tenants/{tenant_id}`.
+
+        503 with `Retry-After` means that too many changes of user groups,
+        users and tenants were waiting. Nothing was changed and the request
+        can be repeated.
       responses:
         '204':
           description: Tenant soft-deleted
@@ -466,20 +470,35 @@ paths:
         no-op on a genuinely supported mutating operation — unsupported
         deprovision surfaces as `code=idp_unsupported_operation`.
 
-        Two answers mean that the user still exists and nothing was changed.
-        400 (`code=validation`): the provider holds the user but does not
-        manage it, for example the platform administrator bound at bootstrap;
-        delete such a user in the IdP. 500 (`code=internal`): the provider has
-        a record with this id but cannot verify its tenant or type; a retry
-        does not help until the record is repaired in the IdP.
+        400 (`code=validation`) means that the user still exists and nothing
+        was changed: the provider holds the user but does not manage it, for
+        example the platform administrator bound at bootstrap; delete such a
+        user in the IdP.
 
-        AM records the start of the deletion first, and takes turns for that
-        with the changes of user groups in the tenant. If they keep the
-        database busy, the answer is 409 (`context.reason =
-        SERIALIZATION_CONFLICT`), and if too many of them wait, it is 503. The
-        IdP was not asked to delete the user then, and the request can be
-        repeated. Both can happen also in a deployment that does not use user
-        groups, when many users are deleted at once.
+        500 (`code=internal`) has two causes, and the answer does not tell
+        which. Before the deletion the provider found a record with this id but
+        could not verify its tenant or type: then the user still exists, and a
+        retry does not help until the record is repaired in the IdP. Or the
+        user is deleted, and another part of the platform has failed for good
+        to clean up: AM tries that again later. So this answer is no proof that
+        the user still exists.
+
+        When the IdP has deleted the user, AM removes it from the user groups
+        of the tenant, and then other parts of the platform clean up. If the
+        deletion at the IdP fails in any other way than a clear refusal, the
+        user may be gone or not, and the answer is 503 with a detail that says
+        so. Until this is settled the user stays in its groups and cannot be
+        added to another one. Repeat the request to finish the deletion. If
+        nobody does, AM asks the IdP after about five minutes whether the user
+        still exists; it never deletes a user on its own.
+
+        AM records each step of a deletion, and takes turns for that with the
+        changes of user groups in the tenant. If they keep the database busy,
+        the answer is 409 (`context.reason = SERIALIZATION_CONFLICT`), and if
+        too many of them wait, in the tenant or in all tenants together, it is
+        503 with `Retry-After`. The request can be repeated then, also when the
+        IdP has deleted the user already. Both can happen also in a deployment
+        that does not use user groups, when many users are deleted at once.
       responses:
         '204':
           description: User deprovisioned (idempotent — same response on already-absent user)
@@ -710,7 +729,7 @@ paths:
         A deployment that does not use the user groups of AM
         (`user_groups.enabled` is off, the default) answers 400 with a
         violation of type `USER_GROUPS_DISABLED`. Existing groups can still be
-        read and renamed there.
+        read, renamed and deleted there.
 
         409 with `context.reason = SERIALIZATION_CONFLICT` means that other
         changes in the tenant kept the database busy. Nothing was created and
@@ -829,6 +848,98 @@ paths:
         default:
           $ref: '#/components/responses/Problem'
 
+    delete:
+      operationId: deleteUserGroup
+      tags: [user-groups]
+      summary: Delete a user group
+      description: |
+        Deletes a user group with its memberships, if nothing depends on it.
+        The users remain. The tenant must be active.
+
+        AM asks the grant authority whether a role is assigned to the group.
+        If it gives no answer in time, the answer is 202 with the address of
+        the deletion in `Location`. AM then goes on by itself until it knows,
+        also after a restart. Until then the members keep their access, and
+        members can be removed. The group accepts neither a change nor a new
+        member and gets no role. Another request with the current `ETag` gets
+        the same address.
+
+        There is no way to force a deletion. Works also in a deployment that
+        does not use the user groups of AM any more.
+
+        Errors next to the common ones:
+          * 428 — `If-Match` is missing or is not exactly one strong tag;
+          * 412 — `If-Match` does not name the current version. A group that
+            is being deleted has another version than before;
+          * 409 — `context.reason` is `USER_GROUP_HAS_ASSIGNMENTS` when a role
+            is assigned to the group or is about to be. The group is active
+            again and has a new version. It is `IDEMPOTENCY_KEY_REUSED` when
+            the key belongs to a request with another `If-Match`, and
+            `SERIALIZATION_CONFLICT` as on create.
+
+        With an `Idempotency-Key`, a repeated request gets the first answer
+        again, also when the group is gone. If that answer was 202, it stays
+        202 whatever has happened since: read the outcome at the address.
+
+        Required permission: `delete` on `gts.cf.core.am.user_group.v1~`.
+      parameters:
+        - $ref: '#/components/parameters/UserGroupIfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '202':
+          description: It is not known yet whether the group can be deleted
+          headers:
+            Location:
+              description: Address of the deletion, where its outcome can be read.
+              schema:
+                type: string
+            Retry-After:
+              description: Seconds to wait before the outcome is read.
+              schema:
+                type: integer
+              example: 30
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserGroupDeletion'
+        '204':
+          description: The user group is gone
+          headers:
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+        default:
+          $ref: '#/components/responses/Problem'
+
+  /account-management/v1/tenants/{tenant_id}/user-group-deletions/{operation_id}:
+    parameters:
+      - $ref: '#/components/parameters/TenantId'
+      - $ref: '#/components/parameters/UserGroupDeletionId'
+    get:
+      operationId: getUserGroupDeletion
+      tags: [user-groups]
+      summary: Read the outcome of the deletion of a user group
+      description: |
+        Reads how the deletion of a user group stands, also after the group is
+        gone. The outcome can be read for 24 hours after the end of the
+        deletion. The tenant must be active.
+
+        After the 24 hours the answer is 404. A deletion that does not exist,
+        one of another tenant and one of a group that the caller may not
+        delete give the same 404.
+
+        Required permission: `delete` on `gts.cf.core.am.user_group.v1~`.
+      responses:
+        '200':
+          description: The deletion
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserGroupDeletion'
+        default:
+          $ref: '#/components/responses/Problem'
+
   /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}/members:
     parameters:
       - $ref: '#/components/parameters/TenantId'
@@ -908,12 +1019,13 @@ paths:
             and a service account give the same answer as an absent user;
           * 409 — `context.reason` is `GROUP_DELETING` for a group and
             `USER_DELETION_PENDING` for a user that is being deleted. It is
-            `GROUP_CHANGED` when a member was removed from the group while the
-            user was checked, or the checks took longer than 60 seconds. AM
-            does not start again by itself, because a removal that was
-            confirmed must stay. After `GROUP_CHANGED` and
-            `SERIALIZATION_CONFLICT` nothing was changed, and the same request
-            can be sent again with the same key;
+            `GROUP_CHANGED` when, while the user was checked, the same user was
+            removed from the group or a deletion of the group began and was
+            blocked, or the checks took longer than 60 seconds. Removals of
+            other users do not lead to it. AM does not start again by itself,
+            because a removal that was confirmed must stay. After
+            `GROUP_CHANGED` and `SERIALIZATION_CONFLICT` nothing was changed,
+            and the same request can be sent again with the same key;
           * 429 — a violation with the subject `user_group_memberships`: the
             user is in as many groups of the tenant as the deployment allows.
             Waiting does not help;
@@ -921,9 +1033,9 @@ paths:
             vouch for;
           * 501 — the identity provider cannot read a single user;
           * 503 — the identity provider, the grant authority, the policy
-            service or the database gives no answer, too many changes in the
-            tenant are waiting, or the grant mode of the deployment is being
-            changed (`user_groups.grants.mode`).
+            service or the database gives no answer, too many changes are
+            waiting (then with `Retry-After`), or the grant mode of the
+            deployment is being changed (`user_groups.grants.mode`).
 
         Required permission: `add` on
         `gts.cf.core.am.user_group_membership.v1~`.
@@ -946,13 +1058,16 @@ paths:
         the same for a user who is not a member or does not exist. The tenant
         must be active.
 
+        An addition of the same user to this group that AM is checking at the
+        moment ends with `GROUP_CHANGED`. Additions of other users go on.
+
         Neither the identity provider nor the grant authority is asked. It
         works while the group is being deleted, and in a deployment that does
         not use the user groups of AM any more.
 
-        409 with `context.reason = SERIALIZATION_CONFLICT` and 503 can mean
-        that other changes in the tenant kept the database busy. Nothing was
-        changed and the request can be repeated.
+        409 with `context.reason = SERIALIZATION_CONFLICT` and 503 with
+        `Retry-After` can mean that other changes kept the database busy.
+        Nothing was changed and the request can be repeated.
 
         Required permission: `remove` on
         `gts.cf.core.am.user_group_membership.v1~`.
@@ -1389,6 +1504,14 @@ components:
       schema:
         type: string
         format: uuid
+    UserGroupDeletionId:
+      name: operation_id
+      in: path
+      required: true
+      description: The deletion, from the `Location` of a 202.
+      schema:
+        type: string
+        format: uuid
     UserGroupLimit:
       name: limit
       in: query
@@ -1557,7 +1680,7 @@ components:
     UserGroupETag:
       description: |
         Strong tag of the version of the user group. Send it back in
-        `If-Match` to change the group.
+        `If-Match` to change or to delete the group.
       schema:
         type: string
       example: '"3"'
@@ -2285,6 +2408,34 @@ components:
         updated_at:
           type: string
           format: date-time
+
+    UserGroupDeletion:
+      type: object
+      additionalProperties: false
+      required: [operation_id, group_id, outcome]
+      description: The deletion of a user group.
+      properties:
+        operation_id:
+          type: string
+          format: uuid
+        group_id:
+          type: string
+          format: uuid
+        outcome:
+          type: string
+          enum: [pending, blocked, deleted]
+          description: |
+            `pending` means that it is not known yet whether something depends
+            on the group. With `blocked` the group was not deleted: it is
+            active again and has a new `ETag`. With `deleted` the group and its
+            memberships are gone.
+        reason:
+          type: string
+          example: USER_GROUP_HAS_ASSIGNMENTS
+          description: |
+            Why the group was not deleted, only with the outcome `blocked`. It
+            names no role. Other values can come later, so treat an unknown one
+            as "blocked for another reason".
 
     UserGroupCreateRequest:
       type: object

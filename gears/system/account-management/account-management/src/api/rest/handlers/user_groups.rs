@@ -1,11 +1,12 @@
 //! REST handlers for tenant-owned user groups. Authorization, the tenant
-//! check and every rule live in [`UserGroupService`], which the SDK client
-//! uses too. The handlers translate the headers and the body.
+//! check and every rule live in [`UserGroupService`] and in
+//! [`UserGroupDeletionService`], which the SDK client uses too. The handlers
+//! translate the headers and the body.
 //!
 //! The version of a group travels in headers: `ETag: "3"` on an answer and
-//! `If-Match: "3"` on a change. A create and a rename also take an
-//! `Idempotency-Key`. The answer to a repeated request is the stored one with
-//! `Idempotency-Replayed: true`.
+//! `If-Match: "3"` on a change or a deletion. A create, a rename and a deletion
+//! also take an `Idempotency-Key`. The answer to a repeated request is the
+//! stored one with `Idempotency-Replayed: true`.
 
 use std::sync::Arc;
 
@@ -22,10 +23,18 @@ use toolkit_canonical_errors::InvalidArgument;
 use toolkit_odata::Page;
 use toolkit_security::SecurityContext;
 
-use crate::api::rest::dto::{UserGroupCreateRequestDto, UserGroupDto, UserGroupUpdateRequestDto};
+use crate::api::rest::dto::{
+    UserGroupCreateRequestDto, UserGroupDeletionDto, UserGroupDto, UserGroupUpdateRequestDto,
+};
 use crate::domain::error::DomainError;
 use crate::domain::user_group::audit::{self, GroupAuditEvent};
-use crate::domain::user_group::replay::{StoredAnswer, Written, group_etag, group_path};
+use crate::domain::user_group::deletion::model::{
+    DeletionOutcome, GroupDeletion, RETRY_AFTER_SECS,
+};
+use crate::domain::user_group::deletion::service::UserGroupDeletionService;
+use crate::domain::user_group::replay::{
+    StoredAnswer, Written, deletion_path, group_etag, group_path,
+};
 use crate::domain::user_group::service::UserGroupService;
 
 const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
@@ -155,6 +164,78 @@ pub async fn update_user_group(
     }
 }
 
+/// `DELETE /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}`
+///
+/// 204 when the group is gone. 202 with the address of the deletion while it is
+/// not known whether the group can go.
+///
+/// # Errors
+///
+/// Canonical `Problem`: `failed_precondition` (428 -- no usable `If-Match`,
+/// 412 -- a stale one), `invalid_argument` (400 -- bad `Idempotency-Key`,
+/// inactive tenant), `permission_denied` (403), `not_found` (404), `aborted`
+/// (409 -- `USER_GROUP_HAS_ASSIGNMENTS`, `IDEMPOTENCY_KEY_REUSED`, or
+/// contention), `service_unavailable` (503).
+#[tracing::instrument(
+    skip(svc, ctx, headers),
+    fields(tenant_id = %tenant_id, group_id = %group_id, request_id = Empty)
+)]
+pub async fn delete_user_group(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(svc): Extension<Arc<UserGroupDeletionService>>,
+    Path((tenant_id, group_id)): Path<(Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let expected_version = expected_version(&headers).inspect_err(|err| {
+        GroupAuditEvent::new(&ctx, audit::DELETE, tenant_id, Some(group_id))
+            .refused(err)
+            .log();
+    })?;
+    let options = write_options(&headers);
+    match svc
+        .delete(&ctx, tenant_id, group_id, expected_version, options)
+        .await?
+    {
+        Written::Fresh(GroupDeletion {
+            outcome: Some(DeletionOutcome::Deleted),
+            ..
+        }) => Ok(no_content().into_response()),
+        Written::Fresh(deletion) => {
+            let headers = [
+                (
+                    header::LOCATION,
+                    deletion_path(tenant_id, deletion.operation_id),
+                ),
+                (header::RETRY_AFTER, RETRY_AFTER_SECS.to_string()),
+            ];
+            let body = Json(UserGroupDeletionDto::from(deletion));
+            Ok((StatusCode::ACCEPTED, headers, body).into_response())
+        }
+        Written::Replayed(answer) => replayed(answer),
+    }
+}
+
+/// `GET /account-management/v1/tenants/{tenant_id}/user-group-deletions/{operation_id}`
+///
+/// # Errors
+///
+/// Canonical `Problem`: `invalid_argument` (400 -- inactive tenant),
+/// `permission_denied` (403), `not_found` (404 -- the tenant, or a deletion that
+/// is absent, hidden from the caller or was over more than 24 hours ago),
+/// `service_unavailable` (503).
+#[tracing::instrument(
+    skip(svc, ctx),
+    fields(tenant_id = %tenant_id, operation_id = %operation_id, request_id = Empty)
+)]
+pub async fn get_user_group_deletion(
+    Extension(ctx): Extension<SecurityContext>,
+    Extension(svc): Extension<Arc<UserGroupDeletionService>>,
+    Path((tenant_id, operation_id)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<UserGroupDeletionDto>> {
+    let deletion = svc.get(&ctx, tenant_id, operation_id).await?;
+    Ok(Json(deletion.into()))
+}
+
 /// The options in the headers.
 ///
 /// Several `Idempotency-Key` lines are joined as HTTP defines it, and a byte
@@ -183,6 +264,10 @@ pub(super) fn replayed(answer: StoredAnswer) -> ApiResult<Response> {
     for (name, value) in [
         (header::ETAG, answer.etag),
         (header::LOCATION, answer.location),
+        (
+            header::RETRY_AFTER,
+            answer.retry_after.map(|seconds| seconds.to_string()),
+        ),
     ] {
         if let Some(value) = value {
             headers.insert(name, HeaderValue::try_from(value).map_err(bad_answer)?);

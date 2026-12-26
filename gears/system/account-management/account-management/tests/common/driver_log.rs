@@ -12,6 +12,7 @@ use std::fmt::{Debug, Write};
 use std::sync::{Arc, Mutex, Once};
 
 use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id};
 use tracing::{Event, Instrument, Level, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
@@ -22,7 +23,9 @@ const SPAN: &str = "collected_by_the_test";
 #[derive(Clone, Debug)]
 struct Line {
     level: Level,
-    /// Every field with its value, the message too.
+    target: &'static str,
+    /// Every field with its value, the message too, and then those of the spans
+    /// around it.
     text: String,
     /// The SQL, if the driver wrote the line.
     statement: Option<String>,
@@ -33,6 +36,15 @@ struct Line {
 pub struct Log(Vec<Line>);
 
 impl Log {
+    /// The lines of `am.events` that name this event.
+    pub fn events(&self, name: &str) -> Vec<&str> {
+        let events = self.0.iter().filter(|line| line.target == "am.events");
+        let texts = events.map(|line| line.text.as_str());
+        texts
+            .filter(|text| text.contains(&format!("\"{name}\"")))
+            .collect()
+    }
+
     /// The SQL of every statement, in order. Without the ones that the pool sends
     /// to set up a new connection, which can happen at any time.
     pub fn statements(&self) -> Vec<&str> {
@@ -53,23 +65,83 @@ impl Log {
     }
 }
 
-/// Run `work`, and return its result with everything that was logged for it.
-pub async fn logged<T>(work: impl Future<Output = T>) -> (T, Log) {
+/// Collect from now on. [`logged`] does this itself. A test that has a whole
+/// process with background work calls it before the process starts.
+///
+/// `tracing` asks once for each kind of line whether a collector wants it, and
+/// remembers the answer. A line that is written where there is no collector
+/// answers "no" for the whole process, and every later statement would be
+/// missing. That can be in a thread that is faster than this function, or in a
+/// task of another test: a write takes the collector of its caller along, and
+/// that is none if it began before this one was installed. So the question is
+/// repeated each time.
+pub fn listen() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
         let collector = Registry::default().with(Collector);
         tracing::subscriber::set_global_default(collector).expect("no other subscriber");
     });
-    let lines = Lines::default();
-    let span = tracing::error_span!(SPAN);
-    span.with_subscriber(|(id, dispatch)| {
-        let registry = dispatch.downcast_ref::<Registry>().expect("the registry");
-        let span = registry.span(id).expect("the span");
-        span.extensions_mut().insert(lines.clone());
-    });
-    let result = work.instrument(span).await;
-    let lines = lines.0.lock().unwrap().clone();
-    (result, Log(lines))
+    tracing::callsite::rebuild_interest_cache();
+}
+
+/// Run `work`, and return its result with everything that was logged for it.
+pub async fn logged<T>(work: impl Future<Output = T>) -> (T, Log) {
+    let collected = Collected::new();
+    let result = collected.of(work).await;
+    (result, collected.log())
+}
+
+/// As [`logged`], for a test that looks at the lines while something still runs
+/// in the background.
+pub struct Collected {
+    lines: Lines,
+    span: tracing::Span,
+}
+
+impl Collected {
+    pub fn new() -> Self {
+        listen();
+        let lines = Lines::default();
+        let span = tracing::error_span!(SPAN);
+        span.with_subscriber(|(id, dispatch)| {
+            let registry = dispatch.downcast_ref::<Registry>().expect("the registry");
+            let span = registry.span(id).expect("the span");
+            span.extensions_mut().insert(lines.clone());
+        });
+        Self { lines, span }
+    }
+
+    pub async fn of<T>(&self, work: impl Future<Output = T>) -> T {
+        work.instrument(self.span.clone()).await
+    }
+
+    /// Start `work` in the background.
+    pub fn spawn<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = T> + Send + 'static,
+    ) -> tokio::task::JoinHandle<T> {
+        tokio::spawn(work.instrument(self.span.clone()))
+    }
+
+    /// The lines so far.
+    pub fn log(&self) -> Log {
+        Log(self.lines.0.lock().unwrap().clone())
+    }
+
+    /// Wait for the first line about this event.
+    ///
+    /// # Panics
+    ///
+    /// If there is none within 20 seconds.
+    pub async fn until_event(&self, name: &str) {
+        let written = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while self.log().events(name).is_empty() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let written = written.await;
+        written.unwrap_or_else(|_elapsed| panic!("no line about `{name}`"));
+    }
 }
 
 #[derive(Clone, Default)]
@@ -77,17 +149,33 @@ struct Lines(Arc<Mutex<Vec<Line>>>);
 
 struct Collector;
 
+/// The fields of a span.
+struct Of(String);
+
 impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Collector {
+    fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id, ctx: Context<'_, S>) {
+        let mut fields = Fields::default();
+        attributes.record(&mut fields);
+        let span = ctx.span(id).expect("the new span");
+        span.extensions_mut().insert(Of(fields.text));
+    }
+
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let mut scope = ctx.event_scope(event).into_iter().flatten();
         let lines = scope.find_map(|span| span.extensions().get::<Lines>().cloned());
         let Some(Lines(lines)) = lines else { return };
         let mut fields = Fields::default();
         event.record(&mut fields);
+        for span in ctx.event_scope(event).into_iter().flatten() {
+            if let Some(Of(around)) = span.extensions().get() {
+                fields.text.push_str(around);
+            }
+        }
         let of_the_driver = event.metadata().target() == "sqlx::query";
         let statement = of_the_driver.then(|| fields.sql());
         lines.lock().unwrap().push(Line {
             level: *event.metadata().level(),
+            target: event.metadata().target(),
             text: fields.text,
             statement,
         });

@@ -37,10 +37,9 @@
 //! Per `cpt-cf-account-management-constraint-no-user-storage` AM
 //! persists no user table, projection cache, or membership cache; every
 //! read and write of a user is a live pass-through to the `IdP`. The one
-//! storage handle the service holds is the record of unfinished
-//! deletions ([`crate::domain::user::pending_deprovision`]): an operation
-//! marker of two ids, kept only while a deletion is in flight, not user
-//! data.
+//! storage handle the service holds is the record of user deletions
+//! ([`crate::domain::user::pending_deprovision`]): an operation marker of
+//! ids and times, kept only until the deletion is over, not user data.
 // @cpt-begin:cpt-cf-account-management-dod-idp-user-operations-contract-no-local-user-storage:p1:inst-dod-idp-user-operations-contract-no-local-user-storage-service
 
 use std::sync::Arc;
@@ -71,7 +70,7 @@ use crate::domain::metrics::{AM_DEPENDENCY_HEALTH, MetricKind, emit_metric};
 use crate::domain::principal_lifecycle::{self, PrincipalLifecycleNotifier};
 use crate::domain::tenant::TenantContext;
 use crate::domain::tenant::repo::TenantRepo;
-use crate::domain::user::pending_deprovision::PendingDeprovisionRepo;
+use crate::domain::user::pending_deprovision::{DeletionPhase, PendingDeprovisionRepo};
 use crate::domain::user::point_read::UserPointRead;
 
 /// AM username whitespace policy, applied after authorization/tenant guards.
@@ -203,11 +202,12 @@ pub struct UserService {
     /// user goes with it. `None` in tests that don't exercise delivery;
     /// production wiring always sets it.
     lifecycle: Option<Arc<dyn PrincipalLifecycleNotifier>>,
-    /// Record of user deletions that have started but not finished, so a
-    /// retried DELETE can finish one after the `IdP` no longer has the
-    /// user (see [`crate::domain::user::pending_deprovision`]). `None` in
-    /// tests that don't exercise retries; production wiring always sets
-    /// it. Without it a retry after the `IdP` delete does nothing.
+    /// Record of user deletions, so one that stops on the way can be
+    /// finished after the `IdP` no longer has the user, and the links to user
+    /// groups go with the user (see
+    /// [`crate::domain::user::pending_deprovision`]). `None` in tests that
+    /// exercise neither; production wiring always sets it. Without it a retry
+    /// after the `IdP` delete does nothing.
     pending: Option<Arc<dyn PendingDeprovisionRepo>>,
     /// Per-deployment listing cap. Defaults to
     /// [`account_management_sdk::IdpUserPagination::MAX_TOP`];
@@ -253,6 +253,57 @@ fn extract_top_level_id_eq(filter: Option<&FilterNode<IdpUserFilterField>>) -> O
         } => Some(*u),
         _ => None,
     }
+}
+
+/// What a caller hears when the `IdP` was asked to delete a user and did not
+/// say what became of it.
+pub(super) const OUTCOME_UNKNOWN: &str = "it is not known whether the identity provider has \
+     deleted the user; repeat the request to finish the deletion";
+
+/// Whether the provider vouches that the user still exists: see
+/// [`IdpPluginClient::deprovision_user`]. Whatever does not say so clearly, a
+/// failure of a later SDK version included, leaves the outcome open.
+fn nothing_deleted(failure: &IdpUserOperationFailure) -> bool {
+    matches!(
+        failure,
+        IdpUserOperationFailure::Rejected { .. }
+            | IdpUserOperationFailure::UnsupportedOperation { .. }
+    )
+}
+
+/// The error of a deletion whose outcome `failure` leaves open. The text of the
+/// failure itself is for another operation and could tell the caller that the
+/// user still exists. So it goes only to the log and into the cause.
+fn outcome_unknown(
+    failure: IdpUserOperationFailure,
+    tenant_id: Uuid,
+    user_id: Uuid,
+) -> DomainError {
+    tracing::warn!(
+        target: "am.idp",
+        tenant_id = %tenant_id,
+        user_id = %user_id,
+        failure = failure.as_metric_label(),
+        "it is not known whether the IdP has deleted the user; the deletion stays recorded"
+    );
+    DomainError::ServiceUnavailable {
+        detail: OUTCOME_UNKNOWN.to_owned(),
+        retry_after: None,
+        cause: Some(Box::new(failure.into_domain_error(tenant_id))),
+    }
+}
+
+/// What [`UserService::delete_user`] has to do.
+#[domain_model]
+enum Admission {
+    /// The user is in the tenant, and this attempt to delete it is recorded.
+    Delete { attempt: Uuid },
+    /// The user is gone, and its deletion is unfinished.
+    Finish,
+    /// The tenant has no such user. The caller must still answer exactly as for
+    /// a real deletion, so the response does not tell whether a user id exists
+    /// in some other tenant.
+    Nothing,
 }
 
 impl UserService {
@@ -363,8 +414,8 @@ impl UserService {
         self
     }
 
-    /// Wire the record of unfinished user deletions
-    /// [`Self::delete_user`] uses to finish a deletion on retry.
+    /// Wire the record of user deletions [`Self::delete_user`] uses to remove
+    /// the links to user groups and to finish a deletion on retry.
     ///
     /// Production wiring in `gear.rs` always invokes this builder; tests
     /// that don't exercise retries skip it.
@@ -547,19 +598,27 @@ impl UserService {
     /// MUST map vendor "user does not exist" responses to `Ok(())` so
     /// AM observes a uniform success regardless of whether the user
     /// was actually removed on this call or was already gone.
-    /// `Unavailable` and `UnsupportedOperation` pass through unchanged
-    /// per
+    /// `UnsupportedOperation` passes through unchanged. After `Unavailable`
+    /// nobody knows whether the user is gone, and the error says so with
+    /// [`OUTCOME_UNKNOWN`], per
     /// `cpt-cf-account-management-dod-idp-user-operations-contract-deprovision-idempotency`.
     ///
-    /// Before deleting, AM confirms the user belongs to `tenant_id` and
-    /// records the deletion (see
+    /// The order is: a point read of the user, the record of the attempt, the
+    /// `IdP`, the links to user groups, the Resource Group cleanup, the
+    /// principal-lifecycle hooks and the completion of the record (see
     /// [`crate::domain::user::pending_deprovision`]). A user the tenant does
-    /// not have — one from another tenant, or one already fully deleted —
+    /// not have -- one from another tenant, or one already fully deleted --
     /// returns the same `Ok(())`, so the response reveals nothing, but
     /// nothing else happens: no `IdP` call, no membership cleanup, and no
     /// principal-lifecycle event, which would otherwise tell other gears to
-    /// drop the state of a user that still exists. A retry that finds the
-    /// user gone while the deletion is still recorded finishes it.
+    /// drop the state of a user that still exists. If a deletion of that user
+    /// is recorded and unfinished, the call goes on with it after the `IdP`:
+    /// the point read has shown that the user is gone.
+    ///
+    /// When the `IdP` refuses for good, the record goes and the user keeps its
+    /// links. When its answer leaves open what has happened, the record stays:
+    /// the user keeps its links and cannot be added to a group. A repeated
+    /// call or the sweep ([`crate::domain::user::retirement`]) ends that.
     ///
     /// # Errors
     ///
@@ -569,20 +628,26 @@ impl UserService {
     /// * [`DomainError::ServiceUnavailable`] -- GTS Types Registry or
     ///   DB transport failure inside `resolve_active_tenant`, or
     ///   resource-group transport / overall-budget timeout during the
-    ///   post-deprovision membership cleanup (the call returns `Err`
-    ///   so a retry re-enters; `IdP` returns `Ok(())` idempotently,
-    ///   cleanup retries).
+    ///   post-deprovision membership cleanup, or a hook that is not
+    ///   available (the call returns `Err` so a retry goes on from there).
     /// * [`DomainError::Aborted`] or [`DomainError::ServiceUnavailable`] --
-    ///   the deletion could not be recorded, because too many changes in the
-    ///   tenant were in progress. The `IdP` was not asked to delete the user.
-    ///   The request can be repeated.
+    ///   the deletion or its confirmation could not be recorded, because too
+    ///   many changes were in progress. The request can be repeated.
     /// * [`DomainError::IdpUnavailable`] -- transport failure or
-    ///   timeout on the `IdP` call.
+    ///   timeout on the point read. The `IdP` was not asked to delete the user.
+    /// * [`DomainError::ServiceUnavailable`] with [`OUTCOME_UNKNOWN`] --
+    ///   every failure of the deletion itself but the next two. The user may
+    ///   be gone, and the deletion stays recorded.
     /// * [`DomainError::UnsupportedOperation`] -- provider declined
-    ///   the operation.
-    /// * [`DomainError::Validation`] -- provider rejected the request.
-    /// * [`DomainError::Internal`] -- unknown SDK failure variant
-    ///   (catch-all in the internal failure-mapping helper).
+    ///   the operation. The user still exists.
+    /// * [`DomainError::Validation`] -- provider rejected the request. The
+    ///   user still exists.
+    /// * [`DomainError::Internal`] -- one of two. On the point read: the
+    ///   provider cannot verify the record of the user, or unknown SDK failure
+    ///   variant (catch-all in the internal failure-mapping helper). The `IdP`
+    ///   was not asked to delete the user. Or after the deletion: a hook has
+    ///   failed for good ([`principal_lifecycle::into_domain_error`]). The user
+    ///   is gone, and the deletion stays recorded until the hook succeeds.
     // @cpt-begin:cpt-cf-account-management-flow-idp-user-operations-contract-deprovision-user:p1:inst-flow-duser-service
     pub async fn delete_user(
         &self,
@@ -593,7 +658,6 @@ impl UserService {
         // @cpt-begin:cpt-cf-account-management-flow-idp-user-operations-contract-deprovision-user:p1:inst-flow-duser-resolve-tenant
         // @cpt-begin:cpt-cf-account-management-dod-idp-user-operations-contract-authenticated-tenant-scoped-invocation:p1:inst-dod-authenticated-tenant-scoped-invocation-duser
         let scope = self.authorize(ctx, pep::actions::DELETE, tenant_id).await?;
-        let actor = ctx.subject_id();
         let tenant_context = self.resolve_active_tenant(ctx, &scope, tenant_id).await?;
         // @cpt-end:cpt-cf-account-management-dod-idp-user-operations-contract-authenticated-tenant-scoped-invocation:p1:inst-dod-authenticated-tenant-scoped-invocation-duser
         // @cpt-end:cpt-cf-account-management-flow-idp-user-operations-contract-deprovision-user:p1:inst-flow-duser-resolve-tenant
@@ -602,12 +666,14 @@ impl UserService {
         // Membership gate: see `admit_deletion`. A user this tenant does
         // not have gets the same `Ok(())` as a real deletion, and nothing
         // else happens.
-        if !self
+        let attempt = match self
             .admit_deletion(ctx, &tenant_context, tenant_id, user_id)
             .await?
         {
-            return Ok(());
-        }
+            Admission::Delete { attempt } => attempt,
+            Admission::Finish => return self.finish_deletion(ctx, tenant_id, user_id).await,
+            Admission::Nothing => return Ok(()),
+        };
         // @cpt-end:cpt-cf-account-management-flow-idp-user-operations-contract-deprovision-user:p1:inst-flow-duser-membership-check
 
         // @cpt-begin:cpt-cf-account-management-flow-idp-user-operations-contract-deprovision-user:p1:inst-flow-duser-invoke-contract
@@ -634,32 +700,11 @@ impl UserService {
             // @cpt-begin:cpt-cf-account-management-dod-idp-user-operations-contract-deprovision-idempotency:p1:inst-dod-deprovision-idempotency-service
             // Plugin maps vendor "user does not exist" responses to
             // `Ok(())` itself; AM observes a single success arm
-            // regardless of removed-vs-absent provenance. RG-membership
-            // cleanup runs BEFORE emitting the success log so the
-            // success event lands only after the user is truly gone
-            // end-to-end. If cleanup fails, the call returns Err and a
-            // retry re-enters the path; IdP returns `Ok(())` idempotently,
-            // cleanup retries.
-            Ok(()) => {
-                self.cleanup_user_group_memberships(ctx, tenant_id, user_id)
-                    .await?;
-                // Other gears' cleanup, after AM's own: the user is gone
-                // from the IdP, so no hook ever strips a live user. A
-                // failure returns Err like the RG cleanup does, and the
-                // retried delete delivers the event to every hook again.
-                self.notify_user_deprovisioned(ctx, tenant_id, user_id)
-                    .await?;
-                self.clear_recorded_deletion(tenant_id, user_id).await;
-                tracing::info!(
-                    target: "am.events",
-                    event = "user_deprovisioned",
-                    tenant_id = %tenant_id,
-                    user_id = %user_id,
-                    actor_uuid = %actor,
-                    outcome = "ok",
-                    "am user deprovisioned"
-                );
-                Ok(())
+            // regardless of removed-vs-absent provenance. A plugin that
+            // reports the absence as a failure all the same has said
+            // explicitly that the user is gone.
+            Ok(()) | Err(IdpUserOperationFailure::NotFound { .. }) => {
+                self.finish_deletion(ctx, tenant_id, user_id).await
             }
             // @cpt-end:cpt-cf-account-management-dod-idp-user-operations-contract-deprovision-idempotency:p1:inst-dod-deprovision-idempotency-service
             // @cpt-end:cpt-cf-account-management-algo-idp-user-operations-contract-idp-contract-invocation:p1:inst-algo-ici-success-return-duser
@@ -677,10 +722,15 @@ impl UserService {
             // @cpt-begin:cpt-cf-account-management-flow-idp-user-operations-contract-deprovision-user:p1:inst-flow-duser-provider-error-return
             // @cpt-begin:cpt-cf-account-management-algo-idp-user-operations-contract-deprovision-idempotency-guard:p1:inst-algo-dig-other-branch-failure
             // @cpt-begin:cpt-cf-account-management-algo-idp-user-operations-contract-deprovision-idempotency-guard:p1:inst-algo-dig-other-return-failure
-            // Pass-through "non-absent failure" arm of the
-            // idempotency guard: error correlation lives on `am.idp`
-            // warn lines emitted by [`UserOperationFailureExt::into_domain_error`].
-            Err(failure) => Err(failure.into_domain_error(tenant_id)),
+            // "Non-absent failure" arms of the idempotency guard: error
+            // correlation lives on `am.idp` warn lines emitted by
+            // [`UserOperationFailureExt::into_domain_error`]. Only a refusal
+            // that vouches for the user passes through.
+            Err(failure) if nothing_deleted(&failure) => {
+                self.withdraw_attempt(tenant_id, user_id, attempt).await;
+                Err(failure.into_domain_error(tenant_id))
+            }
+            Err(failure) => Err(outcome_unknown(failure, tenant_id, user_id)),
             // @cpt-end:cpt-cf-account-management-algo-idp-user-operations-contract-deprovision-idempotency-guard:p1:inst-algo-dig-other-return-failure
             // @cpt-end:cpt-cf-account-management-algo-idp-user-operations-contract-deprovision-idempotency-guard:p1:inst-algo-dig-other-branch-failure
             // @cpt-end:cpt-cf-account-management-flow-idp-user-operations-contract-deprovision-user:p1:inst-flow-duser-provider-error-return
@@ -1055,8 +1105,8 @@ impl UserService {
     // Principal-lifecycle delivery post user-deprovision
     // ----------------------------------------------------------------
 
-    /// Decide whether `delete_user` may delete `user_id`, recording the
-    /// deletion when it may and the user is still in the tenant.
+    /// Decide what `delete_user` does with `user_id`, recording the attempt
+    /// when the user is in the tenant.
     ///
     /// The caller is authorized on `tenant_id`, not on the user, and an
     /// `IdP` answers `Ok(())` both for a user it removed and for one this
@@ -1064,33 +1114,34 @@ impl UserService {
     /// dedicated realm it is simply absent). Deciding after the delete is
     /// therefore impossible, so decide first: a user present in the tenant
     /// gets its deletion recorded before the `IdP` is asked to delete it;
-    /// an absent user proceeds only while an earlier attempt's record says
+    /// for an absent user the call goes on only while the record says that
     /// its deletion is unfinished. Users do not move between tenants, so
     /// the answer cannot change between this check and the delete.
-    ///
-    /// `false` means: nothing to do. The caller must still answer exactly
-    /// as for a real deletion, so the response does not tell whether a user
-    /// id exists in some other tenant.
     async fn admit_deletion(
         &self,
         ctx: &SecurityContext,
         tenant_context: &TenantContext,
         tenant_id: Uuid,
         user_id: Uuid,
-    ) -> Result<bool, DomainError> {
+    ) -> Result<Admission, DomainError> {
         if self
             .point_read
             .find(ctx, tenant_context, user_id)
             .await?
             .is_some()
         {
+            let attempt = Uuid::new_v4();
             if let Some(pending) = self.pending.as_ref() {
-                pending.record(tenant_id, user_id).await?;
+                pending.begin(tenant_id, user_id, attempt).await?;
             }
-            return Ok(true);
+            return Ok(Admission::Delete { attempt });
         }
-        if self.deletion_recorded(tenant_id, user_id).await? {
-            return Ok(true);
+        let recorded = match self.pending.as_ref() {
+            Some(pending) => pending.find(tenant_id, user_id).await?,
+            None => None,
+        };
+        if recorded.is_some_and(|deletion| deletion.phase != DeletionPhase::Completed) {
+            return Ok(Admission::Finish);
         }
         tracing::info!(
             target: "am.events",
@@ -1100,32 +1151,108 @@ impl UserService {
             actor_uuid = %ctx.subject_id(),
             "user is not in this tenant and no deletion of it is unfinished; nothing to do"
         );
-        Ok(false)
+        Ok(Admission::Nothing)
     }
 
-    /// Whether an earlier attempt recorded an unfinished deletion of
-    /// `user_id` from `tenant_id`. `false` when no record is wired.
-    async fn deletion_recorded(&self, tenant_id: Uuid, user_id: Uuid) -> Result<bool, DomainError> {
-        match self.pending.as_ref() {
-            Some(pending) => pending.is_recorded(tenant_id, user_id).await,
-            None => Ok(false),
+    /// The user is gone. Do everything that follows, for the caller of the
+    /// request, unless another request or the sweep has done it already.
+    async fn finish_deletion(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(), DomainError> {
+        let actor_uuid = ctx.subject_id();
+        if let Some(pending) = self.pending.as_ref() {
+            // The rest can take a while, and the sweep may have to do it. It does
+            // not know who has asked for the deletion, so the log says it now.
+            let audit = Box::new(move || {
+                tracing::info!(
+                    target: "am.events",
+                    event = "user_deprovision_confirmed",
+                    tenant_id = %tenant_id,
+                    user_id = %user_id,
+                    actor_uuid = %actor_uuid,
+                    outcome = "ok",
+                    "the identity provider has deleted the user; the cleanup and the hooks follow"
+                );
+            });
+            let actor = Some(ctx.into());
+            let confirmation = pending.confirmed(tenant_id, user_id, actor, audit).await?;
+            if confirmation.completed {
+                return Ok(());
+            }
         }
+        self.clean_up_after(ctx, tenant_id, user_id).await?;
+        let audit = move || {
+            tracing::info!(
+                target: "am.events",
+                event = "user_deprovisioned",
+                tenant_id = %tenant_id,
+                user_id = %user_id,
+                actor_uuid = %actor_uuid,
+                outcome = "ok",
+                "am user deprovisioned"
+            );
+        };
+        let Some(pending) = self.pending.as_ref() else {
+            audit();
+            return Ok(());
+        };
+        // The line belongs to the end of the deletion. Whoever completes the
+        // record writes it, this request or the sweep, and so there is one.
+        let completed = pending.completed(tenant_id, user_id, Box::new(audit));
+        if let Err(err) = completed.await {
+            // Nothing is left to do for the caller. The sweep repeats the
+            // idempotent cleanup once, completes the record and writes the line.
+            tracing::warn!(
+                target: "am.events",
+                tenant_id = %tenant_id,
+                user_id = %user_id,
+                actor_uuid = %actor_uuid,
+                error = %err.for_log(),
+                "could not complete the record of a finished user deletion"
+            );
+        }
+        Ok(())
     }
 
-    /// Forget a finished deletion. A failure only logs: the deletion is
-    /// complete, and a record left behind costs at most one more round of
-    /// idempotent cleanup if the same DELETE is sent again.
-    async fn clear_recorded_deletion(&self, tenant_id: Uuid, user_id: Uuid) {
+    /// The Resource Group cleanup and then the hooks of other gears, for a user
+    /// that is gone and has no links to user groups any more.
+    ///
+    /// The hooks come after AM's own cleanup and never hear of a user that
+    /// still exists. Both steps are idempotent: after a failure the caller
+    /// repeats both, and every hook gets the event again.
+    ///
+    /// # Errors
+    ///
+    /// The error of the step that failed.
+    pub(super) async fn clean_up_after(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<(), DomainError> {
+        self.cleanup_user_group_memberships(ctx, tenant_id, user_id)
+            .await?;
+        self.notify_user_deprovisioned(ctx, tenant_id, user_id)
+            .await
+    }
+
+    /// The `IdP` has deleted nothing. A failure only logs, because the caller
+    /// must get the reason of the `IdP`. The sweep finds the user later and
+    /// forgets the deletion then.
+    async fn withdraw_attempt(&self, tenant_id: Uuid, user_id: Uuid, attempt: Uuid) {
         let Some(pending) = self.pending.as_ref() else {
             return;
         };
-        if let Err(err) = pending.clear(tenant_id, user_id).await {
+        if let Err(err) = pending.refused(tenant_id, user_id, attempt).await {
             tracing::warn!(
                 target: "am.events",
                 tenant_id = %tenant_id,
                 user_id = %user_id,
                 error = %err,
-                "could not clear the record of a finished user deletion"
+                "could not remove the record of a refused user deletion"
             );
         }
     }
@@ -1161,8 +1288,8 @@ impl UserService {
     /// model membership scenarios). Runs under the CALLER's `ctx`
     /// (VHP-190): the caller that deleted the user authorizes clearing
     /// its RG memberships, which keeps this read off the elevated
-    /// system-actor PDP path (background flows with no caller still use
-    /// the `system_actor` factories).
+    /// system-actor PDP path. Only the sweep, which has no caller, passes
+    /// a context of the `system_actor` factories.
     ///
     /// Two-step, tenant-scoped by construction:
     ///
@@ -1189,9 +1316,9 @@ impl UserService {
     ///
     /// * [`DomainError::ServiceUnavailable`] -- RG transport failure,
     ///   per-call timeout, or overall-budget exceeded. The user has
-    ///   already been removed from `IdP`; the caller's retry path
-    ///   returns `NotFoundInTenant` from `IdP` and retries cleanup
-    ///   against the still-orphaned RG rows. The mapping to AIP-193
+    ///   already been removed from `IdP`; a retry finds the record of the
+    ///   deletion and repeats the cleanup against the still-orphaned RG
+    ///   rows. The mapping to AIP-193
     ///   `ServiceUnavailable` (HTTP 503) matches other RG-failure
     ///   call sites (cascade hook, resource ownership checker) so
     ///   the dependency-health signal is uniform across AM.

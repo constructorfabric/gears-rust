@@ -31,9 +31,9 @@
 //! All scanned rows are seeded as **non-root** (depth > 0, non-NULL
 //! `parent_id`): `ck_tenants_root_depth` ties depth 0 to a NULL parent
 //! and `ux_tenants_single_root` allows only one such row, while the
-//! retention scan never walks `parent_id`. `SQLite` has foreign keys
-//! disabled (`toolkit-db` does not set `PRAGMA foreign_keys`), so the
-//! dangling `parent_id` is accepted. The `Postgres`-only leaf-first
+//! retention scan never walks `parent_id`. The migrations declare no
+//! foreign key for `parent_id` on `SQLite`, so the dangling one is
+//! accepted. The `Postgres`-only leaf-first
 //! FK-guard scenario stays in the `*_pg.rs` companion suite.
 
 #![cfg_attr(coverage_nightly, feature(coverage_attribute))]
