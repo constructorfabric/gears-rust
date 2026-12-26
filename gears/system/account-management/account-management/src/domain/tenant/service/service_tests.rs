@@ -31,11 +31,12 @@ fn list_children_status_eq(status: PublicTenantStatus) -> ODataQuery {
     ODataQuery::default().with_filter(expr).with_limit(10)
 }
 use crate::config::AccountManagementConfig;
+use crate::domain::metrics::counted;
 use crate::domain::tenant::closure::ClosureRow;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::resource_checker::InertResourceOwnershipChecker;
 use crate::domain::tenant::test_support::{
-    FakeDeprovisionOutcome, FakeIdpProvisioner, FakeOutcome, FakeTenantRepo,
+    FakeDeprovisionOutcome, FakeIdpProvisioner, FakeOutcome, FakeTenantRepo, NextClaimOutcome,
     constraint_bearing_enforcer, mock_enforcer,
 };
 use crate::infra::types_registry::test_helpers::{ConstantTypeRegistry, WithRegistry};
@@ -3198,6 +3199,47 @@ async fn hard_delete_batch_marks_idp_terminal_failure_as_failed() {
     );
 }
 
+/// A service whose provisioning at the `IdP` succeeds, for the tests of what
+/// happens after it.
+fn make_compensating_service(
+    repo: &Arc<FakeTenantRepo>,
+) -> (Arc<FakeIdpProvisioner>, TenantService<FakeTenantRepo>) {
+    let idp = Arc::new(FakeIdpProvisioner::new(FakeOutcome::Ok));
+    (idp.clone(), service_with_idp(repo, idp))
+}
+
+fn service_with_idp(
+    repo: &Arc<FakeTenantRepo>,
+    idp: Arc<dyn IdpPluginClient>,
+) -> TenantService<FakeTenantRepo> {
+    TenantService::new(
+        Arc::clone(repo),
+        idp,
+        Arc::new(InertResourceOwnershipChecker),
+        crate::domain::tenant_type::inert_tenant_type_checker(),
+        mock_enforcer(),
+        AccountManagementConfig::default(),
+    )
+    .with_registry(Arc::new(ConstantTypeRegistry(CUSTOMER_TENANT_TYPE_ID)))
+}
+
+fn status_of(repo: &FakeTenantRepo, id: Uuid) -> Option<TenantStatus> {
+    repo.find_by_id_unchecked(id).map(|row| row.status)
+}
+
+/// What the compensation of the saga has counted, without the reaper.
+fn saga_counts() -> Vec<String> {
+    let of_the_saga = "retention_job=saga_compensation ";
+    let samples = counted::samples(AM_TENANT_RETENTION, of_the_saga);
+    let outcome = |labels: String| labels.replace(of_the_saga, "");
+    samples.into_iter().map(outcome).collect()
+}
+
+fn saga_warnings<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let is_warning = |line: &&&str| line.contains("WARN") && line.contains("am.tenant.saga");
+    lines.iter().filter(is_warning).copied().collect()
+}
+
 /// F3 -- finalization-TX failure injection (saga step 3 abort).
 ///
 /// Saga full-compensation contract: once `idp.provision_tenant`
@@ -3257,6 +3299,41 @@ async fn create_tenant_finalization_tx_failure_compensates_idp_and_row() {
     );
 }
 
+/// The COMMIT of the activation reached the database and only its answer was
+/// lost. The tenant is there, so nothing may be undone and the caller gets it.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn create_tenant_returns_the_tenant_when_the_answer_of_the_activation_is_lost() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0xF306);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    repo.lose_next_activation_answer("connection closed");
+    let (idp, svc) = make_compensating_service(&repo);
+    counted::start();
+
+    let created = svc
+        .create_tenant(&ctx_for(root), child_input(child, root))
+        .await
+        .expect("the tenant is active");
+
+    assert_eq!(created.id.0, child);
+    assert_eq!(created.status, PublicTenantStatus::Active);
+    assert_eq!(status_of(&repo, child), Some(TenantStatus::Active));
+    assert!(
+        idp.deprovision_calls.lock().expect("lock").is_empty(),
+        "the IdP part of an active tenant stays"
+    );
+    assert_eq!(saga_counts(), ["outcome=already_active"]);
+    logs_assert(|lines| match saga_warnings(lines)[..] {
+        [line] if line.contains("answer was lost") => Ok(()),
+        ref other => Err(format!("one warning about the lost answer, got {other:?}")),
+    });
+    assert!(
+        logs_contain("am tenant state changed"),
+        "the creation is audited as if the activation had answered"
+    );
+}
+
 /// Saga-side compensation MUST be best-effort: when the `IdP`
 /// returns `Retryable` (vendor-side retry needed), the saga MUST
 /// NOT delete the local provisioning row — the reaper owns that
@@ -3309,6 +3386,458 @@ async fn create_tenant_finalization_failure_with_retryable_idp_leaves_row_for_re
          got {provisioning_rows:?}"
     );
     assert_eq!(provisioning_rows[0].id, child);
+    assert!(
+        !repo.has_claim(child),
+        "the claim is released, so that the reaper can take the row"
+    );
+}
+
+/// Without an answer to the claim nobody knows whether the tenant is active. If
+/// it is, the reaper never looks at it, so the line has to say so. The saga does
+/// not wait for the answer without end.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn create_tenant_leaves_the_idp_part_when_the_claim_fails() {
+    let root = Uuid::from_u128(0x100);
+    let failed = NextClaimOutcome::InternalErr("no connection".to_owned());
+    for (child, claim) in [(0xF307, failed), (0xF314, NextClaimOutcome::Hang)] {
+        let child = Uuid::from_u128(child);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        repo.expect_next_activation_failure("the activation aborted");
+        repo.expect_next_claim(claim);
+        let (idp, svc) = make_compensating_service(&repo);
+        counted::start();
+
+        let (ctx, input) = (ctx_for(root), child_input(child, root));
+        let request = svc.create_tenant(&ctx, input);
+        let result = tokio::time::timeout(Duration::from_secs(6), request).await;
+
+        let result = result.expect("the request ends");
+        assert!(
+            matches!(&result, Err(DomainError::Internal { diagnostic, .. })
+                if diagnostic.contains("the activation aborted")),
+            "the caller gets the error of the activation, got {result:?}"
+        );
+        assert!(idp.deprovision_calls.lock().expect("lock").is_empty());
+        assert_eq!(status_of(&repo, child), Some(TenantStatus::Provisioning));
+        assert_eq!(saga_counts(), ["outcome=compensate_failed"]);
+    }
+    logs_assert(|lines| match saga_warnings(lines)[..] {
+        [failed, late]
+            if failed.contains("the tenant may be active")
+                && late.contains("has not answered the claim") =>
+        {
+            Ok(())
+        }
+        ref other => Err(format!("one warning for each claim, got {other:?}")),
+    });
+}
+
+/// The reaper calls the `IdP` for a row that it holds, and an operator decides
+/// about a parked one. The saga touches neither. The reaper can have had the
+/// answer of the `IdP` before the provisioning was finished, and the saga does
+/// not wait for it without end.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn create_tenant_leaves_a_row_that_another_worker_holds() {
+    let root = Uuid::from_u128(0x100);
+    let (held, parked) = (Uuid::from_u128(0xF308), Uuid::from_u128(0xF309));
+    let reaper = Uuid::from_u128(0xBEEF);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    repo.seed_claim(held, reaper);
+    repo.seed_terminal_failure(parked);
+    let (idp, svc) = make_compensating_service(&repo);
+    counted::start();
+
+    for child in [held, parked] {
+        let result = svc
+            .create_tenant(&ctx_for(root), child_input(child, root))
+            .await;
+
+        assert!(
+            matches!(result, Err(DomainError::Conflict { .. })),
+            "the caller gets the error of the activation, got {result:?}"
+        );
+        assert_eq!(status_of(&repo, child), Some(TenantStatus::Provisioning));
+    }
+    assert!(idp.deprovision_calls.lock().expect("lock").is_empty());
+    assert_eq!(repo.find_claim_unchecked(held), Some(reaper));
+    assert_eq!(repo.find_claim_unchecked(parked), None);
+    assert_eq!(saga_counts(), ["outcome=compensate_failed"; 2]);
+    logs_assert(|lines| match saga_warnings(lines)[..] {
+        [a, b] if [a, b].iter().all(|line| line.contains("may remain")) => Ok(()),
+        ref other => Err(format!("a warning for each tenant, got {other:?}")),
+    });
+}
+
+/// The reaper holds the row when the provisioning finishes, and it already has
+/// the answer that the `IdP` does not know the tenant. The saga waits until the
+/// row is gone and then removes the part.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn create_tenant_waits_for_the_reaper_that_holds_the_row() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0xF30D);
+    let reaper = Uuid::from_u128(0xBEEF);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    repo.seed_claim(child, reaper);
+    let (idp, svc) = make_compensating_service(&repo);
+    counted::start();
+
+    let (ctx, input) = (ctx_for(root), child_input(child, root));
+    let (result, ()) = tokio::join!(svc.create_tenant(&ctx, input), async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(idp.deprovision_calls.lock().expect("lock").is_empty());
+        let scope = AccessScope::allow_all();
+        repo.compensate_provisioning(&scope, child, Some(reaper))
+            .await
+            .expect("the reaper removes the row");
+    });
+
+    assert!(
+        matches!(result, Err(DomainError::Conflict { .. })),
+        "the caller gets the error of the activation, got {result:?}"
+    );
+    assert_eq!(idp.deprovision_calls.lock().expect("lock")[..], [child]);
+    assert_eq!(status_of(&repo, child), None);
+    assert!(saga_counts().is_empty());
+    logs_assert(no_saga_warning);
+}
+
+/// An `IdP` so slow that the reaper comes while it provisions a tenant. It
+/// tells the reaper that it does not know the tenant, and then finishes.
+struct SlowIdp {
+    reaper: TenantService<FakeTenantRepo>,
+    /// The parent is removed for good before the provisioning finishes.
+    removed_parent: Option<(Arc<FakeTenantRepo>, Uuid)>,
+    inner: FakeIdpProvisioner,
+}
+
+/// A service whose `IdP` is a [`SlowIdp`] that returns `metadata`.
+fn make_slow_service(
+    repo: &Arc<FakeTenantRepo>,
+    metadata: Option<Value>,
+    removed_parent: Option<Uuid>,
+) -> (Arc<SlowIdp>, TenantService<FakeTenantRepo>) {
+    let (reaper_idp, reaper) = make_compensating_service(repo);
+    reaper_idp.set_deprovision_outcome(FakeDeprovisionOutcome::NotFound);
+    let inner = FakeIdpProvisioner::new(FakeOutcome::Ok);
+    *inner.metadata.lock().expect("lock") = metadata;
+    let idp = Arc::new(SlowIdp {
+        reaper,
+        removed_parent: removed_parent.map(|id| (Arc::clone(repo), id)),
+        inner,
+    });
+    (idp.clone(), service_with_idp(repo, idp))
+}
+
+#[async_trait]
+impl IdpPluginClient for SlowIdp {
+    async fn provision_tenant(
+        &self,
+        ctx: &SecurityContext,
+        req: &IdpProvisionTenantRequest,
+    ) -> Result<account_management_sdk::IdpProvisionResult, IdpProvisionFailure> {
+        let reaped = self.reaper.reap_stuck_provisioning(Duration::ZERO).await;
+        assert_eq!(reaped.already_absent, 1, "{reaped:?}");
+        if let Some((repo, parent)) = &self.removed_parent {
+            repo.state.lock().expect("lock").tenants.remove(parent);
+        }
+        self.inner.provision_tenant(ctx, req).await
+    }
+
+    async fn deprovision_tenant(
+        &self,
+        ctx: &SecurityContext,
+        req: &IdpDeprovisionTenantRequest,
+    ) -> Result<(), IdpDeprovisionFailure> {
+        self.inner.deprovision_tenant(ctx, req).await
+    }
+}
+
+fn no_saga_warning(lines: &[&str]) -> Result<(), String> {
+    match saga_warnings(lines)[..] {
+        [] => Ok(()),
+        ref other => Err(format!("no warning, got {other:?}")),
+    }
+}
+
+/// The reaper has removed the row before the provisioning was finished, so
+/// nothing in AM points to the part that the `IdP` has now. The saga removes it.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn create_tenant_removes_the_late_idp_part_of_a_row_that_is_gone() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0xF30A);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    let (idp, svc) = make_slow_service(&repo, None, None);
+    counted::start();
+
+    let result = svc
+        .create_tenant(&ctx_for(root), child_input(child, root))
+        .await;
+
+    assert!(
+        matches!(result, Err(DomainError::NotFound { .. })),
+        "the caller gets the error of the activation, got {result:?}"
+    );
+    let calls = idp.inner.deprovision_calls.lock().expect("lock").clone();
+    assert_eq!(calls, [child]);
+    assert_eq!(status_of(&repo, child), None);
+    assert!(!repo.has_claim(child));
+    assert!(saga_counts().is_empty());
+    logs_assert(no_saga_warning);
+}
+
+/// The database fails while the row is put back. The saga tries again, and an
+/// operator learns of the part only if that does not help.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn create_tenant_puts_a_row_back_when_the_database_answers_again() {
+    let root = Uuid::from_u128(0x100);
+    for (child, failures, removed) in [(0xF311, 2, 1), (0xF312, usize::MAX, 0)] {
+        let child = Uuid::from_u128(child);
+        let repo = Arc::new(FakeTenantRepo::with_root(root));
+        repo.expect_put_back_failures(failures);
+        let (idp, svc) = make_slow_service(&repo, None, None);
+        counted::start();
+
+        let result = svc
+            .create_tenant(&ctx_for(root), child_input(child, root))
+            .await;
+
+        assert!(
+            matches!(result, Err(DomainError::NotFound { .. })),
+            "the caller gets the error of the activation, got {result:?}"
+        );
+        assert_eq!(status_of(&repo, child), None);
+        let calls = idp.inner.deprovision_calls.lock().expect("lock").len();
+        assert_eq!(calls, removed);
+        let told = vec!["outcome=idp_unconfirmed"; 1 - removed];
+        assert_eq!(saga_counts(), told);
+    }
+    let lost = Uuid::from_u128(0xF312).to_string();
+    logs_assert(|lines| {
+        let mut told = saga_warnings(lines);
+        told.retain(|line| line.contains("may remain"));
+        match told[..] {
+            [line] if line.contains(&lost) => Ok(()),
+            ref other => Err(format!("one warning about the IdP part, got {other:?}")),
+        }
+    });
+}
+
+/// The caller goes away while the saga waits for a row that the reaper holds.
+/// Nobody else knows of the part, so an operator has to learn of it.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn a_dropped_request_warns_of_the_idp_part_that_it_leaves() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0xF313);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    repo.seed_claim(child, Uuid::from_u128(0xBEEF));
+    let (idp, svc) = make_compensating_service(&repo);
+    counted::start();
+
+    let (ctx, input) = (ctx_for(root), child_input(child, root));
+    let request = svc.create_tenant(&ctx, input);
+    let ended = tokio::time::timeout(Duration::from_secs(1), request).await;
+
+    ended.expect_err("the request waits for the reaper");
+    assert!(idp.deprovision_calls.lock().expect("lock").is_empty());
+    assert_eq!(saga_counts(), ["outcome=idp_unconfirmed"]);
+    let tenant = child.to_string();
+    logs_assert(|lines| match saga_warnings(lines)[..] {
+        [line] if line.contains("may remain") && line.contains(&tenant) => Ok(()),
+        ref other => Err(format!("one warning about the IdP part, got {other:?}")),
+    });
+}
+
+/// The late part cannot be removed at once. The row stays for the reaper, with
+/// everything that it needs, and is as old as the first one was.
+#[tokio::test]
+async fn create_tenant_leaves_a_late_idp_part_to_the_reaper() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0xF30E);
+    let realm = serde_json::json!({ "realm": "late" });
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    let (idp, svc) = make_slow_service(&repo, Some(realm.clone()), None);
+    let outcome = FakeDeprovisionOutcome::Retryable;
+    idp.inner.set_deprovision_outcome(outcome);
+    counted::start();
+
+    let result = svc
+        .create_tenant(&ctx_for(root), child_input(child, root))
+        .await;
+
+    assert!(
+        matches!(result, Err(DomainError::NotFound { .. })),
+        "the caller gets the error of the activation, got {result:?}"
+    );
+    assert_eq!(status_of(&repo, child), Some(TenantStatus::Provisioning));
+    assert!(!repo.has_claim(child), "the reaper finds the row");
+    let scope = AccessScope::allow_all();
+    let stored = repo.find_idp_metadata(&scope, child).await;
+    assert_eq!(stored.expect("read"), Some(realm));
+    assert_eq!(saga_counts(), ["outcome=idp_unconfirmed"]);
+
+    let (reaper_idp, reaper) = make_compensating_service(&repo);
+    let tick = reaper.reap_stuck_provisioning(Duration::ZERO).await;
+    assert_eq!(tick.compensated, 1, "{tick:?}");
+    let calls = reaper_idp.deprovision_calls.lock().expect("lock").clone();
+    assert_eq!(calls, [child]);
+    assert_eq!(status_of(&repo, child), None);
+}
+
+/// The row is gone and cannot be put back, because its parent is gone too. The
+/// saga has no claim and does not call the `IdP`. An operator has to learn of it.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn create_tenant_warns_of_a_late_idp_part_that_it_cannot_remove() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0xF30F);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    let (idp, svc) = make_slow_service(&repo, None, Some(root));
+    counted::start();
+
+    let result = svc
+        .create_tenant(&ctx_for(root), child_input(child, root))
+        .await;
+
+    result.expect_err("the caller gets the error of the activation");
+    assert_eq!(status_of(&repo, child), None);
+    let calls = idp.inner.deprovision_calls.lock().expect("lock").clone();
+    assert!(calls.is_empty());
+    assert_eq!(saga_counts(), ["outcome=idp_unconfirmed"]);
+    let tenant = child.to_string();
+    logs_assert(|lines| match saga_warnings(lines)[..] {
+        [line] if line.contains("may remain") && line.contains(&tenant) => Ok(()),
+        ref other => Err(format!("one warning about the IdP part, got {other:?}")),
+    });
+}
+
+/// The row of this request is gone, and another request is creating the tenant
+/// with the same id again. Its row and its `IdP` part are not touched.
+#[tokio::test(start_paused = true)]
+async fn a_row_of_another_request_is_not_claimed() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0xF310);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    let theirs = repo
+        .insert_provisioning(
+            &AccessScope::allow_all(),
+            &NewTenant {
+                id: child,
+                parent_id: Some(root),
+                name: "theirs".to_owned(),
+                self_managed: false,
+                tenant_type_uuid: Uuid::nil(),
+                depth: 1,
+            },
+        )
+        .await
+        .expect("insert");
+    let ours = TenantModel {
+        created_at: theirs.created_at - time::Duration::seconds(1),
+        ..theirs.clone()
+    };
+
+    let claim = claim_or_put_back(&*repo, &ours, None, PATIENCE)
+        .await
+        .expect("claim");
+
+    assert!(matches!(claim, CompensationClaim::Gone), "got {claim:?}");
+    assert!(!repo.has_claim(child));
+    assert_eq!(repo.find_by_id_unchecked(child), Some(theirs));
+}
+
+/// The row of this request is gone, and another request has created the tenant
+/// with the same id again. That tenant is active, but it is not the answer to
+/// this request.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn create_tenant_does_not_return_the_tenant_of_another_request() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0xF30C);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    repo.expect_next_activation_failure("the activation aborted");
+    repo.expect_next_claim(NextClaimOutcome::CreatedAgainFirst);
+    let (idp, svc) = make_compensating_service(&repo);
+    counted::start();
+
+    let result = svc
+        .create_tenant(&ctx_for(root), child_input(child, root))
+        .await;
+
+    assert!(
+        matches!(&result, Err(DomainError::Internal { diagnostic, .. })
+            if diagnostic.contains("the activation aborted")),
+        "the caller gets the error of the activation, got {result:?}"
+    );
+    assert_eq!(status_of(&repo, child), Some(TenantStatus::Active));
+    assert!(idp.deprovision_calls.lock().expect("lock").is_empty());
+    assert_eq!(saga_counts(), ["outcome=idp_unconfirmed"]);
+    logs_assert(|lines| match saga_warnings(lines)[..] {
+        [line] if line.contains("created the tenant again") => Ok(()),
+        ref other => Err(format!(
+            "one warning about the other request, got {other:?}"
+        )),
+    });
+}
+
+#[tokio::test]
+async fn create_tenant_releases_the_claim_when_the_row_delete_fails() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0xF30B);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    repo.expect_next_activation_failure("the activation aborted");
+    repo.expect_next_compensation_failure("no connection");
+    let (idp, svc) = make_compensating_service(&repo);
+
+    let result = svc
+        .create_tenant(&ctx_for(root), child_input(child, root))
+        .await;
+
+    assert!(
+        matches!(&result, Err(DomainError::Internal { diagnostic, .. })
+            if diagnostic.contains("the activation aborted")),
+        "the caller gets the error of the activation, got {result:?}"
+    );
+    assert_eq!(idp.deprovision_calls.lock().expect("lock").len(), 1);
+    assert_eq!(status_of(&repo, child), Some(TenantStatus::Provisioning));
+    assert!(!repo.has_claim(child), "the reaper finds the row");
+}
+
+/// The claim that stays is taken over by the reaper when it is old.
+#[tokio::test(start_paused = true)]
+async fn create_tenant_does_not_wait_without_end_for_the_release_of_the_claim() {
+    let root = Uuid::from_u128(0x100);
+    let child = Uuid::from_u128(0xF315);
+    let repo = Arc::new(FakeTenantRepo::with_root(root));
+    repo.expect_next_activation_failure("the activation aborted");
+    repo.hang_next_claim_release();
+    let (idp, svc) = make_compensating_service(&repo);
+    idp.set_deprovision_outcome(FakeDeprovisionOutcome::Retryable);
+    counted::start();
+
+    let (ctx, input) = (ctx_for(root), child_input(child, root));
+    let request = svc.create_tenant(&ctx, input);
+    let result = tokio::time::timeout(PATIENCE * 2, request).await;
+
+    let result = result.expect("the request ends");
+    assert!(
+        matches!(&result, Err(DomainError::Internal { diagnostic, .. })
+            if diagnostic.contains("the activation aborted")),
+        "the caller gets the error of the activation, got {result:?}"
+    );
+    assert_eq!(status_of(&repo, child), Some(TenantStatus::Provisioning));
+    let counts = saga_counts();
+    assert!(
+        counts
+            .iter()
+            .any(|count| count == "outcome=claim_clear_failed"),
+        "got {counts:?}"
+    );
 }
 
 /// Pins the `upsert_idp_metadata` up-front persistence: when the
