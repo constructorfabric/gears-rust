@@ -2386,7 +2386,7 @@ pub mod pg {
 
     use anyhow::Result;
     use sea_orm::ConnectionTrait;
-    use testcontainers::{ImageExt, runners::AsyncRunner};
+    use testcontainers::{ContainerRequest, ImageExt, runners::AsyncRunner};
     use testcontainers_modules::postgres::Postgres;
     use toolkit_db::migration_runner::run_migrations_for_testing;
     use toolkit_db::{ConnectOpts, connect_db};
@@ -2437,10 +2437,19 @@ pub mod pg {
         ///
         /// If the server refuses to create it.
         pub async fn empty_database(&self) -> String {
-            let create = "CREATE DATABASE empty";
-            let created = self.ddl_conn.execute_unprepared(create).await;
+            self.database("empty").await
+        }
+
+        /// As [`Self::empty_database`], with this name.
+        ///
+        /// # Panics
+        ///
+        /// If the server refuses to create it.
+        pub async fn database(&self, name: &str) -> String {
+            let create = format!("CREATE DATABASE {name}");
+            let created = self.ddl_conn.execute_unprepared(&create).await;
             created.expect("create a database");
-            format!("{}/empty", self.server)
+            format!("{}/{name}", self.server)
         }
     }
 
@@ -2456,7 +2465,16 @@ pub mod pg {
     /// — a missing Docker daemon shows up as a clear container-start
     /// failure rather than a silent skip.
     pub async fn bring_up_postgres() -> Result<PgHarness> {
-        let request = test_containers::postgres()
+        bring_up(test_containers::postgres()).await
+    }
+
+    /// As [`bring_up_postgres`], for a container with settings of its own.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`bring_up_postgres`].
+    pub async fn bring_up(request: ContainerRequest<Postgres>) -> Result<PgHarness> {
+        let request = request
             .with_env_var("POSTGRES_PASSWORD", "pass")
             .with_env_var("POSTGRES_USER", "user")
             .with_env_var("POSTGRES_DB", "app");

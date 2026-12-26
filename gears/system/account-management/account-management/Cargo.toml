@@ -140,6 +140,8 @@ tracing-test = { workspace = true, features = ["no-env-filter"] }
 # (`tests/common/driver_log.rs`).
 tracing-subscriber = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+# The machine in the report of `benches/membership_reader.rs`.
+sysinfo = { workspace = true }
 # Postgres bring-up for the integration suite. Pulled in
 # unconditionally because `[dev-dependencies]` cannot be made
 # `optional`, but every reference to these crates is gated behind
@@ -148,3 +150,9 @@ opentelemetry_sdk = { workspace = true, features = ["testing"] }
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }
 test-containers = { workspace = true }
+
+# Needs Docker. See `benches/README.md`.
+[[bench]]
+name = "membership_reader"
+harness = false
+required-features = ["integration"]
