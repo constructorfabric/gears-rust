@@ -341,7 +341,8 @@ pub struct ConnectOpts {
     pub idle_timeout: Option<Duration>,
     /// Maximum lifetime for a connection.
     pub max_lifetime: Option<Duration>,
-    /// Test connection health before acquire.
+    /// Test a connection before every use, at the cost of a round trip to the server each time.
+    /// When `false`, a connection is tested only when it was idle for some seconds.
     pub test_before_acquire: bool,
     /// For `SQLite` file DSNs, create parent directories if missing.
     pub create_sqlite_dirs: bool,
