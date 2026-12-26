@@ -15,16 +15,18 @@ mod common;
 
 use std::time::Duration;
 
+use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
-use toolkit_db::secure::SecureEntityExt;
+use tokio::sync::oneshot;
+use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use account_management::infra::lease::{CoordError, LeaseManager};
 use account_management::infra::storage::entity::am_leases;
 
-use common::setup_sqlite;
+use common::{setup_sqlite, setup_sqlite_file};
 
 const KEY: &str = "hierarchy_integrity";
 const TTL: Duration = Duration::from_mins(10);
@@ -136,6 +138,109 @@ async fn acquire_writes_db_clock_locked_until() {
         row.locked_until,
         after
     );
+}
+
+/// The first holder has died before it renewed its lease. The slot must be free
+/// when the lease has expired, and not only on the next day.
+#[tokio::test]
+async fn acquire_steals_what_expired_a_moment_ago() {
+    let harness = setup_sqlite().await.expect("setup_sqlite");
+    let expired = OffsetDateTime::now_utc() - Duration::from_secs(2);
+    insert_lease_row(&harness.provider, KEY, Some(Uuid::new_v4()), expired, 1)
+        .await
+        .expect("seed the lease of a dead holder");
+
+    let guard = LeaseManager::new(harness.provider.db())
+        .acquire(KEY, TTL)
+        .await;
+
+    guard.expect("steal the expired lease");
+}
+
+/// Another connection writes, as the outbox does when a process starts. `SQLite`
+/// lets a transaction wait for it only if that one begins with a write. After a
+/// read it fails at once, and the sweep then skips its first pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acquire_waits_for_another_writer() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let harness = setup_sqlite_file(&dir).await.expect("setup_sqlite_file");
+    let expired = OffsetDateTime::now_utc() - Duration::from_secs(2);
+    insert_lease_row(&harness.provider, KEY, Some(Uuid::new_v4()), expired, 1)
+        .await
+        .expect("seed the lease of a dead holder");
+    let mgr = LeaseManager::new(harness.provider.db());
+    for key in [KEY, "a new key"] {
+        let (writes, is_writing) = oneshot::channel();
+        let other = harness.provider.db();
+        let other = tokio::spawn(async move {
+            let write = other.transaction_ref(|tx| {
+                Box::pin(async move {
+                    // It changes nothing and has the write lock all the same.
+                    am_leases::Entity::update_many()
+                        .col_expr(am_leases::Column::Attempts, Expr::value(0))
+                        .filter(am_leases::Column::Key.eq("nobody"))
+                        .secure()
+                        .scope_with(&AccessScope::allow_all())
+                        .exec(tx)
+                        .await
+                        .expect("write");
+                    writes.send(()).expect("the test listens");
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    Ok(())
+                })
+            });
+            write.await.expect("commit");
+        });
+        is_writing.await.expect("it has the write lock");
+
+        let guard = mgr.acquire(key, TTL).await;
+
+        guard.unwrap_or_else(|err| panic!("{key}: {err:?}"));
+        other.await.expect("join");
+    }
+}
+
+#[tokio::test]
+async fn exclusive_work_keeps_the_others_out_and_frees_the_slot() {
+    let harness = setup_sqlite().await.expect("setup_sqlite");
+    let mgr = LeaseManager::new(harness.provider.db());
+
+    for round in 0..2 {
+        let work = async {
+            let peer = mgr.run_exclusively(KEY, TTL, async { panic!("a peer works too") });
+            assert!(matches!(peer.await, Err(CoordError::LeaseHeld)));
+            round
+        };
+        let done = mgr.run_exclusively(KEY, TTL, work).await;
+        assert_eq!(done.expect("the slot is free"), round);
+    }
+}
+
+/// A peer has taken the lease over. The holder must not go on as if nothing
+/// had happened, and must not free the slot of the peer.
+#[tokio::test]
+async fn exclusive_work_ends_when_the_lease_is_lost() {
+    let harness = setup_sqlite().await.expect("setup_sqlite");
+    let mgr = LeaseManager::new(harness.provider.db());
+    let peer = Uuid::new_v4();
+    let work = async {
+        let conn = harness.provider.conn().expect("conn");
+        am_leases::Entity::update_many()
+            .col_expr(am_leases::Column::LockedBy, Expr::value(peer))
+            .filter(am_leases::Column::Key.eq(KEY))
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .exec(&conn)
+            .await
+            .expect("take the lease over");
+        std::future::pending::<()>().await;
+    };
+
+    let lost = mgr.run_exclusively(KEY, Duration::from_secs(3), work).await;
+
+    assert!(matches!(lost, Err(CoordError::LeaseLost)), "{lost:?}");
+    let row = read_row(&harness.provider, KEY).await.expect("row present");
+    assert_eq!(row.locked_by, Some(peer));
 }
 
 // ---------------------------------------------------------------------

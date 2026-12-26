@@ -28,6 +28,7 @@ fn register_client(hub: &ClientHub, services: &TestServices) {
         Arc::clone(&services.user_service),
         Arc::clone(&services.service_account_service),
         Arc::clone(&services.user_group_service),
+        Arc::clone(&services.user_group_deletion_service),
         Arc::clone(&services.user_group_membership_service),
         Arc::clone(&services.metadata_service),
     ));

@@ -166,6 +166,7 @@ mod wire_vocabulary_round_trip {
             reason::aborted::METADATA_VERSION_MISMATCH,
             reason::aborted::SERIALIZATION_CONFLICT,
             reason::aborted::GROUP_DELETING,
+            reason::aborted::USER_GROUP_HAS_ASSIGNMENTS,
             reason::aborted::GROUP_NAME_TAKEN,
             reason::aborted::GROUP_CHANGED,
             reason::aborted::USER_DELETION_PENDING,
@@ -185,6 +186,7 @@ mod wire_vocabulary_round_trip {
         for r in [
             reason::permission::CROSS_TENANT_DENIED,
             reason::permission::REFUSED_BY_GRANT_AUTHORITY,
+            reason::permission::NATIVE_USER_GROUPS_ENABLED,
         ] {
             let err = TenantScope::permission_denied().with_reason(r).create();
             let json = problem(err);

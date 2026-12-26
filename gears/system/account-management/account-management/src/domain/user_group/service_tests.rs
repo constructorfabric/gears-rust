@@ -725,8 +725,7 @@ async fn a_repeated_create_keeps_its_answer_while_user_groups_are_off() {
     let answer = StoredAnswer {
         status: 201,
         etag: Some("\"1\"".to_owned()),
-        location: None,
-        body: None,
+        ..StoredAnswer::no_content()
     };
     *f.groups.answer.lock().unwrap() = Some(answer.clone());
 

@@ -166,10 +166,8 @@ fn addition() -> [Step; 4] {
 
 fn stored_answer() -> StoredAnswer {
     StoredAnswer {
-        status: 204,
         etag: Some("the first answer".to_owned()),
-        location: None,
-        body: None,
+        ..StoredAnswer::no_content()
     }
 }
 

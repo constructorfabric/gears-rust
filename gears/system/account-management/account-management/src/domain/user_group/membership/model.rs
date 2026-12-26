@@ -12,6 +12,17 @@ use crate::domain::error::DomainError;
 /// How long after its snapshot an addition may commit.
 pub const ADMISSION_LIFETIME: Duration = Duration::seconds(60);
 
+/// How long a removal is remembered. An addition that was checked before the
+/// removal is past its deadline by then.
+#[allow(
+    clippy::duration_suboptimal_units,
+    reason = "from_mins is unstable on workspace MSRV; keep from_secs"
+)]
+pub const REMOVAL_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
+
+const _: () =
+    assert!(REMOVAL_LIFETIME.as_secs() > ADMISSION_LIFETIME.whole_seconds().unsigned_abs());
+
 /// The highest [`AdmissionLimits::max_groups_per_user`] that a deployment can
 /// configure. A replica reads the groups of a user up to this number, whatever
 /// its own configuration is. So to raise it takes two releases: first every
@@ -44,6 +55,9 @@ impl AdmissionLimits {
 pub struct AdmissionSnapshot {
     /// See [`crate::domain::user_group::model::UserGroupModel::membership_revision`].
     pub membership_revision: i64,
+    /// The number of the last write to the user groups of the tenant. A removal
+    /// with a higher one came later.
+    pub write_revision: i64,
     /// The latest time of the commit, by the clock of the database.
     pub deadline: OffsetDateTime,
 }

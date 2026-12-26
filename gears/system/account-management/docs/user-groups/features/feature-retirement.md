@@ -68,7 +68,7 @@ A deletion that stops halfway can take access from people who should keep it, or
 
 ### Delete a Group
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-flow-retirement-delete-group`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-flow-retirement-delete-group`
 
 **Actor**: `cpt-cf-user-groups-actor-manage`
 
@@ -81,19 +81,21 @@ A deletion that stops halfway can take access from people who should keep it, or
 - `If-Match` is missing (428) or stale (412).
 
 **Steps**:
-1. [ ] - `p1` - API: DELETE /account-management/v1/tenants/{tenant_id}/user-groups/{group_id} with `If-Match` - `inst-delg-request`
-2. [ ] - `p1` - Authorize `delete` for the tenant and compile the caller's scope - `inst-delg-authorize`
-3. [ ] - `p1` - Open the tenant write transaction and look for a stored answer - `inst-delg-tx`
-4. [ ] - `p1` - DB: SELECT user_groups (tenant, group, caller scope), **RETURN** 404 if no row is visible and 412 if the version differs - `inst-delg-load`
-5. [ ] - `p1` - **IF** the group is already `deleting` **RETURN** 202 with the address of the running deletion - `inst-delg-running`
-6. [ ] - `p1` - DB: UPDATE user_groups (state `deleting`, version plus one, membership revision plus one) - `inst-delg-mark`
-7. [ ] - `p1` - DB: INSERT user_group_operations (pending deletion of this group) in the same transaction, then commit. The row is the queue for `algo-retirement-recover-group` - `inst-delg-record`
-8. [ ] - `p1` - Try to finish through `algo-retirement-finish-group` within the time left for the request - `inst-delg-finish`
-9. [ ] - `p1` - **RETURN** 204 when deleted, 409 when blocked and 202 when undecided. Store the 2xx answer for replay - `inst-delg-return`
+1. [x] - `p1` - API: DELETE /account-management/v1/tenants/{tenant_id}/user-groups/{group_id} with `If-Match` - `inst-delg-request`
+2. [x] - `p1` - Authorize `delete` for the tenant and compile the caller's scope - `inst-delg-authorize`
+3. [x] - `p1` - Open the tenant write transaction and look for a stored answer - `inst-delg-tx`
+4. [x] - `p1` - DB: SELECT user_groups (tenant, group, caller scope), **RETURN** 404 if no row is visible and 412 if the version differs - `inst-delg-load`
+5. [x] - `p1` - **IF** the group is already `deleting` **RETURN** 202 with the address of the running deletion, without a check of its own - `inst-delg-running`
+6. [x] - `p1` - DB: UPDATE user_groups (state `deleting`, version plus one, membership revision plus one) - `inst-delg-mark`
+7. [x] - `p1` - DB: INSERT user_group_operations (pending deletion of this group, with the caller and the request ID for the audit) in the same transaction, then commit. The row is the queue for `algo-retirement-recover-group` - `inst-delg-record`
+8. [x] - `p1` - Try to finish through `algo-retirement-finish-group`. The whole request has 65 seconds, less than the gateway gives it. **IF** they are over, the deletion is undecided - `inst-delg-finish`
+9. [x] - `p1` - **RETURN** 204 when deleted, 409 when blocked and 202 when undecided. Store the 2xx answer for replay - `inst-delg-return`
+
+A request with an `Idempotency-Key` has a row of its own for its answer, which names the deletion. The transaction of step 7 stores 202 there, so a repetition gets the address during the check and after a crash. The transaction that finishes the deletion for this request replaces it with 204, or removes it when the answer is 409. After an answer of 202 it stays as it is.
 
 ### Follow a Group Deletion
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-flow-retirement-outcome`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-flow-retirement-outcome`
 
 **Actor**: `cpt-cf-user-groups-actor-manage`
 
@@ -104,14 +106,14 @@ A deletion that stops halfway can take access from people who should keep it, or
 - The operation is unknown, belongs to another tenant, is outside the caller's scope or ended more than 24 hours ago. All give 404.
 
 **Steps**:
-1. [ ] - `p1` - API: GET /account-management/v1/tenants/{tenant_id}/user-group-deletions/{operation_id} - `inst-outcome-request`
-2. [ ] - `p1` - Authorize `delete` for the tenant and test the stored target against the compiled scope - `inst-outcome-authorize`
-3. [ ] - `p1` - DB: SELECT user_group_operations (tenant, operation) - `inst-outcome-select`
-4. [ ] - `p1` - **RETURN** the group ID, the outcome and, when blocked, a public reason that names no role - `inst-outcome-return`
+1. [x] - `p1` - API: GET /account-management/v1/tenants/{tenant_id}/user-group-deletions/{operation_id} - `inst-outcome-request`
+2. [x] - `p1` - Authorize `delete` for the tenant and test the stored target against the compiled scope - `inst-outcome-authorize`
+3. [x] - `p1` - DB: SELECT user_group_operations (tenant, operation). The ID of a stored answer is no deletion - `inst-outcome-select`
+4. [x] - `p1` - **RETURN** the group ID, the outcome and, when blocked, a public reason that names no role - `inst-outcome-return`
 
 ### Delete a User
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-flow-retirement-delete-user`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-flow-retirement-delete-user`
 
 **Actor**: `cpt-cf-user-groups-actor-manage`
 
@@ -124,123 +126,138 @@ A deletion that stops halfway can take access from people who should keep it, or
 - The outcome of the IdP call is unknown. The links stay, additions are refused and removals still work. The answer is an error that says so. The caller can repeat the request. If nobody does, AM finds out whether the user still exists and never deletes the user on its own.
 
 **Steps**:
-1. [ ] - `p1` - API: DELETE /account-management/v1/tenants/{tenant_id}/users/{user_id} - `inst-delu-request`
-2. [ ] - `p1` - Authorize, resolve the tenant and ask the IdP for the user as today - `inst-delu-admit`
-3. [ ] - `p1` - **IF** the IdP has the user, in the tenant write transaction DB: UPSERT pending_user_deprovisions (tenant, user, pending) with a new attempt ID. **IF** the user is absent, continue an unfinished deletion with the confirmed outcome and without another call, or **RETURN** 204 if there is none - `inst-delu-record`
-4. [ ] - `p1` - Ask the IdP to delete the user, outside any transaction - `inst-delu-idp`
-5. [ ] - `p1` - Apply the outcome through `algo-retirement-user-outcome` - `inst-delu-outcome`
-6. [ ] - `p1` - **IF** the removal is confirmed, run the existing Resource Group cleanup and then the lifecycle hooks - `inst-delu-hooks`
-7. [ ] - `p1` - DB: UPDATE pending_user_deprovisions (confirmed to completed) after every hook has succeeded - `inst-delu-complete`
-8. [ ] - `p1` - **RETURN** 204, or the error of the step that failed - `inst-delu-return`
+1. [x] - `p1` - API: DELETE /account-management/v1/tenants/{tenant_id}/users/{user_id} - `inst-delu-request`
+2. [x] - `p1` - Authorize, resolve the tenant and ask the IdP for the user as today - `inst-delu-admit`
+3. [x] - `p1` - **IF** the IdP has the user, in the tenant write transaction DB: UPSERT pending_user_deprovisions (tenant, user, pending) with a new attempt ID. **IF** the user is absent, continue an unfinished deletion with the confirmed outcome and without another call, or **RETURN** 204 if there is none - `inst-delu-record`
+4. [x] - `p1` - Ask the IdP to delete the user, outside any transaction - `inst-delu-idp`
+5. [x] - `p1` - Apply the outcome through `algo-retirement-user-outcome` - `inst-delu-outcome`
+6. [x] - `p1` - **IF** the removal is confirmed, run the existing Resource Group cleanup and then the lifecycle hooks - `inst-delu-hooks`
+7. [x] - `p1` - DB: UPDATE pending_user_deprovisions (confirmed to completed) after every hook has succeeded. Whoever makes this change writes the audit line `user_deprovisioned` after its commit, this request or the sweep - `inst-delu-complete`
+8. [x] - `p1` - **RETURN** 204, or the error of the step that failed - `inst-delu-return`
+
+The first of the two audit lines names the person who asked for the deletion, also when the sweep has to end it. The second one stands for the end, and normally there is one for each deletion. There are two exceptions:
+
+- Nobody writes it when the tenant is deleted while the record is unfinished, because the sweep leaves deleted tenants alone.
+- There are two when a second request has seen the user before the first one deleted it, and records its attempt after the first one has completed the record. That attempt goes through all steps again.
 
 ## 3. Processes / Business Logic (CDSL)
 
 ### Finish a Group Deletion
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-algo-retirement-finish-group`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-algo-retirement-finish-group`
 
 **Input**: Operation ID
 
 **Output**: Deleted, blocked or undecided
 
 **Steps**:
-1. [ ] - `p1` - Load the pending operation. **RETURN** its outcome if it already ended - `inst-fin-load`
-2. [ ] - `p1` - **IF** the grant mode is `required`, ask `has_blocking_assignments` outside any transaction - `inst-fin-guard`
-3. [ ] - `p1` - **IF** the guard fails or does not answer in time **RETURN** undecided and leave the operation pending - `inst-fin-undecided`
-4. [ ] - `p1` - Open the tenant write transaction. Require the same pending operation, a group in state `deleting` and a stored grant mode that is the mode of this process. Otherwise **RETURN** undecided or the outcome that is already stored - `inst-fin-tx`
-5. [ ] - `p1` - **IF** the guard reported an assignment - `inst-fin-if-blocked`
-   1. [ ] - `p1` - DB: UPDATE user_groups (state `active`, version plus one) and the operation (blocked, public reason) - `inst-fin-restore`
-   2. [ ] - `p1` - Record audit intent, commit and **RETURN** blocked - `inst-fin-blocked`
-6. [ ] - `p1` - DB: DELETE user_group_memberships and user_groups (tenant, group) and UPDATE the operation (deleted) - `inst-fin-delete`
-7. [ ] - `p1` - Record audit intent, commit and **RETURN** deleted - `inst-fin-return`
+1. [x] - `p1` - Load the pending operation. If it already ended, ask nobody and go on with its outcome - `inst-fin-load`
+2. [x] - `p1` - **IF** the grant mode is `required`, ask `has_blocking_assignments` outside any transaction - `inst-fin-guard`
+3. [x] - `p1` - **IF** the guard fails or does not answer in time **RETURN** undecided and leave the operation pending - `inst-fin-undecided`
+4. [x] - `p1` - Open the tenant write transaction, also in a tenant that was suspended in the meantime. Require the same pending operation, a group in state `deleting` and a stored grant mode that is the mode of this process. Otherwise **RETURN** undecided or the outcome that is already stored - `inst-fin-tx`
+5. [x] - `p1` - **IF** the guard reported an assignment - `inst-fin-if-blocked`
+   1. [x] - `p1` - DB: UPDATE user_groups (state `active`, version plus one) and the operation (blocked, public reason) - `inst-fin-restore`
+   2. [x] - `p1` - Record audit intent (`denied` with the public reason), commit and **RETURN** blocked - `inst-fin-blocked`
+6. [x] - `p1` - DB: DELETE user_group_memberships and user_groups (tenant, group) and UPDATE the operation (deleted) - `inst-fin-delete`
+7. [x] - `p1` - Record audit intent, one event for the group and none for each link, commit and **RETURN** deleted - `inst-fin-return`
 
-A worker whose operation has already ended changes nothing. The stored mode counts because a process that still runs `disabled` does not ask the grant authority, while another one may already have accepted `required`.
+A worker whose operation has already ended changes neither the group nor the outcome, and records no second event. Both events name the caller who asked for the deletion, also when the sweep finishes it. The stored mode counts because a process that still runs `disabled` does not ask the grant authority, while another one may already have accepted `required`.
 
 ### Recover Group Deletions
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-algo-retirement-recover-group`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-algo-retirement-recover-group`
 
 **Input**: Pending group deletions, database time, batch limit
 
 **Output**: Finished operations, or a later attempt
 
 **Steps**:
-1. [ ] - `p1` - Take the pending deletions in the periodic sweep, oldest first, those that failed last after the others - `inst-rec-select`
-2. [ ] - `p1` - Run `algo-retirement-finish-group` for each of them - `inst-rec-run`
-3. [ ] - `p1` - **IF** the result is undecided, keep the group `deleting` and try again in a later pass. Never give up - `inst-rec-retry`
+1. [x] - `p1` - Take the pending deletions that have not moved for 30 seconds in the periodic sweep, oldest first, those that failed last after the others - `inst-rec-select`
+2. [x] - `p1` - Run `algo-retirement-finish-group` for each of them - `inst-rec-run`
+3. [x] - `p1` - **IF** the result is undecided, keep the group `deleting` and try again in a later pass. Never give up - `inst-rec-retry`
+
+If another grant mode is stored than the one of the process, the pass ends, because the result would be the same for every deletion. The error is logged once for the pass.
+
+Stored data that contradict each other are there again at every later attempt, for example a group that is gone or `active` although its deletion is unfinished. That is logged as an error and counted as `broken`, apart from a grant authority or a database that does not answer. The sweep still tries again.
 
 The stored operation is the only queue. A message in an outbox would be a second one that can end as a dead letter while the group stays `deleting`.
 
 ### Apply the Outcome of a User Deletion
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-algo-retirement-user-outcome`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-algo-retirement-user-outcome`
 
 **Input**: Tenant, user, attempt ID, IdP outcome
 
 **Output**: Next phase of the pending record
 
 **Steps**:
-1. [ ] - `p1` - Open the tenant write transaction - `inst-out-tx`
-2. [ ] - `p1` - **MATCH** the outcome - `inst-out-case`
-   - [ ] - `p1` - **CASE** refused with nothing deleted: DB: DELETE the record if it is pending and holds this attempt ID, keep the links - `inst-out-refused`
-   - [ ] - `p1` - **CASE** unknown: keep the record pending - `inst-out-unknown`
-   - [ ] - `p1` - **CASE** confirmed: DB: DELETE user_group_memberships (tenant, user) through the reverse index, advance the membership revision of each touched group and UPSERT the record (confirmed, first time of confirmation), whatever attempt it holds - `inst-out-confirmed`
-3. [ ] - `p1` - Record audit intent for each removed link, with actor `system` when no request is behind the change, then commit - `inst-out-commit`
+1. [x] - `p1` - Open the tenant write transaction - `inst-out-tx`
+2. [x] - `p1` - **MATCH** the outcome - `inst-out-case`
+   - [x] - `p1` - **CASE** refused with nothing deleted: DB: DELETE the record if it is pending and holds this attempt ID, keep the links - `inst-out-refused`
+   - [x] - `p1` - **CASE** unknown: keep the record pending - `inst-out-unknown`
+   - [x] - `p1` - **CASE** confirmed: DB: DELETE user_group_memberships (tenant, user) through the reverse index and UPSERT the record (confirmed, first time of confirmation), whatever attempt it holds. The record stops an addition of this user that is being checked, so the groups stay as they are. A completed record stays completed, and the cleanup and the hooks do not run again - `inst-out-confirmed`
+3. [x] - `p1` - Record audit intent for each removed link, with actor `system` when no request is behind the change, then commit. If the record was not confirmed before, write the audit line `user_deprovision_confirmed` with the same actor after the commit - `inst-out-commit`
 
 Only a refusal compares the attempt. A refusal says something about one attempt, and a later one can still succeed. A confirmation is true for every attempt, because a user who is gone does not come back under the same ID. So a late success after the refusal of another attempt still removes the links.
 
 ### Periodic Sweep
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-algo-retirement-sweep`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-algo-retirement-sweep`
 
 **Input**: Database time, batch limit
 
-**Output**: Expired records removed, stalled work reported
+**Output**: Expired records removed, stalled work and links without a user reported
 
 **Steps**:
-1. [ ] - `p1` - Once a minute DB: DELETE completed pending_user_deprovisions whose completion is over and whose confirmation is at least five minutes old - `inst-sweep-users`
-2. [ ] - `p1` - For a pending user deletion without progress for five minutes, ask the IdP with a point read whether the user exists. Absent: apply the confirmed outcome. Present: nothing was deleted, so DELETE the record. Failure: keep the record. Never send a delete to the IdP - `inst-sweep-pending`
-3. [ ] - `p1` - For a confirmed user deletion without progress for five minutes, run the Resource Group cleanup and the hooks again and complete it. Never expire it - `inst-sweep-confirmed`
-4. [ ] - `p1` - Run `algo-retirement-recover-group` - `inst-sweep-groups`
-5. [ ] - `p1` - DB: DELETE replay answers and ended deletions past their 24 hours. Never delete unfinished work - `inst-sweep-operations`
-6. [ ] - `p1` - For a bounded batch of linked users ask the IdP with a point read and report those that are absent. Never remove a link on that ground, and never read a failure as absence - `inst-sweep-orphans`
-7. [ ] - `p1` - Report the age of the oldest unfinished work - `inst-sweep-metrics`
+1. [x] - `p1` - Once a minute DB: DELETE completed pending_user_deprovisions whose completion is over and whose confirmation is at least five minutes old - `inst-sweep-users`
+2. [x] - `p1` - For a pending user deletion without progress for five minutes, ask the IdP with a point read whether the user exists. Absent: apply the confirmed outcome. Present: nothing was deleted, so DELETE the record. Failure: keep the record. Never send a delete to the IdP - `inst-sweep-pending`
+3. [x] - `p1` - For a confirmed user deletion without progress for five minutes, run the Resource Group cleanup and the hooks again and complete it. Never expire it - `inst-sweep-confirmed`
+4. [x] - `p1` - Run `algo-retirement-recover-group` - `inst-sweep-groups`
+5. [x] - `p1` - DB: DELETE replay answers and ended deletions past their 24 hours, and user_group_removals older than five minutes, in batches. Never delete unfinished work - `inst-sweep-operations`
+6. [x] - `p1` - For a bounded batch of linked users ask the IdP with a point read and report those that are absent. Never remove a link on that ground, and never read a failure as absence - `inst-sweep-orphans`
+   1. [x] - `p1` - DB: SELECT the next users of user_group_memberships in the order of the reverse index, from a random ID on and once around. This needs user IDs that are spread over all UUIDs, as random ones are. Each user of a tenant comes once, and a user with a pending_user_deprovisions record does not come at all - `inst-orphans-select`
+   2. [x] - `p1` - Ask the IdP for each of them. **IF** there is no answer, the check ends for this pass - `inst-orphans-read`
+   3. [x] - `p1` - **IF** the user is absent and still has no pending_user_deprovisions record, count it - `inst-orphans-absent`
+   4. [x] - `p1` - Log the number once for the pass, without IDs. The IDs are in a debug line - `inst-orphans-report`
+7. [x] - `p1` - Report the age of the oldest unfinished work - `inst-sweep-metrics`
 
 AM never deletes a user without a request. An administrator who got an error may have changed their mind, and a record from an earlier release may belong to a deletion that was refused long ago.
 
-One replica runs the sweep at a time. Five minutes is longer than the 60-second limit of an addition, so an addition that began before the deletion cannot commit after the record is gone.
+One replica runs the sweep at a time, and waits a minute after its pass, so that another one can have the next. A pass works for three minutes at the most, and what hangs then is cut off 20 seconds later. Confirmed and pending user deletions, group deletions and the check of the linked users are worked on side by side, so none can use up the time of another. Within one kind the work goes one after the other. A pending user deletion that turns out to be confirmed goes on with its hooks at once, so a slow hook also holds up the pending ones behind it. The check of the linked users ends after 30 seconds at the latest, so it does not delay the next pass. `user_groups.orphan_check_batch` sets its size, by default 20 users, and 0 turns it off. Five minutes is longer than the 60-second limit of an addition, so an addition that began before the deletion cannot commit after the record is gone.
 
 ## 4. States (CDSL)
 
 ### Group State Machine
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-state-retirement-group`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-state-retirement-group`
 
 **States**: `active`, `deleting`, removed
 
 **Initial State**: `active`
 
 **Transitions**:
-1. [ ] - `p1` - **FROM** `active` **TO** `deleting` **WHEN** a deletion is accepted - `inst-group-mark`
-2. [ ] - `p1` - **FROM** `deleting` **TO** `active` **WHEN** an assignment blocks the deletion - `inst-group-restore`
-3. [ ] - `p1` - **FROM** `deleting` **TO** removed **WHEN** the check is complete and finds nothing - `inst-group-remove`
+1. [x] - `p1` - **FROM** `active` **TO** `deleting` **WHEN** a deletion is accepted - `inst-group-mark`
+2. [x] - `p1` - **FROM** `deleting` **TO** `active` **WHEN** an assignment blocks the deletion - `inst-group-restore`
+3. [x] - `p1` - **FROM** `deleting` **TO** removed **WHEN** the check is complete and finds nothing - `inst-group-remove`
 
 In `deleting` existing links still give access and can be removed one by one. Edits, new links and new assignments are refused.
 
 ### User Deletion State Machine
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-state-retirement-user`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-state-retirement-user`
 
 **States**: none, pending, confirmed, completed
 
 **Initial State**: none
 
 **Transitions**:
-1. [ ] - `p1` - **FROM** none **TO** pending **WHEN** the deletion is admitted - `inst-user-admit`
-2. [ ] - `p1` - **FROM** pending **TO** none **WHEN** the IdP refuses and deleted nothing, or the user still exists five minutes after the last attempt - `inst-user-refused`
-3. [ ] - `p1` - **FROM** pending **TO** confirmed **WHEN** the IdP confirms the removal and the links are deleted - `inst-user-confirmed`
-4. [ ] - `p1` - **FROM** confirmed **TO** completed **WHEN** the cleanup and every hook have succeeded - `inst-user-completed`
-5. [ ] - `p1` - **FROM** completed **TO** none **WHEN** the retention time is over - `inst-user-expired`
+1. [x] - `p1` - **FROM** none **TO** pending **WHEN** the deletion is admitted - `inst-user-admit`
+2. [x] - `p1` - **FROM** pending **TO** none **WHEN** the IdP refuses and deleted nothing, or the user still exists five minutes after the last attempt - `inst-user-refused`
+3. [x] - `p1` - **FROM** pending **TO** confirmed **WHEN** the IdP confirms the removal and the links are deleted - `inst-user-confirmed`
+4. [x] - `p1` - **FROM** confirmed **TO** completed **WHEN** the cleanup and every hook have succeeded - `inst-user-completed`
+5. [x] - `p1` - **FROM** completed **TO** none **WHEN** the retention time is over - `inst-user-expired`
+6. [x] - `p1` - **FROM** none **TO** confirmed **WHEN** an attempt succeeds after the refusal of another one has removed the record - `inst-user-late`
+7. [x] - `p1` - **FROM** confirmed or completed **TO** pending **WHEN** the IdP still returns the user to a new request, which starts a new attempt - `inst-user-again`
 
 Additions for the user are refused in every state except none.
 
@@ -248,7 +265,7 @@ Additions for the user are refused in every state except none.
 
 ### Group Deletion
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-dod-retirement-group`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-dod-retirement-group`
 
 The system **MUST** delete a group only after a complete check, keep access of its members until then and let the administrator follow the outcome. A 202 answer **MUST** be sent only after the operation and its recovery are stored. There **MUST** be no way to force a deletion.
 
@@ -266,7 +283,7 @@ The system **MUST** delete a group only after a complete check, keep access of i
 
 ### User Deletion
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-dod-retirement-user`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-dod-retirement-user`
 
 The system **MUST** extend the existing pending deprovision record with a phase, the ID of the last attempt and its times. Rows written before the upgrade **MUST** become pending. The system **MUST NOT** delete a user in the IdP without a request of an authorized caller. The order **MUST** be: IdP, native links, Resource Group cleanup, hooks, completion.
 
@@ -281,7 +298,7 @@ The system **MUST** extend the existing pending deprovision record with a phase,
 
 ### Sweep and Reporting
 
-- [ ] `p1` - **ID**: `cpt-cf-user-groups-dod-retirement-sweep`
+- [x] `p1` - **ID**: `cpt-cf-user-groups-dod-retirement-sweep`
 
 The system **MUST** clean finished records on time, resume stalled work and report links whose user is gone. Each pass **MUST** have a bounded batch and stop on shutdown.
 
@@ -290,15 +307,16 @@ The system **MUST** clean finished records on time, resume stalled work and repo
 
 ## 6. Acceptance Criteria
 
-- [ ] The group Admins holds the Owner role and the assignment check times out. The answer is 202. After a restart its members still have Owner, new links and new assignments fail, and removing one member takes effect at once.
-- [ ] When the check then reports the assignment, the outcome is `blocked` and the group is `active` with a new version. When it reports none, the group and its links are gone and the users remain.
-- [ ] A second DELETE with the current ETag during the check returns 202 with the same address. A stale ETag gives 412.
-- [ ] A reservation made before the check blocks the deletion. One made after it cannot become an assignment.
-- [ ] A late result of an old worker changes nothing after the group returned to `active` or a new deletion began.
-- [ ] A refused user deletion leaves no record and all links, and a new addition succeeds.
-- [ ] A lost IdP answer and a restart leave the record pending: additions fail and removals work. Later the links are removed if the user is gone, and the record is removed if the user still exists. AM sends no second delete.
-- [ ] A record from an earlier release whose user still exists disappears without touching the user.
-- [ ] A refusal of an earlier attempt does not remove the record of a later one. A late success removes the links, also when another attempt was refused in between.
-- [ ] An interruption before and after each hook is finished by a retry. Hooks run only after the links are gone.
-- [ ] An addition that started before a user deletion cannot commit after the record has expired.
-- [ ] Unfinished work never expires. Its age is visible in metrics.
+- [x] The group Admins holds the Owner role and the assignment check times out. The answer is 202. After a restart its members still have Owner, new links and new assignments fail, and removing one member takes effect at once.
+- [x] When the check then reports the assignment, the outcome is `blocked` and the group is `active` with a new version. When it reports none, the group and its links are gone and the users remain.
+- [x] A second DELETE with the current ETag during the check returns 202 with the same address. A stale ETag gives 412.
+- [x] A reservation made before the check blocks the deletion. One made after it cannot become an assignment.
+- [x] A late result of an old worker changes nothing after the group returned to `active` or a new deletion began.
+- [x] A refused user deletion leaves no record and all links, and a new addition succeeds.
+- [x] A lost IdP answer and a restart leave the record pending: additions fail and removals work. Later the links are removed if the user is gone, and the record is removed if the user still exists. AM sends no second delete.
+- [x] A record from an earlier release whose user still exists disappears without touching the user.
+- [x] A refusal of an earlier attempt does not remove the record of a later one. A late success removes the links, also when another attempt was refused in between.
+- [x] An interruption before and after each hook is finished by a retry. Hooks run only after the links are gone.
+- [x] An addition that started before a user deletion cannot commit after the record has expired.
+- [x] Unfinished work never expires. Its age is visible in metrics.
+- [x] A member who does not exist in the IdP any more is counted and logged without an ID, and keeps the links. While the IdP does not answer, nobody is counted as absent.

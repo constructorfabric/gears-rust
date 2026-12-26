@@ -33,8 +33,8 @@ The benchmark starts only if the disk of the Docker host has three times the spa
 30 million links need about 10 GB, so 30 GB must be free.
 
 The program ends with success only if the p95 grows by at most 10 %, or if you have asked for the
-baseline alone. It ends with an error if an answer was wrong, if the p95 grows by more, or if nobody can
-tell. It removes its container at the end. If you kill it, remove the
+baseline alone. It ends with an error if an answer was wrong, if the p95 grows by more, if a read needs
+more than twice the pages of the baseline, or if nobody can tell. It removes its container at the end. If you kill it, remove the
 container `am-membership-reader-*` yourself.
 
 ### What it does
@@ -84,11 +84,20 @@ the lowest and the highest one in brackets. Times are in milliseconds.
   if all of that range is at most the `threshold`, and `above` if all of it is more. Otherwise it is
   `undecided`, and more repetitions help. It is also `undecided` below six repetitions, after a read with
   an error, and if no growth could be computed.
+- **`growth.*.pages`** is how many times the pages of the baseline one read needs. If it is more than
+  `most_pages`, the verdict is `above`, whatever the p95 says and however few repetitions there are. The
+  number does not depend on the machine: with its index a read needs 4 to 6 pages in every profile, and
+  without the index 29 at 300,000 links and 744 at 3 million. The p95 of the same reads grew by 39 % in
+  one run and by 6 % in another one, because most of it is the way to the server. The pages count in this
+  direction only. Few pages do not make a slow read `within`.
 - **`by_size`** has the latency for each number of groups. One read in six is of a user with 200 groups, so
   the p95 of all reads is about the largest answers. These lines are for information.
 - **`server_ms`** is the mean time that PostgreSQL itself counts. On a fast network most of a latency is
   still the way to the server and back. That part does not grow, and it can hide a growth in the
   database. This value, its growth and `hits_per_call`, the pages of one read, do not hide it.
+- **`first_error`** in the JSON is why the first read of a measurement had no answer. If the benchmark ends
+  with an error about a connection, look at the Docker daemon first: near its limit of open files it still
+  runs, and new connections to a container hang.
 - **`connection_wait`** is the wait in the queue of the pool, and the question to the connection whether it
   still works. It is a part of the latency.
 - **`start_delay`** is how late this program started a read. If it is not far below the latency, the

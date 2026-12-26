@@ -29,6 +29,7 @@ use crate::domain::conversion::service::{
     ConversionCaller, ConversionRequestParentProjection, RequestConversionInput,
 };
 use crate::domain::error::DomainError;
+use crate::domain::user_group::deletion::model::{DeletionOutcome, GroupDeletion};
 
 /// One metadata entry. `tenant_id` is echoed from the path so consumers carry
 /// the full `(tenant_id, type_id)` identity tuple; the SDK projection drops
@@ -493,6 +494,48 @@ impl From<UserGroup> for UserGroupDto {
             state: group.state.into(),
             created_at: group.created_at,
             updated_at: group.updated_at,
+        }
+    }
+}
+
+/// How far the deletion of a user group has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[toolkit_macros::api_dto(response)]
+pub enum UserGroupDeletionOutcomeDto {
+    /// It is not known yet whether something still depends on the group. Its
+    /// members keep their access.
+    Pending,
+    /// Something depends on the group. It is active again and has a new `ETag`.
+    Blocked,
+    /// The group and its memberships are gone.
+    Deleted,
+}
+
+/// The deletion of a user group.
+#[derive(Debug, Clone)]
+#[toolkit_macros::api_dto(response)]
+pub struct UserGroupDeletionDto {
+    pub operation_id: Uuid,
+    pub group_id: Uuid,
+    pub outcome: UserGroupDeletionOutcomeDto,
+    /// Why the group was not deleted, only with the outcome `blocked`:
+    /// `USER_GROUP_HAS_ASSIGNMENTS`. It names no role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl From<GroupDeletion> for UserGroupDeletionDto {
+    fn from(deletion: GroupDeletion) -> Self {
+        let reason = deletion.outcome.and_then(DeletionOutcome::public_reason);
+        Self {
+            operation_id: deletion.operation_id,
+            group_id: deletion.group_id,
+            outcome: match deletion.outcome {
+                None => UserGroupDeletionOutcomeDto::Pending,
+                Some(DeletionOutcome::Blocked) => UserGroupDeletionOutcomeDto::Blocked,
+                Some(DeletionOutcome::Deleted) => UserGroupDeletionOutcomeDto::Deleted,
+            },
+            reason: reason.map(ToOwned::to_owned),
         }
     }
 }

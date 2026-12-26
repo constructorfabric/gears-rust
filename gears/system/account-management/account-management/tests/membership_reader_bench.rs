@@ -134,7 +134,8 @@ async fn a_small_run_measures_every_scenario_and_notices_a_wrong_answer() {
         assert_eq!((run.calls, run.errors), (calls, 0), "{run:?}");
         assert_eq!(run.statements_per_call, 1.0, "{run:?}");
         assert!(run.hits_per_call > 0.0 && run.cpus > 0.0, "{run:?}");
-        assert!(run.latency.p50 > run.server_ms / 2.0, "{run:?}");
+        // A median can be below a mean, but no call was faster than the server.
+        assert!(run.latency.max > run.server_ms, "{run:?}");
     }
     // Each read has to queue for a connection.
     let wait = |scenario| {

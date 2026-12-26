@@ -4,11 +4,12 @@
 //!
 //! 1. **Fence-in-tx.** [`LeaseGuard::with_ack_in_tx`] runs the caller's
 //!    work and an `am_leases`-row SELECT inside a single
-//!    `SERIALIZABLE` transaction (with retry). A peer steal between
-//!    the work and the commit either aborts as `40001` and retries
-//!    (and re-validates the lease), or is caught by the fence
-//!    SELECT and surfaces as [`AckError::LeaseLost`] → rollback. The
-//!    holder's writes and the lease validation cannot drift apart.
+//!    `SERIALIZABLE` transaction (with retry). A peer steal before the
+//!    transaction is caught by the fence SELECT and surfaces as
+//!    [`AckError::LeaseLost`] → rollback. After a later steal the work of
+//!    the new holder and that of the old one conflict: one of the two
+//!    aborts as `40001`, retries and re-validates the lease. So this is
+//!    for work that reads what it writes, in one place for all holders.
 //!
 //! 2. **Renewal heartbeat with explicit lease-loss signal.**
 //!    [`LeaseGuard::spawn_renewal`] drives the lease's `locked_until`
@@ -23,8 +24,9 @@
 //!
 //! Layering: depends on `toolkit_db::secure` + `time` + `tokio` +
 //! `tokio_util::sync::CancellationToken`. Scope deliberately
-//! AM-local — the only consumer is the hierarchy-integrity
-//! coordinator.
+//! AM-local — the consumers are the hierarchy-integrity coordinator and
+//! the retirement sweep ([`crate::infra::retirement`]), each with a key of
+//! its own.
 
 pub mod error;
 pub mod guard;

@@ -417,10 +417,21 @@ pub async fn start_unless(
     db: &Arc<AmDbProvider>,
     mode: GrantMode,
 ) -> Result<Arc<PublishedGrantGuard>, String> {
+    start_with(cancelled, authority, db, mode, Duration::from_secs(30)).await
+}
+
+/// As [`start_unless`], with this time limit for an answer of the authority.
+pub async fn start_with(
+    cancelled: &CancellationToken,
+    authority: &Arc<TestGrantAuthority>,
+    db: &Arc<AmDbProvider>,
+    mode: GrantMode,
+    guard_timeout: Duration,
+) -> Result<Arc<PublishedGrantGuard>, String> {
     let hub = ClientHub::new();
     authority.bind(&hub, "guard");
     let published = vec![authority.instance("guard")];
-    let grants = PublishedGrantGuard::new(mode, Duration::from_secs(30), published);
+    let grants = PublishedGrantGuard::new(mode, guard_timeout, published);
     let modes = GrantModeRepoImpl::new(Arc::clone(db));
     let started = grants.start(&hub, &modes, cancelled).await;
     started.map_err(|err| format!("{err:#}"))?;

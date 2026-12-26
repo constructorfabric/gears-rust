@@ -30,6 +30,7 @@
 //! `_total` and adds no unit suffix when none is configured).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram, Meter};
@@ -41,17 +42,21 @@ use crate::domain::metrics::{
     AM_HIERARCHY_INTEGRITY_REPAIR_RUNS, AM_HIERARCHY_INTEGRITY_REPAIRED,
     AM_HIERARCHY_INTEGRITY_RUNS, AM_HIERARCHY_INTEGRITY_VIOLATIONS, AM_INTEGRITY_LOCK_EVENTS,
     AM_METADATA_RESOLUTION, AM_RETENTION_INVALID_WINDOW, AM_SERIALIZABLE_RETRY,
-    AM_TENANT_CLOSURE_ROWS, AM_TENANT_RETENTION, AM_TENANTS, MetricKind, MetricsFacadeBridge,
+    AM_TENANT_CLOSURE_ROWS, AM_TENANT_RETENTION, AM_TENANT_WRITE_WAIT, AM_TENANTS, MetricKind,
+    MetricsFacadeBridge,
 };
 use crate::domain::ports::metrics::{
     BootstrapClassification, BootstrapMetricsPort, BootstrapOutcome, BootstrapPhase,
     ConversionMetricsPort, ConversionOp, ConversionOutcome, DependencyMetricsPort, DependencyOp,
     DependencyOutcome, DependencyTarget, HierarchyDepthMode, HierarchyDepthOutcome,
     IntegrityBucket, IntegrityLockEvent, IntegrityMetricsPort, IntegrityPhase, IntegrityRunOutcome,
-    MetadataMetricsPort, SerializableRetryOutcome, StorageMetricsPort, TenantMetricsPort,
-    TenantRetentionJob, TenantRetentionOutcome,
+    MetadataMetricsPort, OrphanCheckOutcome, OrphanMetricsPort, SerializableRetryOutcome,
+    StorageMetricsPort, TenantMetricsPort, TenantRetentionJob, TenantRetentionOutcome,
+    UserDeletionMetricsPort, UserDeletionSweepOutcome, UserGroupDeletionMetricsPort,
+    UserGroupDeletionSweepOutcome,
 };
 use crate::domain::tenant::integrity::IntegrityCategory;
+use crate::domain::user::pending_deprovision::DeletionPhase;
 
 /// OpenTelemetry adapter that owns one instrument per AM metric family
 /// and implements every port trait.
@@ -59,7 +64,7 @@ use crate::domain::tenant::integrity::IntegrityCategory;
 /// Pre-allocates families that have no live call sites today so typed-port
 /// methods can light up without an adapter change.
 pub struct AmMetricsMeter {
-    // Counters (12)
+    // Counters (15)
     bootstrap_lifecycle: Counter<u64>,
     conversion_lifecycle: Counter<u64>,
     cross_tenant_denial: Counter<u64>,
@@ -72,17 +77,25 @@ pub struct AmMetricsMeter {
     retention_invalid_window: Counter<u64>,
     serializable_retry: Counter<u64>,
     tenant_retention: Counter<u64>,
+    user_deletion_sweep: Counter<u64>,
+    user_group_deletion_sweep: Counter<u64>,
+    user_group_orphan_checks: Counter<u64>,
 
-    // Gauges (5)
+    // Gauges (10)
     hierarchy_integrity_last_failure: Gauge<i64>,
     hierarchy_integrity_last_success: Gauge<i64>,
     hierarchy_integrity_repaired: Gauge<i64>,
     hierarchy_integrity_violations: Gauge<i64>,
     tenants: Gauge<i64>,
     tenant_closure_rows: Gauge<i64>,
+    user_deletion_oldest_unfinished: Gauge<i64>,
+    user_deletions: Gauge<i64>,
+    user_group_deletion_oldest_unfinished: Gauge<i64>,
+    user_group_deletions: Gauge<i64>,
 
-    // Histograms (1)
+    // Histograms (2)
     hierarchy_integrity_duration: Histogram<f64>,
+    tenant_write_wait: Histogram<f64>,
 }
 
 impl AmMetricsMeter {
@@ -158,6 +171,26 @@ impl AmMetricsMeter {
                     "Provisioning reaper / hard-delete / deprovision background-job telemetry",
                 )
                 .build(),
+            user_deletion_sweep: meter
+                .u64_counter(format!("{prefix}_user_deletion_sweep_total"))
+                .with_description(
+                    "What the sweep did with user deletions that nobody went on with, by outcome",
+                )
+                .build(),
+            user_group_deletion_sweep: meter
+                .u64_counter(format!("{prefix}_user_group_deletion_sweep_total"))
+                .with_description(
+                    "What the sweep did with user group deletions that no request went on with, \
+                     by outcome",
+                )
+                .build(),
+            user_group_orphan_checks: meter
+                .u64_counter(format!("{prefix}_user_group_orphan_checks_total"))
+                .with_description(
+                    "Whether members of user groups still exist in the identity provider, by \
+                     outcome",
+                )
+                .build(),
 
             // ── Gauges ─────────────────────────────────────────────
             hierarchy_integrity_last_failure: meter
@@ -186,6 +219,24 @@ impl AmMetricsMeter {
                 .i64_gauge(format!("{prefix}_tenant_closure_rows"))
                 .with_description("Live tenant_closure table size (ancestor-descendant edges)")
                 .build(),
+            user_deletion_oldest_unfinished: meter
+                .i64_gauge(format!("{prefix}_user_deletion_oldest_unfinished_seconds"))
+                .with_description("Age of the oldest user deletion that is not completed")
+                .build(),
+            user_deletions: meter
+                .i64_gauge(format!("{prefix}_user_deletions"))
+                .with_description("Recorded user deletions by phase")
+                .build(),
+            user_group_deletion_oldest_unfinished: meter
+                .i64_gauge(format!(
+                    "{prefix}_user_group_deletion_oldest_unfinished_seconds"
+                ))
+                .with_description("Age of the oldest user group deletion that is not over")
+                .build(),
+            user_group_deletions: meter
+                .i64_gauge(format!("{prefix}_user_group_deletions"))
+                .with_description("User group deletions that are not over")
+                .build(),
 
             // ── Histograms ─────────────────────────────────────────
             hierarchy_integrity_duration: meter
@@ -193,6 +244,14 @@ impl AmMetricsMeter {
                     "{prefix}_hierarchy_integrity_duration_milliseconds"
                 ))
                 .with_description("Periodic integrity-check tick wall-clock duration")
+                .build(),
+            tenant_write_wait: meter
+                .f64_histogram(format!("{prefix}_tenant_write_wait_milliseconds"))
+                .with_description(
+                    "How long a write to the user groups or to a user deletion of a tenant, or \
+                     the deletion of the tenant itself, waited before its transaction, by limit \
+                     (tenant or pool) and outcome",
+                )
                 .build(),
         }
     }
@@ -340,6 +399,49 @@ impl TenantMetricsPort for AmMetricsMeter {
     }
 }
 
+impl UserDeletionMetricsPort for AmMetricsMeter {
+    fn user_deletions(&self, phase: DeletionPhase, count: u64) {
+        self.user_deletions.record(
+            i64::try_from(count).unwrap_or(i64::MAX),
+            &[KeyValue::new("phase", phase.as_str())],
+        );
+    }
+
+    fn user_deletion_oldest_unfinished(&self, age: Duration) {
+        self.user_deletion_oldest_unfinished
+            .record(i64::try_from(age.as_secs()).unwrap_or(i64::MAX), &[]);
+    }
+
+    fn user_deletion_sweep(&self, outcome: UserDeletionSweepOutcome, deletions: u64) {
+        self.user_deletion_sweep
+            .add(deletions, &[KeyValue::new("outcome", outcome.as_str())]);
+    }
+}
+
+impl UserGroupDeletionMetricsPort for AmMetricsMeter {
+    fn user_group_deletions(&self, unfinished: u64) {
+        self.user_group_deletions
+            .record(i64::try_from(unfinished).unwrap_or(i64::MAX), &[]);
+    }
+
+    fn user_group_deletion_oldest_unfinished(&self, age: Duration) {
+        self.user_group_deletion_oldest_unfinished
+            .record(i64::try_from(age.as_secs()).unwrap_or(i64::MAX), &[]);
+    }
+
+    fn user_group_deletion_sweep(&self, outcome: UserGroupDeletionSweepOutcome) {
+        self.user_group_deletion_sweep
+            .add(1, &[KeyValue::new("outcome", outcome.as_str())]);
+    }
+}
+
+impl OrphanMetricsPort for AmMetricsMeter {
+    fn user_group_orphan_check(&self, outcome: OrphanCheckOutcome, number: u64) {
+        self.user_group_orphan_checks
+            .add(number, &[KeyValue::new("outcome", outcome.as_str())]);
+    }
+}
+
 impl StorageMetricsPort for AmMetricsMeter {
     fn serializable_retry(&self, outcome: SerializableRetryOutcome) {
         self.serializable_retry
@@ -435,6 +537,9 @@ impl MetricsFacadeBridge for AmMetricsMeter {
         match family {
             AM_HIERARCHY_INTEGRITY_DURATION => {
                 self.hierarchy_integrity_duration.record(value, &kvs);
+            }
+            AM_TENANT_WRITE_WAIT => {
+                self.tenant_write_wait.record(value, &kvs);
             }
             _ => {
                 debug_assert!(

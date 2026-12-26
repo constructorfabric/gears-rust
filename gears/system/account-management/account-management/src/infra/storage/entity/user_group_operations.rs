@@ -27,16 +27,20 @@ pub struct Model {
     pub actor_type: Option<String>,
     pub actor_tenant_id: Uuid,
     pub method: String,
+    /// The `x-request-id` of the request that asked for a deletion.
+    pub correlation_id: Option<String>,
+    /// `None` for the deletion of a group. Every other row is a stored answer.
     pub replay_key: Option<String>,
     pub payload_hash: Option<Vec<u8>>,
-    /// `0=unfinished, 1=completed`.
+    /// `0=unfinished, 1=completed`. Only a deletion can be unfinished.
     pub state: i16,
-    /// The result of a group deletion. Not used yet.
+    /// How a deletion ended, see
+    /// [`crate::domain::user_group::deletion::model::DeletionOutcome`].
     pub outcome: Option<i16>,
     /// A [`crate::domain::user_group::replay::StoredAnswer`].
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub response: Option<Json>,
-    /// The deletion that the stored answer points to. Not used yet.
+    /// The deletion that the stored answer is about.
     pub monitor_id: Option<Uuid>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,

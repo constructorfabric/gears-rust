@@ -226,7 +226,8 @@ pub enum DomainError {
     MetadataEntryNotFound { detail: String, entry: String },
 
     /// User-group lookup miss. A group that is absent, belongs to another
-    /// tenant or is outside the caller's scope gives the same error.
+    /// tenant or is outside the caller's scope gives the same error. So does
+    /// the deletion of a group, also when it was over too long ago.
     #[error("user group not found: {detail}")]
     UserGroupNotFound { detail: String, resource: String },
 
@@ -263,8 +264,8 @@ pub enum DomainError {
     /// What is stored about the groups of the tenant refuses the request.
     /// `reason` is one of the tokens for user groups from
     /// [`account_management_sdk::reason::aborted`]: `GROUP_DELETING`,
-    /// `GROUP_NAME_TAKEN`, `GROUP_CHANGED`, `USER_DELETION_PENDING` or
-    /// `IDEMPOTENCY_KEY_REUSED`.
+    /// `USER_GROUP_HAS_ASSIGNMENTS`, `GROUP_NAME_TAKEN`, `GROUP_CHANGED`,
+    /// `USER_DELETION_PENDING` or `IDEMPOTENCY_KEY_REUSED`.
     #[error("user group conflict ({reason}): {detail}")]
     UserGroupConflict {
         reason: &'static str,
@@ -546,6 +547,17 @@ impl DomainError {
                 Self::service_unavailable(format!("{context}: {err}"))
             }
             other => Self::internal(format!("{context}: {other}")),
+        }
+    }
+
+    /// The text for a line in the log. `Display` says of an internal error only
+    /// that it is one, because a client may see that text. The log has the
+    /// diagnostic.
+    #[must_use]
+    pub fn for_log(&self) -> &dyn std::fmt::Display {
+        match self {
+            Self::Internal { diagnostic, .. } => diagnostic,
+            other => other,
         }
     }
 

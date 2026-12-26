@@ -168,17 +168,20 @@ The switch comes after authorization and the tenant check, so a caller without t
 **Output**: The result of the change, a conflict after bounded retries, or unavailable after a bounded wait
 
 **Steps**:
-1. [x] - `p1` - Wait without a connection until fewer than two writers of the tenant are inside a transaction in this process. **RETURN** unavailable after ten seconds - `inst-tx-turn`
-2. [x] - `p1` - Open a transaction on the AM primary database - `inst-tx-open`
-3. [x] - `p1` - DB: UPSERT user_group_write_state (tenant, revision plus one) before any check, so that two writers of one tenant take turns - `inst-tx-lock`
-4. [x] - `p1` - DB: SELECT tenants (tenant) in the same transaction and require it to be active - `inst-tx-tenant`
-5. [x] - `p1` - Run every check and every write of the change on this connection - `inst-tx-change`
-6. [x] - `p1` - **IF** the database reports transient contention - `inst-tx-if-contention`
+1. [x] - `p1` - Wait without a connection until fewer than two writers of the tenant are inside a transaction in this process, and then until the writers of all tenants leave a quarter of its connection pool to the reads, at least two connections, and three more to the audit outbox. **RETURN** unavailable with `Retry-After` when both waits together take ten seconds - `inst-tx-turn`
+2. [x] - `p1` - Open a transaction on the AM primary database, and go on with it when the caller goes away. The turn ends with the transaction - `inst-tx-open`
+3. [x] - `p1` - On PostgreSQL limit each wait for a lock in this transaction to ten seconds. **RETURN** unavailable with `Retry-After` when a wait takes longer - `inst-tx-lock-timeout`
+4. [x] - `p1` - DB: UPSERT user_group_write_state (tenant, revision plus one) before any check, so that two writers of one tenant take turns - `inst-tx-lock`
+5. [x] - `p1` - DB: SELECT tenants (tenant) in the same transaction and require it to be active - `inst-tx-tenant`
+6. [x] - `p1` - Run every check and every write of the change on this connection - `inst-tx-change`
+7. [x] - `p1` - **IF** the database reports transient contention - `inst-tx-if-contention`
    1. [x] - `p1` - Start again with a new transaction, up to the attempt limit AM already uses - `inst-tx-retry`
    2. [x] - `p1` - **RETURN** a conflict when the attempts are used up - `inst-tx-exhausted`
-7. [x] - `p1` - Commit and **RETURN** the result - `inst-tx-commit`
+8. [x] - `p1` - Commit and **RETURN** the result - `inst-tx-commit`
 
-No IdP, guard or policy call runs inside this transaction. The first step keeps a bulk change of one tenant from taking the connections of all others.
+No IdP, guard or policy call runs inside this transaction. The first step keeps a bulk change of one tenant from taking the connections of all others, and many busy tenants from taking those of the reads. Authorization waits for a connection of the same pool. The soft and the hard deletion of a tenant take the same step, because they wait for the same row. In a pool that is too small for that, one writer works at a time. The wait is measured in `am_tenant_write_wait_milliseconds`.
+
+A caller can go away in the middle of the change: the gateway gives up, or the client hangs up. The database does not notice, and goes on with the statement that it has. If the turn ended there, the next request would take another connection, and a client that repeats its request to a blocked tenant would use up the pool. So the transaction runs to its end without the caller, and can still commit. Its audit line does not depend on the caller either: the outbox has it, or for the deletions of users and tenants the transaction writes it itself after its commit. For the client that is a lost answer: it repeats the request with the same `Idempotency-Key`, or reads what is stored.
 
 ### Name Check
 

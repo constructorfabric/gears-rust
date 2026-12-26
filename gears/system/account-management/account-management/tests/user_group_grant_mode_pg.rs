@@ -157,7 +157,11 @@ async fn m0012_checks_links_and_mode_and_survives_a_round_trip() {
     let m0012 = Migrator::migrations().remove(11);
     assert_eq!(m0012.name(), "m0012_create_user_group_memberships");
     m0012.down(&manager).await.expect("down");
-    for table in ["user_group_memberships", "user_group_grant_mode"] {
+    for table in [
+        "user_group_memberships",
+        "user_group_removals",
+        "user_group_grant_mode",
+    ] {
         let exists = manager.has_table(table).await.expect("probe");
         assert!(!exists, "{table} MUST be gone after the rollback");
     }

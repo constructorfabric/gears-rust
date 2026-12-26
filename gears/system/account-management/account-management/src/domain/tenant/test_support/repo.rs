@@ -32,6 +32,7 @@ use uuid::Uuid;
 use account_management_sdk::UpdateTenantRequest;
 use toolkit_odata::{ODataQuery, Page, PageInfo};
 
+use crate::domain::after_commit::AfterCommit;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::closure::ClosureRow;
 use crate::domain::tenant::integrity::{IntegrityCategory, RepairReport, Violation};
@@ -1696,6 +1697,7 @@ impl TenantRepo for FakeTenantRepo {
         _deleted_by: Uuid,
         now: OffsetDateTime,
         retention: Option<Duration>,
+        after_commit: AfterCommit,
     ) -> Result<TenantModel, DomainError> {
         let mut state = self.state.lock().expect("lock");
         let existing = state
@@ -1745,6 +1747,7 @@ impl TenantRepo for FakeTenantRepo {
                 row.descendant_status = TenantStatus::Deleted.as_smallint();
             }
         }
+        after_commit();
         Ok(updated)
     }
 
@@ -1827,6 +1830,7 @@ impl TenantRepo for FakeTenantRepo {
         id: Uuid,
         claimed_by: Uuid,
         erasure_seen: bool,
+        after_commit: AfterCommit,
     ) -> Result<HardDeleteOutcome, DomainError> {
         let mut state = self.state.lock().expect("lock");
         let existing = state.tenants.get(&id).cloned();
@@ -1860,6 +1864,7 @@ impl TenantRepo for FakeTenantRepo {
         state.retention.remove(&id);
         state.claims.remove(&id);
         state.terminal_failures.remove(&id);
+        after_commit();
         Ok(HardDeleteOutcome::Cleaned)
     }
 
@@ -2110,6 +2115,7 @@ mod repo_contract_tests {
                 Uuid::nil(),
                 ts(1_700_000_100),
                 Some(Duration::from_secs(0)),
+                Box::new(|| {}),
             )
             .await
             .expect_err("parent with child rejected");
@@ -2143,6 +2149,7 @@ mod repo_contract_tests {
                 Uuid::nil(),
                 ts(1_700_000_100),
                 Some(Duration::from_secs(0)),
+                Box::new(|| {}),
             )
             .await
             .expect("first soft-delete");
@@ -2169,6 +2176,7 @@ mod repo_contract_tests {
                 Uuid::nil(),
                 ts(1_700_000_500),
                 Some(Duration::from_secs(0)),
+                Box::new(|| {}),
             )
             .await
             .expect("second soft-delete must succeed (idempotent), not Conflict");
@@ -2207,7 +2215,13 @@ mod repo_contract_tests {
         }
 
         let outcome = repo
-            .hard_delete_one(&AccessScope::allow_all(), id, worker, false)
+            .hard_delete_one(
+                &AccessScope::allow_all(),
+                id,
+                worker,
+                false,
+                Box::new(|| {}),
+            )
             .await
             .expect("hard delete");
 

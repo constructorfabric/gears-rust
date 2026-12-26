@@ -10,9 +10,8 @@
 //!   Seeding orphaned children, dangling closure rows, or self-loop
 //!   tenants requires a one-time `DROP CONSTRAINT` on the auxiliary
 //!   DDL connection, exercised here through `common::pg::*`. The
-//!   `SQLite` path does not enable `PRAGMA foreign_keys`, so the
-//!   same test there silently passes whether the FKs are dropped
-//!   or not.
+//!   migrations declare no such foreign keys on `SQLite`, so the
+//!   same test there needs no `DROP CONSTRAINT`.
 //! * **Single-root partial index.** The Postgres
 //!   `ux_tenants_single_root` index uses a constant-expression key
 //!   (`((1))`) that genuinely rejects a second root row. The

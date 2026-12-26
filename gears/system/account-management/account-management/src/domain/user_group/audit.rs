@@ -1,9 +1,12 @@
 //! Audit of the requests that change user groups. Each of them leaves one
-//! line on the `am.events` log target:
+//! line on the `am.events` log target, and the deletion of a user leaves one
+//! for each group that the user was in:
 //!
 //! * A change is recorded as a [`GroupAuditEvent`] that the repository commits
 //!   together with the change. The outbox writes the line afterwards, at
 //!   least once.
+//! * The deletion of a group has its line when it ends, also when the group
+//!   stays because it has a role. There is none for each member.
 //! * A refused or failed request has no change to be committed with, so its
 //!   line is written at once.
 //! * A repeated request and a request that changes nothing leave no line.
@@ -24,6 +27,8 @@ use crate::domain::error::DomainError;
 pub const CREATE: &str = "user_group_create";
 /// Operation: rename a user group.
 pub const UPDATE: &str = "user_group_update";
+/// Operation: delete a user group.
+pub const DELETE: &str = "user_group_delete";
 /// Operation: add a user to a user group.
 pub const ADD_MEMBER: &str = "member_added";
 /// Operation: remove a user from a user group.
@@ -39,9 +44,9 @@ const FAILED: &str = "failed";
 /// The `actor` of a line that no caller stands behind.
 const SYSTEM: &str = "system";
 
-/// Whether AM gives this reason itself, in an answer or in an audit line. A
-/// grant authority must not give it: the answer and the line would then say
-/// that something else has happened.
+/// Whether AM gives this reason itself, in an answer, in an audit line or as a
+/// guard of Resource Group. A grant authority must not give it: the answer and
+/// the line would then say that something else has happened.
 #[must_use]
 pub fn is_own_reason(reason: &str) -> bool {
     use account_management_sdk::reason::{aborted, permission};
@@ -49,10 +54,12 @@ pub fn is_own_reason(reason: &str) -> bool {
         reason,
         permission::CROSS_TENANT_DENIED
             | permission::REFUSED_BY_GRANT_AUTHORITY
+            | permission::NATIVE_USER_GROUPS_ENABLED
             | aborted::METADATA_VERSION_MISMATCH
             | aborted::SERIALIZATION_CONFLICT
             | aborted::AMBIGUOUS_OUTCOME
             | aborted::GROUP_DELETING
+            | aborted::USER_GROUP_HAS_ASSIGNMENTS
             | aborted::GROUP_NAME_TAKEN
             | aborted::GROUP_CHANGED
             | aborted::USER_DELETION_PENDING
@@ -157,6 +164,51 @@ impl GroupAuditEvent {
         }
     }
 
+    /// The group is gone. `actor` and `correlation_id` are those of the request
+    /// that asked for its deletion, also when that request got its answer long
+    /// ago.
+    #[must_use]
+    pub fn group_deleted(
+        actor: AuditActor,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        correlation_id: Option<String>,
+    ) -> Self {
+        Self {
+            event_id: Uuid::new_v4(),
+            operation: DELETE,
+            outcome: OK,
+            reason: None,
+            actor: Some(actor),
+            tenant_id,
+            group_id: Some(group_id),
+            user_id: None,
+            correlation_id,
+        }
+    }
+
+    /// The user left the group because it was deleted. `actor` has deleted the
+    /// user. `None` when AM found out by itself that the user is gone.
+    #[must_use]
+    pub fn left_by_deletion(
+        actor: Option<AuditActor>,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) -> Self {
+        Self {
+            event_id: Uuid::new_v4(),
+            operation: REMOVE_MEMBER,
+            outcome: OK,
+            reason: None,
+            actor,
+            tenant_id,
+            group_id: Some(group_id),
+            user_id: Some(user_id),
+            correlation_id: toolkit::api::current_request_id(),
+        }
+    }
+
     /// The same request, about the membership of this user.
     #[must_use]
     pub fn with_user(self, user_id: Uuid) -> Self {
@@ -245,7 +297,8 @@ impl GroupAuditEvent {
         }
     }
 
-    /// The same request, refused for `reason` before it became an operation.
+    /// The same request, refused for `reason`: before it became an operation, or
+    /// because the group turned out to have a role when it was to be deleted.
     #[must_use]
     pub fn denied(self, reason: impl Into<Cow<'static, str>>) -> Self {
         Self {

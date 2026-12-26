@@ -1,13 +1,16 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use account_management_sdk::{UserGroup, UserGroupState};
+use account_management_sdk::{UserGroup, UserGroupDeletion, UserGroupState};
 use serde_json::{Map, Value, json};
 use time::macros::datetime;
 use uuid::Uuid;
 
-use super::{RequestIdentity, StoredAnswer, Written, collection_path, group_path, member_path};
+use super::{
+    RequestIdentity, StoredAnswer, Written, collection_path, deletion_path, group_path, member_path,
+};
 use crate::domain::error::DomainError;
 use crate::domain::user_group::audit::AuditActor;
+use crate::domain::user_group::deletion::model::{DeletionOutcome, GroupDeletion};
 
 const TENANT: Uuid = Uuid::from_u128(0xA);
 const GROUP: Uuid = Uuid::from_u128(0x1);
@@ -142,6 +145,15 @@ fn a_target_path_is_the_rest_path_of_the_collection_the_group_or_the_member() {
     );
 }
 
+#[test]
+fn a_deletion_has_its_own_path() {
+    let operation = Uuid::from_u128(0x3);
+    assert_eq!(
+        deletion_path(TENANT, operation),
+        format!("/account-management/v1/tenants/{TENANT}/user-group-deletions/{operation}")
+    );
+}
+
 // ---- Answer ---------------------------------------------------------------
 
 fn group() -> UserGroup {
@@ -197,10 +209,8 @@ fn the_sdk_gets_the_same_group_from_a_fresh_and_a_stored_answer() {
 #[test]
 fn an_answer_that_holds_no_group_is_an_internal_error() {
     let answer = StoredAnswer {
-        status: 200,
-        etag: None,
-        location: None,
         body: Some(json!({ "id": GROUP })),
+        ..StoredAnswer::no_content()
     };
 
     let err = Written::Replayed(answer)
@@ -208,4 +218,65 @@ fn an_answer_that_holds_no_group_is_an_internal_error() {
         .expect_err("no group");
 
     assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
+}
+
+fn deletion(outcome: Option<DeletionOutcome>) -> GroupDeletion {
+    GroupDeletion {
+        operation_id: Uuid::from_u128(0x3),
+        tenant_id: TENANT,
+        group_id: GROUP,
+        actor: caller(),
+        correlation_id: Some("req-42".to_owned()),
+        outcome,
+    }
+}
+
+/// The body is the one of the address in `Location`. It says nothing about who
+/// has asked.
+#[test]
+fn an_answer_about_a_deletion_that_is_not_over_says_where_to_look_and_when() {
+    let deletion = deletion(None);
+    let operation = deletion.operation_id;
+
+    let answer = StoredAnswer::deletion_accepted(&deletion).expect("answer");
+
+    let expected = StoredAnswer {
+        status: 202,
+        etag: None,
+        location: Some(deletion_path(TENANT, operation)),
+        retry_after: Some(30),
+        body: Some(json!({
+            "operation_id": operation,
+            "group_id": GROUP,
+            "outcome": "pending",
+        })),
+        deletion: Some(operation),
+    };
+    assert_eq!(answer, expected);
+}
+
+#[test]
+fn the_sdk_gets_the_same_deletion_from_a_fresh_and_a_stored_answer() {
+    let (pending, deleted) = (deletion(None), deletion(Some(DeletionOutcome::Deleted)));
+    let accepted = StoredAnswer::deletion_accepted(&pending).expect("answer");
+    let gone = StoredAnswer::group_deleted(deleted.operation_id);
+    assert_eq!((gone.status, &gone.body), (204, &None));
+
+    for (fresh, stored) in [(pending, accepted), (deleted, gone)] {
+        let expected = UserGroupDeletion::from(&fresh);
+        let fresh = Written::Fresh(fresh).into_deletion(GROUP);
+        let replayed = Written::Replayed(stored).into_deletion(GROUP);
+        assert_eq!(fresh.expect("fresh"), expected);
+        assert_eq!(replayed.expect("replayed"), expected);
+    }
+}
+
+#[test]
+fn an_answer_that_names_no_deletion_is_an_internal_error() {
+    let created = StoredAnswer::created(&group()).expect("answer");
+    for answer in [StoredAnswer::no_content(), created] {
+        let answer: Written<GroupDeletion> = Written::Replayed(answer);
+        let err = answer.into_deletion(GROUP).expect_err("no deletion");
+        assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
+    }
 }

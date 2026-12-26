@@ -41,8 +41,8 @@ use crate::infra::storage::repo_impl::integrity::{apply_repair_in_tx, run_check_
 
 /// The lease key used by every reconciler coordinator instance.
 ///
-/// `TEXT` PK on `am_leases` (see `m0007`) leaves room for a second
-/// coordination domain, but today this is the only key in use.
+/// `TEXT` PK on `am_leases` (see `m0007`): every coordination domain has a
+/// key of its own, such as [`crate::infra::retirement::LEASE_KEY`].
 pub const HIERARCHY_INTEGRITY_KEY: &str = "hierarchy_integrity";
 
 /// Hierarchy-integrity coordinator.

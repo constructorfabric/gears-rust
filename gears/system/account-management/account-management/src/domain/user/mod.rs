@@ -22,6 +22,8 @@
 //!   through the boundary helper in [`crate::domain::idp`].
 //! * [`point_read`] -- the verified read of one user. The user groups use it
 //!   too, before they add a member.
+//! * [`pending_deprovision`] -- the record of a user deletion, and
+//!   [`retirement`], which goes on with the deletions that have stopped.
 //!
 //! The REST surface for `/tenants/{id}/users` and
 //! `/tenants/{id}/users/{user_id}` is intentionally not wired in this
@@ -32,6 +34,7 @@
 
 pub mod pending_deprovision;
 pub mod point_read;
+pub mod retirement;
 pub mod service;
 
 #[cfg(test)]
@@ -41,3 +44,8 @@ pub(crate) mod test_support;
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "service_tests.rs"]
 mod service_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "retirement_tests.rs"]
+mod retirement_tests;

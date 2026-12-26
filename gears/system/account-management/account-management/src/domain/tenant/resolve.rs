@@ -23,17 +23,22 @@
 //! It lives here as one free function rather than as a private method
 //! per service because the ladder is security-critical and reviewers
 //! check it once: a second copy is a second thing to keep in step.
+//!
+//! [`resolve_tenant_for_cleanup`] is the same ladder for a task of AM itself,
+//! which has no caller and finishes what was started while the tenant was
+//! active.
 
 use account_management_sdk::gts::TENANT_RESOURCE_TYPE;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::{AccessScope, SecurityContext};
-use types_registry_sdk::{TypesRegistryApi, TypesRegistryApiExt};
+use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryApi};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
 use crate::domain::tenant::TenantContext;
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::domain::tenant::repo::TenantRepo;
+use crate::domain::types_registry_reader::TypesRegistryReader;
 
 const TENANT_TYPE_RESOLUTION_UNAVAILABLE: &str =
     "tenant type resolution is temporarily unavailable";
@@ -54,6 +59,16 @@ pub(crate) async fn find_active_tenant(
     scope: &AccessScope,
     tenant_id: Uuid,
 ) -> Result<TenantModel, DomainError> {
+    find_tenant(tenant_repo, scope, tenant_id, &[TenantStatus::Active]).await
+}
+
+/// The tenant, if it is in one of these states.
+async fn find_tenant(
+    tenant_repo: &dyn TenantRepo,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+    accepted: &[TenantStatus],
+) -> Result<TenantModel, DomainError> {
     let tenant = tenant_repo
         .find_by_id(scope, tenant_id)
         .await?
@@ -62,7 +77,7 @@ pub(crate) async fn find_active_tenant(
             resource: tenant_id.to_string(),
         })?;
 
-    if !matches!(tenant.status, TenantStatus::Active) {
+    if !accepted.contains(&tenant.status) {
         return Err(DomainError::Validation {
             detail: format!(
                 "tenant {} is not active (status={})",
@@ -109,12 +124,45 @@ pub(crate) async fn resolve_active_tenant(
     tenant_id: Uuid,
 ) -> Result<TenantContext, DomainError> {
     let tenant = find_active_tenant(tenant_repo, scope, tenant_id).await?;
+    let types_registry = TypesRegistryReader::caller(types_registry, ctx);
+    tenant_context(tenant_repo, types_registry, tenant).await
+}
 
+/// As [`resolve_active_tenant`], for a task of AM itself that finishes what was
+/// started while the tenant was active. The tenant can be suspended by now. No
+/// caller stands behind the task, so no scope applies, and the type is read
+/// through the platform API.
+///
+/// # Errors
+///
+/// * [`DomainError::NotFound`] — the tenant does not exist.
+/// * [`DomainError::Validation`] — it is deleted or not provisioned yet.
+/// * [`DomainError::ServiceUnavailable`] — Types Registry or DB transport
+///   failure, or an unregistered tenant type.
+/// * [`DomainError::Internal`] — the registry refused AM itself.
+pub(crate) async fn resolve_tenant_for_cleanup(
+    tenant_repo: &dyn TenantRepo,
+    types_registry: &dyn PlatformTypesRegistryApi,
+    tenant_id: Uuid,
+) -> Result<TenantContext, DomainError> {
+    let scope = AccessScope::allow_all();
+    let accepted = [TenantStatus::Active, TenantStatus::Suspended];
+    let tenant = find_tenant(tenant_repo, &scope, tenant_id, &accepted).await?;
+    let types_registry = TypesRegistryReader::Platform(types_registry);
+    tenant_context(tenant_repo, types_registry, tenant).await
+}
+
+/// Steps 3 and 4 of the ladder, for a tenant that step 1 has found.
+async fn tenant_context(
+    tenant_repo: &dyn TenantRepo,
+    types_registry: TypesRegistryReader<'_>,
+    tenant: TenantModel,
+) -> Result<TenantContext, DomainError> {
     // `resolve_type_id` returns the typed `GtsTypeId` directly so no
     // string round-trip is needed; an unknown type is as fatal as a
     // failed read.
     let tenant_type = match types_registry
-        .resolve_type_id(ctx, tenant.tenant_type_uuid)
+        .resolve_type_id(tenant.tenant_type_uuid)
         .await
     {
         Ok(type_id) => type_id,
@@ -133,7 +181,7 @@ pub(crate) async fn resolve_active_tenant(
                 CanonicalError::NotFound { .. } => {
                     DomainError::service_unavailable(TENANT_TYPE_RESOLUTION_UNAVAILABLE)
                 }
-                other => DomainError::caller_registry_failure(other, "tenant type resolution"),
+                other => types_registry.failure(other, "tenant type resolution"),
             };
             return Err(match classified {
                 DomainError::ServiceUnavailable { .. } => {
@@ -148,7 +196,7 @@ pub(crate) async fn resolve_active_tenant(
     // verbatim into `TenantContext::metadata` so the plugin sees its own
     // state.
     //
-    // `scope` has let the caller see this tenant, and the blob belongs to
+    // Step 1 has let the caller see this tenant, and the blob belongs to
     // it. A scope for the `tenants` table filters on the id of the resource,
     // which the table of the blobs does not have, so the row would be hidden
     // and the plugin told that the tenant has no state.

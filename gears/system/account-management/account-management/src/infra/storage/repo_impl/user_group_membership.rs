@@ -1,21 +1,27 @@
 //! `SeaORM` adapter for [`UserGroupMembershipRepo`]. Links are stored and
-//! deleted one by one only here. `lifecycle.rs` deletes the links of a tenant
-//! that is hard-deleted.
+//! deleted only here: one by one, all links of a deleted user for
+//! `pending_deprovision.rs`, and all links of a deleted group for
+//! `user_group_deletion.rs`. `lifecycle.rs` deletes the links of a tenant that
+//! is hard-deleted.
 //!
-//! Both writes run in [`with_tenant_write`], like the writes to the groups
-//! themselves, and `pending_deprovision.rs` records the deletion of a user in
-//! the same way. So everything that the commit of an addition reads still holds
-//! when it ends, except the grant mode: no writer takes a turn for it, and it
-//! changes while a process starts. An addition that has read the old mode and
-//! ends after the change counts as one before the change. A role that is
-//! assigned since was allowed for every member that the group has or gets.
+//! Every write takes the write row of the tenant ([`with_tenant_write`]), like
+//! the writes to the groups themselves and to the record of a user deletion. So
+//! everything that the commit of an addition reads still holds when it ends,
+//! except the grant mode: no writer takes a turn for it, and it changes while a
+//! process starts. An addition that has read the old mode and ends after the
+//! change counts as one before the change. A role that is assigned since was
+//! allowed for every member that the group has or gets.
 //!
-//! Each addition compares the membership revision and leaves it as it is. Each
-//! removal adds one to it. So additions of different users do not disturb each
-//! other, and a removal invalidates every addition that is in progress.
+//! An addition is out of date when its user was removed from its group after the
+//! snapshot. So each removal leaves a row in `user_group_removals`, with the
+//! number of its write transaction, and the snapshot has the number of the last
+//! write before it. Additions and removals of different users do not disturb each
+//! other. The membership revision belongs to the state of the group, see
+//! `user_group_deletion.rs`. An addition compares it too and leaves it as it is.
 //!
-//! The deadline of an addition is a time of the database. Replicas with
-//! different clocks agree on it.
+//! The deadline of an addition and the time of a removal are times of the
+//! database. Replicas with different clocks agree on them. `retention.rs` deletes
+//! the row of a removal when no addition from before it can commit any more.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -25,13 +31,13 @@ use async_trait::async_trait;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveValue, ColumnTrait, Condition, DbBackend, EntityTrait, FromQueryResult, QueryFilter,
-    QuerySelect,
+    QueryOrder, QuerySelect,
 };
 use time::OffsetDateTime;
 use toolkit_db::odata::sea_orm_filter::{FieldToColumn, ODataFieldMapping, paginate_odata};
 use toolkit_db::outbox::Outbox;
 use toolkit_db::secure::{
-    DbTx, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureUpdateExt, TxAccessMode,
+    DbTx, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureOnConflict, TxAccessMode,
     TxConfig, TxIsolationLevel,
 };
 use toolkit_odata::filter::FilterField;
@@ -44,11 +50,12 @@ use super::helpers::{TxError, id_eq, map_scope_to_tx};
 use super::pending_deprovision::deletion_recorded;
 use super::reads::map_listing_error;
 use super::user_group::{
-    LIST_LIMITS, StoredRequest, find_answer, group_key, read_request, refuse_deleting,
-    store_answer, visible_group, with_tenant_write,
+    LIST_LIMITS, find_answer, read_answer, refuse_deleting, store_answer, visible_group,
+    with_tenant_write, write_revision,
 };
 use super::user_group_grant_mode::load_mode;
 use crate::domain::error::DomainError;
+use crate::domain::user_group::audit::{AuditActor, GroupAuditEvent};
 use crate::domain::user_group::grants::{GrantMode, demand_stored_mode};
 use crate::domain::user_group::membership::model::{
     AdmissionLimits, AdmissionSnapshot, LinkFilter, MembershipLink,
@@ -58,7 +65,7 @@ use crate::domain::user_group::membership::repo::UserGroupMembershipRepo;
 use crate::domain::user_group::model::UserGroupModel;
 use crate::domain::user_group::replay::{StoredAnswer, Written};
 use crate::domain::user_group::repo::ChangeRecord;
-use crate::infra::storage::entity::{tenants, user_group_memberships, user_groups};
+use crate::infra::storage::entity::{tenants, user_group_memberships, user_group_removals};
 use crate::infra::user_group::outbox;
 
 /// `SeaORM` repository adapter for [`UserGroupMembershipRepo`].
@@ -105,13 +112,16 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
         };
         db.transaction_ref_mapped_with_config(config, |tx| {
             Box::pin(async move {
-                if let Some(answer) = stored_answer(tx, &record).await? {
+                if let Some(request) = &record.replay
+                    && let Some(answer) = read_answer(tx, tenant_id, request).await?
+                {
                     return Ok(Written::Replayed(answer));
                 }
                 let group = admissible_group(tx, &scope, link).await?;
                 demand_mode(tx, mode, tenant_id).await?;
                 Ok(Written::Fresh(AdmissionSnapshot {
                     membership_revision: group.membership_revision,
+                    write_revision: write_revision(tx, tenant_id).await?,
                     deadline: database_time(tx, backend, tenant_id).await? + lifetime,
                 }))
             })
@@ -138,21 +148,30 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
             group_id,
             user_id,
         };
-        with_tenant_write(&self.db, tenant_id, || {
-            let scope = scope.clone();
-            let record = record.clone();
-            let outbox = Arc::clone(&self.outbox);
+        let (scope, record) = (scope.clone(), record.clone());
+        let outbox = Arc::clone(&self.outbox);
+        with_tenant_write(&self.db, tenant_id, move || {
+            let (scope, record) = (scope.clone(), record.clone());
+            let outbox = Arc::clone(&outbox);
             Box::new(move |tx: &DbTx<'_>| {
                 Box::pin(async move {
                     // The same request can have finished while this one was
                     // checked.
-                    if let Some(answer) = find_answer(tx, &record).await? {
+                    let replay = record.replay.as_ref();
+                    if let Some(answer) = find_answer(tx, tenant_id, replay).await? {
                         return Ok(Written::Replayed(answer));
                     }
-                    let now = database_time(tx, backend, tenant_id).await?;
                     let group = admissible_group(tx, &scope, link).await?;
                     demand_mode(tx, mode, tenant_id).await?;
-                    if now > snapshot.deadline
+                    let removed = removed_after(tx, link, snapshot.write_revision).await?;
+                    // After the look for a deletion of the user and for a
+                    // removal from the group. The records of both go without a
+                    // turn of their own, each at a time when this one is past
+                    // the deadline. With the time from before, a record that
+                    // goes in between would be missed.
+                    let now = database_time(tx, backend, tenant_id).await?;
+                    if removed
+                        || now > snapshot.deadline
                         || group.membership_revision != snapshot.membership_revision
                     {
                         return Err(out_of_date(group_id).into());
@@ -162,7 +181,8 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
                         insert_link(tx, &scope, link).await?;
                         outbox::enqueue(&outbox, tx, &record.event).await?;
                     }
-                    store_answer(tx, &record, group_id, || Ok(StoredAnswer::no_content())).await?;
+                    let answer = || Ok(StoredAnswer::no_content());
+                    store_answer(tx, tenant_id, replay, group_id, answer).await?;
                     Ok(Written::Fresh(()))
                 })
             })
@@ -178,33 +198,41 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
         user_id: Uuid,
         record: &ChangeRecord,
     ) -> Result<Written<()>, DomainError> {
+        let backend = self.db.db().backend();
         let link = Link {
             tenant_id,
             group_id,
             user_id,
         };
-        with_tenant_write(&self.db, tenant_id, || {
-            let scope = scope.clone();
-            let record = record.clone();
-            let outbox = Arc::clone(&self.outbox);
+        let (scope, record) = (scope.clone(), record.clone());
+        let outbox = Arc::clone(&self.outbox);
+        with_tenant_write(&self.db, tenant_id, move || {
+            let (scope, record) = (scope.clone(), record.clone());
+            let outbox = Arc::clone(&outbox);
             Box::new(move |tx: &DbTx<'_>| {
                 Box::pin(async move {
-                    if let Some(answer) = find_answer(tx, &record).await? {
+                    let replay = record.replay.as_ref();
+                    if let Some(answer) = find_answer(tx, tenant_id, replay).await? {
                         return Ok(Written::Replayed(answer));
                     }
-                    let group = visible_group(tx, &scope, tenant_id, group_id).await?;
+                    visible_group(tx, &scope, tenant_id, group_id).await?;
                     let removed = delete_link(tx, &scope, link).await?;
                     // Also without a link: an addition can be about to store it.
-                    advance_membership_revision(tx, &scope, &group).await?;
+                    remember_removal(tx, backend, link).await?;
                     if removed {
                         outbox::enqueue(&outbox, tx, &record.event).await?;
                     }
-                    store_answer(tx, &record, group_id, || Ok(StoredAnswer::no_content())).await?;
+                    let answer = || Ok(StoredAnswer::no_content());
+                    store_answer(tx, tenant_id, replay, group_id, answer).await?;
                     Ok(Written::Fresh(()))
                 })
             })
         })
         .await
+    }
+
+    async fn delete_old_removals(&self, limit: u64) -> Result<u64, DomainError> {
+        super::retention::delete_old_removals(&self.db, limit).await
     }
 
     async fn list(
@@ -302,18 +330,6 @@ impl Link {
     }
 }
 
-/// The answer to give again, read without a write.
-async fn stored_answer(
-    tx: &DbTx<'_>,
-    record: &ChangeRecord,
-) -> Result<Option<StoredAnswer>, TxError> {
-    match &record.replay {
-        Some(request) => read_request(tx, record.event.tenant_id, request).await?,
-        None => StoredRequest::Absent,
-    }
-    .into_answer()
-}
-
 /// The group of the link, if the caller can see it and neither the group nor
 /// the user is being deleted.
 async fn admissible_group(
@@ -344,9 +360,9 @@ fn out_of_date(group_id: Uuid) -> DomainError {
     DomainError::UserGroupConflict {
         reason: reason::aborted::GROUP_CHANGED,
         detail: format!(
-            "user group {group_id} changed while the new member was checked, or the checks took \
-             too long. Nothing was changed, and the request can be sent again with the same \
-             `Idempotency-Key`"
+            "while the new member was checked, the same user was removed from user group {group_id} \
+             or a deletion of the group began, or the checks took too long. Nothing was changed, \
+             and the request can be sent again with the same `Idempotency-Key`"
         ),
     }
 }
@@ -359,7 +375,7 @@ struct DatabaseTime {
 /// The time of the database at this statement, and not at the start of the
 /// transaction, which can have waited for its turn since. The row of the tenant
 /// is read only to have something to select from.
-async fn database_time(
+pub(super) async fn database_time(
     tx: &DbTx<'_>,
     backend: DbBackend,
     tenant_id: Uuid,
@@ -442,30 +458,110 @@ async fn delete_link(tx: &DbTx<'_>, scope: &AccessScope, link: Link) -> Result<b
     Ok(deleted.rows_affected > 0)
 }
 
-/// Add one to the membership revision of the group. The version stays, because
-/// it belongs to what a client sees of the group.
-async fn advance_membership_revision(
-    tx: &DbTx<'_>,
-    scope: &AccessScope,
-    group: &UserGroupModel,
-) -> Result<(), TxError> {
-    let updated = user_groups::Entity::update_many()
-        .col_expr(
-            user_groups::Column::MembershipRevision,
-            Expr::value(group.membership_revision + 1),
-        )
+/// Whether the user was removed from the group by a write with a higher number.
+async fn removed_after(tx: &DbTx<'_>, link: Link, write_revision: i64) -> Result<bool, TxError> {
+    use user_group_removals::{Column, Entity};
+    let later = Condition::all()
+        .add(Column::GroupId.eq(link.group_id))
+        .add(Column::UserId.eq(link.user_id))
+        .add(Column::Revision.gt(write_revision));
+    let removal = Entity::find()
         .secure()
-        .filter(group_key(group.tenant_id, group.id))
-        .scope_with(scope)
+        .scope_with(&AccessScope::for_tenant(link.tenant_id))
+        .filter(later)
+        .one(tx)
+        .await
+        .map_err(map_scope_to_tx)?;
+    Ok(removal.is_some())
+}
+
+/// Store that this transaction removes the user from the group, in the place of
+/// an earlier removal. It ends the additions that have a snapshot from before.
+async fn remember_removal(tx: &DbTx<'_>, backend: DbBackend, link: Link) -> Result<(), TxError> {
+    use user_group_removals::{ActiveModel, Column, Entity};
+    let Link {
+        tenant_id,
+        group_id,
+        user_id,
+    } = link;
+    let row = ActiveModel {
+        tenant_id: ActiveValue::Set(tenant_id),
+        group_id: ActiveValue::Set(group_id),
+        user_id: ActiveValue::Set(user_id),
+        revision: ActiveValue::Set(write_revision(tx, tenant_id).await?),
+        removed_at: ActiveValue::Set(database_time(tx, backend, tenant_id).await?),
+    };
+    let key = [Column::TenantId, Column::GroupId, Column::UserId];
+    let on_conflict = SecureOnConflict::<Entity>::columns(key)
+        .update_columns([Column::Revision, Column::RemovedAt])
+        .map_err(map_scope_to_tx)?;
+    Entity::insert(row)
+        .secure()
+        .scope_unchecked(&AccessScope::for_tenant(tenant_id))
+        .map_err(map_scope_to_tx)?
+        .on_conflict(on_conflict)
         .exec(tx)
         .await
         .map_err(map_scope_to_tx)?;
-    if updated.rows_affected != 1 {
-        return Err(DomainError::internal(format!(
-            "the update of user group {} changed {} rows",
-            group.id, updated.rows_affected
-        ))
-        .into());
+    Ok(())
+}
+
+/// Delete every link of a user who is gone. The caller holds the write row of the
+/// tenant and stores the record of the deletion. The record stops the additions
+/// of this user, so nothing has to be remembered here. Returns the number of
+/// links.
+pub(super) async fn delete_links_of_user(
+    tx: &DbTx<'_>,
+    outbox: &Outbox,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    actor: Option<&AuditActor>,
+) -> Result<u64, TxError> {
+    let scope = AccessScope::for_tenant(tenant_id);
+    let of_user = Condition::all()
+        .add(user_group_memberships::Column::TenantId.eq(tenant_id))
+        .add(user_group_memberships::Column::UserId.eq(user_id));
+    let links = user_group_memberships::Entity::find()
+        .order_by_asc(user_group_memberships::Column::GroupId)
+        .secure()
+        .scope_with(&scope)
+        .filter(of_user.clone())
+        .all(tx)
+        .await
+        .map_err(map_scope_to_tx)?;
+    if links.is_empty() {
+        return Ok(0);
     }
+    let deleted = user_group_memberships::Entity::delete_many()
+        .filter(of_user)
+        .secure()
+        .scope_with(&scope)
+        .exec(tx)
+        .await
+        .map_err(map_scope_to_tx)?;
+    let events = links.iter().map(|link| {
+        GroupAuditEvent::left_by_deletion(actor.cloned(), tenant_id, link.group_id, user_id)
+    });
+    outbox::enqueue_all(outbox, tx, events).await?;
+    Ok(deleted.rows_affected)
+}
+
+/// Delete every link of a group that is about to go. The caller holds the write
+/// row of the tenant, so nobody adds another one.
+pub(super) async fn delete_links_of_group(
+    tx: &DbTx<'_>,
+    tenant_id: Uuid,
+    group_id: Uuid,
+) -> Result<(), TxError> {
+    let of_group = Condition::all()
+        .add(user_group_memberships::Column::TenantId.eq(tenant_id))
+        .add(user_group_memberships::Column::GroupId.eq(group_id));
+    user_group_memberships::Entity::delete_many()
+        .filter(of_group)
+        .secure()
+        .scope_with(&AccessScope::for_tenant(tenant_id))
+        .exec(tx)
+        .await
+        .map_err(map_scope_to_tx)?;
     Ok(())
 }

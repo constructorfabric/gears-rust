@@ -1,5 +1,8 @@
 //! `OperationBuilder` route registration for the
-//! `/account-management/v1/tenants/{tenant_id}/user-groups*` endpoints.
+//! `/account-management/v1/tenants/{tenant_id}/user-groups*` and
+//! `/account-management/v1/tenants/{tenant_id}/user-group-deletions*` endpoints.
+
+use std::time::Duration;
 
 use account_management_sdk::UserGroupFilterField;
 use axum::Router;
@@ -8,12 +11,26 @@ use toolkit::api::operation_builder::{
     OperationBuilder, OperationBuilderODataExt, ParamSpec, ResponseHeaderSpec, ResponseHeaderType,
 };
 
+use super::user_group_members::ADDITION_TIMEOUT;
 use crate::api::rest::{dto, handlers};
+use crate::domain::user_group::deletion::model::REQUEST_LIMIT;
 
 pub(super) const API_TAG: &str = "User Groups";
 
 const COLLECTION_PATH: &str = "/account-management/v1/tenants/{tenant_id}/user-groups";
 const ENTRY_PATH: &str = "/account-management/v1/tenants/{tenant_id}/user-groups/{group_id}";
+const DELETION_PATH: &str =
+    "/account-management/v1/tenants/{tenant_id}/user-group-deletions/{operation_id}";
+
+/// The time limit of a deletion in the gateway. AM asks the grant authority as
+/// for an addition, and the answer may take as long. AM itself stops a little
+/// earlier, so that the client gets the address of the deletion.
+///
+/// A lower `defaults.max_request_timeout` of the gateway would win over it. The
+/// design says so to operators, in "Operating User Groups".
+const DELETION_TIMEOUT: Duration = ADDITION_TIMEOUT;
+
+const _: () = assert!(REQUEST_LIMIT.as_secs() < DELETION_TIMEOUT.as_secs());
 
 pub(super) const TENANT_PARAM: &str = "UUID of the tenant that owns the user groups";
 pub(super) const GROUP_PARAM: &str = "User group UUID";
@@ -25,7 +42,7 @@ fn etag() -> ResponseHeaderSpec {
     ResponseHeaderSpec::new(
         "ETag",
         "Strong tag of the version of the user group, for example \"3\". Send it back as \
-         If-Match to change the group.",
+         If-Match to change or to delete the group.",
         ResponseHeaderType::String,
     )
 }
@@ -35,6 +52,14 @@ fn location() -> ResponseHeaderSpec {
         "Location",
         "Address of the new user group",
         ResponseHeaderType::String,
+    )
+}
+
+fn retry_after() -> ResponseHeaderSpec {
+    ResponseHeaderSpec::new(
+        "Retry-After",
+        "Seconds to wait before the outcome is read",
+        ResponseHeaderType::Integer,
     )
 }
 
@@ -196,6 +221,89 @@ pub(super) fn register_user_groups_routes(
             http::StatusCode::PRECONDITION_REQUIRED,
             "If-Match is missing or is not one strong tag",
         )
+        .problem_response(openapi, http::StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE)
+        .register(router, openapi);
+
+    register_deletion_routes(router, openapi)
+}
+
+fn register_deletion_routes(mut router: Router, openapi: &dyn OpenApiRegistry) -> Router {
+    router = OperationBuilder::delete(ENTRY_PATH)
+        .operation_id("account_management.delete_user_group")
+        .summary("Delete a user group")
+        .description(
+            "Delete a user group with its memberships, if nothing depends on it. The users \
+             remain. While a role is assigned to the group, or is about to be, the group is not \
+             deleted: 409 with `context.reason = USER_GROUP_HAS_ASSIGNMENTS`. It is then active \
+             again and has a new ETag. There is no way to force a deletion. \
+             AM asks the grant authority. If it gives no answer in time, the answer is 202 with \
+             the address of the deletion in `Location`. AM goes on by itself until it knows. \
+             Until then the members keep their access, and the group accepts neither a change nor \
+             a new member. Another request with the current ETag gets the same address. \
+             409 has `IDEMPOTENCY_KEY_REUSED` for an `Idempotency-Key` that was used with another \
+             `If-Match`. A repeated request with a key gets its first answer, also when the group \
+             is gone. If that was 202, it stays 202: read the outcome at the address. It works \
+             also in a deployment that does not use the user groups of AM any more.",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .no_license_required()
+        .path_param("tenant_id", TENANT_PARAM)
+        .path_param("group_id", GROUP_PARAM)
+        .param(if_match())
+        .param(idempotency_key())
+        .request_timeout(DELETION_TIMEOUT)
+        .handler(handlers::delete_user_group)
+        .no_content_response(http::StatusCode::NO_CONTENT, "The user group is gone")
+        .response_header(idempotency_replayed())
+        .json_response_with_schema::<dto::UserGroupDeletionDto>(
+            openapi,
+            http::StatusCode::ACCEPTED,
+            "It is not known yet whether the group can be deleted",
+        )
+        .response_header(ResponseHeaderSpec::new(
+            "Location",
+            "Address of the deletion, where its outcome can be read",
+            ResponseHeaderType::String,
+        ))
+        .response_header(retry_after())
+        .response_header(idempotency_replayed())
+        .standard_errors(openapi)
+        .problem_response(
+            openapi,
+            http::StatusCode::PRECONDITION_FAILED,
+            "If-Match does not name the current version",
+        )
+        .problem_response(
+            openapi,
+            http::StatusCode::PRECONDITION_REQUIRED,
+            "If-Match is missing or is not one strong tag",
+        )
+        .problem_response(openapi, http::StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE)
+        .register(router, openapi);
+
+    router = OperationBuilder::get(DELETION_PATH)
+        .operation_id("account_management.get_user_group_deletion")
+        .summary("Read the outcome of the deletion of a user group")
+        .description(
+            "Read how the deletion of a user group stands, also after the group is gone. `outcome` \
+             is `pending`, `blocked` or `deleted`. `blocked` has a `reason`, which names no role. \
+             The outcome can be read for 24 hours after the end of the deletion. After that, and \
+             for a deletion that does not exist or whose group the caller may not delete, the \
+             answer is the same 404. It needs the permission to delete the group.",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .no_license_required()
+        .path_param("tenant_id", TENANT_PARAM)
+        .path_param("operation_id", "UUID of the deletion, from `Location`")
+        .handler(handlers::get_user_group_deletion)
+        .json_response_with_schema::<dto::UserGroupDeletionDto>(
+            openapi,
+            http::StatusCode::OK,
+            "The deletion",
+        )
+        .standard_errors(openapi)
         .problem_response(openapi, http::StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE)
         .register(router, openapi);
 

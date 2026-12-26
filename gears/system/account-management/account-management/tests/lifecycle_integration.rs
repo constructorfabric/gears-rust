@@ -27,6 +27,7 @@
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use account_management::domain::tenant::TenantRepo;
@@ -453,7 +454,7 @@ async fn schedule_deletion_rewrites_closure_to_deleted() {
     let now = OffsetDateTime::now_utc();
     let outcome = h
         .repo
-        .schedule_deletion(&allow_all(), leaf, Uuid::nil(), now, None)
+        .schedule_deletion(&allow_all(), leaf, Uuid::nil(), now, None, Box::new(|| {}))
         .await
         .expect("schedule_deletion");
     assert_eq!(outcome.status, TenantStatus::Deleted);
@@ -603,11 +604,21 @@ async fn hard_delete_one_cleans_tenant_and_closure_rows() {
 
     // An unfinished user deletion in the leaf, and one in the root that
     // must survive: the teardown removes the leaf's records explicitly
-    // because SQLite does not enforce the cascade.
-    let pending = PendingDeprovisionRepoImpl::new(std::sync::Arc::clone(&h.provider));
+    // because their table has no foreign key on SQLite.
+    let pending = PendingDeprovisionRepoImpl::new(
+        std::sync::Arc::clone(&h.provider),
+        std::sync::Arc::clone(&h.outbox),
+    );
     let (leaf_user, root_user) = (Uuid::new_v4(), Uuid::new_v4());
-    pending.record(leaf, leaf_user).await.expect("record leaf");
-    pending.record(root, root_user).await.expect("record root");
+    let attempt = Uuid::new_v4();
+    pending
+        .begin(leaf, leaf_user, attempt)
+        .await
+        .expect("begin leaf");
+    pending
+        .begin(root, root_user, attempt)
+        .await
+        .expect("begin root");
 
     // Soft-delete the leaf so it enters the `Deleted` state with
     // `deleted_at` stamped — the structural precondition both
@@ -620,6 +631,7 @@ async fn hard_delete_one_cleans_tenant_and_closure_rows() {
             Uuid::nil(),
             scheduled_at,
             Some(Duration::from_secs(1)),
+            Box::new(|| {}),
         )
         .await
         .expect("schedule_deletion");
@@ -646,19 +658,29 @@ async fn hard_delete_one_cleans_tenant_and_closure_rows() {
         .expect("check_hard_delete_eligibility");
     assert_eq!(eligibility, HardDeleteEligibility::Eligible);
 
-    let outcome = h
-        .repo
-        .hard_delete_one(&allow_all(), leaf, worker_id, false)
-        .await
-        .expect("hard_delete_one");
-    assert_eq!(outcome, HardDeleteOutcome::Cleaned);
+    // The outcome is the same for a tenant that is gone already, but only the
+    // call that has removed it is told, and writes the audit line.
+    let told = std::sync::Arc::new(AtomicUsize::new(0));
+    for _ in 0..2 {
+        let calls = std::sync::Arc::clone(&told);
+        let after_commit = Box::new(move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+        });
+        let outcome = h
+            .repo
+            .hard_delete_one(&allow_all(), leaf, worker_id, false, after_commit)
+            .await
+            .expect("hard_delete_one");
+        assert_eq!(outcome, HardDeleteOutcome::Cleaned);
+        assert_eq!(told.load(Ordering::SeqCst), 1);
+    }
 
     assert!(
-        !pending.is_recorded(leaf, leaf_user).await.unwrap(),
+        pending.find(leaf, leaf_user).await.unwrap().is_none(),
         "the hard-deleted tenant's unfinished user deletions must be gone"
     );
     assert!(
-        pending.is_recorded(root, root_user).await.unwrap(),
+        pending.find(root, root_user).await.unwrap().is_some(),
         "another tenant's unfinished user deletions must survive"
     );
 
@@ -712,6 +734,7 @@ async fn hard_delete_one_rejects_lost_claim() {
             Uuid::nil(),
             scheduled_at,
             Some(Duration::from_secs(1)),
+            Box::new(|| {}),
         )
         .await
         .expect("schedule_deletion");
@@ -726,7 +749,7 @@ async fn hard_delete_one_rejects_lost_claim() {
     let stale_worker = Uuid::new_v4();
     let outcome = h
         .repo
-        .hard_delete_one(&allow_all(), leaf, stale_worker, false)
+        .hard_delete_one(&allow_all(), leaf, stale_worker, false, Box::new(|| {}))
         .await
         .expect("hard_delete_one");
     assert_eq!(outcome, HardDeleteOutcome::NotEligible);
@@ -765,6 +788,7 @@ async fn hard_delete_one_defers_an_erasure_it_did_not_deliver() {
             Uuid::nil(),
             now,
             Some(Duration::from_secs(1)),
+            Box::new(|| {}),
         )
         .await
         .expect("schedule_deletion");
@@ -780,7 +804,7 @@ async fn hard_delete_one_defers_an_erasure_it_did_not_deliver() {
 
     let outcome = h
         .repo
-        .hard_delete_one(&allow_all(), leaf, worker_id, false)
+        .hard_delete_one(&allow_all(), leaf, worker_id, false, Box::new(|| {}))
         .await
         .expect("hard_delete_one");
     assert_eq!(outcome, HardDeleteOutcome::CascadeRetryable);
@@ -791,7 +815,7 @@ async fn hard_delete_one_defers_an_erasure_it_did_not_deliver() {
 
     let outcome = h
         .repo
-        .hard_delete_one(&allow_all(), leaf, worker_id, true)
+        .hard_delete_one(&allow_all(), leaf, worker_id, true, Box::new(|| {}))
         .await
         .expect("hard_delete_one");
     assert_eq!(outcome, HardDeleteOutcome::Cleaned);

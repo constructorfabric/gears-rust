@@ -40,17 +40,23 @@ pub mod aborted {
     /// The user group is being deleted and accepts no edit.
     pub const GROUP_DELETING: &str = "GROUP_DELETING";
 
+    /// A role is assigned to the user group, or is about to be, so the group
+    /// was not deleted. It is active again and has a new version. The caller
+    /// may not be allowed to see the role, so the error does not name it.
+    pub const USER_GROUP_HAS_ASSIGNMENTS: &str = "USER_GROUP_HAS_ASSIGNMENTS";
+
     /// Another user group of the tenant has the same name, compared without
     /// regard to case. The caller may not be allowed to see that group, so
     /// the error says nothing about it.
     pub const GROUP_NAME_TAKEN: &str = "GROUP_NAME_TAKEN";
 
     /// The new member of a user group was checked, but the checks were out of
-    /// date when the member was to be stored: somebody removed a member of the
-    /// group in the meantime, or the checks took too long. Nothing was changed.
-    /// The same request, with the same idempotency key, can be sent again. AM
-    /// does not do it by itself, because the removal can have been the one of
-    /// this user.
+    /// date when the member was to be stored: in the meantime somebody removed
+    /// the same user from the group, or a deletion of the group began and was
+    /// blocked, or the checks took too long. Nothing was changed. The same
+    /// request, with the same idempotency key, can be sent again. AM does not do
+    /// it by itself, because a removal that was confirmed must stay. Removals of
+    /// other users do not lead to it.
     pub const GROUP_CHANGED: &str = "GROUP_CHANGED";
 
     /// The deletion of the user has started and is not finished, so the user
@@ -79,4 +85,14 @@ pub mod permission {
     /// reason that AM does not pass on, see
     /// [`crate::UserGroupGrantGuardError::Refused`].
     pub const REFUSED_BY_GRANT_AUTHORITY: &str = "REFUSED_BY_GRANT_AUTHORITY";
+
+    /// The deployment uses the user groups of AM (`user_groups.enabled`), so
+    /// nobody can be added to a user group in Resource Group
+    /// ([`crate::gts::USER_GROUP_RG_TYPE_CODE`] or a type derived from it). Add
+    /// the user to a group of AM instead, see
+    /// [`crate::AccountManagementClient::add_user_group_member`].
+    ///
+    /// Resource Group gives this reason, for its own addition of a member. AM
+    /// itself never answers with it.
+    pub const NATIVE_USER_GROUPS_ENABLED: &str = "NATIVE_USER_GROUPS_ENABLED";
 }

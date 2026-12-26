@@ -7,8 +7,8 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::{
-    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroupFilterField, UserGroupState,
-    UserGroupWriteOptions,
+    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroupDeletion, UserGroupDeletionOutcome,
+    UserGroupFilterField, UserGroupState, UserGroupWriteOptions,
 };
 use crate::{
     AccountManagementClient, CreateTenantRequest, IdpNewUser, IdpServiceAccountCredentials,
@@ -48,6 +48,35 @@ fn a_state_has_a_stable_spelling() {
     }
 }
 
+/// REST answers in the same form.
+#[test]
+fn a_deletion_has_a_reason_only_when_it_is_blocked() {
+    let (operation, group) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    for (outcome, reason, expected) in [
+        (UserGroupDeletionOutcome::Pending, None, "pending"),
+        (
+            UserGroupDeletionOutcome::Blocked,
+            Some("USER_GROUP_HAS_ASSIGNMENTS"),
+            "blocked",
+        ),
+        (UserGroupDeletionOutcome::Deleted, None, "deleted"),
+    ] {
+        let deletion =
+            UserGroupDeletion::new(operation, group, outcome, reason.map(ToOwned::to_owned));
+        let mut json = serde_json::json!({
+            "operation_id": operation,
+            "group_id": group,
+            "outcome": expected,
+        });
+        if let Some(reason) = reason {
+            json["reason"] = reason.into();
+        }
+        assert_eq!(serde_json::to_value(&deletion).expect("JSON"), json);
+        let read: UserGroupDeletion = serde_json::from_value(json).expect("a deletion");
+        assert_eq!(read, deletion);
+    }
+}
+
 /// Other gears implement the client in their tests. A client written before
 /// user groups existed still compiles and refuses the new methods.
 #[tokio::test]
@@ -80,6 +109,14 @@ async fn a_client_without_user_groups_answers_unimplemented() {
                 UpdateUserGroupRequest::new(),
                 UserGroupWriteOptions::default(),
             )
+            .await
+            .err(),
+        client
+            .delete_user_group(&ctx, tenant, group, 1, UserGroupWriteOptions::default())
+            .await
+            .err(),
+        client
+            .get_user_group_deletion(&ctx, tenant, Uuid::new_v4())
             .await
             .err(),
         client

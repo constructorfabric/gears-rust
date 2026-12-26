@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use account_management::infra::storage::repo_impl::AmDbProvider;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use sea_orm::{ConnectionTrait, DatabaseConnection};
 use sea_orm_migration::MigratorTrait;
 use tokio::task::JoinHandle;
@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::{ConnectOpts, connect_db};
 
+use super::replica::hold_a_connection;
 use super::server::{Server, connect};
 
 /// How long one piece of other work keeps a connection of the pool.
@@ -50,13 +51,9 @@ impl Background {
             background.repeat(None, move |_| {
                 let db = Arc::clone(&db);
                 async move {
-                    let work = db.transaction(|_| {
-                        Box::pin(async {
-                            tokio::time::sleep(CONNECTION_IS_BUSY).await;
-                            Ok(())
-                        })
-                    });
-                    Ok(work.await?)
+                    let work = tokio::time::sleep(CONNECTION_IS_BUSY);
+                    let held = hold_a_connection(&db, work).await;
+                    held.context("take a connection of the busy pool")
                 }
             });
         }

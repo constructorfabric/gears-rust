@@ -1171,7 +1171,7 @@ async fn soft_delete_cancels_pending_conversion_in_same_tx() {
 
     let tombstone = h
         .repo
-        .schedule_deletion(&allow_all(), child, deleter, now, None)
+        .schedule_deletion(&allow_all(), child, deleter, now, None, Box::new(|| {}))
         .await
         .expect("soft delete");
     assert_eq!(tombstone.status, TenantStatus::Deleted);
@@ -1215,7 +1215,14 @@ async fn soft_delete_retry_leaves_resolved_conversion_untouched() {
     let first_deleter = Uuid::from_u128(0xD1);
 
     h.repo
-        .schedule_deletion(&allow_all(), child, first_deleter, now, None)
+        .schedule_deletion(
+            &allow_all(),
+            child,
+            first_deleter,
+            now,
+            None,
+            Box::new(|| {}),
+        )
         .await
         .expect("first delete");
     // Retry with a DIFFERENT actor and later timestamp: the idempotent
@@ -1223,7 +1230,14 @@ async fn soft_delete_retry_leaves_resolved_conversion_untouched() {
     // first resolution verbatim.
     let later = now + TimeDuration::hours(1);
     h.repo
-        .schedule_deletion(&allow_all(), child, Uuid::from_u128(0xD2), later, None)
+        .schedule_deletion(
+            &allow_all(),
+            child,
+            Uuid::from_u128(0xD2),
+            later,
+            None,
+            Box::new(|| {}),
+        )
         .await
         .expect("idempotent retry");
 
@@ -1263,7 +1277,14 @@ async fn soft_delete_does_not_touch_other_tenants_conversions() {
     let sibling_request = seed_pending_conversion(&conv_repo, sibling, root, now).await;
 
     h.repo
-        .schedule_deletion(&allow_all(), doomed, Uuid::nil(), now, None)
+        .schedule_deletion(
+            &allow_all(),
+            doomed,
+            Uuid::nil(),
+            now,
+            None,
+            Box::new(|| {}),
+        )
         .await
         .expect("delete doomed");
 
@@ -1331,7 +1352,14 @@ async fn erased_tenant_name_is_not_served_by_parent_conversion_reads() {
     assert_eq!(request.child_tenant_name, "Jane Example");
 
     h.repo
-        .schedule_deletion(&allow_all(), child, Uuid::from_u128(0xDE1), now, None)
+        .schedule_deletion(
+            &allow_all(),
+            child,
+            Uuid::from_u128(0xDE1),
+            now,
+            None,
+            Box::new(|| {}),
+        )
         .await
         .expect("soft delete");
     let erased = h
@@ -1396,11 +1424,25 @@ async fn erasure_rewrites_only_the_erased_tenants_conversion_rows() {
     // Leaf first: the grandchild, then the tenant to erase. Each delete
     // cancels that tenant's pending request.
     h.repo
-        .schedule_deletion(&allow_all(), grandchild, Uuid::nil(), now, None)
+        .schedule_deletion(
+            &allow_all(),
+            grandchild,
+            Uuid::nil(),
+            now,
+            None,
+            Box::new(|| {}),
+        )
         .await
         .expect("delete grandchild");
     h.repo
-        .schedule_deletion(&allow_all(), doomed, Uuid::nil(), now, None)
+        .schedule_deletion(
+            &allow_all(),
+            doomed,
+            Uuid::nil(),
+            now,
+            None,
+            Box::new(|| {}),
+        )
         .await
         .expect("delete doomed");
 
@@ -1477,7 +1519,14 @@ async fn erasure_of_a_tenant_already_named_by_its_id_rewrites_its_conversion_row
     // Filed before the rename: the snapshot holds the earlier name.
     let request = seed_pending_conversion(&conv_repo, legacy, root, now).await;
     h.repo
-        .schedule_deletion(&allow_all(), legacy, Uuid::nil(), now, None)
+        .schedule_deletion(
+            &allow_all(),
+            legacy,
+            Uuid::nil(),
+            now,
+            None,
+            Box::new(|| {}),
+        )
         .await
         .expect("soft delete");
 
@@ -1525,7 +1574,14 @@ async fn conversion_insert_after_delete_and_erasure_is_refused() {
         requested_comment: None,
     };
     h.repo
-        .schedule_deletion(&allow_all(), child, Uuid::from_u128(0xDE1), now, None)
+        .schedule_deletion(
+            &allow_all(),
+            child,
+            Uuid::from_u128(0xDE1),
+            now,
+            None,
+            Box::new(|| {}),
+        )
         .await
         .expect("soft delete");
     h.repo

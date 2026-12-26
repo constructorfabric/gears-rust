@@ -41,7 +41,8 @@ use account_management_sdk::idp_user::{IdpNewUser, IdpUser, IdpUserPatch, ListUs
 use account_management_sdk::metadata::{MetadataEntry, UpsertMetadataRequest};
 use account_management_sdk::tenant::{CreateTenantRequest, Tenant, UpdateTenantRequest};
 use account_management_sdk::user_group::{
-    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupWriteOptions,
+    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupDeletion,
+    UserGroupWriteOptions,
 };
 use account_management_sdk::user_group_membership::{
     MembershipSelector, UserGroupMember, UserGroupMembership,
@@ -58,6 +59,7 @@ use crate::domain::service_account::service::ServiceAccountService;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::service::TenantService;
 use crate::domain::user::service::UserService;
+use crate::domain::user_group::deletion::service::UserGroupDeletionService;
 use crate::domain::user_group::membership::service::UserGroupMembershipService;
 use crate::domain::user_group::replay::Written;
 use crate::domain::user_group::service::UserGroupService;
@@ -78,12 +80,13 @@ pub struct AccountManagementClientImpl<R: TenantRepo> {
     user_service: Arc<UserService>,
     service_account_service: Arc<ServiceAccountService>,
     user_group_service: Arc<UserGroupService>,
+    user_group_deletion_service: Arc<UserGroupDeletionService>,
     user_group_membership_service: Arc<UserGroupMembershipService>,
     metadata_service: Arc<MetadataService>,
 }
 
 impl<R: TenantRepo> AccountManagementClientImpl<R> {
-    /// Build the adapter from the six already-constructed services.
+    /// Build the adapter from the seven already-constructed services.
     /// `gear.rs` owns the wiring; this constructor just hooks them
     /// up behind the SDK trait.
     #[must_use]
@@ -92,6 +95,7 @@ impl<R: TenantRepo> AccountManagementClientImpl<R> {
         user_service: Arc<UserService>,
         service_account_service: Arc<ServiceAccountService>,
         user_group_service: Arc<UserGroupService>,
+        user_group_deletion_service: Arc<UserGroupDeletionService>,
         user_group_membership_service: Arc<UserGroupMembershipService>,
         metadata_service: Arc<MetadataService>,
     ) -> Self {
@@ -100,6 +104,7 @@ impl<R: TenantRepo> AccountManagementClientImpl<R> {
             user_service,
             service_account_service,
             user_group_service,
+            user_group_deletion_service,
             user_group_membership_service,
             metadata_service,
         }
@@ -364,6 +369,34 @@ where
             .update(ctx, tenant_id, group_id, expected_version, input, options)
             .await
             .and_then(Written::into_group)
+            .map_err(CanonicalError::from)
+    }
+
+    async fn delete_user_group(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        group_id: Uuid,
+        expected_version: i64,
+        options: UserGroupWriteOptions,
+    ) -> Result<UserGroupDeletion, CanonicalError> {
+        self.user_group_deletion_service
+            .delete(ctx, tenant_id, group_id, expected_version, options)
+            .await
+            .and_then(|written| written.into_deletion(group_id))
+            .map_err(CanonicalError::from)
+    }
+
+    async fn get_user_group_deletion(
+        &self,
+        ctx: &SecurityContext,
+        tenant_id: Uuid,
+        operation_id: Uuid,
+    ) -> Result<UserGroupDeletion, CanonicalError> {
+        self.user_group_deletion_service
+            .get(ctx, tenant_id, operation_id)
+            .await
+            .map(|deletion| (&deletion).into())
             .map_err(CanonicalError::from)
     }
 

@@ -63,6 +63,12 @@ retention:
   # Max parallel hard-delete tasks within a single retention tick.
   # `validate()` rejects 0; the call site additionally clamps `.max(1)`
   # as defense-in-depth for tests that bypass `validate`.
+  #
+  # Each hard deletion needs one of the places that the writers of all tenants
+  # share: the changes of user groups, members, user deletions and tenant
+  # deletions. A pool of 10 connections has 4 places, one of 20 has 12. A value
+  # above that number deletes nothing sooner. It only makes the queue longer, in
+  # which the requests wait too.
   hard_delete_concurrency: 4
 
 # =============================================================================
@@ -152,9 +158,22 @@ user_groups:
   # of groups: turn this on only where every gear that assigns or evaluates
   # roles reads the groups of AM and not those of Resource Group.
   #
+  # true  → nobody can be added to a user group in Resource Group any more, that
+  #         is, a group of the type
+  #         `gts.cf.core.rg.group.v2~cf.core.am.user_group.v1~` or of one derived
+  #         from it. Resource Group answers 403 with the reason
+  #         `NATIVE_USER_GROUPS_ENABLED`. Members can still be removed there, and
+  #         groups deleted. This works where Resource Group runs in the process
+  #         of AM. In another service it does not ask AM, so make sure there that
+  #         nothing reads its user groups for authorization.
   # false → creating a group and adding a member are refused with
-  #         `USER_GROUPS_DISABLED`. Existing groups can still be read, renamed
-  #         and emptied.
+  #         `USER_GROUPS_DISABLED`. Existing groups can still be read, renamed,
+  #         emptied and deleted.
+  #
+  # After an upgrade from a release without user groups, turn this on only when
+  # no replica of that release is left. Such a replica does not know the links of
+  # a user that it deletes, and they stay. `orphan_check_batch` below reports
+  # them.
   enabled: false
 
   # The most groups that one user can be a member of, in one tenant.
@@ -166,7 +185,28 @@ user_groups:
   # a group can get a role, in milliseconds. The wait for a database connection
   # counts too. Without an answer in time the request that needs it is refused.
   # Range: [1, 30_000].
+  #
+  # A read that has run out of time keeps its connection until PostgreSQL ends
+  # the statement. So give the statements a limit in the database too, a little
+  # above this one and long enough for everything else that AM does there, for
+  # example `statement_timeout: "30s"` in the `params` of the database of this
+  # gear. Without it a statement that hangs can hold its connection for ever.
+  # The changes of user groups, the deletions of users and those of tenants need
+  # no setting for the wait for a lock. It ends after ten seconds by itself, also
+  # when the client has hung up, and the client gets a 503 with `Retry-After`. A
+  # `statement_timeout` must be above these ten seconds. Otherwise it ends the
+  # statement first, and the client gets a 500.
   read_timeout_ms: 2000
+
+  # How many members of groups AM checks once a minute, one replica at a time.
+  # Each one is a read at the IdP. It reports members who do not exist there any
+  # more: a number in the log (target `am.lifecycle`, the ids at level `debug`)
+  # and the metric `am_user_group_orphan_checks_total`. It removes nothing.
+  # 0 → no check. Range: [0, 1_000].
+  #
+  # The reads go one after the other and have 30 seconds together. If the log
+  # says that the time was over, lower the number.
+  orphan_check_batch: 20
 
   # Roles that people get through a group. Checked at every start, also while
   # `enabled` is false.
@@ -176,14 +216,16 @@ user_groups:
     # required → roles can be assigned to groups. AM starts only if exactly one
     #            gear of this process publishes a `UserGroupGrantGuard` whose
     #            policy is `roster_independent`, and asks it before each new
-    #            member.
+    #            member and before it deletes a group.
     #
     # Every replica needs the same value. AM stores the accepted mode. To change
     # it, restart the replicas with the new value. They need not stop at the
     # same time. The first one that starts stores the new mode. From then on
     # every replica that still runs with the old value refuses to add members
-    # with 503, until it is restarted too. Nothing else is refused. A replica
-    # that starts with the old value in between brings the old mode back.
+    # with 503, until it is restarted too. It cannot end the deletion of a group
+    # either: the answer is 202, and a replica with the new value goes on with
+    # it. Nothing else is refused. A replica that starts with the old value in
+    # between brings the old mode back.
     #
     # If additions stay refused with 503 although every replica has the same
     # value and none is starting, restart one replica: each start settles the
@@ -204,6 +246,7 @@ user_groups:
     mode: disabled
 
     # How long one call to the guard may take, in milliseconds. A call that
-    # takes longer is no permission: the request fails with 503.
+    # takes longer is no permission: a new member is refused with 503. The
+    # deletion of a group is answered with 202, and AM asks again later.
     # Range: [1, 59_999], because a new member must be stored within 60 seconds.
     guard_timeout_ms: 10000

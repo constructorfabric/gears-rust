@@ -51,11 +51,29 @@ use crate::domain::user_group::replay::{
 };
 use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
 
-/// The stored answers that one statement of the sweep deletes at most.
+/// The rows that one statement of the sweep deletes at most.
 const SWEEP_BATCH: u64 = 256;
 
 /// The batches of one sweep at most.
 const SWEEP_ROUNDS: u32 = 40;
+
+/// Call `delete` with the size of a batch until a batch is not full. After
+/// [`SWEEP_ROUNDS`] batches the rest waits for the next tick. Returns the number
+/// of deleted rows.
+pub(super) async fn sweep<F>(delete: impl Fn(u64) -> F + Send) -> Result<u64, DomainError>
+where
+    F: Future<Output = Result<u64, DomainError>> + Send,
+{
+    let mut deleted = 0;
+    for _ in 0..SWEEP_ROUNDS {
+        let batch = delete(SWEEP_BATCH).await?;
+        deleted += batch;
+        if batch < SWEEP_BATCH {
+            break;
+        }
+    }
+    Ok(deleted)
+}
 
 /// What the policy is asked.
 pub(crate) mod pep {
@@ -78,7 +96,8 @@ pub(crate) mod pep {
         pub const LIST: &str = "list";
         /// Rename a group.
         pub const UPDATE: &str = "update";
-        /// Registered as a permission. No operation needs it yet.
+        /// Delete a group and read the outcome, see
+        /// [`UserGroupDeletionService`](crate::domain::user_group::deletion::service::UserGroupDeletionService).
         pub const DELETE: &str = "delete";
 
         /// Every action. The permission catalog test compares it with the
@@ -305,26 +324,17 @@ impl UserGroupService {
         Ok(written.map(Into::into))
     }
 
-    /// Delete stored answers that have expired, for the background task of the
-    /// gear. Returns their number.
+    /// Delete stored answers and finished deletions of groups that have expired,
+    /// for the background task of the gear. Returns their number.
     ///
-    /// It deletes batch after batch until one is not full, because every change
-    /// of a member leaves an answer too. After [`SWEEP_ROUNDS`] batches the rest
-    /// waits for the next tick.
+    /// One batch would not be enough, because every change of a member leaves an
+    /// answer too.
     ///
     /// # Errors
     ///
     /// The errors of [`UserGroupRepo::delete_expired_operations`].
     pub async fn delete_expired_operations(&self) -> Result<u64, DomainError> {
-        let mut deleted = 0;
-        for _ in 0..SWEEP_ROUNDS {
-            let batch = self.groups.delete_expired_operations(SWEEP_BATCH).await?;
-            deleted += batch;
-            if batch < SWEEP_BATCH {
-                break;
-            }
-        }
-        Ok(deleted)
+        sweep(|limit| self.groups.delete_expired_operations(limit)).await
     }
 
     /// Authorize `action` and resolve the tenant. Returns the scope that the

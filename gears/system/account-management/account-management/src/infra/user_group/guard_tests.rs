@@ -566,6 +566,7 @@ async fn only_a_reason_in_the_documented_form_is_passed_on() {
         "GROUP_DELETING",
         "USER_NOT_FOUND",
         "REFUSED_BY_GRANT_AUTHORITY",
+        "NATIVE_USER_GROUPS_ENABLED",
     ];
     for bad in bad {
         assert_eq!(

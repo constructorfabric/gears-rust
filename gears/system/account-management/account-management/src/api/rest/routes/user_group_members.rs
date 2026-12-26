@@ -28,7 +28,7 @@ const LIMIT_PARAM: &str = "Number of rows per page, 1 to 100. Default 50.";
 /// 30 seconds. The checks may take [`ADMISSION_LIFETIME`]. The rest is for what
 /// comes before the snapshot and for the commit. With a shorter limit a client
 /// would get no answer to an addition that is committed a moment later.
-const ADDITION_TIMEOUT: Duration = ADMISSION_LIFETIME
+pub(super) const ADDITION_TIMEOUT: Duration = ADMISSION_LIFETIME
     .unsigned_abs()
     .saturating_add(Duration::from_secs(10));
 
@@ -51,14 +51,15 @@ pub(super) fn register_user_group_members_routes(
              the reason of the grant authority when the caller may not assign a role of the \
              group, or `REFUSED_BY_GRANT_AUTHORITY` if it gave none that can be passed on. 409 \
              has `GROUP_DELETING` or `USER_DELETION_PENDING` for a group or a user that is \
-             being deleted. It has `GROUP_CHANGED` when a member was removed from the group \
-             while the new one was checked, or the checks took longer than 60 seconds. AM does \
-             not start again by itself, because a removal that was confirmed must stay. After \
-             `GROUP_CHANGED` and `SERIALIZATION_CONFLICT` nothing was changed, and the same \
-             request can be sent again with the same key. 429 has a violation with the subject \
-             `user_group_memberships` for a user who is in as many groups as the deployment \
-             allows. A deployment that does not use the user groups of AM answers 400 with a \
-             violation of type `USER_GROUPS_DISABLED`.",
+             being deleted. It has `GROUP_CHANGED` when, while the user was checked, the same \
+             user was removed from the group or a deletion of the group began and was blocked, \
+             or the checks took longer than 60 seconds. Removals of other users do not lead to \
+             it. AM does not start again by itself, because a removal that was confirmed must \
+             stay. After `GROUP_CHANGED` and `SERIALIZATION_CONFLICT` nothing was changed, and \
+             the same request can be sent again with the same key. 429 has a violation with the \
+             subject `user_group_memberships` for a user who is in as many groups as the \
+             deployment allows. A deployment that does not use the user groups of AM answers 400 \
+             with a violation of type `USER_GROUPS_DISABLED`.",
         )
         .tag(API_TAG)
         .authenticated()
@@ -102,8 +103,7 @@ pub(super) fn register_user_group_members_routes(
             openapi,
             http::StatusCode::SERVICE_UNAVAILABLE,
             "The identity provider, the grant authority, the policy service or the database \
-             gives no answer, too many changes in the tenant are waiting, or the grant mode is \
-             being changed",
+             gives no answer, too many changes are waiting, or the grant mode is being changed",
         )
         .register(router, openapi);
 
@@ -112,10 +112,11 @@ pub(super) fn register_user_group_members_routes(
         .summary("Remove a user from a user group")
         .description(
             "Make sure that the user is not a member of the group. The answer is the same for a \
-             user who is not a member or does not exist. Neither the identity provider nor the \
-             grant authority is asked. It works while the group is being deleted, and in a \
-             deployment that does not use the user groups of AM any more. An \
-             `Idempotency-Key` is optional.",
+             user who is not a member or does not exist. An addition of the same user to this \
+             group that AM is checking at the moment ends with `GROUP_CHANGED`, and additions of \
+             other users go on. Neither the identity provider nor the grant authority is asked. \
+             It works while the group is being deleted, and in a deployment that does not use the \
+             user groups of AM any more. An `Idempotency-Key` is optional.",
         )
         .tag(API_TAG)
         .authenticated()
@@ -131,8 +132,7 @@ pub(super) fn register_user_group_members_routes(
         .problem_response(
             openapi,
             http::StatusCode::SERVICE_UNAVAILABLE,
-            "Policy service or database unavailable, or too many changes in the tenant are \
-             waiting",
+            "Policy service or database unavailable, or too many changes are waiting",
         )
         .register(router, openapi);
 

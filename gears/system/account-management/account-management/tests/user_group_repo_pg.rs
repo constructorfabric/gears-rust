@@ -38,7 +38,8 @@ use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use common::groups::{
-    self, UnkeyedGroups, committed_events, fresh, insert_membership, stored_members,
+    self, UnkeyedGroups, committed_events, fresh, insert_membership, insert_removal,
+    stored_members, stored_removals,
 };
 use common::pg::{PgHarness, bring_up_postgres};
 use common::*;
@@ -332,6 +333,7 @@ async fn a_create_that_races_the_tenant_deletion_leaves_no_group_in_a_deleted_te
                         Uuid::nil(),
                         OffsetDateTime::now_utc(),
                         None,
+                        Box::new(|| {}),
                     )
                     .await
             })
@@ -372,6 +374,8 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
     let user = Uuid::new_v4();
     insert_membership(&h.provider, child, group.id, user).await;
     insert_membership(&h.provider, root, other.id, user).await;
+    insert_removal(&h.provider, child, group.id, user).await;
+    insert_removal(&h.provider, root, other.id, user).await;
     let worker = Uuid::new_v4();
     let now = OffsetDateTime::now_utc();
     let conn = h.provider.conn().expect("conn");
@@ -390,7 +394,7 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
 
     let outcome = h
         .repo
-        .hard_delete_one(&allow_all(), child, worker, false)
+        .hard_delete_one(&allow_all(), child, worker, false, Box::new(|| {}))
         .await
         .expect("hard delete");
 
@@ -401,6 +405,9 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
     assert_eq!(stored_groups(&h, root).await.len(), 1);
     assert!(stored_members(&h.provider, child).await.is_empty());
     assert_eq!(stored_members(&h.provider, root).await, [user]);
+    let removals = stored_removals(&h.provider).await;
+    let removals: Vec<_> = removals.iter().map(|row| row.tenant_id).collect();
+    assert_eq!(removals, [root]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -450,6 +457,7 @@ async fn an_unknown_tenant_is_not_found_for_a_create_and_a_deletion() {
             Uuid::nil(),
             OffsetDateTime::now_utc(),
             None,
+            Box::new(|| {}),
         )
         .await
         .expect_err("no such tenant");

@@ -1,9 +1,9 @@
-//! `SeaORM` adapter for [`UserGroupRepo`]. Groups are created and changed only
-//! here, except for the membership revision, which belongs to
-//! `user_group_membership.rs`. Two other files of the repository adapter delete
-//! rows of the same tables: `retention.rs` deletes expired answers from
-//! `user_group_operations`, and `lifecycle.rs` deletes the rows of a tenant
-//! that is hard-deleted from all tables of user groups.
+//! `SeaORM` adapter for [`UserGroupRepo`]. Groups are created and renamed only
+//! here. Their state with their membership revision, and their end, belongs to
+//! `user_group_deletion.rs`. Two other files of the repository adapter delete
+//! rows of user groups: `retention.rs` deletes expired rows from
+//! `user_group_operations` and `user_group_removals`, and `lifecycle.rs` deletes
+//! the rows of a tenant that is hard-deleted from all tables of user groups.
 //!
 //! Every write goes through [`with_tenant_write`], which makes the writers of
 //! a tenant take turns. The checks of a write therefore still hold when it
@@ -19,8 +19,6 @@
 //! holds its name too.
 
 use std::borrow::Cow;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use account_management_sdk::{UserGroupFilterField, reason};
@@ -42,11 +40,9 @@ use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::AmDbProvider;
-use super::helpers::{
-    MAX_SERIALIZABLE_ATTEMPTS, TxError, id_eq, map_retry_result, map_scope_err, map_scope_to_tx,
-};
+use super::helpers::{TxError, id_eq, map_retry_result, map_scope_err, map_scope_to_tx};
 use super::reads::map_listing_error;
-use super::tenant_writers;
+use super::tenant_writers::{TenantWrite, write_in_turn};
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::user_group::model::{
@@ -82,20 +78,22 @@ impl UserGroupRepo for UserGroupRepoImpl {
         new: &NewUserGroup,
         record: &ChangeRecord,
     ) -> Result<Written<UserGroupModel>, DomainError> {
-        with_tenant_write(&self.db, new.tenant_id, || {
-            let scope = scope.clone();
-            let new = new.clone();
-            let record = record.clone();
-            let outbox = Arc::clone(&self.outbox);
+        let tenant_id = new.tenant_id;
+        let (scope, new, record) = (scope.clone(), new.clone(), record.clone());
+        let outbox = Arc::clone(&self.outbox);
+        with_tenant_write(&self.db, tenant_id, move || {
+            let (scope, new, record) = (scope.clone(), new.clone(), record.clone());
+            let outbox = Arc::clone(&outbox);
             Box::new(move |tx: &DbTx<'_>| {
                 Box::pin(async move {
-                    if let Some(answer) = find_answer(tx, &record).await? {
+                    let replay = record.replay.as_ref();
+                    if let Some(answer) = find_answer(tx, tenant_id, replay).await? {
                         return Ok(Written::Replayed(answer));
                     }
                     let group = create_tx(tx, scope, new).await?;
                     outbox::enqueue(&outbox, tx, &record.event).await?;
                     let answer = || StoredAnswer::created(&group.clone().into());
-                    store_answer(tx, &record, group.id, answer).await?;
+                    store_answer(tx, tenant_id, replay, group.id, answer).await?;
                     Ok(Written::Fresh(group))
                 })
             })
@@ -109,9 +107,8 @@ impl UserGroupRepo for UserGroupRepoImpl {
         request: &RequestIdentity,
     ) -> Result<Option<StoredAnswer>, DomainError> {
         let conn = self.db.conn()?;
-        read_request(&conn, tenant_id, request)
+        read_answer(&conn, tenant_id, request)
             .await
-            .and_then(StoredRequest::into_answer)
             .map_err(TxError::into_domain)
     }
 
@@ -167,16 +164,17 @@ impl UserGroupRepo for UserGroupRepoImpl {
         patch: &UserGroupPatch,
         record: &ChangeRecord,
     ) -> Result<Written<UserGroupModel>, DomainError> {
-        with_tenant_write(&self.db, tenant_id, || {
-            let scope = scope.clone();
-            let patch = patch.clone();
-            let record = record.clone();
-            let outbox = Arc::clone(&self.outbox);
+        let (scope, patch, record) = (scope.clone(), patch.clone(), record.clone());
+        let outbox = Arc::clone(&self.outbox);
+        with_tenant_write(&self.db, tenant_id, move || {
+            let (scope, patch, record) = (scope.clone(), patch.clone(), record.clone());
+            let outbox = Arc::clone(&outbox);
             Box::new(move |tx: &DbTx<'_>| {
                 Box::pin(async move {
                     // Before the version check: a repeated request carries the
                     // version from before its own change.
-                    if let Some(answer) = find_answer(tx, &record).await? {
+                    let replay = record.replay.as_ref();
+                    if let Some(answer) = find_answer(tx, tenant_id, replay).await? {
                         return Ok(Written::Replayed(answer));
                     }
                     let group =
@@ -186,7 +184,7 @@ impl UserGroupRepo for UserGroupRepoImpl {
                         outbox::enqueue(&outbox, tx, &record.event).await?;
                     }
                     let answer = || StoredAnswer::changed(&group.clone().into());
-                    store_answer(tx, &record, group.id, answer).await?;
+                    store_answer(tx, tenant_id, replay, group.id, answer).await?;
                     Ok(Written::Fresh(group))
                 })
             })
@@ -261,16 +259,16 @@ impl ODataFieldMapping<UserGroupFilterField> for UserGroupODataMapper {
 /// Retryable contention starts the whole transaction again, so `op` may run
 /// more than once.
 ///
-/// A waiting transaction holds a connection of the pool. So most writers of a
-/// tenant wait in this process and before their transaction, see
-/// [`tenant_writers`](super::tenant_writers).
+/// A waiting transaction holds a connection of the pool. So most writers wait in
+/// this process and before their transaction, and a transaction that has begun
+/// ends without its caller too, see [`tenant_writers`](super::tenant_writers).
 ///
 /// # Errors
 ///
 /// * [`DomainError::NotFound`] when the tenant does not exist.
 /// * [`DomainError::Validation`] when the tenant is not active.
-/// * [`DomainError::ServiceUnavailable`] when too many other writers of the
-///   tenant are waiting.
+/// * [`DomainError::ServiceUnavailable`] when too many other writers are waiting,
+///   in the tenant or in the process, or when the row stays locked for too long.
 /// * Any error of `op`, or a database error mapped as in
 ///   [`super::helpers::with_serializable_retry`].
 pub(super) async fn with_tenant_write<F, T>(
@@ -279,44 +277,111 @@ pub(super) async fn with_tenant_write<F, T>(
     op: F,
 ) -> Result<T, DomainError>
 where
-    F: Fn() -> Box<
-            dyn for<'a> FnOnce(
-                    &'a DbTx<'a>,
-                )
-                    -> Pin<Box<dyn Future<Output = Result<T, TxError>> + Send + 'a>>
-                + Send,
-        > + Send
-        + Sync,
+    F: Fn() -> TenantWrite<T> + Send + Sync + 'static,
     T: Send + 'static,
 {
-    let _turn = tenant_writers::turn(tenant_id).await?;
-    let backend = db.db().backend();
-    let result = db
-        .db()
-        .transaction_with_retry_max(
-            TxConfig::with_isolation(TxIsolationLevel::ReadCommitted),
-            MAX_SERIALIZABLE_ATTEMPTS,
-            TxError::db_err,
-            |tx| {
-                let change = op();
-                Box::pin(async move {
-                    lock_tenant_writes(tx, tenant_id).await?;
-                    require_active_tenant(tx, tenant_id).await?;
-                    change(tx).await
-                })
-            },
-        )
-        .await;
-    map_retry_result(backend, result)
+    let result = tenant_write(db, tenant_id, true, op, |_| {}).await;
+    map_retry_result(db.db().backend(), result)
+}
+
+/// As [`with_tenant_write`] in a tenant of any status, for a change that ends
+/// what was started while the tenant was active and gives nobody access.
+///
+/// # Errors
+///
+/// The errors of [`with_tenant_write`], except the one for a tenant that is not
+/// active.
+pub(super) async fn with_tenant_cleanup<F, T>(
+    db: &AmDbProvider,
+    tenant_id: Uuid,
+    op: F,
+) -> Result<T, DomainError>
+where
+    F: Fn() -> TenantWrite<T> + Send + Sync + 'static,
+    T: Send + 'static,
+{
+    with_audited_tenant_cleanup(db, tenant_id, op, |_| {}).await
+}
+
+/// As [`with_tenant_cleanup`], for a change whose audit line does not come from
+/// the outbox. `after_commit` gets the result of `op`, see [`write_in_turn`].
+///
+/// # Errors
+///
+/// The errors of [`with_tenant_cleanup`].
+pub(super) async fn with_audited_tenant_cleanup<F, T>(
+    db: &AmDbProvider,
+    tenant_id: Uuid,
+    op: F,
+    after_commit: impl FnOnce(&T) + Send + 'static,
+) -> Result<T, DomainError>
+where
+    F: Fn() -> TenantWrite<T> + Send + Sync + 'static,
+    T: Send + 'static,
+{
+    let result = tenant_write(db, tenant_id, false, op, after_commit).await;
+    map_retry_result(db.db().backend(), result)
+}
+
+/// As [`with_tenant_cleanup`], for a caller that has to tell the errors of the
+/// database apart. It passes the result on to [`map_retry_result`].
+///
+/// # Errors
+///
+/// The errors of [`with_tenant_cleanup`], those of the database as they are.
+pub(super) async fn unclassified_tenant_cleanup<F, T>(
+    db: &AmDbProvider,
+    tenant_id: Uuid,
+    op: F,
+) -> Result<T, TxError>
+where
+    F: Fn() -> TenantWrite<T> + Send + Sync + 'static,
+    T: Send + 'static,
+{
+    tenant_write(db, tenant_id, false, op, |_| {}).await
+}
+
+async fn tenant_write<F, T>(
+    db: &AmDbProvider,
+    tenant_id: Uuid,
+    needs_active_tenant: bool,
+    op: F,
+    after_commit: impl FnOnce(&T) + Send + 'static,
+) -> Result<T, TxError>
+where
+    F: Fn() -> TenantWrite<T> + Send + Sync + 'static,
+    T: Send + 'static,
+{
+    let config = TxConfig::with_isolation(TxIsolationLevel::ReadCommitted);
+    let write = move || -> TenantWrite<_> {
+        let change = op();
+        Box::new(move |tx: &DbTx<'_>| {
+            Box::pin(async move {
+                lock_tenant_writes(tx, tenant_id).await?;
+                let status = tenant_status(tx, tenant_id).await?;
+                if needs_active_tenant && status != TenantStatus::Active {
+                    return Err(tenant_not_active(tenant_id, status).into());
+                }
+                change(tx).await
+            })
+        })
+    };
+    write_in_turn(db, tenant_id, config, write, after_commit).await
 }
 
 /// Update the write row of the tenant, or insert it for the first write. The
 /// row stays locked until the transaction ends, so the next writer of the
-/// tenant waits here.
+/// tenant waits here. The number in the row grows by one, see
+/// [`write_revision`].
+///
+/// The transaction runs in [`write_in_turn`], because it holds a connection while
+/// it waits.
 ///
 /// This must be the first statement of the transaction. On `SQLite` a
 /// transaction that starts with a read fails at once when it wants to write
-/// while another connection writes, without the busy timeout.
+/// while another connection writes, without the busy timeout. The hard deletion
+/// of a tenant is the exception: it must read first whether there is a tenant,
+/// and repeats the transaction after such a failure.
 ///
 /// # Errors
 ///
@@ -355,6 +420,21 @@ pub(super) async fn lock_tenant_writes(tx: &DbTx<'_>, tenant_id: Uuid) -> Result
     Ok(())
 }
 
+/// The number of the last write to the user groups of the tenant, 0 before the
+/// first one. After [`lock_tenant_writes`] it is the number of this transaction.
+///
+/// The writers of a tenant take turns. So whoever reads a number sees everything
+/// that was written up to it, and nothing with a higher one.
+pub(super) async fn write_revision(tx: &DbTx<'_>, tenant_id: Uuid) -> Result<i64, TxError> {
+    let row = user_group_write_state::Entity::find()
+        .secure()
+        .scope_with(&AccessScope::for_tenant(tenant_id))
+        .one(tx)
+        .await
+        .map_err(map_scope_to_tx)?;
+    Ok(row.map_or(0, |row| row.revision))
+}
+
 /// Whether the tenant has a user group in any state. The answer holds until
 /// the transaction ends if it called [`lock_tenant_writes`] first.
 pub(super) async fn tenant_has_group(tx: &DbTx<'_>, tenant_id: Uuid) -> Result<bool, TxError> {
@@ -367,7 +447,7 @@ pub(super) async fn tenant_has_group(tx: &DbTx<'_>, tenant_id: Uuid) -> Result<b
     Ok(group.is_some())
 }
 
-async fn require_active_tenant(tx: &DbTx<'_>, tenant_id: Uuid) -> Result<(), TxError> {
+async fn tenant_status(tx: &DbTx<'_>, tenant_id: Uuid) -> Result<TenantStatus, TxError> {
     let tenant = tenants::Entity::find()
         .secure()
         .scope_with(&AccessScope::allow_all())
@@ -376,17 +456,7 @@ async fn require_active_tenant(tx: &DbTx<'_>, tenant_id: Uuid) -> Result<(), TxE
         .await
         .map_err(map_scope_to_tx)?
         .ok_or_else(|| tenant_not_found(tenant_id))?;
-    let status = super::helpers::entity_to_model(tenant)?.status;
-    if status != TenantStatus::Active {
-        return Err(DomainError::Validation {
-            detail: format!(
-                "tenant {tenant_id} is not active (status={})",
-                status.as_str()
-            ),
-        }
-        .into());
-    }
-    Ok(())
+    Ok(super::helpers::entity_to_model(tenant)?.status)
 }
 
 async fn create_tx(
@@ -427,15 +497,7 @@ async fn update_tx(
     patch: UserGroupPatch,
 ) -> Result<UserGroupModel, TxError> {
     let group = visible_group(tx, &scope, tenant_id, group_id).await?;
-    if group.version != expected_version {
-        return Err(DomainError::UserGroupPreconditionFailed {
-            detail: format!(
-                "user group {group_id} has version {}, not {expected_version}",
-                group.version
-            ),
-        }
-        .into());
-    }
+    refuse_other_version(&group, expected_version)?;
     refuse_deleting(&group)?;
 
     let Some(name) = patch.name.filter(|name| *name != group.name) else {
@@ -468,6 +530,22 @@ async fn update_tx(
     visible_group(tx, &scope, tenant_id, group_id).await
 }
 
+/// Refuse a group that has changed since the caller read it.
+pub(super) fn refuse_other_version(
+    group: &UserGroupModel,
+    expected_version: i64,
+) -> Result<(), DomainError> {
+    if group.version != expected_version {
+        return Err(DomainError::UserGroupPreconditionFailed {
+            detail: format!(
+                "user group {} has version {}, not {expected_version}",
+                group.id, group.version
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Refuse a group that is being deleted.
 pub(super) fn refuse_deleting(group: &UserGroupModel) -> Result<(), DomainError> {
     if group.state == UserGroupState::Deleting {
@@ -479,74 +557,43 @@ pub(super) fn refuse_deleting(group: &UserGroupModel) -> Result<(), DomainError>
     Ok(())
 }
 
-/// `user_group_operations.state` of an operation that has its final answer.
-const COMPLETED: i16 = 1;
+/// `user_group_operations.state` of a stored answer and of a deletion that is
+/// over.
+pub(super) const COMPLETED: i16 = 1;
 
-/// What is stored under the key of a request.
-#[derive(Debug, PartialEq)]
-pub(super) enum StoredRequest {
-    /// Nothing, or an answer that has expired: the request counts as new.
-    Absent,
-    /// The answer that the caller got for this request before.
-    Answered(StoredAnswer),
-    /// The first request has not come to its answer yet.
-    Unfinished,
-}
-
-impl StoredRequest {
-    /// The answer to give again. `None` for a new request.
-    ///
-    /// # Errors
-    ///
-    /// [`DomainError::Aborted`] when the first request is not finished. The
-    /// caller can repeat the request later.
-    pub(super) fn into_answer(self) -> Result<Option<StoredAnswer>, TxError> {
-        match self {
-            Self::Absent => Ok(None),
-            Self::Answered(answer) => Ok(Some(answer)),
-            Self::Unfinished => Err(DomainError::Aborted {
-                reason: reason::aborted::SERIALIZATION_CONFLICT.to_owned(),
-                detail: "the first request with this Idempotency-Key is not finished yet"
-                    .to_owned(),
-            }
-            .into()),
-        }
-    }
-}
-
-/// The answer to give again, if the request of `record` is a repeated one.
-/// `None` lets the write go on, and [`store_answer`] finds the key free.
+/// The answer to give again, if the request is a repeated one. `None` lets the
+/// write go on, and [`store_answer`] finds the key free.
 ///
 /// # Errors
 ///
-/// The errors of [`read_request`] and of [`StoredRequest::into_answer`].
+/// The errors of [`read_answer`].
 pub(super) async fn find_answer(
     tx: &DbTx<'_>,
-    record: &ChangeRecord,
+    tenant_id: Uuid,
+    replay: Option<&RequestIdentity>,
 ) -> Result<Option<StoredAnswer>, TxError> {
-    let Some(request) = &record.replay else {
+    let Some(request) = replay else {
         return Ok(None);
     };
-    let tenant_id = record.event.tenant_id;
-    let stored = read_request(tx, tenant_id, request).await?;
-    if stored == StoredRequest::Absent {
+    let answer = read_answer(tx, tenant_id, request).await?;
+    if answer.is_none() {
         delete_expired_answer(tx, tenant_id, request).await?;
     }
-    stored.into_answer()
+    Ok(answer)
 }
 
-/// Look up what is stored for `request`. It only reads, so a read transaction
-/// can call it too: an expired answer counts as absent and stays where it is.
+/// Look up the answer to `request`. It only reads, so a read transaction can
+/// call it too: an expired answer counts as absent and stays where it is.
 ///
 /// # Errors
 ///
 /// [`DomainError::UserGroupConflict`] when the caller has used the key for a
 /// request with another payload.
-pub(super) async fn read_request(
+pub(super) async fn read_answer(
     runner: &impl DBRunner,
     tenant_id: Uuid,
     request: &RequestIdentity,
-) -> Result<StoredRequest, TxError> {
+) -> Result<Option<StoredAnswer>, TxError> {
     let stored = user_group_operations::Entity::find()
         .secure()
         .scope_with(&AccessScope::for_tenant(tenant_id))
@@ -554,9 +601,8 @@ pub(super) async fn read_request(
         .one(runner)
         .await
         .map_err(map_scope_to_tx)?;
-    let now = OffsetDateTime::now_utc();
-    let Some(stored) = stored.filter(|row| row.expires_at.is_none_or(|expiry| expiry > now)) else {
-        return Ok(StoredRequest::Absent);
+    let Some(stored) = stored.filter(still_counts) else {
+        return Ok(None);
     };
     if stored.payload_hash.as_deref() != Some(request.payload_hash.as_slice()) {
         return Err(DomainError::UserGroupConflict {
@@ -567,17 +613,23 @@ pub(super) async fn read_request(
         }
         .into());
     }
-    if stored.state != COMPLETED {
-        return Ok(StoredRequest::Unfinished);
-    }
     let answer = stored.response.unwrap_or_default();
-    let answer = serde_json::from_value(answer).map_err(|err| {
+    let answer: StoredAnswer = serde_json::from_value(answer).map_err(|err| {
         DomainError::internal(format!(
             "user_group_operations.response of {} cannot be read: {err}",
             stored.operation_id
         ))
     })?;
-    Ok(StoredRequest::Answered(answer))
+    Ok(Some(StoredAnswer {
+        deletion: stored.monitor_id,
+        ..answer
+    }))
+}
+
+/// Whether the row has not expired. The sweep may not have come to it yet.
+pub(super) fn still_counts(row: &user_group_operations::Model) -> bool {
+    let now = OffsetDateTime::now_utc();
+    row.expires_at.is_none_or(|expiry| expiry > now)
 }
 
 /// Delete the answer to `request` if it has expired. Its row holds the key, so
@@ -599,7 +651,7 @@ async fn delete_expired_answer(
 }
 
 /// The columns of `ux_user_group_operations_replay`.
-fn request_key(tenant_id: Uuid, request: &RequestIdentity) -> Condition {
+pub(super) fn request_key(tenant_id: Uuid, request: &RequestIdentity) -> Condition {
     let RequestIdentity { caller, .. } = request;
     Condition::all()
         .add(user_group_operations::Column::TenantId.eq(tenant_id))
@@ -614,17 +666,16 @@ fn request_key(tenant_id: Uuid, request: &RequestIdentity) -> Condition {
 /// request has a key.
 pub(super) async fn store_answer(
     tx: &DbTx<'_>,
-    record: &ChangeRecord,
+    tenant_id: Uuid,
+    replay: Option<&RequestIdentity>,
     group_id: Uuid,
     answer: impl FnOnce() -> Result<StoredAnswer, DomainError> + Send,
 ) -> Result<(), TxError> {
-    let Some(request) = &record.replay else {
+    let Some(request) = replay else {
         return Ok(());
     };
-    let answer = serde_json::to_value(answer()?)
-        .map_err(|err| DomainError::internal(format!("an answer cannot be written: {err}")))?;
+    let answer = answer()?;
     let RequestIdentity { caller, .. } = request;
-    let tenant_id = record.event.tenant_id;
     let now = OffsetDateTime::now_utc();
     let row = user_group_operations::ActiveModel {
         operation_id: ActiveValue::Set(Uuid::new_v4()),
@@ -635,16 +686,31 @@ pub(super) async fn store_answer(
         actor_type: ActiveValue::Set(caller.subject_type.clone()),
         actor_tenant_id: ActiveValue::Set(caller.subject_tenant_id),
         method: ActiveValue::Set(request.method.to_owned()),
+        correlation_id: ActiveValue::Set(None),
         replay_key: ActiveValue::Set(Some(request.key.clone())),
         payload_hash: ActiveValue::Set(Some(request.payload_hash.to_vec())),
         state: ActiveValue::Set(COMPLETED),
         outcome: ActiveValue::Set(None),
-        response: ActiveValue::Set(Some(answer)),
-        monitor_id: ActiveValue::Set(None),
+        response: ActiveValue::Set(Some(answer_to_json(&answer)?)),
+        monitor_id: ActiveValue::Set(answer.deletion),
         created_at: ActiveValue::Set(now),
         updated_at: ActiveValue::Set(now),
         expires_at: ActiveValue::Set(Some(now + ANSWER_LIFETIME)),
     };
+    insert_operation(tx, tenant_id, row).await
+}
+
+pub(super) fn answer_to_json(answer: &StoredAnswer) -> Result<serde_json::Value, DomainError> {
+    serde_json::to_value(answer)
+        .map_err(|err| DomainError::internal(format!("an answer cannot be written: {err}")))
+}
+
+/// Store a row of `user_group_operations` that belongs to this tenant.
+pub(super) async fn insert_operation(
+    tx: &DbTx<'_>,
+    tenant_id: Uuid,
+    row: user_group_operations::ActiveModel,
+) -> Result<(), TxError> {
     user_group_operations::Entity::insert(row)
         .secure()
         .scope_unchecked(&AccessScope::for_tenant(tenant_id))
@@ -738,6 +804,15 @@ pub(super) fn group_key(tenant_id: Uuid, group_id: Uuid) -> Condition {
     Condition::all()
         .add(user_groups::Column::TenantId.eq(tenant_id))
         .add(user_groups::Column::Id.eq(group_id))
+}
+
+fn tenant_not_active(tenant_id: Uuid, status: TenantStatus) -> DomainError {
+    DomainError::Validation {
+        detail: format!(
+            "tenant {tenant_id} is not active (status={})",
+            status.as_str()
+        ),
+    }
 }
 
 fn tenant_not_found(tenant_id: Uuid) -> DomainError {

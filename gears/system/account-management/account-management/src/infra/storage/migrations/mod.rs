@@ -39,7 +39,7 @@
 //!   backing the hierarchy-integrity coordinator (`infra::lease` +
 //!   `domain::integrity_check::coordinator`). PK on `key` lets
 //!   future singleton coordination domains slot in without schema
-//!   work; today the only key is `"hierarchy_integrity"`.
+//!   work, such as the retirement sweep.
 //! * `m0008_drop_integrity_check_runs` — drops the legacy
 //!   `integrity_check_runs` table from `m0003`. The coordinator
 //!   above is the only coordination primitive going forward; the
@@ -50,10 +50,13 @@
 //!   `user_group_write_state`, the store of tenant-owned user groups and
 //!   the row that makes the group writers of a tenant take turns.
 //! * `m0011_create_user_group_operations`: the stored answers of keyed
-//!   user-group requests, and later the deletions of groups.
+//!   user-group requests, and the deletions of groups.
 //! * `m0012_create_user_group_memberships`: `user_group_memberships`, the
-//!   links between users and groups, and `user_group_grant_mode`, whether
-//!   roles can be assigned to groups.
+//!   links between users and groups, `user_group_removals`, who was removed a
+//!   short time ago, and `user_group_grant_mode`, whether roles can be assigned
+//!   to groups.
+//! * `m0013_extend_pending_user_deprovisions`: how far the deletion of a user
+//!   has come, and which attempt was the last one.
 //!
 //! The tables of the user-group outbox follow. The `ToolKit` owns them, see
 //! [`crate::infra::user_group::outbox`].
@@ -72,6 +75,7 @@ pub mod m0009_create_pending_user_deprovisions;
 pub mod m0010_create_user_groups;
 pub mod m0011_create_user_group_operations;
 pub mod m0012_create_user_group_memberships;
+pub mod m0013_extend_pending_user_deprovisions;
 
 pub struct Migrator;
 
@@ -91,6 +95,7 @@ impl MigratorTrait for Migrator {
             Box::new(m0010_create_user_groups::Migration),
             Box::new(m0011_create_user_group_operations::Migration),
             Box::new(m0012_create_user_group_memberships::Migration),
+            Box::new(m0013_extend_pending_user_deprovisions::Migration),
         ];
         migrations.extend(crate::infra::user_group::outbox::migrations());
         migrations

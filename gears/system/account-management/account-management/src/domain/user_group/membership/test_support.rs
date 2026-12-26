@@ -83,6 +83,7 @@ impl Default for Surroundings {
 /// Every new snapshot.
 pub const SNAPSHOT: AdmissionSnapshot = AdmissionSnapshot {
     membership_revision: 7,
+    write_revision: 70,
     deadline: OffsetDateTime::UNIX_EPOCH,
 };
 
@@ -150,6 +151,10 @@ impl UserGroupMembershipRepo for Surroundings {
         self.step(Step::Remove([tenant_id, group_id, user_id]));
         self.give(scope, record);
         Ok(Written::Fresh(()))
+    }
+
+    async fn delete_old_removals(&self, _limit: u64) -> Result<u64, DomainError> {
+        unreachable!("no request does that")
     }
 
     /// Answers with [`Surroundings::links`], whatever is asked.

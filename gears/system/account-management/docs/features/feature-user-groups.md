@@ -12,6 +12,7 @@
   - [Tenant Hard-Delete Cascade Cleanup Trigger](#tenant-hard-delete-cascade-cleanup-trigger)
 - [3. Processes / Business Logic (CDSL)](#3-processes--business-logic-cdsl)
   - [User Group RG Type Manifest Publication](#user-group-rg-type-manifest-publication)
+  - [Membership Guard in Resource Group](#membership-guard-in-resource-group)
 - [4. States (CDSL)](#4-states-cdsl)
 - [5. Definitions of Done](#5-definitions-of-done)
   - [Idempotent RG Type Publication](#idempotent-rg-type-publication)
@@ -35,7 +36,13 @@
 Resource Group owns the user-group hierarchy, memberships and tenant isolation.
 AM publishes the group and membership schemas before application `init`,
 triggers RG cleanup at tenant hard-deletion and exposes tenant-scoped user
-lookups.
+lookups. In a deployment that uses the groups of AM itself
+(`user_groups.enabled`), AM keeps new members out of these groups.
+
+This feature is about the user groups in Resource Group. AM also has
+[user groups of its own](../user-groups/DESIGN.md), with the `/user-groups`
+routes and the `user_group_*` tables. They are another source, and a deployment
+uses one of the two.
 
 ### 1.2 Purpose
 
@@ -151,6 +158,18 @@ RG reads definitions under the caller's context through `TypesRegistryApi`.
 See [Types Registry SDK publication](../../../types-registry/types-registry-sdk/README.md#publishing-from-a-gear)
 for reconciliation, retries and diagnostics.
 
+### Membership Guard in Resource Group
+
+A deployment has one source of user groups. While `user_groups.enabled` is on, that is AM. A gear that still reads the groups of this feature would then give roles to people whom AM has never checked. So AM has a [membership guard](../../../resource-group/resource-group-sdk/src/membership_guard.rs) in Resource Group:
+
+- AM publishes one instance of `MembershipGuardSpecV1` with its manifest and binds the client in `init`, whatever the setting is. Resource Group does not start with a published guard that has no client.
+- While `user_groups.enabled` is on, the guard refuses every addition to a group of the type `gts.cf.core.rg.group.v2~cf.core.am.user_group.v1~` or of a type derived from it, whatever the member is. Resource Group answers 403 with the reason `NATIVE_USER_GROUPS_ENABLED`, and the client adds the user to a group of AM instead.
+- It admits additions to groups of other types, and every addition while `user_groups.enabled` is off.
+- Resource Group asks about additions only. Removals, deletions of groups and the cleanup of AM go on.
+- The guard reads no database and calls nobody.
+
+Resource Group asks only the guards of its own process. Where it runs in another service, AM is not asked. There one source is kept by the choice of what authorization reads, and by nothing else.
+
 ## 4. States (CDSL)
 
 Types Registry owns type lifecycle and revisions. RG owns group and
@@ -201,7 +220,7 @@ The system **MUST** trigger Resource Group cleanup (`ResourceGroupTenantCleanup`
 
 - [ ] `p1` - **ID**: `cpt-cf-account-management-dod-user-groups-delegation-boundary`
 
-The system **MUST NOT** expose any AM-side REST endpoint for user-group CRUD, membership add/remove, or nested-group traversal — consumers call `ResourceGroupClient` directly per `principle-delegation-to-rg`. The AM OpenAPI surface **MUST NOT** contain a `/user-groups` family. AM **MUST NOT** own any `user_group_*` or `user_group_membership_*` storage table, any membership adapter table, or any group-hierarchy cache. AM **MUST NOT** proxy, coordinate, or observe individual RG CRUD / membership calls beyond the two authorized touchpoints (startup type publication + hard-delete cascade cleanup). Cycle detection for nested groups **MUST** be enforced by Resource Group's forest invariants — AM does NOT re-implement it.
+The system **MUST NOT** expose any AM-side REST endpoint for the CRUD of the groups in Resource Group, for their memberships, or for nested-group traversal — consumers call `ResourceGroupClient` directly per `principle-delegation-to-rg`. The `/user-groups` routes and the `user_group_*` tables of AM belong to the [user groups of AM](../user-groups/DESIGN.md) and **MUST NOT** show or change a group of Resource Group. AM **MUST NOT** own a copy of the groups in Resource Group: no storage table, no membership adapter table, and no group-hierarchy cache. AM **MUST NOT** proxy, coordinate, or observe individual RG CRUD / membership calls beyond the three authorized touchpoints (startup type publication, hard-delete cascade cleanup and the [membership guard](#membership-guard-in-resource-group), which RG asks before an addition). Cycle detection for nested groups **MUST** be enforced by Resource Group's forest invariants — AM does NOT re-implement it.
 
 **Implements**:
 
@@ -234,17 +253,18 @@ Membership-write callers **MUST** combine AM's `AccountManagementClient::get_use
 - [ ] On an identical restart, publication succeeds without changing either type's revision. A differing document follows the registry's revision and admission rules. Fingerprints `dod-user-groups-rg-type-schema-idempotent-registration`.
 - [ ] If publication is rejected, cancelled or cannot complete within its startup budget, application `init` does not run; diagnostics identify the publisher, affected identifiers and underlying cause. No RG type-management API or RG-local type table is used. Fingerprints `dod-user-groups-rg-type-schema-idempotent-registration`.
 - [ ] During tenant hard-deletion invoked by the retention job in `feature-tenant-hierarchy-management`, AM calls `ResourceGroupTenantCleanup` to delete the tenant's user-group subtree before the `tenants` row is removed; if the RG cleanup call fails transport-level, the hard-delete flow aborts with `code=service_unavailable` via the `feature-errors-observability` envelope and the `tenants` row is NOT removed. On the next retry, the hard-delete flow re-attempts cleanup. Fingerprints `dod-user-groups-cascade-cleanup-trigger`.
-- [ ] The AM OpenAPI spec contains NO `/user-groups` family of endpoints and NO `/memberships` family — user-group CRUD, membership add/remove, and nested-group operations are not part of AM's REST surface. The AM gear contains no `user_group_*` or `user_group_membership_*` tables, no adapter tables, and no in-memory group-hierarchy cache; RG is the single storage owner. Fingerprints `dod-user-groups-delegation-boundary`.
+- [ ] No endpoint of AM reads or changes a group in Resource Group or a membership of it, also not the `/user-groups` family, which serves only the user groups of AM. Nested groups are not part of AM's REST surface at all. The AM gear keeps no copy of the groups in RG: the `user_group_*` tables hold only the user groups of AM, and there are no adapter tables and no in-memory group-hierarchy cache. RG is the single storage owner of its groups. Fingerprints `dod-user-groups-delegation-boundary`.
 - [ ] A membership-write consumer reads the user with `AccountManagementClient::get_user` before adding the AM user via `ResourceGroupClient`. RG validates the member's type against the bound membership schema. Fingerprints `dod-user-groups-membership-user-existence-pattern`, `dod-user-groups-delegation-boundary`.
+- [ ] While `user_groups.enabled` is on and RG runs in the process of AM, RG refuses an addition to a group of the AM user-group type or of a derived type with 403 and `NATIVE_USER_GROUPS_ENABLED`. It admits an addition to a group of another type. Members can still be removed and groups deleted. While the setting is off, RG admits all of these additions. Fingerprints `dod-user-groups-delegation-boundary`.
 - [ ] Resource Group forest invariants reject nested user-group cycles at the `ResourceGroupClient` boundary, including cycles between groups of the same AM user-group type. Fingerprints `dod-user-groups-delegation-boundary`.
 
 ## 7. Deliberate Omissions
 
-- **Resource Group storage (`user_group_*` and `user_group_membership_*` tables) and any other user-group persistence** — *Owned by the Resource Group gear* (DECOMPOSITION §2.6 scope). AM stores no user-group rows, no membership adapter tables, and no group-hierarchy cache.
+- **The storage of the groups in Resource Group and of their memberships** — *Owned by the Resource Group gear* (DECOMPOSITION §2.6 scope). AM stores no copy of them, no membership adapter tables, and no group-hierarchy cache. The `user_group_*` tables of AM belong to the [user groups of AM](../user-groups/DESIGN.md).
 - **The Resource Group engine itself (generic RG CRUD, cascade engine, forest invariants, cycle detection, tenant-scoped isolation enforcement)** — *Owned by the Resource Group gear.* AM only delegates to it via `ResourceGroupClient`.
 - **Type storage, revisions and admission** — *Owned by Types Registry.* AM supplies its declarations through the shared startup publisher; RG reads their definitions for write validation.
-- **REST endpoints for group create / update / delete, membership add / remove, nested-group traversal** — *Not part of the AM OpenAPI surface* (DECOMPOSITION §2.6 API: _none_). Consumers call `ResourceGroupClient` directly per `principle-delegation-to-rg`.
+- **REST endpoints for the create / update / delete of the groups in Resource Group, for membership add / remove there, and for nested-group traversal** — *Not part of the AM OpenAPI surface* (DECOMPOSITION §2.6 API: _none_). Consumers call `ResourceGroupClient` directly per `principle-delegation-to-rg`. The `/user-groups` routes serve the user groups of AM.
 - **User identity operations (provisioning, deprovisioning, existence checks)** — *Owned by `cpt-cf-account-management-feature-idp-user-operations-contract`* (DECOMPOSITION §2.5). This feature consumes that feature's read of one user for documented user-existence combination patterns but does not reimplement it.
 - **Tenant lifecycle, tenant hierarchy, and tenant-closure ownership** — *Owned by `cpt-cf-account-management-feature-tenant-hierarchy-management`* (DECOMPOSITION §2.2). This feature is invoked from that feature's hard-delete flow but does not participate in tenant CRUD or closure maintenance itself.
-- **AuthZ policy evaluation for user-group and membership operations** — *Inherited from `PolicyEnforcer` at the RG REST layer* (DESIGN §4.2; RG-side concern). AM makes no authorization decisions at the user-group boundary.
+- **AuthZ policy evaluation for user-group and membership operations** — *Inherited from `PolicyEnforcer` at the RG REST layer* (DESIGN §4.2; RG-side concern). AM makes no authorization decisions at the user-group boundary. The membership guard looks at the type of the group and at a setting, and not at the caller.
 - **Cross-cutting error taxonomy, RFC 9457 envelope, audit pipeline, metric catalog** — *Owned by `cpt-cf-account-management-feature-errors-observability`* (DECOMPOSITION §2.8). Runtime cleanup errors defer envelope formatting, HTTP status mapping, audit emission, and metric sample naming to that feature. Startup publication failures use the shared publisher’s diagnostics and preserve the registry cause.

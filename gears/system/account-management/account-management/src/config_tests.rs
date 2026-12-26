@@ -548,6 +548,7 @@ fn user_groups_are_off_by_default() {
     assert!(!cfg.enabled);
     assert_eq!(cfg.max_groups_per_user, 200);
     assert_eq!(cfg.read_timeout_ms, 2_000);
+    assert_eq!(cfg.orphan_check_batch, 20);
     assert_eq!(cfg.grants.mode, GrantMode::Disabled);
     assert_eq!(cfg.grants.guard_timeout_ms, 10_000);
 }
@@ -585,6 +586,12 @@ fn user_group_limits_out_of_range_are_refused() {
             .expect_err("out of range");
         assert!(err.contains("user_groups.read_timeout_ms"), "{err}");
     }
+    for accepted in [0, 1_000] {
+        user_groups(&serde_json::json!({ "orphan_check_batch": accepted })).expect("in range");
+    }
+    let err =
+        user_groups(&serde_json::json!({ "orphan_check_batch": 1_001 })).expect_err("out of range");
+    assert!(err.contains("user_groups.orphan_check_batch"), "{err}");
     let err = user_groups(&serde_json::json!({ "grants": { "guard_timeout_ms": 0 } }))
         .expect_err("no guard could answer");
     assert!(err.contains("user_groups.grants.guard_timeout_ms"), "{err}");

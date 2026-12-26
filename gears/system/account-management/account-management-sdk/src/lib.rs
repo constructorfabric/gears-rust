@@ -102,8 +102,9 @@ pub use tenant_lifecycle::{
     TenantDeletionBlocker, TenantLifecycleHookError, TenantLifecycleHookV1,
 };
 pub use user_group::{
-    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupFilterField,
-    UserGroupQuery, UserGroupState, UserGroupWriteOptions,
+    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupDeletion,
+    UserGroupDeletionOutcome, UserGroupFilterField, UserGroupQuery, UserGroupState,
+    UserGroupWriteOptions,
 };
 pub use user_group_grant::{
     AssignmentPolicy, MemberAddition, UserGroupGrantGuard, UserGroupGrantGuardError,

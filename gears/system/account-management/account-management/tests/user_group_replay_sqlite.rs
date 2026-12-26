@@ -190,6 +190,7 @@ impl Fixture {
     }
 }
 
+/// A deletion, unfinished for the state 0 and over for the state 1.
 fn operation_row(
     tenant: Uuid,
     state: i16,
@@ -199,16 +200,17 @@ fn operation_row(
     user_group_operations::ActiveModel {
         operation_id: ActiveValue::Set(Uuid::new_v4()),
         tenant_id: ActiveValue::Set(tenant),
-        group_id: ActiveValue::Set(None),
+        group_id: ActiveValue::Set(Some(Uuid::new_v4())),
         target_path: ActiveValue::Set("/path".to_owned()),
         actor_id: ActiveValue::Set(Uuid::nil()),
         actor_type: ActiveValue::Set(None),
         actor_tenant_id: ActiveValue::Set(tenant),
         method: ActiveValue::Set("DELETE".to_owned()),
+        correlation_id: ActiveValue::Set(None),
         replay_key: ActiveValue::Set(None),
         payload_hash: ActiveValue::Set(None),
         state: ActiveValue::Set(state),
-        outcome: ActiveValue::Set(None),
+        outcome: ActiveValue::Set((state == 1).then_some(1)),
         response: ActiveValue::Set(None),
         monitor_id: ActiveValue::Set(None),
         created_at: ActiveValue::Set(now),
@@ -467,15 +469,16 @@ async fn a_key_belongs_to_one_operation_and_target() {
     let two = f.group("Two").await;
     let foreign = f.create_as(&f.ctx(), child, "One", key("k")).await;
     fresh(foreign.expect("another tenant"));
-    // No operation of this feature shares its path with another one. The
-    // deletion of a group will share it with the rename.
+    // The deletion of a group shares its path with the rename.
     let conn = f.harness.provider.conn().expect("conn");
+    let expiry = OffsetDateTime::now_utc() + Duration::hours(1);
     let deletion = user_group_operations::ActiveModel {
         target_path: ActiveValue::Set(group_path(f.tenant, one.id)),
         actor_id: ActiveValue::Set(f.ctx().subject_id()),
         replay_key: ActiveValue::Set(Some("k".to_owned())),
         payload_hash: ActiveValue::Set(Some(vec![0; 32])),
-        ..operation_row(f.tenant, 0, None)
+        outcome: ActiveValue::Set(None),
+        ..operation_row(f.tenant, 1, Some(expiry))
     };
     secure_insert::<user_group_operations::Entity>(deletion, &allow_all(), &conn)
         .await
@@ -522,46 +525,6 @@ async fn an_operation_names_the_group_it_is_about() {
             .collect();
         assert_eq!(found, expected);
     }
-}
-
-/// No create and no rename leaves an unfinished row today, but the table has
-/// them. Such a row has no answer to give, and that is not a broken row.
-#[tokio::test]
-async fn a_repeated_request_whose_first_run_is_not_finished_is_a_conflict() {
-    const UNFINISHED: i16 = 0;
-    let f = fixture().await;
-    fresh(f.create("Night shift", key("k")).await.expect("create"));
-    let conn = f.harness.provider.conn().expect("conn");
-    user_group_operations::Entity::update_many()
-        .col_expr(
-            user_group_operations::Column::State,
-            Expr::value(UNFINISHED),
-        )
-        .col_expr(
-            user_group_operations::Column::Response,
-            Expr::value(Option::<serde_json::Value>::None),
-        )
-        .col_expr(
-            user_group_operations::Column::ExpiresAt,
-            Expr::value(Option::<OffsetDateTime>::None),
-        )
-        .secure()
-        .scope_with(&allow_all())
-        .exec(&conn)
-        .await
-        .expect("reopen the operation");
-
-    let err = f.create("Night shift", key("k")).await;
-
-    let err = err.expect_err("there is no answer yet");
-    assert!(matches!(err, DomainError::Aborted { .. }), "{err:?}");
-    // Another payload is refused first, finished or not.
-    assert_conflict(
-        f.create("Day shift", key("k")).await,
-        "IDEMPOTENCY_KEY_REUSED",
-    );
-    assert_eq!(f.stored_groups().await, 1);
-    assert_eq!(f.operations().await.len(), 1);
 }
 
 /// A replay passes the same gates as the first request.
@@ -915,6 +878,7 @@ async fn hard_deletion_removes_the_operations_of_the_tenant_only() {
             Uuid::nil(),
             OffsetDateTime::now_utc(),
             None,
+            Box::new(|| {}),
         )
         .await
         .expect("soft delete");
@@ -931,7 +895,7 @@ async fn hard_deletion_removes_the_operations_of_the_tenant_only() {
     let outcome = f
         .harness
         .repo
-        .hard_delete_one(&allow_all(), child, worker, false)
+        .hard_delete_one(&allow_all(), child, worker, false, Box::new(|| {}))
         .await
         .expect("hard delete");
 

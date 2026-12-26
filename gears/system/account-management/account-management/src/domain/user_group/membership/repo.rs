@@ -70,8 +70,9 @@ pub trait UserGroupMembershipRepo: Send + Sync {
     /// * [`DomainError::UserGroupNotFound`] when the group is absent or outside
     ///   `scope`.
     /// * [`DomainError::UserGroupConflict`] when the group or the user is being
-    ///   deleted. With `GROUP_CHANGED` when a member was removed since the
-    ///   snapshot or its deadline has passed.
+    ///   deleted. With `GROUP_CHANGED` when this user was removed from the group
+    ///   since the snapshot, a deletion of the group has begun since and was not
+    ///   carried out, or the deadline has passed.
     /// * [`DomainError::ServiceUnavailable`] when `mode` is not the stored one.
     /// * [`DomainError::UserGroupMembershipQuotaExceeded`] when the user is in
     ///   too many groups of the tenant, visible to the caller or not.
@@ -87,9 +88,10 @@ pub trait UserGroupMembershipRepo: Send + Sync {
         record: &ChangeRecord,
     ) -> Result<Written<()>, DomainError>;
 
-    /// Delete the link and invalidate every addition to the group that is in
-    /// progress. It does the second also when there is no link, because the
-    /// link can be about to be stored. The group may be in any state.
+    /// Delete the link and invalidate the additions of this user to this group
+    /// that are in progress. It does the second also when there is no link,
+    /// because the link can be about to be stored. Additions of other users go
+    /// on. The group may be in any state.
     ///
     /// # Errors
     ///
@@ -104,6 +106,15 @@ pub trait UserGroupMembershipRepo: Send + Sync {
         user_id: Uuid,
         record: &ChangeRecord,
     ) -> Result<Written<()>, DomainError>;
+
+    /// Forget the removals that are older than
+    /// [`REMOVAL_LIFETIME`](crate::domain::user_group::membership::model::REMOVAL_LIFETIME),
+    /// at most `limit` of them and the oldest first. Returns their number.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError`] when the store cannot be written.
+    async fn delete_old_removals(&self, limit: u64) -> Result<u64, DomainError>;
 
     /// Read one page of the links that `filter` selects, ordered by user and
     /// then by group.

@@ -30,6 +30,13 @@ slow-timeout = { period = "60s", terminate-after = 2 }
 filter = 'package(cf-gears-event-broker) & (binary(contention_backends_test) | binary(producer_chain_backends_test))'
 retries = 0
 
+# Account Management: the small run of the reader benchmark measures how long a
+# read takes and offers a fixed number of reads per second. It runs alone, so
+# that the numbers are about the read and not about the tests beside it.
+[[profile.default.overrides]]
+filter = 'package(cf-gears-account-management) & binary(=membership_reader_bench) & test(=a_small_run_measures_every_scenario_and_notices_a_wrong_answer)'
+threads-required = "num-test-threads"
+
 # Flaky-test quarantine: each entry below retries a known-flaky test twice. This
 # hides the flake, it does not fix it; remove the entry once the test is fixed.
 

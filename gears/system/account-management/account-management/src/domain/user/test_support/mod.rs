@@ -11,6 +11,7 @@
 
 pub mod idp;
 pub mod pending;
+pub mod steps;
 
 #[allow(
     unused_imports,
@@ -18,3 +19,4 @@ pub mod pending;
 )]
 pub use idp::{FakeIdpUserProvisioner, FakeUserOutcome};
 pub use pending::FakePendingDeprovisions;
+pub use steps::{Moment, Steps};

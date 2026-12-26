@@ -8,7 +8,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use sea_orm::{ColumnTrait, Condition, DbBackend, DbErr};
+use sea_orm::{ColumnTrait, Condition, DbBackend, DbErr, RuntimeErr, SqlxError};
 use toolkit_db::DbError;
 use toolkit_db::contention::is_retryable_contention;
 use toolkit_db::secure::{DbTx, ScopeError, TxConfig};
@@ -21,6 +21,7 @@ use crate::infra::canonical_mapping::classify_db_err_to_domain;
 use crate::infra::storage::entity::tenants;
 
 use super::AmDbProvider;
+use super::tenant_writers::{TenantWrite, write_in_turn};
 
 /// Infra-internal error type used inside transactional bodies.
 ///
@@ -116,6 +117,26 @@ pub fn map_scope_to_tx(err: ScopeError) -> TxError {
 /// to consult the raw `DbErr`.
 pub(super) fn map_scope_err(err: ScopeError) -> DomainError {
     map_scope_to_tx(err).into_domain()
+}
+
+/// Turn the error of a statement that the database did not carry out into the one
+/// of a lost connection, so that it is classified as an outage: a server that
+/// restarts and a `statement_timeout` end a statement, and a later one can
+/// succeed. The driver reports a value that cannot be decoded in the same way.
+/// That one stays as it is, because it is there again next time.
+///
+/// Only for a caller that has looked for contention and for violated
+/// constraints already, or that cannot cause them.
+pub(super) fn as_outage(err: DbErr) -> DbErr {
+    match err {
+        DbErr::Query(err) | DbErr::Exec(err) if !is_decoding(&err) => DbErr::Conn(err),
+        other => other,
+    }
+}
+
+fn is_decoding(err: &RuntimeErr) -> bool {
+    use SqlxError::{ColumnDecode, Decode};
+    matches!(err, RuntimeErr::SqlxError(err) if matches!(**err, Decode(_) | ColumnDecode { .. }))
 }
 
 pub(super) fn entity_to_model(row: tenants::Model) -> Result<TenantModel, DomainError> {
@@ -216,6 +237,24 @@ where
         )
         .await;
     map_retry_result(backend, result)
+}
+
+/// As [`with_serializable_retry`], for a change that calls
+/// [`super::user_group::lock_tenant_writes`]. It waits for its turn first, and
+/// `after_commit` is called after it, see [`super::tenant_writers`].
+pub(super) async fn with_serializable_retry_in_turn<F, T>(
+    db: &AmDbProvider,
+    tenant_id: Uuid,
+    op: F,
+    after_commit: impl FnOnce(&T) + Send + 'static,
+) -> Result<T, DomainError>
+where
+    F: Fn() -> TenantWrite<T> + Send + Sync + 'static,
+    T: Send + 'static,
+{
+    let config = TxConfig::serializable();
+    let result = write_in_turn(db, tenant_id, config, op, after_commit).await;
+    map_retry_result(db.db().backend(), result)
 }
 
 /// Turn the outcome of a retried transaction into the error domain code sees,

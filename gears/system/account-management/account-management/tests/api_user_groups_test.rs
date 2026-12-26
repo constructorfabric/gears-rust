@@ -11,8 +11,6 @@ mod common;
 use std::sync::Arc;
 
 use account_management::AccountManagementClientImpl;
-use account_management::domain::user_group::model::UserGroupState;
-use account_management::infra::storage::entity::user_groups;
 use account_management_sdk::{
     AccountManagementClient, CreateUserGroupRequest, UpdateUserGroupRequest, UserGroupWriteOptions,
 };
@@ -20,15 +18,13 @@ use authz_resolver_sdk::PolicyEnforcer;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderValue, Request, StatusCode, header};
-use sea_orm::sea_query::Expr;
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::{Value, json};
-use toolkit_db::secure::SecureUpdateExt;
 use toolkit_odata::ODataQuery;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use common::event_lines::{contains_all, event_lines};
+use common::group_deletion::begin_deletion;
 use common::groups::{Granted, one_group, whole_tenant};
 use common::rest::{Answer, REPLAYED, encoded, keyed, send};
 use common::*;
@@ -191,23 +187,12 @@ async fn a_group_can_be_created_read_renamed_and_listed() {
 async fn a_deleting_group_is_readable_and_refuses_a_rename() {
     let api = api().await;
     let created = api.create(api.root, "Leaving").await;
-    let conn = api.harness.provider.conn().expect("conn");
-    user_groups::Entity::update_many()
-        .col_expr(
-            user_groups::Column::State,
-            Expr::value(UserGroupState::Deleting.as_smallint()),
-        )
-        .filter(user_groups::Column::Id.eq(created.id()))
-        .secure()
-        .scope_with(&allow_all())
-        .exec(&conn)
-        .await
-        .expect("mark deleting");
+    begin_deletion(&api.harness, api.root, created.id(), 1).await;
     let uri = item(api.root, created.id());
 
     let read = api.get(&uri).await.expect(StatusCode::OK);
     let rename = api
-        .patch(&uri, &["\"1\""], json!({ "name": "Staying" }))
+        .patch(&uri, &["\"2\""], json!({ "name": "Staying" }))
         .await
         .expect(StatusCode::CONFLICT);
 
@@ -1100,6 +1085,7 @@ fn sdk_client(api: &Api) -> Arc<dyn AccountManagementClient> {
         services.user_service,
         services.service_account_service,
         services.user_group_service,
+        services.user_group_deletion_service,
         services.user_group_membership_service,
         services.metadata_service,
     ))

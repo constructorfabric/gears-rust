@@ -51,6 +51,27 @@ fn an_unknown_actor_type_stays_unknown() {
     assert_eq!(event.actor.expect("a caller").subject_type, None);
 }
 
+/// The request is over when the group goes, so nothing comes from the task that
+/// makes the event.
+#[tokio::test]
+async fn the_event_of_a_deleted_group_names_the_request_that_asked_for_it() {
+    let caller = AuditActor::from(&ctx(Some("user")));
+    let event = toolkit::api::with_request_id(Some("another".to_owned()), async {
+        let asked_in = Some("req-42".to_owned());
+        GroupAuditEvent::group_deleted(caller.clone(), TENANT, GROUP, asked_in)
+    })
+    .await;
+
+    assert_eq!(
+        (event.operation, event.outcome),
+        ("user_group_delete", "ok")
+    );
+    assert_eq!(event.actor, Some(caller));
+    assert_eq!(event.correlation_id.as_deref(), Some("req-42"));
+    assert_eq!((event.tenant_id, event.group_id), (TENANT, Some(GROUP)));
+    assert_eq!((event.user_id, event.reason), (None, None));
+}
+
 /// The format of the stored events. Two versions of AM can share the outbox,
 /// so it may only grow.
 #[test]
@@ -224,6 +245,14 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
             DomainError::UserGroupsDisabled,
             "denied",
             "USER_GROUPS_DISABLED",
+        ),
+        (
+            DomainError::UserGroupConflict {
+                reason: "USER_GROUP_HAS_ASSIGNMENTS",
+                detail: detail(),
+            },
+            "denied",
+            "USER_GROUP_HAS_ASSIGNMENTS",
         ),
         (
             DomainError::UserGroupConflict {

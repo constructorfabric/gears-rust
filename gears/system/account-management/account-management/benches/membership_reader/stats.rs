@@ -4,6 +4,10 @@ use serde::Serialize;
 
 /// The growth of the p95 that the requirement allows.
 pub const THRESHOLD: f64 = 0.10;
+/// How many times the pages of the baseline a read may need. The index has one
+/// level more for a much larger table, which is far below this. A read that has
+/// lost its index is far above it.
+pub const MOST_PAGES: f64 = 2.0;
 /// All values of five repetitions are on one side of the true median in one of 16
 /// cases, so fewer than six cannot reach a confidence of 95 %.
 const FEWEST_REPETITIONS: usize = 6;

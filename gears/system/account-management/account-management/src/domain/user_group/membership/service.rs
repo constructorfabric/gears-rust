@@ -42,7 +42,7 @@ use crate::domain::user_group::membership::repo::UserGroupMembershipRepo;
 use crate::domain::user_group::replay::{RequestIdentity, Written, member_path};
 use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
 use crate::domain::user_group::service::{
-    answer_while_disabled, find_group, require_active_tenant, tenant_scope,
+    answer_while_disabled, find_group, require_active_tenant, sweep, tenant_scope,
 };
 
 /// What the policy is asked.
@@ -204,9 +204,10 @@ impl UserGroupMembershipService {
             .await
     }
 
-    /// Make sure that the user is not a member of the group. An addition to the
-    /// group that is being checked at the moment ends with a conflict, so only a
-    /// new request can make the user a member again.
+    /// Make sure that the user is not a member of the group. An addition of this
+    /// user to the group that is being checked at the moment ends with a
+    /// conflict, so only a new request can make the user a member again.
+    /// Additions of other users go on.
     ///
     /// Neither the identity provider nor the grant authority is asked, so it
     /// works while they are down and for a user who does not exist any more. It
@@ -255,6 +256,16 @@ impl UserGroupMembershipService {
         self.memberships
             .remove(&scope, tenant_id, group_id, user_id, &record)
             .await
+    }
+
+    /// Forget the removals that no addition can have missed any more, for the
+    /// background task of the gear. Returns their number.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`UserGroupMembershipRepo::delete_old_removals`].
+    pub async fn delete_old_removals(&self) -> Result<u64, DomainError> {
+        sweep(|limit| self.memberships.delete_old_removals(limit)).await
     }
 
     /// Read one page of the members of a group in any state, ordered by user.
