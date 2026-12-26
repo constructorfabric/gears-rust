@@ -13,7 +13,7 @@ use credstore_sdk::CredStoreClientV1;
 use tenant_resolver_sdk::{TenantId, TenantResolverClient};
 use tokio_util::sync::CancellationToken;
 use toolkit_db::test_support::{QueryKind, QueryRecorder};
-use toolkit_db::{DBProvider, Db};
+use toolkit_db::{Db, legacy::DBProvider};
 use tracing_test::traced_test;
 use uuid::Uuid;
 

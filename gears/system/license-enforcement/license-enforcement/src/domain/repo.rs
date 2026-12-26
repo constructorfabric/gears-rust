@@ -9,7 +9,8 @@ use license_enforcement_sdk::{
     BindingFilter, DelegationId, EvidenceId, GrantId, Intake, MaterialWrite, PackId, StoredEvidence,
 };
 use time::OffsetDateTime;
-use toolkit_db::secure::{DBRunner, TxConfig};
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::DBRunner;
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::AccessScope;
@@ -53,7 +54,7 @@ pub struct Caller {
 pub trait GrantRepo: Send + Sync + Copy + 'static {
     /// A read-only transaction that reads one state of the store, in the
     /// isolation that the engine of `db` needs for it.
-    fn snapshot_read(&self, db: &toolkit_db::DBProvider<DomainError>) -> TxConfig;
+    fn snapshot_read(&self, db: &toolkit_db::legacy::DBProvider<DomainError>) -> TxConfig;
 
     /// Live candidates on the resource that match a filter: first the active
     /// grants whose window has started, then the rest; in each part by the first

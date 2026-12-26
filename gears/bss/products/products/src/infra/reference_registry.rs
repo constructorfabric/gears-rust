@@ -15,6 +15,7 @@ use bss_products_sdk::{
 };
 use std::sync::Arc;
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::AccessScope;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;

@@ -2001,7 +2001,7 @@ async fn a_secret_write_with_a_stale_or_missing_tag_never_reaches_the_store() {
 /// the race against a secret write in flight.
 struct PurgesWhileStoring {
     inner: Arc<RecordingSecrets>,
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     declaration: Arc<std::sync::OnceLock<Uuid>>,
 }
 

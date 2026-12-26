@@ -17,7 +17,7 @@ use license_enforcement_sdk::{
 };
 use license_resolver_sdk::{LicenseCheckRequest, LicenseDecision};
 use time::OffsetDateTime;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::secure::DBRunner;
 use toolkit_macros::domain_model;
 

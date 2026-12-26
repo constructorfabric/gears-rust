@@ -4,6 +4,7 @@ use crate::infra::posting::retry::{AttemptError, retry_transaction};
 use crate::infra::storage::repo::PaymentRepo;
 use bss_ledger_sdk::{CurrencySpec, parse_decimal};
 use sea_orm_migration::MigratorTrait;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::Db;
 use toolkit_db::{ConnectOpts, connect_db};
 
@@ -651,7 +652,7 @@ async fn corrupted_storage_list_projection_and_version_exhaustion_fail_closed() 
 
 #[tokio::test]
 async fn actual_driver_contention_is_conflict_and_committed_winner_survives() {
-    use toolkit_db::secure::TxConfig;
+    use toolkit_db::legacy::TxConfig;
     let path = std::env::temp_dir().join(format!("ledger-dispute-{}.sqlite", Uuid::new_v4()));
     let dsn = format!("sqlite://{}?mode=rwc&busy_timeout=1", path.display());
     let db = connect_db(&dsn, ConnectOpts::default()).await.unwrap();

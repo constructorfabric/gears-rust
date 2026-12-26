@@ -17,8 +17,10 @@ use bss_pricing::{
     },
 };
 use std::{future::Future, pin::Pin, sync::Arc};
-use toolkit_db::secure::{AccessScope, TxConfig};
-use toolkit_db::{ConnectOpts, DBProvider, Db, DbError, DbTx};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::AccessScope;
+use toolkit_db::{ConnectOpts, Db, DbError, DbTx, legacy::DBProvider};
 use uuid::Uuid;
 mod storage_support;
 use storage_support::{at, test_db};

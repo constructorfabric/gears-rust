@@ -13,7 +13,8 @@ use resource_group_sdk::{
     GROUP_MEMBERSHIP_TYPE_ID, MAX_MEMBERSHIP_RESOURCE_ID_BYTES, MembershipChange,
     models::ResourceGroupMembership,
 };
-use toolkit_db::secure::TxConfig;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
 use uuid::Uuid;

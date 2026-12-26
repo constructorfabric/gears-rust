@@ -14,7 +14,7 @@ use github_mirror::infra::storage::sea_orm_repo::{
     SeaOrmCommentRepository, SeaOrmConversationRepository, SeaOrmReviewCommentRepository,
     SeaOrmReviewThreadRepository,
 };
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 

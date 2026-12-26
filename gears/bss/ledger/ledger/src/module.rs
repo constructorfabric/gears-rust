@@ -23,7 +23,7 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::config::ConfigError;
 use toolkit::contracts::{DatabaseCapability, RestApiCapability};
 use toolkit::{Gear, GearCtx};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use tracing::{info, warn};
 
 use crate::api::local_client::LedgerLocalClient;

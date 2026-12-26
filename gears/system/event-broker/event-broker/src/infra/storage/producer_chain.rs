@@ -64,9 +64,11 @@ use std::time::Duration;
 use chrono::Utc;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, DbBackend, DbErr, EntityTrait, QueryFilter, Set, SqlErr};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::outbox::{Outbox, OutboxError, Records, RecordsBuilder, Wake};
 use toolkit_db::secure::{
-    ScopeError, SecureEntityExt, SecureUpdateExt, TxConfig, TxIsolationLevel, secure_insert,
+    ScopeError, SecureEntityExt, SecureUpdateExt, TxIsolationLevel, secure_insert,
 };
 use toolkit_db::{Db, DbError, DbTx};
 use toolkit_gts::GtsInstanceId;

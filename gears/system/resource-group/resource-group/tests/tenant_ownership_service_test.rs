@@ -53,7 +53,7 @@ fn exempt_type(suffix: &str) -> ResourceGroupType {
 /// Ownership service over the shared registry, whose `GroupService` denies
 /// every scoped call.
 fn ownership_service(
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
 ) -> RgTenantOwnershipService<GroupRepository> {
     RgTenantOwnershipService::new(
         Arc::new(common::make_group_service_deny(db)),

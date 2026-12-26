@@ -8,6 +8,7 @@ use crate::error::domain::DomainError;
 use crate::registration::{RegistrationState, UnregisterOptions};
 use crate::state::journal::Journal;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait, sea_query::Expr};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_security::AccessScope;
 use uuid::Uuid;

@@ -41,7 +41,7 @@ use bss_ledger_sdk::{CurrencySpec, PostedMoney, SourceDocType};
 use crate::infra::posting::error_transport::scale_error_to_domain;
 use crate::infra::posting::retry::{AttemptError, RetryOp, retry_transaction_for};
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

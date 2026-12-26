@@ -11,7 +11,7 @@ use toolkit::config::ConfigProvider;
 use toolkit::gts::PluginV1;
 use toolkit::gts_publication::GtsPublicationCapability as _;
 use toolkit::{ClientHub, Gear, GearCtx};
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 use super::{INSTANCE_SUFFIX, LicenseEnforcement};

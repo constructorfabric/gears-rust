@@ -65,7 +65,7 @@ use crate::domain::repos::{AddressesRepository, CitiesRepository, UsersRepositor
 use authz_resolver_sdk::AuthZResolverApi;
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::ResourceType;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::odata::LimitCfg;
 
 mod addresses;

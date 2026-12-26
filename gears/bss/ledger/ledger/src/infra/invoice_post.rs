@@ -25,7 +25,7 @@ use std::time::Instant;
 
 use bss_ledger_sdk::{MappingStatus, PostEntry, PostLine, PostedMoney, PostingRef, SourceDocType};
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

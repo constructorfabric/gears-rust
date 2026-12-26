@@ -37,7 +37,7 @@ use coord::{CoordError, LeaseGuard, LeaseManager};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait};
 use toolkit_db::secure::{AccessScope, DbTx, ScopeError, SecureEntityExt, SecureUpdateExt};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

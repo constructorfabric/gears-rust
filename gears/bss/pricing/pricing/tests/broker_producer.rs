@@ -26,6 +26,7 @@ use event_broker_sdk::backend::{Partition, TopicPartition, Wait};
 use event_broker_sdk::{GtsInstanceId, Sequence, api::EventBrokerApi};
 use serde_json::json;
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use toolkit_db::legacy::DbExt;
 use toolkit_gts::GtsSchema;
 use uuid::Uuid;
 
@@ -108,7 +109,7 @@ async fn enqueue(
     let result = events::transaction(
         &state.db.db(),
         &state.outbox,
-        toolkit_db::secure::TxConfig::default(),
+        toolkit_db::legacy::TxConfig::default(),
         |_: &anyhow::Error| None,
         move |tx, outbox| {
             let event = event.clone();
@@ -339,7 +340,7 @@ async fn pooled_state() -> (
     hub.register::<dyn EventBrokerApi>(broker.broker());
     bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     let state = Arc::new(
-        AuthoringState::new(toolkit_db::DBProvider::new(db), hub)
+        AuthoringState::new(toolkit_db::legacy::DBProvider::new(db), hub)
             .await
             .unwrap(),
     );
@@ -360,7 +361,7 @@ async fn commit_unwoken(state: &AuthoringState, event: PriceBookEntryReferenceLo
         .db
         .db()
         .transaction_with_retry(
-            toolkit_db::secure::TxConfig::default(),
+            toolkit_db::legacy::TxConfig::default(),
             |_: &anyhow::Error| None,
             move |tx| {
                 let (producer, event) = (producer.clone(), event.clone());
@@ -468,7 +469,7 @@ async fn a_retried_attempt_drops_the_wakes_of_the_attempt_before() {
     events::transaction(
         &state.db.db(),
         &state.outbox,
-        toolkit_db::secure::TxConfig::default(),
+        toolkit_db::legacy::TxConfig::default(),
         |e: &anyhow::Error| e.downcast_ref::<sea_orm::DbErr>(),
         move |tx, outbox| {
             let (seen, contended) = (seen.clone(), contended.clone());

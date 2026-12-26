@@ -21,6 +21,7 @@ use sea_orm::{
     QuerySelect,
 };
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{
     DBRunner, SecureEntityExt, SecureInsertExt, SecureInsertManyExt, SecureUpdateExt,
 };

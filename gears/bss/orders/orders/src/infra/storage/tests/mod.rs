@@ -8,6 +8,7 @@
 use super::{entity, migrations, repo};
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
 use testcontainers_modules::{postgres::Postgres, testcontainers::ContainerAsync};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::{ConnectOpts, Db, connect_db};
 use uuid::Uuid;
 

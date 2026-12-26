@@ -58,7 +58,9 @@ fn publish_family() -> (String, String, String) {
 }
 
 /// Rows in RG's GTS type identity dictionary.
-async fn dictionary_rows(db: &toolkit_db::DBProvider<toolkit_db::DbError>) -> Vec<(i16, String)> {
+async fn dictionary_rows(
+    db: &toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
+) -> Vec<(i16, String)> {
     use resource_group::infra::storage::entity::gts_type::Entity;
     use sea_orm::EntityTrait;
     use toolkit_db::secure::SecureEntityExt;
@@ -675,7 +677,7 @@ impl Drop for TempDir {
 
 /// A file database, so a second connection sees the services' rows.
 async fn file_db() -> (
-    Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     sea_orm::DatabaseConnection,
     TempDir,
 ) {
@@ -702,7 +704,7 @@ async fn file_db() -> (
         .await
         .unwrap();
     let raw = sea_orm::Database::connect(&dsn).await.unwrap();
-    (Arc::new(toolkit_db::DBProvider::new(db)), raw, dir)
+    (Arc::new(toolkit_db::legacy::DBProvider::new(db)), raw, dir)
 }
 
 /// A membership is checked against the group row it read before the

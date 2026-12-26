@@ -6,7 +6,7 @@ use axum::Router;
 use toolkit::api::canonical_prelude::*;
 use toolkit::api::operation_builder::{ParamSpec, ResponseHeaderSpec, ResponseHeaderType};
 use toolkit::api::{OpenApiRegistry, OperationBuilder};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 
 use crate::api::rest::access_dto::{AccessReadDto, RestrictionDto, SetRestrictionRequest};
 use crate::api::rest::access_handlers::{self as handlers, ConcreteAccessService};

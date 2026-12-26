@@ -26,6 +26,7 @@ use time::OffsetDateTime;
 use toolkit::api::canonical_prelude::CanonicalError;
 use toolkit::client_hub::ClientScope;
 use toolkit::{Gear, GearCtx, RestApiCapability};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::AccessScope;
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use uuid::Uuid;
@@ -115,7 +116,7 @@ async fn inbox() -> Inbox {
 }
 
 /// A fresh file database carrying pricing's whole chain, and the DSN that holds its directory.
-async fn fresh_pricing_db() -> (toolkit_db::DBProvider<toolkit_db::DbError>, TestDsn) {
+async fn fresh_pricing_db() -> (toolkit_db::legacy::DBProvider<toolkit_db::DbError>, TestDsn) {
     use toolkit::contracts::DatabaseCapability;
     let dsn = TestDsn::new("pricing-inbox-");
     let db = toolkit_db::connect_db(
@@ -133,7 +134,7 @@ async fn fresh_pricing_db() -> (toolkit_db::DBProvider<toolkit_db::DbError>, Tes
     )
     .await
     .unwrap();
-    (toolkit_db::DBProvider::new(db), dsn)
+    (toolkit_db::legacy::DBProvider::new(db), dsn)
 }
 
 /// A legacy raw usage SKU, published through the repository: the doors no longer accept a raw ref,
@@ -304,9 +305,9 @@ async fn facade_in(
 /// Pricing on its own database (`pricing_db`, or a fresh file), products on `db`, both under
 /// one PDP, and the facade over the two.
 async fn inbox_on(
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     dsn: TestDsn,
-    pricing_db: Option<(toolkit_db::DBProvider<toolkit_db::DbError>, TestDsn)>,
+    pricing_db: Option<(toolkit_db::legacy::DBProvider<toolkit_db::DbError>, TestDsn)>,
 ) -> Inbox {
     let products = census_on(0, db, dsn).await;
     let grants = Arc::new(Grants::default());
@@ -907,7 +908,7 @@ async fn the_facade_adds_no_statement_beyond_its_sources() {
     let i = inbox_on(
         db,
         dsn,
-        Some((toolkit_db::DBProvider::new(pricing_db), pricing_dsn)),
+        Some((toolkit_db::legacy::DBProvider::new(pricing_db), pricing_dsn)),
     )
     .await;
     let pricing_ids = i

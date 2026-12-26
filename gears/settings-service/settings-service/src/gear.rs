@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use tracing::{error, info, warn};
 use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryClient};
 

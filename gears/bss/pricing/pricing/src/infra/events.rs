@@ -23,11 +23,9 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
 };
-use toolkit_db::{
-    Db, DbError, DbTx,
-    outbox::Wake,
-    secure::{DBRunner, TxConfig},
-};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::{Db, DbError, DbTx, outbox::Wake, secure::DBRunner};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 

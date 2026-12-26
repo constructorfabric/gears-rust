@@ -41,7 +41,7 @@ use model_registry_sdk::{
     ModelEntryV1, ModelV1, SharingMode, field,
 };
 use tenant_resolver_sdk::BarrierMode;
-use toolkit_db::{DBProvider, Db};
+use toolkit_db::{Db, legacy::DBProvider};
 use toolkit_gts::gts_id;
 use toolkit_odata::ODataQuery;
 use toolkit_security::SecurityContext;

@@ -20,6 +20,7 @@ use bss_ledger_sdk::{CurrencyPair, UnconfiguredRateProviderV1};
 use sea_orm::{ConnectionTrait, Database, Statement};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::{ConnectOpts, connect_db};
 
 use super::*;
@@ -263,7 +264,7 @@ async fn sqlite_fanout_keeps_digits_and_drops_invalid_producer_quotes() {
     let dbp = DBProvider::new(db.clone());
     let reference = ReferenceRepo::new(dbp.clone());
     let tenants = [Uuid::now_v7(), Uuid::now_v7()];
-    db.transaction_ref_mapped_with_config(toolkit_db::secure::TxConfig::serializable(), |tx| {
+    db.transaction_ref_mapped_with_config(toolkit_db::legacy::TxConfig::serializable(), |tx| {
         let reference = reference.clone();
         Box::pin(async move {
             for tenant in tenants {

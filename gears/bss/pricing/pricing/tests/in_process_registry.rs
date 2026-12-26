@@ -23,7 +23,7 @@ use uuid::Uuid;
 /// inside the caller's transaction as `LocalReferenceRegistry` is.
 struct InProcess {
     catalog: Arc<Catalog>,
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     /// Holds `db`'s temporary directory for the registry's life.
     _dsn: plan_support::entry_support::TestDsn,
 }
@@ -332,7 +332,7 @@ async fn a_revision_resolves_through_an_in_process_registry() {
 /// registry.
 struct SharedPool {
     catalog: Arc<Catalog>,
-    db: std::sync::OnceLock<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: std::sync::OnceLock<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
 }
 impl SharedPool {
     async fn wait_for_the_connection(&self, tenant: Uuid) -> Result<(), CanonicalError> {

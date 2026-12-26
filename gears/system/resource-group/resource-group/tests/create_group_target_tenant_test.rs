@@ -63,7 +63,7 @@ use resource_group_sdk::{CreateGroupRequest, TENANT_GROUP_TYPE_ID};
 /// Build a `GroupService` wired with a caller-supplied enforcer, otherwise
 /// identical to `common::make_group_service`.
 fn make_group_service_with_enforcer(
-    db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     enforcer: PolicyEnforcer,
 ) -> GroupService<GroupRepository> {
     GroupService::new(

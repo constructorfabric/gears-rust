@@ -9,8 +9,8 @@ use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::RunnableCapability;
 use toolkit::{Gear, GearCtx};
-use toolkit_db::DBProvider;
 use toolkit_db::DbError;
+use toolkit_db::legacy::DBProvider;
 use tracing::{info, warn};
 
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};

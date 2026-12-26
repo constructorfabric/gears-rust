@@ -18,7 +18,7 @@ use github_mirror::infra::storage::sea_orm_repo::{
     SeaOrmActiveSyncRepository, SeaOrmRepoSyncStatusRepository, SeaOrmSyncSessionRepository,
 };
 use toolkit::api::OpenApiRegistryImpl;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::AccessScope;
 use toolkit_security::SecurityContext;
 use tower::ServiceExt;

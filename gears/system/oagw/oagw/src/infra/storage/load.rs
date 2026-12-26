@@ -10,9 +10,10 @@
 use std::collections::{BTreeSet, HashMap};
 
 use sea_orm::{ColumnTrait, DbBackend, EntityTrait, QueryFilter};
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{
     AccessScope, DBRunner, ScopableEntity, ScopeError, Scoped, SecureEntityExt, SecureUpdateMany,
-    TxAccessMode, TxConfig, TxIsolationLevel, max_bind_params_for,
+    TxAccessMode, TxIsolationLevel, max_bind_params_for,
 };
 use uuid::Uuid;
 

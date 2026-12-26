@@ -20,8 +20,10 @@
 
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait};
-use toolkit_db::secure::{AccessScope, DbConn, DbTx, SecureEntityExt, SecureInsertExt, TxConfig};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{AccessScope, DbConn, DbTx, SecureEntityExt, SecureInsertExt};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::infra::storage::interval::CalendarInterval;
+use toolkit_db::legacy::DbExt;
 use toolkit_security::{
     AccessScope,
     access_scope::{ScopeConstraint, ScopeFilter},
@@ -301,7 +302,7 @@ async fn scoped_reads_work_in_read_only_transactions_and_stale_parent_is_rejecte
     let (db, _) = pg.role("runtime").await?;
     create(&db, 1).await?;
     let observed = db
-        .transaction_ref_mapped_with_config(toolkit_db::secure::TxConfig::read_only(), |tx| {
+        .transaction_ref_mapped_with_config(toolkit_db::legacy::TxConfig::read_only(), |tx| {
             Box::pin(async move {
                 let row = repo::find_order(tx, &payer(30), u(1)).await?.unwrap();
                 assert_eq!(

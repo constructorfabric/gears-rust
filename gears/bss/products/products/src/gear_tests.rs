@@ -268,7 +268,7 @@ async fn served_query_parameters_are_typed_and_the_list_publishes_its_odata_voca
 async fn skeleton_harness() -> anyhow::Result<(BssProductsGear, GearCtx)> {
     use crate::infra::events::{PARTITIONS, PendingBrokerProducer, QUEUE_NAME};
     use toolkit::contracts::DatabaseCapability;
-    use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+    use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 
     struct NoConfig;
     impl toolkit::config::ConfigProvider for NoConfig {

@@ -799,7 +799,7 @@ async fn recorded_door(n: usize) -> (Door, toolkit_db::test_support::QueryRecord
         doors,
         resolved_usage_types(),
         "test",
-        toolkit_db::DBProvider::new(db),
+        toolkit_db::legacy::DBProvider::new(db),
     )
     .await;
     let d = Door {

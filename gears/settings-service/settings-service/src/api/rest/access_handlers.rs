@@ -1,6 +1,7 @@
 //! Handlers of the tenant access restriction surface.
 
 use std::sync::Arc;
+use toolkit_db::legacy::DbExt;
 
 use axum::extract::{Path, Query};
 use axum::http::{HeaderMap, header};
@@ -100,7 +101,7 @@ fn with_etag(
 pub async fn read_access(
     Extension(ctx): Extension<SecurityContext>,
     Extension(service): Extension<Arc<ConcreteAccessService>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
@@ -139,7 +140,7 @@ pub async fn read_access(
 pub async fn set_access(
     Extension(ctx): Extension<SecurityContext>,
     Extension(service): Extension<Arc<ConcreteAccessService>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
@@ -227,7 +228,7 @@ pub async fn set_access(
 pub async fn clear_access(
     Extension(ctx): Extension<SecurityContext>,
     Extension(service): Extension<Arc<ConcreteAccessService>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,
@@ -289,7 +290,7 @@ pub async fn clear_access(
 pub async fn list_access(
     Extension(ctx): Extension<SecurityContext>,
     Extension(service): Extension<Arc<ConcreteAccessService>>,
-    Extension(db): Extension<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>,
+    Extension(db): Extension<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>,
     Extension(enforcer): Extension<Arc<PermissionEnforcer>>,
     Extension(security): Extension<Arc<dyn SecurityMetrics>>,
     Path(key): Path<String>,

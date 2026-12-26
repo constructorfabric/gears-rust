@@ -58,7 +58,7 @@ async fn service() -> Arc<Service> {
     let raw = toolkit_db::connect_db("sqlite::memory:", toolkit_db::ConnectOpts::default())
         .await
         .expect("in-memory SQLite");
-    let db = Arc::new(toolkit_db::DBProvider::<DomainError>::new(raw));
+    let db = Arc::new(toolkit_db::legacy::DBProvider::<DomainError>::new(raw));
     let cfg = ModelRegistryConfig::default();
     let clock = Arc::new(ManualClock::fixed());
     let chain_cache = Arc::new(ChainCache::new(

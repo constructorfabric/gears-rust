@@ -36,10 +36,10 @@
 
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait};
-use toolkit_db::secure::{
-    AccessScope, DbTx, SecureEntityExt, SecureInsertExt, SecureUpdateExt, TxConfig,
-};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{AccessScope, DbTx, SecureEntityExt, SecureInsertExt, SecureUpdateExt};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

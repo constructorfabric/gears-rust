@@ -4,6 +4,7 @@
 //! the route builder that sets the type and the policy.
 
 use std::sync::{Arc, Mutex};
+use toolkit_db::legacy::DbExt;
 
 use gts::{GtsInstanceId, GtsTypeId};
 use uuid::Uuid;

@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::{ConnectOpts, Db};
 
 use crate::infra::engine::errors::is_insufficient_privilege;

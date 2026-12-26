@@ -11,6 +11,7 @@ use bss_ledger_sdk::{
 use sea_orm::EntityTrait;
 use sea_orm_migration::MigratorTrait;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{Db, SecureEntityExt};
 use toolkit_db::{ConnectOpts, connect_db};
 
@@ -402,7 +403,7 @@ async fn queued_apply_and_request_hash_replay_keep_claim_semantics() {
     let flow = entry.source_doc_type.as_str().to_owned();
     let business_id = entry.source_business_id.clone();
     db.transaction_ref_mapped_with_config(
-        toolkit_db::secure::TxConfig::serializable(),
+        toolkit_db::legacy::TxConfig::serializable(),
         move |txn| {
             Box::pin(async move {
                 IdempotencyGate::new()

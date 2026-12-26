@@ -8,7 +8,8 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use toolkit_db::secure::TxConfig;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::{Db, DbError};
 
 #[derive(Debug, thiserror::Error)]

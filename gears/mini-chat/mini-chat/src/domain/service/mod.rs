@@ -7,7 +7,7 @@ use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use authz_resolver_sdk::pep::ResourceType;
 use authz_resolver_sdk::{AuthZResolverApi, PolicyEnforcer};
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_macros::domain_model;
 
 use crate::config::{

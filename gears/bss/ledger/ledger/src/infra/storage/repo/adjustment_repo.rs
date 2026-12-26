@@ -13,7 +13,7 @@ use toolkit_db::secure::{
     AccessScope, DBRunner, DbTx, SecureEntityExt, SecureInsertExt, SecureOnConflict,
     SecureUpdateExt,
 };
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use toolkit_db::odata::sea_orm_filter::{LimitCfg, paginate_odata};

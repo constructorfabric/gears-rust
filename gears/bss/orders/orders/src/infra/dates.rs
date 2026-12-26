@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use time::{Date, OffsetDateTime};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::ScopeError;
 use toolkit_db::{Db, DbError};
 use toolkit_security::access_scope::{AccessScope, ScopeConstraint, ScopeFilter};

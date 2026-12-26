@@ -14,6 +14,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use toolkit_db::legacy::DbExt;
 use toolkit_gts::GtsSchema;
 use toolkit_gts::gts_id;
 use toolkit_security::SecurityContext;
@@ -172,7 +173,7 @@ impl Fixture {
     }
     async fn on(
         quorum: u32,
-        db: toolkit_db::DBProvider<toolkit_db::DbError>,
+        db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
         dsn: TestDsn,
     ) -> Self {
         let tenant = Uuid::new_v4();
@@ -3051,7 +3052,7 @@ async fn real_pricing_entry_blocks_retirement_until_delete_and_ticker_pass() {
     bss_pricing::infra::tenant_settings::doubles::FakeSettingsReader::new().install(&hub);
     let state = Arc::new(
         bss_pricing::api::rest::authoring::AuthoringState::new(
-            toolkit_db::DBProvider::new(db),
+            toolkit_db::legacy::DBProvider::new(db),
             hub,
         )
         .await
@@ -3593,7 +3594,7 @@ async fn stored_unit_of(
         .db
         .db()
         .transaction_with_retry(
-            toolkit_db::secure::TxConfig::default(),
+            toolkit_db::legacy::TxConfig::default(),
             crate::api::rest::contention_db_err,
             move |tx| {
                 let kind = kind.clone();

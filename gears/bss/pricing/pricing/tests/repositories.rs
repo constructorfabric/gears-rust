@@ -13,7 +13,9 @@ use bss_pricing::{
 };
 use std::sync::Arc;
 use time::OffsetDateTime;
-use toolkit_db::secure::{AccessScope, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::AccessScope;
 use toolkit_db::{ConnectOpts, Db, DbError};
 use uuid::Uuid;
 mod storage_support;

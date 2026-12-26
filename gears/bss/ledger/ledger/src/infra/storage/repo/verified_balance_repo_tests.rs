@@ -3,7 +3,9 @@ use super::*;
 use crate::infra::posting::retry::AttemptError;
 use bss_ledger_sdk::{CurrencySpec, parse_decimal};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::secure::{Db, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::Db;
 use toolkit_db::{ConnectOpts, connect_db};
 
 async fn setup() -> (VerifiedBalanceRepo, Db, Uuid) {

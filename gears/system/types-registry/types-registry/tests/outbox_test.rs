@@ -6,8 +6,9 @@ use types_registry::domain::selection::FieldSelection;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::macros::datetime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::outbox::{MessageResult, OutboxHandle, OutboxMessage};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_gts::gts_id;
 use uuid::Uuid;
 

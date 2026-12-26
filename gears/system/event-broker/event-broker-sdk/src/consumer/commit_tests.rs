@@ -1,6 +1,7 @@
 #[cfg(feature = "db")]
 mod tx {
     use std::sync::{Arc, Mutex};
+    use toolkit_db::legacy::DbExt;
 
     use async_trait::async_trait;
     use gts::GtsInstanceId;

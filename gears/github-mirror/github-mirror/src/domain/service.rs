@@ -286,7 +286,7 @@ async fn release_sync_lock(lock: toolkit_db::DbLockGuard, owner: &str, name: &st
 }
 
 /// Database provider handle the service uses for transactions and queries.
-pub(crate) type DbProvider = toolkit_db::DBProvider<toolkit_db::DbError>;
+pub(crate) type DbProvider = toolkit_db::legacy::DBProvider<toolkit_db::DbError>;
 
 /// Authorization resource type `github_mirror.repo` (the mirrored repo).
 pub(crate) const REPO_RESOURCE: ResourceType = ResourceType::from_static(

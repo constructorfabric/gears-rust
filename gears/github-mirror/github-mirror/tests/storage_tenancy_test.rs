@@ -13,7 +13,7 @@ use github_mirror::domain::service::SyncProgress;
 use github_mirror::infra::storage::sea_orm_repo::{
     SeaOrmEntityFingerprintRepository, SeaOrmSyncWatermarkRepository,
 };
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_odata::ODataQuery;
 use toolkit_security::AccessScope;
 use uuid::Uuid;

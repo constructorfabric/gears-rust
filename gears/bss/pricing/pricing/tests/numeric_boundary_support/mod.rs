@@ -18,7 +18,7 @@ use sea_orm::{ConnectionTrait, Database, Statement};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 /// The largest rate: 28 digits, 12 of them fractional.

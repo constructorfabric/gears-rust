@@ -27,6 +27,7 @@ use quota_enforcement_sdk::{
 };
 use serde_json::json;
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
 use toolkit_security::AccessScope;
 use uuid::Uuid;

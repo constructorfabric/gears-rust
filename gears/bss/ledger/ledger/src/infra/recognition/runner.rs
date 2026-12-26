@@ -38,7 +38,7 @@ use chrono::NaiveDate;
 use std::sync::Arc;
 use time::OffsetDateTime;
 use toolkit_db::secure::{AccessScope, DbTx};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 const ORIGIN_SYSTEM: &str = "SYSTEM";

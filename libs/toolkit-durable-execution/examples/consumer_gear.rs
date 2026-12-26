@@ -229,7 +229,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::new(toolkit::ClientHub::new()),
         CancellationToken::new(),
     )
-    .with_db(toolkit_db::DBProvider::new(db));
+    .with_db(toolkit_db::legacy::DBProvider::new(db));
     gear.init(&ctx).await?;
     let readiness = gear
         .readiness

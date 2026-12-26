@@ -19,7 +19,8 @@ use crate::infra::storage::sql;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{ColumnTrait, DbErr, JoinType, QueryFilter, RelationTrait};
 use std::collections::BTreeSet;
-use toolkit_db::secure::{TxAccessMode, TxConfig, TxIsolationLevel};
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{TxAccessMode, TxIsolationLevel};
 use uuid::Uuid;
 
 /// Transition transactions run at READ COMMITTED (DESIGN §3.7): under snapshot isolation a

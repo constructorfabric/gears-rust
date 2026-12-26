@@ -13,6 +13,7 @@ use quota_enforcement_sdk::{
 use sea_orm::Set;
 use std::sync::Arc;
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, ScopeError};
 use toolkit_db::{Db, DbError};
 

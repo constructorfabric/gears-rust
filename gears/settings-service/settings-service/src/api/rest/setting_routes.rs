@@ -9,7 +9,7 @@ use toolkit::api::operation_builder::{
     OperationBuilderODataExt, ResponseHeaderSpec, ResponseHeaderType,
 };
 use toolkit::api::{OpenApiRegistry, OperationBuilder};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 
 use crate::api::rest::setting_dto::{
     AuditRecordDto, EffectiveValueDto, ReviewItemDto, SettingItemDto,

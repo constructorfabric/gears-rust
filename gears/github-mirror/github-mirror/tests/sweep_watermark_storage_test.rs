@@ -10,7 +10,7 @@ use github_mirror::domain::sync::SweepWatermark;
 use github_mirror::domain::sync::mirror_worker::SweptEnd;
 use github_mirror::domain::sync::task::Family;
 use github_mirror::infra::storage::sea_orm_repo::SeaOrmSyncWatermarkRepository;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 

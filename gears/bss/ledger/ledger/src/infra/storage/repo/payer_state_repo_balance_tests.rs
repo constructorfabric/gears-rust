@@ -5,7 +5,7 @@
 use sea_orm::{EntityTrait, IntoActiveModel};
 use sea_orm_migration::MigratorTrait;
 use toolkit_db::secure::{AccessScope, SecureInsertExt};
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 use super::PayerStateRepo;

@@ -569,7 +569,7 @@ async fn opened(
     .unwrap();
     let state = Arc::new(
         bss_pricing::api::rest::authoring::AuthoringState::new(
-            toolkit_db::DBProvider::new(db),
+            toolkit_db::legacy::DBProvider::new(db),
             f.state.hub.clone(),
         )
         .await

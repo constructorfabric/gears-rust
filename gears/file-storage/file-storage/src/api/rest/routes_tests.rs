@@ -10,7 +10,7 @@ use tokio::sync::OnceCell;
 use toolkit::api::openapi_registry::OpenApiRegistryImpl;
 use toolkit::api::operation_builder::{OperationSpec, ParamLocation};
 use toolkit_db::migration_runner::run_migrations_for_testing;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 
 use super::{handlers, register_routes};
 use crate::domain::authz::{Authorizer, TenantOnlyAuthorizer};

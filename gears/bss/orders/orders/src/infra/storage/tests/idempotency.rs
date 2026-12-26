@@ -19,6 +19,7 @@ use bss_orders_sdk::catalog::{Reason, Trigger};
 use bss_orders_sdk::models::IdempotencyKey;
 use sea_orm::EntityTrait;
 use serde_json::{Value, json};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::SecureEntityExt;
 use toolkit_security::{
     AccessScope, SecurityContext,

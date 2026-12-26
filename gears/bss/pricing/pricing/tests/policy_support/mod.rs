@@ -24,7 +24,7 @@ pub fn storage_input() -> serde_json::Value {
 #[derive(Default)]
 pub struct MeterProvider {
     pub failure: std::sync::atomic::AtomicU8,
-    pub probe_db: Option<toolkit_db::DBProvider<toolkit_db::DbError>>,
+    pub probe_db: Option<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
     pub calls: std::sync::atomic::AtomicUsize,
     pub callers: std::sync::Mutex<Vec<uuid::Uuid>>,
 }

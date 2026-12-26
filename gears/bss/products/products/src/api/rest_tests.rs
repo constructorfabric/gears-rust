@@ -5,6 +5,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering},
 };
+use toolkit_db::legacy::DbExt;
 
 fn reason(error: &CanonicalError) -> Option<String> {
     match error {
@@ -30,7 +31,7 @@ async fn contention_that_outlasts_the_retries_is_409_not_500() {
     let seen = attempts.clone();
     let error = db
         .transaction_with_retry(
-            toolkit_db::secure::TxConfig::default(),
+            toolkit_db::legacy::TxConfig::default(),
             contention_db_err,
             move |_| {
                 seen.fetch_add(1, Ordering::SeqCst);

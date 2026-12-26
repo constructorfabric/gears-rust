@@ -1,7 +1,8 @@
 //! Custom-metadata queries and the atomic patch operation.
 
 use time::OffsetDateTime;
-use toolkit_db::secure::TxConfig;
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 

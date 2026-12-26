@@ -23,6 +23,7 @@ use quota_enforcement_sdk::{
     Quota, QuotaDraft, QuotaFilter, QuotaId, QuotaPatch, QuotaType, TenantId, TransitionOutcome,
 };
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, ScopeError, validate_tenant_in_scope};
 use toolkit_db::{Db, DbError};
 use toolkit_security::AccessScope;

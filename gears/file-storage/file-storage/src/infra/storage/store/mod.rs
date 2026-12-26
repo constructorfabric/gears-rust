@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use time::OffsetDateTime;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use crate::infra::content::hash;

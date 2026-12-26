@@ -26,8 +26,8 @@
 //! database failure is an infrastructure fault ([`DomainError::Internal`]).
 
 use bss_ledger_sdk::{AccountInfo, ProvisionOutcome, ProvisionRequest};
-use toolkit_db::secure::TxConfig;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;

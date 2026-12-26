@@ -91,7 +91,7 @@ impl Products {
             hub.clone(),
             tokio_util::sync::CancellationToken::new(),
         )
-        .with_db(toolkit_db::DBProvider::new(db))
+        .with_db(toolkit_db::legacy::DBProvider::new(db))
         .with_gts_publication_manifest_for_test(Arc::new(
             toolkit::gts_publication::GtsPublicationCapability::descriptor(&gear)
                 .build_gts_manifest(&NoConfig)

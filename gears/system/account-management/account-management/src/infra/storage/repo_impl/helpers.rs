@@ -11,7 +11,9 @@ use std::time::Duration;
 use sea_orm::{ColumnTrait, Condition, DbErr};
 use toolkit_db::DbError;
 use toolkit_db::contention::is_retryable_contention;
-use toolkit_db::secure::{DbTx, ScopeError, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{DbTx, ScopeError};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;

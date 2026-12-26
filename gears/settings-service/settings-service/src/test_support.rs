@@ -23,7 +23,7 @@ use serde_json::Value;
 use settings_service_sdk::SettingKey;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::test_support::QueryRecorder;
-use toolkit_db::{ConnectOpts, DBProvider, Db, DbError, connect_db};
+use toolkit_db::{ConnectOpts, Db, DbError, connect_db, legacy::DBProvider};
 use types_registry_sdk::{GtsTypeId, GtsTypeSchema};
 use uuid::Uuid;
 
@@ -459,7 +459,7 @@ async fn migrated(db: Db) -> Arc<DBProvider<DbError>> {
 pub struct FakeHierarchy {
     /// Exercise the real connection guard used by the database-backed tenant
     /// resolver, while keeping the fixture topology deterministic.
-    pub connection_guard: Mutex<Option<Arc<toolkit_db::DBProvider<toolkit_db::DbError>>>>,
+    pub connection_guard: Mutex<Option<Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>>>,
     pub parents: Mutex<HashMap<Uuid, Option<Uuid>>>,
     pub standalone: Mutex<HashSet<Uuid>>,
     pub chain_calls: std::sync::atomic::AtomicUsize,

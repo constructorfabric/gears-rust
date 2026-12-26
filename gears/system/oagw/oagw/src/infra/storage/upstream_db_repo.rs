@@ -20,7 +20,7 @@ use sea_orm::{
     QuerySelect, RelationTrait,
 };
 use time::OffsetDateTime;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::secure::{
     AccessScope, DBRunner, SecureDeleteExt, SecureEntityExt, SecureUpdateExt, secure_insert,
     secure_insert_many,

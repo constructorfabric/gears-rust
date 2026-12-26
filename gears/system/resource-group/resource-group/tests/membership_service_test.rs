@@ -635,7 +635,7 @@ mod guards {
     }
 
     async fn membership_rows(
-        db: &Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+        db: &Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
         group_id: Uuid,
     ) -> usize {
         let conn = db.conn().expect("db conn");
@@ -650,7 +650,7 @@ mod guards {
     }
 
     struct Fixture {
-        db: Arc<toolkit_db::DBProvider<toolkit_db::DbError>>,
+        db: Arc<toolkit_db::legacy::DBProvider<toolkit_db::DbError>>,
         ctx: SecurityContext,
         tenant: Uuid,
         group_id: Uuid,

@@ -18,6 +18,7 @@
 use graph_storage_sdk::models::{GraphRevision, NodeKey, PurgeOptions, PurgeOutcome};
 use graph_storage_sdk::plugin_api::{GraphStoreError, StoreCtx};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter};
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{DBRunner, SecureDeleteExt, SecureEntityExt};
 
 use crate::infra::projections::{PurgeTarget, purge_target_columns};

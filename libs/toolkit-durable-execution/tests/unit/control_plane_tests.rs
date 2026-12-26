@@ -9,8 +9,8 @@ use parking_lot::Mutex;
 use sea_orm::ActiveValue::Set;
 use std::sync::atomic::{AtomicBool, Ordering};
 use toolkit_db::{
-    ConnectOpts, DBProvider, DbError, connect_db, migration_runner::run_migrations_for_testing,
-    secure::secure_insert,
+    ConnectOpts, DbError, connect_db, legacy::DBProvider,
+    migration_runner::run_migrations_for_testing, secure::secure_insert,
 };
 use toolkit_security::AccessScope;
 use uuid::Uuid;

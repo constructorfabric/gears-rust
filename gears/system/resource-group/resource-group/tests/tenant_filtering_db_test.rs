@@ -23,7 +23,7 @@ use authz_resolver_sdk::{
     constraints::{Constraint, InGroupPredicate, InPredicate, Predicate},
 };
 use toolkit::api::canonical_prelude::CanonicalError;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_odata::ODataQuery;
 use toolkit_security::{PlatformSecurityContext, pep_properties};
 

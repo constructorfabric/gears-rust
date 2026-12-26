@@ -7,7 +7,7 @@ use bss_pricing::infra::{
     storage::repo::{acceptance_repo, commercial_command_repo, hold_repo},
 };
 use commercial_support::{command, held, labelled_row, row};
-use toolkit_db::{DBProvider, DbError, secure::AccessScope};
+use toolkit_db::{DbError, legacy::DBProvider, secure::AccessScope};
 use uuid::Uuid;
 
 #[tokio::test]

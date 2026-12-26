@@ -26,7 +26,7 @@ use gts::{GtsIdPattern, GtsTypeId};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder, QuerySelect, Set};
 use serde_json::Value as JsonValue;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::secure::{DBRunner, SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_gts::{GtsInstanceId, GtsSchema};
 use toolkit_security::{AccessScope, PlatformSecurityContext};
@@ -706,7 +706,7 @@ fn with_backend_partitions(mut topic: Topic, partitions: i64) -> Topic {
 mod tests {
     use serde_json::json;
     use toolkit_canonical_errors::CanonicalError;
-    use toolkit_db::DBProvider;
+    use toolkit_db::legacy::DBProvider;
     use types_registry_sdk::PlatformTypesRegistryApi;
     use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
 

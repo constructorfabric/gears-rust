@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use serde_json::Value as JsonValue;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use crate::domain::exception::ExceptionType;

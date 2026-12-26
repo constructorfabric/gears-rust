@@ -11,7 +11,7 @@ use github_mirror::api::rest::routes::{ConcreteService, register_routes};
 use github_mirror::domain::repo::{PullRequestRecord, PullRequestRepository, RepoRecord};
 use github_mirror::infra::storage::sea_orm_repo::SeaOrmPullRequestRepository;
 use toolkit::api::OpenApiRegistryImpl;
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::{AccessScope, SecurityContext};
 use tower::ServiceExt;
 use uuid::Uuid;

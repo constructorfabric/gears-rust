@@ -6,8 +6,10 @@ use bss_ledger::domain::model::RepoError;
 use bss_ledger::infra::storage::{migrations::Migrator, repo::PaymentRepo};
 use bss_ledger_sdk::{CurrencySpec, PostedMoney, parse_decimal};
 use sea_orm_migration::MigratorTrait;
-use toolkit_db::secure::{AccessScope, TxConfig};
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::AccessScope;
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 use uuid::Uuid;
 
 #[derive(Debug, thiserror::Error)]

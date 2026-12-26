@@ -15,7 +15,7 @@ use oagw_sdk::api::ServiceGatewayClientV1;
 use serde_json::{Value, json};
 use tenant_resolver_sdk::{TenantId, TenantResolverClient};
 use toolkit::{ClientHub, ConfigProvider, GearCtx};
-use toolkit_db::{DBProvider, Db};
+use toolkit_db::{Db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use tracing_test::traced_test;
 use types_registry_sdk::testing_platform::MockTypesRegistry;

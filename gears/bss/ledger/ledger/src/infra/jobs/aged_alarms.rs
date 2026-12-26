@@ -44,7 +44,7 @@ use bss_ledger_sdk::PostedMoney;
 use sea_orm::{ColumnTrait, Condition, EntityTrait};
 use time::Duration;
 use toolkit_db::secure::{AccessScope, SecureEntityExt};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

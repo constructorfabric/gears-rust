@@ -67,7 +67,7 @@ impl Drop for TestDir {
 
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::secure::AccessScope;
-use toolkit_db::{ConnectOpts, DBProvider, DbError, connect_db};
+use toolkit_db::{ConnectOpts, DbError, connect_db, legacy::DBProvider};
 
 /// In-memory `SQLite` with the managed-state migration applied.
 ///

@@ -22,6 +22,7 @@ use sea_orm::{
 };
 use testcontainers_modules::{postgres::Postgres, testcontainers::ContainerAsync};
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::{AccessScope, ScopeError, SecureEntityExt, secure_insert_many};
 use toolkit_db::{ConnectOpts, Db, connect_db};
 use uuid::Uuid;

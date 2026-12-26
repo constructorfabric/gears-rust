@@ -9,7 +9,9 @@ use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
 };
-use toolkit_db::secure::{Db, TxConfig};
+use toolkit_db::legacy::DbExt;
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::Db;
 use toolkit_db::{ConnectOpts, connect_db};
 
 fn money(text: &str) -> PostedMoney {

@@ -20,7 +20,7 @@ use entry_support::{Caller, KINDS, Kind, Script, Target, app_for, request, state
 use sea_orm::{ConnectionTrait, DbBackend, Statement};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use toolkit_db::{DBProvider, DbError, secure::AccessScope};
+use toolkit_db::{DbError, legacy::DBProvider, secure::AccessScope};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 

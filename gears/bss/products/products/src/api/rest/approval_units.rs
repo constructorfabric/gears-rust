@@ -53,6 +53,7 @@ use toolkit::api::{
     canonical_prelude::CanonicalError,
     operation_builder::{OperationBuilder, OperationBuilderODataExt},
 };
+use toolkit_db::legacy::DbExt;
 use toolkit_db::{DbTx, secure::AccessScope};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -419,7 +420,7 @@ async fn page_of(
     // only, as [`category_tx_config`] names it: `SQLite` has no isolation levels to set and runs
     // every transaction serializable.
     let config = if filter.text.is_some() && backend == sea_orm::DbBackend::Postgres {
-        toolkit_db::secure::TxConfig {
+        toolkit_db::legacy::TxConfig {
             isolation: Some(toolkit_db::secure::TxIsolationLevel::RepeatableRead),
             access_mode: Some(toolkit_db::secure::TxAccessMode::ReadOnly),
         }

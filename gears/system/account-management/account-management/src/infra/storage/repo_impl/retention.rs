@@ -12,9 +12,8 @@ use std::time::Duration;
 use sea_orm::sea_query::Expr;
 use sea_orm::{ColumnTrait, Condition, EntityTrait, Order, QueryFilter};
 use time::OffsetDateTime;
-use toolkit_db::secure::{
-    SecureEntityExt, SecureUpdateExt, TxAccessMode, TxConfig, TxIsolationLevel,
-};
+use toolkit_db::legacy::TxConfig;
+use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt, TxAccessMode, TxIsolationLevel};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 

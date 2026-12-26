@@ -387,7 +387,7 @@ impl EngineBuilder {
             .map_err(|(setting, reason)| invalid(setting, reason))?;
 
         let authority = Authority::new(self.authorizer, self.authorization_timeout);
-        let db = Arc::new(toolkit_db::DBProvider::new(self.db));
+        let db = Arc::new(toolkit_db::legacy::DBProvider::new(self.db));
         let mut store = JournalStore::new(db).with_authorization(Arc::new(authority.clone()));
         if queue_dsn.is_some() {
             store = store.with_delivery();

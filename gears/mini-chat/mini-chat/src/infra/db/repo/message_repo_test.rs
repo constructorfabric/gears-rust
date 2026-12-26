@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use sea_orm::Set;
 use time::OffsetDateTime;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::odata::LimitCfg;
 use toolkit_db::secure::secure_insert;
 use toolkit_security::AccessScope;

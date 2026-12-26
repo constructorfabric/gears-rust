@@ -71,7 +71,7 @@ async fn list_repos_via_hub_returns_seeded_rows() {
     let gear = GithubMirrorGear::default();
     let gear_ctx = common::gear_ctx(hub.clone(), None)
         .await
-        .with_db(toolkit_db::DBProvider::new(db));
+        .with_db(toolkit_db::legacy::DBProvider::new(db));
     gear.init(&gear_ctx).await.expect("init must succeed");
 
     let client = hub

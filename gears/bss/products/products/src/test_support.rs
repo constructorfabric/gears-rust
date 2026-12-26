@@ -1148,7 +1148,7 @@ impl From<&TestDsn> for String {
 /// # Panics
 /// Panics if fixture initialization fails.
 pub async fn test_db() -> (
-    toolkit_db::DBProvider<toolkit_db::DbError>,
+    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     toolkit_db::secure::AccessScope,
     Uuid,
     TestDsn,
@@ -1164,7 +1164,7 @@ pub async fn test_db() -> (
 pub async fn test_db_with(
     max_conns: u32,
 ) -> (
-    toolkit_db::DBProvider<toolkit_db::DbError>,
+    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     toolkit_db::secure::AccessScope,
     Uuid,
     TestDsn,
@@ -1203,7 +1203,7 @@ pub async fn test_db_with(
     )
     .await
     .unwrap();
-    (toolkit_db::DBProvider::new(db), scope, tenant, dsn)
+    (toolkit_db::legacy::DBProvider::new(db), scope, tenant, dsn)
 }
 
 /// [`test_db`] over a connection whose statements are recorded, for the fixed-statement tests of
@@ -1212,7 +1212,7 @@ pub async fn test_db_with(
 /// # Panics
 /// Panics if fixture initialization fails.
 pub async fn recorded_test_db() -> (
-    toolkit_db::DBProvider<toolkit_db::DbError>,
+    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     toolkit_db::secure::AccessScope,
     Uuid,
     TestDsn,
@@ -1246,7 +1246,7 @@ pub async fn recorded_test_db() -> (
     let scope = toolkit_db::secure::AccessScope::for_tenant(tenant);
     recorder.clear();
     (
-        toolkit_db::DBProvider::new(db),
+        toolkit_db::legacy::DBProvider::new(db),
         scope,
         tenant,
         dsn,
@@ -1306,7 +1306,7 @@ pub async fn rest_app_on_db(
     build: fn(Arc<crate::api::rest::ApiState>, &dyn toolkit::api::OpenApiRegistry) -> axum::Router,
     catalog: Arc<dyn bss_products_sdk::usage_types::UsageTypeCatalog>,
     source: &'static str,
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
 ) -> (axum::Router, Arc<crate::api::rest::ApiState>) {
     let hub = Arc::new(toolkit::ClientHub::new());
     let handle = toolkit_db::outbox::Outbox::builder(db.db().clone())
@@ -1347,7 +1347,7 @@ pub async fn repo_connection(
     dsn: &str,
     tenant: Uuid,
 ) -> (
-    toolkit_db::DBProvider<toolkit_db::DbError>,
+    toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
     toolkit_db::secure::AccessScope,
 ) {
     let db = toolkit_db::connect_db(
@@ -1369,7 +1369,7 @@ pub async fn repo_connection(
     )
     .await
     .unwrap();
-    (toolkit_db::DBProvider::new(db), scope)
+    (toolkit_db::legacy::DBProvider::new(db), scope)
 }
 
 /// Seed an unmetered draft for category and SKU door tests.
