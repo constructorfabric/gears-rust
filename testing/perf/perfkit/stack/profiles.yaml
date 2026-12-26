@@ -1,0 +1,50 @@
+# The limits of the containers. `--profile NAME` of a suite selects a profile. The format is the one of `ptProfiles` in
+# perftrackerlib. A suite can change any limit for one profile or for all: it adds a file `config/profiles.yaml` with the
+# same format, and only with the values that differ.
+#
+#   cpus        CPUs, as a quota of CPU time
+#   memory_gb   memory in GiB, without swap
+#   disk_iops   requests per second to the disk of the data. Reads and writes have this limit each
+#   disk_mbps   MB per second (10^6 bytes) to the disk of the data. Reads and writes have this limit each
+#
+# A missing value means no limit.
+#
+# `small`, `medium`, and `large` follow the general-purpose VMs with 4 GiB for each vCPU. The server and the database
+# get one VM each. The disk has the limits of the VM that last: the lower one of AWS and Azure, without the burst
+# of the first 30 minutes. GCP allows more on these sizes. The disk itself must be ordered with at least these values.
+#
+#   AWS    https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/ebs-optimized.html (baseline IOPS and throughput)
+#   Azure  https://learn.microsoft.com/azure/virtual-machines/sizes/general-purpose/dsv5-series (uncached disk)
+#   GCP    https://cloud.google.com/compute/docs/disks/performance
+
+# In every profile: the client is not what we test
+common:
+  client: { cpus: 4, memory_gb: 2 }
+
+# Runs on the same Docker, so it needs a part of it. PerfTracker sets these limits itself, in its docker-compose.yml
+external:
+  perftracker_backend: { cpus: 1, memory_gb: 2 }
+
+profiles:
+  unlimited:
+    about: the whole Docker host
+    server: {}
+    database: {}
+
+  small:
+    about: 2 vCPU and 8 GiB, as AWS m6i.large, Azure D2s_v5, GCP n2-standard-2
+    server: { cpus: 2, memory_gb: 8 }
+    # AWS 3,600 IOPS and 81.25 MB/s, Azure 3,750 IOPS and 85 MB/s
+    database: { cpus: 2, memory_gb: 8, disk_iops: 3600, disk_mbps: 80 }
+
+  medium:
+    about: 4 vCPU and 16 GiB, as AWS m6i.xlarge, Azure D4s_v5, GCP n2-standard-4
+    server: { cpus: 4, memory_gb: 16 }
+    # AWS 6,000 IOPS and 156.25 MB/s, Azure 6,400 IOPS and 145 MB/s
+    database: { cpus: 4, memory_gb: 16, disk_iops: 6000, disk_mbps: 145 }
+
+  large:
+    about: 8 vCPU and 32 GiB, as AWS m6i.2xlarge, Azure D8s_v5, GCP n2-standard-8
+    server: { cpus: 8, memory_gb: 32 }
+    # AWS 12,000 IOPS and 312.5 MB/s, Azure 12,800 IOPS and 290 MB/s
+    database: { cpus: 8, memory_gb: 32, disk_iops: 12000, disk_mbps: 290 }
