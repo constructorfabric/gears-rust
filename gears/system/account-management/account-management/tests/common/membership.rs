@@ -194,14 +194,13 @@ impl Members {
         seed_root(&harness, tenant).await;
         seed_active_child(&harness, child, tenant, "child", 1).await;
 
-        let authority = TestGrantAuthority::over(&harness.provider);
+        let authority = TestGrantAuthority::without_am();
         authority.allow(OWNER_ADMIN, OWNER);
         let grants = start_beside(&authority, &harness.provider, settings.mode).await;
         let grants = grants.expect("start");
 
         let harness = Arc::new(harness);
         let idp = Arc::new(TestIdp::default());
-        let grants = Arc::new(grants);
         let service = service(
             &harness,
             Arc::clone(&idp) as _,
@@ -269,7 +268,7 @@ impl Members {
         store_mode(&self.harness.provider, mode).await;
     }
 
-    async fn delete_mode(&self) {
+    pub async fn delete_mode(&self) {
         let conn = self.harness.provider.conn().expect("conn");
         user_group_grant_mode::Entity::delete_many()
             .secure()
@@ -280,14 +279,14 @@ impl Members {
     }
 
     /// Another process with the same database, started with this mode.
-    async fn restarted(&self, mode: GrantMode) -> Self {
+    pub async fn restarted(&self, mode: GrantMode) -> Self {
         let started = start_beside(&self.authority, &self.harness.provider, mode).await;
         let settings = Settings {
             mode,
             ..self.settings
         };
         Self {
-            grants: Arc::new(started.expect("start")),
+            grants: started.expect("start"),
             settings,
             ..self.clone()
         }

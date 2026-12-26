@@ -57,16 +57,18 @@ pub(super) async fn load_mode(runner: &impl DBRunner) -> Result<Option<GrantMode
     let Some(row) = row else {
         return Ok(None);
     };
-    let mode = StoredGrantMode::from_smallint(row.mode).ok_or_else(|| {
-        DomainError::internal(format!(
-            "user_group_grant_mode.mode out-of-domain value: {}",
-            row.mode
-        ))
-    })?;
     Ok(Some(GrantModeRecord {
-        mode,
+        mode: decode_mode(row.mode)?,
         revision: row.revision,
     }))
+}
+
+pub(super) fn decode_mode(value: i16) -> Result<StoredGrantMode, DomainError> {
+    StoredGrantMode::from_smallint(value).ok_or_else(|| {
+        DomainError::internal(format!(
+            "user_group_grant_mode.mode out-of-domain value: {value}"
+        ))
+    })
 }
 
 #[async_trait]

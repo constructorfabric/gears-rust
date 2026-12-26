@@ -8,8 +8,9 @@
 //!    the deletion of the group from then on.
 //! 2. [`TestGrantAuthority::activate`] asks AM whether the group can get a role.
 //!    Only a yes turns the reservation into an assignment. A no removes it, and
-//!    without an answer it stays a reservation. For the answer of a real AM see
-//!    [`TestGrantAuthority::over`].
+//!    without an answer it stays a reservation. As soon as a process of AM runs
+//!    beside the authority, the question goes to its real reader, see
+//!    [`TestGrantAuthority::ask`].
 //!
 //! [`TestGrantAuthority::assign`] does both. A test that needs something to
 //! happen in between calls them one by one.
@@ -19,26 +20,32 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use account_management::domain::error::DomainError;
+use account_management::domain::ports::metrics::NoopMetrics;
 use account_management::domain::user_group::grants::{
     AssignmentCheck, GrantMode, GrantModeError, GrantModeRecord, GrantModeRepo, GroupRef,
     StoredGrantMode, settle_mode,
 };
-use account_management::infra::storage::repo_impl::{AmDbProvider, GrantModeRepoImpl};
+use account_management::domain::user_group::reader::UserGroupReader;
+use account_management::infra::storage::repo_impl::{
+    AmDbProvider, GrantModeRepoImpl, MembershipReadRepoImpl,
+};
 use account_management::infra::user_group::guard::PublishedGrantGuard;
 use account_management_sdk::{
     AssignmentPolicy, MemberAddition, UserGroupGrantGuard, UserGroupGrantGuardError,
     UserGroupGrantGuardSpecV1,
 };
 use async_trait::async_trait;
+use identity_resolver_sdk::{PlatformUserGroupReadApi, TenantId, UserGroupId};
 use serde_json::Value;
 use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
 use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
-use toolkit_security::SecurityContext;
+use toolkit_security::{PlatformSecurityContext, SecurityContext};
 use types_registry_sdk::GtsInstanceId;
 use uuid::Uuid;
 
@@ -68,6 +75,9 @@ pub enum AssignError {
 }
 
 type Eligibility = Pin<Box<dyn Future<Output = Result<bool, String>> + Send>>;
+
+/// The question to AM whether a group can get a role, by tenant and group.
+type Question = Arc<dyn Fn(Uuid, Uuid) -> Eligibility + Send + Sync>;
 
 /// Something that a test lets happen while AM waits for an answer.
 pub type Meanwhile = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -110,13 +120,13 @@ struct State {
 
 pub struct TestGrantAuthority {
     policy: AssignmentPolicy,
-    /// Whether AM lets a group get a role, by tenant and group.
-    eligible: Box<dyn Fn(Uuid, Uuid) -> Eligibility + Send + Sync>,
+    eligible: Mutex<Question>,
     state: Mutex<State>,
 }
 
 impl TestGrantAuthority {
-    /// `eligible` stands for the question to AM whether a group can get a role.
+    /// `eligible` stands for the question to AM whether a group can get a role,
+    /// until there is an AM to [`Self::ask`].
     pub fn new<F, A>(policy: AssignmentPolicy, eligible: F) -> Arc<Self>
     where
         F: Fn(Uuid, Uuid) -> A + Send + Sync + 'static,
@@ -124,9 +134,25 @@ impl TestGrantAuthority {
     {
         Arc::new(Self {
             policy,
-            eligible: Box::new(move |tenant_id, group_id| Box::pin(eligible(tenant_id, group_id))),
+            eligible: Mutex::new(Arc::new(move |tenant_id, group_id| {
+                Box::pin(eligible(tenant_id, group_id))
+            })),
             state: Mutex::default(),
         })
+    }
+
+    /// From now on ask this reader, as the gear of an authority does after it
+    /// has resolved it in `post_init`.
+    pub fn ask(&self, am: Arc<dyn PlatformUserGroupReadApi>) {
+        *self.eligible.lock().unwrap() = Arc::new(move |tenant_id, group_id| {
+            let am = Arc::clone(&am);
+            Box::pin(async move {
+                let ctx = PlatformSecurityContext::outbound_marker();
+                am.validate_group_principal(&ctx, TenantId(tenant_id), UserGroupId(group_id))
+                    .await
+                    .map_err(|err| err.to_string())
+            })
+        });
     }
 
     /// A sound authority for tests in which every group can get a role.
@@ -136,13 +162,10 @@ impl TestGrantAuthority {
         })
     }
 
-    /// A sound authority in which every group can get a role as long as the AM
-    /// with this database lets groups have roles at all.
-    pub fn over(db: &Arc<AmDbProvider>) -> Arc<Self> {
-        let db = Arc::clone(db);
-        Self::new(AssignmentPolicy::RosterIndependent, move |_, _| {
-            let modes = GrantModeRepoImpl::new(Arc::clone(&db));
-            async move { grants_are_on(&modes).await }
+    /// A sound authority that assigns no role before an AM runs beside it.
+    pub fn without_am() -> Arc<Self> {
+        Self::new(AssignmentPolicy::RosterIndependent, |_, _| async {
+            Err("AM does not run".to_owned())
         })
     }
 
@@ -187,7 +210,8 @@ impl TestGrantAuthority {
             let reserved = reserved.expect("the reservation exists");
             (reserved.tenant_id, reserved.group_id)
         };
-        let answer = (self.eligible)(tenant_id, group_id).await;
+        let eligible = Arc::clone(&self.eligible.lock().unwrap());
+        let answer = eligible(tenant_id, group_id).await;
         let meanwhile = self.state.lock().unwrap().before_activation.pop_front();
         if let Some(meanwhile) = meanwhile {
             meanwhile.await;
@@ -373,26 +397,16 @@ impl UserGroupGrantGuard for TestGrantAuthority {
     }
 }
 
-/// What AM answers about an active group. While grants are being switched off
-/// it gives no answer, because its processes have another mode.
-async fn grants_are_on(modes: &dyn GrantModeRepo) -> Result<bool, String> {
-    let stored = modes.load().await.map_err(|err| err.to_string())?;
-    match stored.map(|stored| stored.mode) {
-        Some(StoredGrantMode::Required) => Ok(true),
-        Some(StoredGrantMode::Disabled) => Ok(false),
-        other => Err(format!("the stored mode is {other:?}")),
-    }
-}
-
 // ── Starts of AM ─────────────────────────────────────────────────────
 
-/// Start a process of AM with this mode beside the authority. The error is the
-/// reason why it does not start.
+/// Start a process of AM with this mode beside the authority, which asks the
+/// reader of that process from then on. The error is the reason why it does not
+/// start.
 pub async fn start_beside(
     authority: &Arc<TestGrantAuthority>,
     db: &Arc<AmDbProvider>,
     mode: GrantMode,
-) -> Result<PublishedGrantGuard, String> {
+) -> Result<Arc<PublishedGrantGuard>, String> {
     start_unless(&CancellationToken::new(), authority, db, mode).await
 }
 
@@ -402,14 +416,32 @@ pub async fn start_unless(
     authority: &Arc<TestGrantAuthority>,
     db: &Arc<AmDbProvider>,
     mode: GrantMode,
-) -> Result<PublishedGrantGuard, String> {
+) -> Result<Arc<PublishedGrantGuard>, String> {
     let hub = ClientHub::new();
     authority.bind(&hub, "guard");
     let published = vec![authority.instance("guard")];
-    let grants = PublishedGrantGuard::new(mode, std::time::Duration::from_secs(30), published);
+    let grants = PublishedGrantGuard::new(mode, Duration::from_secs(30), published);
     let modes = GrantModeRepoImpl::new(Arc::clone(db));
     let started = grants.start(&hub, &modes, cancelled).await;
-    started.map(|()| grants).map_err(|err| format!("{err:#}"))
+    started.map_err(|err| format!("{err:#}"))?;
+    let grants = Arc::new(grants);
+    authority.ask(reader(db, &grants, Duration::from_secs(30)));
+    Ok(grants)
+}
+
+/// The reader that a process of AM with this grant authority registers.
+pub fn reader(
+    db: &Arc<AmDbProvider>,
+    grants: &Arc<PublishedGrantGuard>,
+    timeout: Duration,
+) -> Arc<dyn PlatformUserGroupReadApi> {
+    let memberships = Arc::new(MembershipReadRepoImpl::new(Arc::clone(db)));
+    Arc::new(UserGroupReader::new(
+        memberships,
+        Arc::clone(grants) as _,
+        timeout,
+        Arc::new(NoopMetrics),
+    ))
 }
 
 pub async fn stored_mode(db: &Arc<AmDbProvider>) -> Option<StoredGrantMode> {

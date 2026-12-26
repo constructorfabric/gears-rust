@@ -12,6 +12,12 @@ use crate::domain::error::DomainError;
 /// How long after its snapshot an addition may commit.
 pub const ADMISSION_LIFETIME: Duration = Duration::seconds(60);
 
+/// The highest [`AdmissionLimits::max_groups_per_user`] that a deployment can
+/// configure. A replica reads the groups of a user up to this number, whatever
+/// its own configuration is. So to raise it takes two releases: first every
+/// replica must read more, and only then may one of them accept more.
+pub const MAX_GROUPS_PER_USER: u32 = 10_000;
+
 /// The limits of a deployment for additions.
 #[domain_model]
 #[derive(Debug, Clone, Copy)]

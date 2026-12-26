@@ -115,8 +115,11 @@ impl AmMetricsMeter {
             dependency_health: meter
                 .u64_counter(format!("{prefix}_dependency_health_total"))
                 .with_description(
-                    "Outbound dependency-call health (IdP / Resource Group / GTS / AuthZ / \
-                     Types Registry / metadata upsert)",
+                    "Calls by (target, op, outcome). The targets are idp, resource_group, \
+                     types_registry, metadata_upsert, tenant_lifecycle_hook, \
+                     principal_lifecycle_hook, grant_guard, and user_group_reader for the answers \
+                     of AM itself to authorization. A query must filter on target, because the \
+                     outcomes differ: the good one of user_group_reader is answered",
                 )
                 .build(),
             hierarchy_depth_exceedance: meter

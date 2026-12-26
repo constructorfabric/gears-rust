@@ -162,7 +162,7 @@ This document splits the [User Groups design](DESIGN.md) into five features. Eve
 
 - **Scope**:
   - Direct group IDs in one indexed query, and whether a group can get a new assignment
-  - First version of the contract: the crate `identity-resolver-sdk` of AM with tenant-qualified references and `PlatformUserGroupReader`. Feature 2.5 replaces it
+  - First version of the contract: the crate `identity-resolver-sdk` of AM with tenant-qualified references and `PlatformUserGroupReadApi`. Feature 2.5 replaces it
   - Explicit failure on incomplete, unavailable or oversized results
   - Reader registration and readiness checks
   - Native reader benchmark and fault injection for Resource Group
@@ -198,7 +198,7 @@ This document splits the [User Groups design](DESIGN.md) into five features. Eve
   - [ ] `p1` - `cpt-cf-user-groups-component-reader`
 
 - **API**:
-  - `PlatformUserGroupReader`, in-process SDK only, until feature 2.5 replaces it. No REST route.
+  - `PlatformUserGroupReadApi`, in-process SDK only, until feature 2.5 replaces it. No REST route.
 
 - **Sequences**:
 

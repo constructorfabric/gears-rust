@@ -17,7 +17,7 @@ use crate::domain::bootstrap::BootstrapConfig;
 use crate::domain::integrity_check::IntegrityCheckConfig;
 use crate::domain::root_type::RootTypeConfig;
 use crate::domain::user_group::grants::GrantMode;
-use crate::domain::user_group::membership::model::ADMISSION_LIFETIME;
+use crate::domain::user_group::membership::model::{ADMISSION_LIFETIME, MAX_GROUPS_PER_USER};
 
 /// Gear configuration for `cf-gears-account-management`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -495,8 +495,15 @@ pub struct UserGroupsConfig {
     pub enabled: bool,
 
     /// The most groups that one user can be a member of, in one tenant.
-    /// 1 to 10,000.
+    /// 1 to 10,000. A lower value takes no group away: a user who is in more
+    /// groups stays in all of them, and only cannot join another one.
     pub max_groups_per_user: u32,
+
+    /// How long AM may take to tell authorization the groups of a user, or
+    /// whether a group can get a role, in milliseconds. 1 to 30,000. The wait
+    /// for a database connection counts too. Without an answer in time the
+    /// request that needs it fails.
+    pub read_timeout_ms: u64,
 
     /// Roles that people get through a group. Independent of `enabled`,
     /// because groups can have members while it is off.
@@ -508,21 +515,28 @@ impl Default for UserGroupsConfig {
         Self {
             enabled: false,
             max_groups_per_user: 200,
+            read_timeout_ms: 2_000,
             grants: GrantsConfig::default(),
         }
     }
 }
 
 impl UserGroupsConfig {
-    const MAX_GROUPS_PER_USER: u32 = 10_000;
+    const MAX_READ_TIMEOUT_MS: u64 = 30_000;
 
     fn validate(&self) -> Result<(), String> {
         let mut bad = Vec::new();
-        if !(1..=Self::MAX_GROUPS_PER_USER).contains(&self.max_groups_per_user) {
+        if !(1..=MAX_GROUPS_PER_USER).contains(&self.max_groups_per_user) {
             bad.push(format!(
-                "user_groups.max_groups_per_user (must be 1 to {}; got {})",
-                Self::MAX_GROUPS_PER_USER,
+                "user_groups.max_groups_per_user (must be 1 to {MAX_GROUPS_PER_USER}; got {})",
                 self.max_groups_per_user
+            ));
+        }
+        if !(1..=Self::MAX_READ_TIMEOUT_MS).contains(&self.read_timeout_ms) {
+            bad.push(format!(
+                "user_groups.read_timeout_ms (must be 1 to {}; got {})",
+                Self::MAX_READ_TIMEOUT_MS,
+                self.read_timeout_ms
             ));
         }
         if self.grants.guard_timeout_ms == 0 {
@@ -675,7 +689,8 @@ impl AccountManagementConfig {
     /// * `hierarchy.depth_threshold > MAX_DEPTH_THRESHOLD` — guards
     ///   the saga's `parent.depth + 1` arithmetic against silent
     ///   saturation.
-    /// * `user_groups.max_groups_per_user` outside `1..=10_000`, and
+    /// * `user_groups.max_groups_per_user` outside `1..=10_000`,
+    ///   `user_groups.read_timeout_ms` outside `1..=30_000`, and
     ///   `user_groups.grants.guard_timeout_ms` outside `1..60_000`.
     ///
     /// # Errors

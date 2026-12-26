@@ -547,6 +547,7 @@ fn user_groups_are_off_by_default() {
     let cfg = AccountManagementConfig::default().user_groups;
     assert!(!cfg.enabled);
     assert_eq!(cfg.max_groups_per_user, 200);
+    assert_eq!(cfg.read_timeout_ms, 2_000);
     assert_eq!(cfg.grants.mode, GrantMode::Disabled);
     assert_eq!(cfg.grants.guard_timeout_ms, 10_000);
 }
@@ -575,6 +576,14 @@ fn user_group_limits_out_of_range_are_refused() {
         let err = user_groups(&serde_json::json!({ "max_groups_per_user": refused }))
             .expect_err("out of range");
         assert!(err.contains("user_groups.max_groups_per_user"), "{err}");
+    }
+    for accepted in [1, 30_000] {
+        user_groups(&serde_json::json!({ "read_timeout_ms": accepted })).expect("in range");
+    }
+    for refused in [0, 30_001] {
+        let err = user_groups(&serde_json::json!({ "read_timeout_ms": refused }))
+            .expect_err("out of range");
+        assert!(err.contains("user_groups.read_timeout_ms"), "{err}");
     }
     let err = user_groups(&serde_json::json!({ "grants": { "guard_timeout_ms": 0 } }))
         .expect_err("no guard could answer");

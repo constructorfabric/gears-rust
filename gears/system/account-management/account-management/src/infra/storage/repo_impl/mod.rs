@@ -19,6 +19,7 @@ mod updates;
 pub mod user_group;
 pub mod user_group_grant_mode;
 pub mod user_group_membership;
+pub mod user_group_reader;
 
 pub use conversion::ConversionRepoImpl;
 pub use hierarchy_read::TenantHierarchyReadAdapter;
@@ -27,6 +28,7 @@ pub use pending_deprovision::PendingDeprovisionRepoImpl;
 pub use user_group::UserGroupRepoImpl;
 pub use user_group_grant_mode::GrantModeRepoImpl;
 pub use user_group_membership::UserGroupMembershipRepoImpl;
+pub use user_group_reader::MembershipReadRepoImpl;
 
 use std::collections::HashMap;
 use std::sync::Arc;

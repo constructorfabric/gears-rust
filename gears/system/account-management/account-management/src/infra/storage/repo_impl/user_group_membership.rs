@@ -49,7 +49,7 @@ use super::user_group::{
 };
 use super::user_group_grant_mode::load_mode;
 use crate::domain::error::DomainError;
-use crate::domain::user_group::grants::GrantMode;
+use crate::domain::user_group::grants::{GrantMode, demand_stored_mode};
 use crate::domain::user_group::membership::model::{
     AdmissionLimits, AdmissionSnapshot, LinkFilter, MembershipLink,
 };
@@ -109,7 +109,7 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
                     return Ok(Written::Replayed(answer));
                 }
                 let group = admissible_group(tx, &scope, link).await?;
-                demand_stored_mode(tx, mode).await?;
+                demand_mode(tx, mode, tenant_id).await?;
                 Ok(Written::Fresh(AdmissionSnapshot {
                     membership_revision: group.membership_revision,
                     deadline: database_time(tx, backend, tenant_id).await? + lifetime,
@@ -151,7 +151,7 @@ impl UserGroupMembershipRepo for UserGroupMembershipRepoImpl {
                     }
                     let now = database_time(tx, backend, tenant_id).await?;
                     let group = admissible_group(tx, &scope, link).await?;
-                    demand_stored_mode(tx, mode).await?;
+                    demand_mode(tx, mode, tenant_id).await?;
                     if now > snapshot.deadline
                         || group.membership_revision != snapshot.membership_revision
                     {
@@ -333,26 +333,10 @@ async fn admissible_group(
     Ok(group)
 }
 
-/// Refuse an addition while another mode is stored than the one of this
-/// process, or none. AM cannot tell which of the two is right, and a wrong one
-/// would hand out roles without a check.
-///
-/// It is no conflict: the same request would fail here until the operator has
-/// started every process with the same mode. The log has both modes, the client
-/// does not get them.
-async fn demand_stored_mode(tx: &DbTx<'_>, mode: GrantMode) -> Result<(), TxError> {
+/// See [`demand_stored_mode`].
+async fn demand_mode(tx: &DbTx<'_>, mode: GrantMode, tenant_id: Uuid) -> Result<(), TxError> {
     let stored = load_mode(tx).await?.map(|stored| stored.mode);
-    if stored == Some(mode.into()) {
-        return Ok(());
-    }
-    tracing::error!(
-        process = %mode,
-        stored = %stored.map_or_else(|| "none".to_owned(), |stored| stored.to_string()),
-        "the stored grant mode is not the one of this process; no member can be added. Restart \
-         one replica with the wanted `user_groups.grants.mode` to settle it, also when all \
-         replicas have that setting already"
-    );
-    Err(DomainError::service_unavailable("the user group grant mode is being changed").into())
+    Ok(demand_stored_mode(mode, stored, tenant_id)?)
 }
 
 /// The snapshot of an addition is not true any more.
