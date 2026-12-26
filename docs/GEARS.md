@@ -670,6 +670,21 @@ Introduces an abstraction layer behind real token validation and claims extracti
 - [API](../gears/system/authn-resolver/README.md)
 - [SDK](../gears/system/authn-resolver/authn-resolver-sdk/README.md)
 
+### Identity Resolver
+#### Responsibility
+Gives information about users and user groups, and nothing else. A plugin of the deployment reads them from their provider, so no consumer depends on a specific directory. It has two contracts. One gives complete facts to services of the platform, on the platform plane: the direct groups of a user, and the state of a group. The answers are not filtered, do not depend on the caller and are not cached. The other one gives what one viewer may see, on the tenant plane: users and groups with their names. It has no rules about access, no search and no management of users or groups. It depends on the Types Registry to find its plugins.
+#### High Level Scenarios
+- [x] p1 - ids of the direct user groups of a user
+- [x] p1 - state of a user group, and whether its provider has marked it as one for roles
+- [x] p1 - users and groups with their names for a viewer, and whether a user belongs to a tenant
+- [x] p1 - the same contracts in process and as an internal REST service, each one on its own
+- [x] p2 - static plugin for development and tests
+#### More details
+- [PRD](../gears/system/identity-resolver/docs/PRD.md)
+- [Design](../gears/system/identity-resolver/docs/DESIGN.md)
+- [API](../gears/system/identity-resolver/identity-resolver/README.md)
+- [SDK](../gears/system/identity-resolver/identity-resolver-sdk/README.md)
+
 ### License Resolver
 #### Responsibility
 Introduces an abstraction layer over the upstream License Manager service. The goal is to provide a single entry point for one yes/no question — is this Subject licensed for this Resource — without coupling feature code to a specific subscription & billing system. Check-only and read-only by design: exactly one `is_licensed` method, no license retrieval, no listing, and no grant store of its own.
