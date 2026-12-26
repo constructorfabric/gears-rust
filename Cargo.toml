@@ -115,6 +115,7 @@ members = [
     "gears/github-mirror/github-mirror-cli",
     "gears/system/account-management/account-management",
     "gears/system/account-management/account-management-sdk",
+    "gears/system/account-management/identity-resolver-sdk",
     "gears/system/account-management/plugins/static-idp-plugin",
     "gears/system/account-management/plugins/keycloak-idp-plugin",
     "gears/system/api-gateway",
@@ -457,6 +458,7 @@ cf-gears-cluster-conformance = { version = "0.3.20", path = "gears/system/cluste
 
 # System gears SDKs
 account-management-sdk = { package = "cf-gears-account-management-sdk", version = "0.11.1", path = "gears/system/account-management/account-management-sdk" }
+identity-resolver-sdk = { package = "cf-gears-identity-resolver-sdk", version = "0.1.0", path = "gears/system/account-management/identity-resolver-sdk" }
 cluster-sdk = { package = "cf-gears-cluster-sdk", version = "0.3.12", path = "gears/system/cluster/cluster-sdk" }
 authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", version = "0.4.1", path = "gears/system/authn-resolver/authn-resolver-sdk" }
 types-registry-sdk = { package = "cf-gears-types-registry-sdk", version = "0.7.3", path = "gears/system/types-registry/types-registry-sdk" }

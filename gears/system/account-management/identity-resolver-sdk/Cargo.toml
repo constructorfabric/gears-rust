@@ -1,0 +1,35 @@
+[package]
+name = "cf-gears-identity-resolver-sdk"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Read-only contracts about users and their groups, for any provider of identities"
+repository.workspace = true
+readme = "README.md"
+keywords = ["constructorfabric", "cf-gears", "identity"]
+categories = ["api-bindings"]
+metadata.docs.rs.all-features = true
+
+[lib]
+name = "identity_resolver_sdk"
+
+[lints]
+workspace = true
+
+# Not one of these may bring in Account Management, an IdP plugin or Resource
+# Group: another provider or consumer must need nothing of them.
+[dependencies]
+async-trait = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+uuid = { workspace = true, features = ["serde"] }
+
+# `TenantId`, the platform's own type.
+tenant-resolver-sdk = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
+toolkit-security = { workspace = true }
+# `#[toolkit::contract]`.
+toolkit = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

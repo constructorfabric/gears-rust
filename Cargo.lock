@@ -3340,6 +3340,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cf-gears-identity-resolver-sdk"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "cf-gears-tenant-resolver-sdk",
+ "cf-gears-toolkit",
+ "cf-gears-toolkit-canonical-errors",
+ "cf-gears-toolkit-security",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "cf-gears-kafka-event-broker-plugin"
 version = "0.1.10"
 dependencies = [
