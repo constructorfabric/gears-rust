@@ -105,6 +105,14 @@ bss-orders = [
     "dep:standalone-cluster-plugin",
     "dep:sqlite-event-broker-plugin",
 ]
+# The Event Broker gear with what a standalone host needs for it (see `bss-orders`).
+# `testing/perf/event-broker` runs it.
+event-broker = [
+    "dep:event_broker",
+    "dep:cluster",
+    "grpc-hub",
+    "dep:standalone-cluster-plugin",
+]
 # Pricing declares its tenant settings in the Settings Service and names that gear in its `deps`.
 bss-pricing = ["dep:bss_pricing", "bss-products", "settings-service"]
 bss-approvals = ["dep:bss_approvals"]
