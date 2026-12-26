@@ -2,7 +2,7 @@
 
 from perftrackerlib import perftrackerlib_require_version
 
-perftrackerlib_require_version("0.18.0")  # exits with a message
+perftrackerlib_require_version("0.19.0")  # exits with a message
 
 from .gear import GearSuite  # noqa: E402
 from .load import (  # noqa: E402

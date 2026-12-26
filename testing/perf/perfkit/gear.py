@@ -1,7 +1,6 @@
 """A growth suite that tests a gear: it builds the server, starts it in containers, runs the tests, and stops the containers.
 The database stays, so that the next run can continue with it."""
 
-import inspect
 import logging
 import sys
 import time
@@ -13,7 +12,7 @@ from typing import Callable
 import requests
 import yaml
 from perftrackerlib.containers import ptDocker, ptDockerException, ptProfiles
-from perftrackerlib.growth import gitVersion, ptGrowthSuite
+from perftrackerlib.growth import gitVersion, ptGrowthSuite, ptLog
 from perftrackerlib.load.k6 import ptK6
 
 from .stack import FILES, REPO, START_TIMEOUT, ServerNotReady, Stack, container
@@ -158,11 +157,9 @@ class GearSuite(ptGrowthSuite):
 
     def k6(self) -> ptK6:
         """Runs k6 in the client container. PerfTracker shows its command while a step is running."""
-        # The logs of the tests need perftrackerlib 0.8.0, so they are not passed to an older one
-        more = {"on_log": self.addLog} if "on_log" in inspect.signature(ptK6.__init__).parameters else {}
         return ptK6(
             self.work / "k6", "/scripts", container=self.stack.container("client"), container_results_dir="/results",
-            otlp_url=self.stack.otlp_url, tags={"run": self.run_id}, on_start=self._k6_starts, **more,
+            otlp_url=self.stack.otlp_url, tags={"run": self.run_id}, on_start=self._k6_starts, on_log=self.addLog,
         )
 
     def _k6_starts(self, cmdline: str) -> None:
@@ -228,18 +225,12 @@ class GearSuite(ptGrowthSuite):
         update_log()
         if start:
             logging.info("the database has data already, the run starts at %d %s", start, self.unit)
-        # The volume needs perftrackerlib 0.19.0, so it is not passed to an older one
-        more = {"volume": volume} if "volume" in inspect.signature(ptGrowthSuite.run).parameters else {}
-        if volume and not more:
-            logging.info("perftrackerlib 0.19.0 would also show the volume of the data in the job details")
         return super().run(
-            tests, after_round=update_log, problems=self.stack.problems, logs=self._container_logs, start=start, **more,
+            tests, after_round=update_log, problems=self.stack.problems, logs=self._container_logs, start=start, volume=volume,
         )
 
     def _container_logs(self, begin, end) -> list:
         """The logs of the containers during one step, for the results of this step."""
-        from perftrackerlib.growth import ptLog  # an older perftrackerlib does not have it
-
         about = {"server": "Log of the tested server during the test", "database": "Log of PostgreSQL during the test"}
         return [ptLog(str(file), "server", about[role]) for role, file in self.stack.save_step_logs(begin, end).items()]
 

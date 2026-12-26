@@ -166,13 +166,13 @@ perfkit has the usual ones, for a result: `ptResult(*chart, value, "ms, p95", le
   not move the zone. Each number of workers has its own zone.
 - **Better than expected is fine.** A higher rate, or a lower latency with `less_better=True`, is not marked. Set `strict=True` in
   the step or in the result to mark both sides, for example if a much faster search means that it has found nothing. It needs
-  perftrackerlib 0.19.0 and PerfTracker 1.0.0-alpha.11, an older server always marks both sides. `zero`, `below-X` and `above-X`
+  PerfTracker 1.0.0-alpha.11, an older server always marks both sides. `zero`, `below-X` and `above-X`
   are always checked as they are.
 - **Small values are noisy.** A latency of 0.2 ms with one decimal digit changes by 50% in one step of rounding. Report more
   digits, or give such a test a larger threshold.
 - **Leave it out** if you don't know what to expect. Such a chart has no zone and is never a problem.
 - It does not change the errors of the tests and the exit code of the suite.
-- It needs perftrackerlib 0.18.0, which `requirements.txt` installs. An older PerfTracker server ignores the values.
+- An older PerfTracker server ignores the values.
 
 The page of a job also puts the charts into panels by the names of the tests: `Probe`, and `Probe, fixed load` in it. The
 [pattern for the names](../README.md#the-names-of-the-tests) is enough for that.
@@ -188,7 +188,7 @@ code = suite.run(TESTS, volume=lambda: {"Database size": (database.megabytes() /
 
 The function is called before the first step, after each of the first 10 steps, then about once a minute, and at the end. It is
 always between two steps, so an exact count of millions of rows does not slow down a test. A slow function is called less often.
-It needs perftrackerlib 0.19.0, an older one ignores it.
+It needs PerfTracker 1.0.0-alpha.11, an older server ignores it.
 
 ## The containers
 
