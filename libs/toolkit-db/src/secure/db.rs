@@ -487,6 +487,17 @@ impl Db {
         self.handle.sea_internal_ref().get_database_backend()
     }
 
+    /// The most connections that the pool of this database opens, as it was
+    /// configured. All clones of this `Db` share the pool.
+    ///
+    /// For a gear that runs many transactions at once and has to leave
+    /// connections to its other work. The number says nothing about how many
+    /// connections are free.
+    #[must_use]
+    pub fn max_connections(&self) -> u32 {
+        self.handle.max_connections()
+    }
+
     /// Begin a transaction that may write, at the database's default isolation
     /// ([`Self::begin_tx_with_config`] with [`TxConfig::default`]).
     pub(crate) async fn begin_tx(&self) -> Result<DatabaseTransaction, sea_orm::DbErr> {
@@ -1260,6 +1271,59 @@ impl std::fmt::Debug for DbConn<'_> {
 pub struct DbTx<'a> {
     /// Underlying transaction borrowed for the lifetime of this handle.
     pub(crate) tx: &'a DatabaseTransaction,
+}
+
+/// The largest `lock_timeout` that `PostgreSQL` takes, in milliseconds.
+const LONGEST_LOCK_TIMEOUT_MS: u128 = i32::MAX as u128;
+
+impl DbTx<'_> {
+    /// Let each statement of this transaction that comes after this call wait
+    /// `limit` at most for a lock that another transaction holds.
+    ///
+    /// For a transaction that queues for one row with others: whoever holds the
+    /// row could otherwise keep it, and its connection, waiting without end.
+    /// The limit ends with the transaction, so it never reaches the next user of
+    /// the connection. A transaction that runs again, for example in
+    /// [`Db::transaction_with_retry`], has to set it again.
+    ///
+    /// - `PostgreSQL`: `SET LOCAL lock_timeout`. A statement that has waited too
+    ///   long fails with SQLSTATE `55P03`, and the transaction can only be rolled
+    ///   back. [`crate::contention::is_retryable_contention`] does not count this
+    ///   as contention, so nothing repeats the transaction by itself. The limit is
+    ///   for one wait. A transaction that waits for several locks can take longer.
+    /// - `SQLite`: nothing happens. There are no locks on rows, and the
+    ///   `busy_timeout` of the connection limits the wait for the other writer.
+    ///
+    /// `limit` is rounded up to whole milliseconds and is one at least, because
+    /// `PostgreSQL` takes zero for "no limit". The longest one is `i32::MAX`
+    /// milliseconds, about 24 days.
+    ///
+    /// # Errors
+    ///
+    /// - [`sea_orm::DbErr::BackendNotSupported`] on `MySQL`: its limit belongs to
+    ///   the session and would stay for the next user of the connection. The
+    ///   transaction can go on.
+    /// - The error of the database when it refuses the statement.
+    pub async fn set_lock_timeout(&self, limit: Duration) -> Result<(), DbError> {
+        use sea_orm::{ConnectionTrait, DbBackend, DbErr};
+
+        match self.tx.get_database_backend() {
+            DbBackend::Postgres => {
+                let millis = limit.as_nanos().div_ceil(1_000_000);
+                let millis = millis.clamp(1, LONGEST_LOCK_TIMEOUT_MS);
+                // The statement takes no parameter. The text has only the number.
+                let set = format!("SET LOCAL lock_timeout = {millis}");
+                self.tx.execute_unprepared(&set).await?;
+                Ok(())
+            }
+            DbBackend::Sqlite => Ok(()),
+            other => Err(DbErr::BackendNotSupported {
+                db: other.as_str(),
+                ctx: "a lock timeout for one transaction",
+            }
+            .into()),
+        }
+    }
 }
 
 impl std::fmt::Debug for DbTx<'_> {

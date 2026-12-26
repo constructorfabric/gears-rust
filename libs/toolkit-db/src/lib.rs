@@ -372,6 +372,8 @@ pub(crate) struct DbHandle {
     engine: DbEngine,
     dsn: String,
     sea: DatabaseConnection,
+    /// The most connections that the pool behind `sea` opens.
+    max_connections: u32,
     locks: advisory_locks::LockManager,
     /// `SQLite` `transaction_mode=immediate`: [`Db`]'s transactions that may write begin with
     /// `BEGIN IMMEDIATE` (see `tx_begin`). Always `false` on other engines.
@@ -426,11 +428,13 @@ impl DbHandle {
                     database_scope,
                     lock_keepalive,
                 )?;
+                let max_connections = pool.options().get_max_connections();
                 let sea = SqlxPostgresConnector::from_sqlx_postgres_pool(pool);
                 Ok(Self {
                     engine,
                     dsn: dsn.to_owned(),
                     sea,
+                    max_connections,
                     locks,
                     sqlite_begin_immediate: false,
                 })
@@ -447,11 +451,13 @@ impl DbHandle {
                     database_scope,
                     lock_keepalive,
                 )?;
+                let max_connections = pool.options().get_max_connections();
                 let sea = SqlxMySqlConnector::from_sqlx_mysql_pool(pool);
                 Ok(Self {
                     engine,
                     dsn: dsn.to_owned(),
                     sea,
+                    max_connections,
                     locks,
                     sqlite_begin_immediate: false,
                 })
@@ -534,12 +540,14 @@ impl DbHandle {
                 let pool = o.connect_with(conn_opts).await?;
                 let database_scope = advisory_locks::database_scope_from_dsn(&clean_dsn);
                 let locks = advisory_locks::LockManager::file(database_scope);
+                let max_connections = pool.options().get_max_connections();
                 let sea = SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
 
                 Ok(Self {
                     engine,
                     dsn: clean_dsn,
                     sea,
+                    max_connections,
                     locks,
                     sqlite_begin_immediate: transaction_mode
                         == sqlite::pragmas::TransactionMode::Immediate,
@@ -560,6 +568,12 @@ impl DbHandle {
     #[must_use]
     pub fn dsn(&self) -> &str {
         &self.dsn
+    }
+
+    /// The most connections that the pool opens.
+    #[must_use]
+    pub(crate) fn max_connections(&self) -> u32 {
+        self.max_connections
     }
 
     // NOTE: We intentionally do not expose raw `SQLx` pools from `DbHandle`.

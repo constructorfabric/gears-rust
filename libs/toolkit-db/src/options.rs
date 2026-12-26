@@ -112,12 +112,14 @@ impl DbConnectOptions {
                 let dsn = format!("sqlite://{filename}");
                 let database_scope = crate::advisory_locks::database_scope_from_dsn(&dsn);
                 let locks = crate::advisory_locks::LockManager::file(database_scope);
+                let max_connections = sqlx_pool.options().get_max_connections();
                 let sea = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(sqlx_pool);
 
                 let handle = DbHandle {
                     engine: crate::DbEngine::Sqlite,
                     dsn,
                     sea,
+                    max_connections,
                     locks,
                     sqlite_begin_immediate: *transaction_mode
                         == crate::sqlite::pragmas::TransactionMode::Immediate,
@@ -143,12 +145,14 @@ impl DbConnectOptions {
                     database_scope,
                     lock_keepalive,
                 )?;
+                let max_connections = sqlx_pool.options().get_max_connections();
                 let sea = sea_orm::SqlxPostgresConnector::from_sqlx_postgres_pool(sqlx_pool);
 
                 let handle = DbHandle {
                     engine: crate::DbEngine::Postgres,
                     dsn: format!("postgresql://<redacted>@{host}:{port}/{database}"),
                     sea,
+                    max_connections,
                     locks,
                     sqlite_begin_immediate: false,
                 };
@@ -172,12 +176,14 @@ impl DbConnectOptions {
                     database_scope,
                     lock_keepalive,
                 )?;
+                let max_connections = sqlx_pool.options().get_max_connections();
                 let sea = sea_orm::SqlxMySqlConnector::from_sqlx_mysql_pool(sqlx_pool);
 
                 let handle = DbHandle {
                     engine: crate::DbEngine::MySql,
                     dsn: format!("mysql://<redacted>@{host}:{port}/{database}"),
                     sea,
+                    max_connections,
                     locks,
                     sqlite_begin_immediate: false,
                 };
