@@ -43,7 +43,7 @@ Updated:  2026-08-17 by Virtuozzo International GmbH
 
 ### 1.1 Architectural Vision
 
-AM is the foundational multi-tenancy source-of-truth gear for the Gears platform. It owns the tenant hierarchy, tenant type enforcement, barrier metadata, delegated IdP user operations, and extensible tenant metadata. AM follows the standard ToolKit gear pattern under `gears/system/account-management/`: a planned SDK crate (`account-management-sdk`) exposes transport-agnostic traits and models, and a planned implementation crate (`account-management`) provides the gearifecycle, REST API, domain logic, and infrastructure adapters. A second SDK crate, `identity-resolver-sdk`, holds the first version of the contract through which authorization reads user groups. The [design of user groups](user-groups/DESIGN.md#trusted-reader-for-rbac) replaces it with the Identity Resolver, a gear of its own that AM answers as a plugin.
+AM is the foundational multi-tenancy source-of-truth gear for the Gears platform. It owns the tenant hierarchy, tenant type enforcement, barrier metadata, delegated IdP user operations, and extensible tenant metadata. AM follows the standard ToolKit gear pattern under `gears/system/account-management/`: a planned SDK crate (`account-management-sdk`) exposes transport-agnostic traits and models, and a planned implementation crate (`account-management`) provides the gearifecycle, REST API, domain logic, and infrastructure adapters. Authorization reads user groups through the [Identity Resolver](https://github.com/constructorfabric/gears-rust/pull/6984), a gear of its own. AM answers there as a plugin, see the [design of user groups](user-groups/DESIGN.md#trusted-reader-for-rbac).
 
 The architecture separates data ownership from enforcement. AM stores and validates the tenant tree structure, barrier flags, and type constraints. It does not evaluate authorization policies, generate SQL predicates, or validate bearer tokens on the per-request path. Tenant Resolver and AuthZ Resolver consume AM source-of-truth data for runtime enforcement. This separation keeps AM focused on administrative correctness while letting specialized resolvers optimize the hot path independently.
 
@@ -467,8 +467,9 @@ graph TD
         MODELS[Models + Errors]
     end
 
-    subgraph IRSDK["identity-resolver-sdk"]
-        UGR[PlatformUserGroupReadApi trait]
+    subgraph IRSDK["identity-resolver-sdk (Identity Resolver)"]
+        IRB[IdentityResolverPluginBackend trait]
+        IDB[IdentityDirectoryPluginBackend trait]
     end
 
     subgraph MODULE["account-management (ToolKit gear)"]
@@ -526,7 +527,8 @@ graph TD
     TR -.->|tenants + tenant_closure<br>via read-only DB role| DB
     AM --> BS
     AM --> AC
-    AM --> UGR
+    AM --> IRB
+    AM --> IDB
 ```
 
 #### AccountManagementGear
@@ -539,7 +541,7 @@ Entry point for the ToolKit lifecycle. Initializes all internal services, regist
 
 ##### Responsibility scope
 
-Gear lifecycle (`init()` for wiring; `lifecycle(entry = ...)` for startup bootstrap and background jobs; `CancellationToken` for graceful shutdown), REST route registration via OperationBuilder, ClientHub registration of the `AccountManagementClient` and `PlatformUserGroupReadApi` implementations, database migration registration, bootstrap orchestration on first start.
+Gear lifecycle (`init()` for wiring; `lifecycle(entry = ...)` for startup bootstrap and background jobs; `CancellationToken` for graceful shutdown), REST route registration via OperationBuilder, ClientHub registration of the `AccountManagementClient` implementation, publication and binding of the plugins for the Tenant Resolver and the Identity Resolver, database migration registration, bootstrap orchestration on first start.
 
 ##### Responsibility boundaries
 
@@ -923,21 +925,33 @@ This interface exposes raw and resolved tenant metadata keyed by registered GTS 
 
 `AccountManagementClient` is the transport-agnostic in-process contract for gear-to-gear reads and administrative calls. It mirrors the public capability groups of the REST surface, including tenant-scoped service-account create, list, rotate-secret, and revoke, but does not supersede the OpenAPI file as the public wire contract. Consumers resolve it through the global ClientHub registration so that AM remains replaceable behind a stable capability interface; the implementation delegates service-account calls to the same `ServiceAccountService` used by REST, preserving authorization and canonical-error behavior without an HTTP loopback.
 
-#### PlatformUserGroupReadApi SDK Trait
+#### Identity Resolver Plugins
 
-- **Technology**: Rust trait + ClientHub, no REST route
-- **Location**: `gears/system/account-management/identity-resolver-sdk/src/platform.rs`
-- **Status**: First version. The [Identity Resolver](https://github.com/constructorfabric/gears-rust/pull/6984) takes its place, and AM answers behind it as a plugin, see [Identity Directory](user-groups/features/feature-identity-directory.md)
-- **Behavior**: [Trusted Reads](user-groups/features/feature-trusted-reads.md)
+- **Technology**: Gears plugin (Rust trait + GTS instance + scoped ClientHub registration), no REST route of AM
+- **Contract**: `IdentityResolverPluginBackend` and `IdentityDirectoryPluginBackend` of the crate `identity-resolver-sdk`, owned by the [Identity Resolver](https://github.com/constructorfabric/gears-rust/pull/6984)
+- **Location**: `gears/system/account-management/account-management/src/identity_plugin/`
+- **Behavior**: [Identity Directory](user-groups/features/feature-identity-directory.md), and [Trusted Reads](user-groups/features/feature-trusted-reads.md) for the reader behind the complete facts
 
-The crate `identity-resolver-sdk` (package `cf-gears-identity-resolver-sdk`) exports `PlatformUserGroupReadApi`, the ID types `UserId` and `UserGroupId`, `TenantId` of the Tenant Resolver SDK, and `UserRef`, a user named by home tenant and ID. It depends on no AM crate, no IdP plugin and not on Resource Group.
+Other gears ask the Identity Resolver about users and user groups, and a plugin of the deployment answers. The setting `identity_plugin.enabled` makes AM a provider for both contracts. It is off by default, and then AM publishes no plugin. AM binds the plugins in `init`.
 
-The trait answers two questions of the gears that decide about access: which groups a user is a direct member of, and whether a group can get a role. AM registers its implementation in `init`, and it answers after AM has accepted the grant mode in `post_init`.
+The first plugin gives the complete facts: the groups that a user is a direct member of, and the state of a group with its mark `role_assignable`. It answers after AM has accepted the grant mode in `post_init`.
 
-- An answer is complete, or it is an error. The consumer must then refuse the request
+- An answer is complete, or it is an error. An outage is `ServiceUnavailable`, and never an empty set or an absent group
 - AM reads its own database with one statement for each question and asks no other gear, so a policy decision can wait for the answer without calling itself
-- The answers are not filtered by what a caller may see. Only the gear that evaluates policies and the gear that assigns roles may ask. ClientHub cannot check that
-- The consumer classifies the subject and builds a `UserRef` only for a verified user
+- The answers are the same for every caller and not filtered by what somebody may see
+- `role_assignable` says that AM asks the grant authority before it adds a member to the group. It is `true` for every group while `user_groups.grants.mode` is `required`, and for none while it is `disabled`
+
+The second plugin gives a viewer the names of users and groups, and says whether a user belongs to a tenant.
+
+- The viewer needs the same permissions as on the routes of AM: `list` on User for the users of a tenant and `read` on UserGroup for a group. The question about the tenant of a user needs `tenant_verify` on User
+- AM has one permission for all users of a tenant, so it cannot hide a single user. A group that the policy hides is left out like a missing one
+- An unknown tenant, one that is not active and one that the viewer may not see give the same `PermissionDenied`
+- The users come from the IdP with one point read each, at most eight at a time. A question ends after four seconds. One failed read fails the whole question. So one damaged record in the IdP fails every question that contains this user, until somebody repairs it
+- A question that fails leaves a line in the log (`a question of a viewer about users or groups has no answer`). It is a warning if the caller gets `ServiceUnavailable`, and an error if the caller gets `Internal`, because then asking again may not help. It has the tenant, the number of IDs (`asked`) and two more fields. `failure` is `policy`, `tenant`, `database`, `budget` for the time limit, or the kind of the failure of the IdP. `reason` says more. With `failure="tenant"` it tells the types registry (the text has `tenant type resolution`) from the database (`db error`)
+- No line of AM about these questions has the ID of a user. With `failure="invalid_record"` the IdP has a damaged record: look at the log of the IdP plugin at that time
+- `failure="another_record"` is a defect of the IdP plugin and no damaged record. The plugin returned another user than the one that AM asked for. It does not know that, so its log says nothing. The other reads of one user log both IDs in `am.user.audit`: `get_user` of the SDK client, and the check of a user before they join a group or are deleted. No REST route only reads one user
+- AM does not count these questions. The Identity Resolver does, in its metric `identity_resolver_operation` with the `operation` and the `outcome`: `denied` for a refused viewer, `viewer_unauthenticated` for a credential that is not accepted, `plugin_unavailable` for an outage, `plugin_error` for `Internal`, and `plugin_timeout` if the resolver gave up before AM
+- A refused viewer leaves no line of this kind and does not count in `am_cross_tenant_denial_total`
 
 #### IdP Provider Plugin
 
@@ -963,7 +977,8 @@ The trait answers two questions of the gears that decide about access: which gro
 | Resource Group, membership guard of AM | `MembershipGuardV1` (SDK trait via scoped ClientHub, implemented by AM; instance of `MembershipGuardSpecV1` in AM's publication) | While `user_groups.enabled` is on, AM refuses an addition to a group of the type `gts.cf.core.rg.group.v2~cf.core.am.user_group.v1~` or of a derived type, whatever the member is. Resource Group answers 403 with the reason `NATIVE_USER_GROUPS_ENABLED`. Otherwise a gear that still reads these groups would give roles to people whom AM has never checked. Everything else is admitted. Resource Group asks about additions only, so removals, deletions and AM's own cleanup go on. The answer needs no database and no call. Resource Group asks only the guards of its own process. Where it runs in another service AM is not asked, and authorization must read one source only. |
 | Tenant-lifecycle hooks (optional, registered by other gears) | `TenantLifecycleHookV1` (SDK trait via scoped ClientHub; every registered instance of `TenantLifecycleHookSpecV1` is called, as for the principal-lifecycle hooks) | Each answers whether a tenant still owns something of its gear before soft deletion and cleans up the gear's leftovers during hard-deletion. They are asked in addition to the Resource Group check, never instead of it. A registered hook that cannot be reached, fails or times out fails soft-delete with `service_unavailable` and defers hard-delete; AM never reads a missing answer as "owns nothing". |
 | Principal-lifecycle hooks (optional, registered by other gears) | `PrincipalLifecycleHookV1` (SDK trait via scoped ClientHub; every registered instance of `PrincipalLifecycleHookSpecV1` is called, one after another, each under a 30 s budget) | Each hears of a user deletion (`UserDeprovisioned`) and of a tenant name erasure (`TenantErased`), in-band: a failing hook fails the user delete or the erasure as 503 or 500 (AM repeats the event of an unfinished user deletion by itself until every hook has succeeded), and holds an erased tenant's hard delete back (deferred or parked), since that hard delete delivers `TenantErased` once more first. A hook that depends on an external system (the Keycloak plugin's reads its realm for every tenant, `shared` and `adopted` ones included) makes erasure depend on that system too. Only hooks bound in AM's process at delivery time hear an event. |
-| GTS Types Registry | `PlatformTypesRegistryApi` (SDK trait via ClientHub) | Startup publication of AM declarations (including its user-group and membership schemas) and of its membership guard for Resource Group, runtime tenant type definitions, parent-child constraint validation, and metadata schema validation. |
+| Identity Resolver (optional) | `IdentityResolverPluginBackend` and `IdentityDirectoryPluginBackend` (SDK traits via scoped ClientHub, implemented by AM; instances of `IdentityResolverPluginSpecV1` and `IdentityDirectoryPluginSpecV1` in AM's publication) | With `identity_plugin.enabled` AM answers the Identity Resolver of its process. AM never calls the resolver and has no entry for it in `deps`, so the two can start in either order. AM starts without the resolver too, and then nobody asks the plugins. AM needs the GTS types of the plugins in the types registry. A registry in the same process has them from the beginning. One in another process gets them from the gear of the resolver, and AM waits for that at startup and does not start without them. |
+| GTS Types Registry | `PlatformTypesRegistryApi` (SDK trait via ClientHub) | Startup publication of AM declarations (including its user-group and membership schemas), of its membership guard for Resource Group and of its enabled plugins, runtime tenant type definitions, parent-child constraint validation, and metadata schema validation. |
 
 **Dependency Rules** (per project conventions):
 - No circular dependencies
@@ -1615,7 +1630,8 @@ AM uses `PolicyEnforcer` as the PEP boundary. AuthZ decisions are delegated to t
 |--------|---------------|---------|
 | `create`, `read`, `update`, `delete`, `erase`, `list_children` | Tenant | Tenant lifecycle, erasure of a deleted tenant's name, and child discovery (direct, or recursive over the visible subtree) |
 | `request`, `cancel`, `reject`, `approve`, `list_own`, `list_inbound` | ConversionRequest | Create, discover, and resolve dual-consent conversion requests |
-| `create`, `update`, `delete`, `list` | User | IdP-backed user lifecycle operations exposed through the AM user proxy surface |
+| `create`, `update`, `delete`, `list` | User | IdP-backed user lifecycle operations exposed through the AM user proxy surface. `list` also gives the names of users through the Identity Resolver |
+| `tenant_verify` (permission `user_tenant_verify`) | User | Ask through the Identity Resolver whether a user belongs to a tenant. No route of AM needs it. The answer says whether a person exists, so `list` does not include it |
 | `read`, `write`, `delete`, `list` | TenantMetadata | Schema-scoped metadata CRUD and listing |
 | `create`, `list`, `rotate_secret`, `revoke` | ServiceAccount | IdP-backed machine-identity lifecycle. Per-verb rather than a read/write/delete triad: minting a credential and re-keying an existing account are separately grantable, so an operator who may rotate need not be able to create |
 | `create`, `read`, `list`, `update`, `delete` | UserGroup | Lifecycle of the user groups that a tenant owns. Each action is separately grantable. `RESOURCE_ID` is the group, so a grant can be limited to single groups; such a grant does not allow `create`, because a new group has no ID yet. `delete` also covers the read of the outcome of a deletion. It is checked against the group that the deletion is about, also when that group is gone |
@@ -1715,8 +1731,8 @@ The requests of administrators about groups and members are in the HTTP metrics 
 
 | Metric | What a rising value means | What to do |
 |--------|---------------------------|------------|
-| `am_dependency_health_total{target="user_group_reader"}`, outcome `timeout` or `unavailable` | Authorization gets no answer about the groups of a user (`op="get_direct_group_ids"`) or whether a group can get a role (`op="validate_group_principal"`), and refuses the requests that need it | Look at the database and at the pool of this gear. Compare with `am_tenant_write_wait_milliseconds`. Raise `user_groups.read_timeout_ms` only if the database is healthy and slow. If only the second question fails, look for the error about the grant mode in the log: it says what to do |
-| The same, outcome `inconsistent` | A question that fails each time: a user is in more than 10,000 groups of a tenant, or a stored value cannot be read | Read the error in the log. It names the tenant and not the user. This finds the user: `SELECT user_id, count(*) FROM user_group_memberships WHERE tenant_id = '<tenant>' GROUP BY user_id HAVING count(*) > 10000`. Remove links of that user, or repair the value |
+| `am_dependency_health_total{target="user_group_reader"}`, outcome `timeout` or `unavailable` | The Identity Resolver gets no answer about the groups of a user (`op="get_direct_group_ids"`) or the state of a group (`op="get_group_state"`), and authorization has none for the requests that need it | Look at the database and at the pool of this gear. Compare with `am_tenant_write_wait_milliseconds`. Raise `user_groups.read_timeout_ms` only if the database is healthy and slow, and keep it below `plugin_timeout_ms` of the Identity Resolver. If that one is lower, this metric stays silent, and the resolver counts the calls in its metric `identity_resolver_operation` with the outcome `plugin_timeout`. If only the second question fails, look for the error about the grant mode in the log: it says what to do |
+| The same, outcome `inconsistent` | A question that fails each time: a user is in more than 10,000 groups of a tenant, a stored value cannot be read, or a gear asks from inside a database transaction. A database error that AM cannot classify counts here too. After such an error the next question can have an answer | Each one has an error in the log with the question, the tenant and the reason (`a question about user groups has no answer`). It never names the user or the group. The caller and the Identity Resolver do not have the reason. For a value that the database driver cannot read, a warning of `am.db` comes before it, without the tenant. **Too many groups**: this finds the user: `SELECT user_id, count(*) FROM user_group_memberships WHERE tenant_id = '<tenant>' GROUP BY user_id HAVING count(*) > 10000`. Remove links of that user. **A value**: repair it. The reason names the column if AM does not know the value. **`connection requested inside active transaction`**: a defect of the gear that asks. It must ask before or after its transaction. **`unclassified database error`**: if it comes back with each question, look for a value that the driver cannot read. If it does not, it is over |
 | `am_dependency_health_total{target="grant_guard"}`, outcome `unavailable`, `timeout` or `panicked` | The grant authority does not decide. New members are refused with 503, and deletions of groups stay unfinished | Look at the gear of the grant authority. Raise `user_groups.grants.guard_timeout_ms` if it answers, but late |
 | The same, outcome `refused` | The grant authority forbids new members. It does its work, but somebody tries often | Look for the caller in the audit events `member_added` with the outcome `denied` |
 | `am_tenant_write_wait_milliseconds{limit="tenant"}` | One tenant changes groups, members or users faster than the database can take it. After 10 seconds a request gets 503 with `Retry-After` (`outcome="timeout"`). Other tenants are not affected | Ask the client for fewer changes at a time. If the log has warnings about the wait for a lock (`am.db`, with the tenant), somebody else holds a row of this tenant: look for a long transaction in the database |
@@ -1813,7 +1829,7 @@ Error-budget interpretation:
 | Conversion requests | AM | Child-side and parent-side conversion workflows |
 | User identity and tenant binding | IdP | AM orchestrates lifecycle calls but does not become the canonical store |
 | Groups of the types of Resource Group and their memberships | Resource Group | AM publishes the types of its user groups there and lets RG clean up when a tenant or a user goes. These user groups are for deployments that do not use those of AM |
-| [User groups of AM](./user-groups/DESIGN.md) and their members, the deletions of users and groups that are not over (`user_group*`, `pending_user_deprovisions`) | AM | AM REST and SDK for administrators, and the trusted reader (`PlatformUserGroupReadApi`) for authorization. Nobody else reads the tables |
+| [User groups of AM](./user-groups/DESIGN.md) and their members, the deletions of users and groups that are not over (`user_group*`, `pending_user_deprovisions`) | AM | AM REST and SDK for administrators, and the plugins of the Identity Resolver for authorization and for the names of groups. Nobody else reads the tables |
 
 AM-owned data quality expectations:
 

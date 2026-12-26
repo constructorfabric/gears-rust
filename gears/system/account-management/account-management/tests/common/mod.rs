@@ -45,6 +45,8 @@
 
 #[macro_use]
 pub mod deletion_record;
+#[macro_use]
+pub mod directory;
 pub mod driver_log;
 #[path = "../../src/test_support/event_lines.rs"]
 pub mod event_lines;
@@ -57,6 +59,7 @@ pub mod membership;
 pub mod orphans;
 #[macro_use]
 pub mod reader;
+pub mod resolver;
 pub mod rest;
 #[macro_use]
 pub mod user_retirement;
@@ -1924,23 +1927,47 @@ pub mod groups {
         groups: usize,
         users: &[Uuid],
     ) -> Vec<Uuid> {
-        let now = OffsetDateTime::now_utc();
         let ids: Vec<_> = (0..groups).map(|_| Uuid::new_v4()).collect();
-        let rows = ids.iter().map(|id| user_groups::ActiveModel {
-            tenant_id: ActiveValue::Set(tenant_id),
-            id: ActiveValue::Set(*id),
-            name: ActiveValue::Set(id.to_string()),
-            name_key: ActiveValue::Set(id.to_string()),
-            state: ActiveValue::Set(UserGroupState::Active.as_smallint()),
+        let groups = ids.iter().map(|id| StoredGroup {
+            tenant_id,
+            id: *id,
+            name: id.to_string(),
+            state: UserGroupState::Active,
+            members: users.to_vec(),
+        });
+        insert_stored_groups(provider, groups.collect()).await;
+        super::sorted(ids)
+    }
+
+    /// A group as it is in the database. Several groups of a tenant can have one
+    /// name here, although AM does not allow that.
+    pub struct StoredGroup {
+        pub tenant_id: Uuid,
+        pub id: Uuid,
+        pub name: String,
+        pub state: UserGroupState,
+        pub members: Vec<Uuid>,
+    }
+
+    /// Store these groups with their members, past every check.
+    pub async fn insert_stored_groups(provider: &AmDbProvider, groups: Vec<StoredGroup>) {
+        let now = OffsetDateTime::now_utc();
+        let rows = groups.iter().map(|group| user_groups::ActiveModel {
+            tenant_id: ActiveValue::Set(group.tenant_id),
+            id: ActiveValue::Set(group.id),
+            name: ActiveValue::Set(group.name.clone()),
+            name_key: ActiveValue::Set(group.id.to_string()),
+            state: ActiveValue::Set(group.state.as_smallint()),
             version: ActiveValue::Set(1),
             membership_revision: ActiveValue::Set(0),
             created_at: ActiveValue::Set(now),
             updated_at: ActiveValue::Set(now),
         });
-        let links = users.iter().flat_map(|user| {
-            ids.iter().map(|id| user_group_memberships::ActiveModel {
-                tenant_id: ActiveValue::Set(tenant_id),
-                group_id: ActiveValue::Set(*id),
+        let links = groups.iter().flat_map(|group| {
+            let members = group.members.iter();
+            members.map(|user| user_group_memberships::ActiveModel {
+                tenant_id: ActiveValue::Set(group.tenant_id),
+                group_id: ActiveValue::Set(group.id),
                 user_id: ActiveValue::Set(*user),
             })
         });
@@ -1952,7 +1979,6 @@ pub mod groups {
         secure_insert_many::<user_group_memberships::Entity>(links.collect(), &scope, &conn)
             .await
             .expect("insert memberships");
-        super::sorted(ids)
     }
 
     /// The users that are in any group of the tenant.
@@ -2483,6 +2509,21 @@ pub mod pg {
         /// If the server refuses the connection.
         pub async fn another_pool(&self, connections: u32) -> Arc<AmDbProvider> {
             super::pool(&format!("{}/app", self.server), connections).await
+        }
+
+        /// Another database on the same server, with the tables of AM.
+        ///
+        /// # Panics
+        ///
+        /// If the server refuses it or a migration fails.
+        pub async fn another_harness(&self, name: &str) -> super::Harness {
+            let dsn = self.database(name).await;
+            let opts = ConnectOpts {
+                max_conns: Some(2),
+                ..ConnectOpts::default()
+            };
+            let db = connect_db(&dsn, opts).await.expect("connect");
+            super::migrated(db).await.expect("migrations")
         }
 
         /// Wait until this many sessions wait for a lock.

@@ -4,16 +4,18 @@
 //! Lifecycle:
 //! - publication (`gts_publication(...)`, run by the runtime before any application `init`):
 //!   AM's and its SDK's declarations, the configured root type, AM's membership
-//!   guard for Resource Group and the optional TR-plugin instance, admitted with
-//!   the rest of the process's manifests.
+//!   guard for Resource Group and the optional instances of the TR plugin and of
+//!   the two plugins of the Identity Resolver, admitted with the rest of the
+//!   process's manifests.
 //! - `init`: validates config and the local root binding,
 //!   constructs every service over both registry APIs (wired before the
 //!   application group, local or remote), binds the membership guard and the
-//!   enabled TR plugin to their admitted instances and starts the outbox of user
+//!   enabled plugins to their admitted instances and starts the outbox of user
 //!   groups; idempotent.
 //! - `post_init`: resolves the grant guard of user groups and accepts the
-//!   configured grant mode, or stops the startup. Only then does the reader of
-//!   user groups that `init` has registered give answers.
+//!   configured grant mode, or stops the startup. Only then does the plugin for
+//!   complete facts that `init` has bound give answers. The plugin for a viewer
+//!   does not depend on the grant mode.
 //! - `serve`: runs the bootstrap saga (with its `idp_wait_timeout` and `strict`
 //!   policy), then retention/reaper/integrity/conversion/retirement ticks under
 //!   one shared cancel-token, and reports ready. A panic in any tick cancels the
@@ -47,12 +49,16 @@ use tracing::info;
 use crate::api::rest::routes as rest_routes;
 
 use account_management_sdk::{IdpPluginClient, UserGroupGrantGuardSpecV1};
-use identity_resolver_sdk::PlatformUserGroupReadApi;
+use identity_resolver_sdk::{
+    IdentityDirectoryPluginBackend, IdentityDirectoryPluginSpecV1, IdentityResolverPluginBackend,
+    IdentityResolverPluginSpecV1,
+};
 
-use crate::config::AccountManagementConfig;
+use crate::config::{AccountManagementConfig, UserGroupsConfig};
 use crate::domain::bootstrap::BootstrapService;
 use crate::domain::conversion::repo::ConversionRepo;
 use crate::domain::conversion::service::{ConversionScope, ConversionService};
+use crate::domain::directory::service::DirectoryService;
 use crate::domain::error::DomainError;
 use crate::domain::integrity_check::{IntegrityChecker, run_integrity_check_loop};
 use crate::domain::metadata::registry::MetadataSchemaRegistry;
@@ -74,12 +80,15 @@ use crate::domain::user::service::UserService;
 use crate::domain::user_group::deletion::repo::GroupDeletionRepo;
 use crate::domain::user_group::deletion::service::UserGroupDeletionService;
 use crate::domain::user_group::deletion::sweep::UserGroupDeletionSweep;
+use crate::domain::user_group::grants::GrantMode;
 use crate::domain::user_group::membership::model::AdmissionLimits;
 use crate::domain::user_group::membership::service::UserGroupMembershipService;
 use crate::domain::user_group::orphans::OrphanReport;
 use crate::domain::user_group::reader::UserGroupReader;
 use crate::domain::user_group::repo::UserGroupRepo;
 use crate::domain::user_group::service::UserGroupService;
+use crate::gts::plugin_instance;
+use crate::identity_plugin::{DIRECTORY_SEGMENT, DirectoryPlugin, FACTS_SEGMENT, FactsPlugin};
 use crate::infra::idp::LazyIdpProvider;
 use crate::infra::lease::LeaseManager;
 use crate::infra::metrics::build_default_adapter;
@@ -99,7 +108,6 @@ use crate::infra::user_group::guard::PublishedGrantGuard;
 use crate::tr_plugin::PluginImpl as TrPluginImpl;
 use resource_group_sdk::{MembershipGuardSpecV1, MembershipGuardV1};
 use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
-use toolkit::gts::PluginV1;
 use toolkit::gts_publication::GtsPublicationInputs;
 use types_registry_sdk::GtsId;
 
@@ -1021,6 +1029,7 @@ impl Gear for AccountManagementGear {
         // tr_plugin knobs the block at the bottom of `init` reads.
         let tr_plugin_enabled = cfg.tr_plugin.enabled;
         let tr_plugin_priority = cfg.tr_plugin.priority;
+        let identity_plugin_cfg = cfg.identity_plugin.clone();
         let user_groups_cfg = cfg.user_groups.clone();
 
         // Clone the enforcer for the other services before moving the
@@ -1032,6 +1041,7 @@ impl Gear for AccountManagementGear {
         let service_account_enforcer = enforcer.clone();
         let user_group_enforcer = enforcer.clone();
         let user_group_membership_enforcer = enforcer.clone();
+        let directory_enforcer = enforcer.clone();
         let metadata_enforcer = enforcer.clone();
         let conversion_enforcer = enforcer.clone();
         // Snapshot `cfg.listing.max_top` before `cfg` moves into
@@ -1092,11 +1102,7 @@ impl Gear for AccountManagementGear {
             None
         };
         if let Some(tr_plugin) = tr_publication {
-            toolkit::plugins::bind_plugin_instances::<TenantResolverPluginSpecV1, _>(
-                &ctx.client_hub(),
-                ctx.gts_publication_manifest()?.documents(),
-                &tr_plugin,
-            )?;
+            bind_to_own_instances::<TenantResolverPluginSpecV1, _>(ctx, &tr_plugin)?;
         }
 
         // Resource Group asks this guard before it adds a member to a group. It
@@ -1104,11 +1110,7 @@ impl Gear for AccountManagementGear {
         // without it, so the guard is bound whatever the setting is.
         let rg_guard: Arc<dyn MembershipGuardV1> =
             Arc::new(RgUserGroupGuard::new(user_groups_cfg.enabled));
-        toolkit::plugins::bind_plugin_instances::<MembershipGuardSpecV1, _>(
-            &ctx.client_hub(),
-            ctx.gts_publication_manifest()?.documents(),
-            &rg_guard,
-        )?;
+        bind_to_own_instances::<MembershipGuardSpecV1, _>(ctx, &rg_guard)?;
 
         // Build the conversion-request domain service alongside the
         // tenant service. The service owns the
@@ -1235,17 +1237,40 @@ impl Gear for AccountManagementGear {
             .with_metrics(Arc::clone(&metrics) as _),
         );
 
-        let user_group_reader: Arc<dyn PlatformUserGroupReadApi> = Arc::new(UserGroupReader::new(
-            Arc::new(MembershipReadRepoImpl::new(Arc::clone(&db))),
-            Arc::clone(&user_group_grants) as _,
-            std::time::Duration::from_millis(user_groups_cfg.read_timeout_ms),
-            Arc::clone(&metrics) as _,
-        ));
-
         let user_group_repo: Arc<dyn UserGroupRepo> = Arc::new(UserGroupRepoImpl::new(
             Arc::clone(&db),
             Arc::clone(user_group_outbox.outbox()),
         ));
+
+        // The Identity Resolver looks for its plugins after every `init`, so
+        // nothing here asks for it. The one for complete facts answers when
+        // `post_init` below has accepted the grant mode.
+        if identity_plugin_cfg.enabled {
+            let facts: Arc<dyn IdentityResolverPluginBackend> =
+                Arc::new(FactsPlugin::new(UserGroupReader::new(
+                    Arc::new(MembershipReadRepoImpl::new(Arc::clone(&db))),
+                    Arc::clone(&user_group_grants) as _,
+                    std::time::Duration::from_millis(user_groups_cfg.read_timeout_ms),
+                    Arc::clone(&metrics) as _,
+                )));
+            bind_to_own_instances::<IdentityResolverPluginSpecV1, _>(ctx, &facts)?;
+            let directory: Arc<dyn IdentityDirectoryPluginBackend> =
+                Arc::new(DirectoryPlugin::new(DirectoryService::new(
+                    user_point_read.clone(),
+                    Arc::clone(&repo) as _,
+                    Arc::clone(&user_group_repo),
+                    directory_enforcer,
+                )));
+            bind_to_own_instances::<IdentityDirectoryPluginSpecV1, _>(ctx, &directory)?;
+            info!(
+                vendor = %identity_plugin_cfg.vendor,
+                priority = identity_plugin_cfg.priority,
+                "account management is a provider behind the Identity Resolver"
+            );
+        } else {
+            report_identity_plugin_off(&user_groups_cfg);
+        }
+
         let user_group_service = Arc::new(UserGroupService::new(
             Arc::clone(&repo) as Arc<dyn TenantRepo>,
             Arc::clone(&user_group_repo),
@@ -1445,11 +1470,6 @@ impl Gear for AccountManagementGear {
             ));
         ctx.client_hub()
             .register::<dyn account_management_sdk::AccountManagementClient>(am_client);
-        // For the gears that decide about access. They resolve it in their
-        // `post_init`, and it answers when `post_init` below has accepted the
-        // grant mode.
-        ctx.client_hub()
-            .register::<dyn PlatformUserGroupReadApi>(user_group_reader);
 
         Ok(())
     }
@@ -1474,35 +1494,44 @@ impl Gear for AccountManagementGear {
     }
 }
 
-/// AM's co-located tenant-resolver plugin instance, as `(GTS id, document)`.
-fn tr_plugin_registration(
-    vendor: &str,
-    priority: i16,
-) -> anyhow::Result<(GtsId, serde_json::Value)> {
-    let id = TenantResolverPluginSpecV1::gts_make_instance_id(TR_PLUGIN_SEGMENT);
-    // `vendor` and `priority` are both config-driven. `vendor` defaults to
-    // `"constructorfabric"` to match `TenantResolverConfig::default()` — deploys
-    // that override `tenant-resolver.vendor` MUST also override
-    // `account-management.tr_plugin.vendor`, otherwise AM's instance is
-    // registered but never selectable. `priority` defaults well above every
-    // in-tree alternative (`rg-tr-plugin` = 50, `static-tr-plugin` = 100) so AM
-    // does NOT win selection when those plugins coexist. Full rationale lives on
-    // `config::TrPluginConfig`.
-    let instance = PluginV1::<TenantResolverPluginSpecV1> {
-        id: id.clone(),
-        vendor: vendor.to_owned(),
-        priority,
-        properties: TenantResolverPluginSpecV1,
-    };
-    let document = serde_json::to_value(&instance)
-        .map_err(|e| anyhow::anyhow!("tr-plugin: serialize instance failed: {e}"))?;
-    Ok((GtsId::try_new(id.as_ref())?, document))
+/// Leave a line that AM is no provider behind the Identity Resolver, and a warning if
+/// this deployment uses the user groups of AM.
+fn report_identity_plugin_off(user_groups: &UserGroupsConfig) {
+    info!(
+        "the plugins for the Identity Resolver are disabled by config; set \
+         `account-management.identity_plugin.enabled = true` to make account management a \
+         provider of users and groups"
+    );
+    let grant_mode = user_groups.grants.mode;
+    if user_groups.enabled || grant_mode == GrantMode::Required {
+        tracing::warn!(
+            user_groups_enabled = user_groups.enabled,
+            %grant_mode,
+            "user groups are in use and `account-management.identity_plugin.enabled` is off: \
+             authorization gets no groups from account management, so nobody has access through \
+             one. This is right only if another provider is meant to give the groups"
+        );
+    }
+}
+
+/// Bind `client` to the instances of the plugin type `P` in AM's own manifest,
+/// which was admitted before `init`.
+fn bind_to_own_instances<P, C>(ctx: &GearCtx, client: &Arc<C>) -> anyhow::Result<()>
+where
+    P: gts::GtsSchema,
+    C: ?Sized + Send + Sync + 'static,
+{
+    toolkit::plugins::bind_plugin_instances::<P, C>(
+        &ctx.client_hub(),
+        ctx.gts_publication_manifest()?.documents(),
+        client,
+    )
 }
 
 impl AccountManagementGear {
     /// The documents of the publication that are no declarations: the membership
     /// guard for Resource Group, the configured root type and, when enabled, the
-    /// TR-plugin instance.
+    /// instances of the TR plugin and of the plugins of the Identity Resolver.
     fn configured_entities(
         inputs: &GtsPublicationInputs<'_>,
     ) -> anyhow::Result<Vec<(GtsId, serde_json::Value)>> {
@@ -1515,11 +1544,25 @@ impl AccountManagementGear {
             let id = root_cfg.validated_id().map_err(anyhow::Error::msg)?;
             entities.push((GtsId::try_new(id)?, desired_root_schema(&root_cfg)?));
         }
+        // `config::TrPluginConfig` says why the vendor and the priority have the
+        // defaults that they have.
         if cfg.tr_plugin.enabled {
-            entities.push(tr_plugin_registration(
+            entities.push(plugin_instance::<TenantResolverPluginSpecV1>(
+                TR_PLUGIN_SEGMENT,
                 &cfg.tr_plugin.vendor,
                 cfg.tr_plugin.priority,
             )?);
+        }
+        if cfg.identity_plugin.enabled {
+            let (vendor, priority) = (&cfg.identity_plugin.vendor, cfg.identity_plugin.priority);
+            entities.extend([
+                plugin_instance::<IdentityResolverPluginSpecV1>(FACTS_SEGMENT, vendor, priority)?,
+                plugin_instance::<IdentityDirectoryPluginSpecV1>(
+                    DIRECTORY_SEGMENT,
+                    vendor,
+                    priority,
+                )?,
+            ]);
         }
         Ok(entities)
     }

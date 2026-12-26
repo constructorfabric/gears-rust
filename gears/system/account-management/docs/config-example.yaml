@@ -181,10 +181,17 @@ user_groups:
   # groups stays in all of them, and only cannot join another one.
   max_groups_per_user: 200
 
-  # How long AM may take to tell authorization the groups of a user, or whether
-  # a group can get a role, in milliseconds. The wait for a database connection
-  # counts too. Without an answer in time the request that needs it is refused.
+  # How long AM may take to give the Identity Resolver the groups of a user or
+  # the state of a group, in milliseconds. The wait for a database connection
+  # counts too. Without an answer in time the call is an error.
   # Range: [1, 30_000].
+  #
+  # Keep it below `plugin_timeout_ms` of the gear `identity-resolver` (5000 by
+  # default). Otherwise the resolver gives up first. Its caller gets the same
+  # error, but AM knows nothing of it: there is no warning of AM, and the metric
+  # `am_dependency_health_total` does not count the call. AM cannot check this.
+  # The other setting ends at 25000, so a value of 25000 or more here never takes
+  # effect for the plugin of AM: the resolver always gives up first.
   #
   # A read that has run out of time keeps its connection until PostgreSQL ends
   # the statement. So give the statements a limit in the database too, a little
@@ -250,3 +257,45 @@ user_groups:
     # deletion of a group is answered with 202, and AM asks again later.
     # Range: [1, 59_999], because a new member must be stored within 60 seconds.
     guard_timeout_ms: 10000
+
+# =============================================================================
+# Identity plugin — AM as a provider behind the Identity Resolver
+# =============================================================================
+# Other gears ask the gear `identity-resolver` about users and user groups, and
+# the plugin that it selects answers. Without this section AM is no provider.
+identity_plugin:
+  # true  → AM publishes two plugins. One gives authorization the groups of a user
+  #         and the state of a group. The other one gives the names of users and
+  #         groups that a viewer may see. They work only where the gear
+  #         `identity-resolver` runs in the process of AM. AM starts without that
+  #         gear too, and then nobody asks them.
+  # false → AM publishes nothing. The resolver selects another provider, or it has
+  #         none, and then every question to it is an error.
+  #
+  # Turn it on together with `user_groups.enabled`, and leave it on as long as
+  # groups of AM give access. `user_groups.enabled: false` stops only new groups
+  # and new members, and the existing links go on counting. With `false` here
+  # nobody has access through a group of AM any more. AM logs a warning at startup
+  # if this is `false` while `user_groups.enabled` is true or `grants.mode` is
+  # `required`. Then `false` is right only if another provider is meant to give
+  # the groups.
+  #
+  # At startup AM needs the GTS types of the plugins in the types registry. A
+  # registry in the same process has them from the beginning. One in another
+  # process gets them from the gear `identity-resolver`. AM waits for that, and
+  # does not start without them. It waits two minutes, or as long as
+  # `gts_publication.timeout` says, which can be up to ten minutes.
+  #
+  # AM ends a question of a viewer after four seconds. Keep `plugin_timeout_ms` of
+  # the gear `identity-resolver` above that (5000 by default). Otherwise the
+  # resolver gives up first, and the log of AM does not say why there was no answer.
+  enabled: false
+
+  # Must be the `vendor` in the configuration of `identity-resolver`. For the names
+  # it must be `directory.vendor`, if that is set there. Otherwise the resolver
+  # never selects AM. Must not be empty.
+  vendor: constructorfabric
+
+  # The resolver selects the plugin of the vendor with the lowest value. The value
+  # holds for both plugins. The static plugin has 100.
+  priority: 50

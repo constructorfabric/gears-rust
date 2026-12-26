@@ -1,4 +1,3 @@
-use identity_resolver_sdk::UserGroupId;
 use uuid::Uuid;
 
 use crate::membership_reader::population::TestUser;
@@ -13,10 +12,7 @@ fn only_the_groups_of_the_seed_are_right_each_one_once() {
         id: Uuid::nil(),
         groups: groups(&[1, 2, 3]),
     };
-    let check = |answer: &[u128]| {
-        let answer = groups(answer).into_iter().map(UserGroupId);
-        compare(&user, answer.collect())
-    };
+    let check = |answer: &[u128]| compare(&user, groups(answer));
     for right in [[1, 2, 3], [3, 1, 2]] {
         check(&right).expect("the order does not matter");
     }

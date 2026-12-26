@@ -1448,6 +1448,7 @@ dependencies = [
  "cf-gears-authz-resolver",
  "cf-gears-authz-resolver-sdk",
  "cf-gears-credstore-sdk",
+ "cf-gears-identity-resolver",
  "cf-gears-identity-resolver-sdk",
  "cf-gears-keycloak-idp-plugin",
  "cf-gears-resource-group",

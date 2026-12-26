@@ -59,6 +59,13 @@ impl Log {
         errors.map(|line| line.text.as_str()).collect()
     }
 
+    /// The lines with the level `WARN`, without those of the driver.
+    pub fn warnings(&self) -> Vec<&str> {
+        let lines = self.0.iter().filter(|line| line.statement.is_none());
+        let warnings = lines.filter(|line| line.level == Level::WARN);
+        warnings.map(|line| line.text.as_str()).collect()
+    }
+
     /// Whether any line has this text, those of the driver too.
     pub fn contains(&self, text: &str) -> bool {
         self.0.iter().any(|line| line.text.contains(text))

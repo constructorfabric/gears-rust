@@ -11,12 +11,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use sea_orm::sea_query::{Expr, Query};
 use sea_orm::{ColumnTrait, Condition, EntityTrait, FromQueryResult, Order, QuerySelect};
-use toolkit_db::secure::{ScopeError, SecureEntityExt};
+use toolkit_db::secure::SecureEntityExt;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::AmDbProvider;
-use super::helpers::{as_outage, map_scope_err};
+use super::helpers::map_read_err;
 use super::user_group::{decode_state, group_key};
 use super::user_group_grant_mode::decode_mode;
 use crate::domain::error::DomainError;
@@ -43,18 +43,9 @@ struct LinkedGroup {
 }
 
 #[derive(FromQueryResult)]
-struct Principal {
+struct ModeAndState {
     mode: i16,
     state: Option<i16>,
-}
-
-/// A statement without an answer is an outage for authorization, see
-/// [`as_outage`].
-fn map_read_err(err: ScopeError) -> DomainError {
-    map_scope_err(match err {
-        ScopeError::Db(err) => ScopeError::Db(as_outage(err)),
-        other => other,
-    })
 }
 
 #[async_trait]
@@ -84,7 +75,7 @@ impl MembershipReadRepo for MembershipReadRepoImpl {
         Ok(links.into_iter().map(|link| link.group_id).collect())
     }
 
-    async fn principal(
+    async fn mode_and_state(
         &self,
         tenant_id: Uuid,
         group_id: Uuid,
@@ -103,7 +94,7 @@ impl MembershipReadRepo for MembershipReadRepoImpl {
                     .select_only()
                     .column(user_group_grant_mode::Column::Mode)
                     .column_as(Expr::SubQuery(None, Box::new(state.into())), "state")
-                    .into_model::<Principal>()
+                    .into_model::<ModeAndState>()
             })
             .await
             .map_err(map_read_err)?;

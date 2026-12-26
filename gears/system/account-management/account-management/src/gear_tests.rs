@@ -29,7 +29,7 @@ use crate::domain::tenant::test_support::{
 
 use crate::domain::bootstrap::BootstrapService;
 use crate::domain::tenant::TenantRepo;
-use crate::gear::{handle_bootstrap_failure, join_background_tasks};
+use crate::gear::{handle_bootstrap_failure, join_background_tasks, report_identity_plugin_off};
 use crate::test_support::event_lines::contains_all;
 
 /// Test-only helper that combines bootstrap config validation + saga
@@ -202,6 +202,54 @@ async fn a_tick_that_panics_ends_the_others_and_the_log_says_what_stops() {
                 "sweeps no unfinished deletions of users and user groups",
             ],
         )
+    });
+}
+
+/// Without the plugins authorization learns nothing about the groups of AM. That is
+/// worth a warning only where somebody uses these groups.
+#[tracing_test::traced_test]
+#[test]
+fn a_provider_that_is_switched_off_is_a_warning_only_where_groups_are_used() {
+    use crate::config::{GrantsConfig, UserGroupsConfig};
+    use crate::domain::user_group::grants::GrantMode;
+    let config = |enabled: bool, mode: GrantMode| UserGroupsConfig {
+        enabled,
+        grants: GrantsConfig {
+            mode,
+            ..GrantsConfig::default()
+        },
+        ..UserGroupsConfig::default()
+    };
+
+    for (enabled, mode) in [
+        (false, GrantMode::Disabled),
+        (true, GrantMode::Disabled),
+        (false, GrantMode::Required),
+    ] {
+        report_identity_plugin_off(&config(enabled, mode));
+    }
+
+    logs_assert(|lines| {
+        let levels = lines.iter().map(|line| line.contains(" WARN "));
+        let levels: Vec<_> = levels.collect();
+        // One line that the plugins are off each time, and the warning after it.
+        if levels != [false, false, true, false, true] {
+            return Err(format!("other lines: {lines:?}"));
+        }
+        for (line, used) in [
+            (lines[2], "user_groups_enabled=true grant_mode=disabled"),
+            (lines[4], "user_groups_enabled=false grant_mode=required"),
+        ] {
+            contains_all(
+                line,
+                [
+                    used,
+                    "gets no groups from account management",
+                    "another provider",
+                ],
+            )?;
+        }
+        Ok(())
     });
 }
 

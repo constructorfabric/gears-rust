@@ -68,6 +68,9 @@ pub struct AccountManagementConfig {
     /// In-process Tenant Resolver plugin registration knobs.
     pub tr_plugin: TrPluginConfig,
 
+    /// AM as a provider behind the Identity Resolver.
+    pub identity_plugin: IdentityPluginConfig,
+
     /// Tenant-owned user groups.
     pub user_groups: UserGroupsConfig,
 }
@@ -433,6 +436,51 @@ impl Default for TrPluginConfig {
     }
 }
 
+/// AM as a provider behind the Identity Resolver, the gear that others ask about
+/// users and user groups. The section holds for every plugin that AM has for it.
+///
+/// The plugins work only where the gear `identity-resolver` runs in the process of
+/// AM. AM starts without that gear too, and then nobody asks its plugins.
+///
+/// At startup AM needs the GTS types of the plugins in the types registry. A
+/// registry in the same process has them from the beginning. One in another process
+/// gets them from the gear `identity-resolver`. AM waits for that, and does not
+/// start without them. It waits two minutes, or as long as
+/// `gts_publication.timeout` says, which can be up to ten minutes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IdentityPluginConfig {
+    /// Whether AM is a provider in this deployment. While it is off, AM
+    /// publishes no plugin. The resolver selects another one, or it has none, and
+    /// then every question to it is an error. So leave it on as long as groups of
+    /// AM give access, also while [`UserGroupsConfig::enabled`] is off: existing
+    /// links go on counting then.
+    pub enabled: bool,
+
+    /// The vendor of the published plugins. It must be the one that
+    /// `identity-resolver` has in `vendor`, or in `directory.vendor` for what a
+    /// viewer sees. Otherwise the resolver never selects AM.
+    pub vendor: String,
+
+    /// The resolver selects the plugin of the vendor with the lowest value. The
+    /// default is below the one of the static plugin (100), so that AM is
+    /// selected where both are there.
+    pub priority: i16,
+}
+
+impl Default for IdentityPluginConfig {
+    fn default() -> Self {
+        Self {
+            // Authorization has one source of groups, and the operator selects
+            // it.
+            enabled: false,
+            // The default of the Identity Resolver.
+            vendor: "constructorfabric".to_owned(),
+            priority: 50,
+        }
+    }
+}
+
 /// External `IdP` integration policy.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -507,10 +555,18 @@ pub struct UserGroupsConfig {
     /// groups stays in all of them, and only cannot join another one.
     pub max_groups_per_user: u32,
 
-    /// How long AM may take to tell authorization the groups of a user, or
-    /// whether a group can get a role, in milliseconds. 1 to 30,000. The wait
-    /// for a database connection counts too. Without an answer in time the
-    /// request that needs it fails.
+    /// How long AM may take to give the Identity Resolver the groups of a user or
+    /// the state of a group, in milliseconds. 1 to 30,000. The wait for a
+    /// database connection counts too. Without an answer in time the call is an
+    /// error, and never an empty set.
+    ///
+    /// It must be below `plugin_timeout_ms` of the gear `identity-resolver`
+    /// (5,000 by default). Otherwise the resolver gives up first and drops the
+    /// call. Its caller gets the same error, but AM knows nothing of it: there is
+    /// no warning of AM, and `am_dependency_health_total` does not count the
+    /// call. AM cannot check this, because it does not see the setting of another
+    /// gear. That setting ends at 25,000, so a value of 25,000 or more here never
+    /// takes effect for the plugin: the resolver always gives up first.
     pub read_timeout_ms: u64,
 
     /// How many members of groups AM checks once a minute, to report those who
@@ -762,6 +818,11 @@ impl AccountManagementConfig {
         if self.tr_plugin.vendor.is_empty() {
             bad.push(
                 "tr_plugin.vendor (must be non-empty; an empty string would register an instance the TR gateway can never select)",
+            );
+        }
+        if self.identity_plugin.vendor.is_empty() {
+            bad.push(
+                "identity_plugin.vendor (must be non-empty; an empty string would publish a plugin that the Identity Resolver can never select)",
             );
         }
         // Conversion sub-section: validate eagerly so a bad

@@ -41,7 +41,7 @@ use common::grant_authority::{
 };
 use common::groups::UnkeyedGroups;
 use common::*;
-use process::{Data, Process};
+use process::{Data, Process, status_of_the_resolver};
 
 const ADMIN: Uuid = Uuid::from_u128(0xCAFE);
 const USER: Uuid = Uuid::from_u128(0xA11CE);
@@ -188,8 +188,8 @@ impl Deployment {
     }
 }
 
-/// AM has said yes to the authority, and the switch begins before the authority
-/// activates the role.
+/// The authority has learned that the group is active and `role_assignable`, and
+/// the switch begins before it activates the role.
 #[tokio::test]
 async fn an_assignment_that_was_reserved_before_closing_is_found() {
     let d = Deployment::new().await;
@@ -455,16 +455,16 @@ async fn required_starts_in_both_initialization_orders() {
             ..Process::with_authority("required", Some(&authority))
         };
 
-        data.run(&process).await.expect("start");
+        let ready = data.run_while(&process, status_of_the_resolver).await;
 
+        assert_eq!(ready.expect("start"), 200);
         let gear = process.authority.expect("the gear");
         assert_eq!(gear.am_was_first.get(), Some(&am_first));
-        // The reader is there for every `post_init`, and it answers only after
-        // AM has accepted the mode in its own.
-        let in_init = am_first.then_some(503);
-        let in_post_init = Some(if am_first { 200 } else { 503 });
-        assert_eq!(gear.reader_in_init.get(), Some(&in_init));
-        assert_eq!(gear.reader_in_post_init.get(), Some(&in_post_init));
+        // The resolver has had its `post_init`, and AM answers it only after AM
+        // has accepted the mode in its own.
+        let in_post_init = if am_first { 200 } else { 503 };
+        assert_eq!(gear.resolver_in_init.get(), Some(&503));
+        assert_eq!(gear.resolver_in_post_init.get(), Some(&in_post_init));
         assert_eq!(data.stored_mode().await, Some(Required));
     }
 }
@@ -544,7 +544,7 @@ async fn assert_a_live_assignment_keeps_grants_on(am_first: bool) {
     } = data.in_am(seed).await;
     let assign = async |_: &ClientHub| {
         let assigned = authority.assign(ADMIN, tenant_id, group, OWNER).await;
-        assigned.expect("the running AM says yes")
+        assigned.expect("the group can get a role")
     };
     let running = data.run_while(&with_authority("required"), assign).await;
     let assignment = running.expect("start");

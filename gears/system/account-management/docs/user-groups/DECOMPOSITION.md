@@ -161,8 +161,7 @@ This document splits the [User Groups design](DESIGN.md) into five features. Eve
 - **Depends On**: `cpt-cf-user-groups-feature-direct-membership`
 
 - **Scope**:
-  - Direct group IDs in one indexed query, and whether a group can get a new assignment
-  - First version of the contract: the crate `identity-resolver-sdk` of AM with tenant-qualified references and `PlatformUserGroupReadApi`. Feature 2.5 replaces it
+  - Direct group IDs in one indexed query, and the state of a group with its mark `role_assignable`
   - Explicit failure on incomplete, unavailable or oversized results
   - Reader registration and readiness checks
   - Native reader benchmark and fault injection for Resource Group
@@ -198,7 +197,7 @@ This document splits the [User Groups design](DESIGN.md) into five features. Eve
   - [ ] `p1` - `cpt-cf-user-groups-component-reader`
 
 - **API**:
-  - `PlatformUserGroupReadApi`, in-process SDK only, until feature 2.5 replaces it. No REST route.
+  - None of its own. The plugin of feature 2.5 is the only way to the reader.
 
 - **Sequences**:
 
@@ -267,8 +266,8 @@ This document splits the [User Groups design](DESIGN.md) into five features. Eve
 
 - **Scope**:
   - Plugin for complete facts: the direct groups of a user, the state of a group and its mark `role_assignable`
-  - Removal of the first version of the contract with its crate in AM
-  - Plugin for a viewer (`p2`): names of users and groups, and whether a user belongs to a tenant
+  - The configuration that makes AM a provider
+  - Plugin for a viewer (`p2`): names of users and groups, and whether a user belongs to a tenant. AM has one permission for all users of a tenant, so it can hide a group and no single user
   - Permission `user_tenant_verify`
   - Conformance suites of the Identity Resolver against both plugins
 
@@ -279,7 +278,9 @@ This document splits the [User Groups design](DESIGN.md) into five features. Eve
 
 - **Requirements Covered**:
 
-  - None of its own. The plugin for complete facts gives `cpt-cf-user-groups-fr-trusted-reads` of feature 2.3 its outer contract. The PRD has no requirement for names.
+  - [ ] `p2` - `cpt-cf-user-groups-fr-viewer-names`
+
+  The plugin for complete facts gives `cpt-cf-user-groups-fr-trusted-reads` of feature 2.3 its outer contract.
 
 - **Design Principles Covered**:
 
@@ -327,5 +328,5 @@ cpt-cf-user-groups-feature-trusted-reads
 - `cpt-cf-user-groups-feature-direct-membership` requires `cpt-cf-user-groups-feature-group-management`: links reference groups and use the same write serialization, replay records and audit path.
 - `cpt-cf-user-groups-feature-trusted-reads` requires `cpt-cf-user-groups-feature-direct-membership`: it reads the links and depends on the grant mode.
 - `cpt-cf-user-groups-feature-retirement` requires `cpt-cf-user-groups-feature-trusted-reads`: keeping access during a pending deletion is a property of the reader.
-- `cpt-cf-user-groups-feature-identity-directory` requires `cpt-cf-user-groups-feature-trusted-reads`: its plugin for complete facts is the new outer contract of that reader.
+- `cpt-cf-user-groups-feature-identity-directory` requires `cpt-cf-user-groups-feature-trusted-reads`: its plugin for complete facts is the outer contract of that reader.
 - `cpt-cf-user-groups-feature-retirement` and `cpt-cf-user-groups-feature-identity-directory` are independent of each other and can be developed in parallel.

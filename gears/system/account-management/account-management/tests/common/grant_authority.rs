@@ -6,10 +6,11 @@
 //!
 //! 1. [`TestGrantAuthority::reserve`] stores an inert reservation, which blocks
 //!    the deletion of the group from then on.
-//! 2. [`TestGrantAuthority::activate`] asks AM whether the group can get a role.
-//!    Only a yes turns the reservation into an assignment. A no removes it, and
-//!    without an answer it stays a reservation. As soon as a process of AM runs
-//!    beside the authority, the question goes to its real reader, see
+//! 2. [`TestGrantAuthority::activate`] asks for the state of the group. Only a
+//!    group that is active and `role_assignable` turns the reservation into an
+//!    assignment. For every other answer it is removed, and without an answer it
+//!    stays a reservation. As soon as a process of AM runs beside the authority,
+//!    the question goes to it through the real Identity Resolver, see
 //!    [`TestGrantAuthority::ask`].
 //!
 //! [`TestGrantAuthority::assign`] does both. A test that needs something to
@@ -23,31 +24,29 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use account_management::domain::error::DomainError;
-use account_management::domain::ports::metrics::NoopMetrics;
 use account_management::domain::user_group::grants::{
     AssignmentCheck, GrantMode, GrantModeError, GrantModeRecord, GrantModeRepo, GroupRef,
     StoredGrantMode, settle_mode,
 };
-use account_management::domain::user_group::reader::UserGroupReader;
-use account_management::infra::storage::repo_impl::{
-    AmDbProvider, GrantModeRepoImpl, MembershipReadRepoImpl,
-};
+use account_management::infra::storage::repo_impl::{AmDbProvider, GrantModeRepoImpl};
 use account_management::infra::user_group::guard::PublishedGrantGuard;
 use account_management_sdk::{
     AssignmentPolicy, MemberAddition, UserGroupGrantGuard, UserGroupGrantGuardError,
     UserGroupGrantGuardSpecV1,
 };
 use async_trait::async_trait;
-use identity_resolver_sdk::{PlatformUserGroupReadApi, TenantId, UserGroupId};
+use identity_resolver_sdk::{IdentityResolverApi, UserGroupState};
 use serde_json::Value;
 use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
 use toolkit::client_hub::ClientScope;
 use toolkit::gts::PluginV1;
-use toolkit_security::{PlatformSecurityContext, SecurityContext};
+use toolkit_security::SecurityContext;
 use types_registry_sdk::GtsInstanceId;
 use uuid::Uuid;
+
+use super::resolver::{resolver, state_of};
 
 /// The reason of [`TestGrantAuthority`] for a refused member.
 pub const ROLE_NOT_ASSIGNABLE: &str = "ROLE_NOT_ASSIGNABLE";
@@ -68,15 +67,15 @@ pub enum Behavior {
 pub enum AssignError {
     /// The caller may not assign this role.
     NotAllowed,
-    /// AM said that the group cannot get a role. The reservation is gone.
+    /// The group is not active or not `role_assignable`. The reservation is gone.
     GroupNotEligible,
-    /// AM gave no answer. The reservation stays.
+    /// The state of the group is not known. The reservation stays.
     NoAnswer(String),
 }
 
 type Eligibility = Pin<Box<dyn Future<Output = Result<bool, String>> + Send>>;
 
-/// The question to AM whether a group can get a role, by tenant and group.
+/// Finds out whether a group can get a role, by tenant and group.
 type Question = Arc<dyn Fn(Uuid, Uuid) -> Eligibility + Send + Sync>;
 
 /// Something that a test lets happen while AM waits for an answer.
@@ -114,7 +113,7 @@ struct State {
     meanwhile: VecDeque<Meanwhile>,
     /// As `meanwhile`, for the question about assignments.
     during_check: VecDeque<Meanwhile>,
-    /// As `meanwhile`, for the answer of AM about a group.
+    /// As `meanwhile`, for the answer about a group.
     before_activation: VecDeque<Meanwhile>,
 }
 
@@ -125,8 +124,8 @@ pub struct TestGrantAuthority {
 }
 
 impl TestGrantAuthority {
-    /// `eligible` stands for the question to AM whether a group can get a role,
-    /// until there is an AM to [`Self::ask`].
+    /// `eligible` says whether a group can get a role, until there is a resolver
+    /// to [`Self::ask`].
     pub fn new<F, A>(policy: AssignmentPolicy, eligible: F) -> Arc<Self>
     where
         F: Fn(Uuid, Uuid) -> A + Send + Sync + 'static,
@@ -141,16 +140,16 @@ impl TestGrantAuthority {
         })
     }
 
-    /// From now on ask this reader, as the gear of an authority does after it
-    /// has resolved it in `post_init`.
-    pub fn ask(&self, am: Arc<dyn PlatformUserGroupReadApi>) {
+    /// From now on ask this resolver, as the gear of an authority does after it
+    /// has got its client in `post_init`. The answer has facts about the group.
+    /// What they mean for a role is decided here.
+    pub fn ask(&self, resolver: Arc<dyn IdentityResolverApi>) {
         *self.eligible.lock().unwrap() = Arc::new(move |tenant_id, group_id| {
-            let am = Arc::clone(&am);
+            let resolver = Arc::clone(&resolver);
             Box::pin(async move {
-                let ctx = PlatformSecurityContext::outbound_marker();
-                am.validate_group_principal(&ctx, TenantId(tenant_id), UserGroupId(group_id))
-                    .await
-                    .map_err(|err| err.to_string())
+                let answer = state_of(&*resolver, tenant_id, group_id).await;
+                let (state, role_assignable) = answer.map_err(|err| err.to_string())?;
+                Ok(state == UserGroupState::Active && role_assignable)
             })
         });
     }
@@ -202,7 +201,7 @@ impl TestGrantAuthority {
         Ok(id)
     }
 
-    /// Turn a reservation into an assignment if AM accepts the group.
+    /// Turn a reservation into an assignment if the group can get a role.
     pub async fn activate(&self, reservation: Uuid) -> Result<(), AssignError> {
         let (tenant_id, group_id) = {
             let state = self.state.lock().unwrap();
@@ -283,7 +282,7 @@ impl TestGrantAuthority {
         state.during_check.push_back(Box::pin(happens));
     }
 
-    /// Let this happen after the next answer of AM about a group that has none
+    /// Let this happen after the next answer about a group that has none
     /// yet, before the authority acts on it.
     pub fn before_activation(&self, happens: impl Future<Output = ()> + Send + 'static) {
         let mut state = self.state.lock().unwrap();
@@ -400,8 +399,8 @@ impl UserGroupGrantGuard for TestGrantAuthority {
 // ── Starts of AM ─────────────────────────────────────────────────────
 
 /// Start a process of AM with this mode beside the authority, which asks the
-/// reader of that process from then on. The error is the reason why it does not
-/// start.
+/// Identity Resolver of that process from then on. The error is the reason why it
+/// does not start.
 pub async fn start_beside(
     authority: &Arc<TestGrantAuthority>,
     db: &Arc<AmDbProvider>,
@@ -436,23 +435,8 @@ pub async fn start_with(
     let started = grants.start(&hub, &modes, cancelled).await;
     started.map_err(|err| format!("{err:#}"))?;
     let grants = Arc::new(grants);
-    authority.ask(reader(db, &grants, Duration::from_secs(30)));
+    authority.ask(resolver(db, &grants, Duration::from_secs(30)).await);
     Ok(grants)
-}
-
-/// The reader that a process of AM with this grant authority registers.
-pub fn reader(
-    db: &Arc<AmDbProvider>,
-    grants: &Arc<PublishedGrantGuard>,
-    timeout: Duration,
-) -> Arc<dyn PlatformUserGroupReadApi> {
-    let memberships = Arc::new(MembershipReadRepoImpl::new(Arc::clone(db)));
-    Arc::new(UserGroupReader::new(
-        memberships,
-        Arc::clone(grants) as _,
-        timeout,
-        Arc::new(NoopMetrics),
-    ))
 }
 
 pub async fn stored_mode(db: &Arc<AmDbProvider>) -> Option<StoredGrantMode> {

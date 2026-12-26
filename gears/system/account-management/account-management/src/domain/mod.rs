@@ -20,6 +20,7 @@ pub mod after_commit;
 pub(crate) mod authz;
 pub mod bootstrap;
 pub mod conversion;
+pub mod directory;
 pub mod error;
 pub mod idp;
 pub mod integrity_check;

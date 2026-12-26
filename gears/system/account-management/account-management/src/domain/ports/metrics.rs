@@ -246,7 +246,7 @@ pub enum DependencyOp {
     CheckMemberAddition,
     HasBlockingAssignments,
     GetDirectGroupIds,
-    ValidateGroupPrincipal,
+    GetGroupState,
 }
 
 impl DependencyOp {
@@ -271,7 +271,7 @@ impl DependencyOp {
             Self::CheckMemberAddition => "check_member_addition",
             Self::HasBlockingAssignments => "has_blocking_assignments",
             Self::GetDirectGroupIds => "get_direct_group_ids",
-            Self::ValidateGroupPrincipal => "validate_group_principal",
+            Self::GetGroupState => "get_group_state",
         }
     }
 }

@@ -19,6 +19,7 @@
 //! holds its name too.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use account_management_sdk::{UserGroupFilterField, reason};
@@ -40,7 +41,9 @@ use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::AmDbProvider;
-use super::helpers::{TxError, id_eq, map_retry_result, map_scope_err, map_scope_to_tx};
+use super::helpers::{
+    TxError, id_eq, map_read_err, map_retry_result, map_scope_err, map_scope_to_tx,
+};
 use super::reads::map_listing_error;
 use super::tenant_writers::{TenantWrite, write_in_turn};
 use crate::domain::error::DomainError;
@@ -124,6 +127,26 @@ impl UserGroupRepo for UserGroupRepoImpl {
             .map_err(map_scope_err)?
             .map(entity_to_model)
             .transpose()
+    }
+
+    async fn find_many(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        group_ids: &BTreeSet<Uuid>,
+    ) -> Result<Vec<UserGroupModel>, DomainError> {
+        let conn = self.db.conn()?;
+        let these = Condition::all()
+            .add(user_groups::Column::TenantId.eq(tenant_id))
+            .add(user_groups::Column::Id.is_in(group_ids.iter().copied()));
+        let groups = user_groups::Entity::find()
+            .secure()
+            .scope_with(scope)
+            .filter(these)
+            .all(&conn)
+            .await
+            .map_err(map_read_err)?;
+        groups.into_iter().map(entity_to_model).collect()
     }
 
     async fn list(

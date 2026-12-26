@@ -656,8 +656,9 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     ///   [`IdpUserOperationFailure::InvalidRecord`], never `NotFound`. That
     ///   includes a record without any tenant binding, also when it belongs
     ///   to a service account. It tells the caller that the id exists, which
-    ///   is acceptable: ids are random, and the caller already administers
-    ///   the tenant.
+    ///   is acceptable: ids are random, so nobody can search for such records,
+    ///   and AM tells it only to a caller who has a permission for the users or
+    ///   the members of this tenant. The caller need not administer it.
     ///
     /// Default impl returns
     /// [`IdpUserOperationFailure::UnsupportedOperation`].

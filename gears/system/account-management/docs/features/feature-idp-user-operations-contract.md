@@ -249,7 +249,7 @@ The system **MUST** expose the `IdpPluginClient` trait for `provision_user`, `up
 | `Unavailable` | No answer | `idp_unavailable` | `idp_unavailable`; nothing is recorded or deleted |
 | `UnsupportedOperation` | The provider has no point read | `idp_unsupported_operation` | `idp_unsupported_operation`; nothing is recorded or deleted |
 
-An `InvalidRecord` tells the caller that a record with this id exists, which `NotFound` hides. For a record without a tenant binding this is acceptable: ids are random, so a caller cannot search for such records, and the caller already administers the tenant it asks about. The answer is needed because "not found" would let a deletion report success for a user that still exists.
+An `InvalidRecord` tells the caller that a record with this id exists, which `NotFound` hides. For a record without a tenant binding this is acceptable: ids are random, so a caller cannot search for such records, and AM tells it only to a caller who has a permission for the users or the members of the tenant. The caller need not administer it. The answer is needed because "not found" would let a deletion report success for a user that still exists.
 
 The work of `get_user` **MUST NOT** depend on the number of users in the tenant. AM **MUST NOT** fall back to `list_users`, and a provider that can only enumerate a tenant **MUST** decline. A provider that supports user deletion therefore has to implement `get_user` too.
 

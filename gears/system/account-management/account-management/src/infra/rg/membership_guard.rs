@@ -23,9 +23,10 @@ use resource_group_sdk::{
     MembershipChange, MembershipGuardError, MembershipGuardSpecV1, MembershipGuardV1,
 };
 use serde_json::Value;
-use toolkit::gts::PluginV1;
 use toolkit_security::SecurityContext;
 use types_registry_sdk::GtsId;
+
+use crate::gts::plugin_instance;
 
 /// The GTS segment of the published instance.
 const SEGMENT: &str = "cf.core.am.rg_user_group_guard.v1";
@@ -51,9 +52,7 @@ impl RgUserGroupGuard {
     /// When the instance has no valid id or cannot be serialized.
     pub fn registration() -> anyhow::Result<(GtsId, Value)> {
         // Resource Group asks every guard, whatever its vendor and priority are.
-        let (id, document) =
-            PluginV1::<MembershipGuardSpecV1>::build_registration(SEGMENT, "constructorfabric", 0)?;
-        Ok((GtsId::try_new(id.as_ref())?, document))
+        plugin_instance::<MembershipGuardSpecV1>(SEGMENT, "constructorfabric", 0)
     }
 }
 

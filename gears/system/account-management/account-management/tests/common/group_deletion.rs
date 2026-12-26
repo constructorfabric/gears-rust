@@ -1,6 +1,6 @@
 //! A user group is deleted: through the service, the sweep and the store, with
-//! the reader for authorization and a grant authority beside it. The scenarios
-//! run on `SQLite` and on Postgres.
+//! the Identity Resolver and a grant authority beside it. The scenarios run on
+//! `SQLite` and on Postgres.
 //!
 //! Whatever happens during the check of a deletion runs in
 //! [`TestGrantAuthority::during_check`]: after the authority has made up its
@@ -510,8 +510,8 @@ impl Unchecked {
 
     /// The groups that count for the user when authorization decides.
     async fn groups_of(&self, user: Uuid) -> Vec<Uuid> {
-        let reader = self.m.reader();
-        let groups = super::reader::groups_of(&*reader, self.m.tenant, user).await;
+        let resolver = self.m.resolver().await;
+        let groups = super::resolver::groups_of(&*resolver, self.m.tenant, user).await;
         groups.expect("the groups")
     }
 }
@@ -731,7 +731,7 @@ pub async fn a_process_in_another_mode_decides_nothing(harness: Harness) {
     assert_fresh(m.add(group, user).await);
     let without_grants = m.restarted(Disabled).await;
     m.store_mode(StoredGrantMode::Required).await;
-    m.authority.ask(m.reader());
+    m.authority.ask(m.resolver().await);
     let assigned = m.authority.assign(OWNER_ADMIN, m.tenant, group, OWNER);
     assigned.await.expect("assign");
 

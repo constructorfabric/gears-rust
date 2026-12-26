@@ -8,12 +8,11 @@ use account_management::infra::storage::repo_impl::{AmDbProvider, GrantModeRepoI
 use account_management::infra::user_group::guard::PublishedGrantGuard;
 use anyhow::{Context, Result, anyhow, ensure};
 use futures::future::try_join_all;
-use identity_resolver_sdk::{PlatformUserGroupReadApi, TenantId, UserGroupId, UserId, UserRef};
+use identity_resolver_sdk::IdentityResolverApi;
 use tokio::sync::Barrier;
 use tokio_util::sync::CancellationToken;
 use toolkit::ClientHub;
-use toolkit_canonical_errors::CanonicalError;
-use toolkit_security::PlatformSecurityContext;
+use uuid::Uuid;
 
 use super::load::{Call, offer};
 use super::population::{Shape, TestUser};
@@ -21,8 +20,8 @@ use super::report::Profile;
 use super::seed;
 use super::server::{Server, connect};
 use super::statements::{Statements, counted};
-use crate::common::grant_authority::reader;
 use crate::common::pool;
+use crate::common::resolver::{groups_of, resolver};
 
 /// The default number of connections that a gear has.
 pub const POOL: u32 = 10;
@@ -35,7 +34,8 @@ pub struct Replica {
     pub name: String,
     /// The pool that the reader shares with all other work of the replica.
     pub db: Arc<AmDbProvider>,
-    reader: Arc<dyn PlatformUserGroupReadApi>,
+    /// The Identity Resolver with the plugin of AM, both in this process.
+    resolver: Arc<dyn IdentityResolverApi>,
 }
 
 /// A read that has ended. Its answer was right, or it was an error.
@@ -45,7 +45,8 @@ pub struct Read {
 }
 
 impl Replica {
-    /// Create the database, fill it and start the reader as the gear does.
+    /// Create the database, fill it and start the plugin and the resolver as their
+    /// gears do.
     pub async fn new(server: &Server, shape: &Shape, links: u64) -> Result<Self> {
         let begin = Instant::now();
         let name = format!("links_{links}");
@@ -61,7 +62,7 @@ impl Replica {
         let size = seed::fill(&admin, shape, links).await?;
         let seconds_to_load = begin.elapsed().as_secs_f64();
 
-        let reader = reader(&db, &Arc::new(grants), READ_TIMEOUT);
+        let resolver = resolver(&db, &Arc::new(grants), READ_TIMEOUT).await;
         admin.close().await?;
         Ok(Self {
             profile: Profile {
@@ -71,14 +72,14 @@ impl Replica {
             },
             name,
             db,
-            reader,
+            resolver,
         })
     }
 
     /// Every user gets exactly the groups of the seed, with one statement.
     pub async fn verify(&self, users: &[TestUser]) -> Result<()> {
         for user in users {
-            let (answer, sent) = counted(ask(&*self.reader, user)).await;
+            let (answer, sent) = counted(groups_of(&*self.resolver, user.tenant, user.id)).await;
             compare(user, answer.map_err(|err| anyhow!("{err:?}"))?)?;
             ensure!(sent.count == 1, "{} statements for one read", sent.count);
         }
@@ -94,10 +95,13 @@ impl Replica {
         rate: u32,
         window: Duration,
     ) -> Result<Vec<Call<Read>>> {
-        let (reader, asked) = (Arc::clone(&self.reader), Arc::clone(users));
+        let (resolver, asked) = (Arc::clone(&self.resolver), Arc::clone(users));
         let calls = offer(rate, window, move |number| {
-            let (reader, asked) = (Arc::clone(&reader), Arc::clone(&asked));
-            async move { counted(ask(&*reader, &asked[number % asked.len()])).await }
+            let (resolver, asked) = (Arc::clone(&resolver), Arc::clone(&asked));
+            async move {
+                let user = &asked[number % asked.len()];
+                counted(groups_of(&*resolver, user.tenant, user.id)).await
+            }
         });
         let calls = calls.await?.into_iter().enumerate();
         let compared = calls.map(|(number, call)| {
@@ -148,19 +152,9 @@ pub async fn hold_a_connection(
     held.await
 }
 
-async fn ask(
-    reader: &dyn PlatformUserGroupReadApi,
-    user: &TestUser,
-) -> Result<Vec<UserGroupId>, CanonicalError> {
-    let ctx = PlatformSecurityContext::outbound_marker();
-    let subject = UserRef::new(TenantId(user.tenant), UserId(user.id));
-    reader.get_direct_group_ids(&ctx, subject).await
-}
-
 /// Fail if the answer is not the seed: the numbers would be worth nothing. The
 /// contract promises no order, but each group only once.
-pub fn compare(user: &TestUser, answer: Vec<UserGroupId>) -> Result<()> {
-    let mut answer: Vec<_> = answer.into_iter().map(|group| group.0).collect();
+pub fn compare(user: &TestUser, mut answer: Vec<Uuid>) -> Result<()> {
     answer.sort_unstable();
     if answer != user.groups {
         let right = |group| user.groups.binary_search(group).is_ok();

@@ -26,6 +26,10 @@ use crate::domain::tenant::TenantContext;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::resolve::{resolve_active_tenant, resolve_tenant_for_cleanup};
 
+/// The point reads that run at the same time, at most, for a caller that needs many
+/// users.
+pub(crate) const PARALLEL_READS: usize = 8;
+
 /// Reads one user through [`IdpPluginClient::get_user`]. See the module docs.
 #[domain_model]
 #[derive(Clone)]
