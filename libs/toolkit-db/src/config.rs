@@ -162,6 +162,8 @@ pub struct PoolCfg {
     pub idle_timeout: Option<Duration>,
     #[serde(with = "toolkit_utils::humantime_serde::option", default)]
     pub max_lifetime: Option<Duration>,
+    /// `true` tests a connection before every use, which costs a round trip to the server each
+    /// time. `false`, the default, tests it only when it was idle for some seconds.
     pub test_before_acquire: Option<bool>,
 }
 
@@ -188,10 +190,7 @@ impl PoolCfg {
         if let Some(max_lifetime) = self.max_lifetime {
             opts = opts.max_lifetime(Some(max_lifetime));
         }
-        if let Some(test_before_acquire) = self.test_before_acquire {
-            opts = opts.test_before_acquire(test_before_acquire);
-        }
-        opts
+        crate::pool_opts::connection_test(opts, self.test_before_acquire.unwrap_or(false))
     }
 
     /// Apply pool configuration to `MySQL` pool options.
@@ -216,10 +215,7 @@ impl PoolCfg {
         if let Some(max_lifetime) = self.max_lifetime {
             opts = opts.max_lifetime(Some(max_lifetime));
         }
-        if let Some(test_before_acquire) = self.test_before_acquire {
-            opts = opts.test_before_acquire(test_before_acquire);
-        }
-        opts
+        crate::pool_opts::connection_test(opts, self.test_before_acquire.unwrap_or(false))
     }
 
     /// Apply pool configuration to `SQLite` pool options.
@@ -244,9 +240,6 @@ impl PoolCfg {
         if let Some(max_lifetime) = self.max_lifetime {
             opts = opts.max_lifetime(Some(max_lifetime));
         }
-        if let Some(test_before_acquire) = self.test_before_acquire {
-            opts = opts.test_before_acquire(test_before_acquire);
-        }
-        opts
+        crate::pool_opts::connection_test(opts, self.test_before_acquire.unwrap_or(false))
     }
 }

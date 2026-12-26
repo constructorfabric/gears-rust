@@ -700,6 +700,19 @@ async fn a_lost_data_connection_is_coordination_failed_and_a_logical_error_faile
     .await;
     pg.sql("ALTER ROLE test_retention LOGIN").await?;
     assert_eq!(lost, PassResult::CoordinationFailed);
+    // Every pooled connection of the role died, and the pass met one of them. Each of the others
+    // gives its error to one caller, so use as many as the pool can hold: the next pass has a
+    // live one.
+    let retention = parts.connections.get(RoleClass::Retention).unwrap();
+    let grant = parts
+        .authority
+        .grant(MaintenanceTask::RetentionPurge)
+        .unwrap();
+    for _ in 0..toolkit_db::ConnectOpts::default().max_conns.unwrap() {
+        crate::infra::maintenance::scope::discover_clock(retention, &grant)
+            .await
+            .ok();
+    }
     assert_eq!(
         parts.status.last(kind),
         Some(PassResult::CoordinationFailed)

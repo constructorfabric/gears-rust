@@ -1,6 +1,46 @@
 //! Pool options application trait to deduplicate configuration logic.
 
+#[cfg(any(feature = "pg", feature = "mysql", feature = "sqlite"))]
+use std::time::Duration;
+
+#[cfg(any(feature = "pg", feature = "mysql", feature = "sqlite"))]
+use sqlx::{Connection, pool::PoolOptions};
+
 use crate::ConnectOpts;
+
+/// How long a pooled connection sits idle before it is tested when it is taken again.
+///
+/// A connection in steady use skips the test, so a busy service pays nothing for it. After a pause
+/// of this length one more round trip does not matter, and it finds the connections that a restart
+/// of the database or an idle cutoff of a proxy closed meanwhile.
+#[cfg(any(feature = "pg", feature = "mysql", feature = "sqlite"))]
+pub const IDLE_TEST_AFTER: Duration = Duration::from_secs(5);
+
+/// Decide when the pool tests a connection it hands out: before every use (`always`), or only after
+/// [`IDLE_TEST_AFTER`] in the idle queue.
+///
+/// `sqlx` tests before every use unless it is told not to, so the choice is always passed on. Its
+/// test is a round trip to the server before each transaction and each single statement.
+#[cfg(any(feature = "pg", feature = "mysql", feature = "sqlite"))]
+pub fn connection_test<DB: sqlx::Database>(
+    options: PoolOptions<DB>,
+    always: bool,
+) -> PoolOptions<DB> {
+    if always {
+        return options.test_before_acquire(true);
+    }
+    options
+        .test_before_acquire(false)
+        .before_acquire(|connection, meta| {
+            Box::pin(async move {
+                if meta.idle_for >= IDLE_TEST_AFTER {
+                    // An error closes this connection, and the pool takes or opens another one.
+                    connection.ping().await?;
+                }
+                Ok(true)
+            })
+        })
+}
 
 /// Trait for applying connection options to pool builders.
 ///
@@ -29,10 +69,7 @@ impl ApplyPoolOpts<sqlx::postgres::PgPoolOptions> for sqlx::postgres::PgPoolOpti
         if let Some(t) = opts.max_lifetime {
             self = self.max_lifetime(t);
         }
-        if opts.test_before_acquire {
-            self = self.test_before_acquire(true);
-        }
-        self
+        connection_test(self, opts.test_before_acquire)
     }
 }
 
@@ -54,10 +91,7 @@ impl ApplyPoolOpts<sqlx::mysql::MySqlPoolOptions> for sqlx::mysql::MySqlPoolOpti
         if let Some(t) = opts.max_lifetime {
             self = self.max_lifetime(t);
         }
-        if opts.test_before_acquire {
-            self = self.test_before_acquire(true);
-        }
-        self
+        connection_test(self, opts.test_before_acquire)
     }
 }
 
@@ -79,9 +113,11 @@ impl ApplyPoolOpts<sqlx::sqlite::SqlitePoolOptions> for sqlx::sqlite::SqlitePool
         if let Some(t) = opts.max_lifetime {
             self = self.max_lifetime(t);
         }
-        if opts.test_before_acquire {
-            self = self.test_before_acquire(true);
-        }
-        self
+        connection_test(self, opts.test_before_acquire)
     }
 }
+
+#[cfg(all(test, any(feature = "pg", feature = "mysql", feature = "sqlite")))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "pool_opts_tests.rs"]
+mod pool_opts_tests;
