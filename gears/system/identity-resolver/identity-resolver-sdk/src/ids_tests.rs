@@ -1,8 +1,7 @@
-#![allow(clippy::expect_used)]
-
 use std::collections::{BTreeSet, HashSet};
 use std::marker::PhantomData;
 
+use serde_json::json;
 use uuid::Uuid;
 
 use super::{TenantId, UserGroupId, UserId, UserRef};
@@ -39,12 +38,20 @@ fn no_id_converts_into_another() {
 
 #[test]
 fn an_id_is_a_plain_uuid_in_json() {
-    let json = format!("\"{ID}\"");
-    assert_eq!(serde_json::to_string(&UserId(ID)).expect("JSON"), json);
-    assert_eq!(serde_json::to_string(&UserGroupId(ID)).expect("JSON"), json);
-    let user: UserId = serde_json::from_str(&json).expect("a user");
-    let group: UserGroupId = serde_json::from_str(&json).expect("a group");
+    let json = json!(ID);
+    assert_eq!(serde_json::to_value(UserId(ID)).unwrap(), json);
+    assert_eq!(serde_json::to_value(UserGroupId(ID)).unwrap(), json);
+    let user: UserId = serde_json::from_value(json.clone()).unwrap();
+    let group: UserGroupId = serde_json::from_value(json).unwrap();
     assert_eq!((user, group), (UserId(ID), UserGroupId(ID)));
+}
+
+#[test]
+fn a_reference_is_an_object_with_both_ids_in_json() {
+    let user = UserRef::new(TenantId(TENANT), UserId(ID));
+    let json = json!({ "tenant_id": TENANT, "user_id": ID });
+    assert_eq!(serde_json::to_value(user).unwrap(), json);
+    assert_eq!(serde_json::from_value::<UserRef>(json).unwrap(), user);
 }
 
 #[test]

@@ -1,0 +1,32 @@
+gdl_version = "1.0"
+
+# Every GDL field: https://github.com/constructorfabric/gearbox/blob/main/docs/gdl.md
+#
+# Gearbox product metadata for the static identity plugin.
+#
+# Projected from #[toolkit::gear]: id, runtime_caps (none).
+# Projected from this crate's own config: the vendor and priority it registers
+# itself under (`constructorfabric` / 100), which is the join key the host's
+# `vendor` selector matches against.
+
+gear(
+    deps = [],
+    source = git(url = "https://github.com/constructorfabric/gears-rust", path = "gears/system/identity-resolver/plugins/static-identity-plugin"),
+    maturity = "preview",
+    name = "Static Identity Plugin",
+    description = "Users and user groups with their names from the configuration. For dev and test.",
+    category = "core-platform-integration",
+    visibility = "internal",
+
+    package = cargo(
+        crate_name = "cf-gears-static-identity-plugin",
+        lib = "static_identity_plugin",
+        path = ".",
+    ),
+
+    # The point this plugin implements, by the GTS spec its host declares. It also
+    # implements `cf.core.identity_directory.plugin.v1~`, but this field takes one.
+    implements = "cf.core.identity_resolver.plugin.v1~",
+
+    config_schema = config(exposes = ["vendor", "priority", "users", "groups", "verifiers"]),
+)
