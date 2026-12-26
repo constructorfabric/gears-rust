@@ -165,6 +165,12 @@ redacted_string! {
     /// let token = toolkit_data_classification::SecretString::new("t-1");
     /// let header = format!("Bearer {token}");
     /// ```
+    ///
+    /// ```compile_fail
+    /// use toolkit_data_classification::SecretString;
+    ///
+    /// let is_equal = SecretString::new("t-1") == SecretString::new("t-1");
+    /// ```
     SecretString, class = "secret", noun = "secret"
 }
 

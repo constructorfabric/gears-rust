@@ -31,7 +31,9 @@ macro_rules! tests_for {
 
             #[test]
             fn zeroize_clears_the_buffer() {
+                fn is_wiped_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
                 let mut value = $name::new(VALUE);
+                is_wiped_on_drop(&value);
 
                 value.zeroize();
 
