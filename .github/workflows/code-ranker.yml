@@ -11,7 +11,7 @@ on:
       - '**/*.md'
 jobs:
   code-ranker:
-    uses: code-ranker-com/actions/.github/workflows/report.yml@v1
+    uses: code-ranker-com/actions/.github/workflows/report.yml@6f07a2fc5eaf4265723fc15fbdc62d8fe46f2915 # v1
     permissions:
       id-token: write
       contents: read
