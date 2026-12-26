@@ -1230,13 +1230,15 @@ impl<'a> Inspector<'a> {
         let mut visited = 0;
         while let Some((place, location)) = queue.pop() {
             visited += 1;
-            if visited > MAX_INSPECTED_FIELDS {
+            let children = self.visit(&place, &location);
+            queue.extend(children.into_iter().rev());
+            // Every place in the queue is visited later, so it counts already. A
+            // schema with many properties in each object fills the queue fast.
+            if visited + queue.len() > MAX_INSPECTED_FIELDS {
                 self.report("", IssueKind::TooManyFields);
                 self.result.strictest = DataClass::Secret;
                 return;
             }
-            let children = self.visit(&place, &location);
-            queue.extend(children.into_iter().rev());
         }
     }
 
