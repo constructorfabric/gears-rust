@@ -11,6 +11,10 @@ The `cf-gears-toolkit-db` crate provides:
 - SeaORM integration
 - Secure-by-default ORM wrapper (see `secure` gear)
 - Per-gear migration runner (see `migration_runner` gear)
+- `Db::max_connections()`, the size of the connection pool, for a gear that has to
+  leave connections to its other work
+- `DbTx::set_lock_timeout()`, a limit for the wait for locks in one transaction, for
+  a gear whose transactions queue for the same row
 
 ## Features
 

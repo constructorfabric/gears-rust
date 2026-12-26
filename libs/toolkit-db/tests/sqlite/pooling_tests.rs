@@ -237,6 +237,46 @@ fn test_pool_cfg_helper_methods() {
     }
 }
 
+/// Test that the database tells how many connections its pool may open, whoever
+/// has built the pool and wherever the number comes from.
+#[tokio::test]
+#[cfg(feature = "sqlite")]
+async fn test_max_connections_is_that_of_the_pool() {
+    let temp_dir = TempDir::new().unwrap();
+    let figment = Figment::new().merge(Serialized::defaults(serde_json::json!({
+        "gears": {
+            "configured": {
+                "database": { "engine": "sqlite", "file": "a.db", "pool": { "max_conns": 7 } }
+            },
+            "without_a_pool_section": {
+                "database": { "engine": "sqlite", "file": "b.db" }
+            },
+            // Each connection would be a database of its own.
+            "in_memory": {
+                "database": { "dsn": "sqlite::memory:", "pool": { "max_conns": 7 } }
+            }
+        }
+    })));
+    let manager = DbManager::from_figment(figment, temp_dir.path().to_path_buf()).unwrap();
+    for (gear, expected) in [
+        ("configured", 7),
+        ("without_a_pool_section", 10),
+        ("in_memory", 1),
+    ] {
+        let db = manager.get(gear).await.unwrap().expect("a database");
+        assert_eq!(db.max_connections(), expected, "{gear}");
+    }
+
+    let opts = toolkit_db::ConnectOpts {
+        max_conns: Some(3),
+        ..Default::default()
+    };
+    let db = toolkit_db::connect_db("sqlite::memory:", opts)
+        .await
+        .unwrap();
+    assert_eq!(db.max_connections(), 3);
+}
+
 /// Test partial pool configuration (only some fields specified).
 #[tokio::test]
 #[cfg(feature = "sqlite")]

@@ -141,6 +141,45 @@ async fn cte_shapes_are_valid_sql_mysql() -> Result<()> {
     run_cte_suite(&dut.url).await
 }
 
+#[cfg(feature = "pg")]
+#[tokio::test]
+async fn max_connections_is_that_of_the_pool_postgres() -> Result<()> {
+    let dut = common::bring_up_postgres().await?;
+    run_max_connections_suite(&dut.url).await
+}
+
+#[cfg(feature = "mysql")]
+#[tokio::test]
+async fn max_connections_is_that_of_the_pool_mysql() -> Result<()> {
+    let dut = common::bring_up_mysql().await?;
+    run_max_connections_suite(&dut.url).await
+}
+
+/// Both ways to build a pool: from a bare DSN and from a gear's configuration.
+/// `tests/sqlite/pooling_tests.rs` has the same for `SQLite`, where a database in
+/// memory gets one connection only.
+#[cfg(any(feature = "pg", feature = "mysql"))]
+async fn run_max_connections_suite(database_url: &str) -> Result<()> {
+    let opts = toolkit_db::ConnectOpts {
+        max_conns: Some(3),
+        ..Default::default()
+    };
+    let db = toolkit_db::connect_db(database_url, opts).await?;
+    assert_eq!(db.max_connections(), 3);
+
+    let cfg = toolkit_db::DbConnConfig {
+        dsn: Some(toolkit_utils::SecretString::new(database_url)),
+        pool: Some(toolkit_db::PoolCfg {
+            max_conns: Some(4),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let db = toolkit_db::build_db(cfg, None).await?;
+    assert_eq!(db.max_connections(), 4);
+    Ok(())
+}
+
 /// Applies the identical outbox DDL twice over the same database.
 ///
 /// This is the crash-before-recording-then-retry path: every `CREATE TABLE` and

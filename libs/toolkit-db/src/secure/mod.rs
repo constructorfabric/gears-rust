@@ -112,6 +112,9 @@ pub mod docs;
 #[allow(clippy::module_inception)]
 mod entity_traits;
 mod error;
+#[cfg(all(test, any(feature = "pg", feature = "mysql", feature = "sqlite")))]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod lock_timeout_tests;
 #[cfg(all(test, feature = "pgq"))]
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "pgq_tests.rs"]
