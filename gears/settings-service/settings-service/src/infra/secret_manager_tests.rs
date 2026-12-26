@@ -7,11 +7,14 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use credstore_sdk::{
-    CredStoreClientV1, CredStoreError, GetSecretResponse, SecretRef, SecretValue, SharingMode,
-    TenantId, WriteOptions, WritePrecondition,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
+    Secret, SecretListItem, SecretRef, SecretValidator, SecretValue, SecretWrite, SharingMode,
+    TenantId, Validator, WritePrecondition,
 };
 use secrecy::ExposeSecret;
 use serde_json::json;
+use toolkit_canonical_errors::{CanonicalError, Http, resource_error};
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -20,6 +23,48 @@ use crate::domain::error::DomainError;
 use crate::domain::ports::SecretManager;
 
 const KEY: &str = "gts.cf.core.settings.setting_type.v1~cf.demo.security.api_token.v1~";
+
+#[resource_error(gts_id!("cf.core.credstore.credential.v1~"))]
+struct CredentialScope;
+
+fn not_found() -> CanonicalError {
+    CredentialScope::not_found("credential not found")
+        .with_resource("credential")
+        .create()
+}
+
+fn already_exists() -> CanonicalError {
+    CredentialScope::already_exists("credential already exists")
+        .with_resource("credential")
+        .create()
+}
+
+fn type_required() -> CanonicalError {
+    CredentialScope::invalid_argument()
+        .with_field_violation(
+            "type",
+            "a create must name the secret type",
+            credstore_sdk::field::TYPE_REQUIRED,
+        )
+        .create()
+}
+
+fn precondition_failed() -> CanonicalError {
+    CredentialScope::aborted("write precondition failed")
+        .with_reason(credstore_sdk::reason::aborted::OPTIMISTIC_LOCK_FAILURE)
+        .create()
+}
+
+fn secret_expired() -> CanonicalError {
+    CredentialScope::failed_precondition()
+        .with_precondition_violation(
+            "secret",
+            "the credential's secret has expired",
+            credstore_sdk::reason::failed_precondition::SECRET_EXPIRED,
+        )
+        .with_override(Http::status_code(409))
+        .create()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Slot {
@@ -39,6 +84,8 @@ struct MemoryCredStore {
     /// decides which principal type the grant is looked up for.
     presented_subject_types: Mutex<Vec<Option<String>>>,
     down: std::sync::atomic::AtomicBool,
+    /// When set, the store reports every stored secret as expired.
+    expired: std::sync::atomic::AtomicBool,
 }
 
 impl MemoryCredStore {
@@ -69,11 +116,11 @@ impl MemoryCredStore {
         self.presented_subject_types.lock().expect("lock").clone()
     }
 
-    fn check(&self) -> Result<(), CredStoreError> {
+    fn check(&self) -> Result<(), CanonicalError> {
         if self.down.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(CredStoreError::service_unavailable(
-                "credstore-db-7.internal:5432 refused",
-            ));
+            return Err(CanonicalError::service_unavailable()
+                .with_detail("credstore-db-7.internal:5432 refused")
+                .create());
         }
         Ok(())
     }
@@ -84,67 +131,105 @@ impl MemoryCredStore {
 }
 
 #[async_trait]
-impl CredStoreClientV1 for MemoryCredStore {
-    async fn get(
+impl CredStoreClientV2 for MemoryCredStore {
+    async fn get_record(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+    ) -> Result<Option<Credential>, CanonicalError> {
+        // The gear reads values only; the record read is not part of its path.
+        Err(CanonicalError::internal("record read not modelled").create())
+    }
+
+    async fn get_secret(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
+    ) -> Result<Option<Secret>, CanonicalError> {
         self.check()?;
         let slot = self.slot(ctx, key, SharingMode::Private);
+        if self.expired.load(std::sync::atomic::Ordering::SeqCst)
+            && self.entries.lock().expect("lock").contains_key(&slot)
+        {
+            return Err(secret_expired());
+        }
         Ok(self
             .entries
             .lock()
             .expect("lock")
             .get(&slot)
-            .map(|bytes| GetSecretResponse {
-                value: SecretValue::new(bytes.clone()),
-                id: Uuid::new_v4(),
-                owner_tenant_id: TenantId(slot.tenant),
-                sharing: SharingMode::Private,
-                is_inherited: false,
-                version: 1,
-                secret_type: "gts.cf.core.credstore.secret.v1~generic.v1~".to_owned(),
+            .map(|bytes| Secret {
+                reference: key.clone(),
+                secret_type: "gts.cf.core.credstore.credential.v1~cf.core.credstore.generic.v1~"
+                    .to_owned(),
                 expires_at: None,
+                secret: SecretValue::new(bytes.clone()),
+                validator: SecretValidator::Strong(Validator {
+                    id: Uuid::new_v4(),
+                    version: 1,
+                }),
             }))
     }
 
-    async fn put_opts(
+    async fn get_secret_within(
         &self,
-        ctx: &SecurityContext,
-        key: &SecretRef,
-        value: SecretValue,
-        sharing: SharingMode,
-        precondition: WritePrecondition,
-        _opts: WriteOptions,
-    ) -> Result<(), CredStoreError> {
-        self.check()?;
-        let slot = self.slot(ctx, key, sharing);
-        let mut entries = self.entries.lock().expect("lock");
-        if !entries.contains_key(&slot) {
-            return Err(CredStoreError::NotFound);
-        }
-        assert!(matches!(precondition, WritePrecondition::Exists));
-        entries.insert(slot, value.as_bytes().to_vec());
-        Ok(())
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        // The gear reads as the owner, with no owner bound.
+        Err(CanonicalError::internal("bounded read not modelled").create())
     }
 
-    async fn create_opts(
+    async fn put(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        value: SecretValue,
-        sharing: SharingMode,
-        _opts: WriteOptions,
-    ) -> Result<(), CredStoreError> {
+        write: CredentialWrite,
+        precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
         self.check()?;
-        let slot = self.slot(ctx, key, sharing);
+        let slot = self.slot(ctx, key, write.sharing);
+        let value = match write.secret {
+            SecretWrite::Set(v) => v.as_bytes().to_vec(),
+            SecretWrite::Null => Vec::new(),
+        };
         let mut entries = self.entries.lock().expect("lock");
-        if entries.contains_key(&slot) {
-            return Err(CredStoreError::Conflict);
-        }
-        entries.insert(slot, value.as_bytes().to_vec());
-        Ok(())
+        let created = match precondition {
+            PutPrecondition::CreateOnly => {
+                if write.secret_type.is_none() {
+                    return Err(type_required());
+                }
+                if entries.contains_key(&slot) {
+                    return Err(already_exists());
+                }
+                true
+            }
+            PutPrecondition::Exists | PutPrecondition::Matches(_) => {
+                if !entries.contains_key(&slot) {
+                    return Err(precondition_failed());
+                }
+                false
+            }
+        };
+        entries.insert(slot, value);
+        Ok(PutOutcome {
+            created,
+            validator: Validator {
+                id: Uuid::new_v4(),
+                version: 1,
+            },
+        })
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
+        _precondition: WritePrecondition,
+    ) -> Result<Validator, CanonicalError> {
+        Err(CanonicalError::internal("patch not modelled").create())
     }
 
     async fn delete(
@@ -152,7 +237,7 @@ impl CredStoreClientV1 for MemoryCredStore {
         ctx: &SecurityContext,
         key: &SecretRef,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
+    ) -> Result<(), CanonicalError> {
         self.check()?;
         let slot = self.slot(ctx, key, SharingMode::Private);
         self.entries
@@ -160,13 +245,29 @@ impl CredStoreClientV1 for MemoryCredStore {
             .expect("lock")
             .remove(&slot)
             .map(|_| ())
-            .ok_or(CredStoreError::NotFound)
+            .ok_or_else(not_found)
+    }
+
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        Err(CanonicalError::internal("list not modelled").create())
+    }
+
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        _query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        Err(CanonicalError::internal("list_secrets not modelled").create())
     }
 }
 
 fn manager() -> (Arc<MemoryCredStore>, CredStoreSecretManager) {
     let store = Arc::new(MemoryCredStore::default());
-    let manager = CredStoreSecretManager::new(Arc::clone(&store) as Arc<dyn CredStoreClientV1>);
+    let manager = CredStoreSecretManager::new(Arc::clone(&store) as Arc<dyn CredStoreClientV2>);
     (store, manager)
 }
 
@@ -356,6 +457,26 @@ async fn an_absent_entry_is_not_found_on_the_value_and_a_down_store_is_unavailab
 }
 
 #[tokio::test]
+async fn an_expired_secret_is_not_revealed_and_never_falls_back() {
+    let (store, manager) = manager();
+    let tenant = Uuid::new_v4();
+    let reference = store_new(&manager, KEY, tenant, &json!("stale"))
+        .await
+        .expect("stored");
+    store
+        .expired
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let err = manager
+        .resolve_plaintext(KEY, tenant, &reference)
+        .await
+        .expect_err("expired");
+    assert!(
+        matches!(err, DomainError::NotFound { resource } if resource == settings_service_sdk::gts::VALUE_SCHEMA),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
 async fn delete_releases_the_entry_and_an_absent_entry_is_already_done() {
     let (store, manager) = manager();
     let tenant = Uuid::new_v4();
@@ -388,7 +509,7 @@ async fn another_principal_in_the_same_tenant_reads_nothing_back() {
         .build()
         .expect("context");
     let found = store
-        .get(&user, &SecretRef::new(reference).expect("ref"))
+        .get_secret(&user, &SecretRef::new(reference).expect("ref"))
         .await
         .expect("asked");
     assert!(found.is_none());
@@ -411,6 +532,22 @@ fn the_store_context_names_the_gear_principal_the_value_s_tenant_and_the_first_p
         ctx.subject_type(),
         Some("gts.cf.core.security.subject_service.v1~")
     );
+}
+
+/// Lost for good, not a store that is down: the caller must not be told to
+/// try again.
+#[tokio::test]
+async fn a_lost_stored_value_is_an_internal_error() {
+    let manager = CredStoreSecretManager::new(Arc::new(
+        credstore_sdk::test_util::MockCredStoreClient::always_failing(),
+    ));
+    let tenant = Uuid::new_v4();
+    let reference = manager.reference(KEY, tenant);
+    let err = manager
+        .resolve_plaintext(KEY, tenant, &reference)
+        .await
+        .expect_err("lost");
+    assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
 }
 
 #[tokio::test]

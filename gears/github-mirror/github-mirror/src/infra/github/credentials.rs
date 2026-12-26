@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use credstore_sdk::{CredStoreClientV1, CredStoreError, SecretRef, SharingMode};
+use credstore_sdk::{
+    CredStoreClientV2, CredStoreError, Credential, Secret, SecretRef, SecretValidator, SharingMode,
+};
 use github_mirror_sdk::CredentialRef;
 use tokio::sync::Semaphore;
 use toolkit_security::SecurityContext;
@@ -51,7 +53,7 @@ struct Kept {
 /// client while any sync holds it, so the token keeps one controller.
 /// Only a client nobody holds any more is forgotten.
 pub struct CredentialClients {
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
     settings: ClientSettings,
     capacity: NonZeroUsize,
     clients: Mutex<Clients>,
@@ -111,7 +113,7 @@ impl Clients {
 impl CredentialClients {
     #[must_use]
     pub fn new(
-        credstore: Arc<dyn CredStoreClientV1>,
+        credstore: Arc<dyn CredStoreClientV2>,
         settings: ClientSettings,
         capacity: NonZeroUsize,
     ) -> Self {
@@ -139,7 +141,11 @@ impl CredentialClients {
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Read the secret `reference` names, as `ctx`.
+    /// Read the secret `reference` names, as `ctx`: the record first, for its
+    /// sharing mode (the value does not carry it), then the value. The caller
+    /// needs both `read` and `read_secret`. A value served under another
+    /// record than the one checked is refused: a private record created
+    /// between the two reads would otherwise slip past the sharing check.
     async fn token(
         &self,
         ctx: &SecurityContext,
@@ -147,21 +153,22 @@ impl CredentialClients {
     ) -> Result<SecretString, DomainError> {
         let key = SecretRef::new(reference.key.clone()).map_err(|e| DomainError::Validation {
             field: "credential_key".to_owned(),
-            message: format!("not a credential-store key: {e}"),
+            message: format!("not a credential-store key: {}", CredStoreError::from(e)),
         })?;
-        let found = self
+        let no_secret = || DomainError::Validation {
+            field: "credential_key".to_owned(),
+            message: format!(
+                "the credential store holds no secret `{}` the caller can read",
+                reference.key
+            ),
+        };
+        let record = self
             .credstore
-            .get(ctx, &key)
+            .get_record(ctx, &key)
             .await
-            .map_err(|e| store_error(&reference.key, &e))?
-            .ok_or_else(|| DomainError::Validation {
-                field: "credential_key".to_owned(),
-                message: format!(
-                    "the credential store holds no secret `{}` the caller can read",
-                    reference.key
-                ),
-            })?;
-        if matches!(found.sharing, SharingMode::Private) {
+            .map_err(|e| store_error(&reference.key, &CredStoreError::from(e)))?
+            .ok_or_else(no_secret)?;
+        if matches!(record.sharing, SharingMode::Private) {
             return Err(DomainError::Validation {
                 field: "credential_key".to_owned(),
                 message: format!(
@@ -170,7 +177,22 @@ impl CredentialClients {
                 ),
             });
         }
-        let token = std::str::from_utf8(found.value.as_bytes())
+        let found = self
+            .credstore
+            .get_secret(ctx, &key)
+            .await
+            .map_err(|e| store_error(&reference.key, &CredStoreError::from(e)))?
+            .ok_or_else(no_secret)?;
+        if !same_record(&record, &found) {
+            return Err(DomainError::Unavailable {
+                message: format!(
+                    "the credential `{}` changed while it was being read; try again",
+                    reference.key
+                ),
+                retry_after_secs: None,
+            });
+        }
+        let token = std::str::from_utf8(found.secret.as_bytes())
             .ok()
             .filter(|token| !token.is_empty())
             .ok_or_else(|| DomainError::Validation {
@@ -217,13 +239,28 @@ impl CredentialClients {
     }
 }
 
+/// Whether `secret` was served under the state of the caller's own record
+/// that `record` shows. Without an own record both reads resolved to an
+/// ancestor's one, which is never private.
+fn same_record(record: &Credential, secret: &Secret) -> bool {
+    match (&record.own, &secret.validator) {
+        (Some(own), SecretValidator::Strong(validator)) => own.validator == *validator,
+        (None, SecretValidator::Weak(_)) => true,
+        _ => false,
+    }
+}
+
 /// What a failed credential-store read becomes. The store's own text names
 /// no secret value, and is redacted on the way out regardless.
 fn store_error(key: &str, error: &CredStoreError) -> DomainError {
     match error {
-        CredStoreError::AccessDenied => {
+        CredStoreError::PermissionDenied => {
             DomainError::Forbidden(format!("the caller may not read the credential `{key}`"))
         }
+        CredStoreError::SecretExpired => DomainError::Validation {
+            field: "credential_key".to_owned(),
+            message: format!("the secret `{key}` has expired"),
+        },
         CredStoreError::NotFound => DomainError::Validation {
             field: "credential_key".to_owned(),
             message: format!("the credential store holds no secret `{key}` the caller can read"),

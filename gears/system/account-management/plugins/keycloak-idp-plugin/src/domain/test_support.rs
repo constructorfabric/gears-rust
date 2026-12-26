@@ -2,8 +2,8 @@
 //!
 //! Only compiled under `#[cfg(test)]`. Provides:
 //!
-//! - [`StubCredStore`] — no-op `CredStoreClientV1` (every `get` returns `None`).
-//! - [`ConfigurableStubCS`] — keyed-map `CredStoreClientV1` for tests that
+//! - [`StubCredStore`] — no-op `CredStoreClientV2` (every `get` returns `None`).
+//! - [`ConfigurableStubCS`] — keyed-map `CredStoreClientV2` for tests that
 //!   need predetermined `get` responses.
 //! - [`keycloak_cfg`]`(base_url)` — minimal valid `KeycloakConfig` builder.
 //! - [`noop_metrics_*`]`()` typed-port accessors — one `Arc<dyn ...Port>`
@@ -16,10 +16,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use credstore_sdk::{
-    CredStoreClientV1, CredStoreError, GetSecretResponse, SecretRef, SecretValue, SharingMode,
-    TenantId, WritePrecondition,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
+    Secret, SecretListItem, SecretRef, SecretValidator, SecretValue, TenantId, Validator,
+    WritePrecondition,
 };
+use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_macros::domain_model;
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -84,7 +87,42 @@ impl SaOpMetricsPort for NoopMetrics {
     fn sa_op_duration(&self, _op: SaOp, _secs: f64) {}
 }
 
-/// No-op `CredStoreClientV1` — every `get` returns `Ok(None)`.
+#[resource_error(gts_id!("cf.core.credstore.credential.v1~"))]
+struct CredentialScope;
+
+/// Canonical `NotFound` as the credstore gear emits it.
+#[must_use]
+pub fn cs_not_found() -> CanonicalError {
+    CredentialScope::not_found("credential not found")
+        .with_resource("credential")
+        .create()
+}
+
+/// Canonical `AlreadyExists` (a `CreateOnly` put over an existing record).
+#[must_use]
+pub fn cs_already_exists() -> CanonicalError {
+    CredentialScope::already_exists("credential already exists")
+        .with_resource("credential")
+        .create()
+}
+
+/// Canonical `Aborted` / `OPTIMISTIC_LOCK_FAILURE` (a failed write precondition).
+#[must_use]
+pub fn cs_precondition_failed() -> CanonicalError {
+    CredentialScope::aborted("write precondition failed")
+        .with_reason(credstore_sdk::reason::aborted::OPTIMISTIC_LOCK_FAILURE)
+        .create()
+}
+
+/// Canonical `ServiceUnavailable` with `detail`.
+#[must_use]
+pub fn cs_unavailable(detail: &str) -> CanonicalError {
+    CanonicalError::service_unavailable()
+        .with_detail(detail)
+        .create()
+}
+
+/// No-op `CredStoreClientV2` — every read returns `Ok(None)`.
 ///
 /// Suitable for Shared-mode tests that never resolve a `SecretSource::OpenBaoRef`
 /// (the bootstrap path uses the inline secret carried on the parsed config).
@@ -92,23 +130,37 @@ impl SaOpMetricsPort for NoopMetrics {
 pub struct StubCredStore;
 
 #[async_trait]
-impl CredStoreClientV1 for StubCredStore {
-    async fn create(
+impl CredStoreClientV2 for StubCredStore {
+    async fn get_secret_within(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        value: SecretValue,
-        sharing: SharingMode,
-    ) -> Result<(), CredStoreError> {
-        self.put(ctx, key, value, sharing, WritePrecondition::Exists)
-            .await
+        _bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        self.get_secret(ctx, key).await
     }
 
-    async fn get(
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        Ok(Page::empty(query.limit.unwrap_or(0)))
+    }
+
+    async fn get_record(
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
+    ) -> Result<Option<Credential>, CanonicalError> {
+        Ok(None)
+    }
+
+    async fn get_secret(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError> {
         Ok(None)
     }
 
@@ -116,11 +168,29 @@ impl CredStoreClientV1 for StubCredStore {
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-        _value: SecretValue,
-        _sharing: SharingMode,
+        _write: CredentialWrite,
+        _precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        Ok(PutOutcome {
+            created: true,
+            validator: Validator {
+                id: Uuid::nil(),
+                version: 1,
+            },
+        })
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
-        Ok(())
+    ) -> Result<Validator, CanonicalError> {
+        Ok(Validator {
+            id: Uuid::nil(),
+            version: 1,
+        })
     }
 
     async fn delete(
@@ -128,21 +198,29 @@ impl CredStoreClientV1 for StubCredStore {
         _ctx: &SecurityContext,
         _key: &SecretRef,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
+    ) -> Result<(), CanonicalError> {
         Ok(())
+    }
+
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        Ok(Page::empty(query.limit.unwrap_or(0)))
     }
 }
 
 /// Configurable stub keyed by `SecretRef`.
 ///
 /// Adopted-mode tests seed a response for the per-realm `OpenBao` key so
-/// `realm_client(...)` can resolve the secret. `GetSecretResponse` is not
-/// `Clone` (contains `SecretValue`), so each entry is `take()`n on first
+/// `realm_client(...)` can resolve the secret via `get_secret`. `Secret` is
+/// not `Clone` (contains `SecretValue`), so each entry is `take()`n on first
 /// match — fine because the factory caches the resulting token.
 #[domain_model]
 #[derive(Default)]
 pub struct ConfigurableStubCS {
-    pub responses: Mutex<HashMap<String, GetSecretResponse>>,
+    pub responses: Mutex<HashMap<String, Secret>>,
 }
 
 impl ConfigurableStubCS {
@@ -151,15 +229,15 @@ impl ConfigurableStubCS {
         let mut map = HashMap::new();
         map.insert(
             key.to_owned(),
-            GetSecretResponse {
-                value: SecretValue::from(value),
-                id: uuid::Uuid::nil(),
+            Secret {
+                reference: SecretRef::new(key).expect("valid SecretRef"),
                 secret_type: String::new(),
                 expires_at: None,
-                owner_tenant_id: TenantId::nil(),
-                sharing: SharingMode::Tenant,
-                is_inherited: false,
-                version: 1,
+                secret: SecretValue::from(value),
+                validator: SecretValidator::Strong(Validator {
+                    id: Uuid::nil(),
+                    version: 1,
+                }),
             },
         );
         Self {
@@ -169,23 +247,37 @@ impl ConfigurableStubCS {
 }
 
 #[async_trait]
-impl CredStoreClientV1 for ConfigurableStubCS {
-    async fn create(
+impl CredStoreClientV2 for ConfigurableStubCS {
+    async fn get_secret_within(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-        value: SecretValue,
-        sharing: SharingMode,
-    ) -> Result<(), CredStoreError> {
-        self.put(ctx, key, value, sharing, WritePrecondition::Exists)
-            .await
+        _bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        self.get_secret(ctx, key).await
     }
 
-    async fn get(
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        Ok(Page::empty(query.limit.unwrap_or(0)))
+    }
+
+    async fn get_record(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+    ) -> Result<Option<Credential>, CanonicalError> {
+        Ok(None)
+    }
+
+    async fn get_secret(
         &self,
         _ctx: &SecurityContext,
         key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
+    ) -> Result<Option<Secret>, CanonicalError> {
         Ok(self.responses.lock().remove(key.as_ref()))
     }
 
@@ -193,11 +285,29 @@ impl CredStoreClientV1 for ConfigurableStubCS {
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-        _value: SecretValue,
-        _sharing: SharingMode,
+        _write: CredentialWrite,
+        _precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        Ok(PutOutcome {
+            created: true,
+            validator: Validator {
+                id: Uuid::nil(),
+                version: 1,
+            },
+        })
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
-        Ok(())
+    ) -> Result<Validator, CanonicalError> {
+        Ok(Validator {
+            id: Uuid::nil(),
+            version: 1,
+        })
     }
 
     async fn delete(
@@ -205,8 +315,16 @@ impl CredStoreClientV1 for ConfigurableStubCS {
         _ctx: &SecurityContext,
         _key: &SecretRef,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
+    ) -> Result<(), CanonicalError> {
         Ok(())
+    }
+
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        Ok(Page::empty(query.limit.unwrap_or(0)))
     }
 }
 

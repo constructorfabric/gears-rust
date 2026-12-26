@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use authz_resolver_sdk::AuthZResolverApi;
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use oagw_sdk::api::ServiceGatewayClientV1;
 use serde_json::{Value, json};
 use tenant_resolver_sdk::{TenantId, TenantResolverClient};
@@ -95,7 +95,7 @@ fn hub_over(tenants: MockTenantResolverClient, registry: MockTypesRegistry) -> A
 fn hub_with(tenants: Arc<dyn TenantResolverClient>, registry: MockTypesRegistry) -> Arc<ClientHub> {
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn TenantResolverClient>(tenants);
-    hub.register::<dyn CredStoreClientV1>(Arc::new(MockCredStoreClient::empty()));
+    hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
     hub.register::<dyn AuthZResolverApi>(Arc::new(CapturingAuthZResolverClient::new()));
     Arc::new(registry).install(&hub);
     hub
@@ -252,7 +252,7 @@ async fn without_database_config_init_keeps_memory_storage_and_warns() {
 async fn init_does_not_need_authz_in_the_hub() {
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn TenantResolverClient>(Arc::new(MockTenantResolverClient::single_tenant()));
-    hub.register::<dyn CredStoreClientV1>(Arc::new(MockCredStoreClient::empty()));
+    hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
     Arc::new(MockTypesRegistry::new()).install(&hub);
     init(&context(json!({ "config": {} }), None, hub))
         .await
@@ -359,7 +359,7 @@ fn one_upstream_registry() -> MockTypesRegistry {
 async fn post_init_needs_the_consumed_platform_registry_client() {
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn TenantResolverClient>(Arc::new(MockTenantResolverClient::single_tenant()));
-    hub.register::<dyn CredStoreClientV1>(Arc::new(MockCredStoreClient::empty()));
+    hub.register::<dyn CredStoreClientV2>(Arc::new(MockCredStoreClient::empty()));
     let gear = init(&context(json!({ "config": {} }), None, hub))
         .await
         .expect("init without the registry client");

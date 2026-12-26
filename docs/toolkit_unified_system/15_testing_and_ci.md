@@ -159,7 +159,7 @@ behind the `integration` Cargo feature so that `cargo test --workspace` (without
 | `cf-gears-event-broker` | `integration` | Gear database on SQLite, PostgreSQL and MySQL (testcontainers, or `EB_TEST_POSTGRES_URL` / `EB_TEST_MYSQL_URL`; `make test-integration LANE=eb-gear-db`) |
 | `cf-gears-service-discovery` | `integration` | Shared directory storage on PostgreSQL and Redis (testcontainers; `make test-integration LANE=service-discovery-storage`, including a two-gear PostgreSQL feed/outage recovery check) and k3s (privileged testcontainers; `make test-service-discovery-k8s`) |
 | `cf-gears-event-broker-sdk` | `db,integration` | Consumer offset store on SQLite and PostgreSQL (Docker; `make test-integration LANE=eb-sdk-db`) |
-| `cf-gears-vault-credstore-plugin-v2` | ignored tests, run with `--run-ignored ignored-only` | credstore v2 Vault plugin against a `hashicorp/vault` dev server (Docker; `make test-integration LANE=credstore-vault`) |
+| `cf-gears-vault-credstore-plugin` | ignored tests, run with `--run-ignored ignored-only` | credstore Vault plugin against a `hashicorp/vault` dev server (Docker; `make test-integration LANE=credstore-vault`) |
 
 ### 4.2 Running
 
@@ -220,7 +220,7 @@ Helpers: `postgres()`, `postgres_named()`, `postgres_tagged()`, `postgres_graph(
 API server; call `.start().await` on it first. Once started it writes its kubeconfig into
 `conf_dir`; read it back with `container.image().read_kube_config()`.
 
-`timescaledb()`, `mariadb()` and `clickhouse()` return a `GenericImage` rather than a
+`timescaledb()`, `mariadb()`, `clickhouse()` and `vault()` return a `GenericImage` rather than a
 `ContainerRequest`: there is no `testcontainers-modules` image module for them, so the caller
 still supplies the wait strategy and environment. ClickHouse in particular needs
 `WaitFor::Nothing` plus an HTTP readiness poll — that image writes its server log to files under

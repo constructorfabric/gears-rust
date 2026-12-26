@@ -357,7 +357,7 @@ impl Platform {
         publish(&settings, SETTINGS, &hub).await;
         publish(&BssPricingGear::default(), PRICING, &hub).await;
 
-        hub.register::<dyn credstore_sdk::CredStoreClientV1>(Arc::new(
+        hub.register::<dyn credstore_sdk::CredStoreClientV2>(Arc::new(
             credstore_sdk::test_util::MockCredStoreClient::empty(),
         ));
         let ctx = context(SETTINGS, &hub, in_memory(settings.migrations()).await);

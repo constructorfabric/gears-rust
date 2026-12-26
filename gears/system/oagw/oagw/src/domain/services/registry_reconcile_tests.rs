@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use tenant_resolver_sdk::{TenantId, TenantResolverClient};
 use tokio_util::sync::CancellationToken;
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::test_support::{QueryKind, QueryRecorder};
 use toolkit_db::{DBProvider, Db};
 use tracing_test::traced_test;
@@ -36,7 +37,7 @@ use crate::domain::services::{
 use crate::domain::ssrf::SsrfGuard;
 use crate::domain::test_support::{
     ErroringCredStore, MockCredStoreClient, MockTenantResolverClient, ProvisioningMetrics,
-    UnauthorizedTenantResolver, UnavailableStorage, allow_all_enforcer,
+    UnauthorizedTenantResolver, UnavailableStorage, allow_all_enforcer, cs_error,
 };
 use crate::infra::proxy_cache::testing::CacheMetrics;
 use crate::infra::proxy_cache::{
@@ -217,7 +218,7 @@ impl Stores {
 pub(crate) fn planes_over(
     stores: Stores,
     tenants: Arc<dyn TenantResolverClient>,
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
 ) -> (Arc<ControlPlaneServiceImpl>, Arc<RegistryProvisionerImpl>) {
     planes_guarded(stores, tenants, credstore, SsrfGuard::disabled())
 }
@@ -226,7 +227,7 @@ pub(crate) fn planes_over(
 fn planes_guarded(
     stores: Stores,
     tenants: Arc<dyn TenantResolverClient>,
-    credstore: Arc<dyn CredStoreClientV1>,
+    credstore: Arc<dyn CredStoreClientV2>,
     ssrf: SsrfGuard,
 ) -> (Arc<ControlPlaneServiceImpl>, Arc<RegistryProvisionerImpl>) {
     let cp = Arc::new(ControlPlaneServiceImpl::new(
@@ -326,7 +327,7 @@ impl CachedPlanes {
         ttl: Duration,
         max_stale: Duration,
     ) -> Self {
-        let credstore: Arc<dyn CredStoreClientV1> = Arc::new(MockCredStoreClient::empty());
+        let credstore: Arc<dyn CredStoreClientV2> = Arc::new(MockCredStoreClient::empty());
         let metrics = Arc::new(CacheMetrics::default());
         let cache = Arc::new(ProxyConfigCache::new(ttl, max_stale, 100, metrics.clone()));
         let reader = CachedProxyConfigReader::new(
@@ -455,7 +456,7 @@ impl Fixture {
     fn with(
         backend: Backend,
         tenants: Arc<dyn TenantResolverClient>,
-        credstore: Arc<dyn CredStoreClientV1>,
+        credstore: Arc<dyn CredStoreClientV2>,
     ) -> Self {
         Self::over(Stores::new(backend), tenants, credstore)
     }
@@ -463,7 +464,7 @@ impl Fixture {
     fn over(
         stores: Stores,
         tenants: Arc<dyn TenantResolverClient>,
-        credstore: Arc<dyn CredStoreClientV1>,
+        credstore: Arc<dyn CredStoreClientV2>,
     ) -> Self {
         let (cp, provisioner) = planes_over(stores, tenants, credstore);
         Self {
@@ -1662,7 +1663,7 @@ async fn a_credstore_outage_aborts_and_a_refusal_skips(b: Backend) {
         stores.clone(),
         tenants.clone(),
         Arc::new(ErroringCredStore(|| {
-            credstore_sdk::CredStoreError::NoPluginAvailable
+            cs_error::unavailable("no storage plugin registered", None)
         })),
     );
     let root = Uuid::new_v4();
@@ -1673,32 +1674,36 @@ async fn a_credstore_outage_aborts_and_a_refusal_skips(b: Backend) {
         .to_string();
     assert!(err.contains("credential validation unavailable"), "{err}");
 
-    let refusal = Fixture::over(
-        stores,
-        tenants,
-        Arc::new(ErroringCredStore(|| {
-            credstore_sdk::CredStoreError::AccessDenied
-        })),
-    );
-    let counts = refusal
-        .ok(
-            &[with_secret(root), upstream_at(root, "plain.example.com")],
-            &[],
-            root,
-        )
-        .await;
-    assert_eq!(
-        counts.upstreams,
-        Tally {
-            created: 1,
-            failed: 1,
-            ..NONE
-        }
-    );
-    assert_eq!(
-        refusal.failures(),
-        vec![failure("upstream", why::VALIDATION)]
-    );
+    // Refused, expired, or its stored value lost.
+    let refusals: [fn() -> CanonicalError; 3] = [
+        cs_error::permission_denied,
+        cs_error::secret_expired,
+        || cs_error::internal("the stored value is lost"),
+    ];
+    let instances = [with_secret(root), upstream_at(root, "plain.example.com")];
+    for (n, error) in refusals.into_iter().enumerate() {
+        let refusal = Fixture::over(
+            stores.clone(),
+            tenants.clone(),
+            Arc::new(ErroringCredStore(error)),
+        );
+        let counts = refusal.ok(&instances, &[], root).await;
+        assert_eq!(
+            counts.upstreams,
+            Tally {
+                created: usize::from(n == 0),
+                unchanged: usize::from(n > 0),
+                failed: 1,
+                ..NONE
+            },
+            "case {n}"
+        );
+        assert_eq!(
+            refusal.failures(),
+            vec![failure("upstream", why::SECRET_NOT_ACCESSIBLE)],
+            "case {n}"
+        );
+    }
 }
 
 /// The tenant resolver refusing OAGW itself would fail every write the same

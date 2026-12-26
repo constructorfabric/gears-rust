@@ -132,8 +132,6 @@ jobs:
               - 'gears/file-storage/file-storage/src/infra/content/hash_mode.rs'
               - 'gears/file-storage/file-storage/src/infra/content/hash_tests.rs'
               - 'gears/file-storage/file-storage/src/infra/content/hash_mode_tests.rs'
-              - 'gears/credstore/credstore/Cargo.toml'
-              - 'gears/credstore/credstore/src/domain/secret/fence.rs'
             # Any file-storage source: test-fips runs the crate's whole `--lib`
             # under `toolkit/fips`, and SHA-256 / signed-URL callers sit all over
             # the crate (domain/, infra/backend/, bin/). Matched alone, it runs
@@ -541,7 +539,7 @@ jobs:
           SETTINGS_SERVICE_PG_REQUIRE_DOCKER: "1"
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=settings-service-pg
 
-      - name: Test credstore v2 (pg migrations, integration)
+      - name: Test credstore (pg migrations, integration)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         # Same shape as settings-service above: Docker is on this runner, so a
         # skip here would be a broken daemon passing green.
@@ -549,7 +547,7 @@ jobs:
           CREDSTORE_PG_REQUIRE_DOCKER: "1"
         run: tools/scripts/with_rust_annotations.sh make test-integration LANE=credstore-pg
 
-      - name: Test credstore v2 Vault plugin (Docker, integration)
+      - name: Test credstore Vault plugin (Docker, integration)
         if: ${{ !cancelled() && steps.cache.outcome == 'success' }}
         # Same shape as credstore above: Docker is on this runner, so a
         # skip here would be a broken daemon passing green.
@@ -868,9 +866,6 @@ jobs:
         shell: bash
         run: |
           cargo test --locked -p cf-gears-file-storage --features toolkit/fips --lib --bin sidecar
-          if [ "$FIPS_SCOPE" = full ]; then
-            cargo test --locked -p cf-gears-credstore --features toolkit-security/fips --lib domain::secret::fence
-          fi
 
   # The gear's whole suite against a real PostgreSQL with pgvector, and its
   # own coverage floor, in one pass.

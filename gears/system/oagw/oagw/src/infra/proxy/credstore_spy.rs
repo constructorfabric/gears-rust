@@ -1,35 +1,38 @@
-//! A [`CredStoreClientV1`] spy for the per-request secret reference tests
-//! (ADR-0022): secrets with their own owner tenant, sharing mode,
-//! inheritance flag, secret type and visibility, and a record of every `get`
-//! with the [`SecurityContext`] it ran under.
+//! A [`CredStoreClientV2`] spy for the per-request secret reference tests
+//! (ADR-0022): secrets with their own owner tenant, secret type and
+//! visibility, the owner-bound check of `get_secret_within` over the tenant
+//! chains it is given, and a record of every secret read with the
+//! [`SecurityContext`] it ran under and the bound it passed.
 //!
 //! OAGW-local on purpose: the shared `credstore_sdk::test_util` mock stays
 //! as it is.
 
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use credstore_sdk::{
-    CredStoreClientV1, CredStoreError, GetSecretResponse, SecretRef, SecretType, SecretValue,
-    SharingMode, TenantId, WriteOptions, WritePrecondition,
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
+    Secret, SecretListItem, SecretRef, SecretType, SecretValidator, SecretValue, TenantId,
+    Validator, WritePrecondition,
 };
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
+use crate::domain::test_support::cs_error;
+
 /// A secret held by [`CredStoreSpy::with_entries`], with the metadata
-/// its `get` returns. Built with [`SpySecret::new`] and the setters; the
-/// defaults are a nil owner, `tenant` sharing, the generic type and
-/// visibility to every caller. `is_inherited` is derived per `get`, as
-/// CredStore sets it: the owner is not the caller's tenant. Each entry gets a
-/// fresh record id.
+/// its read returns. Built with [`SpySecret::new`] and the setters; the
+/// defaults are a nil owner, the generic type and visibility to every
+/// caller.
 #[derive(Debug, Clone)]
 pub struct SpySecret {
     reference: String,
     value: Vec<u8>,
-    id: Uuid,
     owner_tenant_id: TenantId,
-    sharing: SharingMode,
     secret_type: String,
     visible_to_tenants: Option<Vec<Uuid>>,
     visible_to_subject: Option<Uuid>,
@@ -44,20 +47,11 @@ impl SpySecret {
         Self {
             reference: strip_scheme(&reference).to_owned(),
             value: value.into(),
-            id: Uuid::new_v4(),
             owner_tenant_id: TenantId::nil(),
-            sharing: SharingMode::default(),
             secret_type: SecretType::generic().gts_id().to_owned(),
             visible_to_tenants: None,
             visible_to_subject: None,
         }
-    }
-
-    /// The record id `get` returns.
-    #[must_use]
-    pub fn id(mut self, id: Uuid) -> Self {
-        self.id = id;
-        self
     }
 
     /// The tenant that owns the secret.
@@ -67,14 +61,7 @@ impl SpySecret {
         self
     }
 
-    /// The sharing mode `get` returns.
-    #[must_use]
-    pub fn sharing(mut self, sharing: SharingMode) -> Self {
-        self.sharing = sharing;
-        self
-    }
-
-    /// The full GTS type id `get` returns.
+    /// The full GTS type id the read returns.
     #[must_use]
     pub fn secret_type(mut self, secret_type: impl Into<String>) -> Self {
         self.secret_type = secret_type.into();
@@ -89,11 +76,9 @@ impl SpySecret {
         self
     }
 
-    /// A `private` secret: sharing [`SharingMode::Private`], resolving only
-    /// for the subject `subject_id`.
+    /// A `private` secret, resolving only for the subject `subject_id`.
     #[must_use]
     pub fn private_to(mut self, subject_id: Uuid) -> Self {
-        self.sharing = SharingMode::Private;
         self.visible_to_subject = Some(subject_id);
         self
     }
@@ -107,48 +92,54 @@ impl SpySecret {
                 .is_none_or(|subject| subject == ctx.subject_id())
     }
 
-    fn response(&self, ctx: &SecurityContext) -> GetSecretResponse {
-        GetSecretResponse {
-            value: SecretValue::new(self.value.clone()),
-            id: self.id,
-            owner_tenant_id: self.owner_tenant_id,
-            sharing: self.sharing,
-            is_inherited: self.owner_tenant_id.0 != ctx.subject_tenant_id(),
-            version: 1,
+    fn response(&self) -> Secret {
+        Secret {
+            reference: SecretRef::new(self.reference.clone()).expect("spy reference is valid"),
             secret_type: self.secret_type.clone(),
             expires_at: None,
+            secret: SecretValue::new(self.value.clone()),
+            validator: SecretValidator::Strong(Validator {
+                id: Uuid::nil(),
+                version: 1,
+            }),
         }
     }
 }
 
-/// One `get` the mock answered: the reference asked for (as the caller
-/// passed it) and the context it ran under.
+/// One secret read the mock answered: the reference asked for (as the caller
+/// passed it), the context it ran under and the bound a `get_secret_within`
+/// passed.
 #[derive(Debug, Clone)]
 pub struct RecordedGet {
-    /// The reference passed to `get`.
+    /// The reference passed to the read.
     pub reference: String,
-    /// The security context passed to `get`.
+    /// The security context passed to the read.
     pub ctx: SecurityContext,
+    /// The bound of a `get_secret_within`; `None` for a plain `get_secret`.
+    pub bound: Option<Uuid>,
 }
 
 enum Behavior {
     /// `get` returns the first entry for the reference that admits the
     /// caller, else `Ok(None)`.
     Store(Mutex<Vec<SpySecret>>),
-    /// Every operation fails with [`CredStoreError::Internal`].
+    /// Every operation fails with a canonical `Internal` error.
     Failing,
     /// `get` never completes.
     Pending,
     /// Every operation fails with the error the function builds.
-    Error(fn() -> CredStoreError),
+    Error(fn() -> CanonicalError),
 }
 
-/// Configurable in-process [`CredStoreClientV1`] test double. See the module
+/// Configurable in-process [`CredStoreClientV2`] test double. See the module
 /// docs for the available modes.
 pub struct CredStoreSpy {
     behavior: Behavior,
-    /// How long each `get` waits before it answers.
+    /// How long each read waits before it answers.
     get_delay: Option<Duration>,
+    /// Each caller tenant's chain, `[self, parent, ..., root]`; a tenant
+    /// that is not listed has a chain of its own.
+    chains: HashMap<Uuid, Vec<Uuid>>,
     gets: Mutex<Vec<RecordedGet>>,
 }
 
@@ -161,6 +152,7 @@ impl CredStoreSpy {
         Self {
             behavior,
             get_delay: None,
+            chains: HashMap::new(),
             gets: Mutex::new(Vec::new()),
         }
     }
@@ -181,30 +173,38 @@ impl CredStoreSpy {
         Self::with_behavior(Behavior::Store(Mutex::new(entries)))
     }
 
-    /// Every operation fails with [`CredStoreError::Internal`] — for
+    /// Every operation fails with a canonical `Internal` error, for
     /// error-handling paths.
     #[must_use]
     pub fn always_failing() -> Self {
         Self::with_behavior(Behavior::Failing)
     }
 
-    /// `get` never completes — for timeout paths. Writes succeed.
+    /// Reads never complete, for timeout paths. Writes succeed.
     #[must_use]
     pub fn never_answering() -> Self {
         Self::with_behavior(Behavior::Pending)
     }
 
-    /// Every operation fails with the error `error` builds — for the
-    /// mapping of each [`CredStoreError`] kind.
+    /// Every operation fails with the error `error` builds, for the mapping
+    /// of each kind of credential store failure.
     #[must_use]
-    pub fn failing_with(error: fn() -> CredStoreError) -> Self {
+    pub fn failing_with(error: fn() -> CanonicalError) -> Self {
         Self::with_behavior(Behavior::Error(error))
     }
 
-    /// Each `get` waits `delay` before it answers — for deadline paths.
+    /// Each read waits `delay` before it answers, for deadline paths.
     #[must_use]
     pub fn answering_after(mut self, delay: Duration) -> Self {
         self.get_delay = Some(delay);
+        self
+    }
+
+    /// The tenant chains the owner-bound check of `get_secret_within` runs
+    /// over: each caller tenant maps to `[self, parent, ..., root]`.
+    #[must_use]
+    pub fn with_chains(mut self, chains: HashMap<Uuid, Vec<Uuid>>) -> Self {
+        self.chains = chains;
         self
     }
 
@@ -231,13 +231,13 @@ impl CredStoreSpy {
         changed
     }
 
-    /// Every `get` so far, in order, with the context it ran under.
+    /// Every secret read so far, in order, with the context it ran under.
     #[must_use]
     pub fn gets(&self) -> Vec<RecordedGet> {
         self.recorded().clone()
     }
 
-    /// Forget the recorded `get`s.
+    /// Forget the recorded reads.
     pub fn clear_gets(&self) {
         self.recorded().clear();
     }
@@ -255,63 +255,125 @@ impl CredStoreSpy {
         }
     }
 
-    fn write_result(&self) -> Result<(), CredStoreError> {
+    fn write_result(&self) -> Result<(), CanonicalError> {
         match self.behavior {
-            Behavior::Failing => Err(CredStoreError::Internal("backend failure".into())),
+            Behavior::Failing => Err(cs_error::internal("backend failure")),
             Behavior::Error(error) => Err(error()),
             Behavior::Store(_) | Behavior::Pending => Ok(()),
         }
     }
-}
 
-#[async_trait]
-impl CredStoreClientV1 for CredStoreSpy {
-    async fn get(
+    fn validator() -> Validator {
+        Validator {
+            id: Uuid::nil(),
+            version: 1,
+        }
+    }
+
+    /// The shared read: record it, wait out the delay, then answer from the
+    /// store. A bound is checked against the caller's chain, and the entry's
+    /// owner against the bound, as `CredStore` does inside `get_secret_within`.
+    async fn read(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
+        bound: Option<TenantId>,
+    ) -> Result<Option<Secret>, CanonicalError> {
         self.recorded().push(RecordedGet {
             reference: key.as_ref().to_owned(),
             ctx: ctx.clone(),
+            bound: bound.map(|b| b.0),
         });
         if let Some(delay) = self.get_delay {
             tokio::time::sleep(delay).await;
         }
         match &self.behavior {
-            Behavior::Store(entries) => Ok(entries
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .iter()
-                .find(|e| e.reference == key.as_ref() && e.admits(ctx))
-                .map(|e| e.response(ctx))),
-            Behavior::Failing => Err(CredStoreError::Internal("backend failure".into())),
+            Behavior::Store(entries) => {
+                let caller = ctx.subject_tenant_id();
+                let chain = self
+                    .chains
+                    .get(&caller)
+                    .cloned()
+                    .unwrap_or_else(|| vec![caller]);
+                let position = |t: Uuid| chain.iter().position(|c| *c == t);
+                let bound_position = match bound {
+                    Some(bound) => {
+                        Some(position(bound.0).ok_or_else(cs_error::bound_not_on_chain)?)
+                    }
+                    None => None,
+                };
+                let found = entries
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .iter()
+                    .find(|e| e.reference == key.as_ref() && e.admits(ctx))
+                    .cloned();
+                let Some(entry) = found else {
+                    return Ok(None);
+                };
+                if let Some(bound_position) = bound_position {
+                    match position(entry.owner_tenant_id.0) {
+                        Some(owner) if owner <= bound_position => {}
+                        _ => return Err(cs_error::owner_above_bound()),
+                    }
+                }
+                Ok(Some(entry.response()))
+            }
+            Behavior::Failing => Err(cs_error::internal("backend failure")),
             Behavior::Error(error) => Err(error()),
             Behavior::Pending => std::future::pending().await,
         }
     }
+}
 
-    async fn put_opts(
+#[async_trait]
+impl CredStoreClientV2 for CredStoreSpy {
+    async fn get_record(
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-        _value: SecretValue,
-        _sharing: SharingMode,
-        _precondition: WritePrecondition,
-        _opts: WriteOptions,
-    ) -> Result<(), CredStoreError> {
-        self.write_result()
+    ) -> Result<Option<Credential>, CanonicalError> {
+        self.write_result().map(|()| None)
     }
 
-    async fn create_opts(
+    async fn get_secret(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        self.read(ctx, key, None).await
+    }
+
+    async fn get_secret_within(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+        bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        self.read(ctx, key, Some(bound)).await
+    }
+
+    async fn put(
         &self,
         _ctx: &SecurityContext,
         _key: &SecretRef,
-        _value: SecretValue,
-        _sharing: SharingMode,
-        _opts: WriteOptions,
-    ) -> Result<(), CredStoreError> {
-        self.write_result()
+        _write: CredentialWrite,
+        precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        self.write_result().map(|()| PutOutcome {
+            created: matches!(precondition, PutPrecondition::CreateOnly),
+            validator: Self::validator(),
+        })
+    }
+
+    async fn patch(
+        &self,
+        _ctx: &SecurityContext,
+        _key: &SecretRef,
+        _patch: CredentialPatch,
+        _precondition: WritePrecondition,
+    ) -> Result<Validator, CanonicalError> {
+        self.write_result().map(|()| Self::validator())
     }
 
     async fn delete(
@@ -319,7 +381,25 @@ impl CredStoreClientV1 for CredStoreSpy {
         _ctx: &SecurityContext,
         _key: &SecretRef,
         _precondition: WritePrecondition,
-    ) -> Result<(), CredStoreError> {
+    ) -> Result<(), CanonicalError> {
         self.write_result()
+    }
+
+    async fn list(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        self.write_result()
+            .map(|()| Page::empty(query.limit.unwrap_or(50)))
+    }
+
+    async fn list_secrets(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        self.write_result()
+            .map(|()| Page::empty(query.limit.unwrap_or(50)))
     }
 }
