@@ -1,0 +1,68 @@
+[package]
+name = "cf-gears-identity-resolver-sdk"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Identity resolver contracts: complete facts about users and user groups, and what one viewer may see"
+repository.workspace = true
+readme = "README.md"
+keywords = ["constructorfabric", "cf-gears", "identity"]
+categories = ["authentication"]
+metadata.docs.rs.all-features = true
+
+[lib]
+name = "identity_resolver_sdk"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+utoipa = { workspace = true, features = ["uuid"] }
+uuid = { workspace = true }
+
+# `TenantId`, the platform's own type.
+tenant-resolver-sdk = { workspace = true }
+
+# GTS types
+gts = { workspace = true }
+toolkit-gts = { workspace = true }
+
+# ToolKit dependencies
+toolkit = { workspace = true }
+toolkit-canonical-errors = { workspace = true }
+toolkit-contract = { workspace = true }
+toolkit-security = { workspace = true }
+
+# REST transport (optional)
+axum = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
+toolkit-http = { workspace = true, optional = true }
+tower = { workspace = true, features = ["util"], optional = true }
+tracing = { workspace = true, optional = true }
+
+[features]
+# `testing`: `MockIdentityResolver` for the tests of consumers and the
+# conformance suite for plugins. Enable it only through a dev-dependency.
+test-util = []
+# The REST clients, for a consumer in another process.
+rest-client = ["toolkit-contract/rest-client", "dep:secrecy", "dep:toolkit-http", "dep:tower", "dep:tracing"]
+# The metric of the HTTP client for each call of a REST client.
+otel = ["rest-client", "toolkit-http/otel"]
+# Body markers and route registration, for the resolver.
+rest-server = ["toolkit-contract/rest-server", "dep:axum"]
+
+[dev-dependencies]
+axum = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true, features = ["testing"] }
+secrecy = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "net", "test-util"] }
+toolkit-http-middleware = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+cf-gears-identity-resolver-sdk = { path = ".", features = ["test-util"] }
