@@ -271,11 +271,33 @@ pub enum IssueKind {
     TooManyFields,
     /// The schema does not declare the inspected root.
     RootNotFound,
-    /// Rust cannot compile this pattern of `patternProperties`, or reads it
-    /// differently than a JSON Schema does, or the schema has too many patterns.
+    /// This pattern of `patternProperties` cannot be used, for the given reason.
     /// Its class counts for every property of the object. Only [`lint_schema`]
     /// reports it.
-    UnusablePattern(String),
+    UnusablePattern(String, PatternProblem),
+}
+
+/// Why a pattern of `patternProperties` cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PatternProblem {
+    /// Rust cannot compile the pattern, or it needs too much memory.
+    NotCompiled,
+    /// The pattern has syntax that Rust reads differently than a JSON Schema does,
+    /// or does not have at all, such as a flag or a look-around.
+    ReadDifferently,
+    /// The schema has more patterns than are compiled.
+    TooManyPatterns,
+}
+
+impl fmt::Display for PatternProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NotCompiled => "Rust cannot compile it",
+            Self::ReadDifferently => "Rust does not read it as a JSON Schema does",
+            Self::TooManyPatterns => "the schema has too many patterns",
+        })
+    }
 }
 
 impl fmt::Display for Issue {
@@ -311,9 +333,10 @@ impl fmt::Display for Issue {
             IssueKind::NotASchema(found) => write!(f, "`{found}` is not a schema"),
             IssueKind::TooManyFields => f.write_str("the schema has too many fields to inspect"),
             IssueKind::RootNotFound => f.write_str("the schema does not declare this path"),
-            IssueKind::UnusablePattern(found) => write!(
+            IssueKind::UnusablePattern(found, problem) => write!(
                 f,
-                "the pattern `{found}` cannot be used, so its class counts for every property"
+                "the pattern `{found}` cannot be used, because {problem}, so its class counts \
+                 for every property"
             ),
         }
     }

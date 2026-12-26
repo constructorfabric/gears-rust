@@ -19,8 +19,8 @@ use serde_json::{Map, Value};
 
 use crate::lint::{is_misplaced_mark, is_misprint, is_unknown_platform_keyword};
 use crate::{
-    DataClass, Issue, IssueKind, IssueLocation, KEYWORD, Mark, RedactError, escape_segment,
-    is_mark_among_properties, join_pointer, parse_mark, pointer_segments,
+    DataClass, Issue, IssueKind, IssueLocation, KEYWORD, Mark, PatternProblem, RedactError,
+    escape_segment, is_mark_among_properties, join_pointer, parse_mark, pointer_segments,
 };
 
 type Node = Map<String, Value>;
@@ -56,7 +56,7 @@ pub struct SchemaClassification {
     schema: Arc<Value>,
     /// Compiled `patternProperties`; `None` if Rust cannot compile the pattern, reads
     /// it differently than a JSON Schema does, or needs too much memory for it.
-    patterns: HashMap<String, Option<Pattern>>,
+    patterns: HashMap<String, Result<Pattern, PatternProblem>>,
     /// Names in the schema that are misprints when they are used as a keyword.
     misprints: HashSet<String>,
     /// Names in the schema that are unknown keywords of the platform when they are
@@ -304,11 +304,14 @@ impl SchemaClassification {
     pub(crate) fn unusable_patterns<'a>(
         &'a self,
         node: &'a Node,
-    ) -> impl Iterator<Item = &'a String> {
+    ) -> impl Iterator<Item = (&'a String, PatternProblem)> {
         object(node, "patternProperties")
             .into_iter()
             .flat_map(Map::keys)
-            .filter(|pattern| matches!(self.patterns.get(*pattern), Some(None)))
+            .filter_map(|pattern| match self.patterns.get(pattern) {
+                Some(Err(problem)) => Some((pattern, *problem)),
+                _ => None,
+            })
     }
 
     /// Finds the names and all nodes of the document. `base` is the location of the
@@ -336,9 +339,11 @@ impl SchemaClassification {
                     .flat_map(Map::keys)
                 {
                     if !self.patterns.contains_key(pattern) {
-                        let compiled = (self.patterns.len() < MAX_PATTERNS)
-                            .then(|| compile(pattern))
-                            .flatten();
+                        let compiled = if self.patterns.len() < MAX_PATTERNS {
+                            compile(pattern)
+                        } else {
+                            Err(PatternProblem::TooManyPatterns)
+                        };
                         self.patterns.insert(pattern.clone(), compiled);
                     }
                 }
@@ -678,7 +683,7 @@ impl SchemaClassification {
     /// Whether `name` matches `pattern`. `None` if this is not certain, because Rust
     /// cannot compile the pattern, or reads it differently than a JSON Schema does.
     fn matches(&self, pattern: &str, name: &str) -> Option<bool> {
-        let pattern = self.patterns.get(pattern)?.as_ref()?;
+        let pattern = self.patterns.get(pattern)?.as_ref().ok()?;
         // Only in Rust, `\w` and the like can know more than ASCII ...
         let depends_on_unicode = pattern.has_classes && !name.is_ascii();
         // ... and `.` matches these.
@@ -834,22 +839,25 @@ struct Pattern {
 }
 
 /// Without Unicode, `\w` means the same as in a JSON Schema and needs little memory.
-/// Rust refuses this for some patterns, such as `[^a]`. `None` if Rust cannot compile
-/// the pattern, or reads it differently than a JSON Schema does.
-fn compile(pattern: &str) -> Option<Pattern> {
+/// Rust refuses this for some patterns, such as `[^a]`. An error if Rust cannot
+/// compile the pattern, or reads it differently than a JSON Schema does.
+fn compile(pattern: &str) -> Result<Pattern, PatternProblem> {
     if has_rust_syntax(pattern) {
-        return None;
+        return Err(PatternProblem::ReadDifferently);
     }
-    let regex = [false, true].into_iter().find_map(|unicode| {
-        RegexBuilder::new(pattern)
-            .unicode(unicode)
-            .size_limit(MAX_PATTERN_SIZE)
-            .dfa_size_limit(MAX_PATTERN_SIZE)
-            .build()
-            .ok()
-    })?;
+    let regex = [false, true]
+        .into_iter()
+        .find_map(|unicode| {
+            RegexBuilder::new(pattern)
+                .unicode(unicode)
+                .size_limit(MAX_PATTERN_SIZE)
+                .dfa_size_limit(MAX_PATTERN_SIZE)
+                .build()
+                .ok()
+        })
+        .ok_or(PatternProblem::NotCompiled)?;
     let lowercase = pattern.to_ascii_lowercase();
-    Some(Pattern {
+    Ok(Pattern {
         regex,
         has_classes: ["\\w", "\\d", "\\s", "\\b"]
             .iter()

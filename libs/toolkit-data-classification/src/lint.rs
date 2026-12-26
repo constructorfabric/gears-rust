@@ -154,9 +154,12 @@ fn lint_marks(
     // Sorted: the order of a map depends on the feature `preserve_order` of
     // `serde_json`, which another crate of the build can turn on.
     let mut patterns: Vec<_> = classification.unusable_patterns(node).collect();
-    patterns.sort_unstable();
-    let patterns = patterns.into_iter();
-    kinds.extend(patterns.map(|pattern| IssueKind::UnusablePattern(pattern.clone())));
+    patterns.sort_unstable_by_key(|(pattern, _)| *pattern);
+    kinds.extend(
+        patterns
+            .into_iter()
+            .map(|(pattern, problem)| IssueKind::UnusablePattern(pattern.clone(), problem)),
+    );
     issues.extend(kinds.into_iter().map(|kind| Issue {
         location: IssueLocation::Schema(location.to_owned()),
         kind,

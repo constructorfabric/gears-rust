@@ -7,8 +7,8 @@
 
 use serde_json::{Value, json};
 use toolkit_data_classification::{
-    DataClass, Issue, IssueKind, IssueLocation, KEYWORD, RedactError, SchemaClassification,
-    lint_schema,
+    DataClass, Issue, IssueKind, IssueLocation, KEYWORD, PatternProblem, RedactError,
+    SchemaClassification, lint_schema,
 };
 
 fn object(properties: Value) -> Value {
@@ -1124,17 +1124,24 @@ fn a_pattern_after_the_limit_counts_for_every_name() {
     patterns.insert("^z$".to_owned(), field("pii"));
     let schema = json!({ "type": "object", "patternProperties": patterns });
 
-    let shown = redacted(schema, json!({ "other": "maria" }));
+    let shown = redacted(schema.clone(), json!({ "other": "maria" }));
 
     assert_eq!(shown, json!({ "other": null }));
+    // The linter says that the pattern itself is right.
+    let too_many = (
+        String::new(),
+        IssueKind::UnusablePattern("^z$".to_owned(), PatternProblem::TooManyPatterns),
+    );
+    assert_eq!(into_pairs(lint_schema(&schema)), [too_many]);
 }
 
 #[test]
 fn the_linter_reports_a_pattern_that_cannot_be_used() {
-    // Rust cannot compile a look-around, and reads `(?i)` differently.
+    // Rust has no look-around, reads `(?i)` differently, and cannot compile `^(a`.
     let schema = json!({
         "type": "object",
         "patternProperties": {
+            "^(a": field("pii"),
             "^(?=x)": field("pii"),
             "(?i)^a": field("pii"),
             "^p_": field("pii")
@@ -1146,21 +1153,26 @@ fn the_linter_reports_a_pattern_that_cannot_be_used() {
         [
             (
                 String::new(),
-                IssueKind::UnusablePattern("(?i)^a".to_owned())
+                IssueKind::UnusablePattern("(?i)^a".to_owned(), PatternProblem::ReadDifferently)
             ),
             (
                 String::new(),
-                IssueKind::UnusablePattern("^(?=x)".to_owned())
+                IssueKind::UnusablePattern("^(?=x)".to_owned(), PatternProblem::ReadDifferently)
+            ),
+            (
+                String::new(),
+                IssueKind::UnusablePattern("^(a".to_owned(), PatternProblem::NotCompiled)
             ),
         ]
     );
     assert_eq!(
         Issue {
             location: IssueLocation::Schema(String::new()),
-            kind: IssueKind::UnusablePattern("^(?=x)".to_owned()),
+            kind: IssueKind::UnusablePattern("^(a".to_owned(), PatternProblem::NotCompiled),
         }
         .to_string(),
-        "/: the pattern `^(?=x)` cannot be used, so its class counts for every property"
+        "/: the pattern `^(a` cannot be used, because Rust cannot compile it, so its class \
+         counts for every property"
     );
     // The redactor uses the class for every name, and does not count it as a mistake.
     assert!(issues(schema.clone()).is_empty());
