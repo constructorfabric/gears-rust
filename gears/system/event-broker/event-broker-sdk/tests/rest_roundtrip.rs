@@ -13,14 +13,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use event_broker::domain::repo::CursorRepo;
 use event_broker::test_support::{EventBrokerHarness, StaticTypesRegistry};
+use event_broker_sdk::api::{JoinRequest, Position, SeekPosition, SubscriptionInterest};
+use event_broker_sdk::models::CreateConsumerGroupRequest;
 use event_broker_sdk::rest::{RestBroker, StreamTransport};
 use event_broker_sdk::{
-    Ack, ConsumerBuilder, ConsumerError, ConsumerGroupRef, Delivery, EventBrokerApi, EventHandler,
-    EventV1, Fallback, GtsInstanceId, GtsTypeId, HandlerOutcome, InMemoryOffsetManager,
-    IngestOutcome, gts_id,
+    Ack, ConsumerBuilder, ConsumerError, ConsumerGroupRef, Delivery, EventBrokerApi,
+    EventBrokerError, EventHandler, EventV1, Fallback, GtsIdPattern, GtsInstanceId, GtsTypeId,
+    HandlerOutcome, InMemoryOffsetManager, IngestOutcome, Sequence, gts_id,
 };
 use serde_json::json;
+use toolkit_canonical_errors::Problem;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
@@ -59,7 +63,13 @@ async fn wait_until(mut predicate: impl FnMut() -> bool) {
 
 /// A publishable event of the test type for `tenant`, about `subject`.
 fn event(tenant: Uuid, subject: &str) -> EventV1 {
+    event_with_id(tenant, subject, Uuid::new_v4())
+}
+
+/// Like [`event`], with the event id fixed by the caller.
+fn event_with_id(tenant: Uuid, subject: &str, id: Uuid) -> EventV1 {
     EventV1::builder_for(GtsTypeId::new(EVENT_TYPE), json!({ "ok": true }))
+        .id(id)
         .subject_tenant(tenant)
         .source("rest-roundtrip-source")
         .subject(subject)
@@ -215,5 +225,164 @@ async fn a_persisted_publish_reports_persisted_once_stored() {
     assert_eq!(
         subjects.lock().unwrap().as_slice(),
         ["persisted-single", "persisted-batch"]
+    );
+}
+
+/// The REST client sends a SEEK `fallback` to the broker: next to an integer the
+/// broker accepts it and resolves the integer, next to a sentinel it refuses the
+/// seek with the `400` the in-process client gets, and the cursor stays. Two stored
+/// events put the head at 2, so the integer 1 differs from both 0 (earliest) and
+/// 2 (latest).
+#[tokio::test]
+async fn a_rest_seek_sends_its_fallback_to_the_broker() {
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": TOPIC, "partitions": 1 },
+            {
+                "id": EVENT_TYPE,
+                "topic": TOPIC,
+                "data_schema": { "type": "object" },
+                "allowed_subject_types": [SUBJECT_TYPE],
+                "partition_key": "/source",
+            },
+        ])))
+        .build()
+        .await;
+    let tenant = harness.security_context().subject_tenant_id();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("resolve bound addr");
+    let router = harness.router().clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.expect("serve router");
+    });
+    let broker = RestBroker::new(format!("http://{addr}")).expect("build rest client");
+    let ctx = harness.security_context().clone();
+    let group = broker
+        .create_consumer_group(
+            &ctx,
+            CreateConsumerGroupRequest {
+                client_agent: "rest-roundtrip/1.0".to_owned(),
+                description: None,
+            },
+        )
+        .await
+        .expect("the group is created")
+        .id;
+    let assignment = broker
+        .join(
+            &ctx,
+            JoinRequest {
+                consumer_group: group,
+                client_agent: "rest-roundtrip/1.0".to_owned(),
+                interests: vec![
+                    SubscriptionInterest::builder()
+                        .topic(GtsInstanceId::try_new(TOPIC).unwrap())
+                        .subject_tenant(tenant)
+                        .ownership_filter(event_broker_sdk::OwnershipFilter::EntireTenant)
+                        .types([GtsIdPattern::try_new(EVENT_TYPE).unwrap()])
+                        .build()
+                        .expect("the interest builds"),
+                ],
+                session_timeout: None,
+            },
+        )
+        .await
+        .expect("the join succeeds");
+    let topic = GtsInstanceId::try_new(TOPIC).unwrap();
+    let group_id = GtsInstanceId::try_new(&group.to_gts()).unwrap();
+    let persisted = Ack::Persisted {
+        within: Duration::from_secs(30),
+    };
+    let first = broker
+        .publish(
+            &ctx,
+            &event_with_id(tenant, "seek-1", Uuid::from_u128(0x5e01_0101)),
+            persisted,
+        )
+        .await
+        .expect("the first publish succeeds");
+    let second = broker
+        .publish(
+            &ctx,
+            &event_with_id(tenant, "seek-2", Uuid::from_u128(0x5e01_0102)),
+            persisted,
+        )
+        .await
+        .expect("the second publish succeeds");
+    assert_eq!(
+        (first, second),
+        (IngestOutcome::Persisted, IngestOutcome::Persisted)
+    );
+
+    let accepted = broker
+        .seek(
+            &ctx,
+            assignment.id,
+            assignment.topology_version,
+            &[SeekPosition {
+                topic: topic.clone(),
+                partition: 0,
+                value: Position::Exact(Sequence::assigned(1)),
+                fallback: Some(Fallback::Latest),
+            }],
+        )
+        .await
+        .expect("an integer seek with a fallback is accepted");
+    let refused = broker
+        .seek(
+            &ctx,
+            assignment.id,
+            assignment.topology_version,
+            &[SeekPosition {
+                topic: topic.clone(),
+                partition: 0,
+                value: Position::Earliest,
+                fallback: Some(Fallback::Latest),
+            }],
+        )
+        .await;
+    server.abort();
+
+    let [resolved] = accepted.as_slice() else {
+        panic!("expected one resolved position, got {accepted:?}");
+    };
+    assert_eq!(
+        (&resolved.topic, resolved.partition, resolved.offset),
+        (&topic, 0, Sequence::assigned(1))
+    );
+    let Err(EventBrokerError::Other { canonical }) = refused else {
+        panic!("expected an `Other` rejection, got {refused:?}");
+    };
+    assert_eq!(
+        serde_json::to_value(Problem::from(canonical)).expect("the problem serializes"),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidSeekValue: a SEEK fallback is allowed only with an integer value",
+            "context": {
+                "format": "InvalidSeekValue: a SEEK fallback is allowed only with an integer value",
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    let Some(cursor) = harness
+        .repo()
+        .find_cursor(&group_id, &topic, 0)
+        .await
+        .expect("reading the cursor must not fail")
+    else {
+        panic!("the accepted seek must have written the cursor");
+    };
+    assert_eq!(
+        (
+            cursor.topic,
+            cursor.consumer_group,
+            cursor.partition,
+            cursor.offset
+        ),
+        (topic, group_id, 0, Sequence::assigned(1))
     );
 }

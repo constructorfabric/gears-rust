@@ -5,6 +5,7 @@ use gts::{GtsIdPattern, GtsInstanceId, GtsTypeId};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
+use crate::consumer::Fallback;
 use crate::error::EventBrokerError;
 use crate::gts::EventV1;
 use crate::ids::{ConsumerGroupId, ProducerId, SubscriptionId};
@@ -116,6 +117,8 @@ pub struct SeekPosition {
     pub topic: GtsInstanceId,
     pub partition: u32,
     pub value: Position,
+    /// Allowed only with an exact `value`; not applied yet: an out-of-range one is refused (#6103).
+    pub fallback: Option<Fallback>,
 }
 
 /// Partition assignment returned from a JOIN.

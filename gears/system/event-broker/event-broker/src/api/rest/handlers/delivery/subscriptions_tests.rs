@@ -3146,12 +3146,12 @@ async fn seek_invalid_sentinel_returns_400() {
             "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
             "title": "Invalid Argument",
             "status": 400,
-            "detail": "InvalidSeekValue: 'not-a-sentinel' is not a valid SEEK value - expected \
-                       an integer, \"earliest\", \"latest\", or \"at:<ISO-8601>\"",
+            "detail": "InvalidSeekValue: a SEEK value must be an integer, \"earliest\", \"latest\" \
+                       or \"at:<ISO-8601>\"",
             "instance": format!("/event-broker/v1/subscriptions/{id}:seek"),
             "context": {
-                "format": "InvalidSeekValue: 'not-a-sentinel' is not a valid SEEK value - \
-                           expected an integer, \"earliest\", \"latest\", or \"at:<ISO-8601>\"",
+                "format": "InvalidSeekValue: a SEEK value must be an integer, \"earliest\", \
+                           \"latest\" or \"at:<ISO-8601>\"",
                 "resource_type": "gts.cf.core.events.request.v1~",
             },
         })
@@ -3883,6 +3883,429 @@ async fn seek_accepts_distinct_topic_keys_in_one_request() {
         format!(
             r#"{{"positions":{{"{t1}":[{{"partition":0,"value":0}}],"{t2}":[{{"partition":0,"value":0}}]}}}}"#
         )
+    );
+}
+
+/// An entry with a `fallback` and an in-range integer `value` lands on the
+/// integer itself: `value: 2` gives 2, where a fallback to `latest` would give 3.
+#[tokio::test]
+async fn a_seek_entry_with_a_fallback_resolves_its_integer_strictly() {
+    let topic = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
+    let tenant_id = Uuid::from_u128(0x5e01_0001);
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": topic, "partitions": 1 },
+            {
+                "id": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+                "topic": topic,
+                "allowed_subject_types": ["gts.x.eb.t1.subject.v1~"],
+            },
+        ])))
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "a",
+            "interests": [{
+                "topic": topic,
+                "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
+                "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+            }],
+        })))
+        .send()
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    publish_and_settle(&harness, &id, topic, tenant_id, 3).await;
+
+    let resp = harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1,
+            "positions": { (topic): [{ "partition": 0, "value": 2, "fallback": "latest" }] }
+        })))
+        .send()
+        .await;
+
+    resp.assert_status(200);
+    assert_eq!(
+        resp.json(),
+        json!({ "positions": { (topic): [{ "partition": 0, "value": 2 }] } })
+    );
+    let topic_id = GtsInstanceId::try_new(topic).unwrap();
+    let group_id = GtsInstanceId::try_new(&group).unwrap();
+    let Some(cursor) = harness
+        .repo()
+        .find_cursor(&group_id, &topic_id, 0)
+        .await
+        .expect("repo lookup must not fail")
+    else {
+        panic!("the accepted seek must write the cursor");
+    };
+    assert_eq!(
+        (
+            cursor.topic,
+            cursor.consumer_group,
+            cursor.partition,
+            cursor.offset
+        ),
+        (
+            topic_id,
+            group_id,
+            0,
+            event_broker_sdk::Sequence::assigned(2)
+        )
+    );
+}
+
+/// An out-of-range integer `value` next to a `fallback` is refused with the
+/// out-of-range body a bare integer gets, and the cursor stays where it was.
+// Divergence: the broker does not yet resolve a fallback for an out-of-range offset (#6103).
+#[tokio::test]
+async fn a_fallback_does_not_rescue_an_out_of_range_offset_yet() {
+    let topic = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
+    let tenant_id = Uuid::from_u128(0x5e01_0002);
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": topic, "partitions": 1 },
+            {
+                "id": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+                "topic": topic,
+                "allowed_subject_types": ["gts.x.eb.t1.subject.v1~"],
+            },
+        ])))
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "a",
+            "interests": [{
+                "topic": topic,
+                "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
+                "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+            }],
+        })))
+        .send()
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    publish_and_settle(&harness, &id, topic, tenant_id, 3).await;
+    harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1, "positions": { (topic): [{ "partition": 0, "value": 1 }] }
+        })))
+        .send()
+        .await
+        .assert_status(200);
+
+    let resp = harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1,
+            "positions": { (topic): [{ "partition": 0, "value": 4, "fallback": "earliest" }] }
+        })))
+        .send()
+        .await;
+
+    resp.assert_status(400);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "Request validation failed",
+            "instance": format!("/event-broker/v1/subscriptions/{id}:seek"),
+            "context": {
+                "field_violations": [{
+                    "field": "positions",
+                    "description": format!("topic {topic} partition 0: the seek position is above the valid range [0, 3]"),
+                    "reason": "above_high_water_mark",
+                }],
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    let topic_id = GtsInstanceId::try_new(topic).unwrap();
+    let group_id = GtsInstanceId::try_new(&group).unwrap();
+    let Some(cursor) = harness
+        .repo()
+        .find_cursor(&group_id, &topic_id, 0)
+        .await
+        .expect("repo lookup must not fail")
+    else {
+        panic!("the earlier accepted seek must have written the cursor");
+    };
+    assert_eq!(
+        (
+            cursor.topic,
+            cursor.consumer_group,
+            cursor.partition,
+            cursor.offset
+        ),
+        (
+            topic_id,
+            group_id,
+            0,
+            event_broker_sdk::Sequence::assigned(1)
+        )
+    );
+}
+
+/// A `fallback` is allowed only next to an integer `value`; next to a sentinel
+/// the whole seek is refused and the cursor stays where it was.
+#[tokio::test]
+async fn a_fallback_on_a_sentinel_value_refuses_the_whole_seek() {
+    let topic = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
+    let tenant_id = Uuid::from_u128(0x5e01_0003);
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": topic, "partitions": 1 },
+            {
+                "id": "gts.cf.core.events.event.v1~x.eb.t1.foo.v1~",
+                "topic": topic,
+                "allowed_subject_types": ["gts.x.eb.t1.subject.v1~"],
+            },
+        ])))
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "a",
+            "interests": [{
+                "topic": topic,
+                "subject_tenant": tenant_id, "ownership_filter": "entire_tenant",
+                "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+            }],
+        })))
+        .send()
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    publish_and_settle(&harness, &id, topic, tenant_id, 3).await;
+    harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1, "positions": { (topic): [{ "partition": 0, "value": 1 }] }
+        })))
+        .send()
+        .await
+        .assert_status(200);
+
+    let resp = harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1,
+            "positions": {
+                (topic): [{ "partition": 0, "value": "latest", "fallback": "earliest" }]
+            }
+        })))
+        .send()
+        .await;
+
+    resp.assert_status(400);
+    assert_eq!(
+        resp.json(),
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidSeekValue: a SEEK fallback is allowed only with an integer value",
+            "instance": format!("/event-broker/v1/subscriptions/{id}:seek"),
+            "context": {
+                "format": "InvalidSeekValue: a SEEK fallback is allowed only with an integer value",
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    let topic_id = GtsInstanceId::try_new(topic).unwrap();
+    let group_id = GtsInstanceId::try_new(&group).unwrap();
+    let Some(cursor) = harness
+        .repo()
+        .find_cursor(&group_id, &topic_id, 0)
+        .await
+        .expect("repo lookup must not fail")
+    else {
+        panic!("the earlier accepted seek must have written the cursor");
+    };
+    assert_eq!(
+        (
+            cursor.topic,
+            cursor.consumer_group,
+            cursor.partition,
+            cursor.offset
+        ),
+        (
+            topic_id,
+            group_id,
+            0,
+            event_broker_sdk::Sequence::assigned(1)
+        )
+    );
+}
+
+/// A refused `value` or `fallback` is named by field and accepted forms; the
+/// error body never quotes the rejected input.
+#[tokio::test]
+async fn a_refused_seek_value_or_fallback_is_not_echoed() {
+    let topic = "gts.cf.core.events.topic.v1~x.eb.t1.topic.v1";
+    let harness = EventBrokerHarness::builder()
+        .with_type_registry(StaticTypesRegistry::of(json!([
+            { "id": topic, "partitions": 1 },
+        ])))
+        .build()
+        .await;
+    let group = harness.api_v1().post_consumer_groups().send().await.json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id = harness
+        .api_v1()
+        .post_subscriptions()
+        .with_body(Json(&json!({
+            "consumer_group": group,
+            "client_agent": "a",
+            "interests": [{
+                "topic": topic,
+                "subject_tenant": Uuid::from_u128(0x5e01_0004), "ownership_filter": "entire_tenant",
+                "types": ["gts.cf.core.events.event.v1~x.eb.t1.foo.v1~"],
+            }],
+        })))
+        .send()
+        .await
+        .json()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let bad_fallback = harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1,
+            "positions": {
+                (topic): [{ "partition": 0, "value": 1, "fallback": "by_duration:PT1H" }]
+            }
+        })))
+        .send()
+        .await;
+    bad_fallback.assert_status(400);
+    let body = bad_fallback.json();
+    assert_eq!(
+        body,
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidSeekValue: a SEEK fallback must be \"earliest\" or \"latest\"",
+            "instance": format!("/event-broker/v1/subscriptions/{id}:seek"),
+            "context": {
+                "format": "InvalidSeekValue: a SEEK fallback must be \"earliest\" or \"latest\"",
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    assert!(!body.to_string().contains("by_duration:PT1H"));
+
+    let bad_value = harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1,
+            "positions": { (topic): [{ "partition": 0, "value": "yesterday" }] }
+        })))
+        .send()
+        .await;
+    bad_value.assert_status(400);
+    let body = bad_value.json();
+    assert_eq!(
+        body,
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidSeekValue: a SEEK value must be an integer, \"earliest\", \"latest\" \
+                       or \"at:<ISO-8601>\"",
+            "instance": format!("/event-broker/v1/subscriptions/{id}:seek"),
+            "context": {
+                "format": "InvalidSeekValue: a SEEK value must be an integer, \"earliest\", \
+                           \"latest\" or \"at:<ISO-8601>\"",
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    assert!(!body.to_string().contains("yesterday"));
+
+    let bad_timestamp = harness
+        .api_v1()
+        .post_subscription_seek(&id)
+        .with_body(Json(&json!({
+            "topology_version": 1,
+            "positions": { (topic): [{ "partition": 0, "value": "at:not-a-time" }] }
+        })))
+        .send()
+        .await;
+    bad_timestamp.assert_status(400);
+    let body = bad_timestamp.json();
+    assert_eq!(
+        body,
+        json!({
+            "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.invalid_argument.v1~",
+            "title": "Invalid Argument",
+            "status": 400,
+            "detail": "InvalidTimestamp: a SEEK \"at:\" value must carry an RFC 3339 timestamp",
+            "instance": format!("/event-broker/v1/subscriptions/{id}:seek"),
+            "context": {
+                "format": "InvalidTimestamp: a SEEK \"at:\" value must carry an RFC 3339 timestamp",
+                "resource_type": "gts.cf.core.events.request.v1~",
+            },
+        })
+    );
+    assert!(!body.to_string().contains("not-a-time"));
+
+    let topic_id = GtsInstanceId::try_new(topic).unwrap();
+    let group_id = GtsInstanceId::try_new(&group).unwrap();
+    assert!(
+        harness
+            .repo()
+            .find_cursor(&group_id, &topic_id, 0)
+            .await
+            .expect("repo lookup must not fail")
+            .is_none(),
+        "the refused seeks must write no cursor",
     );
 }
 

@@ -4,16 +4,18 @@
 //! PDP call: a list answers 403 instead of an empty page, and a point
 //! operation answers 403 for an id that does not exist. Group creation runs
 //! its text checks first, so a malformed request stays a 400 whoever sends
-//! it. Each test records every request the PDP sees after its setup, so an
-//! empty list proves no PDP call was made. The guard's two operands are pinned
-//! for JOIN in `join_guard_tests.rs`; the REST entry points are covered in
-//! `api/rest/handlers/delivery/`.
+//! it, and a SEEK refuses a fallback next to a value that is not an exact
+//! offset with a 400 before the guard runs. Each test records every request
+//! the PDP sees after its setup, so an empty list proves no PDP call was made.
+//! The guard's two operands are pinned for JOIN in `join_guard_tests.rs`; the
+//! REST entry points are covered in `api/rest/handlers/delivery/`.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use authz_resolver_sdk::{EvaluationRequest, PolicyEnforcer};
 use chrono::{TimeZone, Utc};
+use event_broker_sdk::Fallback;
 use gts::GtsIdPattern;
 use serde_json::{Value, json};
 use toolkit_gts::{GtsInstanceId, gts_id};
@@ -215,6 +217,7 @@ async fn a_seek_by_a_caller_with_no_identity_is_refused_and_writes_no_cursor() {
             topic: topic.clone(),
             partition: 0,
             value: Position::Earliest,
+            fallback: None,
         }]
     };
     clear(&pdp);
@@ -245,6 +248,48 @@ async fn a_seek_by_a_caller_with_no_identity_is_refused_and_writes_no_cursor() {
         .await
         .expect("reading the cursor must not fail");
     assert!(cursor.is_some(), "the allowed seek wrote no cursor");
+}
+
+#[tokio::test]
+async fn a_seek_with_a_fallback_on_a_sentinel_by_a_caller_with_no_identity_is_a_400_not_a_403() {
+    let (harness, pdp) = recording_harness().await;
+    let group = create_group(&harness).await;
+    let id = join(&harness, &group).await;
+    let topic = GtsInstanceId::try_new(TOPIC).unwrap();
+    clear(&pdp);
+
+    let result = harness
+        .delivery()
+        .seek(
+            &nil_caller(),
+            id,
+            1,
+            vec![SeekTarget {
+                topic: topic.clone(),
+                partition: 0,
+                value: Position::Earliest,
+                fallback: Some(Fallback::Latest),
+            }],
+        )
+        .await;
+
+    let Err(DomainError::Validation { code, message }) = result else {
+        panic!("expected Validation, got {result:?}");
+    };
+    assert_eq!(
+        (code, message.as_str()),
+        (
+            ErrorCode::InvalidSeekValue,
+            "a SEEK fallback is allowed only with an integer value",
+        )
+    );
+    assert_eq!(recorded(&pdp), Vec::<Value>::new());
+    let cursor = harness
+        .repo()
+        .find_cursor(&group, &topic, 0)
+        .await
+        .expect("reading the cursor must not fail");
+    assert!(cursor.is_none(), "the refused seek wrote {cursor:?}");
 }
 
 #[tokio::test]

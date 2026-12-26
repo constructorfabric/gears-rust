@@ -48,6 +48,7 @@ mod offset_row {
 
 /// Policy applied when no committed cursor exists for an assigned partition.
 /// Required argument to the constructors of all built-in offset stores.
+/// Also the type of [`crate::SeekPosition::fallback`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fallback {
     Earliest,
