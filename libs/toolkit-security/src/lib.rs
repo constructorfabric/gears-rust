@@ -40,6 +40,8 @@ pub mod access_scope;
 pub mod authenticator;
 /// Binary wire format for a [`SecurityContext`] over gRPC metadata.
 pub mod bin_codec;
+/// The client address the API gateway resolved, as a request extension.
+pub mod client_ip;
 /// Well-known identifiers and header names.
 pub mod constants;
 /// The authenticated tenant-plane caller.
@@ -79,6 +81,7 @@ pub use access_scope::{
 pub use authenticator::{
     AuthNError, BearerAuthenticator, DynBearerAuthenticator, DynInternalAuthenticator,
 };
+pub use client_ip::ClientIp;
 pub use context::{SecurityContext, SecurityContextBuildError};
 pub use inbound_authenticator::{
     InboundAuthenticatorError, KubeAuthenticatorBuilder, KubeBackendError,

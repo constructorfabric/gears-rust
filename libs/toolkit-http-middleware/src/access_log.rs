@@ -3,8 +3,15 @@
 //! Emits one `tracing::info!` event per completed request with the
 //! following fields:
 //! `msg`, `pid`, `request_id`, `method`, `uri`, `remote_addr`,
-//! `remote_addr_ip`, `remote_addr_port`, `content_length`, `user_agent`,
-//! `duration_ms`, `duration` (µs), `status`, `bytes_sent`.
+//! `remote_addr_ip`, `remote_addr_port`, `client_ip`, `content_length`,
+//! `user_agent`, `duration_ms`, `duration` (µs), `status`, `bytes_sent`.
+//!
+//! `remote_addr*` are the TCP peer: behind a reverse proxy, the proxy.
+//! `client_ip` is the caller's address as the gateway resolved it (the
+//! [`ClientIp`] extension: the peer, or with trusted proxy hops the
+//! `X-Forwarded-For` entry the outermost trusted proxy wrote); empty when the
+//! request carries no `ClientIp`. It is read before the request goes on, so a
+//! request refused by auth or throttling is logged with it too.
 //!
 //! The event carries no `trace_id` field of its own: the JSON log-correlation
 //! formatter splices the live `OTel` span's `trace_id` / `span_id` onto the top
@@ -21,6 +28,7 @@ use std::task::{Context, Poll};
 use axum::{body::Body, extract::ConnectInfo, middleware::Next, response::Response};
 use bytes::Bytes;
 use http_body::Frame;
+use toolkit_security::ClientIp;
 
 use super::request_id::XRequestId;
 
@@ -76,6 +84,12 @@ pub async fn access_log_middleware(req: axum::extract::Request, next: Next) -> R
         })
         .unwrap_or_default();
 
+    // Set by the gateway's client-address layer, which sits outside this one.
+    let client_ip = req
+        .extensions()
+        .get::<ClientIp>()
+        .map_or_else(String::new, |ip| ip.0.to_string());
+
     // --- Invoke downstream ---
 
     let response = next.run(req).await;
@@ -100,6 +114,7 @@ pub async fn access_log_middleware(req: axum::extract::Request, next: Next) -> R
         remote_addr,
         remote_addr_ip,
         remote_addr_port,
+        client_ip,
         content_length,
         user_agent,
         status,
@@ -144,6 +159,7 @@ struct AccessLogContext {
     remote_addr: String,
     remote_addr_ip: String,
     remote_addr_port: u16,
+    client_ip: String,
     content_length: u64,
     user_agent: String,
     status: u16,
@@ -169,6 +185,7 @@ impl AccessLogContext {
             remote_addr = %self.remote_addr,
             remote_addr_ip = %self.remote_addr_ip,
             remote_addr_port = self.remote_addr_port,
+            client_ip = %self.client_ip,
             content_length = self.content_length,
             user_agent = %self.user_agent,
             duration_ms = duration_ms,
