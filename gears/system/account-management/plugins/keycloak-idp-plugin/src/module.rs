@@ -134,8 +134,9 @@ impl Gear for KeycloakIdpPluginGear {
         SecretRef::new(&probe).map_err(|e| {
             anyhow::anyhow!(
                 "keycloak-idp-plugin: secret_ref_template '{}' produces invalid SecretRef \
-                 for synthetic realm of length 64: {e}",
+                 for synthetic realm of length 64: {}",
                 cfg.keycloak.realm_admin.secret_ref_template,
+                credstore_sdk::CredStoreError::from(e),
             )
         })?;
 

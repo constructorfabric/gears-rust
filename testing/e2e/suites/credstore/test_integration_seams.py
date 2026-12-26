@@ -207,13 +207,14 @@ async def test_credential_lifecycle_and_listing_seam(
 
 
 async def test_tenant_isolation_seam(
-    base_url, root_headers, l1a_headers, tenant_a_headers, unique_ref, create_credential,
-    cleanup,
+    base_url, root_headers, l1a_headers, l1b_headers, tenant_a_headers, unique_ref,
+    create_credential, cleanup,
 ):
     """Seam: a `shared` credential published by hierarchy-root is inherited
     by its descendant hierarchy-l1a, but invisible to hierarchy-root's own
     ancestor (e2e-root / tenant_a) — resolution walks upward only, so a
-    tenant above the publisher never sees what was shared below it.
+    tenant above the publisher never sees what was shared below it, and
+    neither does a sibling (hierarchy-l1b).
 
     Also covers suppressing that inherited credential from hierarchy-l1a
     without ever holding a value of its own: one `PUT` with an explicit
@@ -243,6 +244,21 @@ async def test_tenant_isolation_seam(
     assert "owner_id" not in inherited_body
 
     assert invisible_resp.status_code == 404
+
+    sibling_ref = unique_ref("sibling")
+    create_resp = create_credential(
+        l1a_headers,
+        sibling_ref,
+        type_id=GENERIC_TYPE,
+        sharing="shared",
+        value="l1a-secret",
+    )
+    assert create_resp.status_code == 201, create_resp.text
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as c:
+        sibling_resp = await c.get(
+            f"{base_url}{_credential(sibling_ref)}", headers=l1b_headers
+        )
+    assert sibling_resp.status_code == 404
 
     # --- l1a suppresses the inherited credential in one request: it holds
     #     no row of its own yet, so `PUT` + `If-None-Match: *` with an

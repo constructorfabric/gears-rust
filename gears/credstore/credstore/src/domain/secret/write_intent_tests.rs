@@ -921,6 +921,26 @@ async fn a_point_read_heals_the_failed_create_of_its_reference() {
 }
 
 #[tokio::test]
+async fn a_delete_that_finds_no_record_heals_the_failed_create_of_its_reference() {
+    let f = Fixture::new();
+    let dead = StoreKey::new(
+        credstore_sdk::TenantId(f.ctx.subject_tenant_id()),
+        Uuid::new_v4(),
+    );
+    f.plugin.seed(&dead, b"orphan");
+    f.repo.seed_intent(&dead, "k", true);
+
+    let err = f
+        .svc
+        .delete(&f.ctx, &key("k"), WritePrecondition::Exists)
+        .await
+        .expect_err("no record");
+    assert!(matches!(err, DomainError::NotFound), "{err:?}");
+    assert!(f.repo.intents().is_empty());
+    assert!(!f.plugin.holds_key(&dead), "the purge was executed");
+}
+
+#[tokio::test]
 async fn failed_create_heal_leaves_an_intent_whose_record_has_a_row_and_unexpired_ones() {
     let f = Fixture::new();
     let row = f.create_k().await;

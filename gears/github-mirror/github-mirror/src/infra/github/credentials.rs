@@ -153,7 +153,7 @@ impl CredentialClients {
     ) -> Result<SecretString, DomainError> {
         let key = SecretRef::new(reference.key.clone()).map_err(|e| DomainError::Validation {
             field: "credential_key".to_owned(),
-            message: format!("not a credential-store key: {e}"),
+            message: format!("not a credential-store key: {}", CredStoreError::from(e)),
         })?;
         let no_secret = || DomainError::Validation {
             field: "credential_key".to_owned(),

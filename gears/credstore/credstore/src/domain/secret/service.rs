@@ -2508,6 +2508,9 @@ impl Service {
         // caller may not delete are the same 404, so a caller without
         // permission on a record cannot tell whether it exists.
         let Some(row) = self.repo.find_own(&scope, tenant, owner, key).await? else {
+            // As on a read miss: a client that deletes what a failed create
+            // may have left is often the last one to name the reference.
+            self.heal_failed_creates(tenant, key).await;
             return Err(DomainError::NotFound);
         };
         let resolved = self.resolve_stored(row.secret_type_uuid).await?;

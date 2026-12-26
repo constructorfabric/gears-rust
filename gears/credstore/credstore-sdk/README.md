@@ -2,8 +2,6 @@ Updated:  2026-10-06 by Constructor Tech
 
 # `CredStore` SDK
 
-Temporary v2 of the credstore SDK, merged piece by piece; it replaces `cf-gears-credstore-sdk` when the v2 gear is switched on.
-
 SDK crate for the `CredStore` gear, providing public API contracts for credential storage in Gears.
 
 ## Overview

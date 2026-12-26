@@ -179,6 +179,13 @@ impl SecretManager for CredStoreSecretManager {
                 );
                 None
             }
+            // Of this entry, not of the store: its value is lost, and a retry
+            // cannot bring it back.
+            Err(err @ CredStoreError::Internal { .. }) => {
+                return Err(DomainError::Internal {
+                    diagnostic: format!("resolve the secret: {err}"),
+                });
+            }
             Err(err) => return Err(unavailable("resolve the secret", &err)),
         };
         let Some(entry) = found else {

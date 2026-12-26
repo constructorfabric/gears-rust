@@ -101,7 +101,8 @@ EXAMPLE_SERVER_DEBUG_BINARY ?= $(or $(CARGO_TARGET_DIR),target)/debug/$(EXAMPLE_
 EXAMPLE_SERVER_MANIFEST ?= apps/cf-gears-example-server/Cargo.toml
 # Orders requires PostgreSQL and a configured Event Broker. The SQLite quickstart
 # cannot host it. The Orders e2e suite selects its own features and supplies both.
-EXAMPLE_SERVER_FEATURE_EXCLUDES ?= default bss-orders bss-orders-test-authz fips k8s otel oop-example timescaledb-usage-collector clickhouse-usage-collector magika graph-storage construct quota-enforcement quota-resolver
+# vault-credstore needs the address and token of a running Vault.
+EXAMPLE_SERVER_FEATURE_EXCLUDES ?= default bss-orders bss-orders-test-authz fips k8s otel oop-example timescaledb-usage-collector clickhouse-usage-collector magika graph-storage construct quota-enforcement quota-resolver vault-credstore
 EXAMPLE_SERVER_ALL_FEATURES := $(strip $(shell cargo gears ls features --manifest $(EXAMPLE_SERVER_MANIFEST) 2>/dev/null))
 EXAMPLE_SERVER_FEATURES ?= $(subst $(SPACE),$(COMMA),$(filter-out $(EXAMPLE_SERVER_FEATURE_EXCLUDES),$(EXAMPLE_SERVER_ALL_FEATURES)))
 EXAMPLE_SERVER_FEATURE_ARGS ?= $(if $(EXAMPLE_SERVER_FEATURES),--features $(EXAMPLE_SERVER_FEATURES),)

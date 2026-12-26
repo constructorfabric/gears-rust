@@ -178,7 +178,10 @@ impl ReqwestKcTransport {
         if let Some(ref_id) = cfg.tls_ca_bundle_ref.as_deref() {
             let secret_ref = credstore_sdk::SecretRef::new(ref_id).map_err(|e| {
                 crate::domain::error::PluginError::CredStoreRead {
-                    detail: format!("invalid tls_ca_bundle_ref '{ref_id}': {e}"),
+                    detail: format!(
+                        "invalid tls_ca_bundle_ref '{ref_id}': {}",
+                        credstore_sdk::CredStoreError::from(e)
+                    ),
                 }
             })?;
             let pem = cs_reader.get(&secret_ref).await.map_err(|e| match e {

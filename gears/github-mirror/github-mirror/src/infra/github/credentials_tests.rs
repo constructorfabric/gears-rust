@@ -152,6 +152,7 @@ impl CredStoreClientV2 for RefusingStore {
 /// the validator the value is served with.
 struct TwoReadStore {
     record: Option<Validator>,
+    sharing: SharingMode,
     secret: SecretValidator,
 }
 
@@ -164,7 +165,7 @@ impl CredStoreClientV2 for TwoReadStore {
     ) -> Result<Option<Credential>, CanonicalError> {
         let mut found = store(&[("github", "ghp_one")]).get_record(ctx, key).await?;
         if let Some(record) = &mut found {
-            record.sharing = SharingMode::Tenant;
+            record.sharing = self.sharing;
             record.own = self.record.and_then(|validator| {
                 let own = record.own.take()?;
                 Some(OwnRow { validator, ..own })
@@ -260,7 +261,14 @@ async fn a_value_of_another_record_than_the_one_checked_is_refused() {
     ];
     for (record, secret) in cases {
         let case = format!("{record:?} / {secret:?}");
-        let clients = clients_over(TwoReadStore { record, secret }, 4);
+        let clients = clients_over(
+            TwoReadStore {
+                record,
+                sharing: SharingMode::Tenant,
+                secret,
+            },
+            4,
+        );
 
         let err = clients
             .client_for(&caller(), &reference("github"))
@@ -284,7 +292,14 @@ async fn a_value_of_the_record_checked_is_used() {
         (None, SecretValidator::Weak(WeakValidator::new("W/\"x\""))),
     ];
     for (record, secret) in cases {
-        let clients = clients_over(TwoReadStore { record, secret }, 4);
+        let clients = clients_over(
+            TwoReadStore {
+                record,
+                sharing: SharingMode::Tenant,
+                secret,
+            },
+            4,
+        );
 
         clients
             .client_for(&caller(), &reference("github"))
@@ -384,9 +399,37 @@ async fn a_malformed_key_is_refused_before_the_store_is_asked() {
         .expect("a malformed key must be refused");
 
     assert!(
-        matches!(err, DomainError::Validation { ref field, .. } if field == "credential_key"),
+        matches!(err, DomainError::Validation { ref field, ref message }
+            if field == "credential_key" && message.contains("invalid characters")),
         "{err:?}"
     );
+}
+
+/// A mirror is read by the whole tenant, so a secret private to one user must
+/// not feed it.
+#[tokio::test]
+async fn a_private_secret_is_refused_without_a_client() {
+    let clients = clients_over(
+        TwoReadStore {
+            record: Some(row(1, 1)),
+            sharing: SharingMode::Private,
+            secret: SecretValidator::Strong(row(1, 1)),
+        },
+        4,
+    );
+
+    let err = clients
+        .client_for(&caller(), &reference("github"))
+        .await
+        .err()
+        .expect("a private secret must be refused");
+
+    assert!(
+        matches!(err, DomainError::Validation { ref field, ref message }
+            if field == "credential_key" && message.contains("private")),
+        "{err:?}"
+    );
+    assert!(clients.is_empty());
 }
 
 #[tokio::test]

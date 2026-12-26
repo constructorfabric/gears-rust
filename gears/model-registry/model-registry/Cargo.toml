@@ -91,6 +91,7 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+credstore-sdk = { workspace = true, features = ["test-util"] }
 model_registry = { package = "cf-gears-model-registry", path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 tower = { workspace = true }

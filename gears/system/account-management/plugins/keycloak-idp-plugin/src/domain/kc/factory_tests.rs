@@ -6,7 +6,7 @@ use crate::domain::ports::metrics::{
     EndpointClass, KcAdminMetricsPort, TokenRefreshOutcome, TokenTier,
 };
 use crate::domain::system_actor::build_system_ctx;
-use crate::domain::test_support::{NoopMetrics, StubCredStore, keycloak_cfg};
+use crate::domain::test_support::{NoopMetrics, StubCredStore, cs_unavailable, keycloak_cfg};
 use crate::infra::kc_http::ReqwestKcTransport;
 use async_trait::async_trait;
 use credstore_sdk::{
@@ -29,6 +29,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 #[derive(Default)]
 struct StubOnce {
     response: StdMutex<Option<Secret>>,
+    /// Answered instead of `response` when set.
+    error: StdMutex<Option<CanonicalError>>,
 }
 
 #[async_trait]
@@ -63,7 +65,10 @@ impl CredStoreClientV2 for StubOnce {
         _ctx: &SecurityContext,
         _key: &SecretRef,
     ) -> Result<Option<Secret>, CanonicalError> {
-        Ok(self.response.lock().take())
+        match self.error.lock().take() {
+            Some(error) => Err(error),
+            None => Ok(self.response.lock().take()),
+        }
     }
 
     async fn put(
@@ -185,6 +190,7 @@ async fn factory_with_tls_ca_bundle_ref_loads_bundle() {
                 version: 1,
             }),
         })),
+        ..StubOnce::default()
     });
     let reader = CredStoreReader::new(stub, build_system_ctx(Uuid::nil()));
     let mut cfg = keycloak_cfg("https://kc.example/auth");
@@ -195,6 +201,52 @@ async fn factory_with_tls_ca_bundle_ref_loads_bundle() {
         transport_result.is_ok(),
         "transport must build with a valid PEM CA bundle, got {:?}",
         transport_result.err(),
+    );
+}
+
+/// The operator is told which secret could not be read, and why.
+#[tokio::test]
+async fn an_unreadable_client_secret_is_named_in_the_error() {
+    let stub: Arc<dyn CredStoreClientV2> = Arc::new(StubOnce {
+        error: StdMutex::new(Some(cs_unavailable("store down"))),
+        ..StubOnce::default()
+    });
+    let reader = CredStoreReader::new(stub, build_system_ctx(Uuid::nil()));
+    let factory = KeycloakAdminClientFactory::new(
+        keycloak_cfg("https://kc.example/auth"),
+        default_transport(),
+        reader,
+        Arc::new(NoopMetrics),
+    );
+    let source = SecretSource::OpenBaoRef(SecretRef::new("realm-secret").expect("valid SecretRef"));
+
+    let err = factory
+        .resolve_secret(&source)
+        .await
+        .expect_err("an unreadable secret must fail");
+
+    assert!(
+        matches!(err, PluginError::CredStoreRead { ref detail }
+            if detail.contains("realm-secret") && detail.contains("store down")),
+        "{err:?}",
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_tls_ca_bundle_ref_is_named_with_its_reason() {
+    let reader = CredStoreReader::new(Arc::new(StubCredStore), build_system_ctx(Uuid::nil()));
+    let mut cfg = keycloak_cfg("https://kc.example/auth");
+    cfg.tls_ca_bundle_ref = Some("not a ref".into());
+
+    let err = ReqwestKcTransport::from_config(&cfg, &reader)
+        .await
+        .map(|_| ())
+        .expect_err("a malformed ref must fail");
+
+    assert!(
+        matches!(err, PluginError::CredStoreRead { ref detail }
+            if detail.contains("not a ref") && detail.contains("invalid characters")),
+        "{err:?}",
     );
 }
 
@@ -238,6 +290,7 @@ async fn factory_with_invalid_tls_ca_bundle_fails_init() {
                 version: 1,
             }),
         })),
+        ..StubOnce::default()
     });
     let reader = CredStoreReader::new(stub, build_system_ctx(Uuid::nil()));
     let mut cfg = keycloak_cfg("https://kc.example/auth");

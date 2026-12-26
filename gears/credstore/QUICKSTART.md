@@ -34,8 +34,9 @@ in `$select` — there is no separate address for the secret alone.
   work. Deleting a record frees the reference at once
 - Best-effort audit of secret reads and writes through `event-broker`
   (`audit_publish_failed` metric on failure)
-- Access denial returned as `404` (not an error) to prevent credential
-  enumeration
+- A record outside the caller's permissions returned as `404`, like a missing
+  one, to prevent credential enumeration; a caller without the action at all
+  gets `403` whether or not the record exists
 - Backend-agnostic: the secret is stored by a plugin selected by `vendor`
   configuration
 

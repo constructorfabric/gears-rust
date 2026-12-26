@@ -39,6 +39,16 @@ fn already_exists() -> CanonicalError {
         .create()
 }
 
+fn type_required() -> CanonicalError {
+    CredentialScope::invalid_argument()
+        .with_field_violation(
+            "type",
+            "a create must name the secret type",
+            credstore_sdk::field::TYPE_REQUIRED,
+        )
+        .create()
+}
+
 fn precondition_failed() -> CanonicalError {
     CredentialScope::aborted("write precondition failed")
         .with_reason(credstore_sdk::reason::aborted::OPTIMISTIC_LOCK_FAILURE)
@@ -187,6 +197,9 @@ impl CredStoreClientV2 for MemoryCredStore {
         let mut entries = self.entries.lock().expect("lock");
         let created = match precondition {
             PutPrecondition::CreateOnly => {
+                if write.secret_type.is_none() {
+                    return Err(type_required());
+                }
                 if entries.contains_key(&slot) {
                     return Err(already_exists());
                 }
@@ -519,6 +532,22 @@ fn the_store_context_names_the_gear_principal_the_value_s_tenant_and_the_first_p
         ctx.subject_type(),
         Some("gts.cf.core.security.subject_service.v1~")
     );
+}
+
+/// Lost for good, not a store that is down: the caller must not be told to
+/// try again.
+#[tokio::test]
+async fn a_lost_stored_value_is_an_internal_error() {
+    let manager = CredStoreSecretManager::new(Arc::new(
+        credstore_sdk::test_util::MockCredStoreClient::always_failing(),
+    ));
+    let tenant = Uuid::new_v4();
+    let reference = manager.reference(KEY, tenant);
+    let err = manager
+        .resolve_plaintext(KEY, tenant, &reference)
+        .await
+        .expect_err("lost");
+    assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
 }
 
 #[tokio::test]

@@ -283,8 +283,28 @@ pub(in crate::domain::services) async fn validate_secret_ref_accessible(
             detail: SECRET_REF_NOT_ACCESSIBLE.to_owned(),
             instance: String::new(),
         }),
-        // Fail-closed: cred_store failure → reject.
-        Err(e @ credstore_sdk::CredStoreError::Internal { .. }) => Err(credstore_outage(ctx, &e)),
+        // Of this one secret, not of the store: the caller has no
+        // `read_secret` (yet), the secret expired, or its stored value is
+        // lost. All three can be repaired later without a change of the
+        // request, so they defer like an absent secret.
+        Err(
+            e @ (credstore_sdk::CredStoreError::PermissionDenied
+            | credstore_sdk::CredStoreError::SecretExpired
+            | credstore_sdk::CredStoreError::Internal { .. }),
+        ) => {
+            tracing::warn!(
+                tenant_id = %ctx.subject_tenant_id(),
+                subject_id = %ctx.subject_id(),
+                field = credential.field,
+                error = credstore_error_kind(&e),
+                "cred_store did not serve the secret during secret_ref validation"
+            );
+            Err(DomainError::SecretRefNotAccessible {
+                field: credential.field,
+                detail: SECRET_REF_NOT_ACCESSIBLE.to_owned(),
+                instance: String::new(),
+            })
+        }
         // Same state as `Ok(None)`, reported as an error by some client
         // implementations (e.g. a metadata row whose value is still being
         // provisioned): not accessible *yet*, so provisioning callers must be

@@ -334,8 +334,12 @@ impl CredStoreClientV2 for MemoryCredStore {
         _ctx: &SecurityContext,
         key: &SecretRef,
         write: CredentialWrite,
-        _precondition: PutPrecondition,
+        precondition: PutPrecondition,
     ) -> Result<PutOutcome, CanonicalError> {
+        assert!(
+            matches!(precondition, PutPrecondition::CreateOnly) && write.secret_type.is_some(),
+            "the gear only creates, and credstore refuses a create without a type"
+        );
         let SecretWrite::Set(value) = write.secret else {
             unreachable!("the gear always writes a value")
         };
@@ -344,8 +348,9 @@ impl CredStoreClientV2 for MemoryCredStore {
             .lock()
             .unwrap()
             .insert(key.as_ref().to_owned(), value.as_bytes().to_vec());
+        assert!(replaced.is_none(), "credstore refuses a second create");
         Ok(PutOutcome {
-            created: replaced.is_none(),
+            created: true,
             validator: Self::validator(),
         })
     }

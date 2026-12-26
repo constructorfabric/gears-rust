@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use credstore_sdk::{CredStoreClientV2, Credential, CredentialStatus, SecretRef};
+use credstore_sdk::{CredStoreClientV2, CredStoreError, Credential, CredentialStatus, SecretRef};
 use model_registry_sdk::field;
 use toolkit::ClientHub;
 use toolkit_canonical_errors::CanonicalError;
@@ -80,9 +80,13 @@ impl SecretRefSource for CredStoreSecretRefSource {
             ));
         };
         let key = SecretRef::new(secret_ref).map_err(|e| {
+            let detail = match CredStoreError::from(e) {
+                CredStoreError::Invalid { detail, .. } => detail,
+                other => other.to_string(),
+            };
             DomainError::invalid(Violation::new(
                 "secret_ref",
-                e.detail().to_owned(),
+                detail,
                 field::Reason::InvalidFormat,
             ))
         })?;
@@ -144,6 +148,18 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_reference_is_refused_with_its_reason() {
+        let hub = ClientHub::new();
+        hub.register::<dyn CredStoreClientV2>(Arc::new(
+            credstore_sdk::test_util::MockCredStoreClient::empty(),
+        ));
+        let source = CredStoreSecretRefSource::new(Arc::new(hub), Duration::from_secs(5));
+        let ctx = crate::testing::security_context(uuid::Uuid::new_v4());
+        let err = source.own_row_state(&ctx, "not a ref").await.unwrap_err();
+        assert!(format!("{err:?}").contains("invalid characters"), "{err:?}");
     }
 
     #[tokio::test]

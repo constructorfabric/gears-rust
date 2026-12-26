@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use credstore_sdk::CredStoreClientV2;
 use tenant_resolver_sdk::{TenantId, TenantResolverClient};
 use tokio_util::sync::CancellationToken;
+use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::test_support::{QueryKind, QueryRecorder};
 use toolkit_db::{DBProvider, Db};
 use tracing_test::traced_test;
@@ -1673,30 +1674,36 @@ async fn a_credstore_outage_aborts_and_a_refusal_skips(b: Backend) {
         .to_string();
     assert!(err.contains("credential validation unavailable"), "{err}");
 
-    let refusal = Fixture::over(
-        stores,
-        tenants,
-        Arc::new(ErroringCredStore(cs_error::permission_denied)),
-    );
-    let counts = refusal
-        .ok(
-            &[with_secret(root), upstream_at(root, "plain.example.com")],
-            &[],
-            root,
-        )
-        .await;
-    assert_eq!(
-        counts.upstreams,
-        Tally {
-            created: 1,
-            failed: 1,
-            ..NONE
-        }
-    );
-    assert_eq!(
-        refusal.failures(),
-        vec![failure("upstream", why::VALIDATION)]
-    );
+    // Refused, expired, or its stored value lost.
+    let refusals: [fn() -> CanonicalError; 3] = [
+        cs_error::permission_denied,
+        cs_error::secret_expired,
+        || cs_error::internal("the stored value is lost"),
+    ];
+    let instances = [with_secret(root), upstream_at(root, "plain.example.com")];
+    for (n, error) in refusals.into_iter().enumerate() {
+        let refusal = Fixture::over(
+            stores.clone(),
+            tenants.clone(),
+            Arc::new(ErroringCredStore(error)),
+        );
+        let counts = refusal.ok(&instances, &[], root).await;
+        assert_eq!(
+            counts.upstreams,
+            Tally {
+                created: usize::from(n == 0),
+                unchanged: usize::from(n > 0),
+                failed: 1,
+                ..NONE
+            },
+            "case {n}"
+        );
+        assert_eq!(
+            refusal.failures(),
+            vec![failure("upstream", why::SECRET_NOT_ACCESSIBLE)],
+            "case {n}"
+        );
+    }
 }
 
 /// The tenant resolver refusing OAGW itself would fail every write the same

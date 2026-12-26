@@ -17,7 +17,8 @@
 use std::time::Duration;
 
 use credstore_sdk::{
-    CredStoreClientV2, CredStoreError, Secret, SecretRef, TenantId, field as cs_field,
+    CredStoreClientV2, CredStoreError, Secret, SecretRef, SecretValidator, TenantId,
+    field as cs_field,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use oagw_sdk::{SECRET_REF_HEADER, field, reason};
@@ -279,10 +280,17 @@ pub(crate) async fn resolve(
     };
     check_secret_type(&response, plan.auth.request_secret_types.as_deref(), scope)?;
 
-    // A stored value the header cannot carry. Logged with the record, never
-    // the value, so an operator can find and fix it.
+    // A stored value the header cannot carry. Logged without the value, with
+    // the caller's own record when it has one, so an operator can find it.
+    // The value may still be an ancestor's (an own record without a secret),
+    // and an inherited one names no record at all (CredStore ADR-0009).
+    let caller_record_id = match &response.validator {
+        SecretValidator::Strong(own) => Some(own.id),
+        SecretValidator::Weak(_) => None,
+    };
     let unusable_value = |problem: &'static str| {
         tracing::warn!(
+            caller_record_id = caller_record_id.map(tracing::field::display),
             caller_tenant_id = %scope.caller(),
             upstream_id = %scope.upstream_id,
             route_id = %scope.route_id,

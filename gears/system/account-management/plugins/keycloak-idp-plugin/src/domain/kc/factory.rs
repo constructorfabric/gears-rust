@@ -490,7 +490,7 @@ impl KeycloakAdminClientFactory {
                         detail: format!("ref {} has an expired secret", r.as_ref()),
                     },
                     other => PluginError::CredStoreRead {
-                        detail: other.to_string(),
+                        detail: format!("read ref {}: {other}", r.as_ref()),
                     },
                 })?
                 .ok_or_else(|| PluginError::CredStoreRead {

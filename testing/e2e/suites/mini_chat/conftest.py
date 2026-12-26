@@ -843,18 +843,12 @@ def _patch_mini_chat_config(config_text: str, env) -> str:
             config_text = config_text.replace(
                 "proxy_timeout_secs:", "allow_http_upstream: true\n      proxy_timeout_secs:",
             )
-
-        # Dummy creds
-        config_text = config_text.replace("REPLACE_WITH_OPENAI_KEY", "mock-key-openai")
-        config_text = config_text.replace("REPLACE_WITH_AZURE_KEY", "mock-key-azure")
     else:
         # Online mode — real creds from env
         creds = load_credentials()
         # The rig's 8 s upstream read timeout fits the mock; a real provider
         # can stay silent longer (web search, first token).
         config_text = config_text.replace("proxy_timeout_secs: 8", "proxy_timeout_secs: 60", 1)
-        config_text = config_text.replace("REPLACE_WITH_OPENAI_KEY", creds.get("OPENAI_API_KEY", ""))
-        config_text = config_text.replace("REPLACE_WITH_AZURE_KEY", creds.get("AZURE_OPENAI_API_KEY", ""))
         azure_host = creds.get("AZURE_OPENAI_HOST")
         if azure_host:
             match = re.search(r'(azure_openai:.*?host:\s*")([^"]+)(")', config_text, re.DOTALL)
@@ -1198,8 +1192,7 @@ def _provision_credstore_secrets(request, server):
     The secrets are created as user A in the default tenant, which is also the
     tenant of mini-chat's S2S identity, so a ``tenant``-scoped secret resolves
     for the S2S context OAGW uses when proxying. Offline mode (default) uses mock values
-    (the mock provider ignores them); online mode uses the real env keys, the
-    same ones ``_patch_mini_chat_config`` would otherwise inject.
+    (the mock provider ignores them); online mode uses the real env keys.
 
     Create-or-replace: creation is a single ``PUT`` carrying both the record
     and the value (ADR-0004); there is no POST. We PUT with

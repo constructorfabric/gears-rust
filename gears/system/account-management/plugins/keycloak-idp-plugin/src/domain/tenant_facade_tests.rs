@@ -186,8 +186,12 @@ impl CredStoreClientV2 for ConfigurableStubOpenBao {
         _ctx: &SecurityContext,
         key: &SecretRef,
         write: CredentialWrite,
-        _precondition: PutPrecondition,
+        precondition: PutPrecondition,
     ) -> Result<PutOutcome, CanonicalError> {
+        assert!(
+            !matches!(precondition, PutPrecondition::CreateOnly) || write.secret_type.is_some(),
+            "credstore refuses a create without a type"
+        );
         self.put_calls.lock().push((
             key.as_ref().to_owned(),
             match &write.secret {

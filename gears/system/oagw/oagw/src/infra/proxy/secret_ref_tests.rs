@@ -3473,6 +3473,7 @@ async fn obs_004_denials_and_failures_carry_request_ids() {
     let id = rid("value");
     send_with_request_id(&fx, "obs4-bad-ref", &id).await;
     assert_logged(logs_contain, &fx, up, &id, "cannot be injected");
+    assert!(logs_contain("caller_record_id="));
 
     // CredStore failure.
     let fx = Fx::build(

@@ -528,7 +528,12 @@ impl Runtime {
         let credstore = self
             .wait_for(ClientHub::try_get::<dyn CredStoreClientV2>)
             .await?;
-        let key = SecretRef::new(key.to_owned())?;
+        let key = SecretRef::new(key).map_err(|e| {
+            anyhow!(
+                "github_token_secret `{key}` is not a credential name: {}",
+                CredStoreError::from(e)
+            )
+        })?;
         let write = |secret_type| CredentialWrite {
             secret_type,
             sharing: SharingMode::Tenant,
@@ -722,6 +727,50 @@ mod tests {
             message.as_deref() == Some("the platform token was refused (invalid)"),
             "a rejected platform token must be refused with the reason `invalid`"
         );
+    }
+
+    /// Against the real credstore gear: a create needs a type, a replace must
+    /// not name another one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saved_github_token_can_be_replaced_and_a_bad_name_is_explained() {
+        let home = tempfile::tempdir().unwrap();
+        let loaded = config::load(
+            Path::new("does-not-exist.toml"),
+            false,
+            StorageFlags {
+                storage_dir: Some(home.path().to_path_buf()),
+                database_url: None,
+                database_placement: None,
+                repo: Some(REPO),
+            },
+        )
+        .unwrap();
+        let runtime = Runtime::start(loaded.app).unwrap();
+        runtime.service().await.unwrap();
+        let ctx = runtime.authenticate("platform").await.unwrap();
+
+        for token in ["ghp_one", "ghp_two"] {
+            runtime
+                .save_github_token(&ctx, "github-token", &SecretString::new(token))
+                .await
+                .unwrap();
+        }
+
+        let credstore = runtime.hub.get::<dyn CredStoreClientV2>().unwrap();
+        let key = SecretRef::new("github-token").unwrap();
+        let stored = credstore.get_secret(&ctx, &key).await.unwrap().unwrap();
+        assert_eq!(stored.secret.as_bytes(), b"ghp_two");
+
+        let refused = runtime
+            .save_github_token(&ctx, "my token", &SecretString::new("ghp_one"))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("my token") && refused.contains("invalid characters"),
+            "{refused}"
+        );
+        runtime.stop().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

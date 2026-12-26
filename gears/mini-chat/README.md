@@ -70,7 +70,7 @@ read -s -p 'azure key: ' KEY && printf '{"type":"gts.cf.core.credstore.credentia
 
 The config references the host via `${AZURE_OPENAI_API_HOST}` and the key by the credential name `azure-openai-key` (`secret_ref`), so there is no need to edit the YAML for basic setup. When the `PUT` answers `409` (the record is left from an earlier run), send `If-Match: *` instead of `If-None-Match: *`.
 
-The Helm chart does this write itself: its `postStart` hook stores `secrets.azureOpenaiApiKey` and `secrets.vllmLocalApiKey` after every container start.
+The Helm chart does this write itself: its `postStart` hook stores `secrets.azureOpenaiApiKey` and `secrets.vllmLocalApiKey` after every container start. The chart is for a local single-user cluster only: its API takes requests without authentication, so whoever reaches the service can read and replace these keys.
 
 #### Per-tenant provider overrides (optional)
 

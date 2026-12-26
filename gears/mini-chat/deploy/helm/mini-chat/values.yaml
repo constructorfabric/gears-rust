@@ -9,6 +9,8 @@ service:
   type: ClusterIP
   port: 8087
 
+# For a local single-user cluster only: the API takes requests without
+# authentication, so whoever reaches the service can read these keys.
 secrets:
   azureOpenaiApiKey: "REPLACE_ME"
   azureOpenaiApiHost: "REPLACE_ME"

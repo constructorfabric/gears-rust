@@ -3058,21 +3058,37 @@ async fn bind_maps_not_found_error_to_secret_ref_not_accessible() {
 /// the credential store's error quotes it.
 #[tokio::test]
 #[tracing_test::traced_test]
-async fn secret_ref_check_maps_a_credstore_outage_to_internal() {
+async fn secret_ref_check_tells_an_outage_a_secret_not_served_and_a_bad_reference_apart() {
     use toolkit_canonical_errors::CanonicalError;
     type MakeError = fn() -> CanonicalError;
+    enum Expected {
+        Outage,
+        NotAccessible,
+        Refused,
+    }
 
-    let cases: [(MakeError, bool); 5] = [
-        (|| cs_error::internal("store failed reading my-key"), true),
-        (|| cs_error::unavailable("my-key: backend down", None), true),
+    let cases: [(MakeError, Expected); 6] = [
+        (
+            || cs_error::unavailable("my-key: backend down", None),
+            Expected::Outage,
+        ),
         (
             || cs_error::unavailable("no storage plugin registered", None),
-            true,
+            Expected::Outage,
         ),
-        (cs_error::permission_denied, false),
-        (|| cs_error::invalid_ref("my-key is malformed"), false),
+        (cs_error::permission_denied, Expected::NotAccessible),
+        (cs_error::secret_expired, Expected::NotAccessible),
+        // A stored value that is lost: permanent for this secret only.
+        (
+            || cs_error::internal("store failed reading my-key"),
+            Expected::NotAccessible,
+        ),
+        (
+            || cs_error::invalid_ref("my-key is malformed"),
+            Expected::Refused,
+        ),
     ];
-    for (error, outage) in cases {
+    for (error, expected) in cases {
         let svc = ControlPlaneServiceImpl::new(
             Arc::new(InMemoryUpstreamRepo::new()),
             Arc::new(InMemoryRouteRepo::new()),
@@ -3088,21 +3104,29 @@ async fn secret_ref_check_maps_a_credstore_outage_to_internal() {
             .create_upstream(&test_ctx(Uuid::new_v4()), req)
             .await
             .unwrap_err();
-        if outage {
-            assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
-        } else {
-            match &err {
-                DomainError::Validation { field, reason, .. } => {
-                    assert_eq!(*field, "auth.config.secret_ref");
-                    assert_eq!(*reason, oagw_sdk::field::VALIDATION);
-                }
-                other => panic!("expected a validation error, got {other:?}"),
+        let text = match (&expected, &err) {
+            (Expected::Outage, DomainError::Internal { message }) => message,
+            (
+                Expected::NotAccessible,
+                DomainError::SecretRefNotAccessible { field, detail, .. },
+            ) => {
+                assert_eq!(*field, "auth.config.secret_ref");
+                detail
             }
-        }
-        let text = match &err {
-            DomainError::Internal { message } => message,
-            DomainError::Validation { detail, .. } => detail,
-            other => panic!("unexpected {other:?}"),
+            (
+                Expected::Refused,
+                DomainError::Validation {
+                    field,
+                    reason,
+                    detail,
+                    ..
+                },
+            ) => {
+                assert_eq!(*field, "auth.config.secret_ref");
+                assert_eq!(*reason, oagw_sdk::field::VALIDATION);
+                detail
+            }
+            (_, other) => panic!("unexpected {other:?}"),
         };
         assert!(!text.contains("my-key"), "{text}");
     }

@@ -111,6 +111,14 @@ fn personal_token_is_private_only_flagship_restriction() {
 }
 
 #[test]
+fn connection_string_is_tenant_only() {
+    let t = SecretType::from_name("connection-string").expect("known");
+    assert!(!t.descriptor().allows_sharing(SharingMode::Private));
+    assert!(t.descriptor().allows_sharing(SharingMode::Tenant));
+    assert!(!t.descriptor().allows_sharing(SharingMode::Shared));
+}
+
+#[test]
 fn secret_type_debug_and_display_name_the_catalog_entry() {
     let t = SecretType::from_name("api-key").expect("known");
     assert_eq!(t.to_string(), "api-key");

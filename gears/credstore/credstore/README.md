@@ -22,6 +22,20 @@ values and type ids have to be moved first, with the service stopped, by the one
 branch, together with its
 [runbook](https://github.com/constructorfabric/gears-rust/blob/credstore-v2-migration/gears/credstore/docs/migration/value-migration.md).
 
+With the static plugin there is nothing to move, because it kept the values in memory:
+stop the service and delete the `credstore.db` of the development setup. A
+`secrets` list left in the static plugin's configuration stops the start; remove it.
+
+Grants are not carried over. Before the start, grant these actions on
+`gts.cf.core.credstore.credential.v1~` (reading a value takes `read_secret`, which `read`
+no longer covers):
+
+- oagw: `read_secret`, to the callers it proxies and to those who configure upstreams;
+- settings-service and the Keycloak identity plugin: `write`, `write_secret`, `read_secret`
+  and `delete`, to their service principals;
+- github-mirror: `read` and `read_secret`, to whoever requests a sync;
+- model-registry: `read`, to the administrators who bind a credential.
+
 ## Overview
 
 The `cf-gears-credstore` module provides:

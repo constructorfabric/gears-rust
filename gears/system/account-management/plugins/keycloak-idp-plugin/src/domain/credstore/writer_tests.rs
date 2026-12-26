@@ -28,6 +28,8 @@ struct StubMutator {
     put_responses: Mutex<std::collections::VecDeque<Result<(), CanonicalError>>>,
     /// The precondition of every `put`, in call order.
     put_preconditions: Mutex<Vec<PutPrecondition>>,
+    /// The secret type every `put` named, in call order.
+    put_types: Mutex<Vec<Option<gts::GtsId>>>,
 }
 
 #[async_trait]
@@ -73,6 +75,7 @@ impl CredStoreClientV2 for StubMutator {
         precondition: PutPrecondition,
     ) -> Result<PutOutcome, CanonicalError> {
         self.put_preconditions.lock().push(precondition);
+        self.put_types.lock().push(write.secret_type.clone());
         self.put_calls.lock().push((
             key.as_ref().to_owned(),
             match &write.secret {
@@ -189,6 +192,7 @@ async fn put_on_a_fresh_reference_is_one_create_only_call() {
         *stub.put_preconditions.lock(),
         [PutPrecondition::CreateOnly]
     );
+    assert_eq!(*stub.put_types.lock(), [Some(SecretType::generic().into())]);
 }
 
 #[tokio::test]
@@ -206,6 +210,11 @@ async fn put_over_an_existing_reference_falls_back_to_an_exists_overwrite() {
     assert_eq!(
         *stub.put_preconditions.lock(),
         [PutPrecondition::CreateOnly, PutPrecondition::Exists]
+    );
+    assert_eq!(
+        *stub.put_types.lock(),
+        [Some(SecretType::generic().into()), None],
+        "a create names the type, a replace leaves it to the record"
     );
     let calls = stub.put_calls.lock();
     assert_eq!(calls.len(), 2);

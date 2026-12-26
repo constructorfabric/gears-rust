@@ -954,7 +954,10 @@ impl UserFacade {
     ) -> Result<SecretSource, PluginError> {
         if let Some(ref_str) = metadata.admin_secret_ref.as_ref() {
             let secret_ref = SecretRef::new(ref_str).map_err(|e| PluginError::UserOpRejected {
-                detail: format!("admin_secret_ref invalid: {e}"),
+                detail: format!(
+                    "admin_secret_ref invalid: {}",
+                    credstore_sdk::CredStoreError::from(e)
+                ),
             })?;
             Ok(SecretSource::OpenBaoRef(secret_ref))
         } else {
