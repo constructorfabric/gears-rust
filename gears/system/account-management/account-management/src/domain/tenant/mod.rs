@@ -12,6 +12,7 @@
 //! envelope is [`toolkit_odata::Page<account_management_sdk::Tenant>`].
 
 pub mod closure;
+pub mod compensation;
 pub mod context;
 pub mod hierarchy_read_port;
 pub mod hooks;

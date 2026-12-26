@@ -1,11 +1,12 @@
 //! Retention scanner + reaper scanner repo methods:
 //! `scan_retention_due`, `clear_retention_claim`,
-//! `scan_stuck_provisioning`. Both scans do atomic claim-and-go
-//! inside a `READ COMMITTED` tx so two replicas cannot pick up the
-//! same row inside one `RETENTION_CLAIM_TTL` window. The same
-//! `tenants.claimed_by` / `claimed_at` columns back both pipelines —
-//! `clear_retention_claim` (despite the name) is the shared release
-//! primitive.
+//! `scan_stuck_provisioning`, `claim_provisioning`. Both scans do
+//! atomic claim-and-go inside a `READ COMMITTED` tx so two replicas
+//! cannot pick up the same row inside one `RETENTION_CLAIM_TTL` window.
+//! `claim_provisioning` does the same for the one row that a saga
+//! compensates. The same `tenants.claimed_by` / `claimed_at` columns
+//! back all of them — `clear_retention_claim` (despite the name) is the
+//! shared release primitive.
 
 use std::time::Duration;
 
@@ -364,6 +365,50 @@ pub(super) async fn scan_retention_due(
             .then_with(|| a.id.cmp(&b.id))
     });
     Ok(out)
+}
+
+pub(super) async fn claim_provisioning(
+    repo: &TenantRepoImpl,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+    worker_id: Uuid,
+    now: OffsetDateTime,
+) -> Result<bool, DomainError> {
+    let scope = scope.clone();
+    repo.db
+        .transaction_with_config(
+            // Not the default of the server: under a stricter level the
+            // UPDATE fails instead of looking at the row again when the
+            // transaction that held it has committed.
+            TxConfig {
+                isolation: Some(TxIsolationLevel::ReadCommitted),
+                access_mode: Some(TxAccessMode::ReadWrite),
+            },
+            move |tx| {
+                Box::pin(async move {
+                    let claimed = tenants::Entity::update_many()
+                        .col_expr(tenants::Column::ClaimedBy, Expr::value(worker_id))
+                        .col_expr(tenants::Column::ClaimedAt, Expr::value(now))
+                        .filter(
+                            Condition::all()
+                                .add(tenants::Column::Id.eq(tenant_id))
+                                .add(
+                                    tenants::Column::Status
+                                        .eq(TenantStatus::Provisioning.as_smallint()),
+                                )
+                                .add(tenants::Column::TerminalFailureAt.is_null())
+                                .add(tenants::Column::ClaimedBy.is_null()),
+                        )
+                        .secure()
+                        .scope_with(&scope)
+                        .exec(tx)
+                        .await
+                        .map_err(map_scope_err)?;
+                    Ok(claimed.rows_affected > 0)
+                })
+            },
+        )
+        .await
 }
 
 pub(super) async fn clear_retention_claim(

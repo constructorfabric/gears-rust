@@ -104,6 +104,7 @@ use crate::domain::metrics::{
 };
 use crate::domain::principal_lifecycle::PrincipalLifecycleNotifier;
 use crate::domain::tenant::closure::build_activation_rows;
+use crate::domain::tenant::compensation::{CompensationClaim, NOT_FREE, claim_for_compensation};
 use crate::domain::tenant::context::TenantContext;
 use crate::domain::tenant::hooks::TenantHardDeleteHook;
 use crate::domain::tenant::model::{
@@ -730,6 +731,9 @@ impl<R: TenantRepo> TenantService<R> {
     /// Implements FEATURE `Create Child Tenant` (flow §2) + `Create-Tenant
     /// Saga` (algo §3). Runs saga steps 1–3 inline.
     ///
+    /// An activation whose answer is lost is no error: the saga finds out
+    /// that the tenant is active and returns it.
+    ///
     /// # Errors
     ///
     /// - [`DomainError::CrossTenantDenied`] when the PDP denies the
@@ -1139,12 +1143,16 @@ impl<R: TenantRepo> TenantService<R> {
         // Best-effort IdP+row compensation on step-3 failure: once
         // `provision_tenant` succeeded the IdP holds vendor-side
         // state. If the closure load or `activate_tenant` step then
-        // fails, we run a best-effort `deprovision_tenant` + row
-        // compensation here so the failure does not leave orphaned
-        // IdP state until the next reaper tick. Failures of the
-        // compensation itself are logged and the original error is
-        // propagated unchanged — the reaper still owns the
-        // last-resort cleanup if any compensation step fails.
+        // fails, we claim the row and run a best-effort
+        // `deprovision_tenant` + row compensation here so the failure
+        // does not leave orphaned IdP state until the next reaper
+        // tick. Failures of the compensation itself are logged and the
+        // original error is propagated unchanged — the reaper still
+        // owns the last-resort cleanup if any compensation step fails.
+        //
+        // If the claim shows that the tenant is active, only the answer
+        // of the activation was lost: nothing is undone and the saga
+        // goes on with that row.
         // @cpt-begin:cpt-cf-account-management-dod-tenant-hierarchy-management-idp-tenant-provision:p1:inst-dod-idp-provision-metadata
         let idp_metadata = provision_result.metadata;
         // Size cap on the plugin-returned blob: same
@@ -1166,7 +1174,7 @@ impl<R: TenantRepo> TenantService<R> {
             self.compensate_failed_activation(
                 ctx,
                 &parent,
-                provisioning_row.id,
+                &provisioning_row,
                 input.tenant_type.clone(),
                 name.as_str().to_owned(),
                 idp_metadata.as_ref(),
@@ -1203,7 +1211,7 @@ impl<R: TenantRepo> TenantService<R> {
             self.compensate_failed_activation(
                 ctx,
                 &parent,
-                provisioning_row.id,
+                &provisioning_row,
                 input.tenant_type.clone(),
                 name.as_str().to_owned(),
                 idp_metadata.as_ref(),
@@ -1225,16 +1233,35 @@ impl<R: TenantRepo> TenantService<R> {
                 // Pass the same `idp_metadata` blob through to the
                 // compensation path so `deprovision_tenant` sees the
                 // plugin's own per-tenant state when tearing down.
-                self.compensate_failed_activation(
-                    ctx,
-                    &parent,
-                    provisioning_row.id,
-                    input.tenant_type.clone(),
-                    name.as_str().to_owned(),
-                    idp_metadata.as_ref(),
-                )
-                .await;
-                return Err(err);
+                let already_active = self
+                    .compensate_failed_activation(
+                        ctx,
+                        &parent,
+                        &provisioning_row,
+                        input.tenant_type.clone(),
+                        name.as_str().to_owned(),
+                        idp_metadata.as_ref(),
+                    )
+                    .await;
+                let Some(row) = already_active else {
+                    return Err(err);
+                };
+                warn!(
+                    target: "am.tenant.saga",
+                    tenant_id = %row.id,
+                    error = %err,
+                    "the activation is stored and only its answer was lost; \
+                     the tenant is active and nothing was undone"
+                );
+                emit_metric(
+                    AM_TENANT_RETENTION,
+                    MetricKind::Counter,
+                    &[
+                        ("retention_job", "saga_compensation"),
+                        ("outcome", "already_active"),
+                    ],
+                );
+                row
             }
         };
         // @cpt-end:cpt-cf-account-management-dod-tenant-hierarchy-management-idp-tenant-provision:p1:inst-dod-idp-provision-metadata
@@ -1321,33 +1348,109 @@ impl<R: TenantRepo> TenantService<R> {
 
     /// Best-effort cleanup after `finalize_provisioning` fails post-
     /// `idp.provision_tenant` success. Runs:
-    ///   1. `idp.deprovision_tenant` to release vendor-side state
-    ///      (skipped on `Retryable` / `Terminal` outcomes — those
-    ///      need vendor-side retry, not a row delete);
-    ///   2. `compensate_provisioning(claimed_by = None)` to remove
-    ///      the local `Provisioning` row, fenced on no peer reaper
-    ///      having claimed it (fence rejection means the reaper
-    ///      already owns the row and will compensate via its own
-    ///      pipeline).
+    ///   1. [`claim_for_compensation`]. The error of the activation does
+    ///      not say that the tenant is not active, the claim does. Without
+    ///      the claim nothing is undone;
+    ///   2. `idp.deprovision_tenant` to release vendor-side state;
+    ///   3. `compensate_provisioning` to remove the local `Provisioning`
+    ///      row, fenced on the claim (skipped on `Retryable` /
+    ///      `Terminal` outcomes of step 2 — those need vendor-side
+    ///      retry, not a row delete).
     ///
+    /// When step 2 or 3 does not finish, the claim is released. The reaper
+    /// then takes the row as soon as it is older than
+    /// `provisioning_timeout_secs`, as it does with an unclaimed one.
+    ///
+    /// Returns the row of this request when the tenant turns out to be
+    /// active: the activation went through and only its answer was lost.
+    /// (That cannot happen to the callers that have not tried to activate
+    /// it yet.) Otherwise the caller propagates the **original** error.
     /// Every failure here is logged at `am.tenant.saga` and
-    /// suppressed — the caller propagates the **original** error
-    /// from saga step 3. The reaper remains the last-resort cleanup.
-    #[allow(
-        clippy::cognitive_complexity,
-        reason = "best-effort multi-step compensation: each branch logs a distinct outcome and degrades silently to the reaper; collapsing the IdP/row legs hides which step ran"
-    )]
+    /// suppressed.
+    ///
+    /// The reaper remains the last-resort cleanup, but only for a row that
+    /// is still `Provisioning`. If the row is gone, an `IdP` part of this
+    /// request can remain with nothing in AM that points to it. If the
+    /// claim failed with an error, the tenant can be active. Both have
+    /// their own line.
     async fn compensate_failed_activation(
         &self,
         ctx: &SecurityContext,
         parent: &TenantModel,
+        provisioning_row: &TenantModel,
+        tenant_type: gts::GtsTypeId,
+        tenant_name: String,
+        idp_metadata: Option<&Value>,
+    ) -> Option<TenantModel> {
+        const MAY_REMAIN: &str = "the IdP part that this request has created may remain";
+        const MAY_BE_ACTIVE: &str =
+            "the tenant may be active, and the reaper never looks at an active one";
+
+        let _ = parent;
+        let provisioning_id = provisioning_row.id;
+        // Step 1 — the claim. Without it nothing is undone: the row and its
+        // IdP part belong to somebody else, or nobody knows to whom.
+        let claim = claim_for_compensation(&*self.repo, provisioning_id).await;
+        let (reason, consequence, outcome) = match claim {
+            Ok(CompensationClaim::Claimed(worker_id)) => {
+                self.compensate_claimed(
+                    ctx,
+                    provisioning_id,
+                    worker_id,
+                    tenant_type,
+                    tenant_name,
+                    idp_metadata,
+                )
+                .await;
+                return None;
+            }
+            Ok(CompensationClaim::Active(row)) if row.created_at == provisioning_row.created_at => {
+                return Some(row);
+            }
+            Ok(CompensationClaim::Active(_)) => (
+                "the row is gone; another request has created the tenant again and it is active"
+                    .to_owned(),
+                MAY_REMAIN,
+                "idp_unconfirmed",
+            ),
+            Ok(CompensationClaim::Gone) => (
+                "the row is gone; another worker has removed it".to_owned(),
+                MAY_REMAIN,
+                "idp_unconfirmed",
+            ),
+            Ok(CompensationClaim::Held) => (NOT_FREE.to_owned(), MAY_REMAIN, "compensate_failed"),
+            Err(err) => (err.to_string(), MAY_BE_ACTIVE, "compensate_failed"),
+        };
+        warn!(
+            target: "am.tenant.saga",
+            tenant_id = %provisioning_id,
+            reason,
+            "saga step-3 compensation: row not claimed, nothing undone; {consequence}"
+        );
+        emit_metric(
+            AM_TENANT_RETENTION,
+            MetricKind::Counter,
+            &[("retention_job", "saga_compensation"), ("outcome", outcome)],
+        );
+        None
+    }
+
+    /// Steps 2 and 3 of [`Self::compensate_failed_activation`], with the
+    /// claim of `worker_id` on the row.
+    #[allow(
+        clippy::cognitive_complexity,
+        reason = "best-effort multi-step compensation: each branch logs a distinct outcome and degrades silently to the reaper; collapsing the IdP/row legs hides which step ran"
+    )]
+    async fn compensate_claimed(
+        &self,
+        ctx: &SecurityContext,
         provisioning_id: Uuid,
+        worker_id: Uuid,
         tenant_type: gts::GtsTypeId,
         tenant_name: String,
         idp_metadata: Option<&Value>,
     ) {
-        let _ = parent;
-        // Step 1 — vendor-side cleanup. We only run the row delete
+        // Step 2 — vendor-side cleanup. We only run the row delete
         // when the IdP confirms there is nothing left to orphan
         // (`Ok` / `NotFound` / `UnsupportedOperation` under
         // `idp.required=false`). Retryable / Terminal failures —
@@ -1444,24 +1547,27 @@ impl<R: TenantRepo> TenantService<R> {
             }
         };
         if !idp_clean {
+            self.release_compensation_claim(provisioning_id, worker_id)
+                .await;
             return;
         }
 
-        // Step 2 — local row delete, fenced on no peer reaper claim
-        // and no terminal stamp. A `Conflict` here is the documented
-        // "reaper got there first" path — log and let the reaper's
-        // own `compensate_provisioning_row` finish the cleanup.
+        // Step 3 — local row delete, fenced on our claim and no
+        // terminal stamp. A `Conflict` here means that the claim
+        // outlived `RETENTION_CLAIM_TTL` during step 2 and the reaper
+        // took it over — log and let the reaper's own
+        // `compensate_provisioning_row` finish the cleanup.
         if let Err(err) = self
             .repo
-            .compensate_provisioning(&AccessScope::allow_all(), provisioning_id, None)
+            .compensate_provisioning(&AccessScope::allow_all(), provisioning_id, Some(worker_id))
             .await
         {
             warn!(
                 target: "am.tenant.saga",
                 tenant_id = %provisioning_id,
                 error = %err,
-                "saga step-3 compensation: row delete failed (peer reaper may have \
-                 claimed the row mid-activation); leaving for the reaper"
+                "saga step-3 compensation: row delete failed (the reaper may have \
+                 taken the claim over); leaving for the reaper"
             );
             emit_metric(
                 AM_TENANT_RETENTION,
@@ -1469,6 +1575,35 @@ impl<R: TenantRepo> TenantService<R> {
                 &[
                     ("retention_job", "saga_compensation"),
                     ("outcome", "compensate_failed"),
+                ],
+            );
+            self.release_compensation_claim(provisioning_id, worker_id)
+                .await;
+        }
+    }
+
+    /// Give back a row that [`Self::compensate_failed_activation`] has
+    /// claimed and did not delete. `RETENTION_CLAIM_TTL` is the fallback
+    /// if this call does not land.
+    async fn release_compensation_claim(&self, tenant_id: Uuid, worker_id: Uuid) {
+        if let Err(err) = self
+            .repo
+            .clear_retention_claim(&AccessScope::allow_all(), tenant_id, worker_id)
+            .await
+        {
+            warn!(
+                target: "am.tenant.saga",
+                tenant_id = %tenant_id,
+                error = %err,
+                "saga step-3 compensation: failed to clear claim; will be released by \
+                 RETENTION_CLAIM_TTL"
+            );
+            emit_metric(
+                AM_TENANT_RETENTION,
+                MetricKind::Counter,
+                &[
+                    ("retention_job", "saga_compensation"),
+                    ("outcome", "claim_clear_failed"),
                 ],
             );
         }

@@ -199,14 +199,15 @@ pub(super) async fn activate_tenant(
                     .into());
                 }
 
-                // Refuse activation if the reaper has claimed the row
-                // or stamped it terminal — IdP-side state may already
+                // Refuse activation if a compensation (the reaper, or the
+                // bootstrap of another replica) has claimed the row or it
+                // is stamped terminal — IdP-side state may already
                 // be torn down. The status-flip WHERE clause re-asserts
                 // this atomically.
                 if existing.claimed_by.is_some() {
                     return Err(DomainError::Conflict {
                         detail: format!(
-                            "tenant {tenant_id} has been claimed by the provisioning reaper; \
+                            "tenant {tenant_id} has been claimed for compensation; \
                              refusing to activate (saga lost the race)"
                         ),
                     }
@@ -463,7 +464,7 @@ pub(super) async fn activate_tenant(
                 //
                 // `claimed_by IS NULL` AND `terminal_failure_at IS
                 // NULL` are also re-asserted here as the authoritative
-                // fence against the provisioning reaper: a reaper that
+                // fence against a compensation: a worker that
                 // claimed the row (or stamped it terminal) between
                 // our read and this write produces zero affected
                 // rows, and the saga is rolled back to the
@@ -789,8 +790,8 @@ pub(super) async fn compensate_provisioning(
                         //   `expected_claimed_by`): keeps the saga's
                         //   no-claim path from racing a peer reaper
                         //   that already claimed the row, and keeps
-                        //   reaper-A from erasing reaper-B's parked
-                        //   work after A's IdP call exceeded
+                        //   worker A from erasing the parked work of
+                        //   worker B after A's IdP call exceeded
                         //   `RETENTION_CLAIM_TTL`.
                         // * `terminal_failure_at IS NULL` keeps the
                         //   compensable path from silently erasing a

@@ -230,6 +230,8 @@ pub fn install_facade_bridge(bridge: BridgeArc) -> bool {
 /// histogram families use [`emit_gauge_value`] / [`emit_histogram_value`].
 #[inline]
 pub fn emit_metric(family: &'static str, kind: MetricKind, labels: &[(&'static str, &str)]) {
+    #[cfg(test)]
+    counted::record(family, labels);
     if let Some(bridge) = FACADE_BRIDGE.load().as_ref() {
         bridge.emit(family, kind, labels);
     }
@@ -248,5 +250,37 @@ pub fn emit_gauge_value(family: &'static str, value: i64, labels: &[(&'static st
 pub fn emit_histogram_value(family: &'static str, value: f64, labels: &[(&'static str, &str)]) {
     if let Some(bridge) = FACADE_BRIDGE.load().as_ref() {
         bridge.emit_histogram(family, value, labels);
+    }
+}
+
+/// What a unit test has counted. The bridge is one for the process and the
+/// gear tests replace it, so a unit test reads the samples of its own thread.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+pub(crate) mod counted {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SAMPLES: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(family: &'static str, labels: &[(&'static str, &str)]) {
+        let labels: Vec<_> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        SAMPLES.with_borrow_mut(|samples| samples.push((family, labels.join(" "))));
+    }
+
+    /// Forget what this thread has counted so far.
+    pub fn start() {
+        SAMPLES.take();
+    }
+
+    /// The labels of every sample of `family` since [`start`] that contain
+    /// `label`, as `name=value name=value`.
+    pub fn samples(family: &str, label: &str) -> Vec<String> {
+        SAMPLES.with_borrow(|samples| {
+            let wanted = |(of, labels): &&(&str, String)| *of == family && labels.contains(label);
+            let found = samples.iter().filter(wanted);
+            found.map(|(_, labels)| labels.clone()).collect()
+        })
     }
 }

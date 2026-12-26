@@ -20,10 +20,11 @@
 )]
 
 use super::*;
+use crate::domain::metrics::counted;
 use crate::domain::root_type::RootTypeConfig;
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::domain::tenant::test_support::{
-    FakeDeprovisionOutcome, FakeIdpProvisioner, FakeOutcome, FakeTenantRepo,
+    FakeDeprovisionOutcome, FakeIdpProvisioner, FakeOutcome, FakeTenantRepo, NextClaimOutcome,
 };
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -777,6 +778,10 @@ async fn bootstrap_falls_through_to_deferred_to_reaper_when_inband_compensation_
         matches!(row.status, TenantStatus::Provisioning),
         "stuck row must remain in Provisioning when compensation failed, got {row:?}"
     );
+    assert!(
+        !repo_for_assert.has_claim(root_id()),
+        "the claim is released, so that the reaper can take the row"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1134,6 +1139,224 @@ async fn step3_failure_under_idp_required_keeps_provisioning_row_on_unsupported_
         "row must still be in Provisioning, got status={:?}",
         surviving.status,
     );
+    assert!(
+        !repo.has_claim(root_id()),
+        "the claim is released, so that the reaper can take the row"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Compensation: the root is claimed before its IdP part is removed.
+// ---------------------------------------------------------------------
+
+/// The status of the root in the repository.
+fn root_status(repo: &FakeTenantRepo) -> Option<TenantStatus> {
+    repo.find_by_id_unchecked(root_id()).map(|row| row.status)
+}
+
+fn deprovision_count(idp: &FakeIdpProvisioner) -> usize {
+    idp.deprovision_calls.lock().expect("lock").len()
+}
+
+/// The COMMIT of the activation reached the database and only its answer was
+/// lost. The bootstrap ends as it does when a peer has activated the root.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn run_returns_the_root_when_the_answer_of_its_activation_is_lost() {
+    let repo = Arc::new(FakeTenantRepo::new());
+    repo.lose_next_activation_answer("connection closed");
+    let (idp, svc) = make_bootstrap(Arc::clone(&repo), FakeOutcome::Ok);
+    let svc = svc.with_types_registry(StubTypesRegistry::arc());
+    counted::start();
+
+    let root = svc.run().await.expect("the root is active");
+
+    assert_eq!(root.id, root_id());
+    assert_eq!(root.status, TenantStatus::Active);
+    assert_eq!(root_status(&repo), Some(TenantStatus::Active));
+    assert_eq!(deprovision_count(&idp), 0, "the IdP part of the root stays");
+    assert_eq!(idp.provision_call_count(), 1);
+    assert!(logs_contain("answer was lost"));
+    assert_eq!(
+        counted::samples(AM_BOOTSTRAP_LIFECYCLE, "phase=step3_compensation"),
+        ["phase=step3_compensation classification=already_active outcome=reclassify"]
+    );
+}
+
+/// The reaper has removed the root before the provisioning was finished, so
+/// nothing in AM points to the part that the `IdP` has now.
+#[tokio::test]
+#[tracing_test::traced_test]
+async fn run_warns_of_the_idp_part_of_a_root_that_is_gone() {
+    let repo = Arc::new(FakeTenantRepo::new());
+    repo.expect_next_activation_failure("the activation aborted");
+    repo.expect_next_claim(NextClaimOutcome::PeerRemovesFirst);
+    let (idp, svc) = make_bootstrap(Arc::clone(&repo), FakeOutcome::Ok);
+    let svc = svc.with_types_registry(StubTypesRegistry::arc());
+    counted::start();
+
+    let result = svc.run().await;
+
+    assert!(
+        matches!(&result, Err(DomainError::Internal { diagnostic, .. })
+            if diagnostic.contains("the activation aborted")),
+        "bootstrap ends with the error of the activation, got {result:?}"
+    );
+    assert_eq!(deprovision_count(&idp), 0);
+    assert_eq!(
+        counted::samples(AM_BOOTSTRAP_LIFECYCLE, "phase=step3_compensation"),
+        ["phase=step3_compensation classification=idp_unconfirmed outcome=failure"]
+    );
+    let root = root_id().to_string();
+    logs_assert(|lines| {
+        let told = |line: &&&str| line.contains("may remain") && line.contains(&root);
+        match lines.iter().filter(told).count() {
+            1 => Ok(()),
+            n => Err(format!("one warning about the IdP part, got {n}")),
+        }
+    });
+}
+
+/// Without an answer to the claim nobody knows whether the root is active. The
+/// second claim does not end before the bootstrap deadline.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn run_leaves_the_idp_part_when_the_claim_of_the_root_fails() {
+    let failed = NextClaimOutcome::InternalErr("no connection".to_owned());
+    for claim in [failed, NextClaimOutcome::Hang] {
+        let repo = Arc::new(FakeTenantRepo::new());
+        repo.expect_next_activation_failure("the activation aborted");
+        repo.expect_next_claim(claim);
+        let (idp, svc) = make_bootstrap(Arc::clone(&repo), FakeOutcome::Ok);
+        let svc = svc.with_types_registry(StubTypesRegistry::arc());
+
+        let result = svc.run().await;
+
+        assert!(
+            matches!(&result, Err(DomainError::Internal { diagnostic, .. })
+                if diagnostic.contains("the activation aborted")),
+            "bootstrap ends with the error of the activation, got {result:?}"
+        );
+        assert_eq!(deprovision_count(&idp), 0);
+        assert_eq!(root_status(&repo), Some(TenantStatus::Provisioning));
+    }
+    logs_assert(|lines| {
+        let not_claimed = |line: &&&str| line.contains("the root may be active");
+        let warnings: Vec<_> = lines.iter().filter(not_claimed).collect();
+        match warnings[..] {
+            [_, late] if late.contains("exceeded the bootstrap deadline") => Ok(()),
+            _ => Err(format!("one warning for each claim, got {warnings:?}")),
+        }
+    });
+}
+
+#[tokio::test]
+async fn run_leaves_a_root_that_the_reaper_holds() {
+    let repo = Arc::new(FakeTenantRepo::new());
+    let reaper = Uuid::from_u128(0xBEEF);
+    repo.seed_claim(root_id(), reaper);
+    let (idp, svc) = make_bootstrap(Arc::clone(&repo), FakeOutcome::Ok);
+    let svc = svc.with_types_registry(StubTypesRegistry::arc());
+
+    let result = svc.run().await;
+
+    assert!(
+        matches!(result, Err(DomainError::Conflict { .. })),
+        "bootstrap ends with the error of the activation, got {result:?}"
+    );
+    assert_eq!(deprovision_count(&idp), 0);
+    assert_eq!(root_status(&repo), Some(TenantStatus::Provisioning));
+    assert_eq!(repo.find_claim_unchecked(root_id()), Some(reaper));
+}
+
+#[tokio::test]
+async fn run_releases_the_claim_when_the_row_delete_fails() {
+    let repo = Arc::new(FakeTenantRepo::new());
+    repo.expect_next_activation_failure("the activation aborted");
+    repo.expect_next_compensation_failure("no connection");
+    let (idp, svc) = make_bootstrap(Arc::clone(&repo), FakeOutcome::Ok);
+    let svc = svc.with_types_registry(StubTypesRegistry::arc());
+
+    svc.run().await.expect_err("the activation failed");
+
+    assert_eq!(deprovision_count(&idp), 1);
+    assert_eq!(root_status(&repo), Some(TenantStatus::Provisioning));
+    assert!(!repo.has_claim(root_id()), "the reaper finds the row");
+}
+
+/// A peer replica that was thought dead activates the root at the moment when
+/// this one starts to remove it.
+#[tokio::test]
+async fn stuck_root_that_a_peer_activates_meanwhile_is_kept() {
+    let repo = Arc::new(FakeTenantRepo::new());
+    seed_root_with_age(&repo, 10);
+    repo.expect_next_claim(NextClaimOutcome::PeerActivatesFirst);
+    let (idp, svc) = make_bootstrap(Arc::clone(&repo), FakeOutcome::Ok);
+
+    let root = svc.run().await.expect("the root of the peer");
+
+    assert_eq!(root.status, TenantStatus::Active);
+    assert_eq!(deprovision_count(&idp), 0, "the IdP part of the root stays");
+    assert_eq!(idp.provision_call_count(), 0);
+    assert_eq!(root_status(&repo), Some(TenantStatus::Active));
+}
+
+/// Another worker has removed the stuck root. The checks that come before an
+/// insert run, as for any root that vanishes while this replica waits.
+#[tokio::test]
+async fn stuck_root_that_a_peer_removes_meanwhile_is_created_again() {
+    let removed_by_a_peer = || {
+        let repo = Arc::new(FakeTenantRepo::new());
+        seed_root_with_age(&repo, 10);
+        repo.expect_next_claim(NextClaimOutcome::PeerRemovesFirst);
+        make_bootstrap(repo, FakeOutcome::Ok)
+    };
+
+    let (idp, svc) = removed_by_a_peer();
+    let svc = svc.with_types_registry(StubTypesRegistry::arc());
+    let root = svc.run().await.expect("a fresh root");
+    assert_eq!(root.status, TenantStatus::Active);
+    assert_eq!(deprovision_count(&idp), 0);
+    assert_eq!(idp.provision_call_count(), 1);
+
+    // Without a registry the root type cannot be checked.
+    let (idp, svc) = removed_by_a_peer();
+    let refused = svc.run().await;
+    assert!(
+        matches!(refused, Err(DomainError::ServiceUnavailable { .. })),
+        "got {refused:?}"
+    );
+    assert_eq!(idp.provision_call_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stuck_root_without_a_claim_is_left_to_the_reaper() {
+    let reaper = Uuid::from_u128(0xBEEF);
+    let failed = NextClaimOutcome::InternalErr("no connection".to_owned());
+    for (claim, holder) in [
+        (failed, None),
+        (NextClaimOutcome::Hang, None),
+        (NextClaimOutcome::Ok, Some(reaper)),
+    ] {
+        let repo = Arc::new(FakeTenantRepo::new());
+        seed_root_with_age(&repo, 10);
+        repo.expect_next_claim(claim);
+        if let Some(worker) = holder {
+            repo.seed_claim(root_id(), worker);
+        }
+        let (idp, svc) = make_bootstrap(Arc::clone(&repo), FakeOutcome::Ok);
+
+        let result = svc.run().await;
+
+        assert!(
+            matches!(&result, Err(DomainError::Internal { diagnostic, .. })
+                if diagnostic.contains("deferred to reaper")),
+            "got {result:?}"
+        );
+        assert_eq!(deprovision_count(&idp), 0);
+        assert_eq!(root_status(&repo), Some(TenantStatus::Provisioning));
+        assert_eq!(repo.find_claim_unchecked(root_id()), holder);
+    }
 }
 
 // ---------------------------------------------------------------------

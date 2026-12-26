@@ -19,4 +19,4 @@ pub use auth::{
     schema_unavailable_enforcer,
 };
 pub use idp::{FakeDeprovisionOutcome, FakeIdpProvisioner, FakeOutcome};
-pub use repo::FakeTenantRepo;
+pub use repo::{FakeTenantRepo, NextClaimOutcome};

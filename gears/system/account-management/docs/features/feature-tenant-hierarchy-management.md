@@ -117,7 +117,9 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
 - Tenant-type validation fails (invalid type, parent type not in `allowed_parent_types`) → classified at `tenant-type-enforcement`'s boundary; surfaced here as `InvalidArgument` (`reason=INVALID_TENANT_TYPE`) or `FailedPrecondition` (`reason=TYPE_NOT_ALLOWED`) without modification.
 - Strict-mode depth exceedance → `FailedPrecondition` (HTTP 400) with `reason=TENANT_DEPTH_EXCEEDED`.
 - IdP `provision_tenant` fails with a clean compensable error → compensating transaction deletes the `provisioning` row; caller receives `ServiceUnavailable` (HTTP 503).
-- Finalization transaction (step 3 of the saga) fails after IdP success → tenant remains in internal `provisioning`, SDK-invisible; the provisioning reaper compensates; caller receives `Internal` (HTTP 500).
+- Finalization transaction (step 3 of the saga) fails after IdP success → the saga claims the row, removes the IdP part and deletes the row; if it cannot, the tenant remains in internal `provisioning`, SDK-invisible, and the provisioning reaper compensates; caller receives `Internal` (HTTP 500).
+- Only the answer to the COMMIT of the finalization transaction is lost → the tenant is `active` and keeps its IdP part; caller receives `201 Created`.
+- `provision_tenant` finishes after the reaper has removed the row → the IdP part of the request may remain; a warning with the tenant id and `tenant_retention` `outcome=idp_unconfirmed` tell the operator; caller receives the error of the finalization.
 
 **Steps**:
 
@@ -277,7 +279,7 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
 
 **Input**: Validated create request (`parent_id`, `tenant_type`, `name`, `self_managed`), caller identity context.
 
-**Output**: Success with tenant row + closure rows in place and IdP provisioned, OR compensated failure with no residual AM state, OR finalization failure leaving a `provisioning` tenant row that the reaper will compensate asynchronously.
+**Output**: Success with tenant row + closure rows in place and IdP provisioned, OR compensated failure with no residual AM state, OR a failure leaving a `provisioning` tenant row that the reaper will compensate asynchronously.
 
 **Steps**:
 
@@ -305,9 +307,18 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
     2. [ ] - `p1` - Update `tenants.status = active` - `inst-algo-saga-step3-activate`
     3. [ ] - `p1` - Invoke `algo-closure-maintenance` activation branch to insert the self-row `(child_id, child_id, 0, active)` plus one row per strict ancestor along `parent_id` chain with `barrier` materialized per the canonical rule - `inst-algo-saga-step3-closure-insert`
     4. [ ] - `p1` - Commit - `inst-algo-saga-step3-commit`
-12. [ ] - `p1` - **IF** step 3 commit failed - `inst-algo-saga-step3-fail`
-    1. [ ] - `p1` - Leave the tenant in `provisioning`; the provisioning reaper will compensate via `algo-provisioning-reaper-compensation` (AM does NOT retry finalization per DESIGN §3.2) - `inst-algo-saga-step3-defer-reaper`
-    2. [ ] - `p1` - **RETURN** `internal` - `inst-algo-saga-step3-return`
+12. [ ] - `p1` - **IF** step 3 returned an error (the error does not say that the tenant is not `active`: the COMMIT can reach the database and only its answer gets lost) - `inst-algo-saga-step3-fail`
+    1. [ ] - `p1` - Claim the row: one UPDATE that sets `claimed_by` and `claimed_at` where `status=provisioning`, `claimed_by IS NULL` and `terminal_failure_at IS NULL`. It waits for a transaction that still holds the row. A claimed row cannot be activated - `inst-algo-saga-step3-claim`
+    2. [ ] - `p1` - **IF** the claim did not get the row, the row is `active` and its `created_at` is the one that step 1 has stored - `inst-algo-saga-step3-already-active`
+       1. [ ] - `p1` - Undo nothing, emit `tenant_retention` with `outcome=already_active`, and continue with step 13 and this row - `inst-algo-saga-step3-answer-lost`
+    3. [ ] - `p1` - **IF** the claim got the row - `inst-algo-saga-step3-claimed`
+       1. [ ] - `p1` - Invoke `IdpPluginClient::deprovision_tenant`; when it succeeds or finds already-absent state, delete the `tenants` row guarded on `status=provisioning` and on the claim - `inst-algo-saga-step3-compensate`
+       2. [ ] - `p1` - **IF** one of the two did not succeed, release the claim, so that the reaper finds the row as soon as it is older than the provisioning timeout - `inst-algo-saga-step3-release`
+    4. [ ] - `p1` - **IF** the row is gone, or another request has created the tenant again since - `inst-algo-saga-step3-gone`
+       1. [ ] - `p1` - Undo nothing and do not call the IdP, because there is no claim. Write a warning with the tenant id that the IdP part of this request may remain, and emit `tenant_retention` with `outcome=idp_unconfirmed`. The reaper can have removed the row while `provision_tenant` was still running - `inst-algo-saga-step3-idp-part-may-remain`
+    5. [ ] - `p1` - **IF** another worker holds the row, or the claim failed, undo nothing, write a warning and emit `tenant_retention` with `outcome=compensate_failed`. After a failed claim the tenant can be `active` - `inst-algo-saga-step3-not-claimed`
+    6. [ ] - `p1` - A tenant that is still in `provisioning` stays there; the provisioning reaper will compensate via `algo-provisioning-reaper-compensation` (AM does NOT retry finalization per DESIGN §3.2) - `inst-algo-saga-step3-defer-reaper`
+    7. [ ] - `p1` - **RETURN** `internal` - `inst-algo-saga-step3-return`
 13. [ ] - `p1` - **RETURN** success with the finalized tenant row - `inst-algo-saga-success-return`
 
 ### Closure-Table Maintenance
@@ -424,7 +435,7 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
 
 **Steps**:
 
-1. [ ] - `p1` - Scan `dbtable-tenants` for rows with `status=provisioning` whose provisioning-start timestamp + provisioning-timeout ≤ now - `inst-algo-reap-scan`
+1. [ ] - `p1` - Scan `dbtable-tenants` for rows with `status=provisioning` whose provisioning-start timestamp + provisioning-timeout ≤ now, and claim them (`claimed_by`, `claimed_at`) before any IdP call, so that no saga activates or compensates them meanwhile - `inst-algo-reap-scan`
 2. [ ] - `p1` - **FOR EACH** stale provisioning tenant - `inst-algo-reap-for-each`
    1. [ ] - `p1` - Invoke `IdpPluginClient::deprovision_tenant({tenant_id})`; idempotent (already-absent is success) per `fr-idp-tenant-deprovision` - `inst-algo-reap-idp-deprovision`
    2. [ ] - `p1` - **IF** deprovision returns retryable or terminal failure - `inst-algo-reap-idp-fail`
@@ -469,7 +480,7 @@ Provides the core tenant CRUD surface the platform is built around: the hierarch
 **Transitions**:
 
 1. [ ] - `p1` - **FROM** `provisioning` **TO** `active` **WHEN** saga step 3 (finalization TX) commits; `tenant_closure` rows are inserted in the same TX via `algo-closure-maintenance` activation branch - `inst-state-tenant-status-provisioning-to-active`
-2. [ ] - `p1` - **FROM** `provisioning` **TO** `(hard-deleted)` **WHEN** saga step 2 returns a clean compensable failure OR the provisioning reaper compensates a stale provisioning row; the `tenants` row is deleted in the compensating TX and NO closure work occurs because no closure rows were ever written - `inst-state-tenant-status-provisioning-to-removed`
+2. [ ] - `p1` - **FROM** `provisioning` **TO** `(hard-deleted)` **WHEN** saga step 2 returns a clean compensable failure OR the saga compensates a failed step 3 OR the provisioning reaper compensates a stale provisioning row; the `tenants` row is deleted in the compensating TX and NO closure work occurs because no closure rows were ever written - `inst-state-tenant-status-provisioning-to-removed`
 3. [ ] - `p1` - **FROM** `active` **TO** `suspended` **WHEN** administrator invokes PATCH `status=suspended`; closure `descendant_status` rewritten atomically for every row where this tenant is descendant; non-cascading (child tenants stay `active`) - `inst-state-tenant-status-active-to-suspended`
 4. [ ] - `p1` - **FROM** `suspended` **TO** `active` **WHEN** administrator invokes PATCH `status=active`; closure `descendant_status` rewritten atomically - `inst-state-tenant-status-suspended-to-active`
 5. [ ] - `p1` - **FROM** `active` **TO** `deleted` **WHEN** DELETE succeeds and `algo-soft-delete-preconditions` passes; closure `descendant_status` rewritten atomically to `deleted`; retention timer started - `inst-state-tenant-status-active-to-deleted`
@@ -490,7 +501,7 @@ Erasure (`flow-erase-tenant`) is not a status transition: an erased tenant stays
 
 - [x] `p1` - **ID**: `cpt-cf-account-management-dod-tenant-hierarchy-management-create-child-tenant-saga`
 
-The gear **MUST** implement child-tenant creation as a three-step saga exactly matching DESIGN `seq-create-child`: (1) short TX inserting the tenant row with `status=provisioning` and NO `tenant_closure` rows; (2) `IdpPluginClient::provision_tenant` call outside any open transaction; (3) short finalization TX persisting any provider-returned metadata, updating `tenants.status=active`, and inserting closure rows via `algo-closure-maintenance` activation branch. IdP failures classified as clean compensable (`idp_unavailable`) **MUST** trigger a compensating TX that deletes the `provisioning` row. Finalization failures after IdP success **MUST** leave the `provisioning` row for the reaper; AM **MUST NOT** retry finalization. `POST /tenants` remains intentionally non-idempotent: only the compensated-`idp_unavailable` path is retry-safe.
+The gear **MUST** implement child-tenant creation as a three-step saga exactly matching DESIGN `seq-create-child`: (1) short TX inserting the tenant row with `status=provisioning` and NO `tenant_closure` rows; (2) `IdpPluginClient::provision_tenant` call outside any open transaction; (3) short finalization TX persisting any provider-returned metadata, updating `tenants.status=active`, and inserting closure rows via `algo-closure-maintenance` activation branch. IdP failures classified as clean compensable (`idp_unavailable`) **MUST** trigger a compensating TX that deletes the `provisioning` row. After a finalization error the saga **MUST** claim the row before it calls `deprovision_tenant`. If the row turns out to be `active`, the saga **MUST** undo nothing and **MUST** return the tenant if it is the one that this request has created. If the row is gone, the saga **MUST NOT** call the IdP and **MUST** report that the IdP part of the request may remain. A row that the saga cannot claim or clean up **MUST** stay for the reaper; AM **MUST NOT** retry finalization. `POST /tenants` remains intentionally non-idempotent: only the compensated-`idp_unavailable` path is retry-safe.
 
 **Implements**:
 
@@ -680,7 +691,7 @@ Provisioning failures **MUST** surface as one of two deterministic categories pe
 
 - [x] `p1` - **ID**: `cpt-cf-account-management-dod-tenant-hierarchy-management-idp-tenant-deprovision`
 
-Hard-delete **MUST** invoke `IdpPluginClient::deprovision_tenant` before removing the `tenants` row; already-absent is treated as success. The provisioning reaper **MUST** also invoke `deprovision_tenant` when compensating stuck `provisioning` rows. Deprovisioning **MUST NOT** run at soft-delete time — IdP resources remain available throughout the retention window to permit recovery flows.
+Hard-delete **MUST** invoke `IdpPluginClient::deprovision_tenant` before removing the `tenants` row; already-absent is treated as success. The provisioning reaper **MUST** also invoke `deprovision_tenant` when compensating stuck `provisioning` rows. Every worker **MUST** hold the claim on the row before it invokes `deprovision_tenant`. Deprovisioning **MUST NOT** run at soft-delete time — IdP resources remain available throughout the retention window to permit recovery flows.
 
 **Implements**:
 
@@ -808,7 +819,9 @@ Hierarchy-mutating operations on overlapping scopes **MUST** resolve with determ
 
 - [ ] Creating a child tenant under an `active` parent returns `201 Created`; the `tenants` row ends with `status=active`; `tenant_closure` contains the new tenant's self-row `(id, id, 0, active)` plus one strict-ancestor row per step up `parent_id` with `barrier` materialized per canonical rule; the IdP provider received exactly one `provision_tenant` call.
 - [ ] A synthetic IdP clean compensable failure during `provision_tenant` leaves the `tenants` table with no row for the attempted child and the `tenant_closure` table unchanged; the caller receives `CanonicalError::ServiceUnavailable` (HTTP 503).
-- [ ] A synthetic finalization-TX failure leaves the `tenants` row in `status=provisioning` with no closure rows; after `provisioning-timeout + 1 tick`, the provisioning reaper calls `deprovision_tenant` (idempotent), deletes the `tenants` row only when deprovision succeeds or reports already-absent state, and emits the v1 stand-in `am.events` structured log with `kind=provisioningReaperCompensated`, `actor=system` (the full `errors-observability` audit envelope is **deferred to a follow-up** until the platform append-only audit sink lands; see `inst-algo-reap-audit`) — with no closure cleanup needed.
+- [ ] A finalization TX whose COMMIT is stored and whose answer is lost returns `201 Created`; the tenant is `active`, the IdP provider received no `deprovision_tenant` call, and `tenant_retention` counts `outcome=already_active`.
+- [ ] A `provision_tenant` that finishes after the reaper has removed the row: the caller receives the error of the finalization, the saga makes no `deprovision_tenant` call, exactly one warning names the tenant id and says that its IdP part may remain, and `tenant_retention` counts `outcome=idp_unconfirmed`.
+- [ ] A synthetic finalization-TX failure whose in-saga compensation does not finish leaves the `tenants` row in `status=provisioning`, unclaimed and with no closure rows; after `provisioning-timeout + 1 tick`, the provisioning reaper calls `deprovision_tenant` (idempotent), deletes the `tenants` row only when deprovision succeeds or reports already-absent state, and emits the v1 stand-in `am.events` structured log with `kind=provisioningReaperCompensated`, `actor=system` (the full `errors-observability` audit envelope is **deferred to a follow-up** until the platform append-only audit sink lands; see `inst-algo-reap-audit`) — with no closure cleanup needed.
 - [ ] Creating a child at depth > threshold in advisory mode returns `201 Created` AND emits exactly one `hierarchy_depth_exceedance` metric sample plus exactly one structured warning log entry with `tenant_id`, `parent_id`, `observed_depth`, `threshold`.
 - [ ] Creating a child at depth > threshold in strict mode returns `CanonicalError::FailedPrecondition` (HTTP 400) with `reason=TENANT_DEPTH_EXCEEDED`; the `tenants` table is unchanged.
 - [ ] PATCH `status=suspended` on a parent leaves every direct and transitive descendant's `tenants.status` unchanged; for the target tenant, `tenant_closure.descendant_status` rewrites to `suspended` across every row where `descendant_id = target`; child tenants' own rows are unaffected.

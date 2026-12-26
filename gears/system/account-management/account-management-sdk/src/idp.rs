@@ -447,9 +447,11 @@ impl core::error::Error for IdpDeprovisionFailure {}
 ///
 /// * `provision_tenant` — one call per `create_tenant` saga.
 /// * `deprovision_tenant` — at most one call per claimed row per
-///   tick (both `hard_delete_batch` and `reap_stuck_provisioning`
-///   take a 600-second DB lease before invoking the plugin so two
-///   replicas cannot simultaneously call for the same tenant).
+///   tick, creation or bootstrap attempt (`hard_delete_batch`,
+///   `reap_stuck_provisioning` and the compensation of a failed
+///   creation or bootstrap all take a 600-second DB lease before
+///   invoking the plugin so two replicas cannot simultaneously call
+///   for the same tenant).
 /// * `provision_user` / `update_user` / `deprovision_user` /
 ///   `list_users` — exactly one call per public REST request (or
 ///   sibling SDK consumer).
