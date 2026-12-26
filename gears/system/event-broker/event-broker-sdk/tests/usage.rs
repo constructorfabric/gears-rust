@@ -14,8 +14,8 @@
 //! | Consumer | In-memory offset delivery | `ConsumerBuilder`, `InMemoryOffsetManager` | Handler records event data |
 //! | Routing | Topic/type dispatch | consumer routes and default handler | Correct handler receives each event |
 //! | End-to-end | Producer -> broker -> consumer | producer and consumer together | Handler sees the produced subject |
-//! | Outbox producer | Validate and drain durable enqueue | `OutboxSetup`, `OutboxProducer`, toolkit-db outbox | Enqueued row reaches the broker |
-//! | Multi-topic outbox | One queue for multiple topics | `OutboxSetup` topics + outbox queue | Both topics are delivered |
+//! | Outbox producer | Validate and drain durable enqueue | `TxProducerSetup`, `TxProducer`, toolkit-db outbox | Enqueued row reaches the broker |
+//! | Multi-topic outbox | One queue for multiple topics | `TxProducerSetup` topics + outbox queue | Both topics are delivered |
 
 #[cfg(all(feature = "db", feature = "outbox"))]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,7 +33,7 @@ use event_broker_sdk::{
     SubscriptionInterest, gts_id,
 };
 #[cfg(all(feature = "db", feature = "outbox"))]
-use event_broker_sdk::{OutboxRegistration, OutboxSetup};
+use event_broker_sdk::{TxProducerRegistration, TxProducerSetup};
 use gts::GtsSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -549,12 +549,12 @@ async fn outbox_producer_validates_before_enqueue() -> TestResult {
     let harness = harness_with(orders_catalog()).await;
     let broker = harness.broker();
 
-    let setup = OutboxSetup::builder()
+    let setup = TxProducerSetup::builder()
         .broker(Arc::clone(&broker))
         .db(db.clone())
         .security_context(harness.security_context().clone())
         .source("order-service")
-        .registration(OutboxRegistration::Stateless)
+        .registration(TxProducerRegistration::Stateless)
         .topics([ORDERS_TOPIC])
         .event_type_patterns([ORDER_CREATED])
         .queue(PRODUCER_QUEUE, toolkit_db::outbox::Partitions::of(4))
@@ -594,12 +594,12 @@ async fn outbox_producer_drains_queue_to_broker() -> TestResult {
     let harness = harness_with(orders_catalog()).await;
     let broker = harness.broker();
 
-    let setup = OutboxSetup::builder()
+    let setup = TxProducerSetup::builder()
         .broker(Arc::clone(&broker))
         .db(db.clone())
         .security_context(harness.security_context().clone())
         .source("order-service")
-        .registration(OutboxRegistration::Stateless)
+        .registration(TxProducerRegistration::Stateless)
         .topics([ORDERS_TOPIC])
         .event_type_patterns([ORDER_CREATED])
         .queue(PRODUCER_QUEUE, toolkit_db::outbox::Partitions::of(4))
@@ -630,7 +630,7 @@ async fn outbox_producer_drains_queue_to_broker() -> TestResult {
     Ok(())
 }
 
-/// One producer outbox queue can carry all topics configured on the `OutboxSetup`.
+/// One producer outbox queue can carry all topics configured on the `TxProducerSetup`.
 ///
 /// Preconditions: orders and billing topics are both configured on the producer.
 /// Expected: both enqueued events are delivered under their own topics.
@@ -641,12 +641,12 @@ async fn single_outbox_queue_can_carry_multiple_topics() -> TestResult {
     let harness = harness_with(orders_and_billing_catalog()).await;
     let broker = harness.broker();
 
-    let setup = OutboxSetup::builder()
+    let setup = TxProducerSetup::builder()
         .broker(Arc::clone(&broker))
         .db(db.clone())
         .security_context(harness.security_context().clone())
         .source("order-service")
-        .registration(OutboxRegistration::Stateless)
+        .registration(TxProducerRegistration::Stateless)
         .topics([ORDERS_TOPIC, BILLING_TOPIC])
         .event_type_patterns(["gts.cf.core.events.event.v1~example.sdk.usage.*"])
         .queue(PRODUCER_QUEUE, toolkit_db::outbox::Partitions::of(4))

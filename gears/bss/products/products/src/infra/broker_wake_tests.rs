@@ -38,7 +38,7 @@ async fn bound() -> (
     Arc<crate::api::rest::ApiState>,
     Uuid,
     crate::test_support::TestDsn,
-    event_broker_sdk::OutboxProducerHandle,
+    event_broker_sdk::TxProducerHandle,
     EventBrokerHarness,
 ) {
     let mut spec = vec![json!({"id": TOPIC, "partitions": PARTITIONS})];

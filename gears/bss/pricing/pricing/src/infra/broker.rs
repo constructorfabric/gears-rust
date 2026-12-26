@@ -1,6 +1,6 @@
 //! The broker SDK's producer over pricing's outbox queue (D-400; Products' `bind_producer`).
 //!
-//! Where the `ClientHub` carries an `EventBrokerApi`, pricing binds an `OutboxSetup`'s producer
+//! Where the `ClientHub` carries an `EventBrokerApi`, pricing binds a `TxProducerSetup`'s producer
 //! as the queue's processor and events are enqueued in its envelope; where it carries none, the
 //! queue keeps the holding processor ([`super::events::PendingProducer`]) and nothing is ever
 //! reported delivered. A registration that is present but unusable fails the boot.
@@ -15,7 +15,7 @@ use super::{
 };
 use anyhow::Context;
 use bss_products_sdk::PRICING_SYSTEM_ACTOR;
-use event_broker_sdk::{GtsTypeId, OutboxProducerHandle};
+use event_broker_sdk::{GtsTypeId, TxProducerHandle};
 use toolkit_gts::{GtsSchema, gts_id};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -43,7 +43,7 @@ pub async fn bind_producer(
     db: toolkit_db::Db,
     table_prefix: &str,
     partitions: toolkit_db::outbox::Partitions,
-) -> anyhow::Result<Option<(EventSink, OutboxProducerHandle)>> {
+) -> anyhow::Result<Option<(EventSink, TxProducerHandle)>> {
     let broker = match hub.get::<dyn event_broker_sdk::EventBrokerApi>() {
         Ok(broker) => broker,
         // The configured-out case, and the only silent one.
@@ -53,14 +53,14 @@ pub async fn bind_producer(
                 .context("bss-pricing: the ClientHub holds an unusable EventBrokerApi"));
         }
     };
-    let setup = event_broker_sdk::OutboxSetup::builder()
+    let setup = event_broker_sdk::TxProducerSetup::builder()
         .broker(broker)
         .db(db.clone())
         .security_context(producer_system_actor()?)
         .source(SOURCE)
         // No version in the agent: a stored registration compares it verbatim.
         .client_agent(SOURCE)
-        .registration(event_broker_sdk::OutboxRegistration::managed(
+        .registration(event_broker_sdk::TxProducerRegistration::managed(
             event_broker_sdk::ProducerMode::Monotonic,
             SOURCE,
         ))

@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use event_broker_sdk::consumer::ConsumerHandle;
 use event_broker_sdk::{
     ConsumerBuilder, ConsumerGroupId, ConsumerGroupRef, EventBrokerError, Fallback, GtsIdPattern,
-    GtsInstanceId, LocalDbOffsetManager, OutboxProducer, OutboxRegistration, OutboxSetup,
-    OwnershipFilter, ProducerMode, TxUndecodable, gts_id,
+    GtsInstanceId, LocalDbOffsetManager, OwnershipFilter, ProducerMode, TxProducer,
+    TxProducerRegistration, TxProducerSetup, TxUndecodable, gts_id,
 };
 use tokio_util::sync::CancellationToken;
 use toolkit_db::outbox::{Outbox, OutboxHandle, Partitions, WorkerTuning};
@@ -132,7 +132,7 @@ impl WorkerStart {
             let starter = TenantConsumer {
                 wiring: self.clone(),
                 identity: Arc::clone(identity),
-                outbox: binder.bind(&outbox),
+                producer: binder.bind(&outbox),
                 first_group: Mutex::new(Some(group)),
             };
             let supervisor = ConsumerSupervisor::new(
@@ -155,15 +155,15 @@ impl WorkerStart {
     async fn producer_setup(
         &self,
         identity: &WorkerIdentity,
-    ) -> Result<OutboxSetup, WorkerWiringError> {
+    ) -> Result<TxProducerSetup, WorkerWiringError> {
         let types = [ReportReady::EVENT_TYPE_ID, ReportCompleted::EVENT_TYPE_ID];
-        let setup = OutboxSetup::builder()
+        let setup = TxProducerSetup::builder()
             .broker(Arc::clone(&identity.broker))
             .db(self.db.clone())
             .security_context(identity.context.clone())
             .source(WORKER_AGENT)
             .client_agent(WORKER_AGENT)
-            .registration(OutboxRegistration::managed(
+            .registration(TxProducerRegistration::managed(
                 ProducerMode::Chained,
                 format!("reports-{}", identity.tenant_id),
             ))
@@ -196,7 +196,7 @@ impl WorkerStart {
         &self,
         identity: &WorkerIdentity,
         group: ConsumerGroupId,
-        outbox: OutboxProducer,
+        producer: TxProducer,
         watch: &Arc<TenantWatch>,
     ) -> Result<ConsumerHandle, EventBrokerError> {
         let requested = GtsIdPattern::try_new(ReportRequested::EVENT_TYPE_ID).map_err(|error| {
@@ -207,7 +207,7 @@ impl WorkerStart {
         let db = DBProvider::new(self.db.clone());
         let skip = SkipUndecodable::new(db.clone());
         let handler =
-            ReportRequestHandler::new(db, identity.tenant_id, outbox, self.replica.clone());
+            ReportRequestHandler::new(db, identity.tenant_id, producer, self.replica.clone());
         ConsumerBuilder::new(Arc::clone(&identity.broker))
             .group(ConsumerGroupRef::existing(group))
             .security_context(identity.context.clone())
@@ -246,7 +246,7 @@ impl WorkerStart {
 struct TenantConsumer {
     wiring: WorkerStart,
     identity: Arc<WorkerIdentity>,
-    outbox: OutboxProducer,
+    producer: TxProducer,
     /// The group the wiring start found; taken by the first start.
     first_group: Mutex<Option<ConsumerGroupId>>,
 }
@@ -272,7 +272,7 @@ impl TenantConsumerStart for TenantConsumer {
                 })?,
         };
         self.wiring
-            .consumer(&self.identity, group, self.outbox.clone(), &watch)
+            .consumer(&self.identity, group, self.producer.clone(), &watch)
             .await
             .map_err(|source| WorkerWiringError::Consumer {
                 tenant: self.identity.tenant_id,

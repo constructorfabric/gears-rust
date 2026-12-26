@@ -126,7 +126,7 @@ toolkit-http-proxy = { workspace = true }
 # through SecureORM (`toolkit_db::secure`); raw connections are never held by
 # gear code. `toolkit_db::outbox` (same crate) backs the ingest-side
 # transactional outbox (design.md D5) - the same generic library the SDK's
-# client-side `OutboxProducer` already uses, here on the opposite
+# client-side `TxProducer` already uses, here on the opposite
 # (server-enqueue) side.
 sea-orm = { workspace = true }
 sea-orm-migration = { workspace = true }

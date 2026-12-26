@@ -29,7 +29,7 @@ use crate::ids::ProducerId;
 use crate::producer::registration::{
     self, NewRegistration, ProducerRegistration, ProducerRegistrationStore, RegistrationSlot,
 };
-use crate::producer::{OutboxRegistration, OutboxSetup};
+use crate::producer::{TxProducerRegistration, TxProducerSetup};
 
 const KEY: &str = "orders";
 const QUEUE: &str = "event-broker-producer";
@@ -164,7 +164,7 @@ async fn managed_producer(broker: Arc<ScriptedBroker>, db: toolkit_db::Db) -> Db
         .security_context(SecurityContext::anonymous())
         .source("order-service")
         .client_agent(CLIENT_AGENT)
-        .registration(OutboxRegistration::managed(ProducerMode::Chained, KEY))
+        .registration(TxProducerRegistration::managed(ProducerMode::Chained, KEY))
         .topics([TOPIC])
         .event_type_patterns([EVENT_TYPE_PATTERN])
         .lazy_validation()
@@ -274,12 +274,12 @@ async fn an_unset_client_agent_registers_under_the_sdk_default() {
     const DEFAULT_AGENT: &str = concat!("event-broker-sdk/", env!("CARGO_PKG_VERSION"));
     let (broker, _entered) = ScriptedBroker::new();
     let db = sqlite_db().await;
-    let setup = OutboxSetup::builder()
+    let setup = TxProducerSetup::builder()
         .broker(broker.clone())
         .db(db.clone())
         .security_context(SecurityContext::anonymous())
         .source("order-service")
-        .registration(OutboxRegistration::managed(ProducerMode::Chained, KEY))
+        .registration(TxProducerRegistration::managed(ProducerMode::Chained, KEY))
         .topics([TOPIC])
         .event_type_patterns([EVENT_TYPE_PATTERN])
         .queue(QUEUE, toolkit_db::outbox::Partitions::of(1))
@@ -320,12 +320,12 @@ async fn an_unset_client_agent_registers_under_the_sdk_default() {
 async fn a_test_slot_with_an_edge_whitespace_queue_is_refused() {
     let (broker, _entered) = ScriptedBroker::new();
     let db = sqlite_db().await;
-    let setup = OutboxSetup::builder()
+    let setup = TxProducerSetup::builder()
         .broker(broker.clone())
         .db(db.clone())
         .security_context(SecurityContext::anonymous())
         .source("order-service")
-        .registration(OutboxRegistration::managed(ProducerMode::Chained, KEY))
+        .registration(TxProducerRegistration::managed(ProducerMode::Chained, KEY))
         .topics([TOPIC])
         .event_type_patterns([EVENT_TYPE_PATTERN])
         .queue(QUEUE, toolkit_db::outbox::Partitions::of(1))

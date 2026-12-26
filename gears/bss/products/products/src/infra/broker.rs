@@ -1,7 +1,7 @@
 //! Typed registry events, broker binding and the transactional outbox sink.
 //! @cpt-dod:cpt-cf-bss-products-dod-sku-changed-payload:p1
 use crate::infra::events::BrokerEvent;
-use event_broker_sdk::{GtsTypeId, OutboxProducer, OutboxProducerHandle};
+use event_broker_sdk::{GtsTypeId, TxProducer, TxProducerHandle};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -198,7 +198,7 @@ fn producer_system_actor() -> anyhow::Result<SecurityContext> {
 pub enum EventSink {
     /// **P-D-199's shape.** The toolkit outbox whose processor is the SDK's
     /// producer; the envelope is the broker's and the id is the SDK's.
-    Broker(Box<OutboxProducer>),
+    Broker(Box<TxProducer>),
     /// The interim envelope on this gear's own toolkit queue, held by
     /// [`crate::infra::events::PendingBrokerProducer`] and never delivered.
     ///
@@ -216,7 +216,7 @@ pub(crate) async fn bind_producer(
     db: toolkit_db::Db,
     table_prefix: &str,
     partitions: toolkit_db::outbox::Partitions,
-) -> anyhow::Result<Option<(EventSink, OutboxProducerHandle)>> {
+) -> anyhow::Result<Option<(EventSink, TxProducerHandle)>> {
     let broker = match hub.get::<dyn event_broker_sdk::EventBrokerApi>() {
         Ok(broker) => broker,
         // The configured-out case, and the only silent one.
@@ -230,7 +230,7 @@ pub(crate) async fn bind_producer(
         }
     };
 
-    let setup = event_broker_sdk::OutboxSetup::builder()
+    let setup = event_broker_sdk::TxProducerSetup::builder()
         .broker(broker)
         .db(db.clone())
         .security_context(producer_system_actor()?)
@@ -249,7 +249,7 @@ pub(crate) async fn bind_producer(
         // (backup `3a38f0b28`). The toolkit outbox's `seq` is the durable local
         // sequence the chain's `meta.sequence` is built from, write-only, for
         // ingest-side dedup.
-        .registration(event_broker_sdk::OutboxRegistration::managed(
+        .registration(event_broker_sdk::TxProducerRegistration::managed(
             event_broker_sdk::ProducerMode::Monotonic,
             SOURCE,
         ))

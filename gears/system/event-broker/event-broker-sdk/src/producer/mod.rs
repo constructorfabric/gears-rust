@@ -32,7 +32,7 @@ pub use migrations::producer_registration_migrations;
 pub use outbox::TEST_QUEUE;
 #[cfg(feature = "outbox")]
 pub use outbox_setup::{
-    OutboxBinder, OutboxProducer, OutboxProducerHandle, OutboxSetup, OutboxSetupBuilder,
+    TxProducer, TxProducerBinder, TxProducerHandle, TxProducerSetup, TxProducerSetupBuilder,
 };
 #[cfg(feature = "outbox")]
-pub use types::{ManagedRegistration, OutboxRegistration};
+pub use types::{ManagedRegistration, TxProducerRegistration};

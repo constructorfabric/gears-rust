@@ -1125,17 +1125,17 @@ The `toolkit-db` transactional outbox is the foundation for both the **producer 
 
 ##### Producer Client (SDK)
 
-Modules that produce events build the SDK's `OutboxSetup`, which starts a transactional producer outbox and hands back its `OutboxProducer`:
+Modules that produce events build the SDK's `TxProducerSetup`, which starts a transactional producer outbox and hands back its `TxProducer`:
 
 ```rust
 // Built once at startup; wires the producer to its outbox queue.
-let setup = OutboxSetup::builder()
+let setup = TxProducerSetup::builder()
     .broker(Arc::clone(&broker))
     .db(db.clone())
     .security_context(ctx.clone())
     .source("user-service")
     .client_agent("user-service/1.0")
-    .registration(OutboxRegistration::managed(ProducerMode::Chained, "users.created"))
+    .registration(TxProducerRegistration::managed(ProducerMode::Chained, "users.created"))
     .topics(["gts.cf.core.events.topic.v1~vendor.users.v1"])
     .event_type_patterns(["gts.cf.core.events.event.v1~vendor.users.*"])
     .queue("event-broker-producer", Partitions::of(16))
@@ -1155,12 +1155,12 @@ toolkit_db::outbox::in_transaction(&db, |txn| Box::pin(async move {
 
 A registration key is non-blank, carries no leading or trailing whitespace, and is at most 255 bytes. An outbox queue name follows the same three rules and uses only ASCII letters, digits, `.`, `_` and `-`, starting and ending with a letter or digit (toolkit-db's queue-name rule).
 
-Under the hood, `OutboxProducer::enqueue()` writes an outbox row inside the caller's transaction, to the queue named by the setup builder's `.queue(..)`, in outbox partition `(murmur3_x86_32("{topic}:{key}") & 0x7FFFFFFF) % partitions`, where `key` is the event's partition-key value. The outbox handler then delivers the event to the ingest service (in-process call in standalone mode, HTTP/gRPC in cluster mode).
+Under the hood, `TxProducer::enqueue()` writes an outbox row inside the caller's transaction, to the queue named by the setup builder's `.queue(..)`, in outbox partition `(murmur3_x86_32("{topic}:{key}") & 0x7FFFFFFF) % partitions`, where `key` is the event's partition-key value. The outbox handler then delivers the event to the ingest service (in-process call in standalone mode, HTTP/gRPC in cluster mode).
 
 This gives producers:
 - **Transactional safety** — events are only visible if the business transaction commits
 - **At-least-once delivery** - the outbox retries a transient failure until the ingest acknowledges; a message the broker refuses for good is moved to the outbox's dead-letter table
-- **Exactly-once via idempotent producer** - with a managed registration, the ingest deduplicates using the outbox partition's producer id and the message's outbox `seq` as the producer sequence; an `OutboxRegistration::Stateless` producer has no broker-side dedup
+- **Exactly-once via idempotent producer** - with a managed registration, the ingest deduplicates using the outbox partition's producer id and the message's outbox `seq` as the producer sequence; a `TxProducerRegistration::Stateless` producer has no broker-side dedup
 
 A gear without a database publishes through `DirectProducer`. It registers a fresh producer id when it is built, in mode chained by default or monotonic, never stateless, and keeps its chain heads in memory. It serializes its publishes per topic. At most `max_waiting_per_topic` publishes (default 64) wait on one topic; the next fails at once with `ProducerBusy`. After a publish whose outcome it does not see (an error or a dropped future), re-publishing the same event (same `id`) before any other publish on that topic resends the numbers it carried, so the broker answers `Duplicate` if the first attempt was stored; any other publish on that topic re-reads the producer's head from the broker first. Fresh numbers answered `Duplicate` were taken by an earlier request whose outcome the producer did not see: it resends the event once with the next numbers, and a second `Duplicate` fails the publish with `SequenceTaken`. A `SequenceViolation` answer means the numbers were stale: the next publish, the same event included, re-reads the head. Not covered: if an earlier request of another event, whose outcome was not seen, commits the numbers an event was last sent with, re-publishing that event is answered `Duplicate` although it was not stored; the broker deduplicates on the numbers, not on the event id (#5660). Likewise, a re-publish whose earlier attempt was stored is answered `SequenceViolation` when an earlier request whose outcome was not seen reaches the broker later and moves the head past it; the next publish then stores the event again. It does not retry an error by itself. Each restart registers a new producer id, and the earlier ids stay until the registration reaper removes them (not yet implemented, tracked in #5651); a re-publish across a restart is not deduplicated.
 
@@ -1618,7 +1618,7 @@ The SDK's `OffsetStore` trait owns the "where do I start?" decision. Its `load_p
 - `Exact(i64)` — the last offset the consumer has already processed, read from its own persistent store. The broker emits from `offset + 1`.
 - `Earliest` — server-resolved sentinel. The broker sets the cursor to `retention_floor - 1` at admission, so subsequent emission begins at `retention_floor`.
 - `Latest` — server-resolved sentinel. The broker sets the cursor to the current high-water mark at admission, so the consumer receives only events admitted *after* the SEEK lands.
-- `AtTime(DateTime)` — server-resolved sentinel. The broker resolves to the offset of the first event whose `sequence_time ≥ timestamp` (storage time; `occurred_at` is the producer's untrusted claim and never moves a position) and sets the cursor accordingly. Wire form: `"at:<ISO-8601>"`.
+- `AtTime(DateTime)` - server-resolved sentinel. The broker sets the cursor to the position immediately before the first event whose `sequence_time ≥ timestamp` (storage time; `occurred_at` is the producer's untrusted claim and never moves a position), so delivery starts at that event. Wire form: `"at:<ISO-8601>"`.
 
 Each built-in `OffsetManager` (`LocalDbOffsetManager`, `InMemoryOffsetManager`) requires a `Fallback` (`Earliest` | `Latest`) argument in its constructor — the policy applied when the backing store has no cursor for a `(group, topic, partition)`. Optional per-partition seed overrides for replay/backfill via `.with_overrides([...])`.
 
@@ -1755,7 +1755,7 @@ POST   /v1/subscriptions/{id}:seek               # SEEK (pre-stream, required be
                value: <last-processed-offset>     # int64 from consumer's own DB
                     | "earliest"                   # broker resolves to retention_floor-1
                     | "latest"                     # broker resolves to current HWM
-                    | "at:<ISO-8601>"              # broker resolves to first event at or after timestamp
+                    | "at:<ISO-8601>"              # cursor before the first event at or after timestamp
        Returns 200:
          positions:
            "<topic-GTS-id>":
