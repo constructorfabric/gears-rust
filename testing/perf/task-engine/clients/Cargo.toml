@@ -1,0 +1,20 @@
+# The clients of the test of connected tenants. It is not a member of the workspace of the repository: it has only one
+# dependency, and its own lock file, so the image builds in seconds.
+[package]
+name = "te-clients"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[workspace]
+
+[dependencies]
+tokio = { version = "1.54", default-features = false, features = ["rt-multi-thread", "net", "time", "io-util", "sync", "macros"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
