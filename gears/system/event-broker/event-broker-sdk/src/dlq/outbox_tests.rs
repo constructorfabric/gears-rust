@@ -269,29 +269,37 @@ async fn a_dead_letter_record_over_the_payload_limit_is_a_dead_letter_outbox_err
         .build();
     let mut record = dead_letter_record(14);
     record.payload = serde_json::json!({ "blob": "x".repeat(70_000) });
-    let size = DeadLetterEnvelope::from_record(record.clone())
-        .to_vec()
-        .expect("envelope serializes")
-        .len();
+    // `enqueue` builds its own envelope, stamped `parked_at = Utc::now()`, and
+    // chrono writes that instant with no fraction or with 3, 6 or 9 digits, so
+    // its size is not known in advance (#6872). Size the envelope at a whole
+    // second, the shortest form: the real one may only add a fraction to it.
+    let mut shortest = DeadLetterEnvelope::from_record(record.clone());
+    shortest.parked_at = "2026-01-02T03:06:00Z".parse().expect("timestamp");
+    let base = shortest.to_vec().expect("envelope serializes").len();
 
     let err = helper
         .enqueue(&conn, record)
         .await
         .expect_err("an oversized envelope should fail");
 
+    let Some(outbox) = first_in_chain::<OutboxError>(&err) else {
+        panic!("expected an OutboxError in the chain of {err:?}");
+    };
+    let OutboxError::PayloadTooLarge { size, max } = outbox else {
+        panic!("expected PayloadTooLarge, got {outbox:?}");
+    };
+    assert_eq!(*max, 65_536);
+    // No fraction, `.mmm`, `.uuuuuu` or `.nnnnnnnnn`: 0, 4, 7 or 10 bytes.
+    assert!(
+        matches!(size.checked_sub(base), Some(0 | 4 | 7 | 10)),
+        "payload size {size} is not the {base}-byte envelope plus a parked_at fraction"
+    );
     assert_eq!(
         (err.kind(), err.to_string()),
         (
             "Outbox",
             format!("dead-letter outbox: payload size {size} exceeds maximum 65536")
         )
-    );
-    let Some(outbox) = first_in_chain::<OutboxError>(&err) else {
-        panic!("expected an OutboxError in the chain of {err:?}");
-    };
-    assert!(
-        matches!(outbox, OutboxError::PayloadTooLarge { size: s, max: 65_536 } if *s == size),
-        "{outbox:?}"
     );
     handle.stop().await;
 }
