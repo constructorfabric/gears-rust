@@ -26,6 +26,8 @@
 //! * [`DomainError::Aborted`] when database contention outlasts the retries.
 //!   The caller can repeat the request.
 
+use std::collections::BTreeSet;
+
 use async_trait::async_trait;
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page};
@@ -90,6 +92,20 @@ pub trait UserGroupRepo: Send + Sync {
         tenant_id: Uuid,
         group_id: Uuid,
     ) -> Result<Option<UserGroupModel>, DomainError>;
+
+    /// Read the groups with these ids in any state, in one statement and in no
+    /// particular order. A group that is absent or outside `scope` is left out.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError`] when the store cannot be read. It is
+    /// [`DomainError::ServiceUnavailable`] when the database does not answer.
+    async fn find_many(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        group_ids: &BTreeSet<Uuid>,
+    ) -> Result<Vec<UserGroupModel>, DomainError>;
 
     /// Read one page of the groups of a tenant that `scope` lets the caller
     /// see. The default order is by name and then by id. The caller sets

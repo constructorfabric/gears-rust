@@ -202,6 +202,14 @@ gts_instance! {
         display_name: "Update user".to_owned(),
     }
 }
+gts_instance! {
+    AuthzPermissionV1 {
+        id: gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_tenant_verify.v1"),
+        resource_type: USER_RESOURCE_TYPE.to_owned(),
+        action: user_actions::TENANT_VERIFY.to_owned(),
+        display_name: "Verify the tenant of a user".to_owned(),
+    }
+}
 
 // ---- service_account (gts.cf.core.am.service_account.v1~) --------------
 // @cpt-begin:cpt-cf-account-management-dod-service-accounts-independent-permissions:p1:inst-dod-sa-independent-permissions-catalog
@@ -357,6 +365,7 @@ mod tests {
         gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_list.v1"),
         gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_delete.v1"),
         gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_update.v1"),
+        gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.user_tenant_verify.v1"),
         gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.service_account_create.v1"),
         gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.service_account_list.v1"),
         gts_id!("cf.toolkit.authz.permission.v1~cf.core.am.service_account_rotate_secret.v1"),

@@ -31,14 +31,11 @@ use uuid::Uuid;
 use crate::domain::authz::authz_scope;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::TenantContext;
-use crate::domain::user::point_read::UserPointRead;
+use crate::domain::user::point_read::{PARALLEL_READS, UserPointRead};
 use crate::domain::user::service as user;
 use crate::domain::user_group::listing::MAX_PAGE_SIZE;
 use crate::domain::user_group::repo::UserGroupRepo;
 use crate::domain::user_group::service::pep as group_pep;
-
-/// The point reads of one page that run at the same time, at most.
-const PARALLEL_READS: usize = 8;
 
 /// The time for all names of one page, from the first question to the policy to
 /// the last read.

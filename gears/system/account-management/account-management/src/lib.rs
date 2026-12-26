@@ -51,6 +51,7 @@ pub mod config;
 pub mod domain;
 pub mod gear;
 pub(crate) mod gts;
+pub mod identity_plugin;
 pub mod infra;
 #[cfg(test)]
 pub(crate) mod test_support;

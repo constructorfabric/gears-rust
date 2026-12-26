@@ -71,13 +71,16 @@
 //!   [`AssignmentPolicy::RosterIndependent`], see there for the reason.
 //! * **An assignment starts as a reservation.** The authority first stores an
 //!   inert reservation that [`UserGroupGrantGuard::has_blocking_assignments`]
-//!   already reports. Then it asks AM whether the group can get an assignment:
-//!   that is `PlatformUserGroupReadApi::validate_group_principal` of the crate
-//!   `identity-resolver-sdk`. Only after a yes does it activate the assignment,
-//!   and the reservation stays visible until then. So a deletion of the group
-//!   either sees the reservation or happens first, and then the answer of AM is
-//!   no. The same holds for the change to `disabled`: from the moment at which AM
-//!   begins to ask about all groups, its answer is a yes for none of them.
+//!   already reports. Then it asks the Identity Resolver for the state of the
+//!   group: that is `IdentityResolverApi::get_group_state` of the crate
+//!   `identity-resolver-sdk`, which AM answers. Only for a group that is active
+//!   and `role_assignable` does it activate the assignment, and the reservation
+//!   stays visible until then. So a deletion of the group either sees the
+//!   reservation or happens first, and then the group is not active any more. The
+//!   same holds for the change to `disabled`: from the moment at which AM begins
+//!   to ask about all groups, it gives the state of none of them, and after the
+//!   change no group is `role_assignable`. After an error the reservation stays
+//!   what it is.
 //! * **Only a clear answer counts.** An error, a panic and an answer that does
 //!   not come within `user_groups.grants.guard_timeout_ms` are none. AM then
 //!   refuses the new member as unavailable (HTTP 503). A group that is being

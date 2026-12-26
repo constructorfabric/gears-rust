@@ -3,8 +3,9 @@
 ## `membership_reader`
 
 Authorization asks on each protected request which groups a user is in
-(`PlatformUserGroupReadApi::get_direct_group_ids`). This benchmark measures how long the answer takes,
-and whether that changes when the number of links of other users grows. The requirement is
+(`IdentityResolverApi::get_direct_group_ids`), and AM answers as the plugin of the Identity Resolver.
+This benchmark measures how long the answer takes, and whether that changes when the number of links of
+other users grows. The requirement is
 `cpt-cf-user-groups-nfr-read-latency`: the p95 grows by at most 10 % from 300,000 links to 3 million
 and 30 million.
 
@@ -49,6 +50,11 @@ each number. They are the same in every profile. 200 is the default of
 `user_groups.max_groups_per_user`. They are in the tenants whose links grow, so an index that only
 finds the tenant does not help. Each one also has two links in another tenant, which no answer may
 contain.
+
+**The way of a read.** The program calls the real gear of the Identity Resolver, which calls the plugin of
+AM in the same process, as in a deployment with authorization, the resolver and AM in one process. So the
+latency has everything that the caller waits for except its own work. See below for the part of the
+resolver.
 
 **The answers.** The program knows the right answers, because it has made up the data. It checks each
 user in each profile before the first measurement, and each answer of each measurement. A wrong answer
@@ -100,6 +106,15 @@ the lowest and the highest one in brackets. Times are in milliseconds.
   runs, and new connections to a container hang.
 - **`connection_wait`** is the wait in the queue of the pool, and the question to the connection whether it
   still works. It is a part of the latency.
+- **The part of the resolver** is in the latency, but in neither `server_ms` nor `connection_wait`. For each
+  call the resolver checks the request, finds the plugin in ClientHub, sets its time limit, checks the
+  answer (at most 10,000 groups, no nil ID, none twice) and counts the call. It sends no statement, and
+  there is no network between the resolver and the plugin. This benchmark does not measure that part on its
+  own. It was measured once, on 2026-12-26 on an Apple M5 Pro laptop, with a plugin that has its answer
+  ready: 0.4 microseconds for 3 groups, 3 for 200 and 130 for 10,000. That program is not in this
+  repository, so take the numbers as an order of magnitude. A read takes about a millisecond, so only the
+  scenario `ceiling` can show this part. A resolver in another process costs a network call too, and this
+  benchmark does not measure that either.
 - **`start_delay`** is how late this program started a read. If it is not far below the latency, the
   program is too slow for the rate, and the numbers are about the program.
 - **A machine that stands still for a moment.** With a few long measurements each one contains such a

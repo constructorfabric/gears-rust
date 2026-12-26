@@ -37,8 +37,9 @@ gear(
     # spec must be a `PluginV1` type it declares, the trait a `pub trait` in it.
     extension_points = [
         # Selected by `idp.vendor` (default "cf", matching static-idp-plugin).
-        # Named, because the config has a second `vendor`: `tr_plugin.vendor`
-        # is what this gear registers under as a tenant-resolver plugin.
+        # Named, because the config has two more `vendor`s: `tr_plugin.vendor`
+        # and `identity_plugin.vendor` are what this gear registers under as a
+        # plugin of tenant-resolver and of identity-resolver.
         extension_point(
             "cf.core.idp.plugin.v1~",
             trait = "IdpPluginClient",
@@ -50,7 +51,8 @@ gear(
     # register itself as a tenant-resolver plugin, behind `tr_plugin.enabled`,
     # which defaults to false. Declaring the fill would make every product that
     # selects this gear without tenant-resolver fail GBX0513, for a role that is
-    # off unless someone turns it on.
+    # off unless someone turns it on. The same holds for identity-resolver's two
+    # points behind `identity_plugin.enabled`.
 
     # Without `root_tenant_type` and `bootstrap` no root tenant is created, and
     # a gear that resolves the root at post-init (oagw) fails with "tenant not

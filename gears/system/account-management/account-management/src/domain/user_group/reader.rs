@@ -1,11 +1,13 @@
-//! `UserGroupReader`: what authorization asks AM about user groups.
+//! `UserGroupReader`: the direct groups of a user and the state of a group,
+//! straight from the primary database.
 //!
-//! Contract: `docs/user-groups/features/feature-trusted-reads.md`, and
-//! [`PlatformUserGroupReadApi`] for the callers.
+//! Contract: `docs/user-groups/features/feature-trusted-reads.md`. Authorization
+//! asks the Identity Resolver, and [`crate::identity_plugin`] answers there with
+//! this reader.
 //!
-//! The caller decides about access, so nobody checks here what it may see, and
-//! an answer that is wrong or shortened changes who has access. Everything but a
-//! complete answer is an error.
+//! Nobody checks here what a caller may see, and an answer that is wrong or
+//! shortened changes who has access. Everything but a complete answer is an
+//! error.
 //!
 //! The reader has the database and the grant mode of this process, and nothing
 //! else. Another gear that it asked could need this answer first.
@@ -14,10 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use identity_resolver_sdk::{PlatformUserGroupReadApi, TenantId, UserGroupId, UserRef};
-use toolkit_canonical_errors::CanonicalError;
 use toolkit_macros::domain_model;
-use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
@@ -29,6 +28,17 @@ use crate::domain::user_group::grants::{
 };
 use crate::domain::user_group::membership::model::MAX_GROUPS_PER_USER;
 use crate::domain::user_group::model::UserGroupState;
+
+/// What the reader says about a group that the tenant has.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownGroup {
+    pub state: UserGroupState,
+    /// Whether the grant mode is `required`: AM adds a member to the group only
+    /// after the grant authority has allowed it. The mode is one for the whole
+    /// deployment, so all groups have the same value, in every state.
+    pub role_assignable: bool,
+}
 
 /// The reads behind [`UserGroupReader`]. Each one is a single statement on the
 /// primary database.
@@ -53,14 +63,14 @@ pub trait MembershipReadRepo: Send + Sync {
     /// # Errors
     ///
     /// [`DomainError`] when the store cannot be read.
-    async fn principal(
+    async fn mode_and_state(
         &self,
         tenant_id: Uuid,
         group_id: Uuid,
     ) -> Result<(Option<StoredGrantMode>, Option<UserGroupState>), DomainError>;
 }
 
-/// AM's own [`PlatformUserGroupReadApi`].
+/// Answers questions about user groups without a check of the caller.
 #[domain_model]
 pub struct UserGroupReader {
     memberships: Arc<dyn MembershipReadRepo>,
@@ -86,11 +96,47 @@ impl UserGroupReader {
         }
     }
 
-    async fn direct_group_ids(
+    /// Every group that the user is a member of in the tenant, whatever its state
+    /// is, each one once.
+    ///
+    /// # Errors
+    ///
+    /// Any error: the groups are not known.
+    /// [`DomainError::ServiceUnavailable`] when a later call can succeed: the
+    /// grant mode is not accepted yet, or the database is down or too slow.
+    pub async fn direct_group_ids(
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-    ) -> Result<Vec<UserGroupId>, DomainError> {
+    ) -> Result<Vec<Uuid>, DomainError> {
+        let groups = self.read_group_ids(tenant_id, user_id);
+        self.ask(DependencyOp::GetDirectGroupIds, tenant_id, groups)
+            .await
+    }
+
+    /// The group of the tenant, or `None` when the tenant has no group with this
+    /// id.
+    ///
+    /// # Errors
+    ///
+    /// Any error: nothing is known about the group. As for
+    /// [`Self::direct_group_ids`], and [`DomainError::ServiceUnavailable`] also
+    /// while another grant mode is stored than the one of this process.
+    pub async fn group_state(
+        &self,
+        tenant_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<Option<KnownGroup>, DomainError> {
+        let group = self.read_group(tenant_id, group_id);
+        self.ask(DependencyOp::GetGroupState, tenant_id, group)
+            .await
+    }
+
+    async fn read_group_ids(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Vec<Uuid>, DomainError> {
         self.grants.demand_accepted()?;
         // Not the maximum that this process is configured with: while a higher
         // one is rolled out, another replica already accepts more groups, and
@@ -101,77 +147,70 @@ impl UserGroupReader {
             .group_ids(tenant_id, user_id, ceiling + 1)
             .await?;
         if groups.len() as u64 > ceiling {
-            tracing::error!(
-                %tenant_id,
-                ceiling,
-                "a user is in more groups of the tenant than account management supports, and \
-                 the groups of this user cannot be read until some links are removed"
-            );
-            return Err(DomainError::internal(
-                "a user is in more user groups than supported",
-            ));
+            return Err(DomainError::internal(format!(
+                "a user is in more than {ceiling} user groups of the tenant, and they cannot be \
+                 read until some links are removed"
+            )));
         }
-        Ok(groups.into_iter().map(UserGroupId).collect())
+        Ok(groups)
     }
 
-    async fn can_get_a_role(&self, tenant_id: Uuid, group_id: Uuid) -> Result<bool, DomainError> {
+    async fn read_group(
+        &self,
+        tenant_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<Option<KnownGroup>, DomainError> {
         self.grants.demand_accepted()?;
-        let (stored, group) = self.memberships.principal(tenant_id, group_id).await?;
+        let (stored, state) = self.memberships.mode_and_state(tenant_id, group_id).await?;
         let mode = self.grants.mode();
         demand_stored_mode(mode, stored, tenant_id)?;
-        Ok(mode == GrantMode::Required && group == Some(UserGroupState::Active))
+        Ok(state.map(|state| KnownGroup {
+            state,
+            role_assignable: mode == GrantMode::Required,
+        }))
     }
 
     /// Wait for the answer to a question until the time is up, and count how it
     /// ended. Dropping `answer` gives its connection back to the pool, as soon
     /// as the database has ended the statement.
+    ///
+    /// The log has the reason of every `inconsistent` answer, because nobody who
+    /// asks gets it. Most of them come back each time. A database error that AM
+    /// cannot classify is among them, and after it the next answer can be there.
     async fn ask<T>(
         &self,
         question: DependencyOp,
+        tenant_id: Uuid,
         answer: impl Future<Output = Result<T, DomainError>>,
-    ) -> Result<T, CanonicalError> {
+    ) -> Result<T, DomainError> {
         let answer = tokio::time::timeout(self.timeout, answer).await;
         let outcome = match &answer {
             Ok(Ok(_)) => DependencyOutcome::ANSWERED,
             Ok(Err(DomainError::ServiceUnavailable { .. })) => DependencyOutcome::UNAVAILABLE,
-            Ok(Err(_)) => DependencyOutcome::INCONSISTENT,
+            Ok(Err(err)) => {
+                tracing::error!(
+                    question = question.as_str(),
+                    %tenant_id,
+                    reason = %err.for_log(),
+                    "a question about user groups has no answer, and asking again may not help"
+                );
+                DependencyOutcome::INCONSISTENT
+            }
             Err(_elapsed) => DependencyOutcome::TIMEOUT,
         };
         self.metrics
             .dependency_health(question, DependencyTarget::UserGroupReader, Some(outcome));
-        let answer = answer.unwrap_or_else(|_elapsed| {
+        answer.unwrap_or_else(|_elapsed| {
             tracing::warn!(
                 question = question.as_str(),
+                %tenant_id,
                 limit_ms = self.timeout.as_millis(),
                 "the user groups could not be read in time, and authorization gets no answer"
             );
             Err(DomainError::service_unavailable(
                 "the user groups could not be read in time",
             ))
-        });
-        answer.map_err(CanonicalError::from)
-    }
-}
-
-#[async_trait]
-impl PlatformUserGroupReadApi for UserGroupReader {
-    async fn get_direct_group_ids(
-        &self,
-        _ctx: &PlatformSecurityContext,
-        subject: UserRef,
-    ) -> Result<Vec<UserGroupId>, CanonicalError> {
-        let groups = self.direct_group_ids(subject.tenant_id.0, subject.user_id.0);
-        self.ask(DependencyOp::GetDirectGroupIds, groups).await
-    }
-
-    async fn validate_group_principal(
-        &self,
-        _ctx: &PlatformSecurityContext,
-        tenant_id: TenantId,
-        group_id: UserGroupId,
-    ) -> Result<bool, CanonicalError> {
-        let answer = self.can_get_a_role(tenant_id.0, group_id.0);
-        self.ask(DependencyOp::ValidateGroupPrincipal, answer).await
+        })
     }
 }
 

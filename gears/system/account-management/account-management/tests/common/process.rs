@@ -1,5 +1,5 @@
-//! A whole process with AM, Resource Group and, if wanted, the gears of grant
-//! authorities, under the real `HostRuntime`.
+//! A whole process with AM, Resource Group and, if wanted, the Identity Resolver
+//! and the gears of grant authorities, under the real `HostRuntime`.
 //!
 //! It registers gears of its own, so it is no part of `common`: a test binary
 //! that needs it declares it with `#[path]`.
@@ -27,7 +27,11 @@ use async_trait::async_trait;
 use authz_resolver_sdk::AuthZResolverApi;
 use figment::Figment;
 use figment::providers::Serialized;
-use identity_resolver_sdk::{PlatformUserGroupReadApi, TenantId, UserGroupId};
+use gts::GtsSchema;
+use identity_resolver::gear::IdentityResolver;
+use identity_resolver_sdk::{
+    IdentityDirectoryPluginSpecV1, IdentityResolverApi, IdentityResolverPluginSpecV1,
+};
 use resource_group::ResourceGroup;
 use resource_group_sdk::models as rg;
 use resource_group_sdk::{
@@ -47,24 +51,27 @@ use toolkit::runtime::{DbOptions, HostRuntime};
 use toolkit::{ClientHub, DependencyChecker, Gear, GearCtx};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::{ConnectOpts, DbManager, connect_db};
+use toolkit_gts::{InventoryInstance, InventoryTypeSchema};
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::{PlatformSecurityContext, SecurityContext};
-use types_registry_sdk::GtsId;
 use types_registry_sdk::testing_platform::MockTypesRegistry;
+use types_registry_sdk::{GtsId, GtsInstanceId};
 use uuid::Uuid;
 
 use crate::common::grant_authority::{TestGrantAuthority, guard_instance, stored_mode};
+use crate::common::resolver::state_of;
 use crate::common::{HARNESS_TENANT_TYPE_ID, Harness, groups, mock_policy};
 
 const AM: &str = "account-management";
 const RG: &str = "resource-group";
+const RESOLVER: &str = "identity-resolver";
 const AUTHORITY: &str = "test-grant-authority";
 const OTHER_AUTHORITY: &str = "other-grant-authority";
 const SILENT_RG: &str = "silent-resource-group";
 
 /// The gear of a grant authority as the contracts describe it: it publishes the
-/// guard before any `init`, binds the client in its own `init` and resolves the
-/// reader of AM in `post_init`.
+/// guard before any `init`, binds the client in its own `init` and gets the
+/// client of the Identity Resolver in `post_init`.
 #[toolkit::gear(name = "test-grant-authority", gts_publication(entities = Self::guard))]
 #[derive(Default)]
 pub struct AuthorityGear {
@@ -72,21 +79,19 @@ pub struct AuthorityGear {
     client: Option<Arc<TestGrantAuthority>>,
     /// Whether AM was initialized before this gear.
     pub am_was_first: OnceLock<bool>,
-    /// The HTTP status of the reader in the `init` of this gear, if it was
-    /// registered.
-    pub reader_in_init: OnceLock<Option<u16>>,
+    /// The HTTP status of the Identity Resolver in the `init` of this gear.
+    pub resolver_in_init: OnceLock<u16>,
     /// The same in `post_init`.
-    pub reader_in_post_init: OnceLock<Option<u16>>,
+    pub resolver_in_post_init: OnceLock<u16>,
 }
 
-/// What the reader answers about a group that does not exist, as an HTTP
-/// status. `None` when no reader is registered.
-async fn status_of_the_reader(hub: &ClientHub) -> Option<u16> {
-    let reader = hub.get::<dyn PlatformUserGroupReadApi>().ok()?;
-    let ctx = PlatformSecurityContext::outbound_marker();
-    let (tenant, group) = (TenantId(Uuid::new_v4()), UserGroupId(Uuid::new_v4()));
-    let answer = reader.validate_group_principal(&ctx, tenant, group).await;
-    Some(answer.map_or_else(|err| err.status_code(), |_| 200))
+/// What the Identity Resolver answers about a group that does not exist, as an
+/// HTTP status.
+pub async fn status_of_the_resolver(hub: &ClientHub) -> u16 {
+    let resolver = hub.get::<dyn IdentityResolverApi>();
+    let resolver = resolver.expect("the resolver has registered itself");
+    let answer = state_of(&*resolver, Uuid::new_v4(), Uuid::new_v4()).await;
+    answer.map_or_else(|err| err.status_code(), |_| 200)
 }
 
 /// The configuration of [`AuthorityGear`], because a publication has no access
@@ -111,8 +116,8 @@ impl Gear for AuthorityGear {
         let hub = ctx.client_hub();
         let am = hub.get::<dyn AccountManagementClient>();
         self.am_was_first.set(am.is_ok()).expect("one init");
-        let reader = status_of_the_reader(&hub).await;
-        self.reader_in_init.set(reader).expect("one init");
+        let resolver = status_of_the_resolver(&hub).await;
+        self.resolver_in_init.set(resolver).expect("one init");
         if let Some(client) = &self.client {
             let guard: Arc<dyn UserGroupGrantGuard> = Arc::<TestGrantAuthority>::clone(client);
             let manifest = ctx.gts_publication_manifest()?;
@@ -127,10 +132,11 @@ impl Gear for AuthorityGear {
 
     async fn post_init(&self, ctx: &GearCtx) -> anyhow::Result<()> {
         let hub = ctx.client_hub();
-        let reader = status_of_the_reader(&hub).await;
-        self.reader_in_post_init.set(reader).expect("one post_init");
+        let resolver = status_of_the_resolver(&hub).await;
+        let once = self.resolver_in_post_init.set(resolver);
+        once.expect("one post_init");
         if let Some(client) = &self.client {
-            client.ask(hub.get::<dyn PlatformUserGroupReadApi>()?);
+            client.ask(hub.get::<dyn IdentityResolverApi>()?);
         }
         Ok(())
     }
@@ -235,12 +241,35 @@ silent! { ResourceGroupTenantOwnership:
     has_blocking_groups(&PlatformSecurityContext, Uuid) -> bool;
 }
 
+/// The gear of the Identity Resolver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolverGear {
+    Runs,
+    Missing,
+}
+
+/// Where the types registry runs. It decides whether the registry has the GTS types
+/// of the plugins of the Identity Resolver from the beginning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Registry {
+    /// It stores every type that is linked into its program, and AM links these.
+    InThisProcess,
+    /// It gets these types only from the gear of the resolver.
+    Elsewhere,
+}
+
 /// A process with AM and, if wanted, the gears of grant authorities.
 pub struct Process {
     /// The section `user_groups` of the configuration of AM.
     pub user_groups: Value,
     /// The section `retention` of the same.
     pub retention: Value,
+    /// The section `identity_plugin` of the same.
+    pub identity_plugin: Value,
+    /// The section `gts_publication` of the same.
+    pub gts_publication: Value,
+    pub resolver: ResolverGear,
+    pub registry: Registry,
     pub am_first: bool,
     pub authority: Option<Arc<AuthorityGear>>,
     pub policy: AssignmentPolicy,
@@ -262,6 +291,10 @@ impl Process {
         Self {
             user_groups: json!({ "grants": { "mode": mode } }),
             retention: json!({}),
+            identity_plugin: json!({ "enabled": true }),
+            gts_publication: json!({}),
+            resolver: ResolverGear::Runs,
+            registry: Registry::InThisProcess,
             am_first: false,
             authority: None,
             policy: AssignmentPolicy::RosterIndependent,
@@ -372,7 +405,7 @@ impl Data {
     ) -> Result<T, String> {
         let hub = Arc::new(ClientHub::new());
         let registry = Arc::new(MockTypesRegistry::new());
-        registry.seed_inventory();
+        seed_types(&registry, process);
         for (id, schema) in &process.types {
             registry.seed(id, schema.clone());
         }
@@ -402,6 +435,8 @@ impl Data {
                 json!({ "config": {
                     "user_groups": process.user_groups,
                     "retention": process.retention,
+                    "identity_plugin": process.identity_plugin,
+                    "gts_publication": process.gts_publication,
                 } }),
             ),
             (AUTHORITY, json!({ "config": { "policy": process.policy } })),
@@ -449,12 +484,56 @@ impl Data {
     }
 }
 
+/// The plugins that AM publishes for the Identity Resolver, each with its GTS type:
+/// the one for complete facts and the one for a viewer.
+pub fn identity_plugins() -> [(GtsInstanceId, &'static str); 2] {
+    let facts = "cf.builtin.account_management_identity_resolver.plugin.v1";
+    let directory = "cf.builtin.account_management_identity_directory.plugin.v1";
+    [
+        (
+            IdentityResolverPluginSpecV1::gts_make_instance_id(facts),
+            IdentityResolverPluginSpecV1::TYPE_ID,
+        ),
+        (
+            IdentityDirectoryPluginSpecV1::gts_make_instance_id(directory),
+            IdentityDirectoryPluginSpecV1::TYPE_ID,
+        ),
+    ]
+}
+
+/// What the registry has before any gear publishes, see [`Registry`]. The real one
+/// admits no instance without its type, and the fake one has to be told so.
+fn seed_types(registry: &MockTypesRegistry, process: &Process) {
+    let plugins = identity_plugins();
+    for (instance, type_id) in &plugins {
+        registry.depends_on(instance.as_ref(), type_id);
+    }
+    let of_the_resolver = |id: &str| plugins.iter().any(|(_, type_id)| *type_id == id);
+    for entry in toolkit_gts::inventory::iter::<InventoryTypeSchema> {
+        if process.registry == Registry::InThisProcess || !of_the_resolver(entry.type_id) {
+            let schema = serde_json::from_str(&(entry.schema_fn)());
+            registry.seed(entry.type_id, schema.expect("a schema"));
+        }
+    }
+    for entry in toolkit_gts::inventory::iter::<InventoryInstance> {
+        registry.seed(entry.instance_id, (entry.payload_fn)());
+    }
+}
+
 /// The gears as `#[toolkit::gear]` registers them, without REST.
 fn gears(process: &Process) -> GearRegistry {
     let mut gears = RegistryBuilder::default();
     let rg = Arc::new(ResourceGroup::default());
     gears.register_core_with_meta(RG, &[], Arc::clone(&rg) as Arc<dyn Gear>);
     gears.register_db_with_meta(RG, rg);
+
+    // Not before AM and not after it: neither asks for the other. The authority
+    // comes later than the resolver, so its `post_init` can get an answer.
+    if process.resolver == ResolverGear::Runs {
+        let resolver = Arc::new(IdentityResolver::default());
+        gears.register_core_with_meta(RESOLVER, &[], Arc::clone(&resolver) as Arc<dyn Gear>);
+        gears.register_gts_publication_with_meta(RESOLVER, resolver);
+    }
 
     let mut before_am = vec![RG];
     if let Some(silent) = &process.silent_rg {
@@ -463,7 +542,11 @@ fn gears(process: &Process) -> GearRegistry {
         gears.register_core_with_meta(SILENT_RG, &[RG], silent as Arc<dyn Gear>);
     }
     if let Some(authority) = &process.authority {
-        let after: &[&str] = if process.am_first { &[AM] } else { &[] };
+        let after: &[&str] = if process.am_first {
+            &[RESOLVER, AM]
+        } else {
+            &[RESOLVER]
+        };
         if !process.am_first {
             before_am.push(AUTHORITY);
         }

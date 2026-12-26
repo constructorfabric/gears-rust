@@ -242,7 +242,7 @@ An addition changes neither the membership revision nor user_group_removals, so 
 
 This check does not depend on `user_groups.enabled`, because a group can have members while the switch is off. Replicas that store or change the mode at the same moment all start if their modes are equal. Several replicas can check the groups at the same time.
 
-**Why `closing`.** The proof that no group has an assignment counts only if no assignment can follow it. While `closing` is stored it is the mode of no process, so every process refuses additions, and the grant authority gets no yes from AM for a reservation. An assignment that was reserved earlier is found by the check, because the guard reports reservations too. An assignment that is reserved later never becomes active. So the replicas need not stop at the same time for the switch. During the check every replica refuses additions, and after it each one that still runs with the old mode, until the last one is restarted.
+**Why `closing`.** The proof that no group has an assignment counts only if no assignment can follow it. While `closing` is stored it is the mode of no process, so every process refuses additions, and the grant authority cannot read the state of a group and activates no reservation. An assignment that was reserved earlier is found by the check, because the guard reports reservations too. An assignment that is reserved later never becomes active. So the replicas need not stop at the same time for the switch. During the check every replica refuses additions, and after it each one that still runs with the old mode, until the last one is restarted.
 
 A start that is cancelled during the check still has a few seconds to change the mode back. If it is cancelled while it stores `closing` and the database does not answer in time, nobody knows whether `closing` is stored, and the log says so. A process that dies during the check leaves `closing`. Additions stay refused until the next start, with either mode, settles it. One replica is enough for that, also when all of them have the same setting already.
 
@@ -330,7 +330,7 @@ The reason of a refusal goes to the client and into the audit. AM **MUST** pass 
 
 - [x] `p1` - **ID**: `cpt-cf-user-groups-dod-direct-membership-test-authority`
 
-The repository **MUST** contain a grant authority for tests that assigns roles to groups, reserves before it activates, asks AM before it activates, can fail or stall on request and can declare either assignment policy.
+The repository **MUST** contain a grant authority for tests that assigns roles to groups, reserves before it activates, asks the Identity Resolver for the state of the group before it activates, can fail or stall on request and can declare either assignment policy.
 
 **Implements**:
 - `cpt-cf-user-groups-algo-direct-membership-delegation`

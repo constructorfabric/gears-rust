@@ -184,6 +184,40 @@ fn tr_plugin_priority_default_loses_to_in_tree_alternatives() {
     );
 }
 
+/// A deployment that says nothing has another source of groups. The vendor is the
+/// default one of the Identity Resolver, so `enabled` alone is enough, and AM is
+/// selected before the static plugin, which has the priority 100.
+#[test]
+fn the_identity_plugin_is_off_by_default_and_needs_only_the_switch() {
+    let cfg = AccountManagementConfig::default().identity_plugin;
+    assert!(!cfg.enabled);
+    assert_eq!(
+        (cfg.vendor.as_str(), cfg.priority),
+        ("constructorfabric", 50)
+    );
+
+    let section = serde_json::json!({ "identity_plugin": { "enabled": true } });
+    let cfg: AccountManagementConfig = serde_json::from_value(section).expect("a section");
+    cfg.validate().expect("valid");
+    let cfg = cfg.identity_plugin;
+    assert!(cfg.enabled);
+    assert_eq!(
+        (cfg.vendor.as_str(), cfg.priority),
+        ("constructorfabric", 50)
+    );
+}
+
+#[test]
+fn an_identity_plugin_that_nobody_can_select_is_refused() {
+    let section = serde_json::json!({ "identity_plugin": { "vendor": "" } });
+    let cfg: AccountManagementConfig = serde_json::from_value(section).expect("a section");
+    let err = cfg.validate().expect_err("no resolver has an empty vendor");
+    assert!(err.contains("identity_plugin.vendor"), "{err}");
+
+    let unknown = serde_json::json!({ "identity_plugin": { "prio": 1 } });
+    serde_json::from_value::<AccountManagementConfig>(unknown).expect_err("an unknown key");
+}
+
 #[test]
 fn idp_required_defaults_to_false() {
     // Pinned: deployments inheriting the default keep the existing

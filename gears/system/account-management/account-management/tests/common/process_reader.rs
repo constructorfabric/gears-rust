@@ -1,4 +1,4 @@
-//! The reader for authorization in a whole process, on `SQLite` and on Postgres.
+//! Complete facts from a whole process, on `SQLite` and on Postgres.
 //! See `process.rs` for why it is no part of `common`.
 
 use std::sync::Arc;
@@ -11,7 +11,8 @@ use authz_resolver_sdk::models::{
     EvaluationRequest, EvaluationResponse, EvaluationResponseContext,
 };
 use authz_resolver_sdk::{AuthZResolverApi, EvaluationBatchRequest, EvaluationBatchResponse};
-use identity_resolver_sdk::PlatformUserGroupReadApi;
+use identity_resolver_sdk::IdentityResolverApi;
+use identity_resolver_sdk::UserGroupState::{Absent, Active};
 use resource_group_sdk::{CreateGroupRequest, ResourceGroupApi};
 use serde_json::json;
 use toolkit::ClientHub;
@@ -24,7 +25,7 @@ use crate::common::driver_log::{listen, logged};
 use crate::common::grant_authority::TestGrantAuthority;
 use crate::common::groups::{Granted, insert_groups, whole_tenant};
 use crate::common::membership::TestIdp;
-use crate::common::reader::{can_get_a_role, groups_of};
+use crate::common::resolver::{groups_of, state_of};
 use crate::common::{Harness, ctx_for, seed_root};
 use crate::process::{Data, Process, SilentResourceGroup};
 
@@ -48,9 +49,9 @@ macro_rules! process_reader_scenarios {
     };
 }
 
-fn reader(hub: &ClientHub) -> Arc<dyn PlatformUserGroupReadApi> {
-    let reader = hub.get::<dyn PlatformUserGroupReadApi>();
-    reader.expect("AM has registered its reader")
+fn resolver(hub: &ClientHub) -> Arc<dyn IdentityResolverApi> {
+    let resolver = hub.get::<dyn IdentityResolverApi>();
+    resolver.expect("the Identity Resolver has registered itself")
 }
 
 /// Whoever lowers the maximum takes no group from anybody, and stops no gear.
@@ -79,7 +80,7 @@ pub async fn a_maximum_below_what_a_user_has_only_refuses_another_group(data: Da
         let (ctx, key) = (ctx_for(tenant), "key".to_owned());
         let added = am.add_user_group_member(&ctx, tenant, another, user, key);
         let added = added.await;
-        (added, groups_of(&*reader(hub), tenant, user).await)
+        (added, groups_of(&*resolver(hub), tenant, user).await)
     };
     let started = data.run_while(&with_maximum(2), ask).await;
 
@@ -162,15 +163,19 @@ pub async fn neither_the_policy_nor_resource_group_is_asked(data: Data) {
     };
     // The change to `required` needs no question.
     let ask = async |hub: &ClientHub| {
-        let reader = reader(hub);
+        let resolver = resolver(hub);
         let asked = || (policy.0.load(Ordering::SeqCst), silent.calls());
         let before = asked();
 
-        let (groups, log) = logged(groups_of(&*reader, tenant, user)).await;
+        let (groups, log) = logged(groups_of(&*resolver, tenant, user)).await;
         assert_eq!(groups.expect("the groups"), [linked]);
         assert_eq!(log.statements().len(), 1, "{log:?}");
-        for (group, expected) in [(linked, true), (other, true), (Uuid::new_v4(), false)] {
-            let (answer, log) = logged(can_get_a_role(&*reader, tenant, group)).await;
+        for (group, expected) in [
+            (linked, (Active, true)),
+            (other, (Active, true)),
+            (Uuid::new_v4(), (Absent, false)),
+        ] {
+            let (answer, log) = logged(state_of(&*resolver, tenant, group)).await;
             assert_eq!(answer.expect("an answer"), expected);
             assert_eq!(log.statements().len(), 1, "{log:?}");
         }

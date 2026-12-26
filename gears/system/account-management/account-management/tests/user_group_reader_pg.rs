@@ -1,6 +1,6 @@
-//! The reader of user groups for authorization against a real Postgres: the
-//! scenarios of `common/reader.rs` and `common/process_reader.rs`, and what
-//! depends on the pool, the locks and the plans of the database.
+//! AM behind the Identity Resolver with a real Postgres: the scenarios of
+//! `common/reader.rs` and `common/process_reader.rs`, and what depends on the
+//! pool, the locks and the plans of the database.
 //!
 //! `cargo test -p cf-gears-account-management --features integration
 //!  --test user_group_reader_pg -- --test-threads=2`
@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use account_management::domain::error::DomainError;
 use account_management::domain::tenant::TenantRepo;
 use account_management::domain::tenant::retention::HardDeleteOutcome;
+use account_management::domain::user_group::grants::GrantMode;
 use account_management::domain::user_group::membership::model::MAX_GROUPS_PER_USER;
 use account_management::domain::user_group::model::NewUserGroup;
 use account_management::domain::user_group::reader::MembershipReadRepo;
@@ -31,7 +32,7 @@ use account_management::infra::storage::entity::tenants;
 use account_management::infra::storage::repo_impl::MembershipReadRepoImpl;
 use account_management::infra::user_group::outbox::{self, AUDIT_PARTITIONS, OUTBOX_TABLE_PREFIX};
 use futures::future::BoxFuture;
-use identity_resolver_sdk::PlatformUserGroupReadApi;
+use identity_resolver_sdk::IdentityResolverApi;
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseTransaction, EntityTrait, QueryFilter, TransactionTrait,
@@ -44,15 +45,15 @@ use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use common::driver_log::logged;
-use common::grant_authority::reader;
 use common::groups::UnkeyedGroups;
 use common::membership::{Members, assert_fresh};
 use common::pg::{PgHarness, bring_up_postgres};
 use common::reader::{
     a_confirmed_removal_is_seen_through_another_pool,
     a_read_without_a_free_connection_ends_in_time, a_statement_without_an_answer_is_unavailable,
-    groups_of,
+    the_plugin_passes_the_suite,
 };
+use common::resolver::{groups_of, resolver};
 use common::{DELETED, Harness, allow_all, pool, seed_active_child, sorted, stamp_retention_claim};
 use process::{Data, Process};
 
@@ -68,6 +69,22 @@ async fn database() -> (Harness, PgHarness) {
 }
 
 reader_scenarios!(database);
+
+async fn passes_the_suite(mode: GrantMode) {
+    let postgres = postgres().await;
+    let database = async |number| postgres.another_harness(&format!("suite_{number}")).await;
+    the_plugin_passes_the_suite(mode, database).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_suite_of_the_contract_with_group_grants() {
+    passes_the_suite(GrantMode::Required).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_suite_of_the_contract_without_group_grants() {
+    passes_the_suite(GrantMode::Disabled).await;
+}
 
 async fn data() -> (Data, PgHarness) {
     let postgres = postgres().await;
@@ -105,7 +122,7 @@ async fn a_read_ends_in_time_when_the_table_is_locked() {
     let (group, user) = (m.group().await, m.user());
     assert_fresh(m.add(group, user).await);
     let pool = postgres.another_pool(1).await;
-    let quick = reader(&pool, &m.grants, Duration::from_millis(200));
+    let quick = resolver(&pool, &m.grants, Duration::from_millis(200)).await;
     let lock = postgres.ddl_conn.begin().await.expect("begin");
     let sql = "LOCK TABLE user_group_memberships IN ACCESS EXCLUSIVE MODE";
     lock.execute_unprepared(sql).await.expect("lock");
@@ -115,7 +132,7 @@ async fn a_read_ends_in_time_when_the_table_is_locked() {
     assert_eq!(err.expect_err("no answer").status_code(), 503);
     lock.rollback().await.expect("unlock");
     // The only connection of the pool is not lost.
-    let patient = reader(&pool, &m.grants, Duration::from_secs(20));
+    let patient = resolver(&pool, &m.grants, Duration::from_secs(20)).await;
     let groups = groups_of(&*patient, m.tenant, user).await;
     assert_eq!(groups.expect("the groups"), [group]);
 }
@@ -151,8 +168,8 @@ async fn busy_writers_and_the_audit_leave_connections_to_the_reader() {
 
     let writers: Vec<_> = writers.into_iter().map(tokio::spawn).collect();
     postgres.until_waiting(OF_THE_AUDIT + WRITERS).await;
-    let reader = reader(provider, &m.grants, Duration::from_secs(2));
-    let read = groups_of(&*reader, m.tenant, user).await;
+    let resolver = resolver(provider, &m.grants, Duration::from_secs(2)).await;
+    let read = groups_of(&*resolver, m.tenant, user).await;
 
     assert_eq!(read.expect("an answer in time"), [group]);
     lock.rollback().await.expect("unlock");
@@ -200,8 +217,8 @@ async fn dropped_requests_of_a_blocked_tenant_leave_connections_to_the_reader() 
         };
         dropped.expect_err("the tenant is blocked");
     }
-    let reader = reader(&m.harness.provider, &m.grants, Duration::from_secs(2));
-    let read = groups_of(&*reader, m.tenant, user).await;
+    let resolver = resolver(&m.harness.provider, &m.grants, Duration::from_secs(2)).await;
+    let read = groups_of(&*resolver, m.tenant, user).await;
 
     assert_eq!(read.expect("an answer in time"), [group]);
     postgres.until_waiting(OF_THE_TENANT).await;
@@ -380,14 +397,14 @@ async fn the_configured_time_limit_ends_a_read() {
         ..Process::without_authority("disabled")
     };
     let ask = async |hub: &ClientHub| {
-        let reader = hub.get::<dyn PlatformUserGroupReadApi>().expect("a reader");
+        let resolver = hub.get::<dyn IdentityResolverApi>().expect("the resolver");
         let other = sea_orm::Database::connect(&dsn).await.expect("connect");
         let lock = other.begin().await.expect("begin");
         let sql = "LOCK TABLE user_group_memberships IN ACCESS EXCLUSIVE MODE";
         lock.execute_unprepared(sql).await.expect("lock");
 
         let begin = Instant::now();
-        let read = groups_of(&*reader, Uuid::new_v4(), Uuid::new_v4()).await;
+        let read = groups_of(&*resolver, Uuid::new_v4(), Uuid::new_v4()).await;
 
         assert_eq!(read.expect_err("no answer").status_code(), 503);
         assert!(begin.elapsed() < Duration::from_secs(2));

@@ -469,10 +469,12 @@ impl From<DomainError> for CanonicalError {
 
             // ---- PermissionDenied (HTTP 403) ----
             //
-            // Single funnel for every cross-tenant denial (PDP enforcer +
-            // storage scope-clamp). The metadata visibility probe that
-            // swallows this into `Ok(false)` bypasses this mapping, so it
-            // is correctly not counted. Macro-supplied default detail
+            // Counts the cross-tenant denials of the routes and of the SDK
+            // client (PDP enforcer + storage scope-clamp). Two callers bypass
+            // this mapping, so they are correctly not counted: the metadata
+            // visibility probe, which swallows the denial into `Ok(false)`, and
+            // the plugin of the identity directory, where a viewer without a
+            // right is normal use. Macro-supplied default detail
             // ("You do not have permission to perform this operation")
             // matches the pre-migration wire shape.
             DomainError::CrossTenantDenied { cause: _ } => {

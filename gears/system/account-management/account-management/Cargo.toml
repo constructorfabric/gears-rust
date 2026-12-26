@@ -18,6 +18,8 @@ workspace = true
 
 [dependencies]
 account-management-sdk = { workspace = true }
+# AM is a plugin behind the Identity Resolver (`src/identity_plugin`). It never
+# asks the gear, so the gear is only a dev-dependency.
 identity-resolver-sdk = { workspace = true }
 
 toolkit = { workspace = true }
@@ -105,6 +107,10 @@ integration = []
 
 [dev-dependencies]
 authz-resolver-sdk = { workspace = true, features = ["test-util"] }
+# The real gear that asks AM for the groups of a user, and the suite that every
+# plugin of it passes. Path only, as for the gears below.
+identity-resolver = { package = "cf-gears-identity-resolver", path = "../../identity-resolver/identity-resolver" }
+identity-resolver-sdk = { workspace = true, features = ["test-util"] }
 toolkit = { workspace = true, features = ["test-support"] }
 # `Db::close` for tests that open the database of a stopped process again.
 toolkit-db = { workspace = true, features = ["test-support"] }

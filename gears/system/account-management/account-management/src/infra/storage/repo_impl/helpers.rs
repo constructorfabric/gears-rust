@@ -134,6 +134,15 @@ pub(super) fn as_outage(err: DbErr) -> DbErr {
     }
 }
 
+/// As [`map_scope_err`], for a read whose caller must learn that the database gave
+/// no answer: a statement without one is an outage, see [`as_outage`].
+pub(super) fn map_read_err(err: ScopeError) -> DomainError {
+    map_scope_err(match err {
+        ScopeError::Db(err) => ScopeError::Db(as_outage(err)),
+        other => other,
+    })
+}
+
 fn is_decoding(err: &RuntimeErr) -> bool {
     use SqlxError::{ColumnDecode, Decode};
     matches!(err, RuntimeErr::SqlxError(err) if matches!(**err, Decode(_) | ColumnDecode { .. }))

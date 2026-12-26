@@ -7,6 +7,7 @@
 
 #![allow(clippy::expect_used, clippy::missing_panics_doc)]
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -147,6 +148,7 @@ pub enum RepoCall {
     Create(NewUserGroup, ChangeRecord),
     FindAnswer(RequestIdentity),
     Find,
+    FindMany(BTreeSet<Uuid>),
     List(ODataQuery),
     Update(Uuid, i64, UserGroupPatch, ChangeRecord),
     DeleteExpired(u64),
@@ -161,7 +163,7 @@ pub struct FakeUserGroupRepo {
     pub answer: Mutex<Option<StoredAnswer>>,
     /// How many expired answers there are.
     pub expired: Mutex<u64>,
-    /// Whether the database does not answer a listing.
+    /// Whether the database does not answer a read of several groups.
     pub down: AtomicBool,
 }
 
@@ -260,6 +262,23 @@ impl UserGroupRepo for FakeUserGroupRepo {
             .iter()
             .find(|g| g.tenant_id == tenant_id && g.id == group_id && visible(scope, g))
             .cloned())
+    }
+
+    async fn find_many(
+        &self,
+        scope: &AccessScope,
+        tenant_id: Uuid,
+        group_ids: &BTreeSet<Uuid>,
+    ) -> Result<Vec<UserGroupModel>, DomainError> {
+        self.record(RepoCall::FindMany(group_ids.clone()));
+        if self.down.load(Ordering::SeqCst) {
+            return Err(DomainError::service_unavailable("no database"));
+        }
+        let groups = self.groups.lock().expect("lock");
+        let found = groups
+            .iter()
+            .filter(|g| g.tenant_id == tenant_id && group_ids.contains(&g.id) && visible(scope, g));
+        Ok(found.cloned().collect())
     }
 
     async fn list(

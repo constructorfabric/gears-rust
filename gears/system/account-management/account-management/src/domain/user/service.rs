@@ -141,6 +141,11 @@ pub(crate) mod pep {
         pub const DELETE: &str = "delete";
         /// Action name for updating a user.
         pub const UPDATE: &str = "update";
+        /// Action name for the question whether a user belongs to the tenant.
+        /// The answer says whether a person exists, so `LIST` does not imply
+        /// it. See
+        /// [`DirectoryService`](crate::domain::directory::service::DirectoryService).
+        pub const TENANT_VERIFY: &str = "tenant_verify";
 
         /// Every action in this vocabulary, in declaration order. The
         /// permission-catalog test asserts one `AuthzPermissionV1` per
@@ -150,7 +155,7 @@ pub(crate) mod pep {
         /// becoming ungrantable. Add new actions here as well as above.
         /// Test-only: nothing in the production path enumerates actions.
         #[cfg(test)]
-        pub const ALL: &[&str] = &[CREATE, LIST, DELETE, UPDATE];
+        pub const ALL: &[&str] = &[CREATE, LIST, DELETE, UPDATE, TENANT_VERIFY];
     }
 }
 
