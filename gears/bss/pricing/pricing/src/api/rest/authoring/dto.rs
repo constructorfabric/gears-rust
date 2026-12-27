@@ -1505,7 +1505,8 @@ pub struct PricingPlanCheckDto {
     pub blocked_by: Vec<Uuid>,
     /// The items that turn the row red, in the revision's item order (D-466): empty for a green
     /// row and for a plan-wide one (the plan's name, its book, the book's validity, the item
-    /// count, and the information rows).
+    /// count, and the information rows). One information row names items:
+    /// `ITEM_INVOICE_INPUTS_MISSING`, the ones it warns about (D-575).
     pub subjects: Vec<PricingPlanCheckSubject>,
     /// The pending prices behind `blocked_by`, one per price, ordered by unit then price (D-466):
     /// the units they name are exactly `blocked_by`.

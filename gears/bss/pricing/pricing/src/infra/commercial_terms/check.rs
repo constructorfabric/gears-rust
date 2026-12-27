@@ -11,6 +11,7 @@ use crate::{
             PriceOnSale, PriceStanding, SaleObservation, SlotRules, validate_commercial_terms,
             validate_new_sale_observation, validate_price_on_sale,
         },
+        usage_policy::unsupported_folds,
     },
     infra::{
         meter_semantics, plan_revisions,
@@ -323,9 +324,20 @@ impl CommercialTermsService {
                 evidence.push(serde_json::json!({"entry_id": b.price_book_entry_id, "sku_revision": sku.revision.to_string(), "meter": meter}));
             }
         }
+        let metered = || {
+            let usage = bindings.iter().zip(&skus);
+            usage.filter_map(|(b, sku)| b.usage_rating_policy.as_ref().map(|_| sku))
+        };
+        let declarations =
+            meter_semantics::declarations(&self.state.hub, ctx, tenant, metered()).await?;
         // Every meter answered before any SKU's sale is judged, as an assessment judges them.
         judge_skus(s, revision_is_current, &skus, q.start_at.date(), book_valid)
             .map_err(CanonicalError::from)?;
+        // D-574: a plan published before its check, or a scheduled one that switched since, may
+        // still sell a meter whose usage would never be billed.
+        if let Some(why) = metered().find_map(|sku| unsupported_folds(sku, &declarations)) {
+            return Err(errors::unsupported_meter(why).into());
+        }
         validate_commercial_terms(q, bindings).map_err(CanonicalError::from)?;
         Ok(serde_json::Value::Array(evidence))
     }

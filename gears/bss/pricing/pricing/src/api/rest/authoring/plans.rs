@@ -29,11 +29,13 @@ use crate::{
         book::Book,
         plan::{self, PlanContext, ReferenceState, RevisionState},
         price::PriceState,
+        resolve::TenantDefaults,
         trial,
+        usage_policy::Declarations,
     },
     infra::{
         events::TxOutbox,
-        plan_revisions, reference_registry, reference_work,
+        meter_semantics, plan_revisions, reference_registry, reference_work,
         storage::{
             RepoError,
             entity::{plan as plan_entity, plan_item, plan_revision, price, price_book_entry},
@@ -1251,13 +1253,16 @@ pub(super) async fn checks(
     context.defaults = shown_defaults(state, tenant).await;
     // @cpt-begin:cpt-cf-bss-pricing-flow-plans:p1:inst-plans-flow-3
     context.skus = fresh_skus(&state.hub, &ctx, context.items.iter().map(|i| i.sku_id)).await?;
+    context.declarations =
+        meter_semantics::declarations(&state.hub, &ctx, tenant, &context.skus).await?;
     let body = checks_dto(&context, today);
     // @cpt-end:cpt-cf-bss-pricing-flow-plans:p1:inst-plans-flow-3
     support::response(StatusCode::OK, &body, None)
 }
 /// `GET /plan-revisions/checks`: the checks of 1 to 50 revisions, each byte-identical to the
 /// single read (D-482). One `stored_contexts` and, when any revision is held, one
-/// `skus_for_write` over the union of their SKUs. A revision the tenant does not hold, or one
+/// `skus_for_write` over the union of their SKUs and one declaration read for each distinct
+/// derived usage type among them (D-574). A revision the tenant does not hold, or one
 /// outside the caller's plan-read scope, is `missing`. An answer that is all `missing` makes no
 /// Products call.
 /// # Errors
@@ -1278,9 +1283,11 @@ pub(super) async fn checks_batch(
             .flat_map(|context| context.items.iter().map(|item| item.sku_id))
             .collect();
         let found = fresh_skus(&state.hub, &ctx, named).await?;
+        let declarations = meter_semantics::declarations(&state.hub, &ctx, tenant, &found).await?;
         let defaults = shown_defaults(state, tenant).await;
         for context in contexts.values_mut() {
             context.defaults.clone_from(&defaults);
+            context.declarations.clone_from(&declarations);
             let wanted: BTreeSet<Uuid> = context.items.iter().map(|item| item.sku_id).collect();
             context.skus = found
                 .iter()
@@ -1351,21 +1358,17 @@ pub async fn fresh_skus(
 fn corrupt(what: String) -> DoorError {
     RepoError::CorruptRow(what).into()
 }
-/// The tenant's GL code and tax category for the checks' information row (D-557). The row is not
-/// a rule, so settings that cannot be read leave it without values instead of failing the read.
-async fn shown_defaults(state: &AuthoringState, tenant: Uuid) -> Option<plan::Defaults> {
-    let settings = state.tenant_settings(tenant).await.ok()?;
-    Some(plan::Defaults {
-        gl: settings.defaults.default_gl,
-        tax_category: settings.defaults.default_tax_category,
-    })
+/// The tenant's descriptor defaults for the checks' information rows (D-557, D-575). The rows are
+/// not rules, so settings that cannot be read leave them without values instead of failing the
+/// read.
+async fn shown_defaults(state: &AuthoringState, tenant: Uuid) -> Option<TenantDefaults> {
+    Some(state.tenant_settings(tenant).await.ok()?.defaults)
 }
-/// Everything the checks read from storage, with no SKU and no tenant default yet: the checks
-/// door and the `plan_revision` subject build the checks' context through this one function. The
-/// plan's
-/// revisions are read as they read on `today` (D-447), so the published revision whose SKUs a
-/// deprecated SKU may be carried from is the one in effect, before the job persists a due switch
-/// as after it.
+/// Everything the checks read from storage, with no SKU, no declaration and no tenant default yet:
+/// the checks door and the `plan_revision` subject build the checks' context through this one
+/// function. The plan's revisions are read as they read on `today` (D-447), so the published
+/// revision whose SKUs a deprecated SKU may be carried from is the one in effect, before the job
+/// persists a due switch as after it.
 /// # Errors
 /// 404 for a revision the tenant does not hold; storage failures.
 pub async fn stored_context(
@@ -1527,6 +1530,7 @@ fn assemble(
         },
         items: rows.items,
         skus: Vec::new(),
+        declarations: Declarations::new(),
         entries: rows.entries,
         books: rows.books,
         dimension_values: loaded.dimension_values.to_vec(),
@@ -1680,6 +1684,7 @@ fn entry_of(
         period: e.period.clone(),
         model,
         dimension_key: e.dimension_key.clone(),
+        invoice_line_override: e.invoice_line_override.clone(),
         reference_state: e
             .reference_state
             .parse()

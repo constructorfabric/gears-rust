@@ -17,9 +17,11 @@ use super::{
         ChargeKind, Model, ReferenceState as EntryReferenceState, needs_sku_unit,
         validate_entry_kind,
     },
+    resolve::{self, TenantDefaults},
+    usage_policy::{Declarations, unsupported_folds},
 };
 use bss_pricing_sdk::read::TrialOffer;
-use bss_products_sdk::models::{Lifecycle, Sku, SkuType};
+use bss_products_sdk::models::{Lifecycle, Sku, SkuContent, SkuType};
 use std::collections::{BTreeMap, BTreeSet};
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
@@ -125,6 +127,8 @@ pub struct Entry {
     /// The model of every price of the entry (D-427).
     pub model: Model,
     pub dimension_key: Option<String>,
+    /// The entry's own invoice line, before the SKU's and the tenant's (D-421).
+    pub invoice_line_override: Option<String>,
     pub reference_state: EntryReferenceState,
     pub prices: Vec<Price>,
     pub pending: Vec<PendingPrice>,
@@ -136,13 +140,6 @@ pub struct PlanBook {
     pub id: Uuid,
     pub book: Book,
 }
-/// The tenant's descriptor defaults, shown for information only (D-408).
-#[toolkit_macros::domain_model]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Defaults {
-    pub gl: Option<String>,
-    pub tax_category: Option<String>,
-}
 /// Everything the checks read, as plain data.
 #[toolkit_macros::domain_model]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +149,8 @@ pub struct PlanContext {
     pub items: Vec<Item>,
     /// Each item's SKU, read fresh (D-408); a SKU missing here is unavailable.
     pub skus: Vec<Sku>,
+    /// The declarations of the derived usage types the SKUs meter (D-574).
+    pub declarations: Declarations,
     pub entries: Vec<Entry>,
     pub books: Vec<PlanBook>,
     /// Each registered dimension key with its values.
@@ -161,8 +160,9 @@ pub struct PlanContext {
     /// clone, which is a new plan.
     pub published_sku_ids: Vec<Uuid>,
     pub quorum: u32,
-    /// `None` when the tenant settings could not be read: the row that shows them names no value.
-    pub defaults: Option<Defaults>,
+    /// The tenant's descriptor defaults, for the information rows only (D-408). `None` when the
+    /// tenant settings could not be read: the rows then name no value and no missing one.
+    pub defaults: Option<TenantDefaults>,
 }
 /// An item a check row is about (D-466): the item, its SKU and the entry it names. The wire names
 /// (`item_id`, ...) are the DTO's, `PricingPlanCheckSubject`; the domain names the aggregates (the
@@ -521,6 +521,8 @@ struct Tally {
     /// Each metered usage type with the first item that meters it.
     meters: Vec<(String, String, Uuid)>,
     meter_dup: Found,
+    /// Items whose derived usage type has an input that usage rating cannot fold (D-574).
+    unrated: Found,
     deprecated: Found,
     unavailable: Found,
     pending: Found,
@@ -554,7 +556,14 @@ fn tally_sku_and_reference(ctx: &PlanContext, item: &Item, name: &str, t: &mut T
 }
 /// Structure (the prototype's walk up to its entry): charge kind, the SKU's unit and meter. An item without an
 /// entry meters nothing: it is `ITEM_ENTRY_MISSING` (D-467).
-fn tally_structure(sku: &Sku, e: Option<&Entry>, item: &Item, name: &str, t: &mut Tally) {
+fn tally_structure(
+    ctx: &PlanContext,
+    sku: &Sku,
+    e: Option<&Entry>,
+    item: &Item,
+    name: &str,
+    t: &mut Tally,
+) {
     // @cpt-begin:cpt-cf-bss-pricing-algo-plans-revision-checks:p1:inst-plans-revision-checks-1
     if let Some(e) = e
         && validate_entry_kind(e.charge_kind, sku.r#type).is_err()
@@ -586,6 +595,9 @@ fn tally_structure(sku: &Sku, e: Option<&Entry>, item: &Item, name: &str, t: &mu
                 .add(format!("{name} <-> {first}"), &[*first_item, item.id]);
         } else {
             t.meters.push((meter.clone(), name.to_owned(), item.id));
+        }
+        if let Some(why) = unsupported_folds(sku, &ctx.declarations) {
+            t.unrated.add(why, &[item.id]);
         }
     }
     // @cpt-end:cpt-cf-bss-pricing-algo-plans-revision-checks:p1:inst-plans-revision-checks-2
@@ -655,7 +667,7 @@ fn tally(ctx: &PlanContext, today: Date) -> Tally {
                 continue;
             }
             // @cpt-end:cpt-cf-bss-pricing-algo-plans-revision-checks:p1:inst-plans-revision-checks-1
-            tally_structure(sku, e, item, &name, &mut t);
+            tally_structure(ctx, sku, e, item, &name, &mut t);
         }
         match e {
             Some(e) => tally_pricing(ctx, e, item, &name, &mut t, today),
@@ -867,6 +879,13 @@ fn structure_rows(ctx: &PlanContext, t: &Tally) -> Vec<Check> {
             &t.meter_dup,
             "meters unambiguous",
         ),
+        found_row(
+            ctx,
+            "METER_FOLD_UNSUPPORTED",
+            "Usage rating can rate every item's meter",
+            &t.unrated,
+            "ok",
+        ),
     ]
 }
 /// The row of a revision that offers a free trial (D-570), absent without one: a one-time charge
@@ -930,13 +949,57 @@ fn sku_rows(ctx: &PlanContext, t: &Tally) -> Vec<Check> {
         ),
     ]
 }
+/// The row of a revision with an item that cannot be sold yet (D-575), absent without one: a sale
+/// needs an invoice line, a GL code and a tax category, and neither the item's entry, its SKU nor
+/// the tenant's defaults hold one of them (D-421). It is information, because each may be set
+/// after the publication. Settings that were not read say nothing about what they hold.
+fn invoice_inputs_row(ctx: &PlanContext) -> Option<Check> {
+    let defaults = ctx.defaults.as_ref()?;
+    let mut lacking = Found::default();
+    for item in &ctx.items {
+        let (Some(e), Some(sku)) = (
+            entry(ctx, item.price_book_entry_id),
+            sku_of(ctx, item.sku_id),
+        ) else {
+            continue;
+        };
+        let inputs = resolve::inputs_of(
+            e.invoice_line_override.as_deref(),
+            Some(&SkuContent::from(sku)),
+            defaults,
+            Some(e.charge_kind),
+        );
+        let missing: Vec<&str> = [
+            (&inputs.invoice_line_template, "no invoice line"),
+            (&inputs.gl_code, "no GL code"),
+            (&inputs.tax_category, "no tax category"),
+        ]
+        .into_iter()
+        .filter(|(input, _)| input.value.is_none())
+        .map(|(_, said)| said)
+        .collect();
+        if !missing.is_empty() {
+            lacking.add(format!("{} - {}", sku.name, missing.join(", ")), &[item.id]);
+        }
+    }
+    (!lacking.is_empty()).then(|| Check {
+        ok: true,
+        ..found_row(
+            ctx,
+            "ITEM_INVOICE_INPUTS_MISSING",
+            "An item is not sold until these are set on its SKU or in the tenant settings",
+            &lacking,
+            "ok",
+        )
+    })
+}
 fn info_rows(ctx: &PlanContext) -> Vec<Check> {
     // Unread settings are not shown as "none": that would say the tenant set no default.
     let descriptors = match &ctx.defaults {
         Some(d) => format!(
             "invoice line: entry override -> SKU -> tenant default; GL: SKU -> {}; tax {}",
-            d.gl.as_deref().unwrap_or("none"),
-            d.tax_category.as_deref().unwrap_or("none")
+            d.default_gl.as_deref().unwrap_or("none"),
+            d.default_tax_category.as_deref().unwrap_or("none")
         ),
         None => "invoice line: entry override -> SKU -> tenant default; GL: SKU -> tenant \
                  default; tax: SKU -> tenant default"
@@ -951,7 +1014,7 @@ fn info_rows(ctx: &PlanContext) -> Vec<Check> {
         row(
             "DESCRIPTORS",
             true,
-            "Invoice line, GL code, tax resolved",
+            "Where the invoice line, GL code and tax come from",
             descriptors,
         ),
         row(
@@ -962,6 +1025,7 @@ fn info_rows(ctx: &PlanContext) -> Vec<Check> {
         ),
     ]
     .into_iter()
+    .chain(invoice_inputs_row(ctx))
     .map(|c| Check { info: true, ..c })
     .collect()
 }

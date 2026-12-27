@@ -464,7 +464,9 @@ impl Deployment {
     }
 }
 
-/// The cloudlet of decision 1 on the wire: the larger of the RAM and the CPU share, per hour.
+/// The cloudlet of decision 1 on the wire: the larger of the RAM and the CPU share, per hour. Its
+/// inputs are levels, so each folds by its peak, which usage rating does not support yet: pricing
+/// publishes no plan on it (pricing D-574).
 fn cloudlet() -> Value {
     let share = |name: &str, divisor: &str| json!({"op":"ceil","arg":{"op":"div_const","arg":{"op":"input","name":name},"divisor":divisor}});
     json!({
@@ -478,6 +480,15 @@ fn cloudlet() -> Value {
         "output_scale": 0,
         "output_round": "half_even"
     })
+}
+
+/// The same cloudlet over inputs its source already integrated over the hour: each is summed.
+fn summed_cloudlet() -> Value {
+    let mut declaration = cloudlet();
+    for input in declaration["inputs"].as_array_mut().unwrap() {
+        input["granule_fold"] = json!("sum");
+    }
+    declaration
 }
 
 impl Deployment {
@@ -499,9 +510,8 @@ impl Deployment {
         self.approve(&submitted).await;
     }
 
-    /// A plan of `book` whose revision 1 holds the SKU on `entry`, submitted and published by the reviewer's approve:
-    /// the plan's id and the revision's.
-    async fn publish_plan(&self, book: &str, sku: &str, entry: &str) -> (Uuid, Uuid) {
+    /// A plan of `book` whose draft revision 1 holds the SKU on `entry`: the plan's id and the revision's.
+    async fn draft_plan(&self, book: &str, sku: &str, entry: &str) -> (Uuid, Uuid) {
         let (status, plan) = self
             .pricing(
                 Method::POST,
@@ -524,13 +534,22 @@ impl Deployment {
             )
             .await;
         assert_eq!(status, 201, "{item}");
-        let (status, submitted) = self
-            .pricing(
-                Method::POST,
-                &format!("/plan-revisions/{revision}/submit"),
-                json!({}),
-            )
-            .await;
+        (plan_id, revision)
+    }
+
+    async fn submit_revision(&self, revision: Uuid) -> (u16, Value) {
+        self.pricing(
+            Method::POST,
+            &format!("/plan-revisions/{revision}/submit"),
+            json!({}),
+        )
+        .await
+    }
+
+    /// [`Self::draft_plan`], submitted and published by the reviewer's approve.
+    async fn publish_plan(&self, book: &str, sku: &str, entry: &str) -> (Uuid, Uuid) {
+        let (plan_id, revision) = self.draft_plan(book, sku, entry).await;
+        let (status, submitted) = self.submit_revision(revision).await;
         assert_eq!(status, 201, "{submitted}");
         self.approve(&submitted).await;
         (plan_id, revision)
@@ -599,7 +618,9 @@ async fn a_cloudlet_sells_through_pricing_on_products_meter_semantics() {
         .products(
             Method::POST,
             "/derived-usage-types",
-            Some(json!({"code": "cloudlets", "name": "Cloudlets", "declaration": cloudlet()})),
+            Some(
+                json!({"code": "cloudlets", "name": "Cloudlets", "declaration": summed_cloudlet()}),
+            ),
         )
         .await;
     assert_eq!(status, 201, "{version}");
@@ -744,6 +765,80 @@ async fn a_cloudlet_sells_through_pricing_on_products_meter_semantics() {
 
     // Every meter answer above was Products': the hub's one provider is its dispatcher.
     assert!(s.hub.get::<dyn UsageMeterSemanticsV1>().is_ok());
+}
+
+/// Pricing D-574: usage rating cannot take the peak of an hour yet, so usage of this cloudlet would never be billed.
+/// Everything before the publication is as for a summed one; the checks and the submit refuse the plan and say which
+/// SKU, meter and inputs.
+#[tokio::test]
+async fn a_cloudlet_of_hourly_peaks_is_not_published() {
+    let s = Deployment::new().await;
+    let today = time::OffsetDateTime::now_utc().date();
+    let (status, version) = s
+        .products(
+            Method::POST,
+            "/derived-usage-types",
+            Some(json!({"code": "cloudlets", "name": "Cloudlets", "declaration": cloudlet()})),
+        )
+        .await;
+    assert_eq!(status, 201, "{version}");
+    s.products_quorum_zero().await;
+    let (status, sku) = s
+        .products(
+            Method::POST,
+            "/skus",
+            Some(json!({
+                "code": "CLOUDLET", "name": "Cloudlet", "type": "usage",
+                "usage_type_ref": METER, "unit": CLOUDLET_UNIT,
+                "gl_code": "usage", "tax_category": "standard",
+                "invoice_line_template": "{sku}", "billing_timing": "arrears"
+            })),
+        )
+        .await;
+    assert_eq!(status, 201, "{sku}");
+    let sku = sku["id"].as_str().unwrap().to_owned();
+    let (status, published) = s
+        .products(
+            Method::POST,
+            &format!("/skus/{sku}/submit"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, 200, "{published}");
+    let book = s.book("standard").await;
+    let accrual = version["accrual_policy_version"].as_str().unwrap();
+    let (status, entry) = s
+        .entry(&book, &sku, &version["meter_ref"], CLOUDLET_UNIT, accrual)
+        .await;
+    assert_eq!(status, 201, "{entry}");
+    let entry = entry["id"].as_str().unwrap().to_owned();
+    s.price(&entry, today).await;
+
+    let (_, revision) = s.draft_plan(&book, &sku, &entry).await;
+    let said = format!(
+        "Cloudlet - {METER} folds ram_mb by peak, cpu_mhz by peak (usage rating supports sum only)"
+    );
+    let (status, checks) = s
+        .pricing(
+            Method::GET,
+            &format!("/plan-revisions/{revision}/checks"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 200, "{checks}");
+    assert_eq!(checks["ready"], false, "{checks}");
+    let rows = checks["checks"].as_array().unwrap();
+    let red: Vec<_> = rows.iter().filter(|c| c["ok"] == false).collect();
+    assert_eq!(red.len(), 1, "{checks}");
+    assert_eq!(red[0]["code"], "METER_FOLD_UNSUPPORTED");
+    assert_eq!(red[0]["detail"], said);
+    let (status, refused) = s.submit_revision(revision).await;
+    assert_eq!(status, 400, "{refused}");
+    let refused = refused.to_string();
+    assert!(
+        refused.contains("REVISION_CHECKS_RED") && refused.contains(&said),
+        "{refused}"
+    );
 }
 
 /// P-D-286 with pricing D-565: a price per seat, from the SKU to the receipt. Without a unit the author

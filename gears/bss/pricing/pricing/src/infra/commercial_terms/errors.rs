@@ -1,5 +1,6 @@
 //! Canonical failures at the commercial provider boundary.
 use crate::{authz::AuthzError, infra::storage::RepoError};
+use bss_pricing_sdk::acceptance::CommercialReason;
 use toolkit_canonical_errors::CanonicalError;
 
 #[toolkit_canonical_errors::resource_error(gts_id!("cf.bss.pricing.acceptance.v1~"))]
@@ -94,6 +95,18 @@ pub fn commercial_reason(error: &CanonicalError) -> Option<String> {
         },
         _ => None,
     }
+}
+
+/// A usage type that usage rating cannot rate yet (D-574): the refusal of a term outside the
+/// new-sale profile, whose description says which SKU and meter.
+pub(super) fn unsupported_meter(why: String) -> CanonicalError {
+    AcceptanceResource::invalid_argument()
+        .with_field_violation(
+            "commercial_terms",
+            why,
+            CommercialReason::UnsupportedTerms.as_str(),
+        )
+        .create()
 }
 
 /// Keep definite Products refusals; transient contention and outages are unavailable.

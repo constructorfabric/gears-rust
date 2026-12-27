@@ -15,7 +15,10 @@ use bss_pricing::infra::storage::{
     },
 };
 use bss_products_sdk::{
-    ReferenceRegistryV1,
+    DerivedDeclarationVersion, DerivedUsageTypeReadV1, ReferenceRegistryV1,
+    derived::{
+        DerivedInput, DerivedUsageDeclaration, Expr, Granularity, GranuleFold, MeterId, RoundMode,
+    },
     models::{
         Lifecycle, ReferenceKind, ReferenceState, ReservationReceipt, Sku, SkuContent, SkuType,
         SkuVersion,
@@ -876,4 +879,105 @@ pub async fn policy_entry(
         None
     };
     entry_with_policy(f, book, sku, kind, period, "per_unit", policy).await
+}
+
+/// The meter of [`DerivedMeters`]' tests.
+pub const CLOUDLETS: &str = "products.derived/cloudlets@1";
+/// An input of a declared type, by its name, and how the type folds it.
+type Folded = (&'static str, GranuleFold);
+/// The derived usage types Products holds, by how each folds its inputs (D-574): the stored
+/// declaration pricing reads, and the meter evidence of the same types. Any other meter is
+/// answered as `MeterProvider` answers it.
+#[derive(Default)]
+pub struct DerivedMeters {
+    declared: Mutex<BTreeMap<String, Vec<Folded>>>,
+    /// Every declaration read, answered or not.
+    pub reads: AtomicUsize,
+    pub down: AtomicBool,
+    raw: entry_support::policy_support::MeterProvider,
+}
+impl DerivedMeters {
+    /// Both of Products' ports, in the fixture's hub.
+    pub fn install(f: &Fixture) -> Arc<Self> {
+        let meters = Arc::new(Self::default());
+        f.state
+            .hub
+            .register::<dyn DerivedUsageTypeReadV1>(meters.clone());
+        f.state
+            .hub
+            .register::<dyn bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1>(
+                meters.clone(),
+            );
+        meters
+    }
+    /// Declare (or declare otherwise) the type `meter` names: each input and its fold.
+    pub fn declare(&self, meter: &str, inputs: &[Folded]) {
+        self.declared
+            .lock()
+            .unwrap()
+            .insert(meter.to_owned(), inputs.to_vec());
+    }
+}
+#[async_trait::async_trait]
+impl DerivedUsageTypeReadV1 for DerivedMeters {
+    async fn declaration(
+        &self,
+        _: &SecurityContext,
+        _: Uuid,
+        meter: &MeterId,
+    ) -> Result<Option<DerivedDeclarationVersion>, CanonicalError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CanonicalError::service_unavailable().create());
+        }
+        let declared = self.declared.lock().unwrap();
+        Ok(declared
+            .get(&meter.format())
+            .map(|inputs| DerivedDeclarationVersion {
+                meter: meter.clone(),
+                declaration: DerivedUsageDeclaration {
+                    output_unit: "VM\u{b7}hour".into(),
+                    granularity: Granularity::Hour,
+                    inputs: inputs
+                        .iter()
+                        .map(|(name, fold)| DerivedInput {
+                            name: (*name).to_owned(),
+                            usage_type_ref: format!("raw.{name}"),
+                            granule_fold: *fold,
+                            max_hold_seconds: (*fold == GranuleFold::TimeWeighted).then_some(3600),
+                            unit: "unit".into(),
+                        })
+                        .collect(),
+                    formula: Expr::Input(inputs[0].0.to_owned()),
+                    output_scale: 0,
+                    output_round: RoundMode::HalfEven,
+                },
+                digest: [7; 32],
+            }))
+    }
+}
+#[async_trait::async_trait]
+impl bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1 for DerivedMeters {
+    async fn resolve(
+        &self,
+        ctx: &SecurityContext,
+        meter: bss_pricing_sdk::terms::MeterRef,
+    ) -> Result<bss_pricing_sdk::meter_semantics::MeterSemantics, CanonicalError> {
+        if !self
+            .declared
+            .lock()
+            .unwrap()
+            .contains_key(&meter.usage_type_id)
+        {
+            return self.raw.resolve(ctx, meter).await;
+        }
+        Ok(bss_pricing_sdk::meter_semantics::MeterSemantics {
+            meter,
+            canonical_unit: "VM\u{b7}hour".into(),
+            fold: bss_pricing_sdk::terms::Fold::Sum,
+            accrual_policy_version: "derived-v1:07".into(),
+            source_integrated: true,
+            digest: [7; 32],
+        })
+    }
 }

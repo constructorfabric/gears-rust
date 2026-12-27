@@ -3,11 +3,13 @@
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
 mod plan_support;
 use bss_products_sdk::ReferenceRegistryV1;
+use bss_products_sdk::derived::GranuleFold;
 use bss_products_sdk::models::{
-    ReferenceKind, ReferenceState, ReservationReceipt, Sku, SkuType, SkuVersion,
+    Lifecycle, ReferenceKind, ReferenceState, ReservationReceipt, Sku, SkuType, SkuVersion,
 };
 use plan_support::{
-    Catalog, Fixture, book, entry, entry_support, holding, item, plan, request, setup,
+    CLOUDLETS, Catalog, DerivedMeters, Fixture, book, entry, entry_support, holding, item, plan,
+    request, setup,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -228,6 +230,60 @@ async fn the_batch_matches_the_single_read_and_names_what_is_missing() {
     assert_eq!(status, 200, "{one}");
     assert_eq!(one["id"], a.to_string());
     assert!(one.get("missing").is_none(), "{one}");
+}
+
+const DISKS: &str = "products.derived/disks@2";
+/// D-574: the checks read each distinct derived usage type once, however many revisions sell it,
+/// and read none for a raw one. A read that Products does not answer is the registry's 503.
+#[tokio::test]
+async fn the_checks_read_each_derived_usage_type_once() {
+    let (f, catalog) = setup().await;
+    let meters = DerivedMeters::install(&f);
+    let raw = draft_with_meter(&f, &catalog, "raw", "vm-hours").await;
+    let (status, body) = get(&f, &format!("/plan-revisions/{raw}/checks")).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(meters.reads.load(Ordering::SeqCst), 0);
+
+    meters.declare(CLOUDLETS, &[("ram_mb", GranuleFold::Sum)]);
+    meters.declare(DISKS, &[("disk_gb", GranuleFold::Peak)]);
+    let mut revisions = Vec::new();
+    for (code, meter) in [("a", CLOUDLETS), ("b", CLOUDLETS), ("c", DISKS)] {
+        revisions.push(draft_with_meter(&f, &catalog, code, meter).await);
+    }
+    let (status, batch) = get(&f, &batch_path(&revisions)).await;
+    assert_eq!(status, 200, "{batch}");
+    assert_eq!(meters.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(batch["missing"], json!([]));
+    let items = batch["items"].as_array().unwrap();
+    let answered: Vec<_> = items
+        .iter()
+        .map(|item| item["revision_id"].clone())
+        .collect();
+    assert_eq!(json!(answered), json!(revisions));
+    for (item, supported) in items.iter().zip([true, true, false]) {
+        let rows = item["checks"]["checks"].as_array().unwrap();
+        let row = rows.iter().find(|c| c["code"] == "METER_FOLD_UNSUPPORTED");
+        assert_eq!(row.unwrap()["ok"], supported, "{item}");
+    }
+
+    meters.down.store(true, Ordering::SeqCst);
+    for path in [
+        batch_path(&revisions),
+        format!("/plan-revisions/{}/checks", revisions[0]),
+    ] {
+        let (status, body) = get(&f, &path).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.to_string().contains("REGISTRY_UNAVAILABLE"), "{body}");
+    }
+}
+async fn draft_with_meter(f: &Fixture, catalog: &Catalog, code: &str, meter: &str) -> Uuid {
+    let book_id = book(f, code).await;
+    let (_, rev) = plan(f, code, book_id).await;
+    let sku = Uuid::new_v4();
+    catalog.put(sku, SkuType::Usage, Lifecycle::Published, Some(meter));
+    let priced = entry(f, book_id, sku, "usage", None).await;
+    item(f, rev, sku, Some(priced), "paid").await;
+    rev
 }
 
 struct Narrowed {

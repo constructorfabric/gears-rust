@@ -658,8 +658,9 @@ pub(super) fn item_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Rout
         .description(
             "Returns the checks of 1 to 50 revisions, each byte-identical to GET \
              /plan-revisions/{id}/checks, and missing: the ids the tenant does not hold or the \
-             caller's plan-read scope does not admit (that door's 404). One stored read and one \
-             Products call over the union of SKUs. An answer that is all missing makes no \
+             caller's plan-read scope does not admit (that door's 404). One stored read, one \
+             Products call over the union of SKUs and one for each distinct derived usage type \
+             they meter (D-574). An answer that is all missing makes no \
              Products call. The information row DESCRIPTORS names the tenant's GL code and tax \
              category from the Settings Service, read once for the whole set, and names neither \
              while they cannot be read (D-557). The plans list gains no ready flag (D-460). \
@@ -701,9 +702,15 @@ pub(super) fn item_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Rout
              red (D-565). A unit that a SKU change gives from a later date turns that row green at \
              once, while a sale dated before it is still refused. While the revision offers a free \
              trial the list also has TRIAL_ONE_TIME_ITEM, red for each item charged once (D-570). \
-             Submit, the \
-             scheduled apply and publish refuse the revision while any row is red. Refusals: 404 \
-             for a revision the tenant does not hold; Products' own refusal; 503 \
+             METER_FOLD_UNSUPPORTED is red for each item with an entry whose derived usage type \
+             folds an input by peak or time_weighted, which usage rating cannot rate yet (D-574). \
+             While an item with an entry and a SKU has no invoice line, GL code or tax category, \
+             neither of its own nor by the tenant's default, the list also has the information row \
+             ITEM_INVOICE_INPUTS_MISSING, which names the item and the field: it blocks nothing, \
+             but the item is not sold until it is set. The row is left out while the tenant's \
+             settings cannot be read (D-575). Submit, the scheduled apply and publish refuse the \
+             revision while any row is red. Refusals: 404 for a revision the tenant does not \
+             hold; Products' own refusal; 503 \
              REGISTRY_UNAVAILABLE.",
         )
         .tag("Pricing")

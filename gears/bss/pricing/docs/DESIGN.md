@@ -384,6 +384,8 @@ absent provider does (`UNCONFIGURED_DEPENDENCY`): the raw-meter provider (E1a) i
 stays blocked at its semantic gates. A derived meter is sellable: products' `tests/derived_meter_e2e.rs`
 sells a cloudlet through Pricing's entry, price, plan and sellability gates with no test provider.
 Pricing's checks do not change.
+That cloudlet sums its inputs: a meter with an input that usage rating cannot fold is neither
+published nor sold (D-574).
 E1 = E1a (raw meters, the usage collector / types registry; external) + E1b (derived meters, provided by Products since P-D-233).
 
 D-502 binds an immutable UsageRatingPolicy to each new usage entry. The create requires
@@ -518,7 +520,7 @@ a check's code and a proposal's chain stay string on the responses.
 | Duplicate vote / terminal unit / wrong withdrawer | 409 DUPLICATE_VOTE / UNIT_ALREADY_DECIDED; 403 NOT_SUBMITTER |
 | Apply environment changed | APPLY_REFUSED, transaction rolls back |
 | Released receipt on confirm | 409 REFERENCE_RELEASED from Products, or 404 for a reservation Products does not know; the entry stays confirmation_pending and a rereserve op re-reserves it; lost only when the SKU is fenced, retiring or retired (D-401) |
-| Phase 3: a red plan check at submit; an item refused at its door; an entry a plan item names, deleted | 400 REVISION_CHECKS_RED with the red checks, no unit, ITEM_ENTRY_MISSING among them while an item has no entry (D-512), ITEM_SKU_UNIT_MISSING while an item is priced per_unit on a recurring or one-time SKU without a unit (D-565) and TRIAL_ONE_TIME_ITEM while a revision that offers a free trial has an item charged once (D-570); 400 ITEM_BOOK_FOREIGN, ITEM_ENTRY_SKU_MISMATCH, ITEM_SKU_DEPRECATED, ITEM_BUNDLE_SKU, REVISION_ITEMS_TOO_MANY, or BODY_UNEXPECTED for treatment, included_qty or qty_min (D-467), 409 ITEM_SKU_TAKEN; 409 SKU_FENCED, SKU_RETIRING or SKU_DRAFT from the item's create op (Products' reserve refusal or the re-read); 409 ENTRY_IN_USE (D-408) |
+| Phase 3: a red plan check at submit; an item refused at its door; an entry a plan item names, deleted | 400 REVISION_CHECKS_RED with the red checks, no unit, ITEM_ENTRY_MISSING among them while an item has no entry (D-512), ITEM_SKU_UNIT_MISSING while an item is priced per_unit on a recurring or one-time SKU without a unit (D-565), METER_FOLD_UNSUPPORTED while an item's meter has an input that is not summed (D-574) and TRIAL_ONE_TIME_ITEM while a revision that offers a free trial has an item charged once (D-570); 400 ITEM_BOOK_FOREIGN, ITEM_ENTRY_SKU_MISMATCH, ITEM_SKU_DEPRECATED, ITEM_BUNDLE_SKU, REVISION_ITEMS_TOO_MANY, or BODY_UNEXPECTED for treatment, included_qty or qty_min (D-467), 409 ITEM_SKU_TAKEN; 409 SKU_FENCED, SKU_RETIRING or SKU_DRAFT from the item's create op (Products' reserve refusal or the re-read); 409 ENTRY_IN_USE (D-408) |
 | Phase 3: an item delete, or a draft revision delete, while an item's confirm is outstanding | 409 ITEM_CONFIRMATION_PENDING; retry once the confirm completes |
 | Phase 3: a blank plan code; a new plan's code off the rule (D-468); a plan code taken; a copy of a plan with no published revision; a clone of one | 400 PLAN_CODE_REQUIRED; 400 PLAN_CODE_INVALID; 409 PLAN_CODE_TAKEN; 409 PLAN_UNPUBLISHED; 409 CLONE_SOURCE_UNPUBLISHED |
 | Phase 4: a resolve of a draft or pending revision; a date that is not YYYY-MM-DD; a pin that names no approved default or own-chain price of an entry this revision's items name (a :dim_value pin on a value-chain price included); two pins for one (item, value); more than 1 000 pins | 409 REVISION_NOT_PUBLISHED; 400 DATE_INVALID; 400 PIN_FOREIGN for the whole request (a :dim_value is not checked against today's registry); 400 PIN_DUPLICATE; 400 PINS_TOO_MANY (D-419) |
@@ -618,7 +620,8 @@ Every read is made outside pricing's transactions and the values are passed in. 
 capture and freezes the resolved invoice inputs in the receipt; the commit does not compare them, and a mismatch
 with the offer is `ResolutionChanged` through the bindings digest. Book creation reads the offered currencies
 before its transaction. Settings that cannot be read are 503 `SETTINGS_UNAVAILABLE` for these three, and nothing
-of the request is recorded (D-557). The plan checks stay readable: their `DESCRIPTORS` row then names no GL code and no tax category.
+of the request is recorded (D-557). The plan checks stay readable: their `DESCRIPTORS` row then names no GL code and no tax category,
+and the row that warns about an item without an invoice input (`ITEM_INVOICE_INPUTS_MISSING`, D-575) is absent.
 How soon a written value is answered is the Settings Service's.
 Pricing mounts no door that writes the settings (D-558): a tenant's settings are read and written on the Settings
 Service's own REST surface, under its permissions, a step-up and its per-setting `If-Match`, and a change is recorded in its
@@ -1143,7 +1146,9 @@ act before and after the producer is bound: the SDK keeps the database error in 
 `domain/commercial_terms.rs` exposes pure `validate_commercial_terms(&NewSaleQuery,
 &[AcceptedBinding])` and `validate_new_sale_observation(&SaleObservation)`. The exact matrix,
 anchor rules, reason mapping and integration boundary are recorded in PRD §7.1 and D-504. The unit
-of a per-unit line is asked earlier too, at the entry and in the plan checks (D-565).
+of a per-unit line is asked earlier too, at the entry and in the plan checks (D-565). How a derived
+usage type folds its inputs is judged from its Products declaration, in the plan checks and in
+`SellabilityV1::check`, not in these pure functions (D-574).
 SDK `acceptance.rs` contains query/market/tenant/term/error values and the commercial capabilities;
 `terms.rs` adds the Subscriptions-owned BillingTerms snapshot projection. D-505–D-508 add
 versioned receipt persistence and authorized acceptance orchestration. `infra/commercial_terms_wire.rs` strictly decodes that snapshot without defaults.

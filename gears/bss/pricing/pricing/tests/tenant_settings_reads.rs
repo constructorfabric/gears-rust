@@ -682,6 +682,74 @@ async fn the_checks_show_the_tenant_gl_and_tax_and_stay_readable_without_them() 
     assert_eq!(status, 201, "{body}");
 }
 
+/// D-575: a sale needs an invoice line, a GL code and a tax category, each from the SKU or from
+/// the tenant's default (D-421). A revision whose item has none of either is told so, by item and
+/// by field, and is still published: the default may be set later.
+#[tokio::test]
+async fn the_checks_name_the_item_and_the_invoice_inputs_it_lacks_and_still_publish() {
+    let (f, catalog) = setup().await;
+    let revision = green_draft(&f, &catalog, "pro").await;
+    let sku = *catalog.skus.lock().unwrap().keys().next().unwrap();
+    let missing = |checks: &Value| -> Option<Value> {
+        checks["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["code"] == "ITEM_INVOICE_INPUTS_MISSING")
+            .cloned()
+    };
+
+    let name = catalog.name(sku);
+    for (setting, value, lacks) in [
+        (
+            "default_gl",
+            json!({}),
+            Some("no invoice line, no GL code, no tax category"),
+        ),
+        (
+            "invoice_line_templates",
+            json!({ "usage": "{sku}" }),
+            Some("no GL code, no tax category"),
+        ),
+        (
+            "default_tax_category",
+            json!({ "category": "std" }),
+            Some("no GL code"),
+        ),
+        ("default_gl", json!({ "code": "9000" }), None),
+    ] {
+        f.set_setting(setting, value);
+        let told = checks(&f, revision).await;
+        assert_eq!(told["ready"], true, "{told}");
+        let Some(lacks) = lacks else {
+            assert_eq!(missing(&told), None, "{told}");
+            continue;
+        };
+        let row = missing(&told).unwrap_or_else(|| panic!("no row in {told}"));
+        assert_eq!((&row["info"], &row["ok"]), (&json!(true), &json!(true)));
+        assert_eq!(row["detail"], format!("{name} - {lacks}"));
+        assert_eq!(row["subjects"][0]["sku_id"], sku.to_string());
+        assert_eq!(row["subjects"].as_array().unwrap().len(), 1);
+    }
+
+    // The SKU's own GL code fills the gap as the tenant's does.
+    f.set_setting("default_gl", json!({}));
+    assert!(missing(&checks(&f, revision).await).is_some());
+    catalog.describe(sku, "4000");
+    assert_eq!(missing(&checks(&f, revision).await), None);
+
+    // Settings that cannot be read are not taken for settings that hold nothing.
+    f.set_setting("default_tax_category", json!({}));
+    assert!(missing(&checks(&f, revision).await).is_some());
+    let settings = f.settings();
+    settings.fail_reads(Some(Failure::Unavailable));
+    assert_eq!(missing(&checks(&f, revision).await), None);
+    settings.fail_reads(None);
+
+    let (status, body) = submit(&f, revision).await;
+    assert_eq!(status, 201, "a warning, not a refusal: {body}");
+}
+
 #[tokio::test]
 async fn the_batch_of_checks_reads_the_settings_once_for_the_whole_set() {
     let (f, catalog) = setup().await;

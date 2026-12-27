@@ -1,6 +1,11 @@
 //! Shape and semantic identity of immutable entry policies.
 use super::RuleError;
 use bss_pricing_sdk::{Digest, terms::UsageRatingPolicyInput};
+use bss_products_sdk::{
+    derived::{DerivedUsageDeclaration, GranuleFold},
+    models::Sku,
+};
+use std::collections::BTreeMap;
 
 /// Validate shape only. The five rating rules have no free text; the meter is the SKU's.
 /// # Errors
@@ -53,6 +58,41 @@ pub fn validate_meter_policy(
         return Err(RuleError::new("METER_POLICY_MISMATCH"));
     }
     Ok(())
+}
+
+/// The fold of an input that usage rating cannot apply yet, by its name, or `None` for a fold it
+/// applies (D-574). Written out, so a fold added to Products is a compile error here. When usage
+/// rating learns a fold, its arm becomes `None`, and nothing else changes.
+const fn unsupported_fold(fold: GranuleFold) -> Option<&'static str> {
+    match fold {
+        GranuleFold::Sum => None,
+        GranuleFold::Peak => Some("peak"),
+        GranuleFold::TimeWeighted => Some("time_weighted"),
+    }
+}
+
+/// The declaration of each derived usage type in question, by the `usage_type_ref` that names it. A
+/// raw usage type has none.
+pub type Declarations = BTreeMap<String, DerivedUsageDeclaration>;
+
+/// Why usage of `sku` would never be rated: the SKU, its meter and each input that usage rating
+/// cannot fold, or `None` when it rates the meter (D-574). One such input is enough.
+#[must_use]
+pub fn unsupported_folds(sku: &Sku, declarations: &Declarations) -> Option<String> {
+    let meter = sku.usage_type_ref.as_deref()?;
+    let folds: Vec<String> = declarations
+        .get(meter)?
+        .inputs
+        .iter()
+        .filter_map(|i| unsupported_fold(i.granule_fold).map(|f| format!("{} by {f}", i.name)))
+        .collect();
+    (!folds.is_empty()).then(|| {
+        format!(
+            "{} - {meter} folds {} (usage rating supports sum only)",
+            sku.name,
+            folds.join(", ")
+        )
+    })
 }
 
 /// A deploy-3 `quantity_semantics` copy, checked against the SKU and the provider, then dropped.
