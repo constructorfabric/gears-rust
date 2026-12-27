@@ -32,7 +32,7 @@ use crate::domain::secret::model::SecretRow;
 use crate::domain::secret::reduce::{self, Reduced};
 use crate::domain::secret::type_resolver::ResolvedSecretType;
 
-use super::Service;
+use super::{Service, ValueRead};
 
 /// Default page size when the caller sends no `limit`/`$top` (ADR-0005
 /// follows the platform's generic pagination default; credstore names no
@@ -115,27 +115,37 @@ enum ListedItems {
 }
 
 /// One winner whose backend value phase 2 of a secret read still has to read
-/// (`Service::reduce_and_authorize`): the reference key, the winner's
-/// expiry, a clone of the winning row, and its resolved GTS id, every
-/// argument [`Service::read_value_for_row`] needs plus what the item carries,
+/// (`Service::reduce_and_authorize`): the reference key, the id and expiry of
+/// the effective record, a clone of the winning row, and its resolved GTS id,
+/// every argument [`Service::read_value_for_row`] needs plus what the item carries,
 /// captured up front (owned, not borrowed, so the phase-2 fan-out closure
 /// needs no lifetime the compiler must check against every call site) so the
 /// fan-out shares nothing mutable beyond `&self`.
 struct SecretReadJob {
     key: SecretRef,
+    effective_id: Uuid,
     expires_at: Option<time::OffsetDateTime>,
     winner: SecretRow,
     gts_id: String,
 }
 
-/// One finished secret read: the reference, its GTS type (also for the audit
-/// record), the expiry and the secret if the read found one.
-type ReadResult = (
-    SecretRef,
-    String,
-    Option<time::OffsetDateTime>,
-    Option<SecretValue>,
-);
+impl SecretReadJob {
+    /// The finished item. `read_row` is the row the value read ended on, newer
+    /// than `winner` after a re-read; when it is the effective record, the
+    /// item takes its expiry from it.
+    fn into_item(self, read_row: &SecretRow, secret: Option<SecretValue>) -> SecretListItem {
+        SecretListItem {
+            reference: self.key,
+            secret_type: self.gts_id,
+            expires_at: if read_row.id == self.effective_id {
+                read_row.expires_at
+            } else {
+                self.expires_at
+            },
+            secret,
+        }
+    }
+}
 
 /// One result slot of a secret read, in reference order: an item already
 /// complete (an expired record: no secret) or the index of a value read still
@@ -420,6 +430,40 @@ impl Service {
         Ok(authz::row_clamp(&scope, req.0).restrict_to(caller_type_in))
     }
 
+    /// Read the value of one [`SecretReadJob`]: `Ok(None)` when the item has no
+    /// value and is omitted; an error carries the reference and the GTS type
+    /// for the audit record.
+    async fn read_job(
+        &self,
+        plugin: &Arc<dyn CredStorePluginClientV2>,
+        ctx: &SecurityContext,
+        req: TenantId,
+        subject: OwnerId,
+        chain: &[Uuid],
+        job: SecretReadJob,
+    ) -> Result<Option<SecretListItem>, (SecretRef, String, DomainError)> {
+        let read = self
+            .read_value_for_row(plugin, ctx, req, subject, &job.key, chain, &job.winner)
+            .await;
+        match read {
+            Ok(ValueRead::Served(value, row)) => Ok(Some(job.into_item(&row, Some(value)))),
+            // Expired by a concurrent write: the same item as for a row
+            // found expired up front, not audited either.
+            Ok(ValueRead::Expired(row)) => Ok(Some(job.into_item(&row, None))),
+            // The relevant metric is already recorded.
+            Ok(ValueRead::Missing) => Ok(None),
+            // The record was deleted or replaced by another one between
+            // the row query and the value read. Like every other missing
+            // value, the item is skipped rather than failing the page;
+            // nothing was resolved, so nothing is audited.
+            Err(DomainError::NotFound) => {
+                self.metrics.read_outcome(ReadOutcome::Miss);
+                Ok(None)
+            }
+            Err(err) => Err((job.key, job.gts_id, err)),
+        }
+    }
+
     /// Shared tail (ADR-0005 steps 6-9): fetch `references`'
     /// rows whole (unclamped by type — see the comment at the call site
     /// below), reduce each to one item, drop what `allowed` (computed
@@ -550,6 +594,7 @@ impl Service {
             slots.push(Slot::Read(jobs.len()));
             jobs.push(SecretReadJob {
                 key,
+                effective_id: reduced.effective.id,
                 expires_at: reduced.effective.expires_at,
                 winner: winner.clone(),
                 gts_id: resolved.gts_id.clone(),
@@ -590,35 +635,20 @@ impl Service {
         // `Service::list_secrets` is driven through a generic handler.
         let job_count = jobs.len();
         let mut reads = stream::iter(jobs.into_iter().enumerate().map(|(index, job)| async move {
-            let outcome = match self
-                .read_value_for_row(plugin, ctx, req, subject, &job.key, chain, &job.winner)
-                .await
-            {
-                // The record was deleted or replaced by another one between
-                // the row query and the value read. Like every other missing
-                // value, the item is skipped rather than failing the page;
-                // nothing was resolved, so nothing is audited.
-                Err(DomainError::NotFound) => {
-                    self.metrics.read_outcome(ReadOutcome::Miss);
-                    Ok(None)
-                }
-                other => other,
-            };
-            (index, job.key, job.gts_id, job.expires_at, outcome)
+            let outcome = self.read_job(plugin, ctx, req, subject, chain, job).await;
+            (index, outcome)
         }))
         .buffer_unordered(SECRET_READ_CONCURRENCY);
 
         // Item order in the response must match reference order regardless
         // of completion order, so results land by index rather than being
         // pushed as they arrive.
-        let mut read_results: Vec<Option<ReadResult>> = (0..job_count).map(|_| None).collect();
+        let mut read_results: Vec<Option<SecretListItem>> = (0..job_count).map(|_| None).collect();
         let mut first_err: Option<DomainError> = None;
-        while let Some((index, key, gts_id, expires_at, outcome)) = reads.next().await {
+        while let Some((index, outcome)) = reads.next().await {
             match outcome {
-                Ok(secret) => {
-                    read_results[index] = Some((key, gts_id, expires_at, secret));
-                }
-                Err(err) => {
+                Ok(item) => read_results[index] = item,
+                Err((key, gts_id, err)) => {
                     // The failed read was authorized and attempted; no
                     // secret is returned for it or for anything else.
                     self.audit_event(
@@ -643,7 +673,6 @@ impl Service {
             return Err(err);
         }
 
-        let mut returned: Vec<(SecretRef, String)> = Vec::new();
         let mut items = Vec::with_capacity(slots.len());
         for slot in slots {
             let index = match slot {
@@ -653,34 +682,21 @@ impl Service {
                 }
                 Slot::Read(index) => index,
             };
-            // `None` only if the loop above exited without an error before
-            // visiting every index, which cannot happen: the only early
-            // exit is the `Err` branch, which returns above.
-            let Some((key, gts_id, expires_at, secret)) = read_results[index].take() else {
+            // A missing value is omitted, not reported (ADR-0004).
+            let Some(item) = read_results[index].take() else {
                 continue;
             };
-            let Some(secret) = secret else {
-                // A refused or missing value is omitted,
-                // not reported (ADR-0004) — `read_value_for_row` already recorded the
-                // relevant metric.
-                continue;
-            };
-            returned.push((key.clone(), gts_id.clone()));
-            items.push(SecretListItem {
-                reference: key,
-                secret_type: gts_id,
-                expires_at,
-                secret: Some(secret),
-            });
+            items.push(item);
         }
 
         // One audit record per secret returned, published together so the
         // bounded wait is paid once, not once per item.
-        futures::future::join_all(returned.iter().map(|(key, gts_id)| {
+        let returned = items.iter().filter(|item| item.secret.is_some());
+        futures::future::join_all(returned.map(|item| {
             self.audit_event(
                 ctx,
-                key,
-                gts_id,
+                &item.reference,
+                &item.secret_type,
                 AuditOperation::Read,
                 AuditOutcome::Success,
             )

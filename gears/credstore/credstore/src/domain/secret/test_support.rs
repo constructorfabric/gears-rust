@@ -1303,8 +1303,9 @@ impl PluginSelector for NoPluginSelector {
 
 // ── FakeSecretRepo ────────────────────────────────────────────────────────────
 
-/// `(row_id, new_value_version)` - see `pending_switch`'s field docs.
-type PendingSwitch = (Uuid, ValueVersion);
+/// `(row_id, new_value_version, new_expires_at)` - see `pending_switch`'s
+/// field docs.
+type PendingSwitch = (Uuid, ValueVersion, Option<OffsetDateTime>);
 
 /// One held write intent. `expired` stands for `lease_until < now()`.
 #[derive(Debug, Clone)]
@@ -1476,12 +1477,13 @@ impl FakeSecretRepo {
     fn apply_after_resolve_hooks(&self, row_id: Uuid) {
         let mut pending = self.pending_switch.lock().expect("lock");
         if pending.as_ref().is_some_and(|(id, ..)| *id == row_id) {
-            let (_, new_value_version) = pending.take().expect("checked Some above");
+            let (_, new_value_version, expires_at) = pending.take().expect("checked Some above");
             drop(pending);
             let mut rows = self.rows.lock().expect("lock");
             if let Some(stored) = rows.iter_mut().find(|x| x.id == row_id) {
                 stored.value_version = Some(new_value_version);
                 stored.version += 1;
+                stored.expires_at = expires_at;
             }
         } else {
             drop(pending);
@@ -1703,8 +1705,8 @@ impl FakeSecretRepo {
         *self.force_switch_value_none.lock().expect("lock") += n;
     }
 
-    /// One-shot: once a `resolve_candidates` or `resolve_for_get` call
-    /// returns `row_id`, flip that stored row to `new_value_version` (row
+    /// One-shot: once a `resolve_candidates`, `resolve_for_get` or
+    /// `list_candidates_for_references` call returns `row_id`, flip that stored row to `new_value_version` (row
     /// version bumped) right after computing *that* call's (pre-switch)
     /// result — so the re-read sees the post-switch row. See the field docs
     /// on `pending_switch`.
@@ -1713,7 +1715,22 @@ impl FakeSecretRepo {
     ///
     /// Panics if the internal mutex is poisoned.
     pub fn switch_after_next_resolve(&self, row_id: Uuid, new_value_version: ValueVersion) {
-        *self.pending_switch.lock().expect("lock") = Some((row_id, new_value_version));
+        self.switch_after_next_resolve_with_expiry(row_id, new_value_version, None);
+    }
+
+    /// [`Self::switch_after_next_resolve`], with the expiry the concurrent
+    /// write stored.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the internal mutex is poisoned.
+    pub fn switch_after_next_resolve_with_expiry(
+        &self,
+        row_id: Uuid,
+        new_value_version: ValueVersion,
+        expires_at: Option<OffsetDateTime>,
+    ) {
+        *self.pending_switch.lock().expect("lock") = Some((row_id, new_value_version, expires_at));
     }
 
     /// One-shot: once a `resolve_candidates` or `resolve_for_get` call
@@ -2576,12 +2593,17 @@ impl SecretRepo for FakeSecretRepo {
         references: &[String],
     ) -> Result<Vec<SecretRow>, DomainError> {
         let rows = self.rows.lock().expect("lock");
-        Ok(rows
+        let candidates: Vec<SecretRow> = rows
             .iter()
             .filter(|r| references.contains(&r.reference))
             .filter(|r| Self::is_candidate_visible(r, req_tenant, subject, chain))
             .cloned()
-            .collect())
+            .collect();
+        drop(rows);
+        for row in &candidates {
+            self.apply_after_resolve_hooks(row.id);
+        }
+        Ok(candidates)
     }
 
     async fn begin_write_intent(

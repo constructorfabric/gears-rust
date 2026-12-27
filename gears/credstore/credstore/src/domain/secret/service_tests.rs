@@ -1214,6 +1214,162 @@ async fn read_re_reads_once_and_serves_the_current_version_when_the_pointer_move
     assert_eq!(metrics.read_retries(), vec![ReadRetryOutcome::Recovered]);
 }
 
+/// An own `personal-token` record `k` whose value is rotated to `new`, with
+/// `new_expiry`, right after the next read resolved the old row.
+async fn rotated_during_the_next_read(
+    new_expiry: OffsetDateTime,
+) -> (
+    Service,
+    Arc<FakePlugin>,
+    Arc<FakeMetrics>,
+    toolkit_security::SecurityContext,
+) {
+    let tenant = Uuid::new_v4();
+    let repo = Arc::new(FakeSecretRepo::new());
+    let plugin = FakePlugin::new();
+    let metrics = FakeMetrics::new();
+    let svc = make_service(
+        repo.clone(),
+        plugin.clone(),
+        Arc::new(FakeDir::single(tenant)),
+        mock_enforcer(),
+        metrics.clone(),
+    );
+    let ctx = make_ctx(Uuid::new_v4(), tenant);
+    let write = CredentialWrite {
+        expires_at: Some(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+        ..write_create_typed(SharingMode::Private, "old", "personal-token")
+    };
+    svc.put(&ctx, &key("k"), write, create_only())
+        .await
+        .expect("create");
+    let row = repo.rows()[0].clone();
+    let new_version = plugin.seed(&row.store_key(), b"new");
+    repo.switch_after_next_resolve_with_expiry(row.id, new_version, Some(new_expiry));
+    plugin.drop_version(&row.store_key(), &ValueVersion::new("1"));
+    (svc, plugin, metrics, ctx)
+}
+
+#[tokio::test]
+async fn a_recovered_read_describes_the_version_it_served() {
+    let new_expiry = OffsetDateTime::now_utc() + time::Duration::hours(2);
+    let (svc, _plugin, _metrics, ctx) = rotated_during_the_next_read(new_expiry).await;
+
+    let raced = svc
+        .get_secret(&ctx, &key("k"))
+        .await
+        .expect("get_secret")
+        .expect("some");
+    assert_eq!(raced.secret.as_bytes(), b"new");
+    assert_eq!(raced.expires_at, Some(new_expiry));
+    let credstore_sdk::SecretValidator::Strong(validator) = raced.validator else {
+        panic!("an own row has a strong validator");
+    };
+    assert_eq!(validator.version, 2);
+
+    // The validator is usable for the next write.
+    svc.put(
+        &ctx,
+        &key("k"),
+        write_replace(SharingMode::Private, "newer"),
+        put_matches(validator.id, validator.version),
+    )
+    .await
+    .expect("the validator of the served version matches");
+}
+
+#[tokio::test]
+async fn a_recovered_read_of_record_and_secret_describes_the_version_it_served() {
+    let new_expiry = OffsetDateTime::now_utc() + time::Duration::hours(2);
+    let (svc, _plugin, _metrics, ctx) = rotated_during_the_next_read(new_expiry).await;
+
+    let fields = ["version".to_owned(), "secret".to_owned()];
+    let item = svc
+        .get_item(&ctx, &key("k"), Some(&fields))
+        .await
+        .expect("get_item")
+        .expect("some");
+    assert_eq!(item.value.expect("secret").as_bytes(), b"new");
+    assert_eq!(item.credential.expires_at, Some(new_expiry));
+    assert_eq!(item.credential.own.expect("own").validator.version, 2);
+}
+
+#[tokio::test]
+async fn a_recovered_inherited_read_carries_the_validator_of_the_version_it_served() {
+    let (child, parent) = (Uuid::new_v4(), Uuid::new_v4());
+    let owner = Uuid::new_v4();
+    let repo = Arc::new(FakeSecretRepo::new());
+    let row = seeded_row(parent, owner, "k", SharingMode::Shared);
+    repo.seed(row.clone());
+    let plugin = FakePlugin::new();
+    let old = plugin.seed(&row.store_key(), b"old");
+    let new_version = plugin.seed(&row.store_key(), b"new");
+    plugin.drop_version(&row.store_key(), &old);
+    repo.switch_after_next_resolve(row.id, new_version);
+    let svc = make_service_noop(repo, plugin, Arc::new(FakeDir::new(vec![child, parent])));
+    let ctx = make_ctx(owner, child);
+
+    let raced = svc
+        .get_secret(&ctx, &key("k"))
+        .await
+        .expect("get_secret")
+        .expect("some");
+    assert_eq!(raced.secret.as_bytes(), b"new");
+    let settled = svc
+        .get_secret(&ctx, &key("k"))
+        .await
+        .expect("get_secret")
+        .expect("some");
+    assert_eq!(raced.validator, settled.validator);
+}
+
+#[tokio::test]
+async fn a_replacement_that_expired_before_the_retry_is_not_served() {
+    let past = OffsetDateTime::now_utc() - time::Duration::seconds(5);
+    let (svc, plugin, metrics, ctx) = rotated_during_the_next_read(past).await;
+    let audit = RecordingAudit::new();
+    let svc = svc.with_audit(audit.clone());
+
+    let got = svc.get_secret(&ctx, &key("k")).await;
+    assert!(matches!(got, Err(DomainError::SecretExpired)), "{got:?}");
+    assert_eq!(plugin.get_calls(), 1, "the expired value is not read");
+    assert_eq!(metrics.last_read_outcome(), Some(ReadOutcome::Expired));
+    assert_eq!(audit.events().len(), 1, "a failed read is audited");
+}
+
+#[tokio::test]
+async fn a_recovered_collection_read_carries_the_expiry_of_the_version_it_served() {
+    let new_expiry = OffsetDateTime::now_utc() + time::Duration::hours(2);
+    let (svc, _plugin, _metrics, ctx) = rotated_during_the_next_read(new_expiry).await;
+
+    let page = svc
+        .list_secrets(&ctx, &secret_list_query())
+        .await
+        .expect("list");
+    assert_eq!(page.items.len(), 1);
+    let item = &page.items[0];
+    assert_eq!(item.secret.as_ref().expect("secret").as_bytes(), b"new");
+    assert_eq!(item.expires_at, Some(new_expiry));
+}
+
+#[tokio::test]
+async fn a_collection_read_omits_a_secret_that_expired_before_the_retry() {
+    let past = OffsetDateTime::now_utc() - time::Duration::seconds(5);
+    let (svc, plugin, _metrics, ctx) = rotated_during_the_next_read(past).await;
+    let audit = RecordingAudit::new();
+    let svc = svc.with_audit(audit.clone());
+
+    let page = svc
+        .list_secrets(&ctx, &secret_list_query())
+        .await
+        .expect("list");
+    assert_eq!(page.items.len(), 1);
+    assert!(page.items[0].secret.is_none());
+    assert_eq!(page.items[0].expires_at, Some(past));
+    assert_eq!(plugin.get_calls(), 1, "the expired value is not read");
+    assert!(audit.events().is_empty(), "{:?}", audit.events());
+}
+
 #[tokio::test]
 async fn read_that_misses_twice_is_503_never_a_stale_or_empty_value() {
     let tenant = Uuid::new_v4();

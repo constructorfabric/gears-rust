@@ -76,6 +76,17 @@ enum DebtOutcome {
     StoreRefused,
 }
 
+/// Outcome of one value read (`Service::read_value_for_row`).
+#[domain_model]
+enum ValueRead {
+    /// The value and the row it was read from.
+    Served(SecretValue, SecretRow),
+    /// The re-read found the row expired; its value was not read.
+    Expired(SecretRow),
+    /// The row has no value.
+    Missing,
+}
+
 /// Collection-read settings (`Service::list`, ADR-0005/ADR-0004), from
 /// `ListCfg`: the page-size cap (`limit`/`$top`).
 #[domain_model]
@@ -526,13 +537,13 @@ impl Service {
         // `own` is `None` here only when `winner` is `Some` (we already
         // returned `Ok(None)` above when both were absent), so this is the
         // weak-`ETag` source whenever the caller holds no own row.
-        let weak_validator_source = if own.is_none() {
+        let mut weak_validator_source = if own.is_none() {
             winner.map(|w| (w.id, w.version))
         } else {
             None
         };
 
-        let credential = Credential {
+        let mut credential = Credential {
             reference: key.clone(),
             secret_type: resolved.gts_id,
             sharing: effective.sharing,
@@ -604,6 +615,24 @@ impl Service {
             None
         };
 
+        // The value read may have re-read its row after a concurrent write:
+        // whatever describes that row comes from the served generation, so
+        // the metadata and the validator always match the value.
+        let secret = secret.map(|(value, served)| {
+            if effective.id == served.id {
+                credential.sharing = served.sharing;
+                credential.expires_at = served.expires_at;
+            }
+            match own {
+                Some(o) if o.id == served.id => {
+                    credential.own = Some(reduce::own_row_of(&served, now));
+                }
+                Some(_) => {}
+                None => weak_validator_source = Some((served.id, served.version)),
+            }
+            value
+        });
+
         if need_read_secret && !need_read && secret.is_none() {
             // A pure value request (no administrative field rode along) that
             // resolved to a value-less winner is the canonical miss — the
@@ -647,7 +676,7 @@ impl Service {
         chain: &[Uuid],
         secret_type: &str,
         row: &SecretRow,
-    ) -> Result<Option<SecretValue>, DomainError> {
+    ) -> Result<Option<(SecretValue, SecretRow)>, DomainError> {
         let read = async {
             // Expiry applies to the secret: the decisive record is expired,
             // so its secret is never served and resolution does not continue
@@ -659,8 +688,17 @@ impl Service {
             }
             if row.value_version.is_some() {
                 let plugin = self.plugins.resolve().await?;
-                self.read_value_for_row(&plugin, ctx, req, subject, key, chain, row)
-                    .await
+                match self
+                    .read_value_for_row(&plugin, ctx, req, subject, key, chain, row)
+                    .await?
+                {
+                    ValueRead::Served(value, served) => Ok(Some((value, served))),
+                    ValueRead::Expired(_) => {
+                        self.metrics.read_outcome(ReadOutcome::Expired);
+                        Err(DomainError::SecretExpired)
+                    }
+                    ValueRead::Missing => Ok(None),
+                }
             } else {
                 // A value-less (declared/suppressed) row: nothing to read,
                 // and `read_value_for_row` was never called, so the miss is
@@ -808,9 +846,12 @@ impl Service {
     /// neither the resolution nor the PDP gate nor the type rule, only the
     /// read.
     ///
-    /// Returns `Ok(None)` (with the corresponding metric already recorded) on
-    /// a legitimate miss: the retry finds the reference gone or switched to a
-    /// value-less generation.
+    /// Returns the row the value was read from: after a re-read it is newer
+    /// than `row`, and callers MUST take the expiry, the metadata and the
+    /// validator from it. [`ValueRead::Missing`] (with the miss metric already
+    /// recorded) is a legitimate miss: the retry finds the row switched to a
+    /// value-less generation. For [`ValueRead::Expired`] the caller records the
+    /// outcome.
     #[allow(
         clippy::too_many_arguments,
         reason = "carries every field the retry protocol needs: identity, the chain and the row \
@@ -825,11 +866,11 @@ impl Service {
         key: &SecretRef,
         chain: &[Uuid],
         row: &SecretRow,
-    ) -> Result<Option<SecretValue>, DomainError> {
+    ) -> Result<ValueRead, DomainError> {
         if row.value_version.is_none() {
             // Defensive: callers already filter out a value-less row before
             // calling this (nothing to authorize or read for it).
-            return Ok(None);
+            return Ok(ValueRead::Missing);
         }
 
         let depth = chain
@@ -838,22 +879,18 @@ impl Service {
             .unwrap_or(chain.len());
         self.metrics.walkup_depth(depth as u64);
 
-        let Some((value, served_row)) = self
+        let read = self
             .fetch_with_retry(plugin, ctx, req, subject, key, chain, row)
-            .await?
-        else {
-            self.metrics.read_outcome(ReadOutcome::Miss);
-            return Ok(None);
-        };
-
-        let is_inherited = served_row.tenant_id != req;
-        self.metrics.read_outcome(if is_inherited {
-            ReadOutcome::HitInherited
-        } else {
-            ReadOutcome::HitOwn
-        });
-
-        Ok(Some(value))
+            .await?;
+        match &read {
+            ValueRead::Served(_, served) if served.tenant_id != req => {
+                self.metrics.read_outcome(ReadOutcome::HitInherited);
+            }
+            ValueRead::Served(..) => self.metrics.read_outcome(ReadOutcome::HitOwn),
+            ValueRead::Expired(_) => {}
+            ValueRead::Missing => self.metrics.read_outcome(ReadOutcome::Miss),
+        }
+        Ok(read)
     }
 
     /// Read the store value for `row`'s `value_version`, re-reading the row
@@ -871,7 +908,9 @@ impl Service {
     /// error (a version that exists but can never be read) is likewise
     /// surfaced at once. A row found `declared` on the re-read
     /// (suppressed/removed concurrently) is a legitimate miss instead -
-    /// `Ok(None)`.
+    /// [`ValueRead::Missing`]. The caller tested the expiry of `row` only, so
+    /// a re-read row that has expired is [`ValueRead::Expired`] and its value
+    /// is not read.
     ///
     /// The re-read re-runs the *same* `resolve_for_get` call (same requesting
     /// tenant/subject/key/chain) rather than looking up the row by id. If it
@@ -894,15 +933,15 @@ impl Service {
         key: &SecretRef,
         chain: &[Uuid],
         row: &SecretRow,
-    ) -> Result<Option<(SecretValue, SecretRow)>, DomainError> {
+    ) -> Result<ValueRead, DomainError> {
         let Some(version) = row.value_version.as_ref() else {
-            return Ok(None);
+            return Ok(ValueRead::Missing);
         };
         match self
             .plugin_get_timed(plugin, ctx, &row.store_key(), version)
             .await
         {
-            Ok(Some(v)) => Ok(Some((v, row.clone()))),
+            Ok(Some(v)) => Ok(ValueRead::Served(v, row.clone())),
             Err(e) => Err(e),
             Ok(None) => {
                 let fresh = self.repo.resolve_for_get(req, subject, key, chain).await?;
@@ -919,7 +958,7 @@ impl Service {
                 let Some(fresh_version) = fresh.value_version.as_ref() else {
                     // The row was suppressed/declared concurrently - a
                     // legitimate miss (ADR-0004), not a store inconsistency.
-                    return Ok(None);
+                    return Ok(ValueRead::Missing);
                 };
                 if fresh_version == version {
                     // The pointer did not move, yet its version is gone: no
@@ -927,13 +966,16 @@ impl Service {
                     // it back - permanent, not a transient 503.
                     return Err(Self::version_lost());
                 }
+                if fresh.is_expired(OffsetDateTime::now_utc()) {
+                    return Ok(ValueRead::Expired(fresh));
+                }
                 match self
                     .plugin_get_timed(plugin, ctx, &fresh.store_key(), fresh_version)
                     .await
                 {
                     Ok(Some(v)) => {
                         self.metrics.read_retry(ReadRetryOutcome::Recovered);
-                        Ok(Some((v, fresh)))
+                        Ok(ValueRead::Served(v, fresh))
                     }
                     Ok(None) => {
                         self.metrics.read_retry(ReadRetryOutcome::SecondMiss);
