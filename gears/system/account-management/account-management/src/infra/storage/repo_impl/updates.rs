@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use account_management_sdk::UpdateTenantRequest;
 
-use crate::domain::after_commit::AfterCommit;
+use crate::domain::after_commit::{AfterCommit, CommitOutcome};
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::{
     TenantModel, TenantStatus, ensure_mode_unchanged, erased_tenant_name,
@@ -569,7 +569,7 @@ pub(super) async fn schedule_deletion(
                 // First, before any read: a user-group write holds this row
                 // until it commits. The group check below then sees its group,
                 // or the write sees the deleted tenant.
-                super::user_group::lock_tenant_writes(tx, id).await?;
+                super::tenant_writers::lock_tenant_writes(tx, id).await?;
                 let existing = tenants::Entity::find()
                     .secure()
                     .scope_with(&scope)
@@ -757,9 +757,9 @@ pub(super) async fn schedule_deletion(
             })
         })
     };
-    let audit = move |(_, deleted, cancelled): &(TenantModel, bool, u64)| {
+    let audit = move |(_, deleted, cancelled): &(TenantModel, bool, u64), commit: CommitOutcome| {
         if *deleted {
-            after_commit();
+            after_commit(commit);
         }
         if *cancelled > 0 {
             tracing::info!(
@@ -769,6 +769,7 @@ pub(super) async fn schedule_deletion(
                 cancelled_by = %deleted_by,
                 rows = cancelled,
                 event = "conversion_auto_cancelled_on_tenant_delete",
+                outcome = commit.as_str(),
                 "am conversion request auto-cancelled by tenant soft-delete"
             );
         }

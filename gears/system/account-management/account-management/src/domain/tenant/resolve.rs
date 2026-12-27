@@ -11,7 +11,7 @@
 //! 1. Read the tenant through the PDP-compiled [`AccessScope`], so an
 //!    out-of-subtree target is invisible rather than merely rejected.
 //! 2. Reject a miss with [`DomainError::NotFound`] and a non-`Active`
-//!    status with [`DomainError::Validation`] — before any provider
+//!    status with [`DomainError::TenantNotActive`] — before any provider
 //!    round-trip.
 //! 3. Resolve the chained `tenant_type` mandatorily, for the request's
 //!    caller (types-registry SPEC §8.4); a Types Registry outage is a
@@ -51,7 +51,7 @@ const TENANT_TYPE_RESOLUTION_UNAVAILABLE: &str =
 ///
 /// * [`DomainError::NotFound`] — `tenant_id` does not resolve within
 ///   `scope`.
-/// * [`DomainError::Validation`] — the tenant exists but is not
+/// * [`DomainError::TenantNotActive`] — the tenant exists but is not
 ///   [`TenantStatus::Active`] (provisioning, suspended, deleted).
 /// * [`DomainError::ServiceUnavailable`] — DB transport failure.
 pub(crate) async fn find_active_tenant(
@@ -78,12 +78,9 @@ async fn find_tenant(
         })?;
 
     if !accepted.contains(&tenant.status) {
-        return Err(DomainError::Validation {
-            detail: format!(
-                "tenant {} is not active (status={})",
-                tenant.id,
-                tenant.status.as_str()
-            ),
+        return Err(DomainError::TenantNotActive {
+            tenant_id: tenant.id,
+            status: tenant.status,
         });
     }
     Ok(tenant)
@@ -110,7 +107,7 @@ async fn find_tenant(
 ///
 /// * [`DomainError::NotFound`] — `tenant_id` does not resolve within
 ///   `scope`.
-/// * [`DomainError::Validation`] — the tenant exists but is not
+/// * [`DomainError::TenantNotActive`] — the tenant exists but is not
 ///   [`TenantStatus::Active`] (provisioning, suspended, deleted).
 /// * [`DomainError::ServiceUnavailable`] — Types Registry or DB
 ///   transport failure, or an unregistered tenant type.
@@ -136,7 +133,7 @@ pub(crate) async fn resolve_active_tenant(
 /// # Errors
 ///
 /// * [`DomainError::NotFound`] — the tenant does not exist.
-/// * [`DomainError::Validation`] — it is deleted or not provisioned yet.
+/// * [`DomainError::TenantNotActive`] — it is deleted or not provisioned yet.
 /// * [`DomainError::ServiceUnavailable`] — Types Registry or DB transport
 ///   failure, or an unregistered tenant type.
 /// * [`DomainError::Internal`] — the registry refused AM itself.

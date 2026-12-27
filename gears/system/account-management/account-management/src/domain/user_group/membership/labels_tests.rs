@@ -18,9 +18,11 @@ use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
 use super::{deadline_of_page, read_group_names, read_users};
+use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::tenant::test_support::FakeTenantRepo;
 use crate::domain::user::point_read::UserPointRead;
+use crate::domain::user::viewer::FailureKind;
 use crate::domain::user_group::test_support::{
     FakeUserGroupRepo, Policy, RepoCall, TENANT_TYPE, all_of, group_is, owner_in, seed_tenant,
 };
@@ -332,6 +334,18 @@ fn check_lines(lines: &[&str], expected: &[(&str, usize, &str)]) -> Result<(), S
     Ok(())
 }
 
+/// The page has no names and succeeds all the same, so nobody else would report the
+/// reason. "Internal error" is none.
+#[tracing_test::traced_test]
+#[test]
+fn the_line_about_missing_names_has_the_diagnostic_of_an_internal_error() {
+    let err = DomainError::internal("user_groups.state out-of-domain value: 7");
+
+    super::report_missing(super::GROUPS, TENANT, 2, FailureKind::Database, Some(&err));
+
+    assert!(logs_contain("out-of-domain value: 7"));
+}
+
 /// A page writes at most one line about its names, whatever happened. The line
 /// has a number and a kind, and nothing that belongs to a user.
 #[tracing_test::traced_test]
@@ -481,15 +495,10 @@ async fn the_names_of_groups_need_the_right_to_read_each_group() {
     assert_eq!(asked[0].resource.resource_type, USER_GROUP_RESOURCE_TYPE);
     assert_eq!(asked[0].action.name, "read");
     let calls = groups.take_calls();
-    let [RepoCall::List(query)] = calls.as_slice() else {
+    let [RepoCall::FindMany(ids)] = calls.as_slice() else {
         panic!("one statement for all groups, got {calls:?}");
     };
-    let filter = toolkit_odata::encode_filter(query.filter().expect("a filter"));
-    let filter = filter.expect("a filter that can be written");
-    for id in asked_for {
-        assert!(filter.contains(&id.to_string()), "{filter}");
-    }
-    assert_eq!(query.limit, Some(100));
+    assert_eq!(*ids, asked_for);
 }
 
 #[tokio::test]

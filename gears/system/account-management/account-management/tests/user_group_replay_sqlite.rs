@@ -13,7 +13,7 @@ use std::sync::Arc;
 use account_management::domain::error::DomainError;
 use account_management::domain::tenant::TenantRepo;
 use account_management::domain::tenant::retention::HardDeleteOutcome;
-use account_management::domain::user_group::replay::{StoredAnswer, Written, group_path};
+use account_management::domain::user_group::replay::{KeyedOperation, Written};
 use account_management::domain::user_group::service::UserGroupService;
 use account_management::infra::storage::entity::{tenants, user_group_operations, user_groups};
 use account_management_sdk::{
@@ -24,10 +24,12 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Barrier;
+use tokio_util::sync::CancellationToken;
 use toolkit_db::secure::{SecureDeleteExt, SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
+use common::driver_log::logged;
 use common::groups::{
     self, EventCollector, Granted, committed_events, fresh, one_group, whole_tenant,
 };
@@ -200,12 +202,12 @@ fn operation_row(
     user_group_operations::ActiveModel {
         operation_id: ActiveValue::Set(Uuid::new_v4()),
         tenant_id: ActiveValue::Set(tenant),
-        group_id: ActiveValue::Set(Some(Uuid::new_v4())),
-        target_path: ActiveValue::Set("/path".to_owned()),
+        group_id: ActiveValue::Set(Uuid::new_v4()),
+        operation: ActiveValue::Set("user_group_delete".to_owned()),
+        target: ActiveValue::Set(String::new()),
         actor_id: ActiveValue::Set(Uuid::nil()),
         actor_type: ActiveValue::Set(None),
         actor_tenant_id: ActiveValue::Set(tenant),
-        method: ActiveValue::Set("DELETE".to_owned()),
         correlation_id: ActiveValue::Set(None),
         replay_key: ActiveValue::Set(None),
         payload_hash: ActiveValue::Set(None),
@@ -220,9 +222,9 @@ fn operation_row(
 }
 
 #[track_caller]
-fn replayed(written: Written<UserGroup>) -> StoredAnswer {
+fn replayed(written: Written<UserGroup>) -> UserGroup {
     match written {
-        Written::Replayed(answer) => answer,
+        Written::Replayed(group) => group,
         Written::Fresh(group) => panic!("expected a replay, got a fresh answer: {group:?}"),
     }
 }
@@ -233,7 +235,7 @@ fn assert_conflict(answer: Answer, expected: &str) {
     let DomainError::UserGroupConflict { reason, .. } = &err else {
         panic!("expected UserGroupConflict {expected}, got {err:?}");
     };
-    assert_eq!(*reason, expected);
+    assert_eq!(reason.as_wire(), expected);
 }
 
 // ---------------------------------------------------------------------
@@ -252,8 +254,7 @@ async fn a_repeated_create_is_answered_while_user_groups_are_off() {
     };
 
     let repeated = off.create("Night shift", key("k")).await.expect("replay");
-    assert!(matches!(repeated, Written::Replayed(_)), "{repeated:?}");
-    assert_eq!(repeated.into_group().expect("group"), first);
+    assert_eq!(replayed(repeated), first);
     assert_conflict(
         off.create("Day shift", key("k")).await,
         "IDEMPOTENCY_KEY_REUSED",
@@ -279,18 +280,7 @@ async fn a_repeated_create_returns_the_first_group_and_leaves_one() {
         .expect("rename");
     let second = f.create("Night shift", key("k")).await.expect("replay");
 
-    let answer = replayed(second.clone());
-    assert_eq!(
-        (answer.status, answer.etag.as_deref()),
-        (201, Some("\"1\""))
-    );
-    assert!(
-        answer
-            .location
-            .expect("location")
-            .ends_with(&first.id.to_string())
-    );
-    assert_eq!(second.into_group().expect("group"), first);
+    assert_eq!(replayed(second), first);
     assert_eq!(f.stored_groups().await, 1);
 }
 
@@ -319,9 +309,8 @@ async fn a_repeated_rename_answers_although_its_version_is_stale() {
     );
     let second = f.rename(&group, "Day shift", key("k")).await;
 
-    let second = second.expect("the first answer");
-    assert_eq!(replayed(second.clone()).etag.as_deref(), Some("\"2\""));
-    assert_eq!(second.into_group().expect("group"), first);
+    assert_eq!(first.version, 2);
+    assert_eq!(replayed(second.expect("the first answer")), first);
     // Without the key the same request is stale.
     let unkeyed = f
         .rename(&group, "Day shift", UserGroupWriteOptions::default())
@@ -345,8 +334,7 @@ async fn a_rename_that_changed_nothing_is_replayed_too() {
     let second = f.rename(&group, "Night shift", key("k")).await.expect("ok");
 
     assert_eq!(first, group);
-    assert!(matches!(second, Written::Replayed(_)), "{second:?}");
-    assert_eq!(second.into_group().expect("group"), group);
+    assert_eq!(replayed(second), group);
 }
 
 #[tokio::test]
@@ -407,7 +395,7 @@ async fn two_concurrent_creates_with_one_key_create_one_group() {
         for task in creates {
             let written = task.await.expect("join").expect("both get an answer");
             replays += usize::from(matches!(written, Written::Replayed(_)));
-            ids.push(written.into_group().expect("group").id);
+            ids.push(written.into_inner().id);
         }
 
         assert_eq!((ids[0], replays), (ids[1], 1), "round {round}");
@@ -431,8 +419,7 @@ async fn an_answer_counts_for_24_hours() {
     let next = fresh(f.create("Day shift", key("k")).await.expect("create"));
     assert_ne!(next.id, first.id);
     let again = f.create("Day shift", key("k")).await.expect("replay");
-    assert!(matches!(again, Written::Replayed(_)), "{again:?}");
-    assert_eq!(again.into_group().expect("group"), next);
+    assert_eq!(replayed(again), next);
     assert_eq!(f.operations().await.len(), 1);
 }
 
@@ -454,9 +441,7 @@ async fn a_key_belongs_to_one_caller() {
         let first = f.create_as(caller, child, &name, key("k")).await;
         let first = fresh(first.expect("the key is new for this caller"));
         let second = f.create_as(caller, child, &name, key("k")).await;
-        let second = second.expect("replay");
-        assert!(matches!(second, Written::Replayed(_)), "caller {n}");
-        assert_eq!(second.into_group().expect("group").id, first.id);
+        assert_eq!(replayed(second.expect("replay")), first);
     }
     assert_eq!(f.stored_groups().await, callers.len());
 }
@@ -469,11 +454,11 @@ async fn a_key_belongs_to_one_operation_and_target() {
     let two = f.group("Two").await;
     let foreign = f.create_as(&f.ctx(), child, "One", key("k")).await;
     fresh(foreign.expect("another tenant"));
-    // The deletion of a group shares its path with the rename.
+    // The deletion of a group names the same group as the rename.
     let conn = f.harness.provider.conn().expect("conn");
     let expiry = OffsetDateTime::now_utc() + Duration::hours(1);
     let deletion = user_group_operations::ActiveModel {
-        target_path: ActiveValue::Set(group_path(f.tenant, one.id)),
+        target: ActiveValue::Set(KeyedOperation::DeleteGroup(one.id).target()),
         actor_id: ActiveValue::Set(f.ctx().subject_id()),
         replay_key: ActiveValue::Set(Some("k".to_owned())),
         payload_hash: ActiveValue::Set(Some(vec![0; 32])),
@@ -504,10 +489,8 @@ async fn an_operation_names_the_group_it_is_about() {
     );
     let other = fresh(f.create("Late shift", key("o")).await.expect("create"));
 
-    for (group, methods) in [
-        (&created, ["PATCH", "POST"].as_slice()),
-        (&other, &["POST"]),
-    ] {
+    let (create, rename) = ("user_group_create", "user_group_update");
+    for (group, operations) in [(&created, [create, rename].as_slice()), (&other, &[create])] {
         let conn = f.harness.provider.conn().expect("conn");
         let mut found: Vec<_> = user_group_operations::Entity::find()
             .secure()
@@ -516,12 +499,12 @@ async fn an_operation_names_the_group_it_is_about() {
             .await
             .expect("read operations")
             .into_iter()
-            .map(|row| (row.method, row.group_id))
+            .map(|row| (row.operation, row.group_id))
             .collect();
         found.sort_unstable();
-        let expected: Vec<_> = methods
+        let expected: Vec<_> = operations
             .iter()
-            .map(|method| ((*method).to_owned(), Some(group.id)))
+            .map(|operation| ((*operation).to_owned(), group.id))
             .collect();
         assert_eq!(found, expected);
     }
@@ -562,16 +545,17 @@ async fn a_replay_needs_the_permission_and_a_visible_active_tenant() {
         .await
         .expect_err("the tenant is suspended");
     assert!(
-        matches!(inactive, DomainError::Validation { .. }),
+        matches!(inactive, DomainError::TenantNotActive { .. }),
         "{inactive:?}"
     );
 }
 
-/// The replay comes before the group is read. So the caller still gets the
-/// answer to a request of their own when the grant has moved to another group,
-/// and when the group is gone. A new request gets neither.
+/// The answer has the name of the group, so it needs the right to that group, like
+/// every other answer about it. When the group is gone, the right still counts. When
+/// the grant has moved to another group, the caller gets what every request about a
+/// hidden group gets, and the change is not made a second time.
 #[tokio::test]
-async fn a_repeated_rename_answers_after_the_grant_moved_and_after_the_group_is_gone() {
+async fn a_repeated_rename_is_answered_only_to_who_may_rename_the_group() {
     let f = fixture().await;
     let group = f.group("Night shift").await;
     let other = f.group("Late shift").await;
@@ -586,17 +570,25 @@ async fn a_repeated_rename_answers_after_the_grant_moved_and_after_the_group_is_
     };
     let assert_missing = |answer: Answer| {
         let err = answer.expect_err("the caller cannot see the group");
-        assert!(
-            matches!(err, DomainError::UserGroupNotFound { .. }),
-            "{err:?}"
-        );
+        let DomainError::UserGroupNotFound { detail, resource } = &err else {
+            panic!("expected UserGroupNotFound, got {err:?}");
+        };
+        assert_eq!(detail, &format!("user group {} not found", group.id));
+        assert_eq!(resource, &group.id.to_string());
     };
     let first = rename(granted(group.id), key("k")).await;
-    let first = StoredAnswer::changed(&fresh(first.expect("rename"))).expect("answer");
+    let first = fresh(first.expect("rename"));
 
-    let moved = rename(granted(other.id), key("k")).await;
-    assert_eq!(replayed(moved.expect("their own answer")), first);
-    assert_missing(rename(granted(other.id), key("new")).await);
+    for options in [key("k"), key("new")] {
+        assert_missing(rename(granted(other.id), options).await);
+    }
+    let events = f.events().await;
+    let renames = events
+        .iter()
+        .filter(|(event, _)| event == "user_group_update");
+    assert_eq!(renames.count(), 1);
+    let again = rename(granted(group.id), key("k")).await;
+    assert_eq!(replayed(again.expect("the first answer")), first);
 
     let conn = f.harness.provider.conn().expect("conn");
     user_groups::Entity::delete_many()
@@ -607,7 +599,7 @@ async fn a_repeated_rename_answers_after_the_grant_moved_and_after_the_group_is_
         .await
         .expect("delete the group");
     let gone = rename(granted(group.id), key("k")).await;
-    assert_eq!(replayed(gone.expect("their own answer")), first);
+    assert_eq!(replayed(gone.expect("the first answer")), first);
     assert_missing(rename(granted(group.id), key("new")).await);
 }
 
@@ -834,7 +826,11 @@ async fn the_sweep_deletes_expired_rows_and_keeps_unfinished_ones() {
         .await;
     f.insert_operation(f.tenant, COMPLETED, Some(past)).await;
 
-    let deleted = f.service.delete_expired_operations().await.expect("sweep");
+    let deleted = f
+        .service
+        .delete_expired_operations(&CancellationToken::new())
+        .await
+        .expect("sweep");
 
     assert_eq!(deleted, 1);
     let mut left: Vec<_> = f
@@ -847,6 +843,37 @@ async fn the_sweep_deletes_expired_rows_and_keeps_unfinished_ones() {
     assert_eq!(left, [(UNFINISHED, false), (COMPLETED, true)]);
 }
 
+/// The writers of a tenant take turns, and nearly every one of them has a new key.
+#[tokio::test]
+async fn only_an_expired_answer_costs_a_statement_to_remove_it() {
+    let f = fixture().await;
+    let removals = |log: &common::driver_log::Log| {
+        let statements = log.statements().into_iter();
+        let removes = |sql: &&str| sql.starts_with("DELETE FROM \"user_group_operations\"");
+        statements.filter(removes).count()
+    };
+
+    let (created, log) = logged(f.create("Night shift", key("k"))).await;
+    fresh(created.expect("create"));
+    assert!(!log.statements().is_empty());
+    assert_eq!(removals(&log), 0, "there is none");
+
+    let conn = f.harness.provider.conn().expect("conn");
+    user_group_operations::Entity::update_many()
+        .col_expr(
+            user_group_operations::Column::ExpiresAt,
+            Expr::value(OffsetDateTime::now_utc()),
+        )
+        .secure()
+        .scope_with(&allow_all())
+        .exec(&conn)
+        .await
+        .expect("expire");
+    let (created, log) = logged(f.create("Day shift", key("k"))).await;
+    fresh(created.expect("the key is free"));
+    assert_eq!(removals(&log), 1);
+}
+
 #[tokio::test]
 async fn one_sweep_deletes_more_than_one_batch() {
     let f = fixture().await;
@@ -855,7 +882,11 @@ async fn one_sweep_deletes_more_than_one_batch() {
         f.insert_operation(f.tenant, 1, Some(past)).await;
     }
 
-    let deleted = f.service.delete_expired_operations().await.expect("sweep");
+    let deleted = f
+        .service
+        .delete_expired_operations(&CancellationToken::new())
+        .await
+        .expect("sweep");
 
     assert_eq!(deleted, SWEEP_BATCH + 1);
     assert!(f.operations().await.is_empty());
@@ -878,7 +909,7 @@ async fn hard_deletion_removes_the_operations_of_the_tenant_only() {
             Uuid::nil(),
             OffsetDateTime::now_utc(),
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("soft delete");
@@ -895,7 +926,7 @@ async fn hard_deletion_removes_the_operations_of_the_tenant_only() {
     let outcome = f
         .harness
         .repo
-        .hard_delete_one(&allow_all(), child, worker, false, Box::new(|| {}))
+        .hard_delete_one(&allow_all(), child, worker, false, Box::new(|_| {}))
         .await
         .expect("hard delete");
 

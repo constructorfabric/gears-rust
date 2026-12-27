@@ -50,10 +50,10 @@ use crate::domain::ports::metrics::{
     ConversionMetricsPort, ConversionOp, ConversionOutcome, DependencyMetricsPort, DependencyOp,
     DependencyOutcome, DependencyTarget, HierarchyDepthMode, HierarchyDepthOutcome,
     IntegrityBucket, IntegrityLockEvent, IntegrityMetricsPort, IntegrityPhase, IntegrityRunOutcome,
-    MetadataMetricsPort, OrphanCheckOutcome, OrphanMetricsPort, SerializableRetryOutcome,
-    StorageMetricsPort, TenantMetricsPort, TenantRetentionJob, TenantRetentionOutcome,
-    UserDeletionMetricsPort, UserDeletionSweepOutcome, UserGroupDeletionMetricsPort,
-    UserGroupDeletionSweepOutcome,
+    MetadataMetricsPort, OrphanCheckOutcome, OrphanMetricsPort, RetirementMetricsPort,
+    RetirementPassOutcome, SerializableRetryOutcome, StorageMetricsPort, TenantMetricsPort,
+    TenantRetentionJob, TenantRetentionOutcome, UserDeletionMetricsPort, UserDeletionSweepOutcome,
+    UserGroupDeletionMetricsPort, UserGroupDeletionSweepOutcome,
 };
 use crate::domain::tenant::integrity::IntegrityCategory;
 use crate::domain::user::pending_deprovision::DeletionPhase;
@@ -64,7 +64,7 @@ use crate::domain::user::pending_deprovision::DeletionPhase;
 /// Pre-allocates families that have no live call sites today so typed-port
 /// methods can light up without an adapter change.
 pub struct AmMetricsMeter {
-    // Counters (15)
+    // Counters (16)
     bootstrap_lifecycle: Counter<u64>,
     conversion_lifecycle: Counter<u64>,
     cross_tenant_denial: Counter<u64>,
@@ -75,6 +75,7 @@ pub struct AmMetricsMeter {
     integrity_lock_events: Counter<u64>,
     metadata_resolution: Counter<u64>,
     retention_invalid_window: Counter<u64>,
+    retirement_sweep_passes: Counter<u64>,
     serializable_retry: Counter<u64>,
     tenant_retention: Counter<u64>,
     user_deletion_sweep: Counter<u64>,
@@ -132,7 +133,7 @@ impl AmMetricsMeter {
                      types_registry, metadata_upsert, tenant_lifecycle_hook, \
                      principal_lifecycle_hook, grant_guard, and user_group_reader for the answers \
                      of AM itself to authorization. A query must filter on target, because the \
-                     outcomes differ: the good one of user_group_reader is answered",
+                     outcomes differ",
                 )
                 .build(),
             hierarchy_depth_exceedance: meter
@@ -160,6 +161,12 @@ impl AmMetricsMeter {
             retention_invalid_window: meter
                 .u64_counter(format!("{prefix}_retention_invalid_window_total"))
                 .with_description("Invalid retention-window configuration encountered")
+                .build(),
+            retirement_sweep_passes: meter
+                .u64_counter(format!("{prefix}_retirement_sweep_passes_total"))
+                .with_description(
+                    "Passes of the sweep over unfinished user and user group deletions, by outcome",
+                )
                 .build(),
             serializable_retry: meter
                 .u64_counter(format!("{prefix}_serializable_retry_total"))
@@ -439,6 +446,13 @@ impl OrphanMetricsPort for AmMetricsMeter {
     fn user_group_orphan_check(&self, outcome: OrphanCheckOutcome, number: u64) {
         self.user_group_orphan_checks
             .add(number, &[KeyValue::new("outcome", outcome.as_str())]);
+    }
+}
+
+impl RetirementMetricsPort for AmMetricsMeter {
+    fn retirement_sweep_pass(&self, outcome: RetirementPassOutcome) {
+        self.retirement_sweep_passes
+            .add(1, &[KeyValue::new("outcome", outcome.as_str())]);
     }
 }
 

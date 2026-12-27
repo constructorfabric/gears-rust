@@ -19,6 +19,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -204,15 +205,65 @@ async fn acquire_waits_for_another_writer() {
 async fn exclusive_work_keeps_the_others_out_and_frees_the_slot() {
     let harness = setup_sqlite().await.expect("setup_sqlite");
     let mgr = LeaseManager::new(harness.provider.db());
+    let stop = CancellationToken::new();
 
     for round in 0..2 {
         let work = async {
-            let peer = mgr.run_exclusively(KEY, TTL, async { panic!("a peer works too") });
+            let peer = mgr.run_exclusively(KEY, TTL, &stop, async { panic!("a peer works too") });
             assert!(matches!(peer.await, Err(CoordError::LeaseHeld)));
             round
         };
-        let done = mgr.run_exclusively(KEY, TTL, work).await;
-        assert_eq!(done.expect("the slot is free"), round);
+        let done = mgr.run_exclusively(KEY, TTL, &stop, work).await;
+        assert_eq!(done.expect("the slot is free"), Some(round));
+    }
+
+    let work = async {
+        stop.cancel();
+        std::future::pending::<()>().await;
+    };
+    let stopped = mgr.run_exclusively(KEY, TTL, &stop, work).await;
+    assert_eq!(stopped.expect("the slot is free"), None);
+    let guard = mgr.acquire(KEY, TTL).await;
+    guard.expect("a stop frees the slot too");
+}
+
+/// The process stops while it takes the lease, at any point on the way. Also when its
+/// COMMIT is under way the next process need not wait until the lease expires.
+#[tokio::test]
+async fn a_stop_on_the_way_to_the_lease_frees_the_slot() {
+    let harness = setup_sqlite().await.expect("setup_sqlite");
+    let mgr = LeaseManager::new(harness.provider.db());
+
+    for polls in 0_u32.. {
+        let stop = CancellationToken::new();
+        let has_begun = std::cell::Cell::new(false);
+        let work = async {
+            // The lease was faster than the stop.
+            has_begun.set(true);
+            stop.cancel();
+            std::future::pending::<()>().await;
+        };
+        let ended = {
+            let mut run = std::pin::pin!(mgr.run_exclusively(KEY, TTL, &stop, work));
+            let mut left = polls;
+            std::future::poll_fn(|cx| {
+                if left == 0 {
+                    stop.cancel();
+                }
+                left = left.saturating_sub(1);
+                run.as_mut().poll(cx)
+            })
+            .await
+        };
+
+        assert_eq!(ended.expect("no peer has it"), None);
+        let next = mgr.acquire(KEY, TTL).await;
+        let next = next.unwrap_or_else(|err| panic!("stopped after {polls} polls: {err:?}"));
+        next.release().await.expect("release");
+        if has_begun.get() {
+            assert!(polls > 1, "the stop has come on the way too");
+            return;
+        }
     }
 }
 
@@ -236,7 +287,10 @@ async fn exclusive_work_ends_when_the_lease_is_lost() {
         std::future::pending::<()>().await;
     };
 
-    let lost = mgr.run_exclusively(KEY, Duration::from_secs(3), work).await;
+    let stop = CancellationToken::new();
+    let lost = mgr
+        .run_exclusively(KEY, Duration::from_secs(3), &stop, work)
+        .await;
 
     assert!(matches!(lost, Err(CoordError::LeaseLost)), "{lost:?}");
     let row = read_row(&harness.provider, KEY).await.expect("row present");

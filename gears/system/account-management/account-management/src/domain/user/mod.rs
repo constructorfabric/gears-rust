@@ -22,6 +22,8 @@
 //!   through the boundary helper in [`crate::domain::idp`].
 //! * [`point_read`] -- the verified read of one user. The user groups use it
 //!   too, before they add a member.
+//! * [`viewer`] -- the check whether a viewer may see the users of a tenant, for
+//!   the answers of other services, and the kinds of a failure.
 //! * [`pending_deprovision`] -- the record of a user deletion, and
 //!   [`retirement`], which goes on with the deletions that have stopped.
 //!
@@ -32,10 +34,12 @@
 //! clamp safe for cross-barrier authorization. The domain types here
 //! are REST-ready so that drop-in is a thin handler wiring step.
 
+mod audit;
 pub mod pending_deprovision;
 pub mod point_read;
 pub mod retirement;
 pub mod service;
+pub(crate) mod viewer;
 
 #[cfg(test)]
 pub(crate) mod test_support;

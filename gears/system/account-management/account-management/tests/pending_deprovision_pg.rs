@@ -14,11 +14,14 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use account_management::domain::tenant::TenantRepo;
 use account_management::domain::tenant::retention::HardDeleteOutcome;
 use account_management::domain::user::pending_deprovision::DeletionPhase::{Confirmed, Pending};
-use account_management::domain::user::pending_deprovision::{PendingDeprovisionRepo, SETTLE_AFTER};
+use account_management::domain::user::pending_deprovision::{
+    Confirmation, PendingDeletion, PendingDeprovisionRepo, SETTLE_AFTER,
+};
 use account_management::domain::user_group::membership::model::MAX_GROUPS_PER_USER;
 use account_management::infra::storage::migrations::m0013_extend_pending_user_deprovisions::Migration;
 use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -39,9 +42,9 @@ async fn database() -> (Harness, PgHarness) {
 
 deletion_record_scenarios!(database);
 
-/// The record has expired, and somebody deletes the user once more while it is
-/// being removed. The sweep takes no turn with the writers of the tenant, so it
-/// must look at the record again after it has waited for them.
+/// The record has expired, and somebody deletes the user once more while the sweep
+/// removes records. The sweep takes no turn with the writers of the tenant, and it
+/// must not wait for them: both kinds of unfinished deletions come after this step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deletion_that_starts_while_its_old_record_expires_keeps_it() {
     let (harness, postgres) = database().await;
@@ -49,11 +52,11 @@ async fn a_deletion_that_starts_while_its_old_record_expires_keeps_it() {
     let (user, deletions) = (Uuid::new_v4(), m.deletions());
     m.start_user_deletion(user).await;
     deletions
-        .confirmed(m.tenant, user, None, Box::new(|| {}))
+        .confirmed(m.tenant, user, None, Box::new(|_| {}))
         .await
         .expect("confirm");
     deletions
-        .completed(m.tenant, user, Box::new(|| {}))
+        .completed(m.tenant, user, Box::new(|_| {}))
         .await
         .expect("complete");
     m.age_deletion(user, SETTLE_AFTER).await;
@@ -62,13 +65,56 @@ async fn a_deletion_that_starts_while_its_old_record_expires_keeps_it() {
     let started = start.execute_unprepared(&sql).await.expect("start");
     assert_eq!(started.rows_affected(), 1);
 
-    let sweep = tokio::spawn(async move { deletions.delete_expired(10).await });
-    postgres.until_waiting(1).await;
+    let sweep = tokio::time::timeout(Duration::from_secs(5), deletions.delete_expired(10));
+    let expired = sweep.await.expect("it does not wait for the lock");
+    assert_eq!(expired.expect("expire"), 0);
     start.commit().await.expect("commit");
 
-    let expired = sweep.await.expect("join");
-    assert_eq!(expired.expect("expire"), 0);
+    let expired = deletions.delete_expired(10).await;
+    assert_eq!(expired.expect("expire"), 0, "it is unfinished now");
     assert_eq!(m.deletion_phase(user).await, Some(Pending));
+}
+
+/// Somebody holds the write row of the tenant, and the deletion has just failed for
+/// that reason. To put it behind the others must not wait for the same row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_is_postponed_without_the_write_row_of_its_tenant() {
+    let (harness, postgres) = database().await;
+    let m = Members::new(harness).await;
+    let users = [Uuid::new_v4(), Uuid::new_v4()];
+    for user in users {
+        m.start_user_deletion(user).await;
+    }
+    let deletions = m.deletions();
+    let queue = async || {
+        let unfinished = deletions.unfinished(Pending, Duration::ZERO, 100).await;
+        unfinished.expect("read")
+    };
+    let ids =
+        |queue: &[PendingDeletion]| -> Vec<_> { queue.iter().map(|row| row.user_id).collect() };
+    let read = queue().await;
+    assert_eq!(ids(&read), users);
+    let lock = postgres.ddl_conn.begin().await.expect("begin");
+    let row = "SELECT 1 FROM user_group_write_state FOR UPDATE";
+    lock.execute_unprepared(row).await.expect("lock");
+
+    let limit = Duration::from_secs(5);
+    let postponed = tokio::time::timeout(limit, deletions.postpone(&read[0])).await;
+
+    postponed.expect("it does not wait").expect("postponed");
+    let moved = queue().await;
+    assert_eq!(ids(&moved), [users[1], users[0]]);
+
+    // Somebody goes on with the second one at the moment, so its place does not
+    // matter.
+    let row = format!(
+        "SELECT 1 FROM pending_user_deprovisions WHERE user_id = '{}' FOR UPDATE",
+        users[1]
+    );
+    lock.execute_unprepared(&row).await.expect("lock");
+    let postponed = tokio::time::timeout(limit, deletions.postpone(&read[1])).await;
+    postponed.expect("it does not wait").expect("no error");
+    assert_eq!(queue().await, moved);
 }
 
 /// The tenant is hard-deleted while a deletion in it is confirmed. Both take the
@@ -112,7 +158,7 @@ async fn a_hard_deletion_waits_for_a_confirmation_without_holding_its_record() {
     let deletions = m.deletions();
     let confirmation = tokio::spawn(async move {
         deletions
-            .confirmed(tenant, user, None, Box::new(|| {}))
+            .confirmed(tenant, user, None, Box::new(|_| {}))
             .await
     });
     postgres.until_waiting(1).await;
@@ -120,7 +166,7 @@ async fn a_hard_deletion_waits_for_a_confirmation_without_holding_its_record() {
     let repo = Arc::clone(&m.harness.repo);
     let hard_deletion = tokio::spawn(async move {
         let scope = AccessScope::allow_all();
-        repo.hard_delete_one(&scope, tenant, claimed_by, false, Box::new(|| {}))
+        repo.hard_delete_one(&scope, tenant, claimed_by, false, Box::new(|_| {}))
             .await
     });
     postgres.until_waiting(2).await;
@@ -145,15 +191,16 @@ async fn the_links_to_the_most_groups_go_in_one_transaction() {
     let groups = usize::try_from(MAX_GROUPS_PER_USER).expect("small");
     common::groups::insert_groups(&m.harness.provider, m.tenant, groups, &[user]).await;
 
-    let removed = m
+    let links = "SELECT count(*) AS n FROM user_group_memberships";
+    assert_eq!(postgres.count(links).await, i64::from(MAX_GROUPS_PER_USER));
+
+    let confirmed = m
         .deletions()
-        .confirmed(m.tenant, user, None, Box::new(|| {}))
+        .confirmed(m.tenant, user, None, Box::new(|_| {}))
         .await;
 
-    let removed = removed.expect("confirm").links;
-    assert_eq!(removed, u64::from(MAX_GROUPS_PER_USER));
-    let left = "SELECT count(*) AS n FROM user_group_memberships";
-    assert_eq!(postgres.count(left).await, 0);
+    assert_eq!(confirmed.expect("confirm"), Confirmation::CleanupFollows);
+    assert_eq!(postgres.count(links).await, 0);
     // Reading them through the outbox would take two minutes.
     let events = "SELECT count(*) AS n FROM am_user_groups_outbox_incoming";
     assert_eq!(postgres.count(events).await, i64::from(MAX_GROUPS_PER_USER));
@@ -171,13 +218,13 @@ async fn the_migration_goes_back_and_forth() {
         m.start_user_deletion(user).await;
         if user != pending {
             let result = deletions
-                .confirmed(m.tenant, user, None, Box::new(|| {}))
+                .confirmed(m.tenant, user, None, Box::new(|_| {}))
                 .await;
             result.expect("confirm");
         }
     }
     deletions
-        .completed(m.tenant, completed, Box::new(|| {}))
+        .completed(m.tenant, completed, Box::new(|_| {}))
         .await
         .expect("complete");
     assert_eq!(m.deletion_phase(confirmed).await, Some(Confirmed));

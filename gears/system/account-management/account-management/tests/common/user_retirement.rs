@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use account_management::domain::error::DomainError;
-use account_management::domain::ports::metrics::NoopMetrics;
+use account_management::domain::ports::metrics::{NoopMetrics, RetirementMetricsPort};
 use account_management::domain::principal_lifecycle::PrincipalLifecycleNotifier;
 use account_management::domain::user::pending_deprovision::DeletionPhase::{Completed, Pending};
 use account_management::domain::user::pending_deprovision::{PendingDeprovisionRepo, SETTLE_AFTER};
@@ -60,8 +60,8 @@ impl Members {
             Arc::clone(&self.idp) as _,
             types_registry_for_users(),
             mock_enforcer(),
+            Arc::new(self.deletions()),
         )
-        .with_pending_deprovisions(Arc::new(self.deletions()))
     }
 
     /// The request of an administrator.
@@ -95,11 +95,23 @@ impl Members {
 
     /// A replica whose sweep finds the records of user deletions in `deletions`.
     pub fn replica(&self, deletions: Arc<dyn PendingDeprovisionRepo>) -> RetirementSweep {
+        let leases = LeaseManager::new(self.harness.provider.db());
+        self.replica_with(deletions, leases, Arc::new(NoopMetrics))
+    }
+
+    /// As [`Self::replica`], for a test about the lease or about how a pass ends.
+    pub fn replica_with(
+        &self,
+        deletions: Arc<dyn PendingDeprovisionRepo>,
+        leases: LeaseManager,
+        metrics: Arc<dyn RetirementMetricsPort>,
+    ) -> RetirementSweep {
         RetirementSweep::new(
             self.user_deletion_sweep_over(deletions),
             self.group_deletion_sweep(),
             self.no_orphan_report(),
-            LeaseManager::new(self.harness.provider.db()),
+            leases,
+            metrics,
         )
     }
 
@@ -119,6 +131,7 @@ impl Members {
             self.group_deletion_sweep(),
             orphans,
             leases,
+            Arc::new(NoopMetrics),
         );
         sweep.pass(stop).await;
     }
@@ -308,7 +321,8 @@ pub async fn a_lost_answer_about_a_deleted_user_removes_the_links_later(harness:
     assert_eq!(m.deletion_phase(user).await, Some(Completed));
     assert!(m.of(group).await.is_empty());
     assert_conflict(m.add(other, user).await, "USER_DELETION_PENDING");
-    let expected = [(left, Some(ADMIN)), (group, None)];
+    // The sweep has found it out, for the person who asked.
+    let expected = [(left, Some(ADMIN)), (group, Some(ADMIN))];
     assert_eq!(m.left(user).await, expected);
     assert_eq!(m.idp.deletions(), 1, "AM asks only once");
 }
@@ -455,7 +469,7 @@ pub async fn two_sweeps_at_once_do_no_harm(harness: Harness) {
 
         assert_eq!(m.deletion_phase(user).await, gone.then_some(Completed));
         let (members, left) = if gone {
-            (Vec::new(), vec![(group, None)])
+            (Vec::new(), vec![(group, Some(ADMIN))])
         } else {
             (vec![user], Vec::new())
         };

@@ -23,9 +23,11 @@
 //! * [`model`] holds the value types.
 //! * [`query`] reads the `$filter` of a lookup.
 //! * [`labels`] reads the names.
+//! * [`admission`] decides whether a user can join a group.
 //! * [`repo`] is the storage port.
 //! * [`service`] authorizes the caller and runs the steps.
 
+pub mod admission;
 mod labels;
 pub mod model;
 pub mod query;

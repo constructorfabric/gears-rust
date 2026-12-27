@@ -12,7 +12,8 @@ use std::sync::Arc;
 
 use account_management::AccountManagementClientImpl;
 use account_management_sdk::{
-    AccountManagementClient, CreateUserGroupRequest, UpdateUserGroupRequest, UserGroupWriteOptions,
+    AccountManagementClient, CreateUserGroupRequest, USER_GROUP_RESOURCE_TYPE,
+    UpdateUserGroupRequest, UserGroupWriteOptions,
 };
 use authz_resolver_sdk::PolicyEnforcer;
 use axum::Router;
@@ -255,11 +256,11 @@ async fn an_if_match_that_is_not_one_strong_tag_is_428() {
             "{if_match:?}: {}",
             answer.body
         );
-        assert_eq!(
-            answer.body["context"]["violations"][0]["type"], "PRECONDITION_REQUIRED",
-            "{}",
-            answer.body
-        );
+        let context = &answer.body["context"];
+        assert_eq!(context["resource_type"], USER_GROUP_RESOURCE_TYPE);
+        let violation = &context["violations"][0];
+        assert_eq!(violation["type"], "PRECONDITION_REQUIRED", "{violation}");
+        assert_eq!(violation["subject"], "request", "{violation}");
     }
     let read = api.get(&uri).await.expect(StatusCode::OK);
     assert_eq!(read.body["name"], "Night shift");
@@ -280,6 +281,10 @@ async fn a_body_that_breaks_the_contract_is_400() {
         json!({ "name": "  " }),
         json!({ "name": "a\nb" }),
         json!({ "name": "n".repeat(256) }),
+        // Refused before it is composed, although 255 characters would be left.
+        json!({ "name": format!("{}n", " ".repeat(4_096)) }),
+        json!({ "name": "Admins\u{200b}" }),
+        json!({ "name": "\u{200d}" }),
         json!({ "name": "Day shift", "parent_id": Uuid::new_v4() }),
         json!({ "state": "deleting" }),
         json!("Day shift"),
@@ -323,8 +328,8 @@ async fn a_null_name_is_refused_as_null() {
 
 #[tokio::test]
 async fn a_body_that_cannot_be_read_keeps_its_status() {
-    // Above the default limit of axum, 2 MB.
-    const TOO_LARGE: usize = 3 * 1024 * 1024;
+    // With the rest of the body it is above the limit of 8 KiB.
+    const TOO_LARGE: usize = 8 * 1024;
     let api = api().await;
     let group = api.create(api.root, "Night shift").await.id();
     let targets = [
@@ -363,7 +368,7 @@ async fn a_body_that_cannot_be_read_keeps_its_status() {
 #[tokio::test]
 async fn a_refused_body_is_not_repeated_at_full_length() {
     let api = api().await;
-    let field = "f".repeat(100_000);
+    let field = "f".repeat(8_000);
 
     let answer = api
         .post(api.root, json!({ "name": "Night shift", field: 1 }))
@@ -448,6 +453,24 @@ async fn a_rename_stores_the_composed_name() {
     assert_eq!(again.header(&header::ETAG), "\"2\"");
 }
 
+/// Some languages need a joiner in a word, so it is stored. It does not make
+/// another name of it, because nobody sees it.
+#[tokio::test]
+async fn a_joiner_is_stored_and_makes_no_other_name() {
+    let api = api().await;
+    api.create(api.root, "Admins").await;
+
+    let twin = api
+        .post(api.root, json!({ "name": "Admins\u{200d}" }))
+        .await;
+    let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+    let stored = api.create(api.root, family).await;
+
+    let twin = twin.expect(StatusCode::CONFLICT);
+    assert_eq!(twin.body["context"]["reason"], "GROUP_NAME_TAKEN");
+    assert_eq!(stored.body["name"], family);
+}
+
 // ---- List ---------------------------------------------------------------
 
 /// Follow `next_cursor` from the first page of `query` and return the pages.
@@ -526,6 +549,30 @@ async fn a_list_is_filtered_by_id_and_name() {
     list("state eq 'active'".to_owned())
         .await
         .expect(StatusCode::BAD_REQUEST);
+}
+
+/// `PostgreSQL` refuses a text with U+0000, so it must not get there.
+#[tokio::test]
+async fn u_0000_in_a_filter_is_400() {
+    let api = api().await;
+    api.create(api.root, "alpha").await;
+
+    for filter in [
+        "name eq 'a\0b'",
+        "name ne '\0'",
+        "name in ('alpha', 'a\0')",
+        "contains(name,'\0')",
+        "startswith(name,'a\0')",
+        "endswith(name,'\0a')",
+    ] {
+        let uri = format!("{}?%24filter={}", collection(api.root), encoded(filter));
+        let answer = api.get(&uri).await.expect(StatusCode::BAD_REQUEST);
+        assert!(
+            answer.body.to_string().contains("U+0000"),
+            "{}",
+            answer.body
+        );
+    }
 }
 
 /// The answer always has all fields, so a selection would be ignored.
@@ -892,6 +939,35 @@ async fn only_the_creation_is_refused_while_user_groups_are_off() {
         .expect(StatusCode::OK);
     let list = api.get(&collection(api.root)).await;
     assert_eq!(list.names(), ["Late shift"]);
+}
+
+/// The gateway mounts the routes below its `prefix_path`, and only the address with
+/// the prefix leads anywhere.
+#[tokio::test]
+async fn the_location_has_the_prefix_of_the_gateway() {
+    let api = api().await;
+    // A prefix that looks like a part of the path.
+    for prefix in ["/cf", "/account-management/v1"] {
+        let gateway = Router::new().nest(prefix, api.router.clone());
+        let uri = format!("{prefix}{}", collection(api.root));
+        let name = format!("Group behind {prefix}");
+        let create = || {
+            let body = Some(json!({ "name": name }));
+            let request = json_request("POST", &uri, body, ctx_for(api.root));
+            send(&gateway, keyed(request, &[prefix.as_bytes()]))
+        };
+
+        let fresh = create().await.expect(StatusCode::CREATED);
+        let stored = create().await.expect(StatusCode::CREATED);
+
+        assert_eq!(stored.header(&REPLAYED), "true");
+        let location = format!("{prefix}{}", item(api.root, fresh.id()));
+        assert_eq!(fresh.header(&header::LOCATION), location);
+        assert_eq!(visible(&fresh), visible(&stored));
+        let read = json_request("GET", &location, None, ctx_for(api.root));
+        let read = send(&gateway, read).await.expect(StatusCode::OK);
+        assert_eq!(read.body, fresh.body);
+    }
 }
 
 /// A client may write the id of the tenant in capital letters. The group has

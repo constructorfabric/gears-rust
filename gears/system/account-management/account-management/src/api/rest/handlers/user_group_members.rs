@@ -16,10 +16,9 @@ use toolkit_odata::Page;
 use toolkit_security::SecurityContext;
 
 use crate::api::rest::dto::{UserGroupMemberDto, UserGroupMembershipDto};
-use crate::api::rest::handlers::user_groups::{replayed, write_options};
+use crate::api::rest::handlers::user_groups::{answer, write_options};
 use crate::domain::user_group::membership::query::parse_selector;
 use crate::domain::user_group::membership::service::UserGroupMembershipService;
-use crate::domain::user_group::replay::Written;
 
 /// `PUT /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}/members/{user_id}`
 ///
@@ -47,7 +46,7 @@ pub async fn add_user_group_member(
     // The service refuses a missing key as an empty one, and records that.
     let key = write_options(&headers).idempotency_key.unwrap_or_default();
     let added = svc.add(&ctx, tenant_id, group_id, user_id, &key).await?;
-    changed(added)
+    Ok(answer(added, |()| no_content().into_response()))
 }
 
 /// `DELETE /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}/members/{user_id}`
@@ -72,7 +71,7 @@ pub async fn remove_user_group_member(
     let removed = svc
         .remove(&ctx, tenant_id, group_id, user_id, key.as_deref())
         .await?;
-    changed(removed)
+    Ok(answer(removed, |()| no_content().into_response()))
 }
 
 /// `GET /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}/members`
@@ -121,12 +120,4 @@ pub async fn list_user_group_memberships(
         .list_memberships(&ctx, tenant_id, selector, query)
         .await?;
     Ok(Json(page.map_items(UserGroupMembershipDto::from)))
-}
-
-/// The answer to a change of a member. It has no body.
-fn changed(written: Written<()>) -> ApiResult<Response> {
-    match written {
-        Written::Fresh(()) => Ok(no_content().into_response()),
-        Written::Replayed(answer) => replayed(answer),
-    }
 }

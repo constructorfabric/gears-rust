@@ -167,7 +167,7 @@ The rest holds for all three questions of a viewer.
 
 **Log.** A question that fails leaves one line of this service, with the question, the tenant, the number of IDs, the kind of the failure and the reason. It is a warning for `ServiceUnavailable` and an error for `Internal`. Nothing about a user is in it. The layers below can write lines of their own, for example about the database (`am.db`) or the type of the tenant (`am.tenant.resolve`). A refusal leaves no line of this service and does not count in `am_cross_tenant_denial_total`: a viewer without a right is normal use here.
 
-**Metrics.** AM does not count these questions. The Identity Resolver counts each one in `identity_resolver_operation` with its outcome: `answered`, `denied` for a refusal, `viewer_unauthenticated`, `plugin_unavailable`, `plugin_error` for `Internal`, and `plugin_timeout` if the resolver gave up before AM.
+**Metrics.** AM does not count these questions, only each read of a user at the IdP, in `am_dependency_health_total` with `target="idp"` and `op="get_user"`. The Identity Resolver counts each one in `identity_resolver_operation` with its outcome: `answered`, `denied` for a refusal, `viewer_unauthenticated`, `plugin_unavailable`, `plugin_error` for `Internal`, and `plugin_timeout` if the resolver gave up before AM.
 
 **No circle.** AM asks the policy, the types registry and the IdP. None of them may ask `IdentityDirectoryApi`, because it would wait for itself. The policy may ask for complete facts: the first plugin does not ask the policy.
 

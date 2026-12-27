@@ -5,6 +5,7 @@
 //! [`TenantRepo`] trait dispatches to a `pub(super)` free function in
 //! the matching submodule.
 
+mod clock;
 pub mod conversion;
 pub(crate) mod helpers;
 mod hierarchy_read;
@@ -22,6 +23,7 @@ pub mod user_group_deletion;
 pub mod user_group_grant_mode;
 pub mod user_group_membership;
 pub mod user_group_reader;
+mod user_group_replay;
 
 pub use conversion::ConversionRepoImpl;
 pub use hierarchy_read::TenantHierarchyReadAdapter;
@@ -35,13 +37,14 @@ pub use user_group_membership::UserGroupMembershipRepoImpl;
 pub use user_group_reader::MembershipReadRepoImpl;
 
 use std::collections::HashMap;
-use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
 use time::OffsetDateTime;
+use tokio::time::Instant;
+use toolkit_db::secure::DbConn;
 use toolkit_db::{DBProvider, Db};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
@@ -82,13 +85,38 @@ impl AmDbProvider {
             writers,
         }
     }
-}
 
-impl Deref for AmDbProvider {
-    type Target = DBProvider<DomainError>;
+    /// The same database, and writes that are given up after `longest_write` and
+    /// not after a minute. For tests that cannot wait for so long.
+    #[must_use]
+    pub fn with_longest_write(self, longest_write: Duration) -> Self {
+        let writers = self.writers.with_longest_write(longest_write);
+        Self { writers, ..self }
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.provider
+    /// The pool, for a transaction that takes no turn. One that takes the write
+    /// row of a tenant goes through [`tenant_writers`] and never through this.
+    #[must_use]
+    pub fn db(&self) -> Db {
+        self.provider.db()
+    }
+
+    /// A connection for single statements.
+    ///
+    /// # Errors
+    ///
+    /// The error of the database, also when the caller is inside a transaction.
+    pub fn conn(&self) -> Result<DbConn<'_>, DomainError> {
+        self.provider.conn()
+    }
+
+    /// Wait until the writes of tenants that have begun are over, also those whose
+    /// caller has gone. `false` when some are not at `until`. For the stop of the
+    /// process: the audit line of a change belongs to its write. A write that was
+    /// given up after its time does not count, although its COMMIT can still hang: its
+    /// caller has the answer, and its lines are written.
+    pub async fn finish_writes(&self, until: Instant) -> bool {
+        self.writers.finish(until).await
     }
 }
 

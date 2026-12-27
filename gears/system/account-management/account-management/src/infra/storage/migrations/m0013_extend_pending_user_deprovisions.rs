@@ -6,6 +6,9 @@
 //! * `state`: 0 the outcome at the `IdP` is not known, 1 the user is gone and
 //!   the cleanup is not finished, 2 completed.
 //! * `attempt_id`: the last attempt to delete the user.
+//! * `actor_id`, `actor_type`, `actor_tenant_id` and `correlation_id`: who has made
+//!   that attempt, and in which request. The audit names them when the sweep comes to
+//!   the end of the deletion.
 //! * `updated_at`: the last progress. A deletion that stands still is found by
 //!   it.
 //! * `confirmed_at`: when it was first known that the user is gone. The record
@@ -42,6 +45,12 @@ ALTER TABLE pending_user_deprovisions
     ADD COLUMN IF NOT EXISTS state SMALLINT NOT NULL DEFAULT 0
         CONSTRAINT ck_pending_user_deprovisions_state CHECK (state IN (0, 1, 2)),
     ADD COLUMN IF NOT EXISTS attempt_id UUID NULL,
+    ADD COLUMN IF NOT EXISTS actor_id UUID NULL,
+    ADD COLUMN IF NOT EXISTS actor_type TEXT NULL,
+    ADD COLUMN IF NOT EXISTS actor_tenant_id UUID NULL
+        CONSTRAINT ck_pending_user_deprovisions_actor
+            CHECK ((actor_id IS NULL) = (actor_tenant_id IS NULL)),
+    ADD COLUMN IF NOT EXISTS correlation_id TEXT NULL,
     ADD COLUMN IF NOT EXISTS updated_at TIMESTAMP WITH TIME ZONE NOT NULL
         DEFAULT CURRENT_TIMESTAMP,
     ADD COLUMN IF NOT EXISTS confirmed_at TIMESTAMP WITH TIME ZONE NULL
@@ -56,10 +65,15 @@ CREATE TABLE pending_user_deprovisions_new (
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     state SMALLINT NOT NULL DEFAULT 0 CHECK (state IN (0, 1, 2)),
     attempt_id TEXT NULL,
+    actor_id TEXT NULL,
+    actor_type TEXT NULL,
+    actor_tenant_id TEXT NULL,
+    correlation_id TEXT NULL,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     confirmed_at TEXT NULL,
     PRIMARY KEY (tenant_id, user_id),
-    CHECK (state = 0 OR confirmed_at IS NOT NULL)
+    CHECK (state = 0 OR confirmed_at IS NOT NULL),
+    CHECK ((actor_id IS NULL) = (actor_tenant_id IS NULL))
 );
                 ",
                 "INSERT INTO pending_user_deprovisions_new (tenant_id, user_id, created_at) \
@@ -80,6 +94,10 @@ CREATE TABLE pending_user_deprovisions_new (
                 "ALTER TABLE pending_user_deprovisions \
                  DROP COLUMN IF EXISTS confirmed_at, \
                  DROP COLUMN IF EXISTS updated_at, \
+                 DROP COLUMN IF EXISTS correlation_id, \
+                 DROP COLUMN IF EXISTS actor_tenant_id, \
+                 DROP COLUMN IF EXISTS actor_type, \
+                 DROP COLUMN IF EXISTS actor_id, \
                  DROP COLUMN IF EXISTS attempt_id, \
                  DROP COLUMN IF EXISTS state;",
             ],

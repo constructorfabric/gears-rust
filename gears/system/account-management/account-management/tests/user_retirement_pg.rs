@@ -13,7 +13,7 @@
 #[macro_use]
 mod common;
 
-use account_management::domain::user_group::orphans::LinkedUserRepo;
+use account_management::domain::user_group::orphans::{LinkedUser, LinkedUserRepo};
 use sea_orm::ConnectionTrait;
 use uuid::Uuid;
 
@@ -69,7 +69,11 @@ async fn the_linked_users_are_read_from_the_index_and_not_from_the_whole_table()
     let users = m.linked_users();
 
     // From the last id on there are no 20 users left, so both halves are read.
-    let (read, log) = logged(users.linked_users(Uuid::max(), 20)).await;
+    let last = LinkedUser {
+        tenant_id: Uuid::max(),
+        user_id: Uuid::max(),
+    };
+    let (read, log) = logged(users.linked_users(last, 20)).await;
 
     let read = read.expect("the users");
     assert_eq!(read.len(), 20);
@@ -78,7 +82,7 @@ async fn the_linked_users_are_read_from_the_index_and_not_from_the_whole_table()
     assert_eq!(statements.len(), 2, "{log:?}");
     let start = Uuid::from_u128(1 << 127);
     for sql in statements {
-        let values = format!("'{start}', 20");
+        let values = format!("'{start}', '{tenant}', 20");
         for plan in [
             postgres.plan(sql, &values).await,
             postgres.generic_plan(sql, &values).await,

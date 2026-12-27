@@ -42,7 +42,9 @@ use crate::domain::error::DomainError;
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::domain::tenant::test_support::{FakeTenantRepo, mock_enforcer};
 use crate::domain::user::service::{OUTCOME_UNKNOWN, UserService};
-use crate::domain::user::test_support::{FakeIdpUserProvisioner, FakeUserOutcome};
+use crate::domain::user::test_support::{
+    FakeIdpUserProvisioner, FakePendingDeprovisions, FakeUserOutcome,
+};
 
 const USER_SCHEMA: &str = gts_id!("cf.core.am.user.v1~");
 
@@ -59,7 +61,13 @@ async fn mandatory_tenant_type_read_preserves_caller_refusals_before_user_creati
         seed_user_schema(&registry);
         registry.inject(Fault::on(Call::BatchResolve).fail(refusal));
         let idp = Arc::new(FakeIdpUserProvisioner::new());
-        let service = UserService::new(tenants, idp.clone(), registry.clone(), mock_enforcer());
+        let service = UserService::new(
+            tenants,
+            idp.clone(),
+            registry.clone(),
+            mock_enforcer(),
+            no_deletions(),
+        );
 
         let error = service
             .create_user(&ctx(), tenant_id, payload("alice"))
@@ -138,13 +146,27 @@ fn seed_user_schema(registry: &MockTypesRegistry) {
     );
 }
 
+/// The records of a service of its own.
+fn no_deletions() -> Arc<FakePendingDeprovisions> {
+    Arc::new(FakePendingDeprovisions::default())
+}
+
 fn make_service(tenants: Arc<FakeTenantRepo>, idp: Arc<FakeIdpUserProvisioner>) -> UserService {
+    make_service_with_deletions(tenants, idp, no_deletions())
+}
+
+fn make_service_with_deletions(
+    tenants: Arc<FakeTenantRepo>,
+    idp: Arc<FakeIdpUserProvisioner>,
+    deletions: Arc<FakePendingDeprovisions>,
+) -> UserService {
     // Only the mandatory tenant type is needed; User command validation is local.
     UserService::new(
         tenants,
         idp,
         Arc::new(registry_with_test_tenant_type()),
         mock_enforcer(),
+        deletions,
     )
 }
 
@@ -237,7 +259,13 @@ async fn create_user_under_a_tenant_of_a_deleted_type_resolves_its_type() {
     seed_user_schema(&types_registry);
     let idp = Arc::new(FakeIdpUserProvisioner::new());
     idp.set_create_projection(IdpUser::new(Uuid::from_u128(0xABCD), "alice"));
-    let svc = UserService::new(tenants, idp.clone(), types_registry, mock_enforcer());
+    let svc = UserService::new(
+        tenants,
+        idp.clone(),
+        types_registry,
+        mock_enforcer(),
+        no_deletions(),
+    );
 
     svc.create_user(&ctx(), tenant_id, payload("alice"))
         .await
@@ -267,7 +295,13 @@ async fn create_user_happy_path_with_registered_user_schema_returns_projection()
     );
     let registry = Arc::new(registry_with_test_tenant_type());
     seed_user_schema(&registry);
-    let svc = UserService::new(tenants, idp.clone(), registry, mock_enforcer());
+    let svc = UserService::new(
+        tenants,
+        idp.clone(),
+        registry,
+        mock_enforcer(),
+        no_deletions(),
+    );
 
     let projection = svc
         .create_user(&ctx(), tenant_id, payload("alice"))
@@ -441,7 +475,7 @@ async fn create_user_under_restricted_scope_collapses_to_not_found_no_idp_call()
 }
 
 #[tokio::test]
-async fn create_user_rejects_suspended_tenant_with_validation_no_idp_call() {
+async fn create_user_rejects_suspended_tenant_no_idp_call() {
     let tenants = Arc::new(FakeTenantRepo::new());
     let tenant_id = Uuid::from_u128(0x10);
     seed_tenant(&tenants, tenant_id, None, TenantStatus::Suspended, "frozen");
@@ -454,19 +488,16 @@ async fn create_user_rejects_suspended_tenant_with_validation_no_idp_call() {
         .expect_err("suspended tenant must reject");
 
     match err {
-        DomainError::Validation { detail } => {
-            assert!(
-                detail.contains("suspended"),
-                "validation must surface the rejected status; got {detail}"
-            );
+        DomainError::TenantNotActive { status, .. } => {
+            assert_eq!(status, TenantStatus::Suspended);
         }
-        other => panic!("expected Validation, got {other:?}"),
+        other => panic!("expected TenantNotActive, got {other:?}"),
     }
     assert_eq!(idp.create_call_count(), 0);
 }
 
 #[tokio::test]
-async fn create_user_rejects_provisioning_tenant_with_validation_no_idp_call() {
+async fn create_user_rejects_provisioning_tenant_no_idp_call() {
     let tenants = Arc::new(FakeTenantRepo::new());
     let tenant_id = Uuid::from_u128(0x11);
     seed_tenant(
@@ -484,7 +515,7 @@ async fn create_user_rejects_provisioning_tenant_with_validation_no_idp_call() {
         .await
         .expect_err("provisioning tenant must reject");
 
-    assert!(matches!(err, DomainError::Validation { .. }));
+    assert!(matches!(err, DomainError::TenantNotActive { .. }));
     assert_eq!(idp.create_call_count(), 0);
 }
 
@@ -740,7 +771,7 @@ async fn update_user_rejects_suspended_tenant_no_idp_call() {
         )
         .await
         .expect_err("non-Active tenant must reject");
-    assert!(matches!(err, DomainError::Validation { .. }));
+    assert!(matches!(err, DomainError::TenantNotActive { .. }));
     assert_eq!(idp.update_call_count(), 0);
 }
 
@@ -898,7 +929,7 @@ async fn list_users_rejects_deleted_tenant_no_idp_call() {
         .list_users(&ctx(), tenant_id, ListUsersQuery::new(pagination()))
         .await
         .expect_err("deleted tenant must reject");
-    assert!(matches!(err, DomainError::Validation { .. }));
+    assert!(matches!(err, DomainError::TenantNotActive { .. }));
     assert_eq!(idp.list_call_count(), 0);
 }
 
@@ -968,6 +999,9 @@ async fn get_user_rejects_a_record_with_another_id() {
     assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
 }
 
+/// The provider does not write whose record it is, so AM does: somebody has to find
+/// the record and correct it.
+#[tracing_test::traced_test]
 #[tokio::test]
 async fn get_user_with_an_invalid_record_is_not_reported_as_absent() {
     let tenants = Arc::new(FakeTenantRepo::new());
@@ -978,12 +1012,36 @@ async fn get_user_with_an_invalid_record_is_not_reported_as_absent() {
         detail: "no tenant binding".into(),
     });
     let svc = make_service(tenants, idp);
+    let user_id = Uuid::from_u128(0xB5);
 
     let err = svc
-        .get_user(&ctx(), tenant_id, Uuid::from_u128(0xB5))
+        .get_user(&ctx(), tenant_id, user_id)
         .await
         .expect_err("a broken record is an error");
-    assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
+
+    let DomainError::Internal { diagnostic, .. } = &err else {
+        panic!("{err:?}");
+    };
+    logs_assert(|lines| {
+        let of_the_idp = lines.iter().filter(|line| line.contains("digest"));
+        let [line] = of_the_idp.collect::<Vec<_>>()[..] else {
+            return Err(format!("not one line: {lines:?}"));
+        };
+        let whose = [
+            "ERROR".to_owned(),
+            "am.user.audit".to_owned(),
+            format!("tenant_id={tenant_id}"),
+            format!("user_id={user_id}"),
+        ];
+        match whose.iter().find(|part| !line.contains(*part)) {
+            None => Ok(()),
+            Some(part) => Err(format!("no `{part}` in: {line}")),
+        }
+    });
+    // Neither has the text of the provider, and both have its digest.
+    assert!(diagnostic.contains("digest=0x"), "{diagnostic}");
+    assert!(!diagnostic.contains("tenant binding"), "{diagnostic}");
+    assert!(!logs_contain("tenant binding"));
 }
 
 #[tokio::test]
@@ -1452,7 +1510,7 @@ pub(super) mod cleanup {
     use toolkit_odata::{ODataQuery, Page, PageInfo};
     use toolkit_security::SecurityContext;
 
-    use crate::domain::user::pending_deprovision::PendingDeprovisionRepo as _;
+    use crate::domain::user::pending_deprovision::{AttemptId, PendingDeprovisionRepo as _};
     use crate::domain::user::test_support::{FakeUserOutcome, Steps};
 
     // The RG trait boundary is `CanonicalError` (ADR 0005); synthesize the
@@ -1461,6 +1519,20 @@ pub(super) mod cleanup {
     // exercised as in prod.
     #[resource_error(gts_id!("cf.core.resource_group.group.v1~"))]
     struct RgErr;
+
+    /// What Resource Group answers when its policy forbids the call.
+    pub(in crate::domain::user) fn rg_denied() -> CanonicalError {
+        RgErr::permission_denied()
+            .with_reason("ACCESS_DENIED")
+            .create()
+    }
+
+    /// What Resource Group answers to a call that it cannot read.
+    pub(in crate::domain::user) fn rg_invalid() -> CanonicalError {
+        RgErr::invalid_argument()
+            .with_format("no such type")
+            .create()
+    }
 
     fn rg_not_found(code: &str) -> CanonicalError {
         RgErr::not_found(format!("'{code}' not found"))
@@ -1485,7 +1557,7 @@ pub(super) mod cleanup {
 
     pub(in crate::domain::user) struct FakeMembershipRgClient {
         list_behaviour: Mutex<ListBehaviour>,
-        remove_behaviour: RemoveBehaviour,
+        remove_behaviour: Mutex<RemoveBehaviour>,
         removed: Mutex<Vec<(Uuid, String, String)>>,
         list_calls: Mutex<u32>,
         steps: Arc<Steps>,
@@ -1504,7 +1576,7 @@ pub(super) mod cleanup {
             };
             Self {
                 list_behaviour: Mutex::new(ListBehaviour::Pages(vec![page])),
-                remove_behaviour: RemoveBehaviour::Ok,
+                remove_behaviour: Mutex::new(RemoveBehaviour::Ok),
                 removed: Mutex::new(Vec::new()),
                 list_calls: Mutex::new(0),
                 steps: Arc::default(),
@@ -1516,7 +1588,7 @@ pub(super) mod cleanup {
         fn with_paged_groups(pages: Vec<Page<ResourceGroup>>) -> Self {
             Self {
                 list_behaviour: Mutex::new(ListBehaviour::Pages(pages)),
-                remove_behaviour: RemoveBehaviour::Ok,
+                remove_behaviour: Mutex::new(RemoveBehaviour::Ok),
                 removed: Mutex::new(Vec::new()),
                 list_calls: Mutex::new(0),
                 steps: Arc::default(),
@@ -1538,18 +1610,28 @@ pub(super) mod cleanup {
         }
 
         fn with_remove_behaviour(mut self, behaviour: RemoveBehaviour) -> Self {
-            self.remove_behaviour = behaviour;
+            self.remove_behaviour = Mutex::new(behaviour);
             self
         }
 
         fn with_list_error(error: CanonicalError) -> Self {
             Self {
                 list_behaviour: Mutex::new(ListBehaviour::Error(error)),
-                remove_behaviour: RemoveBehaviour::Ok,
+                remove_behaviour: Mutex::new(RemoveBehaviour::Ok),
                 removed: Mutex::new(Vec::new()),
                 list_calls: Mutex::new(0),
                 steps: Arc::default(),
             }
+        }
+
+        /// Fail every listing of the groups from now on.
+        pub fn fail_listings(&self, error: CanonicalError) {
+            *self.list_behaviour.lock().expect("lock") = ListBehaviour::Error(error);
+        }
+
+        /// Fail every removal of a member from now on.
+        pub fn fail_removals(&self, error: CanonicalError) {
+            *self.remove_behaviour.lock().expect("lock") = RemoveBehaviour::Error(error);
         }
 
         fn removed_snapshot(&self) -> Vec<(Uuid, String, String)> {
@@ -1610,7 +1692,7 @@ pub(super) mod cleanup {
             if self.steps.run("resource_group", || ()).await.is_none() {
                 return Err(CanonicalError::service_unavailable().create());
             }
-            match &self.remove_behaviour {
+            match &*self.remove_behaviour.lock().expect("lock") {
                 RemoveBehaviour::Ok => Ok(()),
                 RemoveBehaviour::NotFound => Err(rg_not_found("membership")),
                 RemoveBehaviour::Error(e) => Err(e.clone()),
@@ -1706,8 +1788,14 @@ pub(super) mod cleanup {
         // unavailable" }` before the RG-cleanup path ever runs.
         let types_registry = Arc::new(registry_with_test_tenant_type());
         let rg: Arc<dyn ResourceGroupClient + Send + Sync> = rg;
-        UserService::new(tenants, idp, types_registry, mock_enforcer())
-            .with_rg_membership_cleanup(rg)
+        UserService::new(
+            tenants,
+            idp,
+            types_registry,
+            mock_enforcer(),
+            no_deletions(),
+        )
+        .with_rg_membership_cleanup(rg)
     }
 
     fn user_group(id: Uuid, tenant_id: Uuid) -> ResourceGroup {
@@ -1829,10 +1917,10 @@ pub(super) mod cleanup {
             .delete_user(&ctx(), tenant_id, user_id)
             .await
             .expect_err("transport error must surface");
-        match err {
-            DomainError::ServiceUnavailable { .. } => {}
-            other => panic!("expected ServiceUnavailable, got {other:?}"),
-        }
+        assert!(
+            matches!(err, DomainError::UserCleanupPending { .. }),
+            "the user is deleted: {err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1930,10 +2018,10 @@ pub(super) mod cleanup {
             .delete_user(&ctx(), tenant_id, user_id)
             .await
             .expect_err("remove transport error must surface");
-        match err {
-            DomainError::ServiceUnavailable { .. } => {}
-            other => panic!("expected ServiceUnavailable, got {other:?}"),
-        }
+        assert!(
+            matches!(err, DomainError::UserCleanupPending { .. }),
+            "the user is deleted: {err:?}"
+        );
     }
 
     /// The provider refuses to delete a user it does not manage. That user
@@ -1955,7 +2043,7 @@ pub(super) mod cleanup {
             tenant_id,
             Arc::clone(&idp),
             Arc::clone(&lifecycle),
-            Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default()),
+            Arc::new(FakePendingDeprovisions::default()),
         )
         .with_rg_membership_cleanup(Arc::clone(&rg) as Arc<dyn ResourceGroupClient + Send + Sync>);
 
@@ -1981,10 +2069,9 @@ pub(super) mod cleanup {
         let user_id = Uuid::from_u128(0xB8);
         let idp = Arc::new(FakeIdpUserProvisioner::new());
         let lifecycle = RecordingLifecycle::answering(Ok(()));
-        let pending =
-            Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+        let pending = Arc::new(FakePendingDeprovisions::default());
         pending
-            .begin(tenant_id, user_id, Uuid::from_u128(0xA1))
+            .begin(tenant_id, user_id, AttemptId::issue(), &(&ctx()).into())
             .await
             .expect("record the first attempt");
         let rg = Arc::new(FakeMembershipRgClient::with_groups(vec![user_group(
@@ -2053,7 +2140,7 @@ async fn every_registry_read_names_the_requests_caller() {
     let registry = Arc::new(registry_with_test_tenant_type());
     seed_user_schema(&registry);
     let spy = CallerSpy::for_requests(registry);
-    let svc = UserService::new(tenants, idp, spy.clone(), mock_enforcer());
+    let svc = UserService::new(tenants, idp, spy.clone(), mock_enforcer(), no_deletions());
 
     for n in [1, 2] {
         let ctx = caller_in(n, ctx_subject_root());
@@ -2169,7 +2256,7 @@ async fn delete_user_hook_failure_is_retryable_and_the_retry_redelivers() {
             .await
             .expect_err("a failing hook fails the delete");
         assert!(
-            matches!(err, DomainError::ServiceUnavailable { .. }),
+            matches!(err, DomainError::UserCleanupPending { .. }),
             "{err:?}"
         );
     }
@@ -2207,13 +2294,11 @@ fn gated_service(
     tenant_id: Uuid,
     idp: Arc<FakeIdpUserProvisioner>,
     lifecycle: Arc<RecordingLifecycle>,
-    pending: Arc<crate::domain::user::test_support::FakePendingDeprovisions>,
+    pending: Arc<FakePendingDeprovisions>,
 ) -> UserService {
     let tenants = Arc::new(FakeTenantRepo::new());
     seed_tenant(&tenants, tenant_id, None, TenantStatus::Active, "acme");
-    make_service(tenants, idp)
-        .with_principal_lifecycle(lifecycle)
-        .with_pending_deprovisions(pending)
+    make_service_with_deletions(tenants, idp, pending).with_principal_lifecycle(lifecycle)
 }
 
 #[tokio::test]
@@ -2225,7 +2310,7 @@ async fn delete_user_of_another_tenant_is_a_silent_no_op() {
     let tenant_id = Uuid::from_u128(0x50);
     let idp = Arc::new(FakeIdpUserProvisioner::new());
     let lifecycle = RecordingLifecycle::answering(Ok(()));
-    let pending = Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+    let pending = Arc::new(FakePendingDeprovisions::default());
     let svc = gated_service(tenant_id, idp.clone(), lifecycle.clone(), pending.clone());
     let stranger = Uuid::from_u128(0x5050);
 
@@ -2271,8 +2356,7 @@ async fn an_unanswered_membership_check_fails_the_deletion_and_changes_nothing()
         seed_member(&idp, user_id);
         idp.set_get_failure(failure);
         let lifecycle = RecordingLifecycle::answering(Ok(()));
-        let pending =
-            Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+        let pending = Arc::new(FakePendingDeprovisions::default());
         let svc = gated_service(tenant_id, idp.clone(), lifecycle.clone(), pending.clone());
 
         let err = svc
@@ -2301,7 +2385,7 @@ async fn a_retry_finishes_a_deletion_the_idp_already_carried_out() {
             detail: "hook store down".to_owned(),
         },
     ));
-    let pending = Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+    let pending = Arc::new(FakePendingDeprovisions::default());
     let svc = gated_service(tenant_id, idp.clone(), lifecycle.clone(), pending.clone());
 
     let err = svc
@@ -2309,7 +2393,7 @@ async fn a_retry_finishes_a_deletion_the_idp_already_carried_out() {
         .await
         .expect_err("the failing hook fails the delete");
     assert!(
-        matches!(err, DomainError::ServiceUnavailable { .. }),
+        matches!(err, DomainError::UserCleanupPending { .. }),
         "{err:?}"
     );
     assert!(
@@ -2364,7 +2448,7 @@ async fn an_idp_failure_keeps_the_deletion_recorded() {
     seed_member(&idp, user_id);
     idp.set_delete_outcome(FakeUserOutcome::Unavailable);
     let lifecycle = RecordingLifecycle::answering(Ok(()));
-    let pending = Arc::new(crate::domain::user::test_support::FakePendingDeprovisions::default());
+    let pending = Arc::new(FakePendingDeprovisions::default());
     let svc = gated_service(tenant_id, idp, lifecycle.clone(), pending.clone());
 
     svc.delete_user(&ctx(), tenant_id, user_id)

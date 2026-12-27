@@ -41,7 +41,8 @@ use crate::domain::error::DomainError;
 use crate::domain::tenant::TenantContext;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::user::point_read::{PARALLEL_READS, PointReadFailure, UserPointRead};
-use crate::domain::user::service as user;
+use crate::domain::user::service::pep::actions as user_actions;
+use crate::domain::user::viewer::{Failure, FailureKind, tenant_with_users};
 use crate::domain::user_group::model::UserGroupModel;
 use crate::domain::user_group::repo::UserGroupRepo;
 use crate::domain::user_group::service::{pep as group_pep, require_active_tenant};
@@ -101,15 +102,14 @@ impl DirectoryService {
     ) -> Result<Vec<IdpUser>, DomainError> {
         let asked = user_ids.len();
         let answer = async {
-            let action = user::pep::actions::LIST;
-            let tenant = self.tenant_with_users(ctx, action, tenant_id).await?;
+            let tenant = self.tenant(ctx, user_actions::LIST, tenant_id).await?;
             let read = |user_id| self.users.read(ctx, &tenant, user_id);
             let mut reads = stream::iter(user_ids)
                 .map(read)
                 .buffer_unordered(PARALLEL_READS);
             let mut found = Vec::with_capacity(asked);
             // The first failure ends the question and drops the reads that still run.
-            while let Some(user) = reads.try_next().await? {
+            while let Some(user) = reads.try_next().await.map_err(|err| of_provider(&err))? {
                 found.extend(user);
             }
             Ok(found)
@@ -142,14 +142,15 @@ impl DirectoryService {
                 |request| request,
             )
             .await
-            .map_err(Failure::because("policy"))?;
+            .map_err(Failure::because(FailureKind::Policy))?;
             // Without it an unknown tenant would be an empty answer for a viewer
             // whose scope covers more than one tenant.
             require_active_tenant(&*self.tenants, &scope, tenant_id)
                 .await
-                .map_err(Failure::of_tenant)?;
+                .map_err(Failure::because(FailureKind::Tenant))
+                .map_err(hide_tenant)?;
             let groups = self.groups.find_many(&scope, tenant_id, &group_ids).await;
-            groups.map_err(Failure::because("database"))
+            groups.map_err(Failure::because(FailureKind::Database))
         };
         in_time("get_groups", tenant_id, group_ids.len(), answer).await
     }
@@ -170,25 +171,24 @@ impl DirectoryService {
         user_id: Uuid,
     ) -> Result<bool, DomainError> {
         let answer = async {
-            let action = user::pep::actions::TENANT_VERIFY;
-            let tenant = self.tenant_with_users(ctx, action, tenant_id).await?;
-            Ok(self.users.read(ctx, &tenant, user_id).await?.is_some())
+            let action = user_actions::TENANT_VERIFY;
+            let tenant = self.tenant(ctx, action, tenant_id).await?;
+            let user = self.users.read(ctx, &tenant, user_id).await;
+            Ok(user.map_err(|err| of_provider(&err))?.is_some())
         };
         in_time("is_user_in_tenant", tenant_id, 1, answer).await
     }
 
     /// The tenant, if the viewer may do `action` with its users.
-    async fn tenant_with_users(
+    async fn tenant(
         &self,
         ctx: &SecurityContext,
         action: &str,
         tenant_id: Uuid,
     ) -> Result<TenantContext, Failure> {
-        let scope = user::authorize(&self.enforcer, ctx, action, tenant_id)
+        tenant_with_users(&self.users, &self.enforcer, ctx, action, tenant_id)
             .await
-            .map_err(Failure::because("policy"))?;
-        let tenant = self.users.resolve_tenant(ctx, &scope, tenant_id).await;
-        tenant.map_err(Failure::of_tenant)
+            .map_err(hide_tenant)
     }
 }
 
@@ -205,18 +205,21 @@ async fn in_time<T>(
         Ok(Err(failure)) => failure,
         Err(_elapsed) => {
             let late = "the users or groups could not be read in time";
-            Failure::because("budget")(DomainError::service_unavailable(late))
+            Failure::because(FailureKind::Budget)(DomainError::service_unavailable(late))
         }
     };
+    let failure = kind.as_str();
     let reason = error.for_log();
+    let caused_by = error.policy_failure();
     if is_outage(&error) {
         tracing::warn!(
             target: "am.domain",
             question,
             %tenant_id,
             asked,
-            failure = kind,
+            failure,
             %reason,
+            caused_by,
             "a question of a viewer about users or groups has no answer"
         );
     } else if !is_about_the_viewer(&error) {
@@ -225,8 +228,9 @@ async fn in_time<T>(
             question,
             %tenant_id,
             asked,
-            failure = kind,
+            failure,
             %reason,
+            caused_by,
             "a question of a viewer about users or groups has no answer, and asking again may \
              not help"
         );
@@ -246,57 +250,43 @@ fn is_about_the_viewer(err: &DomainError) -> bool {
     matches!(err, CrossTenantDenied { .. } | RegistryRefusedCaller(_))
 }
 
-/// Why a question has no answer: the kind of the failure for the log, and the error.
-#[domain_model]
-struct Failure {
-    kind: &'static str,
-    error: Box<DomainError>,
-}
-
-impl Failure {
-    fn because(kind: &'static str) -> impl FnOnce(DomainError) -> Self {
-        move |error| Self {
-            kind,
-            error: Box::new(error),
-        }
+/// The tenant cannot be used. The viewer must not learn why it is so, except when their
+/// credential is not accepted. A failure of another step stays as it is.
+fn hide_tenant(failure: Failure) -> Failure {
+    if failure.kind != FailureKind::Tenant {
+        return failure;
     }
-
-    /// The tenant cannot be used. The viewer must not learn why it is so, except when
-    /// their credential is not accepted.
-    fn of_tenant(err: DomainError) -> Self {
-        let refused = matches!(
-            err,
-            DomainError::NotFound { .. }
-                | DomainError::Validation { .. }
-                | DomainError::RegistryRefusedCaller(CanonicalError::PermissionDenied { .. })
-        );
-        let err = if refused {
-            DomainError::CrossTenantDenied {
-                cause: Some(Box::new(err)),
-            }
-        } else {
-            err
-        };
-        Self::because("tenant")(err)
+    let refused = matches!(
+        *failure.error,
+        DomainError::NotFound { .. }
+            | DomainError::TenantNotActive { .. }
+            | DomainError::RegistryRefusedCaller(CanonicalError::PermissionDenied { .. })
+    );
+    if !refused {
+        return failure;
     }
+    let error = Box::new(DomainError::CrossTenantDenied {
+        cause: Some(failure.error),
+    });
+    Failure { error, ..failure }
 }
 
 /// The text of the provider stays behind, because it can name the user. No failure of
 /// the provider is about the credential of the viewer: it does not tell that apart.
-impl From<PointReadFailure> for Failure {
-    fn from(failure: PointReadFailure) -> Self {
-        let kind = failure.kind();
-        let error = match failure {
-            PointReadFailure::Provider(IdpUserOperationFailure::Unavailable { .. }) => {
-                DomainError::IdpUnavailable {
-                    detail: "the identity provider did not answer".to_owned(),
-                }
+fn of_provider(failure: &PointReadFailure) -> Failure {
+    let kind = FailureKind::from(failure);
+    let error = match failure {
+        PointReadFailure::Provider(IdpUserOperationFailure::Unavailable { .. }) => {
+            DomainError::IdpUnavailable {
+                detail: "the identity provider did not answer".to_owned(),
             }
-            // It fails in the same way next time.
-            _ => DomainError::internal("the identity provider could not read a user"),
-        };
-        Self::because(kind)(error)
-    }
+        }
+        // It fails in the same way next time.
+        PointReadFailure::Provider(_) | PointReadFailure::AnotherRecord(_) => {
+            DomainError::internal("the identity provider could not read a user")
+        }
+    };
+    Failure::because(kind)(error)
 }
 
 #[cfg(test)]

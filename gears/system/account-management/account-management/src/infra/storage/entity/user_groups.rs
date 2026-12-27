@@ -20,7 +20,7 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub id: Uuid,
     pub name: String,
-    /// [`crate::domain::user_group::model::group_name_key`] of `name`, unique
+    /// [`crate::domain::user_group::model::GroupName::key`] of `name`, unique
     /// in the tenant. It stays in the storage layer.
     pub name_key: String,
     /// `0=active, 1=deleting`, see

@@ -1,5 +1,9 @@
+use std::time::Duration;
+
 use async_trait::async_trait;
 use gts::GtsTypeId;
+use serde_json::json;
+use time::OffsetDateTime;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_odata::filter::FilterField;
 use toolkit_odata::{ODataQuery, Page};
@@ -7,8 +11,8 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::{
-    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroupDeletion, UserGroupDeletionOutcome,
-    UserGroupFilterField, UserGroupState, UserGroupWriteOptions,
+    CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupDeletion,
+    UserGroupDeletionOutcome, UserGroupFilterField, UserGroupState, UserGroupWriteOptions,
 };
 use crate::{
     AccountManagementClient, CreateTenantRequest, IdpNewUser, IdpServiceAccountCredentials,
@@ -52,17 +56,16 @@ fn a_state_has_a_stable_spelling() {
 #[test]
 fn a_deletion_has_a_reason_only_when_it_is_blocked() {
     let (operation, group) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let has_assignments = "USER_GROUP_HAS_ASSIGNMENTS";
+    let blocked = UserGroupDeletionOutcome::Blocked {
+        reason: has_assignments.to_owned(),
+    };
     for (outcome, reason, expected) in [
         (UserGroupDeletionOutcome::Pending, None, "pending"),
-        (
-            UserGroupDeletionOutcome::Blocked,
-            Some("USER_GROUP_HAS_ASSIGNMENTS"),
-            "blocked",
-        ),
+        (blocked, Some(has_assignments), "blocked"),
         (UserGroupDeletionOutcome::Deleted, None, "deleted"),
     ] {
-        let deletion =
-            UserGroupDeletion::new(operation, group, outcome, reason.map(ToOwned::to_owned));
+        let deletion = UserGroupDeletion::new(operation, group, outcome);
         let mut json = serde_json::json!({
             "operation_id": operation,
             "group_id": group,
@@ -75,6 +78,46 @@ fn a_deletion_has_a_reason_only_when_it_is_blocked() {
         let read: UserGroupDeletion = serde_json::from_value(json).expect("a deletion");
         assert_eq!(read, deletion);
     }
+}
+
+/// The type has no place for a contradiction, also when it is read.
+#[test]
+fn a_blocked_deletion_cannot_be_read_without_its_reason() {
+    let ids = json!({ "operation_id": Uuid::from_u128(1), "group_id": Uuid::from_u128(2) });
+    let with = |field: &str, value: &str| {
+        let mut json = ids.clone();
+        json[field] = value.into();
+        serde_json::from_value::<UserGroupDeletion>(json)
+    };
+
+    let err = with("outcome", "blocked").expect_err("no reason");
+    assert!(err.to_string().contains("reason"), "{err}");
+    let err = with("reason", "USER_GROUP_HAS_ASSIGNMENTS").expect_err("no outcome");
+    assert!(err.to_string().contains("outcome"), "{err}");
+}
+
+#[test]
+fn every_field_of_a_group_can_be_set() {
+    let (id, tenant) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let created = OffsetDateTime::UNIX_EPOCH + Duration::from_mins(1);
+    let updated = OffsetDateTime::UNIX_EPOCH + Duration::from_mins(2);
+
+    let group = UserGroup::new(id, tenant, "Admins")
+        .with_state(UserGroupState::Deleting)
+        .with_version(7)
+        .with_created_at(created)
+        .with_updated_at(updated);
+
+    let expected = json!({
+        "id": id,
+        "tenant_id": tenant,
+        "name": "Admins",
+        "state": "deleting",
+        "version": 7,
+        "created_at": "1970-01-01T00:01:00Z",
+        "updated_at": "1970-01-01T00:02:00Z",
+    });
+    assert_eq!(serde_json::to_value(&group).expect("JSON"), expected);
 }
 
 /// Other gears implement the client in their tests. A client written before

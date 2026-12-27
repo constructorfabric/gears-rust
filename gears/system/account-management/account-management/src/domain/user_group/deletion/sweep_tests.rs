@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use toolkit_macros::domain_model;
 
 use super::UserGroupDeletionSweep;
-use crate::domain::error::DomainError;
+use crate::domain::error::{DomainError, UnfinishedChange};
 use crate::domain::ports::metrics::UserGroupDeletionMetricsPort;
 use crate::domain::ports::metrics::UserGroupDeletionSweepOutcome::{
     self, Blocked, Broken, Deleted, Superseded, Undecided,
@@ -124,6 +124,56 @@ async fn every_deletion_gets_its_verdict_and_what_fails_comes_last() {
     // Never give up: what is unfinished is there again.
     f.pass().await;
     assert_eq!(f.swept(), HashMap::from([(Deleted, 4)]));
+}
+
+#[tokio::test]
+async fn a_panic_concerns_one_deletion_only() {
+    let f = fixture();
+    let [broken, free] = [(); 2].map(|()| f.asked.store().group_id);
+    f.asked.say([Verdict::Panics]);
+
+    f.pass().await;
+
+    let expected = [
+        Step::AskAuthority(broken),
+        Step::Postpone(broken),
+        Step::AskAuthority(free),
+        Step::End(free, false, false),
+    ];
+    assert_eq!(f.asked.take_steps(), expected);
+    assert_eq!(f.swept(), HashMap::from([(Broken, 1), (Deleted, 1)]));
+}
+
+/// Somebody holds the write row of a tenant. Each attempt there waits ten seconds,
+/// and a pass has 180: the deletions of the other tenants would never get a turn.
+#[tokio::test]
+async fn a_blocked_tenant_costs_one_attempt_and_goes_behind_the_others() {
+    let f = fixture();
+    let [first, second, third] = [(); 3].map(|()| f.asked.store().group_id);
+    let elsewhere = f.asked.store_elsewhere().group_id;
+    let blocked = DomainError::ServiceUnavailable {
+        detail: "too many changes".to_owned(),
+        retry_after: None,
+        cause: Some(Box::new(UnfinishedChange::TenantBusy)),
+    };
+    f.asked.ends.lock().unwrap().push_back(Err(blocked));
+
+    f.pass().await;
+
+    let expected = [
+        Step::AskAuthority(first),
+        Step::End(first, false, false),
+        Step::Postpone(first),
+        Step::Postpone(second),
+        Step::Postpone(third),
+        Step::AskAuthority(elsewhere),
+        Step::End(elsewhere, false, false),
+    ];
+    assert_eq!(f.asked.take_steps(), expected);
+    assert_eq!(f.swept(), HashMap::from([(Undecided, 1), (Deleted, 1)]));
+
+    f.pass().await;
+    assert_eq!(f.swept(), HashMap::from([(Deleted, 3)]), "the next pass");
 }
 
 /// It looks like a grant authority that is down as long as nobody counts it
@@ -245,4 +295,24 @@ async fn a_store_that_cannot_be_read_changes_no_gauge_and_ends_nothing() {
     assert!(f.swept().is_empty());
     assert!(logs_contain("could not be counted"));
     assert!(logs_contain("could not be read"));
+}
+
+/// No deletion of any tenant ends any more, and waiting does not help.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_store_that_refuses_to_be_read_is_an_error_and_counts() {
+    let f = fixture();
+    f.asked.store();
+    *f.asked.refuses.lock().unwrap() = true;
+
+    f.pass().await;
+
+    assert_eq!(f.swept(), HashMap::from([(Broken, 1)]));
+    logs_assert(|lines| {
+        let is_error = |line: &&&str| line.contains("ERROR") && line.contains("no right to read");
+        match lines.iter().filter(is_error).count() {
+            1 => Ok(()),
+            errors => Err(format!("{errors} errors: {lines:?}")),
+        }
+    });
 }

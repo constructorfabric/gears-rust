@@ -3,6 +3,7 @@
 use sea_orm::DbErr;
 
 use crate::domain::error::DomainError;
+use crate::infra::error_conv::is_lock_timeout;
 
 /// Result of an acquire / renew / release call against a lease row.
 ///
@@ -46,8 +47,13 @@ impl From<CoordError> for DomainError {
     ///   distinct code so dashboards can split mid-flight takeover
     ///   from "peer already running" without overloading either.
     /// * `Db(_)` → routes through the canonical
-    ///   [`From<toolkit_db::DbError> for DomainError`] ladder.
+    ///   [`From<toolkit_db::DbError> for DomainError`] ladder, but the end of
+    ///   the wait for the row of the lease is no defect: the next attempt can
+    ///   find it free.
     fn from(err: CoordError) -> Self {
+        if err.db_err().is_some_and(is_lock_timeout) {
+            return DomainError::service_unavailable("somebody else has locked the lease");
+        }
         match err {
             CoordError::LeaseHeld => DomainError::IntegrityCheckInProgress,
             CoordError::LeaseLost => DomainError::IntegrityCheckLeaseLost,

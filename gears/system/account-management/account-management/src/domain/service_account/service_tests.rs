@@ -307,7 +307,7 @@ async fn create_on_missing_tenant_is_not_found_without_calling_provider() {
 }
 
 #[tokio::test]
-async fn create_on_suspended_tenant_is_validation_without_calling_provider() {
+async fn create_on_suspended_tenant_is_refused_without_calling_provider() {
     let tenants = Arc::new(FakeTenantRepo::new());
     let tenant_id = Uuid::from_u128(0x3);
     seed_tenant(&tenants, tenant_id, TenantStatus::Suspended, "acme");
@@ -319,7 +319,7 @@ async fn create_on_suspended_tenant_is_validation_without_calling_provider() {
         .await
         .expect_err("non-Active tenant is rejected");
 
-    assert!(matches!(err, DomainError::Validation { .. }));
+    assert!(matches!(err, DomainError::TenantNotActive { .. }));
     assert_eq!(idp.create_call_count(), 0);
 }
 

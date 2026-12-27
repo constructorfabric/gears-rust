@@ -13,8 +13,10 @@ use toolkit_gts::gts_id;
 
 use account_management_sdk::USER_GROUP_RESOURCE_TYPE;
 use toolkit_canonical_errors::{CanonicalError, InvalidArgument};
+use uuid::Uuid;
 
-use crate::domain::error::{DomainError, UnsupportedResource};
+use crate::domain::error::{DomainError, UnsupportedResource, UserGroupConflictReason};
+use crate::domain::tenant::model::TenantStatus;
 
 /// Run a `DomainError` through the single canonical ladder.
 fn round_trip(d: DomainError) -> CanonicalError {
@@ -49,13 +51,28 @@ fn validation_maps_to_invalid_argument_with_tenant_resource() {
     );
 }
 
+/// Only AM tells the two apart. The client gets the same answer as before.
+#[test]
+fn an_inactive_tenant_maps_like_a_request_that_is_not_valid() {
+    let tenant_id = Uuid::from_u128(0xA);
+    let not_active = round_trip(DomainError::TenantNotActive {
+        tenant_id,
+        status: TenantStatus::Suspended,
+    });
+    let not_valid = round_trip(DomainError::Validation {
+        detail: format!("tenant {tenant_id} is not active (status=suspended)"),
+    });
+    assert_eq!(not_active.status_code(), 400);
+    assert_eq!(format!("{not_active:?}"), format!("{not_valid:?}"));
+}
+
 #[test]
 fn metadata_validation_maps_to_invalid_argument_with_metadata_resource() {
     // Pins the split introduced for the REST surface: metadata-content
     // failures (malformed `type_id`, null body, GTS body validation
     // failure) MUST carry the metadata GTS resource type on the
-    // canonical envelope. The tenant-state guards keep `Validation`
-    // (and `TenantResource`) — see `validation_maps_to_invalid_argument_with_tenant_resource`
+    // canonical envelope. The tenant-state guards of metadata keep
+    // `Validation` (and `TenantResource`) — see `validation_maps_to_invalid_argument_with_tenant_resource`
     // above for the sibling pin.
     let canonical = round_trip(DomainError::MetadataValidation {
         detail: "metadata value must not be null".to_owned(),
@@ -620,12 +637,16 @@ fn metadata_version_mismatch_maps_to_aborted_409_with_reason() {
 
 #[test]
 fn user_group_conflict_maps_to_aborted_409_with_its_reason() {
-    for reason in [
-        "GROUP_DELETING",
-        "USER_GROUP_HAS_ASSIGNMENTS",
-        "GROUP_NAME_TAKEN",
-        "GROUP_CHANGED",
-        "USER_DELETION_PENDING",
+    use UserGroupConflictReason::{
+        GroupChanged, GroupDeleting, HasAssignments, KeyReused, NameTaken, UserDeletionPending,
+    };
+    for (reason, token) in [
+        (GroupDeleting, "GROUP_DELETING"),
+        (HasAssignments, "USER_GROUP_HAS_ASSIGNMENTS"),
+        (NameTaken, "GROUP_NAME_TAKEN"),
+        (GroupChanged, "GROUP_CHANGED"),
+        (UserDeletionPending, "USER_DELETION_PENDING"),
+        (KeyReused, "IDEMPOTENCY_KEY_REUSED"),
     ] {
         let canonical = round_trip(DomainError::UserGroupConflict {
             reason,
@@ -637,7 +658,7 @@ fn user_group_conflict_maps_to_aborted_409_with_its_reason() {
         let CanonicalError::Aborted { ctx, .. } = canonical else {
             panic!("expected Aborted variant");
         };
-        assert_eq!(ctx.reason, reason);
+        assert_eq!(ctx.reason, token);
     }
 }
 
@@ -659,22 +680,6 @@ fn user_group_precondition_failed_maps_to_412() {
     assert_eq!(ctx.violations[0].subject, "request");
     assert_eq!(ctx.violations[0].type_, "PRECONDITION_FAILED");
     assert_eq!(ctx.violations[0].description, "stale version");
-}
-
-#[test]
-fn user_group_precondition_required_maps_to_428() {
-    let canonical = round_trip(DomainError::UserGroupPreconditionRequired {
-        detail: "no If-Match".to_owned(),
-    });
-    assert_eq!(canonical.status_code(), 428);
-    assert_eq!(canonical.resource_type(), Some(USER_GROUP_RESOURCE_TYPE));
-    let CanonicalError::FailedPrecondition { ctx, .. } = canonical else {
-        panic!("expected FailedPrecondition variant");
-    };
-    assert_eq!(ctx.violations.len(), 1);
-    assert_eq!(ctx.violations[0].subject, "request");
-    assert_eq!(ctx.violations[0].type_, "PRECONDITION_REQUIRED");
-    assert_eq!(ctx.violations[0].description, "no If-Match");
 }
 
 // ---------------------------------------------------------------------------

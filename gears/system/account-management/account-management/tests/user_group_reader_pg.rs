@@ -45,13 +45,12 @@ use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use common::driver_log::logged;
-use common::groups::UnkeyedGroups;
+use common::groups::{UnkeyedGroups, group_name};
 use common::membership::{Members, assert_fresh};
 use common::pg::{PgHarness, bring_up_postgres};
 use common::reader::{
-    a_confirmed_removal_is_seen_through_another_pool,
-    a_read_without_a_free_connection_ends_in_time, a_statement_without_an_answer_is_unavailable,
-    the_plugin_passes_the_suite,
+    a_confirmed_removal_is_seen_through_another_pool, a_missing_table_is_inconsistent,
+    a_read_without_a_free_connection_ends_in_time, the_plugin_passes_the_suite,
 };
 use common::resolver::{groups_of, resolver};
 use common::{DELETED, Harness, allow_all, pool, seed_active_child, sorted, stamp_retention_claim};
@@ -108,10 +107,10 @@ async fn a_read_ends_in_time_when_every_connection_is_taken() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_missing_table_is_unavailable() {
+async fn an_answer_without_a_table_is_inconsistent() {
     let (harness, postgres) = database().await;
     let without_tables = pool(&postgres.empty_database().await, 1).await;
-    a_statement_without_an_answer_is_unavailable(harness, without_tables).await;
+    a_missing_table_is_inconsistent(harness, without_tables).await;
 }
 
 /// The statement has reached the database and waits there.
@@ -212,7 +211,7 @@ async fn dropped_requests_of_a_blocked_tenant_leave_connections_to_the_reader() 
             let (scope, now) = (allow_all(), OffsetDateTime::now_utc());
             let repo = &m.harness.repo;
             let delete =
-                repo.schedule_deletion(&scope, blocked, Uuid::nil(), now, None, Box::new(|| {}));
+                repo.schedule_deletion(&scope, blocked, Uuid::nil(), now, None, Box::new(|_| {}));
             tokio::time::timeout(PATIENCE, delete).await.map(drop)
         };
         dropped.expect_err("the tenant is blocked");
@@ -297,7 +296,7 @@ fn new_group(tenant_id: Uuid) -> NewUserGroup {
     NewUserGroup {
         tenant_id,
         id,
-        name: id.to_string(),
+        name: group_name(&id.to_string()),
     }
 }
 
@@ -323,7 +322,7 @@ async fn writers(m: &Members, tenants: &[Uuid]) -> Vec<Writer> {
         writers.push(Box::pin(async move {
             let scope = allow_all();
             let deleted =
-                repo.schedule_deletion(&scope, leaving, Uuid::nil(), now, None, Box::new(|| {}));
+                repo.schedule_deletion(&scope, leaving, Uuid::nil(), now, None, Box::new(|_| {}));
             deleted.await.map(drop)
         }));
         let worker = Uuid::new_v4();
@@ -343,7 +342,7 @@ async fn writers(m: &Members, tenants: &[Uuid]) -> Vec<Writer> {
         writers.push(Box::pin(async move {
             let scope = allow_all();
             let outcome = repo
-                .hard_delete_one(&scope, gone, worker, false, Box::new(|| {}))
+                .hard_delete_one(&scope, gone, worker, false, Box::new(|_| {}))
                 .await?;
             assert_eq!(outcome, HardDeleteOutcome::Cleaned);
             Ok(())

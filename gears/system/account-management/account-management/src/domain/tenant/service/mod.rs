@@ -96,6 +96,7 @@ use toolkit_odata::{ODataQuery, Page};
 use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryApi};
 
 use crate::config::AccountManagementConfig;
+use crate::domain::after_commit::CommitOutcome;
 use crate::domain::error::DomainError;
 use crate::domain::idp::ProvisionFailureExt;
 use crate::domain::metrics::{
@@ -2361,7 +2362,7 @@ impl<R: TenantRepo> TenantService<R> {
         // The deletion goes on when the caller goes away, and a repeated one is
         // silent. So the line is written with the commit and not from here.
         // It stands for an event until the platform has an event bus.
-        let audit = Box::new(move || {
+        let audit = Box::new(move |commit: CommitOutcome| {
             tracing::info!(
                 target: "am.events",
                 kind = "tenantStateChanged",
@@ -2371,6 +2372,7 @@ impl<R: TenantRepo> TenantService<R> {
                 tenant_id = %tenant_id,
                 event = "soft_delete_requested",
                 retention_secs,
+                outcome = commit.as_str(),
                 "am tenant state changed"
             );
         });

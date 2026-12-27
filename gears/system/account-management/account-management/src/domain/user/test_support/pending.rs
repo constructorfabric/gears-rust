@@ -1,6 +1,6 @@
 //! In-memory [`PendingDeprovisionRepo`] for service-level tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,13 +9,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::steps::Steps;
-use crate::domain::after_commit::AfterCommit;
-use crate::domain::error::DomainError;
+use crate::domain::after_commit::{AfterCommit, CommitOutcome};
+use crate::domain::error::{DomainError, UnfinishedChange};
 use crate::domain::user::pending_deprovision::{
-    Confirmation, DeletionBacklog, DeletionPhase, PendingDeletion, PendingDeprovisionRepo,
-    SETTLE_AFTER,
+    AttemptId, Confirmation, DeletionBacklog, DeletionPhase, PendingDeletion,
+    PendingDeprovisionRepo, SETTLE_AFTER,
 };
-use crate::domain::user_group::audit::AuditActor;
+use crate::domain::user_group::audit::RequestedBy;
 
 type Key = (Uuid, Uuid);
 
@@ -25,7 +25,9 @@ pub struct FakePendingDeprovisions {
     rows: Mutex<HashMap<Key, PendingDeletion>>,
     now: Mutex<OffsetDateTime>,
     /// Who was behind each confirmation.
-    confirmed_by: Mutex<Vec<Option<AuditActor>>>,
+    confirmed_by: Mutex<Vec<Option<RequestedBy>>>,
+    /// The tenants whose write row somebody holds.
+    blocked: Mutex<HashSet<Uuid>>,
     steps: Arc<Steps>,
 }
 
@@ -41,6 +43,7 @@ impl FakePendingDeprovisions {
             rows: Mutex::default(),
             now: Mutex::new(OffsetDateTime::UNIX_EPOCH),
             confirmed_by: Mutex::default(),
+            blocked: Mutex::default(),
             steps,
         }
     }
@@ -63,6 +66,7 @@ impl FakePendingDeprovisions {
             user_id,
             phase,
             attempt_id: None,
+            requested_by: None,
             created_at: now,
             updated_at: now,
             confirmed_at: (phase != DeletionPhase::Pending).then_some(now),
@@ -76,7 +80,17 @@ impl FakePendingDeprovisions {
         *self.now.lock().expect("lock") += time;
     }
 
-    pub fn confirmed_by(&self) -> Vec<Option<AuditActor>> {
+    /// Hold the write row of the tenant from now on, or give it back.
+    pub fn block(&self, tenant_id: Uuid, blocked: bool) {
+        let mut tenants = self.blocked.lock().expect("lock");
+        if blocked {
+            tenants.insert(tenant_id);
+        } else {
+            tenants.remove(&tenant_id);
+        }
+    }
+
+    pub fn confirmed_by(&self) -> Vec<Option<RequestedBy>> {
         self.confirmed_by.lock().expect("lock").clone()
     }
 
@@ -84,13 +98,21 @@ impl FakePendingDeprovisions {
         *self.now.lock().expect("lock")
     }
 
-    /// Change the record of the user, as one transaction.
+    /// Change the record of the user, as one transaction. All but the postponement
+    /// need the write row of the tenant.
     async fn change<T>(
         &self,
         step: &'static str,
         key: Key,
         change: impl FnOnce(&mut Option<PendingDeletion>, OffsetDateTime) -> T + Send,
     ) -> Result<T, DomainError> {
+        if step != "postpone" && self.blocked.lock().expect("lock").contains(&key.0) {
+            return Err(DomainError::ServiceUnavailable {
+                detail: "too many changes in this tenant are waiting".to_owned(),
+                retry_after: Some(Duration::from_secs(10)),
+                cause: Some(Box::new(UnfinishedChange::TenantBusy)),
+            });
+        }
         let effect = || {
             let mut rows = self.rows.lock().expect("lock");
             let mut row = rows.remove(&key);
@@ -111,7 +133,8 @@ impl PendingDeprovisionRepo for FakePendingDeprovisions {
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-        attempt: Uuid,
+        attempt: AttemptId,
+        requested_by: &RequestedBy,
     ) -> Result<(), DomainError> {
         self.change("begin", (tenant_id, user_id), |row, now| {
             let earlier = row.take();
@@ -120,9 +143,10 @@ impl PendingDeprovisionRepo for FakePendingDeprovisions {
                 user_id,
                 phase: DeletionPhase::Pending,
                 attempt_id: Some(attempt),
-                created_at: earlier.as_ref().map_or(now, |row| row.created_at),
+                requested_by: Some(requested_by.clone()),
+                created_at: earlier.map_or(now, |row| row.created_at),
                 updated_at: now,
-                confirmed_at: earlier.and_then(|row| row.confirmed_at),
+                confirmed_at: None,
             });
         })
         .await
@@ -140,7 +164,7 @@ impl PendingDeprovisionRepo for FakePendingDeprovisions {
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-        attempt: Uuid,
+        attempt: AttemptId,
     ) -> Result<bool, DomainError> {
         self.change("refused", (tenant_id, user_id), |row, _| {
             row.take_if(|row| {
@@ -155,36 +179,37 @@ impl PendingDeprovisionRepo for FakePendingDeprovisions {
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-        actor: Option<AuditActor>,
+        requested_by: Option<RequestedBy>,
         after_commit: AfterCommit,
     ) -> Result<Confirmation, DomainError> {
         self.change("confirmed", (tenant_id, user_id), |row, now| {
-            self.confirmed_by.lock().expect("lock").push(actor);
+            let mut confirmed_by = self.confirmed_by.lock().expect("lock");
+            confirmed_by.push(requested_by.clone());
             let completed = row
                 .as_ref()
                 .is_some_and(|row| row.phase == DeletionPhase::Completed);
-            let confirmation = Confirmation {
-                links: 0,
-                completed,
-            };
             if completed {
-                return confirmation;
+                return Confirmation::CompletedBefore;
             }
             let earlier = row.take();
             let confirmed = |row: &PendingDeletion| row.phase == DeletionPhase::Confirmed;
             if !earlier.as_ref().is_some_and(confirmed) {
-                after_commit();
+                after_commit(CommitOutcome::Done);
             }
             *row = Some(PendingDeletion {
                 tenant_id,
                 user_id,
                 phase: DeletionPhase::Confirmed,
                 attempt_id: earlier.as_ref().and_then(|row| row.attempt_id),
+                requested_by: match &earlier {
+                    Some(row) => row.requested_by.clone(),
+                    None => requested_by,
+                },
                 created_at: earlier.as_ref().map_or(now, |row| row.created_at),
                 updated_at: now,
                 confirmed_at: earlier.and_then(|row| row.confirmed_at).or(Some(now)),
             });
-            confirmation
+            Confirmation::CleanupFollows
         })
         .await
     }
@@ -204,7 +229,7 @@ impl PendingDeprovisionRepo for FakePendingDeprovisions {
             };
             row.phase = DeletionPhase::Completed;
             row.updated_at = now;
-            after_commit();
+            after_commit(CommitOutcome::Done);
             true
         })
         .await
@@ -235,7 +260,7 @@ impl PendingDeprovisionRepo for FakePendingDeprovisions {
         self.change("not_deleted", (read.tenant_id, read.user_id), |row, _| {
             let forgotten = row.take_if(|row| row == read).is_some();
             if forgotten {
-                after_commit();
+                after_commit(CommitOutcome::Done);
             }
             forgotten
         })

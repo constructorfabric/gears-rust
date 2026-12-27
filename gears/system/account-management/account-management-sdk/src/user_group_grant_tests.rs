@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use toolkit::gts::PluginV1;
 use toolkit_gts::gts_id;
 
-use super::{AssignmentPolicy, UserGroupGrantGuardError};
+use super::{AssignmentPolicy, UserGroupGrantGuardError, UserGroupGrantGuardUnavailable};
 use crate::UserGroupGrantGuardSpecV1;
 
 const SPEC: &str = gts_id!("cf.toolkit.plugins.plugin.v1~cf.core.am.user_group_grant_guard.v1~");
@@ -88,6 +88,10 @@ fn an_error_says_what_happened() {
         "refused (ROLE_NOT_ASSIGNABLE): role owner"
     );
     let unavailable = UserGroupGrantGuardError::Unavailable {
+        detail: "no database".to_owned(),
+    };
+    assert_eq!(unavailable.to_string(), "unavailable: no database");
+    let unavailable = UserGroupGrantGuardUnavailable {
         detail: "no database".to_owned(),
     };
     assert_eq!(unavailable.to_string(), "unavailable: no database");

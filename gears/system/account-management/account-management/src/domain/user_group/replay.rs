@@ -4,18 +4,21 @@
 //! The repository looks the key up and stores the answer inside the
 //! transaction of the change, see [`crate::domain::user_group::repo`]. A
 //! refusal is not stored, so a refused request can be repeated with its key.
+//!
+//! What is stored says nothing about REST. Whoever sends an answer builds the first
+//! and the repeated one from the same value.
 
-use account_management_sdk::{UserGroup, UserGroupDeletion, UserGroupDeletionOutcome};
+use account_management_sdk::UserGroup;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use time::Duration;
 use toolkit_macros::domain_model;
 use toolkit_security::crypto::hash::Sha256;
 use uuid::Uuid;
 
-use crate::domain::error::DomainError;
-use crate::domain::user_group::audit::AuditActor;
-use crate::domain::user_group::deletion::model::{GroupDeletion, RETRY_AFTER_SECS};
+use crate::domain::error::{DomainError, UnfinishedChange};
+use crate::domain::user_group::audit::{AuditActor, Operation};
+use crate::domain::user_group::deletion::model::DeletionResult;
 
 /// How long an answer is kept.
 pub const ANSWER_LIFETIME: Duration = Duration::hours(24);
@@ -23,33 +26,64 @@ pub const ANSWER_LIFETIME: Duration = Duration::hours(24);
 /// The longest `Idempotency-Key`.
 const MAX_KEY_CHARS: usize = 255;
 
-/// A request with an `Idempotency-Key`. Together with the tenant, `caller`,
-/// `method`, `target_path` and `key` find the stored answer.
+/// A change that a request can have a key for, with the ids that the request names
+/// beside its tenant.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyedOperation {
+    CreateGroup,
+    RenameGroup(Uuid),
+    DeleteGroup(Uuid),
+    AddMember { group_id: Uuid, user_id: Uuid },
+    RemoveMember { group_id: Uuid, user_id: Uuid },
+}
+
+impl KeyedOperation {
+    /// The name of the operation, as in its audit lines.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        let operation = match self {
+            Self::CreateGroup => Operation::CreateGroup,
+            Self::RenameGroup(_) => Operation::RenameGroup,
+            Self::DeleteGroup(_) => Operation::DeleteGroup,
+            Self::AddMember { .. } => Operation::AddMember,
+            Self::RemoveMember { .. } => Operation::RemoveMember,
+        };
+        operation.as_str()
+    }
+
+    /// The ids as one text. It is empty for a creation, because AM issues the id.
+    #[must_use]
+    pub fn target(self) -> String {
+        match self {
+            Self::CreateGroup => String::new(),
+            Self::RenameGroup(group_id) | Self::DeleteGroup(group_id) => group_id.to_string(),
+            Self::AddMember { group_id, user_id } | Self::RemoveMember { group_id, user_id } => {
+                format!("{group_id}/{user_id}")
+            }
+        }
+    }
+}
+
+/// The `Idempotency-Key` of a request, with a hash of what the request asks for.
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequestIdentity {
-    /// The subject and its home tenant own the key. The type of the subject is
-    /// stored for information.
-    pub caller: AuditActor,
-    pub method: &'static str,
-    /// From [`collection_path`], [`group_path`] or [`member_path`], so that
-    /// REST and the SDK name the same request.
-    pub target_path: String,
+pub struct RequestKey {
     pub key: String,
-    /// SHA-256 over the method, the path, the body and the expected version.
-    /// A key that comes back with another hash was reused.
+    /// The one in the hash.
+    operation: KeyedOperation,
+    /// SHA-256 over the operation, the body and the expected version. A key that
+    /// comes back with another hash was reused.
     pub payload_hash: [u8; 32],
 }
 
-impl RequestIdentity {
+impl RequestKey {
     /// # Errors
     ///
     /// [`DomainError::Validation`] when `key` does not have 1 to 255 visible
     /// ASCII characters.
     pub fn new(
-        caller: AuditActor,
-        method: &'static str,
-        target_path: String,
+        operation: KeyedOperation,
         key: String,
         body: &impl Serialize,
         expected_version: Option<i64>,
@@ -62,15 +96,59 @@ impl RequestIdentity {
                 ),
             });
         }
-        let request = to_json(&(method, &target_path, body, expected_version))?;
+        let request = (operation.name(), operation.target(), body, expected_version);
+        let request = serde_json::to_value(&request).map_err(|err| {
+            DomainError::internal(format!("a user group request cannot be written: {err}"))
+        })?;
         let payload_hash = Sha256::digest(canonical(&request).to_string());
         Ok(Self {
-            caller,
-            method,
-            target_path,
             key,
+            operation,
             payload_hash,
         })
+    }
+
+    /// The request of `caller` that has this key. `operation` is the one that the key
+    /// was made for, because the hash covers it.
+    #[must_use]
+    pub fn of(self, caller: AuditActor, operation: KeyedOperation) -> RequestIdentity {
+        debug_assert_eq!(self.operation, operation, "a key belongs to one operation");
+        RequestIdentity {
+            caller,
+            operation,
+            key: self.key,
+            payload_hash: self.payload_hash,
+        }
+    }
+}
+
+/// A request with an `Idempotency-Key`. Together with the tenant, `caller`,
+/// `operation` and `key` find the stored answer.
+#[domain_model]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestIdentity {
+    /// The subject and its home tenant own the key. The type of the subject is
+    /// stored for information.
+    pub caller: AuditActor,
+    pub operation: KeyedOperation,
+    pub key: String,
+    /// See [`RequestKey::payload_hash`].
+    pub payload_hash: [u8; 32],
+}
+
+impl RequestIdentity {
+    /// # Errors
+    ///
+    /// The errors of [`RequestKey::new`].
+    pub fn new(
+        caller: AuditActor,
+        operation: KeyedOperation,
+        key: String,
+        body: &impl Serialize,
+        expected_version: Option<i64>,
+    ) -> Result<Self, DomainError> {
+        let key = RequestKey::new(operation, key, body, expected_version)?;
+        Ok(key.of(caller, operation))
     }
 }
 
@@ -93,216 +171,110 @@ fn canonical(value: &Value) -> Value {
     }
 }
 
-/// The path of the user groups of a tenant.
+/// When nobody knows whether a change was made, tell the client that the key of the
+/// request answers this. For the requests about user groups: no other request of AM
+/// has a key.
 #[must_use]
-pub fn collection_path(tenant_id: Uuid) -> String {
-    format!("/account-management/v1/tenants/{tenant_id}/user-groups")
+pub fn name_the_key(err: DomainError) -> DomainError {
+    let is_unknown = err.unfinished_change() == Some(UnfinishedChange::OutcomeUnknown);
+    match err {
+        DomainError::ServiceUnavailable {
+            detail,
+            retry_after,
+            cause,
+        } if is_unknown => DomainError::ServiceUnavailable {
+            detail: format!(
+                "{detail}. A request that had an `Idempotency-Key` can be sent again with the \
+                 same key"
+            ),
+            retry_after,
+            cause,
+        },
+        other => other,
+    }
 }
 
-/// The path of one user group.
-#[must_use]
-pub fn group_path(tenant_id: Uuid, group_id: Uuid) -> String {
-    format!("{}/{group_id}", collection_path(tenant_id))
-}
-
-/// The path of the deletion of a user group, where a client reads its outcome.
-#[must_use]
-pub fn deletion_path(tenant_id: Uuid, operation_id: Uuid) -> String {
-    format!("/account-management/v1/tenants/{tenant_id}/user-group-deletions/{operation_id}")
-}
-
-/// The path of one member of a user group.
-#[must_use]
-pub fn member_path(tenant_id: Uuid, group_id: Uuid, user_id: Uuid) -> String {
-    format!("{}/members/{user_id}", group_path(tenant_id, group_id))
-}
-
-/// The `ETag` of a group with this version.
-#[must_use]
-pub fn group_etag(version: i64) -> String {
-    format!("\"{version}\"")
-}
-
-/// A successful answer as REST sends it.
+/// What a request was told when it had carried its change out.
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredAnswer {
-    pub status: u16,
-    pub etag: Option<String>,
-    pub location: Option<String>,
-    /// The `Retry-After` in seconds.
-    pub retry_after: Option<u32>,
-    pub body: Option<Value>,
-    /// The deletion of a group that the answer is about. It has a column of its
-    /// own, and a client sees it only in the address of a deletion that is not
-    /// over.
-    #[serde(skip)]
-    pub deletion: Option<Uuid>,
+#[serde(rename_all = "snake_case")]
+pub enum StoredAnswer {
+    /// The group as it was after its creation or its change.
+    Group(UserGroup),
+    /// The member was added or removed. It does not say whether the user was a
+    /// member before.
+    Member,
+    Deletion(DeletionResult),
 }
 
 impl StoredAnswer {
-    /// The answer to the creation of `group`.
+    /// The answer to a creation or a change of a group.
     ///
     /// # Errors
     ///
-    /// [`DomainError::Internal`] when the group cannot be written as JSON.
-    pub fn created(group: &UserGroup) -> Result<Self, DomainError> {
-        Ok(Self {
-            status: 201,
-            location: Some(group_path(group.tenant_id, group.id)),
-            ..Self::changed(group)?
-        })
+    /// [`DomainError::Internal`] when it is the answer to another request.
+    pub fn into_group(self) -> Result<UserGroup, DomainError> {
+        match self {
+            Self::Group(group) => Ok(group),
+            other => Err(other.is_not("a group")),
+        }
     }
 
-    /// The answer to a change of `group`.
+    /// The answer to a change of a member.
     ///
     /// # Errors
     ///
-    /// As on [`Self::created`].
-    pub fn changed(group: &UserGroup) -> Result<Self, DomainError> {
-        let mut body = to_json(group)?;
-        // REST carries the version in the ETag only.
-        if let Some(fields) = body.as_object_mut() {
-            fields.remove("version");
+    /// [`DomainError::Internal`] when it is the answer to another request.
+    pub fn into_member(self) -> Result<(), DomainError> {
+        match self {
+            Self::Member => Ok(()),
+            other => Err(other.is_not("a member")),
         }
-        Ok(Self {
-            etag: Some(group_etag(group.version)),
-            body: Some(body),
-            ..Self::empty(200)
-        })
     }
 
-    /// The answer to a change of a member. It does not say whether the member
-    /// was there before.
-    #[must_use]
-    pub const fn no_content() -> Self {
-        Self::empty(204)
-    }
-
-    /// The answer to the deletion of a group while it is not over.
+    /// The answer to the deletion of a group.
     ///
     /// # Errors
     ///
-    /// As on [`Self::created`].
-    pub fn deletion_accepted(deletion: &GroupDeletion) -> Result<Self, DomainError> {
-        let GroupDeletion {
-            operation_id,
-            tenant_id,
-            ..
-        } = *deletion;
-        Ok(Self {
-            location: Some(deletion_path(tenant_id, operation_id)),
-            retry_after: Some(RETRY_AFTER_SECS),
-            body: Some(to_json(&UserGroupDeletion::from(deletion))?),
-            deletion: Some(operation_id),
-            ..Self::empty(202)
-        })
-    }
-
-    /// The answer to the deletion of a group that is gone.
-    #[must_use]
-    pub fn group_deleted(operation_id: Uuid) -> Self {
-        Self {
-            deletion: Some(operation_id),
-            ..Self::empty(204)
+    /// [`DomainError::Internal`] when it is the answer to another request.
+    pub fn into_deletion(self) -> Result<DeletionResult, DomainError> {
+        match self {
+            Self::Deletion(result) => Ok(result),
+            other => Err(other.is_not("the deletion of a group")),
         }
     }
 
-    const fn empty(status: u16) -> Self {
-        Self {
-            status,
-            etag: None,
-            location: None,
-            retry_after: None,
-            body: None,
-            deletion: None,
-        }
-    }
-
-    /// How the deletion of the group stood when the answer was given.
-    fn into_deletion(self, group_id: Uuid) -> Option<UserGroupDeletion> {
-        let outcome = match self.status {
-            202 => UserGroupDeletionOutcome::Pending,
-            204 => UserGroupDeletionOutcome::Deleted,
-            _ => return None,
+    /// The name of the group stays out of the text.
+    fn is_not(&self, expected: &str) -> DomainError {
+        let found = match self {
+            Self::Group(_) => "a group",
+            Self::Member => "a member",
+            Self::Deletion(_) => "the deletion of a group",
         };
-        Some(UserGroupDeletion::new(
-            self.deletion?,
-            group_id,
-            outcome,
-            None,
+        DomainError::internal(format!(
+            "the stored answer to a request about {expected} is about {found}"
         ))
-    }
-
-    /// The group that the answer describes.
-    fn into_group(self) -> Option<UserGroup> {
-        let version: i64 = self.etag?.trim_matches('"').parse().ok()?;
-        let mut body = self.body?;
-        body.as_object_mut()?
-            .insert("version".to_owned(), json!(version));
-        serde_json::from_value(body).ok()
     }
 }
 
 /// The result of a write that may be a repeated one.
 #[domain_model]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Written<T> {
     /// The request was carried out now.
     Fresh(T),
-    /// The request was carried out before. This is the answer it got then.
-    Replayed(StoredAnswer),
+    /// The request was carried out before. This is what it was told then.
+    Replayed(T),
 }
 
 impl<T> Written<T> {
-    pub fn map<U>(self, convert: impl FnOnce(T) -> U) -> Written<U> {
+    /// The answer, for a caller that does not need to know whether the request was
+    /// repeated.
+    pub fn into_inner(self) -> T {
         match self {
-            Self::Fresh(value) => Written::Fresh(convert(value)),
-            Self::Replayed(answer) => Written::Replayed(answer),
+            Self::Fresh(answer) | Self::Replayed(answer) => answer,
         }
     }
-}
-
-impl Written<UserGroup> {
-    /// The group of the answer, for a caller that does not need to know
-    /// whether the request was repeated.
-    ///
-    /// # Errors
-    ///
-    /// [`DomainError::Internal`] when the stored answer holds no group.
-    pub fn into_group(self) -> Result<UserGroup, DomainError> {
-        match self {
-            Self::Fresh(group) => Ok(group),
-            Self::Replayed(answer) => answer.into_group().ok_or_else(|| {
-                DomainError::internal("the stored answer of a user group request holds no group")
-            }),
-        }
-    }
-}
-
-impl Written<GroupDeletion> {
-    /// The deletion of the answer to a request about the group `group_id`, for
-    /// a caller that does not need to know whether the request was repeated.
-    ///
-    /// # Errors
-    ///
-    /// [`DomainError::Internal`] when the stored answer names no deletion.
-    pub fn into_deletion(self, group_id: Uuid) -> Result<UserGroupDeletion, DomainError> {
-        match self {
-            Self::Fresh(deletion) => Ok((&deletion).into()),
-            Self::Replayed(answer) => answer.into_deletion(group_id).ok_or_else(|| {
-                DomainError::internal(
-                    "the stored answer to the deletion of a user group names no deletion",
-                )
-            }),
-        }
-    }
-}
-
-fn to_json(value: &impl Serialize) -> Result<Value, DomainError> {
-    serde_json::to_value(value).map_err(|err| {
-        DomainError::internal(format!("a user group request cannot be written: {err}"))
-    })
 }
 
 #[cfg(test)]

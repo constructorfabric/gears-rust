@@ -52,13 +52,15 @@ struct Around {
     links: Mutex<Vec<LinkedUser>>,
     /// Whether the links cannot be read.
     down: Mutex<bool>,
-    /// The start and the limit of each read of the links.
-    asked: Mutex<Vec<(Uuid, u64)>>,
+    /// The place and the limit of each read of the links.
+    asked: Mutex<Vec<(LinkedUser, u64)>>,
     /// The users of the provider.
     exist: Mutex<HashSet<Uuid>>,
     broken: Mutex<HashMap<Uuid, Failure>>,
     /// Never answers about this one.
     silent: Mutex<Option<Uuid>>,
+    /// Panics about this one.
+    panics_at: Mutex<Option<Uuid>>,
     /// Who was asked about, and under which subject in which tenant.
     reads: Mutex<Vec<(Uuid, [Uuid; 2])>>,
     /// A deletion of this user begins while the provider answers.
@@ -69,8 +71,12 @@ struct Around {
 
 #[async_trait]
 impl LinkedUserRepo for Around {
-    async fn linked_users(&self, start: Uuid, limit: u64) -> Result<Vec<LinkedUser>, DomainError> {
-        self.asked.lock().unwrap().push((start, limit));
+    async fn linked_users(
+        &self,
+        after: LinkedUser,
+        limit: u64,
+    ) -> Result<Vec<LinkedUser>, DomainError> {
+        self.asked.lock().unwrap().push((after, limit));
         if *self.down.lock().unwrap() {
             return Err(DomainError::service_unavailable("no database"));
         }
@@ -91,6 +97,8 @@ impl IdpPluginClient for Around {
         if *self.silent.lock().unwrap() == Some(user) {
             std::future::pending::<()>().await;
         }
+        let panics_at = *self.panics_at.lock().unwrap();
+        assert_ne!(panics_at, Some(user), "a defect of the plugin");
         if *self.deleted_meanwhile.lock().unwrap() == Some(user) {
             let tenant = req.tenant_context.tenant_id;
             self.deletions.insert(tenant, user, DeletionPhase::Pending);
@@ -195,11 +203,15 @@ async fn missing_users_are_counted_and_named_in_a_debug_line_only() {
     logs_assert(|lines| {
         let about_users: Vec<_> = lines
             .iter()
-            .filter(|line| line.contains("am.lifecycle"))
+            .filter(|line| line.contains("am.lifecycle") || line.contains("am.events"))
             .collect();
         let [info, debug] = about_users[..] else {
             return Err(format!("expected two lines, got {about_users:?}"));
         };
+        // The ids of users belong into this target only.
+        if !(info.contains("am.lifecycle") && debug.contains("am.events")) {
+            return Err(format!("another target: {about_users:?}"));
+        }
         if !(info.contains("INFO") && info.contains("users=2")) {
             return Err(format!("no number in: {info}"));
         }
@@ -265,6 +277,20 @@ async fn a_provider_that_does_not_answer_ends_the_pass_at_its_limit() {
     f.assert_counted(&[(Absent, 1), (Failed, 1)]);
 }
 
+/// The next pass starts at another user.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_panic_of_the_provider_ends_the_pass_like_a_failure() {
+    let f = Fixture::new(&[(user(1), false), (user(2), false), (user(3), false)]);
+    *f.around.panics_at.lock().unwrap() = Some(user(2));
+
+    f.run().await;
+
+    f.assert_counted(&[(Absent, 1), (Failed, 1)]);
+    assert_eq!(f.reads(), [user(1), user(2)]);
+    assert!(logs_contain("panicked"));
+}
+
 /// The answers of AM's own database and of the types registry are missing.
 #[tokio::test]
 async fn without_the_links_or_the_type_of_the_tenant_nobody_is_missing() {
@@ -308,20 +334,64 @@ async fn a_suspended_tenant_is_checked_and_a_deleted_one_is_left_out() {
 
 // ---- Who is asked about ----------------------------------------------------
 
+/// With ids that begin with a time, a random place would nearly always be before the
+/// first user, and most of the others would never have a turn.
 #[tokio::test]
-async fn each_pass_starts_somewhere_else_and_asks_for_one_batch() {
-    let f = Fixture::with(&[(user(1), true)], 7, true);
+async fn a_pass_goes_on_after_the_last_user_of_the_one_before() {
+    let f = Fixture::with(&[(user(1), true), (user(2), true)], 7, true);
 
     f.run().await;
     f.run().await;
 
     let asked = f.around.asked.lock().unwrap();
-    let [(one, 7), (other, 7)] = asked[..] else {
+    let [(_, 7), (after, 7)] = asked[..] else {
         panic!("two reads of 7 users, got {asked:?}");
     };
-    assert_ne!(one, other);
-    let reads = f.around.reads.lock().unwrap();
-    assert_eq!(reads[..], [(user(1), [AM_SYSTEM_ACTOR_UUID, TENANT]); 2]);
+    assert_eq!(after, linked(user(2)));
+    let system = [AM_SYSTEM_ACTOR_UUID, TENANT];
+    let expected = [user(1), user(2), user(1), user(2)].map(|user| (user, system));
+    assert_eq!(f.around.reads.lock().unwrap()[..], expected);
+}
+
+/// Every replica has a place of its own, and a process that starts again and again
+/// must not check the first users only.
+#[tokio::test]
+async fn the_first_pass_of_a_process_begins_at_a_random_place() {
+    let first = async || {
+        let f = Fixture::new(&[(user(1), true)]);
+        f.run().await;
+        let asked = f.around.asked.lock().unwrap();
+        asked[0].0.user_id
+    };
+
+    assert_ne!(first().await, first().await);
+}
+
+/// Otherwise nobody behind a record that is broken for good would have a turn.
+#[tokio::test(start_paused = true)]
+async fn a_pass_goes_on_behind_a_user_about_whom_there_was_no_answer() {
+    let users = [(user(1), true), (user(2), true), (user(3), true)];
+    let detail = "the record has two tenants".to_owned();
+    let broken = Fixture::new(&users);
+    let failure = Failure::InvalidRecord { detail };
+    broken
+        .around
+        .broken
+        .lock()
+        .unwrap()
+        .insert(user(2), failure);
+    let silent = Fixture::new(&users);
+    *silent.around.silent.lock().unwrap() = Some(user(2));
+    let panics = Fixture::new(&users);
+    *panics.around.panics_at.lock().unwrap() = Some(user(2));
+
+    for f in [broken, silent, panics] {
+        f.run().await;
+        f.run().await;
+
+        let asked = f.around.asked.lock().unwrap();
+        assert_eq!(asked[1].0, linked(user(2)));
+    }
 }
 
 #[tokio::test]

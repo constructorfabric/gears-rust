@@ -17,15 +17,16 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use account_management::domain::error::DomainError;
+use account_management::domain::error::{DomainError, UserGroupConflictReason};
 use account_management::domain::ports::metrics::NoopMetrics;
 use account_management::domain::user::pending_deprovision::SETTLE_AFTER;
-use account_management::domain::user_group::audit::{AuditActor, GroupAuditEvent};
+use account_management::domain::user_group::audit::{AuditActor, AuditLine};
 use account_management::domain::user_group::deletion::model::DeletionOutcome::{
     self, Blocked, Deleted,
 };
 use account_management::domain::user_group::deletion::model::{
-    Attempt, Begun, DeletionRequest, GroupDeletion, GroupDeletionBacklog, IDLE_AFTER,
+    Attempt, Begun, DeletionRequest, DeletionResult, GroupDeletion, GroupDeletionBacklog,
+    IDLE_AFTER,
 };
 use account_management::domain::user_group::deletion::repo::GroupDeletionRepo;
 use account_management::domain::user_group::deletion::service::UserGroupDeletionService;
@@ -49,14 +50,15 @@ use toolkit_db::secure::{SecureDeleteExt, SecureEntityExt, SecureUpdateExt};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
+use super::driver_log::logged;
 use super::grant_authority::{AssignError, Behavior, start_with};
-use super::groups::{Granted, committed_events, fresh, one_group, whole_tenant};
+use super::groups::{Granted, committed_events, one_group, whole_tenant};
 use super::membership::{
     ADMIN, Members, OWNER, OWNER_ADMIN, Settings, assert_conflict, assert_fresh,
 };
 use super::{ACTIVE, Harness, SUSPENDED, allow_all, ctx_for_with_subject, mock_enforcer};
 
-type Answer = Result<Written<GroupDeletion>, DomainError>;
+type Answer = Result<Written<DeletionResult>, DomainError>;
 
 fn deletion_service(
     harness: &Harness,
@@ -114,9 +116,9 @@ pub async fn begin_deletion(
     let scope = AccessScope::for_tenant(tenant);
     let request = request(tenant, group, version);
     let begun = deletions.begin(&scope, &request).await;
-    match fresh(begun.expect("begin")) {
+    match begun.expect("begin") {
         Begun::Started(deletion) => deletion,
-        Begun::Running(running) => panic!("there is one already: {running:?}"),
+        other => panic!("there is one already: {other:?}"),
     }
 }
 
@@ -196,17 +198,22 @@ impl Members {
     /// Start a deletion that the authority says nothing about.
     pub async fn leave_deletion_unfinished(&self, group: Uuid) -> GroupDeletion {
         self.authority.behave(Behavior::Fail);
-        let deletion = pending(self.delete_group(group).await);
+        let operation = pending(self.delete_group(group).await);
         self.authority.behave(Behavior::Answer);
-        deletion
+        self.deletion_of_group(operation).await
+    }
+
+    /// The deletion that an administrator reads.
+    async fn deletion_of_group(&self, operation: Uuid) -> GroupDeletion {
+        let ctx = ctx_for_with_subject(self.tenant, ADMIN);
+        let service = self.group_deletion_service(mock_enforcer());
+        let read = service.get(&ctx, self.tenant, operation).await;
+        read.expect("the deletion")
     }
 
     /// The outcome that an administrator reads.
     async fn outcome(&self, operation: Uuid) -> Option<DeletionOutcome> {
-        let ctx = ctx_for_with_subject(self.tenant, ADMIN);
-        let service = self.group_deletion_service(mock_enforcer());
-        let read = service.get(&ctx, self.tenant, operation).await;
-        read.expect("the deletion").outcome
+        self.deletion_of_group(operation).await.outcome
     }
 
     /// See [`age_group_deletions`].
@@ -225,14 +232,16 @@ impl Members {
         operations(&self.harness).await
     }
 
-    /// The answers to requests with a key, with the deletions they are about.
-    async fn stored_answers(&self) -> Vec<(u16, Option<Uuid>)> {
+    /// The answers to requests with a key. The row names the deletion too.
+    async fn stored_answers(&self) -> Vec<DeletionResult> {
         let rows = self.operations().await.into_iter();
         rows.filter(|row| row.replay_key.is_some())
             .map(|row| {
                 let answer = row.response.expect("an answer");
                 let answer: StoredAnswer = serde_json::from_value(answer).expect("an answer");
-                (answer.status, row.monitor_id)
+                let result = answer.into_deletion().expect("an answer about a deletion");
+                assert_eq!(row.monitor_id, Some(result.operation_id()));
+                result
             })
             .collect()
     }
@@ -255,7 +264,7 @@ impl Members {
     }
 
     /// The events about deletions of groups.
-    async fn deletion_events(&self) -> Vec<GroupAuditEvent<String>> {
+    async fn deletion_events(&self) -> Vec<AuditLine> {
         let (provider, outbox) = (&self.harness.provider, &self.harness.outbox);
         let events = committed_events(provider, outbox, self.tenant).await;
         let events = events.into_iter();
@@ -271,7 +280,7 @@ impl Members {
             .map(|event| {
                 (
                     event.outcome,
-                    event.reason.map(Into::into),
+                    event.reason,
                     event.group_id.expect("a group"),
                     event.actor.expect("somebody asked for it").subject_id,
                 )
@@ -289,9 +298,9 @@ impl Members {
         begin_deletion(&self.harness, self.tenant, group, version).await
     }
 
-    async fn end(&self, deletion: &GroupDeletion, blocked: bool) -> Attempt {
+    async fn end(&self, deletion: &GroupDeletion, outcome: DeletionOutcome) -> Attempt {
         let deletions = self.group_deletions();
-        let ended = deletions.end(deletion, blocked, Required, None).await;
+        let ended = deletions.end(deletion, outcome, Required, None).await;
         ended.expect("end")
     }
 
@@ -302,18 +311,20 @@ impl Members {
     }
 }
 
+/// The operation id of a deletion that is not over.
 #[track_caller]
-fn pending(answer: Answer) -> GroupDeletion {
+fn pending(answer: Answer) -> Uuid {
     match answer {
-        Ok(Written::Fresh(deletion)) if deletion.outcome.is_none() => deletion,
+        Ok(Written::Fresh(DeletionResult::Unfinished { operation_id })) => operation_id,
         other => panic!("expected an unfinished deletion, got {other:?}"),
     }
 }
 
+/// The operation id of a deletion that is over.
 #[track_caller]
-fn deleted(answer: Answer) -> GroupDeletion {
+fn deleted(answer: Answer) -> Uuid {
     match answer {
-        Ok(Written::Fresh(deletion)) if deletion.outcome == Some(Deleted) => deletion,
+        Ok(Written::Fresh(DeletionResult::Deleted { operation_id })) => operation_id,
         other => panic!("expected a deletion, got {other:?}"),
     }
 }
@@ -322,7 +333,7 @@ fn deleted(answer: Answer) -> GroupDeletion {
 fn assert_blocked(answer: Answer) {
     match answer {
         Err(DomainError::UserGroupConflict {
-            reason: "USER_GROUP_HAS_ASSIGNMENTS",
+            reason: UserGroupConflictReason::HasAssignments,
             detail,
         }) => {
             assert!(!detail.contains(OWNER), "it names the role: {detail}");
@@ -339,13 +350,17 @@ fn assert_stale(answer: Answer) {
     );
 }
 
-/// The stored answer: its status and the deletion that it is about.
+/// The stored answer.
 #[track_caller]
-fn replayed(answer: Answer) -> (u16, Uuid) {
+fn replayed(answer: Answer) -> DeletionResult {
     match answer {
-        Ok(Written::Replayed(answer)) => (answer.status, answer.deletion.expect("a deletion")),
+        Ok(Written::Replayed(result)) => result,
         other => panic!("expected a stored answer, got {other:?}"),
     }
+}
+
+const fn unfinished(operation_id: Uuid) -> DeletionResult {
+    DeletionResult::Unfinished { operation_id }
 }
 
 const DELETING: Option<UserGroupState> = Some(UserGroupState::Deleting);
@@ -384,7 +399,8 @@ macro_rules! group_deletion_scenarios {
             without_grants_the_authority_is_not_asked_about_a_deletion
             a_group_deletion_ends_in_a_tenant_that_was_suspended_on_the_way
             a_repeated_deletion_gets_the_answer_of_the_first
-            a_deletion_that_was_answered_with_202_stays_so
+            a_deletion_that_was_answered_as_unfinished_stays_so
+            a_repeated_deletion_is_answered_only_to_who_may_delete_the_group
             the_answer_is_right_although_the_sweep_was_faster
             only_who_may_delete_the_group_reads_the_outcome
             an_outcome_is_kept_for_24_hours
@@ -417,13 +433,13 @@ pub async fn a_group_goes_with_its_links_and_the_users_remain(harness: Harness) 
     }
     assert_fresh(m.add(other, users[0]).await);
 
-    let deletion = deleted(m.delete_group(group).await);
+    let operation = deleted(m.delete_group(group).await);
 
     assert!(!m.group_exists(group).await);
     assert!(m.of(group).await.is_empty());
     assert_eq!(m.of(other).await, [users[0]]);
     assert_fresh(m.add(other, users[1]).await);
-    assert_eq!(m.outcome(deletion.operation_id).await, Some(Deleted));
+    assert_eq!(m.outcome(operation).await, Some(Deleted));
     assert_eq!(m.ended().await, [gone(group)], "one event for all of it");
     let again = m.delete_with(group, 1, None).await;
     assert!(
@@ -496,7 +512,7 @@ impl Unchecked {
         m.authority.behave(Behavior::Hang);
         let m = m.with_guard_timeout(Duration::from_millis(100)).await;
 
-        let deletion = pending(m.delete_group(group).await);
+        let operation = pending(m.delete_group(group).await);
 
         m.authority.behave(Behavior::Answer);
         Self {
@@ -504,7 +520,7 @@ impl Unchecked {
             group,
             members,
             assignment,
-            operation: deletion.operation_id,
+            operation,
         }
     }
 
@@ -582,17 +598,17 @@ pub async fn a_second_request_finds_the_running_deletion(harness: Harness) {
         let running = pending(other.delete_with(group, 2, None).await);
         let keyed = pending(other.delete_with(group, 2, Some("k")).await);
 
-        assert_eq!(running.operation_id, keyed.operation_id);
+        assert_eq!(running, keyed);
         assert_eq!(other.authority.questions(), questions, "nobody is asked");
         assert_eq!(other.state_of(group).await, (DELETING, 2));
         let answers = other.stored_answers().await;
-        assert_eq!(answers, [(202, Some(running.operation_id))]);
+        assert_eq!(answers, [unfinished(running)]);
     });
 
-    let deletion = deleted(m.delete_with(group, 1, None).await);
+    let operation = deleted(m.delete_with(group, 1, None).await);
 
     let repeated = m.delete_with(group, 2, Some("k")).await;
-    assert_eq!(replayed(repeated), (202, deletion.operation_id));
+    assert_eq!(replayed(repeated), unfinished(operation));
     assert_eq!(m.ended().await, [gone(group)]);
 }
 
@@ -735,25 +751,25 @@ pub async fn a_process_in_another_mode_decides_nothing(harness: Harness) {
     let assigned = m.authority.assign(OWNER_ADMIN, m.tenant, group, OWNER);
     assigned.await.expect("assign");
 
-    let deletion = pending(without_grants.delete_group(group).await);
+    let operation = pending(without_grants.delete_group(group).await);
     without_grants.sweep_groups_later().await;
-    assert_eq!(m.outcome(deletion.operation_id).await, None);
+    assert_eq!(m.outcome(operation).await, None);
 
     // Not even the one that asks, while grants are being switched off.
     for stored in [StoredGrantMode::Closing, StoredGrantMode::Disabled] {
         m.store_mode(stored).await;
         m.sweep_groups_later().await;
-        assert_eq!(m.outcome(deletion.operation_id).await, None, "{stored:?}");
+        assert_eq!(m.outcome(operation).await, None, "{stored:?}");
     }
     m.delete_mode().await;
     m.sweep_groups_later().await;
-    assert_eq!(m.outcome(deletion.operation_id).await, None, "no mode");
+    assert_eq!(m.outcome(operation).await, None, "no mode");
     assert_eq!(m.state_of(group).await, (DELETING, 2));
     assert_eq!(m.of(group).await, [user]);
 
     m.store_mode(StoredGrantMode::Required).await;
     m.sweep_groups_later().await;
-    assert_eq!(m.outcome(deletion.operation_id).await, Some(Blocked));
+    assert_eq!(m.outcome(operation).await, Some(Blocked));
     assert_eq!(m.of(group).await, [user]);
 }
 
@@ -761,7 +777,7 @@ pub async fn a_process_in_another_mode_decides_nothing(harness: Harness) {
 /// each other here, and no later attempt can do better.
 pub async fn a_deletion_whose_group_is_gone_is_an_internal_error(harness: Harness) {
     let m = Members::new(harness).await;
-    for blocked in [false, true] {
+    for outcome in [Deleted, Blocked] {
         let deletion = m.begin_deletion(m.group().await).await;
         let conn = m.harness.provider.conn().expect("conn");
         user_groups::Entity::delete_many()
@@ -773,7 +789,7 @@ pub async fn a_deletion_whose_group_is_gone_is_an_internal_error(harness: Harnes
             .expect("delete the group past AM");
 
         let deletions = m.group_deletions();
-        let ended = deletions.end(&deletion, blocked, Required, None).await;
+        let ended = deletions.end(&deletion, outcome, Required, None).await;
 
         let err = ended.expect_err("there is no group");
         assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
@@ -820,14 +836,14 @@ pub async fn a_group_deletion_ends_in_a_tenant_that_was_suspended_on_the_way(har
     m.set_status(m.tenant, SUSPENDED).await;
     let refused = m.delete_group(group).await;
     assert!(
-        matches!(refused, Err(DomainError::Validation { .. })),
+        matches!(refused, Err(DomainError::TenantNotActive { .. })),
         "{refused:?}"
     );
     let begun = m.group_deletions();
     let scope = AccessScope::for_tenant(m.tenant);
     let begun = begun.begin(&scope, &m.request(group, 1)).await;
     assert!(
-        matches!(begun, Err(DomainError::Validation { .. })),
+        matches!(begun, Err(DomainError::TenantNotActive { .. })),
         "{begun:?}"
     );
     assert_eq!(m.state_of(group).await, (ACTIVE_GROUP, 1));
@@ -846,39 +862,41 @@ pub async fn a_repeated_deletion_gets_the_answer_of_the_first(harness: Harness) 
         let elsewhere = m.clone();
         m.authority.during_check(async move {
             let repeated = elsewhere.delete_with(group, 1, Some("k")).await;
-            let (status, operation) = replayed(repeated);
-            assert_eq!(status, 202);
-            assert_eq!(elsewhere.outcome(operation).await, None);
+            let DeletionResult::Unfinished { operation_id } = replayed(repeated) else {
+                panic!("the check is not over");
+            };
+            assert_eq!(elsewhere.outcome(operation_id).await, None);
         });
     };
 
     repeat_during_the_check(free);
-    let deletion = deleted(m.delete_with(free, 1, Some("k")).await);
+    let operation_id = deleted(m.delete_with(free, 1, Some("k")).await);
+    let gone_now = DeletionResult::Deleted { operation_id };
     let repeated = m.delete_with(free, 1, Some("k")).await;
-    assert_eq!(replayed(repeated), (204, deletion.operation_id));
+    assert_eq!(replayed(repeated), gone_now);
     let another = m.delete_with(free, 2, Some("k")).await;
     let Err(DomainError::UserGroupConflict { reason, .. }) = &another else {
         panic!("the key belongs to another request: {another:?}");
     };
-    assert_eq!(*reason, "IDEMPOTENCY_KEY_REUSED");
+    assert_eq!(reason.as_wire(), "IDEMPOTENCY_KEY_REUSED");
 
     repeat_during_the_check(blocked);
     assert_blocked(m.delete_with(blocked, 1, Some("k")).await);
     let answers = m.stored_answers().await;
-    assert_eq!(answers, [(204, Some(deletion.operation_id))]);
+    assert_eq!(answers, [gone_now]);
     m.authority.revoke(reserved);
     // Errors are not stored, so this is a new request.
     assert_stale(m.delete_with(blocked, 1, Some("k")).await);
     deleted(m.delete_with(blocked, 3, Some("k")).await);
 }
 
-/// The client follows the address, and finds the outcome there.
-pub async fn a_deletion_that_was_answered_with_202_stays_so(harness: Harness) {
+/// The client reads the outcome of the deletion that it was told.
+pub async fn a_deletion_that_was_answered_as_unfinished_stays_so(harness: Harness) {
     let m = Members::new(harness).await;
     for outcome in [Deleted, Blocked] {
         let group = m.group().await;
         m.authority.behave(Behavior::Fail);
-        let deletion = pending(m.delete_with(group, 1, Some("k")).await);
+        let operation = pending(m.delete_with(group, 1, Some("k")).await);
         m.authority.behave(Behavior::Answer);
         if outcome == Blocked {
             let reserved = m.authority.reserve(OWNER_ADMIN, m.tenant, group, OWNER);
@@ -888,9 +906,41 @@ pub async fn a_deletion_that_was_answered_with_202_stays_so(harness: Harness) {
         m.sweep_groups_later().await;
 
         let repeated = m.delete_with(group, 1, Some("k")).await;
-        assert_eq!(replayed(repeated), (202, deletion.operation_id));
-        assert_eq!(m.outcome(deletion.operation_id).await, Some(outcome));
+        assert_eq!(replayed(repeated), unfinished(operation));
+        assert_eq!(m.outcome(operation).await, Some(outcome));
     }
+}
+
+/// The stored answer is about a group, so it needs the right to that group, also when
+/// the group is gone. Without it the answer is the one of a hidden group, and nothing
+/// is done a second time.
+pub async fn a_repeated_deletion_is_answered_only_to_who_may_delete_the_group(harness: Harness) {
+    let m = Members::new(harness).await;
+    let (group, other) = (m.group().await, m.group().await);
+    let delete = async |granted: Uuid, key: &str| {
+        let enforcer = Granted::enforcer(vec![one_group(m.tenant, granted)]);
+        let service = m.group_deletion_service(enforcer);
+        let ctx = ctx_for_with_subject(m.tenant, ADMIN);
+        let options = UserGroupWriteOptions::default().with_idempotency_key(key);
+        service.delete(&ctx, m.tenant, group, 1, options).await
+    };
+    let operation_id = deleted(delete(group, "k").await);
+    let questions = m.authority.questions();
+
+    let repeated = delete(group, "k").await;
+    let hidden = delete(other, "k").await;
+    let new = delete(other, "new").await;
+
+    assert_eq!(replayed(repeated), DeletionResult::Deleted { operation_id });
+    for refused in [hidden, new] {
+        let Err(DomainError::UserGroupNotFound { detail, resource }) = refused else {
+            panic!("expected no group, got {refused:?}");
+        };
+        assert_eq!(detail, format!("user group {group} not found"));
+        assert_eq!(resource, group.to_string());
+    }
+    assert_eq!(m.authority.questions(), questions);
+    assert_eq!(m.ended().await, [gone(group)]);
 }
 
 /// The sweep has ended the deletion a moment before its request. The request
@@ -904,9 +954,10 @@ pub async fn the_answer_is_right_although_the_sweep_was_faster(harness: Harness)
         elsewhere.sweep_groups_later().await;
         assert!(!elsewhere.group_exists(free).await);
     });
-    let deletion = deleted(m.delete_with(free, 1, Some("k")).await);
+    let operation_id = deleted(m.delete_with(free, 1, Some("k")).await);
+    let gone_now = DeletionResult::Deleted { operation_id };
     let repeated = m.delete_with(free, 1, Some("k")).await;
-    assert_eq!(replayed(repeated), (204, deletion.operation_id));
+    assert_eq!(replayed(repeated), gone_now);
 
     let elsewhere = m.clone();
     m.authority.during_check(async move {
@@ -914,7 +965,7 @@ pub async fn the_answer_is_right_although_the_sweep_was_faster(harness: Harness)
     });
     assert_blocked(m.delete_with(blocked, 1, Some("k")).await);
     let answers = m.stored_answers().await;
-    assert_eq!(answers, [(204, Some(deletion.operation_id))]);
+    assert_eq!(answers, [gone_now]);
     assert_eq!(m.ended().await, [gone(free), denied(blocked)]);
 }
 
@@ -986,7 +1037,7 @@ pub async fn an_outcome_is_kept_for_24_hours(harness: Harness) {
 
     let expires_at = async || {
         let operations = m.operations().await;
-        let is_old = |row: &&user_group_operations::Model| row.group_id == Some(old);
+        let is_old = |row: &&user_group_operations::Model| row.group_id == old;
         let row = operations.iter().find(is_old).expect("the old one");
         row.expires_at.expect("it is over")
     };
@@ -1014,11 +1065,14 @@ pub async fn an_outcome_is_kept_for_24_hours(harness: Harness) {
 
     assert_eq!(find().await, None, "before the row is removed");
     let groups = super::groups::service(&m.harness, mock_enforcer());
-    let removed = groups.delete_expired_operations().await.expect("remove");
+    let removed = groups
+        .delete_expired_operations(&CancellationToken::new())
+        .await
+        .expect("remove");
     assert_eq!(removed, 1);
     let left = m.operations().await;
     let left: Vec<_> = left.iter().map(|row| row.group_id).collect();
-    assert_eq!(left, [Some(unfinished)], "unfinished work never expires");
+    assert_eq!(left, [unfinished], "unfinished work never expires");
 }
 
 pub async fn the_event_names_who_asked_and_in_which_request(harness: Harness) {
@@ -1082,7 +1136,8 @@ pub async fn two_sweeps_at_once_end_a_deletion_once(harness: Harness) {
             outcome,
             by_this_attempt: false,
         };
-        assert_eq!(m.end(&deletion, !blocked).await, again);
+        let other = if blocked { Deleted } else { Blocked };
+        assert_eq!(m.end(&deletion, other).await, again);
         expected.push(if blocked { denied(group) } else { gone(group) });
     }
     assert_eq!(m.ended().await, expected);
@@ -1106,10 +1161,15 @@ pub async fn unfinished_deletions_come_in_the_order_of_their_last_move(harness: 
     assert_eq!(m.unfinished_groups(10).await, groups);
     assert_eq!(m.unfinished_groups(2).await, groups[..2]);
 
-    let postponed = m.group_deletions().postpone(&deletions[0]).await;
+    let (postponed, log) = logged(m.group_deletions().postpone(&deletions[0])).await;
     postponed.expect("postpone");
+    // The write row of the tenant can be the reason for the postponement.
+    let [sql] = log.statements()[..] else {
+        panic!("one statement, got {log:?}");
+    };
+    assert!(!sql.contains("user_group_write_state"), "{sql}");
     assert_eq!(m.unfinished_groups(10).await, groups[1..], "it has moved");
-    m.end(&deletions[1], false).await;
+    m.end(&deletions[1], Deleted).await;
     m.age_group_deletions(IDLE_AFTER).await;
     assert_eq!(m.unfinished_groups(10).await, [groups[2], groups[0]]);
 
@@ -1138,11 +1198,11 @@ pub async fn the_backlog_counts_what_is_not_over(harness: Harness) {
     m.group_deletions().postpone(&first).await.expect("move");
     assert_eq!(backlog().await, two);
 
-    m.end(&first, true).await;
+    m.end(&first, Blocked).await;
     let one = backlog().await;
     assert_eq!(one.unfinished, 1);
     assert!(one.oldest > two.oldest);
-    m.end(&second, false).await;
+    m.end(&second, Deleted).await;
     assert_eq!(backlog().await, GroupDeletionBacklog::default());
 }
 

@@ -53,8 +53,9 @@ impl HookDispatcher {
     }
 
     /// Every registered hook (see [`discover_hooks`]), its failure mapped onto
-    /// the hook error: a terminal discovery failure is a 500 on a user delete,
-    /// a retryable one a 503.
+    /// the hook error: a terminal discovery failure is a 500 on a tenant erasure,
+    /// a retryable one a 503. A user delete is a 503 in both cases, because the user
+    /// is deleted by then.
     async fn resolve(
         &self,
     ) -> Result<Vec<(String, Arc<dyn PrincipalLifecycleHookV1>)>, PrincipalLifecycleHookError> {

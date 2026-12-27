@@ -186,6 +186,11 @@ pub const AM_USER_GROUP_DELETION_SWEEP: &str = "am_user_group_deletion_sweep_tot
 /// a time, so a missing one is counted each time that the report meets it.
 pub const AM_USER_GROUP_ORPHAN_CHECKS: &str = "am_user_group_orphan_checks_total";
 
+/// How the passes of the retirement sweep of this process ended (`outcome` ∈ `done`
+/// | `held` | `lost` | `cut_off` | `failed`). The sweep finishes user and user group
+/// deletions, and every replica begins a pass once a minute.
+pub const AM_RETIREMENT_SWEEP_PASSES: &str = "am_retirement_sweep_passes_total";
+
 /// Kinds of metric samples the emitter supports.
 #[domain_model]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -616,3 +616,15 @@ fn list_users_query_with_filter_and_order_builders_round_trip() {
     ));
     assert_eq!(q.order.as_ref().expect("order set").0.len(), 1);
 }
+
+/// Gears and plugins outside this repository may still call it.
+#[test]
+#[expect(deprecated, reason = "the former name is under test")]
+fn the_former_name_of_the_page_for_one_user_still_works() {
+    for page in [
+        IdpUserPagination::for_existence_check(),
+        IdpUserPagination::for_single_user(),
+    ] {
+        assert_eq!((page.top(), page.cursor()), (1, None));
+    }
+}

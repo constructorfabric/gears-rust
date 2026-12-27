@@ -10,7 +10,9 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use account_management_sdk::UserGroup;
 use async_trait::async_trait;
 use authz_resolver_sdk::constraints::{Constraint, EqPredicate, InPredicate, Predicate};
 use authz_resolver_sdk::models::{
@@ -43,6 +45,8 @@ pub struct Policy {
     pub asked: Mutex<Vec<EvaluationRequest>>,
     /// Whether the policy service says that it cannot answer.
     pub down: AtomicBool,
+    /// How long each answer takes.
+    pub takes: Mutex<Duration>,
     /// The resource types about which it takes a question and never answers.
     pub hangs_about: Mutex<Vec<&'static str>>,
 }
@@ -55,6 +59,7 @@ impl Policy {
             constraints: Mutex::new(vec![all_of(vec![owner_in(tenants)])]),
             asked: Mutex::default(),
             down: AtomicBool::default(),
+            takes: Mutex::default(),
             hangs_about: Mutex::default(),
         })
     }
@@ -77,12 +82,16 @@ impl AuthZResolverApi for Policy {
             let hangs_about = self.hangs_about.lock().expect("lock");
             hangs_about.contains(&request.resource.resource_type.as_str())
         };
+        // The text belongs to the policy service, and it can say anything.
+        let failure = format!("no rule for {}", request.subject.id);
         self.asked.lock().expect("lock").push(request);
         if hangs {
             std::future::pending::<()>().await;
         }
+        let takes = *self.takes.lock().expect("lock");
+        tokio::time::sleep(takes).await;
         if self.down.load(Ordering::SeqCst) {
-            return Err(CanonicalError::service_unavailable().create());
+            return Err(CanonicalError::internal(failure).create());
         }
         Ok(EvaluationResponse {
             decision,
@@ -146,7 +155,7 @@ pub fn seed_tenant(tenants: &FakeTenantRepo, id: Uuid, status: TenantStatus) {
 #[derive(Debug, Clone)]
 pub enum RepoCall {
     Create(NewUserGroup, ChangeRecord),
-    FindAnswer(RequestIdentity),
+    FindAnswer(AccessScope, RequestIdentity),
     Find,
     FindMany(BTreeSet<Uuid>),
     List(ODataQuery),
@@ -165,6 +174,8 @@ pub struct FakeUserGroupRepo {
     pub expired: Mutex<u64>,
     /// Whether the database does not answer a read of several groups.
     pub down: AtomicBool,
+    /// Whether the answer to the COMMIT of a write gets lost.
+    pub loses_answers: AtomicBool,
 }
 
 impl FakeUserGroupRepo {
@@ -184,6 +195,13 @@ impl FakeUserGroupRepo {
     /// The calls since the last time this was asked.
     pub fn take_calls(&self) -> Vec<RepoCall> {
         std::mem::take(&mut *self.calls.lock().expect("lock"))
+    }
+
+    fn demand_answer(&self) -> Result<(), DomainError> {
+        if self.loses_answers.load(Ordering::SeqCst) {
+            return Err(DomainError::outcome_unknown());
+        }
+        Ok(())
     }
 
     fn record(&self, call: RepoCall) {
@@ -234,19 +252,21 @@ impl UserGroupRepo for FakeUserGroupRepo {
         _scope: &AccessScope,
         new: &NewUserGroup,
         record: &ChangeRecord,
-    ) -> Result<Written<UserGroupModel>, DomainError> {
+    ) -> Result<Written<UserGroup>, DomainError> {
         self.record(RepoCall::Create(new.clone(), record.clone()));
-        let group = model(new.tenant_id, new.id, &new.name);
+        self.demand_answer()?;
+        let group = model(new.tenant_id, new.id, new.name.as_str());
         self.groups.lock().expect("lock").push(group.clone());
-        Ok(Written::Fresh(group))
+        Ok(Written::Fresh(group.into()))
     }
 
     async fn find_answer(
         &self,
+        scope: &AccessScope,
         _tenant_id: Uuid,
         request: &RequestIdentity,
     ) -> Result<Option<StoredAnswer>, DomainError> {
-        self.record(RepoCall::FindAnswer(request.clone()));
+        self.record(RepoCall::FindAnswer(scope.clone(), request.clone()));
         Ok(self.answer.lock().expect("lock").clone())
     }
 
@@ -313,13 +333,14 @@ impl UserGroupRepo for FakeUserGroupRepo {
         expected_version: i64,
         patch: &UserGroupPatch,
         record: &ChangeRecord,
-    ) -> Result<Written<UserGroupModel>, DomainError> {
+    ) -> Result<Written<UserGroup>, DomainError> {
         self.record(RepoCall::Update(
             group_id,
             expected_version,
             patch.clone(),
             record.clone(),
         ));
+        self.demand_answer()?;
         let mut groups = self.groups.lock().expect("lock");
         let group = groups
             .iter_mut()
@@ -334,10 +355,10 @@ impl UserGroupRepo for FakeUserGroupRepo {
             });
         }
         if let Some(name) = &patch.name {
-            group.name.clone_from(name);
+            name.as_str().clone_into(&mut group.name);
             group.version += 1;
         }
-        Ok(Written::Fresh(group.clone()))
+        Ok(Written::Fresh(group.clone().into()))
     }
 
     async fn delete_expired_operations(&self, limit: u64) -> Result<u64, DomainError> {

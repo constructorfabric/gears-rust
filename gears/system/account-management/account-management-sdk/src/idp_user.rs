@@ -487,11 +487,21 @@ impl IdpUserPagination {
     /// validation in [`Self::new`] because the literal `top = 1` is
     /// trivially valid; this lets the helper stay `const`.
     #[must_use]
-    pub const fn for_existence_check() -> Self {
+    pub const fn for_single_user() -> Self {
         Self {
             top: 1,
             cursor: None,
         }
+    }
+
+    /// The former name of [`Self::for_single_user`].
+    #[deprecated(
+        note = "such a listing proves nothing about a user who is not in it; use \
+                `for_single_user`, or `IdpPluginClient::get_user` to check one"
+    )]
+    #[must_use]
+    pub const fn for_existence_check() -> Self {
+        Self::for_single_user()
     }
 
     /// Read-only access to the validated `top`. Always `>= 1` per the
@@ -1184,7 +1194,7 @@ impl ListUsersQuery {
             toolkit_odata::filter::ODataValue::Uuid(id),
         );
         Self {
-            pagination: IdpUserPagination::for_existence_check(),
+            pagination: IdpUserPagination::for_single_user(),
             filter: Some(filter),
             order: None,
         }

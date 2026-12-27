@@ -5,8 +5,11 @@ use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
-use super::{AuditActor, CREATE, GroupAuditEvent, UPDATE, is_own_reason};
-use crate::domain::error::{DomainError, UnsupportedResource};
+use super::{
+    AuditActor, AuditLine, GroupAuditEvent, Operation, Outcome, RequestedBy, is_own_reason,
+};
+use crate::domain::error::{DomainError, UnsupportedResource, UserGroupConflictReason};
+use crate::domain::tenant::model::TenantStatus;
 use crate::test_support::event_lines::{contains_all, only_event_line};
 
 const CALLER: Uuid = Uuid::from_u128(0xCAFE);
@@ -28,7 +31,12 @@ fn ctx(subject_type: Option<&str>) -> SecurityContext {
 
 #[test]
 fn an_event_keeps_the_actor_apart_from_the_target_tenant() {
-    let event = GroupAuditEvent::new(&ctx(Some("user")), CREATE, TENANT, Some(GROUP));
+    let event = GroupAuditEvent::new(
+        &ctx(Some("user")),
+        Operation::CreateGroup,
+        TENANT,
+        Some(GROUP),
+    );
 
     assert_eq!(
         event.actor,
@@ -41,13 +49,13 @@ fn an_event_keeps_the_actor_apart_from_the_target_tenant() {
     assert_eq!(event.tenant_id, TENANT);
     assert_eq!(event.group_id, Some(GROUP));
     assert_eq!(event.user_id, None);
-    assert_eq!((event.operation, event.outcome), (CREATE, "ok"));
-    assert_eq!(event.reason, None);
+    assert_eq!(event.operation, Operation::CreateGroup);
+    assert_eq!(event.outcome, Outcome::Ok);
 }
 
 #[test]
 fn an_unknown_actor_type_stays_unknown() {
-    let event = GroupAuditEvent::new(&ctx(None), CREATE, TENANT, Some(GROUP));
+    let event = GroupAuditEvent::new(&ctx(None), Operation::CreateGroup, TENANT, Some(GROUP));
     assert_eq!(event.actor.expect("a caller").subject_type, None);
 }
 
@@ -56,27 +64,69 @@ fn an_unknown_actor_type_stays_unknown() {
 #[tokio::test]
 async fn the_event_of_a_deleted_group_names_the_request_that_asked_for_it() {
     let caller = AuditActor::from(&ctx(Some("user")));
+    let by = RequestedBy {
+        actor: caller.clone(),
+        correlation_id: Some("req-42".to_owned()),
+    };
     let event = toolkit::api::with_request_id(Some("another".to_owned()), async {
-        let asked_in = Some("req-42".to_owned());
-        GroupAuditEvent::group_deleted(caller.clone(), TENANT, GROUP, asked_in)
+        GroupAuditEvent::group_deleted(by, TENANT, GROUP)
     })
     .await;
 
-    assert_eq!(
-        (event.operation, event.outcome),
-        ("user_group_delete", "ok")
-    );
+    assert_eq!(event.operation, Operation::DeleteGroup);
+    assert_eq!(event.outcome, Outcome::Ok);
     assert_eq!(event.actor, Some(caller));
     assert_eq!(event.correlation_id.as_deref(), Some("req-42"));
     assert_eq!((event.tenant_id, event.group_id), (TENANT, Some(GROUP)));
-    assert_eq!((event.user_id, event.reason), (None, None));
+    assert_eq!(event.user_id, None);
+}
+
+/// The sweep makes the event for a request that is over, and a request can confirm the
+/// deletion of another one.
+#[tokio::test]
+async fn the_event_of_a_deleted_user_names_the_request_that_asked_for_it() {
+    let user = Uuid::from_u128(0x2);
+    let by = RequestedBy {
+        actor: (&ctx(Some("user"))).into(),
+        correlation_id: Some("req-42".to_owned()),
+    };
+    let event = toolkit::api::with_request_id(Some("another".to_owned()), async {
+        [Some(by.clone()), None]
+            .map(|by| GroupAuditEvent::left_by_deletion(by, TENANT, GROUP, user))
+    });
+
+    let [asked, nobody] = event.await;
+
+    assert_eq!(asked.actor, Some(by.actor));
+    assert_eq!(asked.correlation_id, by.correlation_id);
+    assert_eq!((asked.group_id, asked.user_id), (Some(GROUP), Some(user)));
+    assert_eq!((nobody.actor, nobody.correlation_id), (None, None));
+}
+
+/// The tokens are in the log, in the outbox and in the stored answers.
+#[test]
+fn an_operation_has_a_stable_token() {
+    for (operation, token) in [
+        (Operation::CreateGroup, "user_group_create"),
+        (Operation::RenameGroup, "user_group_update"),
+        (Operation::DeleteGroup, "user_group_delete"),
+        (Operation::AddMember, "member_added"),
+        (Operation::RemoveMember, "member_removed"),
+    ] {
+        assert_eq!(operation.as_str(), token);
+    }
 }
 
 /// The format of the stored events. Two versions of AM can share the outbox,
 /// so it may only grow.
 #[test]
 fn an_event_is_stored_in_a_fixed_format() {
-    let event = GroupAuditEvent::new(&ctx(Some("user")), CREATE, TENANT, Some(GROUP));
+    let event = GroupAuditEvent::new(
+        &ctx(Some("user")),
+        Operation::CreateGroup,
+        TENANT,
+        Some(GROUP),
+    );
     let refused = GroupAuditEvent {
         actor: None,
         ..event.clone().denied("GUARD_REFUSED".to_owned())
@@ -101,24 +151,26 @@ fn an_event_is_stored_in_a_fixed_format() {
         "subject_tenant_id": HOME,
     });
     assert_eq!(
-        serde_json::to_value(&event).expect("JSON"),
+        serde_json::to_value(AuditLine::from(event.clone())).expect("JSON"),
         stored("ok", None, actor)
     );
     assert_eq!(
-        serde_json::to_value(&refused).expect("JSON"),
+        serde_json::to_value(AuditLine::from(refused)).expect("JSON"),
         stored("denied", Some("GUARD_REFUSED"), json!(null))
     );
 }
 
 #[test]
 fn two_events_have_two_ids() {
-    let event = || GroupAuditEvent::new(&ctx(None), CREATE, TENANT, Some(GROUP)).event_id;
+    let event =
+        || GroupAuditEvent::new(&ctx(None), Operation::CreateGroup, TENANT, Some(GROUP)).event_id;
     assert_ne!(event(), event());
 }
 
 #[tokio::test]
 async fn an_event_carries_the_id_of_the_request_it_belongs_to() {
-    let event = || async { GroupAuditEvent::new(&ctx(None), UPDATE, TENANT, Some(GROUP)) };
+    let event =
+        || async { GroupAuditEvent::new(&ctx(None), Operation::RenameGroup, TENANT, Some(GROUP)) };
 
     let inside = toolkit::api::with_request_id(Some("req-42".to_owned()), event()).await;
     let outside = event().await;
@@ -127,21 +179,45 @@ async fn an_event_carries_the_id_of_the_request_it_belongs_to() {
     assert_eq!(outside.correlation_id, None);
 }
 
+/// The client chooses the id. An event that carries a very long one does not fit
+/// into the outbox, and the change would fail with it.
+#[tokio::test]
+async fn an_id_that_nobody_can_use_is_not_part_of_an_event() {
+    let long = Some("r".repeat(60_000));
+    let events = toolkit::api::with_request_id(long, async {
+        let user = Uuid::from_u128(0x2);
+        let by = RequestedBy::from(&ctx(None));
+        [
+            GroupAuditEvent::new(&ctx(None), Operation::RenameGroup, TENANT, Some(GROUP)),
+            GroupAuditEvent::left_by_deletion(Some(by), TENANT, GROUP, user),
+        ]
+    });
+
+    for event in events.await {
+        assert_eq!(event.correlation_id, None, "{:?}", event.operation);
+    }
+}
+
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_line_carries_every_field_of_the_event() {
     let event = toolkit::api::with_request_id(Some("req-42".to_owned()), async {
-        GroupAuditEvent::new(&ctx(Some("user")), CREATE, TENANT, Some(GROUP))
+        GroupAuditEvent::new(
+            &ctx(Some("user")),
+            Operation::CreateGroup,
+            TENANT,
+            Some(GROUP),
+        )
     })
     .await;
 
-    event.log();
+    event.clone().log();
 
     logs_assert(|lines| {
         contains_all(
             only_event_line(lines)?,
             [
-                format!("event=\"{CREATE}\""),
+                "event=\"user_group_create\"".to_owned(),
                 format!("event_id={}", event.event_id),
                 "outcome=\"ok\"".to_owned(),
                 format!("subject_id={CALLER}"),
@@ -164,7 +240,12 @@ async fn a_line_carries_every_field_of_the_event() {
 fn a_line_without_a_caller_names_the_system() {
     let event = GroupAuditEvent {
         actor: None,
-        ..GroupAuditEvent::new(&ctx(Some("user")), CREATE, TENANT, Some(GROUP))
+        ..GroupAuditEvent::new(
+            &ctx(Some("user")),
+            Operation::CreateGroup,
+            TENANT,
+            Some(GROUP),
+        )
     };
 
     event.denied("GUARD_REFUSED".to_owned()).log();
@@ -221,13 +302,16 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
             "PRECONDITION_FAILED",
         ),
         (
-            DomainError::UserGroupPreconditionRequired { detail: detail() },
+            DomainError::TenantNotActive {
+                tenant_id: TENANT,
+                status: TenantStatus::Suspended,
+            },
             "denied",
-            "PRECONDITION_REQUIRED",
+            "TENANT_NOT_ACTIVE",
         ),
         (
             DomainError::UserGroupConflict {
-                reason: "GROUP_NAME_TAKEN",
+                reason: UserGroupConflictReason::NameTaken,
                 detail: detail(),
             },
             "denied",
@@ -248,7 +332,7 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
         ),
         (
             DomainError::UserGroupConflict {
-                reason: "USER_GROUP_HAS_ASSIGNMENTS",
+                reason: UserGroupConflictReason::HasAssignments,
                 detail: detail(),
             },
             "denied",
@@ -256,7 +340,7 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
         ),
         (
             DomainError::UserGroupConflict {
-                reason: "USER_DELETION_PENDING",
+                reason: UserGroupConflictReason::UserDeletionPending,
                 detail: detail(),
             },
             "denied",
@@ -265,7 +349,7 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
         // Nobody refused anything. The checks were out of date.
         (
             DomainError::UserGroupConflict {
-                reason: "GROUP_CHANGED",
+                reason: UserGroupConflictReason::GroupChanged,
                 detail: detail(),
             },
             "failed",
@@ -323,6 +407,8 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
             "failed",
             "SERVICE_UNAVAILABLE",
         ),
+        // Nobody knows whether it has failed. An `ok` line follows if not.
+        (DomainError::outcome_unknown(), "failed", "OUTCOME_UNKNOWN"),
         (DomainError::internal(detail()), "failed", "INTERNAL"),
         // Not an error of user groups, so nothing is said about it.
         (
@@ -331,13 +417,15 @@ fn a_refusal_has_an_outcome_and_a_stable_reason() {
             "INTERNAL",
         ),
     ] {
-        let event = GroupAuditEvent::new(&ctx(None), UPDATE, TENANT, Some(GROUP)).refused(&err);
+        let event = GroupAuditEvent::new(&ctx(None), Operation::RenameGroup, TENANT, Some(GROUP))
+            .refused(&err);
 
+        let line = AuditLine::from(event);
         assert_eq!(
-            (event.outcome, event.reason.as_deref()),
+            (&*line.outcome, line.reason.as_deref()),
             (outcome, Some(reason))
         );
-        assert!(!format!("{event:?}").contains("Night shift"));
+        assert!(!format!("{line:?}").contains("Night shift"));
         // Only the grant authority gives a reason of its own. It cannot give
         // one of the others.
         let of_authority = matches!(err, DomainError::UserGroupGrantRefused { .. });

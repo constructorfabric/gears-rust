@@ -48,7 +48,7 @@ use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
 use serde_json::Value;
 use time::OffsetDateTime;
 use toolkit_db::odata::sea_orm_filter::{
-    FieldToColumn, LimitCfg, ODataFieldMapping, paginate_odata,
+    FieldToColumn, LimitCfg, ODataFieldMapping, paginate_odata_typed,
 };
 use toolkit_db::secure::{
     DbTx, SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureUpdateExt,
@@ -65,11 +65,12 @@ use crate::infra::storage::entity::tenant_metadata;
 
 use super::AmDbProvider;
 use super::helpers::{TxError, map_scope_err, map_scope_to_tx, with_serializable_retry};
+use super::reads::map_listing_error;
 
 /// `OData` mapper for `tenant_metadata`. Maps the public SDK filter
 /// fields (`MetadataEntryFilterField` — `UpdatedAt` and `SchemaUuid`)
 /// onto the underlying `SeaORM` columns and surfaces cursor values
-/// for `paginate_odata`'s tiebreaker logic.
+/// for `paginate_odata_typed`'s tiebreaker logic.
 ///
 /// Mirrors the RG pattern in
 /// `resource_group::infra::storage::odata_mapper`. The chained
@@ -185,7 +186,7 @@ async fn list_for_tenant(
     // tenant_closure ...)`) AND additionally filtered to
     // `tenant_id = <path-param>` so the listing surface is direct-on-
     // this-tenant only. The OData `$filter` (currently `updated_at`
-    // only) is applied on top by `paginate_odata`.
+    // only) is applied on top by `paginate_odata_typed`.
     let base = tenant_metadata::Entity::find()
         .secure()
         .scope_with(scope)
@@ -194,22 +195,18 @@ async fn list_for_tenant(
     // Stable tiebreaker on `schema_uuid ASC` keeps cursor re-reads
     // deterministic even when callers omit `$orderby` or order by
     // `updated_at` (where collisions are possible on the same wall
-    // clock). The `paginate_odata` helper merges the tiebreaker into
+    // clock). The `paginate_odata_typed` helper merges the tiebreaker into
     // the effective order automatically when absent.
-    let page = paginate_odata::<MetadataEntryFilterField, MetadataODataMapper, _, _, _, _>(
+    paginate_odata_typed::<MetadataEntryFilterField, MetadataODataMapper, _, _, _, _, _>(
         base,
         &conn,
         query,
         ("schema_uuid", SortDir::Asc),
         METADATA_LIMIT_CFG,
-        entity_to_row,
+        |row| Ok(entity_to_row(row)),
     )
     .await
-    .map_err(|e| DomainError::Validation {
-        detail: format!("metadata list query rejected: {e}"),
-    })?;
-
-    Ok(page)
+    .map_err(|e| map_listing_error("metadata list", e))
 }
 
 async fn get_for_tenant(

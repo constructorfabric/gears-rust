@@ -66,10 +66,16 @@ pub fn refuse_select(query: &ODataQuery, list: &str) -> Result<(), DomainError> 
 /// A cursor without a fingerprint is refused as well. The pagination helper
 /// would accept it, but no cursor of these lists is issued without one.
 ///
+/// The keys in the cursor are not covered by the fingerprint, and a client can write
+/// its own. That only moves the page, but no key may have U+0000: `PostgreSQL` refuses
+/// a text with it, and that would be an error of the server.
+///
 /// # Errors
 ///
-/// [`DomainError::Validation`] with `FILTER_MISMATCH` for a cursor of another
-/// list: another filter, tenant, caller or visibility of the caller.
+/// [`DomainError::Validation`]
+/// * with `FILTER_MISMATCH` for a cursor of another list: another filter, tenant,
+///   caller or visibility of the caller;
+/// * with `INVALID_CURSOR` for a key with U+0000.
 pub fn bind_cursor(
     mut query: ODataQuery,
     list: &str,
@@ -79,15 +85,18 @@ pub fn bind_cursor(
     filter: &str,
 ) -> Result<ODataQuery, DomainError> {
     let fingerprint = list_fingerprint(ctx, scope, tenant_id, filter);
-    if let Some(cursor) = &query.cursor
-        && cursor.f.as_ref() != Some(&fingerprint)
-    {
-        return Err(DomainError::Validation {
-            detail: format!(
-                "{list} query rejected: FILTER_MISMATCH (the cursor was issued for another \
-                 filter, tenant or caller)"
-            ),
-        });
+    if let Some(cursor) = &query.cursor {
+        let refused = |why: &str| DomainError::Validation {
+            detail: format!("{list} query rejected: {why}"),
+        };
+        if cursor.f.as_ref() != Some(&fingerprint) {
+            return Err(refused(
+                "FILTER_MISMATCH (the cursor was issued for another filter, tenant or caller)",
+            ));
+        }
+        if cursor.k.iter().any(|key| key.contains('\0')) {
+            return Err(refused("INVALID_CURSOR (a key in the cursor has U+0000)"));
+        }
     }
     query.filter_hash = Some(fingerprint);
     Ok(query)

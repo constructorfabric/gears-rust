@@ -488,7 +488,7 @@ async fn schedule_deletion_not_found() {
             Uuid::nil(),
             now(),
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect_err("missing");
@@ -517,7 +517,7 @@ async fn schedule_deletion_idempotent_on_already_deleted() {
 
     let out = h
         .repo
-        .schedule_deletion(&allow_all(), id, Uuid::nil(), now(), None, Box::new(|| {}))
+        .schedule_deletion(&allow_all(), id, Uuid::nil(), now(), None, Box::new(|_| {}))
         .await
         .expect("idempotent");
     assert_eq!(out.status, TenantStatus::Deleted);
@@ -545,7 +545,7 @@ async fn only_the_call_that_deletes_a_tenant_is_told() {
     // The root still has a child.
     for (id, deleted, expected) in [(root, false, 0), (tenant, true, 1), (tenant, true, 1)] {
         let calls = Arc::clone(&told);
-        let after_commit = Box::new(move || {
+        let after_commit = Box::new(move |_| {
             calls.fetch_add(1, Ordering::SeqCst);
         });
         let result = h
@@ -567,7 +567,7 @@ async fn schedule_deletion_rejects_provisioning() {
 
     let err = h
         .repo
-        .schedule_deletion(&allow_all(), id, Uuid::nil(), now(), None, Box::new(|| {}))
+        .schedule_deletion(&allow_all(), id, Uuid::nil(), now(), None, Box::new(|_| {}))
         .await
         .expect_err("provisioning cannot be soft-deleted");
     assert!(matches!(err, DomainError::Conflict { .. }), "got {err:?}");
@@ -593,7 +593,7 @@ async fn schedule_deletion_rejects_when_live_children_present() {
             Uuid::nil(),
             now(),
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect_err("parent with a live child cannot be soft-deleted");
@@ -619,7 +619,7 @@ async fn schedule_deletion_stamps_deleted_at_and_retention_window() {
             Uuid::nil(),
             now(),
             Some(std::time::Duration::from_mins(15)),
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("soft-delete");

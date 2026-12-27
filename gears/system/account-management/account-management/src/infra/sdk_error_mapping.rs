@@ -41,8 +41,10 @@
 //!
 //! [ADR 0005]: ../../../../../../docs/arch/errors/ADR/0005-cpt-cf-adr-sdk-canonical-projection.md
 
+use std::time::Duration;
+
 use account_management_sdk::{field, precondition, quota, reason};
-use toolkit_canonical_errors::{CanonicalError, Http, resource_error};
+use toolkit_canonical_errors::{CanonicalError, Http, ServiceUnavailableBuilder, resource_error};
 use tracing::warn;
 
 use crate::domain::error::{DomainError, UnsupportedResource};
@@ -97,6 +99,23 @@ fn idp_managed_field_description(attribute: account_management_sdk::IdpUserAttri
         "the {} is managed by the identity provider and cannot be changed through this API",
         attribute.as_human_phrase()
     )
+}
+
+/// What the client hears after the identity provider has deleted a user and before
+/// everything else is done.
+const USER_CLEANUP_PENDING: &str = "the identity provider has deleted the user, and the cleanup \
+     that follows in the platform is not finished. It goes on by itself, and the same request \
+     can be repeated";
+
+fn with_retry_after(
+    builder: ServiceUnavailableBuilder,
+    retry_after: Option<Duration>,
+) -> ServiceUnavailableBuilder {
+    let Some(after) = retry_after else {
+        return builder;
+    };
+    let secs = u32::try_from(after.as_secs()).unwrap_or(u32::MAX);
+    builder.with_retry_after_seconds(u64::from(secs))
 }
 
 fn unsupported_operation_error(detail: &str, resource: UnsupportedResource) -> CanonicalError {
@@ -161,6 +180,14 @@ impl From<DomainError> for CanonicalError {
             DomainError::Validation { detail } => TenantResource::invalid_argument()
                 .with_field_violation(field::REQUEST_FIELD, detail, field::VALIDATION)
                 .create(),
+            // For a client this is a request that is not valid now.
+            DomainError::TenantNotActive { tenant_id, status } => {
+                let status = status.as_str();
+                let detail = format!("tenant {tenant_id} is not active (status={status})");
+                TenantResource::invalid_argument()
+                    .with_field_violation(field::REQUEST_FIELD, detail, field::VALIDATION)
+                    .create()
+            }
             // Metadata-payload validation rejects (malformed chained
             // schema id, GTS body validation failure, etc.) carry the
             // metadata resource type instead of the tenant default; both
@@ -321,21 +348,10 @@ impl From<DomainError> for CanonicalError {
                     .with_override(Http::status_code(412))
                     .create()
             }
-            // RFC 6585 answers a request without a required condition with 428.
-            DomainError::UserGroupPreconditionRequired { detail } => {
-                UserGroupResource::failed_precondition()
-                    .with_precondition_violation(
-                        precondition::REQUEST_SUBJECT,
-                        detail,
-                        precondition::PRECONDITION_REQUIRED_TYPE,
-                    )
-                    .with_override(Http::status_code(428))
-                    .create()
-            }
 
             // ---- Aborted (HTTP 409 with reason) ----
             DomainError::UserGroupConflict { reason, detail } => UserGroupResource::aborted(detail)
-                .with_reason(reason)
+                .with_reason(reason.as_wire())
                 .create(),
             DomainError::MetadataVersionMismatch {
                 entry,
@@ -567,14 +583,22 @@ impl From<DomainError> for CanonicalError {
                 detail,
                 retry_after,
                 cause: _,
-            } => {
-                let mut builder = CanonicalError::service_unavailable().with_detail(detail);
-                if let Some(after) = retry_after {
-                    let secs = u32::try_from(after.as_secs()).unwrap_or(u32::MAX);
-                    builder = builder.with_retry_after_seconds(u64::from(secs));
-                }
-                builder.create()
-            }
+            } => with_retry_after(
+                CanonicalError::service_unavailable().with_detail(detail),
+                retry_after,
+            )
+            .create(),
+            // The cause can name hosts, groups and the user. It is in the log.
+            DomainError::UserCleanupPending {
+                retry_after,
+                cause: _,
+            } => with_retry_after(
+                CanonicalError::service_unavailable()
+                    .with_reason(reason::unavailable::USER_DELETED_CLEANUP_PENDING)
+                    .with_detail(USER_CLEANUP_PENDING),
+                retry_after,
+            )
+            .create(),
 
             // ---- Unimplemented (HTTP 501) ----
             DomainError::UnsupportedOperation { detail, resource } => {

@@ -107,6 +107,7 @@ pub use user_group::{
     UserGroupWriteOptions,
 };
 pub use user_group_grant::{
-    AssignmentPolicy, MemberAddition, UserGroupGrantGuard, UserGroupGrantGuardError,
+    AssignmentPolicy, BlockingAssignments, MemberAddition, UserGroupGrantGuard,
+    UserGroupGrantGuardError, UserGroupGrantGuardUnavailable,
 };
 pub use user_group_membership::{MembershipSelector, UserGroupMember, UserGroupMembership};

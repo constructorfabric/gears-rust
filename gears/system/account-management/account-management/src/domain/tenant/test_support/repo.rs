@@ -32,7 +32,7 @@ use uuid::Uuid;
 use account_management_sdk::UpdateTenantRequest;
 use toolkit_odata::{ODataQuery, Page, PageInfo};
 
-use crate::domain::after_commit::AfterCommit;
+use crate::domain::after_commit::{AfterCommit, CommitOutcome};
 use crate::domain::error::DomainError;
 use crate::domain::tenant::closure::ClosureRow;
 use crate::domain::tenant::integrity::{IntegrityCategory, RepairReport, Violation};
@@ -1747,7 +1747,7 @@ impl TenantRepo for FakeTenantRepo {
                 row.descendant_status = TenantStatus::Deleted.as_smallint();
             }
         }
-        after_commit();
+        after_commit(CommitOutcome::Done);
         Ok(updated)
     }
 
@@ -1864,7 +1864,7 @@ impl TenantRepo for FakeTenantRepo {
         state.retention.remove(&id);
         state.claims.remove(&id);
         state.terminal_failures.remove(&id);
-        after_commit();
+        after_commit(CommitOutcome::Done);
         Ok(HardDeleteOutcome::Cleaned)
     }
 
@@ -2115,7 +2115,7 @@ mod repo_contract_tests {
                 Uuid::nil(),
                 ts(1_700_000_100),
                 Some(Duration::from_secs(0)),
-                Box::new(|| {}),
+                Box::new(|_| {}),
             )
             .await
             .expect_err("parent with child rejected");
@@ -2149,7 +2149,7 @@ mod repo_contract_tests {
                 Uuid::nil(),
                 ts(1_700_000_100),
                 Some(Duration::from_secs(0)),
-                Box::new(|| {}),
+                Box::new(|_| {}),
             )
             .await
             .expect("first soft-delete");
@@ -2176,7 +2176,7 @@ mod repo_contract_tests {
                 Uuid::nil(),
                 ts(1_700_000_500),
                 Some(Duration::from_secs(0)),
-                Box::new(|| {}),
+                Box::new(|_| {}),
             )
             .await
             .expect("second soft-delete must succeed (idempotent), not Conflict");
@@ -2220,7 +2220,7 @@ mod repo_contract_tests {
                 id,
                 worker,
                 false,
-                Box::new(|| {}),
+                Box::new(|_| {}),
             )
             .await
             .expect("hard delete");

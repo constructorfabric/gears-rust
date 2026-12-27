@@ -50,7 +50,7 @@ use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, Order, QueryFilter};
 use time::OffsetDateTime;
 use toolkit_db::odata::sea_orm_filter::{
-    FieldToColumn, LimitCfg, ODataFieldMapping, PaginateOdataTryError, paginate_odata_try,
+    FieldToColumn, LimitCfg, ODataFieldMapping, paginate_odata_typed,
 };
 use toolkit_db::secure::{
     DbTx, ScopeError, SecureEntityExt, SecureInsertExt, SecureUpdateExt, is_unique_violation,
@@ -71,6 +71,7 @@ use crate::infra::storage::entity::{conversion_requests, tenant_closure, tenants
 
 use super::AmDbProvider;
 use super::helpers::{TxError, map_scope_err, map_scope_to_tx, with_serializable_retry};
+use super::reads::map_listing_error;
 
 /// `SeaORM` repository adapter for [`ConversionRepo`].
 ///
@@ -1580,7 +1581,7 @@ async fn list_inbound_for_parent(
 /// Shared listing body. Applies the caller-supplied base filter (the
 /// URL-bound `tenant_id` / `parent_id` pin) and the always-on
 /// `deleted_at IS NULL` predicate, then defers `$filter` / `$orderby` /
-/// cursor / `$top` / `$skip` handling to `paginate_odata_try` (fallible
+/// cursor / `$top` / `$skip` handling to `paginate_odata_typed` (fallible
 /// because `entity_to_conversion` validates the `SMALLINT`-encoded
 /// enums and may surface drift as `Internal`).
 ///
@@ -1612,7 +1613,7 @@ async fn list_paged(
     } else {
         std::borrow::Cow::Borrowed(query)
     };
-    let page = paginate_odata_try::<
+    paginate_odata_typed::<
         ConversionRequestFilterField,
         ConversionRequestODataMapper,
         _,
@@ -1629,18 +1630,11 @@ async fn list_paged(
         entity_to_conversion,
     )
     .await
-    .map_err(|e| match e {
-        PaginateOdataTryError::OData(odata_err) => DomainError::Validation {
-            detail: format!("conversion listing query rejected: {odata_err}"),
-        },
-        // Caller's domain error is preserved verbatim — an out-of-domain
-        // `SMALLINT` value on a `conversion_requests` row surfaces as
-        // `Internal` (HTTP 500) per the `entity_to_conversion`
-        // classifier, with the bad row identifier in the diagnostic.
-        PaginateOdataTryError::MapError(domain_err) => domain_err,
-    })?;
-
-    Ok(page)
+    // Caller's domain error is preserved verbatim — an out-of-domain
+    // `SMALLINT` value on a `conversion_requests` row surfaces as
+    // `Internal` (HTTP 500) per the `entity_to_conversion`
+    // classifier, with the bad row identifier in the diagnostic.
+    .map_err(|e| map_listing_error("conversion listing", e))
 }
 
 async fn get_own_for_tenant(

@@ -162,6 +162,23 @@ pub enum UserGroupGrantGuardError {
     Unavailable { detail: String },
 }
 
+/// The answer of [`UserGroupGrantGuard::has_blocking_assignments`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockingAssignments {
+    /// The group has an assignment or a reservation for one, and must stay.
+    Present,
+    /// The check was complete and has found none. AM deletes the group.
+    Absent,
+}
+
+/// A guard cannot answer a question that refuses nobody (HTTP 503).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unavailable: {detail}")]
+pub struct UserGroupGrantGuardUnavailable {
+    /// Goes to the log only.
+    pub detail: String,
+}
+
 /// The questions that AM asks the grant authority. See the module docs for the
 /// registration and the contract.
 #[async_trait]
@@ -186,19 +203,17 @@ pub trait UserGroupGrantGuard: Send + Sync + 'static {
     /// Does the group have an assignment or a reservation for one? AM deletes
     /// the group only if not.
     ///
-    /// `false` needs a complete check. There is no caller, because the answer
-    /// must be the same whoever asks.
+    /// [`BlockingAssignments::Absent`] needs a complete check. There is no caller,
+    /// because the answer must be the same whoever asks.
     ///
     /// # Errors
     ///
-    /// [`UserGroupGrantGuardError::Unavailable`] when there is no complete
-    /// answer now. AM treats every other error in the same way, because nobody
-    /// is refused here.
+    /// [`UserGroupGrantGuardUnavailable`] when there is no complete answer now.
     async fn has_blocking_assignments(
         &self,
         tenant_id: Uuid,
         group_id: Uuid,
-    ) -> Result<bool, UserGroupGrantGuardError>;
+    ) -> Result<BlockingAssignments, UserGroupGrantGuardUnavailable>;
 }
 
 #[cfg(test)]

@@ -1,19 +1,18 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use account_management_sdk::{UserGroup, UserGroupDeletion, UserGroupState};
+use account_management_sdk::UserGroup;
 use serde_json::{Map, Value, json};
 use time::macros::datetime;
 use uuid::Uuid;
 
-use super::{
-    RequestIdentity, StoredAnswer, Written, collection_path, deletion_path, group_path, member_path,
-};
-use crate::domain::error::DomainError;
+use super::{KeyedOperation, RequestIdentity, StoredAnswer, name_the_key};
+use crate::domain::error::{DomainError, UnfinishedChange};
 use crate::domain::user_group::audit::AuditActor;
-use crate::domain::user_group::deletion::model::{DeletionOutcome, GroupDeletion};
+use crate::domain::user_group::deletion::model::DeletionResult;
 
 const TENANT: Uuid = Uuid::from_u128(0xA);
 const GROUP: Uuid = Uuid::from_u128(0x1);
+const USER: Uuid = Uuid::from_u128(0x2);
 
 fn caller() -> AuditActor {
     AuditActor {
@@ -23,20 +22,8 @@ fn caller() -> AuditActor {
     }
 }
 
-fn identity(body: &Value, expected_version: Option<i64>) -> RequestIdentity {
-    RequestIdentity::new(
-        caller(),
-        "PATCH",
-        group_path(TENANT, GROUP),
-        "key".to_owned(),
-        body,
-        expected_version,
-    )
-    .expect("a valid key")
-}
-
-fn hash(method: &'static str, path: String, body: &Value, version: Option<i64>) -> [u8; 32] {
-    RequestIdentity::new(caller(), method, path, "key".to_owned(), body, version)
+fn hash(operation: KeyedOperation, body: &Value, version: Option<i64>) -> [u8; 32] {
+    RequestIdentity::new(caller(), operation, "key".to_owned(), body, version)
         .expect("a valid key")
         .payload_hash
 }
@@ -50,11 +37,9 @@ fn the_digest_does_not_depend_on_the_order_of_the_fields() {
         Value::Object(fields.into_iter().collect::<Map<_, _>>())
     };
     let nested = |names| json!([{ "outer": object(names) }]);
+    let of = |names| hash(KeyedOperation::RenameGroup(GROUP), &nested(names), None);
 
-    let one = identity(&nested(["a", "b", "c"]), None);
-    let other = identity(&nested(["c", "a", "b"]), None);
-
-    assert_eq!(one.payload_hash, other.payload_hash);
+    assert_eq!(of(["a", "b", "c"]), of(["c", "a", "b"]));
 }
 
 /// `serde_json` keeps the order of the fields when any crate of the build
@@ -70,43 +55,37 @@ fn the_canonical_form_is_sorted_at_every_level() {
 
 #[test]
 fn the_digest_differs_for_each_part_of_the_request() {
-    let path = || group_path(TENANT, GROUP);
+    let rename = KeyedOperation::RenameGroup(GROUP);
     let body = json!({ "name": "Admins" });
-    let base = hash("PATCH", path(), &body, Some(1));
+    let base = hash(rename, &body, Some(1));
 
     let others = [
-        ("method", hash("DELETE", path(), &body, Some(1))),
         (
-            "path",
-            hash("PATCH", collection_path(TENANT), &body, Some(1)),
+            "operation",
+            hash(KeyedOperation::DeleteGroup(GROUP), &body, Some(1)),
         ),
         (
-            "body",
-            hash("PATCH", path(), &json!({ "name": "admins" }), Some(1)),
+            "group",
+            hash(KeyedOperation::RenameGroup(USER), &body, Some(1)),
         ),
-        ("version", hash("PATCH", path(), &body, Some(2))),
-        ("no version", hash("PATCH", path(), &body, None)),
+        ("body", hash(rename, &json!({ "name": "admins" }), Some(1))),
+        ("version", hash(rename, &body, Some(2))),
+        ("no version", hash(rename, &body, None)),
     ];
 
-    assert_eq!(hash("PATCH", path(), &body, Some(1)), base);
+    assert_eq!(hash(rename, &body, Some(1)), base);
     for (part, other) in others {
         assert_ne!(other, base, "{part}");
     }
 }
 
-// ---- Key and path ---------------------------------------------------------
+// ---- Key and operation ----------------------------------------------------
 
 #[test]
 fn a_key_has_1_to_255_visible_ascii_characters() {
     let check = |key: &str| {
-        RequestIdentity::new(
-            caller(),
-            "POST",
-            collection_path(TENANT),
-            key.to_owned(),
-            &json!({}),
-            None,
-        )
+        let create = KeyedOperation::CreateGroup;
+        RequestIdentity::new(caller(), create, key.to_owned(), &json!({}), None)
     };
 
     for good in ["k", "!~", "0b5c9f3e-8a37-4c0e", &"k".repeat(255)] {
@@ -130,153 +109,133 @@ fn a_key_has_1_to_255_visible_ascii_characters() {
     }
 }
 
+/// Both are stored, and two replicas must agree on them.
 #[test]
-fn a_target_path_is_the_rest_path_of_the_collection_the_group_or_the_member() {
-    let tenant = "00000000-0000-0000-0000-00000000000a";
-    let group = "00000000-0000-0000-0000-000000000001";
-    let collection = format!("/account-management/v1/tenants/{tenant}/user-groups");
-
-    assert_eq!(collection_path(TENANT), collection);
-    assert_eq!(group_path(TENANT, GROUP), format!("{collection}/{group}"));
-    let user = Uuid::from_u128(0x2);
-    assert_eq!(
-        member_path(TENANT, GROUP, user),
-        format!("{collection}/{group}/members/{user}")
-    );
-}
-
-#[test]
-fn a_deletion_has_its_own_path() {
-    let operation = Uuid::from_u128(0x3);
-    assert_eq!(
-        deletion_path(TENANT, operation),
-        format!("/account-management/v1/tenants/{TENANT}/user-group-deletions/{operation}")
-    );
+fn an_operation_is_stored_with_a_fixed_name_and_the_ids_of_its_request() {
+    let (group_id, user_id) = (GROUP, USER);
+    let member = format!("{GROUP}/{USER}");
+    for (operation, name, target) in [
+        (KeyedOperation::CreateGroup, "user_group_create", ""),
+        (
+            KeyedOperation::RenameGroup(GROUP),
+            "user_group_update",
+            &GROUP.to_string(),
+        ),
+        (
+            KeyedOperation::DeleteGroup(GROUP),
+            "user_group_delete",
+            &GROUP.to_string(),
+        ),
+        (
+            KeyedOperation::AddMember { group_id, user_id },
+            "member_added",
+            &member,
+        ),
+        (
+            KeyedOperation::RemoveMember { group_id, user_id },
+            "member_removed",
+            &member,
+        ),
+    ] {
+        assert_eq!((operation.name(), &*operation.target()), (name, target));
+    }
 }
 
 // ---- Answer ---------------------------------------------------------------
 
 fn group() -> UserGroup {
-    UserGroup::new(
-        GROUP,
-        TENANT,
-        "Admins".to_owned(),
-        UserGroupState::Active,
-        3,
-        datetime!(2026-12-25 10:00:00.123456 UTC),
-        datetime!(2026-12-25 11:00:00 UTC),
-    )
+    UserGroup::new(GROUP, TENANT, "Admins")
+        .with_version(3)
+        .with_created_at(datetime!(2026-12-25 10:00:00.123456 UTC))
+        .with_updated_at(datetime!(2026-12-25 11:00:00 UTC))
 }
 
+/// The format of the stored answers. They say nothing about REST: no status, no
+/// header and no address.
 #[test]
-fn an_answer_carries_what_rest_sends() {
-    let created = StoredAnswer::created(&group()).expect("answer");
-    let changed = StoredAnswer::changed(&group()).expect("answer");
+fn an_answer_is_stored_in_a_fixed_format() {
+    let operation_id = Uuid::from_u128(0x3);
+    let changed = json!({
+        "group": {
+            "id": GROUP,
+            "tenant_id": TENANT,
+            "name": "Admins",
+            "state": "active",
+            "version": 3,
+            "created_at": "2026-12-25T10:00:00.123456Z",
+            "updated_at": "2026-12-25T11:00:00Z",
+        },
+    });
+    let deletion = |state: &str| json!({ "deletion": { state: { "operation_id": operation_id } } });
 
-    assert_eq!(created.status, 201);
-    assert_eq!(
-        created.location.as_deref(),
-        Some(group_path(TENANT, GROUP).as_str())
-    );
-    assert_eq!((changed.status, &changed.location), (200, &None));
-    for answer in [created, changed] {
-        assert_eq!(answer.etag.as_deref(), Some("\"3\""));
+    for (answer, stored) in [
+        (StoredAnswer::Group(group()), changed),
+        (StoredAnswer::Member, json!("member")),
+        (
+            StoredAnswer::Deletion(DeletionResult::Unfinished { operation_id }),
+            deletion("unfinished"),
+        ),
+        (
+            StoredAnswer::Deletion(DeletionResult::Deleted { operation_id }),
+            deletion("deleted"),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&answer).expect("JSON"), stored);
+        let read: StoredAnswer = serde_json::from_value(stored).expect("an answer");
+        assert_eq!(read, answer);
+    }
+}
+
+/// Whoever looks for the defect learns what is stored, and not the name of the group.
+#[test]
+fn the_answer_to_another_request_is_an_internal_error_that_says_what_it_is() {
+    let deletion = StoredAnswer::Deletion(DeletionResult::Deleted {
+        operation_id: Uuid::from_u128(0x3),
+    });
+    for (refused, expected, found) in [
+        (
+            StoredAnswer::Member.into_group().map(drop),
+            "a group",
+            "a member",
+        ),
+        (
+            deletion.into_member(),
+            "a member",
+            "the deletion of a group",
+        ),
+        (
+            StoredAnswer::Group(group()).into_deletion().map(drop),
+            "the deletion of a group",
+            "a group",
+        ),
+    ] {
+        let Err(DomainError::Internal { diagnostic, .. }) = refused else {
+            panic!("{found}: {refused:?}");
+        };
         assert_eq!(
-            answer.body,
-            Some(json!({
-                "id": GROUP,
-                "tenant_id": TENANT,
-                "name": "Admins",
-                "state": "active",
-                "created_at": "2026-12-25T10:00:00.123456Z",
-                "updated_at": "2026-12-25T11:00:00Z",
-            }))
+            diagnostic,
+            format!("the stored answer to a request about {expected} is about {found}")
         );
     }
 }
 
-#[test]
-fn the_sdk_gets_the_same_group_from_a_fresh_and_a_stored_answer() {
-    let stored = StoredAnswer::created(&group()).expect("answer");
-
-    let fresh = Written::Fresh(group()).into_group().expect("fresh");
-    let replayed = Written::Replayed(stored).into_group().expect("replayed");
-
-    assert_eq!(fresh, group());
-    assert_eq!(replayed, group());
-}
+// ── A lost answer ────────────────────────────────────────────────────
 
 #[test]
-fn an_answer_that_holds_no_group_is_an_internal_error() {
-    let answer = StoredAnswer {
-        body: Some(json!({ "id": GROUP })),
-        ..StoredAnswer::no_content()
-    };
+fn only_an_unknown_outcome_names_the_key() {
+    let unknown = name_the_key(DomainError::outcome_unknown());
+    assert!(
+        unknown.to_string().contains("`Idempotency-Key`"),
+        "{unknown}"
+    );
+    assert_eq!(
+        unknown.unfinished_change(),
+        Some(UnfinishedChange::OutcomeUnknown)
+    );
 
-    let err = Written::Replayed(answer)
-        .into_group()
-        .expect_err("no group");
-
-    assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
-}
-
-fn deletion(outcome: Option<DeletionOutcome>) -> GroupDeletion {
-    GroupDeletion {
-        operation_id: Uuid::from_u128(0x3),
-        tenant_id: TENANT,
-        group_id: GROUP,
-        actor: caller(),
-        correlation_id: Some("req-42".to_owned()),
-        outcome,
-    }
-}
-
-/// The body is the one of the address in `Location`. It says nothing about who
-/// has asked.
-#[test]
-fn an_answer_about_a_deletion_that_is_not_over_says_where_to_look_and_when() {
-    let deletion = deletion(None);
-    let operation = deletion.operation_id;
-
-    let answer = StoredAnswer::deletion_accepted(&deletion).expect("answer");
-
-    let expected = StoredAnswer {
-        status: 202,
-        etag: None,
-        location: Some(deletion_path(TENANT, operation)),
-        retry_after: Some(30),
-        body: Some(json!({
-            "operation_id": operation,
-            "group_id": GROUP,
-            "outcome": "pending",
-        })),
-        deletion: Some(operation),
-    };
-    assert_eq!(answer, expected);
-}
-
-#[test]
-fn the_sdk_gets_the_same_deletion_from_a_fresh_and_a_stored_answer() {
-    let (pending, deleted) = (deletion(None), deletion(Some(DeletionOutcome::Deleted)));
-    let accepted = StoredAnswer::deletion_accepted(&pending).expect("answer");
-    let gone = StoredAnswer::group_deleted(deleted.operation_id);
-    assert_eq!((gone.status, &gone.body), (204, &None));
-
-    for (fresh, stored) in [(pending, accepted), (deleted, gone)] {
-        let expected = UserGroupDeletion::from(&fresh);
-        let fresh = Written::Fresh(fresh).into_deletion(GROUP);
-        let replayed = Written::Replayed(stored).into_deletion(GROUP);
-        assert_eq!(fresh.expect("fresh"), expected);
-        assert_eq!(replayed.expect("replayed"), expected);
-    }
-}
-
-#[test]
-fn an_answer_that_names_no_deletion_is_an_internal_error() {
-    let created = StoredAnswer::created(&group()).expect("answer");
-    for answer in [StoredAnswer::no_content(), created] {
-        let answer: Written<GroupDeletion> = Written::Replayed(answer);
-        let err = answer.into_deletion(GROUP).expect_err("no deletion");
-        assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
-    }
+    let down = name_the_key(DomainError::service_unavailable("the store is down"));
+    assert_eq!(
+        down.to_string(),
+        DomainError::service_unavailable("the store is down").to_string()
+    );
 }

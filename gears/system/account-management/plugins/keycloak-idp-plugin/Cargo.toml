@@ -34,6 +34,8 @@ credstore = { workspace = true }
 reqwest = { workspace = true, features = ["form", "json", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
+serde_path_to_error.workspace = true
+fnv.workspace = true
 humantime-serde.workspace = true
 secrecy.workspace = true
 thiserror.workspace = true

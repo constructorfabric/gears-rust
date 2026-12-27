@@ -20,7 +20,7 @@ use super::repo::GroupDeletionRepo;
 use crate::domain::error::DomainError;
 use crate::domain::user_group::audit::AuditActor;
 use crate::domain::user_group::grants::{GrantAuthority, GrantMode};
-use crate::domain::user_group::replay::{RequestIdentity, StoredAnswer, Written};
+use crate::domain::user_group::replay::RequestIdentity;
 
 /// What was asked, with the id of the group.
 #[domain_model]
@@ -42,6 +42,8 @@ pub enum Verdict {
     NoAnswer,
     /// It never answers.
     Silent,
+    /// Its code has a defect.
+    Panics,
 }
 
 #[domain_model]
@@ -54,7 +56,7 @@ pub struct Surroundings {
     /// How long the store needs for a request.
     pub begin_takes: Mutex<Duration>,
     /// The answers to the next requests. Then each one starts a deletion.
-    pub begun: Mutex<VecDeque<Result<Written<Begun>, DomainError>>>,
+    pub begun: Mutex<VecDeque<Result<Begun, DomainError>>>,
     /// The stored deletions, in the order of the sweep.
     pub stored: Mutex<Vec<GroupDeletion>>,
     /// What the authority says next. Then every group is free.
@@ -63,10 +65,13 @@ pub struct Surroundings {
     pub ends: Mutex<VecDeque<Result<Attempt, DomainError>>>,
     /// Whether the store cannot be read.
     pub down: Mutex<bool>,
+    /// Whether the store refuses to be read, now and later.
+    pub refuses: Mutex<bool>,
     pub backlog: Mutex<GroupDeletionBacklog>,
 }
 
 pub const TENANT: Uuid = Uuid::from_u128(0xA);
+pub const OTHER_TENANT: Uuid = Uuid::from_u128(0xB);
 pub const CALLER: Uuid = Uuid::from_u128(0xCAFE);
 
 /// An unfinished deletion of this group.
@@ -102,6 +107,16 @@ impl Surroundings {
         deletion
     }
 
+    /// As [`Self::store`], for a group of [`OTHER_TENANT`].
+    pub fn store_elsewhere(&self) -> GroupDeletion {
+        let deletion = GroupDeletion {
+            tenant_id: OTHER_TENANT,
+            ..deletion_of(Uuid::new_v4())
+        };
+        self.stored.lock().expect("lock").push(deletion.clone());
+        deletion
+    }
+
     /// Somebody else ends the deletion.
     pub fn end_elsewhere(&self, operation_id: Uuid, outcome: DeletionOutcome) {
         let mut stored = self.stored.lock().expect("lock");
@@ -117,6 +132,9 @@ impl Surroundings {
         if *self.down.lock().expect("lock") {
             return Err(DomainError::service_unavailable("no database"));
         }
+        if *self.refuses.lock().expect("lock") {
+            return Err(DomainError::internal("no right to read"));
+        }
         Ok(())
     }
 }
@@ -127,7 +145,7 @@ impl GroupDeletionRepo for Surroundings {
         &self,
         scope: &AccessScope,
         request: &DeletionRequest,
-    ) -> Result<Written<Begun>, DomainError> {
+    ) -> Result<Begun, DomainError> {
         self.step(Step::Begin);
         self.scopes.lock().expect("lock").push(scope.clone());
         self.requests.lock().expect("lock").push(request.clone());
@@ -138,17 +156,18 @@ impl GroupDeletionRepo for Surroundings {
         }
         let deletion = deletion_of(request.group_id);
         self.stored.lock().expect("lock").push(deletion.clone());
-        Ok(Written::Fresh(Begun::Started(deletion)))
+        Ok(Begun::Started(deletion))
     }
 
     async fn end(
         &self,
         deletion: &GroupDeletion,
-        blocked: bool,
+        outcome: DeletionOutcome,
         mode: GrantMode,
         replay: Option<&RequestIdentity>,
     ) -> Result<Attempt, DomainError> {
         assert_eq!(mode, GrantMode::Required, "the mode of this process");
+        let blocked = outcome == DeletionOutcome::Blocked;
         self.step(Step::End(deletion.group_id, blocked, replay.is_some()));
         if let Some(end) = self.ends.lock().expect("lock").pop_front() {
             return end;
@@ -159,11 +178,7 @@ impl GroupDeletionRepo for Surroundings {
             .find(|d| d.operation_id == deletion.operation_id)
             .expect("a stored deletion");
         let earlier = stored.outcome;
-        let outcome = *stored.outcome.get_or_insert(if blocked {
-            DeletionOutcome::Blocked
-        } else {
-            DeletionOutcome::Deleted
-        });
+        let outcome = *stored.outcome.get_or_insert(outcome);
         Ok(Attempt::Ended {
             outcome,
             by_this_attempt: earlier.is_none(),
@@ -229,7 +244,7 @@ impl GrantAuthority for Surroundings {
     }
 
     async fn blocks_deletion(&self, tenant_id: Uuid, group_id: Uuid) -> Result<bool, DomainError> {
-        assert_eq!(tenant_id, TENANT);
+        assert!([TENANT, OTHER_TENANT].contains(&tenant_id), "{tenant_id}");
         self.step(Step::AskAuthority(group_id));
         let verdict = self.verdicts.lock().expect("lock").pop_front();
         match verdict.unwrap_or(Verdict::Free) {
@@ -237,11 +252,7 @@ impl GrantAuthority for Surroundings {
             Verdict::Blocked => Ok(true),
             Verdict::NoAnswer => Err(DomainError::service_unavailable("no answer")),
             Verdict::Silent => std::future::pending().await,
+            Verdict::Panics => panic!("a defect of the authority"),
         }
     }
-}
-
-/// The answer that is stored for a request while the deletion is not over.
-pub fn accepted(deletion: &GroupDeletion) -> StoredAnswer {
-    StoredAnswer::deletion_accepted(deletion).expect("an answer")
 }

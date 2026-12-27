@@ -18,7 +18,7 @@ use toolkit_db::secure::{
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use crate::domain::after_commit::AfterCommit;
+use crate::domain::after_commit::{AfterCommit, CommitOutcome};
 use crate::domain::error::DomainError;
 use crate::domain::tenant::closure::ClosureRow;
 use crate::domain::tenant::model::{NewTenant, TenantModel, TenantStatus, erased_tenant_name};
@@ -1015,6 +1015,33 @@ pub(super) async fn check_hard_delete_eligibility(
     Ok(HardDeleteEligibility::Eligible)
 }
 
+/// The user groups that a tenant still had at its hard deletion, and their members.
+struct LeftGroups {
+    groups: u64,
+    members: u64,
+}
+
+impl LeftGroups {
+    /// The soft deletion should have refused such a tenant. So a replica that does not
+    /// know user groups has deleted it, and nobody has asked the grant authority whether
+    /// a group has a role.
+    fn report(&self, tenant_id: Uuid, commit: CommitOutcome) {
+        let Self { groups, members } = *self;
+        if groups == 0 && members == 0 {
+            return;
+        }
+        tracing::warn!(
+            target: "am.retention",
+            %tenant_id,
+            groups,
+            members,
+            outcome = commit.as_str(),
+            "a deleted tenant still had user groups, and they were removed with it; the grant \
+             authority was not asked about their roles"
+        );
+    }
+}
+
 pub(super) async fn hard_delete_one(
     repo: &TenantRepoImpl,
     scope: &AccessScope,
@@ -1028,7 +1055,7 @@ pub(super) async fn hard_delete_one(
     // `allow_all` (see in-tx comments). Suppress the unused-binding
     // warning explicitly so the contract remains visible.
     let _ = scope;
-    // The outcome, and whether this transaction has removed the tenant.
+    // The outcome, and what the tenant still had if this transaction has removed it.
     let deletion = move || -> TenantWrite<_> {
         Box::new(move |tx: &DbTx<'_>| {
             Box::pin(async move {
@@ -1054,10 +1081,10 @@ pub(super) async fn hard_delete_one(
                     .map_err(map_scope_to_tx)?;
                 let Some(row) = existing else {
                     // Row already gone — treat as cleaned for idempotency.
-                    return Ok((HardDeleteOutcome::Cleaned, false));
+                    return Ok((HardDeleteOutcome::Cleaned, None));
                 };
                 if row.status != TenantStatus::Deleted.as_smallint() || row.deleted_at.is_none() {
-                    return Ok((HardDeleteOutcome::NotEligible, false));
+                    return Ok((HardDeleteOutcome::NotEligible, None));
                 }
                 // Claim fence carried through the final delete. The
                 // preflight (`check_hard_delete_eligibility`) verified
@@ -1069,7 +1096,7 @@ pub(super) async fn hard_delete_one(
                 // becomes a duplicate (a real bug for non-idempotent
                 // hooks).
                 if row.claimed_by != Some(claimed_by) {
-                    return Ok((HardDeleteOutcome::NotEligible, false));
+                    return Ok((HardDeleteOutcome::NotEligible, None));
                 }
                 // Erasure fence. An erasure that committed after the
                 // pipeline checked the name (its own delivery may have
@@ -1077,7 +1104,7 @@ pub(super) async fn hard_delete_one(
                 // path) would otherwise lose its event with the row.
                 // Defer: the next tick delivers `TenantErased` first.
                 if !erasure_seen && row.name == erased_tenant_name(id) {
-                    return Ok((HardDeleteOutcome::CascadeRetryable, false));
+                    return Ok((HardDeleteOutcome::CascadeRetryable, None));
                 }
 
                 // In-tx child-existence guard. If any row (including
@@ -1104,14 +1131,14 @@ pub(super) async fn hard_delete_one(
                     .await
                     .map_err(map_scope_to_tx)?;
                 if children > 0 {
-                    return Ok((HardDeleteOutcome::DeferredChildPresent, false));
+                    return Ok((HardDeleteOutcome::DeferredChildPresent, None));
                 }
 
                 // Before any delete, because the confirmation of a user
                 // deletion can still run in this tenant: it takes this row
                 // first and the records, members and groups after it, and in
                 // another order each of the two could wait for the other.
-                super::user_group::lock_tenant_writes(tx, id).await?;
+                super::tenant_writers::lock_tenant_writes(tx, id).await?;
 
                 // Closure rows first (FK cascades would do this on
                 // Postgres, but we clear explicitly to remain
@@ -1209,12 +1236,13 @@ pub(super) async fn hard_delete_one(
 
                 // The members of the user groups next, because they reference
                 // the groups without a cascade.
-                crate::infra::storage::entity::user_group_memberships::Entity::delete_many()
-                    .secure()
-                    .scope_with(&AccessScope::for_tenant(id))
-                    .exec(tx)
-                    .await
-                    .map_err(map_scope_to_tx)?;
+                let members =
+                    crate::infra::storage::entity::user_group_memberships::Entity::delete_many()
+                        .secure()
+                        .scope_with(&AccessScope::for_tenant(id))
+                        .exec(tx)
+                        .await
+                        .map_err(map_scope_to_tx)?;
 
                 // The user groups themselves next. AM refuses to delete a
                 // tenant that has one, but a replica from before user groups
@@ -1226,7 +1254,7 @@ pub(super) async fn hard_delete_one(
                 // The rows of `user_group_removals` go with their group, by the
                 // cascade of `m0012_create_user_group_memberships`, on SQLite
                 // too. No other statement here deletes them.
-                crate::infra::storage::entity::user_groups::Entity::delete_many()
+                let groups = crate::infra::storage::entity::user_groups::Entity::delete_many()
                     .secure()
                     .scope_with(&AccessScope::for_tenant(id))
                     .exec(tx)
@@ -1277,13 +1305,18 @@ pub(super) async fn hard_delete_one(
                     .exec(tx)
                     .await
                     .map_err(map_scope_to_tx)?;
-                Ok((HardDeleteOutcome::Cleaned, true))
+                let left = LeftGroups {
+                    groups: groups.rows_affected,
+                    members: members.rows_affected,
+                };
+                Ok((HardDeleteOutcome::Cleaned, Some(left)))
             })
         })
     };
-    let audit = move |(_, deleted): &(HardDeleteOutcome, bool)| {
-        if *deleted {
-            after_commit();
+    let audit = move |(_, removed): &(HardDeleteOutcome, Option<LeftGroups>), commit| {
+        if let Some(left) = removed {
+            left.report(id, commit);
+            after_commit(commit);
         }
     };
     // The transaction waits for the write row of the tenant. Without a turn in

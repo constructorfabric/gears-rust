@@ -25,6 +25,7 @@ use account_management_sdk::{
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::ResourceType;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::{AccessScope, SecurityContext, pep_properties};
@@ -33,16 +34,16 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::user::point_read::UserPointRead;
-use crate::domain::user_group::audit::{self, GroupAuditEvent};
+use crate::domain::user_group::audit::{GroupAuditEvent, Operation};
 use crate::domain::user_group::grants::GrantAuthority;
 use crate::domain::user_group::listing::{PageLimit, bind_cursor, refuse_select};
 use crate::domain::user_group::membership::labels;
 use crate::domain::user_group::membership::model::{LinkFilter, MembershipLink};
 use crate::domain::user_group::membership::repo::UserGroupMembershipRepo;
-use crate::domain::user_group::replay::{RequestIdentity, Written, member_path};
+use crate::domain::user_group::replay::{KeyedOperation, RequestKey, Written, name_the_key};
 use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
 use crate::domain::user_group::service::{
-    answer_while_disabled, find_group, require_active_tenant, sweep, tenant_scope,
+    answer_while_disabled, enter, find_group, sweep, tenant_scope,
 };
 
 /// What the policy is asked.
@@ -126,8 +127,8 @@ impl UserGroupMembershipService {
     ///
     /// # Errors
     ///
-    /// * [`DomainError::Validation`] when the key is not valid or the tenant is
-    ///   not active.
+    /// * [`DomainError::Validation`] when the key is not valid.
+    /// * [`DomainError::TenantNotActive`] when the tenant is not active.
     /// * [`DomainError::CrossTenantDenied`] when the policy refuses.
     /// * [`DomainError::NotFound`] when the tenant is absent or outside the
     ///   caller's scope.
@@ -150,11 +151,12 @@ impl UserGroupMembershipService {
         user_id: Uuid,
         key: &str,
     ) -> Result<Written<()>, DomainError> {
-        let event = GroupAuditEvent::new(ctx, audit::ADD_MEMBER, tenant_id, Some(group_id))
+        let event = GroupAuditEvent::new(ctx, Operation::AddMember, tenant_id, Some(group_id))
             .with_user(user_id);
-        self.try_add(ctx, tenant_id, group_id, user_id, key, event.clone())
+        self.try_add(ctx, tenant_id, group_id, user_id, key, event.event_id)
             .await
             .inspect_err(|err| event.refused(err).log())
+            .map_err(name_the_key)
     }
 
     async fn try_add(
@@ -164,29 +166,31 @@ impl UserGroupMembershipService {
         group_id: Uuid,
         user_id: Uuid,
         key: &str,
-        event: GroupAuditEvent,
+        event_id: Uuid,
     ) -> Result<Written<()>, DomainError> {
-        let request = member_request(ctx, "PUT", tenant_id, group_id, user_id, key)?;
+        let operation = KeyedOperation::AddMember { group_id, user_id };
+        let key = member_key(operation, key)?;
         let scope = self
             .enter(ctx, pep::actions::ADD, tenant_id, Some(group_id))
             .await?;
         let record = ChangeRecord {
-            event,
-            replay: Some(request),
+            event_id,
+            requested_by: ctx.into(),
+            key: Some(key),
         };
+        let request = record.request(operation);
+        let request = request.as_ref();
         if !self.enabled {
-            return answer_while_disabled(&*self.groups, tenant_id, record.replay.as_ref())
-                .await
-                .map(Written::Replayed);
+            let answer = answer_while_disabled(&*self.groups, &scope, tenant_id, request);
+            return answer.await?.into_member().map(Written::Replayed);
         }
         let mode = self.grants.mode();
-        let snapshot = match self
+        let Some(snapshot) = self
             .memberships
-            .snapshot(&scope, tenant_id, group_id, user_id, mode, &record)
+            .snapshot(&scope, tenant_id, group_id, user_id, mode, request)
             .await?
-        {
-            Written::Fresh(snapshot) => snapshot,
-            Written::Replayed(answer) => return Ok(Written::Replayed(answer)),
+        else {
+            return Ok(Written::Replayed(()));
         };
         // No transaction is open and no connection is held here.
         let tenant = self
@@ -216,8 +220,8 @@ impl UserGroupMembershipService {
     ///
     /// # Errors
     ///
-    /// * [`DomainError::Validation`] when the key is not valid or the tenant is
-    ///   not active.
+    /// * [`DomainError::Validation`] when the key is not valid.
+    /// * [`DomainError::TenantNotActive`] when the tenant is not active.
     /// * [`DomainError::CrossTenantDenied`] when the policy refuses.
     /// * [`DomainError::NotFound`] when the tenant is absent or outside the
     ///   caller's scope.
@@ -230,11 +234,12 @@ impl UserGroupMembershipService {
         user_id: Uuid,
         key: Option<&str>,
     ) -> Result<Written<()>, DomainError> {
-        let event = GroupAuditEvent::new(ctx, audit::REMOVE_MEMBER, tenant_id, Some(group_id))
+        let event = GroupAuditEvent::new(ctx, Operation::RemoveMember, tenant_id, Some(group_id))
             .with_user(user_id);
-        self.try_remove(ctx, tenant_id, group_id, user_id, key, event.clone())
+        self.try_remove(ctx, tenant_id, group_id, user_id, key, event.event_id)
             .await
             .inspect_err(|err| event.refused(err).log())
+            .map_err(name_the_key)
     }
 
     async fn try_remove(
@@ -244,28 +249,31 @@ impl UserGroupMembershipService {
         group_id: Uuid,
         user_id: Uuid,
         key: Option<&str>,
-        event: GroupAuditEvent,
+        event_id: Uuid,
     ) -> Result<Written<()>, DomainError> {
-        let replay = key
-            .map(|key| member_request(ctx, "DELETE", tenant_id, group_id, user_id, key))
-            .transpose()?;
+        let operation = KeyedOperation::RemoveMember { group_id, user_id };
+        let key = key.map(|key| member_key(operation, key)).transpose()?;
         let scope = self
             .enter(ctx, pep::actions::REMOVE, tenant_id, Some(group_id))
             .await?;
-        let record = ChangeRecord { event, replay };
+        let record = ChangeRecord {
+            event_id,
+            requested_by: ctx.into(),
+            key,
+        };
         self.memberships
             .remove(&scope, tenant_id, group_id, user_id, &record)
             .await
     }
 
     /// Forget the removals that no addition can have missed any more, for the
-    /// background task of the gear. Returns their number.
+    /// background task of the gear, until `stop` is cancelled. Returns their number.
     ///
     /// # Errors
     ///
     /// The errors of [`UserGroupMembershipRepo::delete_old_removals`].
-    pub async fn delete_old_removals(&self) -> Result<u64, DomainError> {
-        sweep(|limit| self.memberships.delete_old_removals(limit)).await
+    pub async fn delete_old_removals(&self, stop: &CancellationToken) -> Result<u64, DomainError> {
+        sweep(stop, |limit| self.memberships.delete_old_removals(limit)).await
     }
 
     /// Read one page of the members of a group in any state, ordered by user.
@@ -290,12 +298,12 @@ impl UserGroupMembershipService {
         let deadline = labels::deadline_of_page();
         let users = self.names_of_users(ctx, tenant_id, &links, deadline).await;
         Ok(links.map_items(|link| {
-            let user = users.get(&link.user_id);
-            UserGroupMember::new(
-                link.user_id,
-                user.and_then(|user| user.display_name.clone()),
-                user.map(|user| user.username.clone()),
-            )
+            let mut member = UserGroupMember::new(link.user_id);
+            if let Some(user) = users.get(&link.user_id) {
+                member.display_name.clone_from(&user.display_name);
+                member.username = Some(user.username.clone());
+            }
+            member
         }))
     }
 
@@ -315,10 +323,10 @@ impl UserGroupMembershipService {
     ///   caller's scope.
     /// * [`DomainError::UserGroupNotFound`] when the group that the caller asks
     ///   for is absent or outside the caller's scope.
-    /// * [`DomainError::Validation`] when the tenant is not active, the
-    ///   selector has no user or more than 100, the limit is not 1 to 100,
-    ///   `query` has a filter, an order or a selection of fields, or the cursor
-    ///   was issued for another list.
+    /// * [`DomainError::TenantNotActive`] when the tenant is not active.
+    /// * [`DomainError::Validation`] when the selector has no user or more than
+    ///   100, the limit is not 1 to 100, `query` has a filter, an order or a
+    ///   selection of fields, or the cursor was issued for another list.
     /// * [`DomainError::ServiceUnavailable`] when the policy service or the
     ///   database is not available.
     pub async fn list_memberships(
@@ -352,12 +360,10 @@ impl UserGroupMembershipService {
         );
         Ok(links.map_items(|link| {
             let user = users.get(&link.user_id);
-            UserGroupMembership::new(
-                link.user_id,
-                link.group_id,
-                groups.get(&link.group_id).cloned(),
-                user.and_then(|user| user.display_name.clone()),
-            )
+            let mut membership = UserGroupMembership::new(link.user_id, link.group_id);
+            membership.group_name = groups.get(&link.group_id).cloned();
+            membership.user_display_name = user.and_then(|user| user.display_name.clone());
+            membership
         }))
     }
 
@@ -406,9 +412,8 @@ impl UserGroupMembershipService {
         labels::read_users(&self.users, &self.enforcer, ctx, tenant_id, users, deadline).await
     }
 
-    /// Authorize `action` on the members of the group, or of all groups that
-    /// the caller may see, and resolve the tenant. Returns the scope that the
-    /// repository applies to groups and links.
+    /// See [`enter`]. Without a group it is about the members of all groups that the
+    /// caller may see.
     async fn enter(
         &self,
         ctx: &SecurityContext,
@@ -416,32 +421,18 @@ impl UserGroupMembershipService {
         tenant_id: Uuid,
         group_id: Option<Uuid>,
     ) -> Result<AccessScope, DomainError> {
-        let scope = crate::domain::authz::authz_scope(
-            &self.enforcer,
-            ctx,
-            &pep::USER_GROUP_MEMBERSHIP,
-            action,
-            tenant_id,
-            group_id,
-            |request| request,
+        let (enforcer, tenants) = (&self.enforcer, &*self.tenants);
+        let resource = &pep::USER_GROUP_MEMBERSHIP;
+        enter(
+            enforcer, tenants, ctx, resource, action, tenant_id, group_id,
         )
-        .await?;
-        require_active_tenant(&*self.tenants, &scope, tenant_id).await?;
-        Ok(scope)
+        .await
     }
 }
 
-/// The identity of a request about one member. It has no body.
-fn member_request(
-    ctx: &SecurityContext,
-    method: &'static str,
-    tenant_id: Uuid,
-    group_id: Uuid,
-    user_id: Uuid,
-    key: &str,
-) -> Result<RequestIdentity, DomainError> {
-    let target = member_path(tenant_id, group_id, user_id);
-    RequestIdentity::new(ctx.into(), method, target, key.to_owned(), &(), None)
+/// The key of a request about one member. The request has no body.
+fn member_key(operation: KeyedOperation, key: &str) -> Result<RequestKey, DomainError> {
+    RequestKey::new(operation, key.to_owned(), &(), None)
 }
 
 #[cfg(test)]

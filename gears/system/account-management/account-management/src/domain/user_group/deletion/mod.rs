@@ -18,6 +18,7 @@
 //! it is over.
 //!
 //! * [`model`] holds the value types.
+//! * [`transition`] decides what each transaction does with the group.
 //! * [`repo`] is the storage port.
 //! * [`service`] authorizes the caller, starts a deletion and ends it.
 //! * [`sweep`] ends the deletions that no request goes on with.
@@ -26,6 +27,7 @@ pub mod model;
 pub mod repo;
 pub mod service;
 pub mod sweep;
+pub mod transition;
 
 #[cfg(test)]
 pub(crate) mod test_support;

@@ -17,16 +17,16 @@ pub struct Model {
     #[sea_orm(primary_key, auto_increment = false)]
     pub operation_id: Uuid,
     pub tenant_id: Uuid,
-    /// The group that the operation is about, for a creation the new one.
-    /// `None` when an operation is not about one group. There is no reference
-    /// to `user_groups`, because the row can outlive the group.
-    pub group_id: Option<Uuid>,
-    /// See [`crate::domain::user_group::replay::RequestIdentity::target_path`].
-    pub target_path: String,
+    /// The group that the operation is about, for a creation the new one. There is
+    /// no reference to `user_groups`, because the row can outlive the group.
+    pub group_id: Uuid,
+    /// See [`crate::domain::user_group::replay::KeyedOperation::name`].
+    pub operation: String,
+    /// See [`crate::domain::user_group::replay::KeyedOperation::target`].
+    pub target: String,
     pub actor_id: Uuid,
     pub actor_type: Option<String>,
     pub actor_tenant_id: Uuid,
-    pub method: String,
     /// The `x-request-id` of the request that asked for a deletion.
     pub correlation_id: Option<String>,
     /// `None` for the deletion of a group. Every other row is a stored answer.
@@ -40,7 +40,8 @@ pub struct Model {
     /// A [`crate::domain::user_group::replay::StoredAnswer`].
     #[sea_orm(column_type = "JsonBinary", nullable)]
     pub response: Option<Json>,
-    /// The deletion that the stored answer is about.
+    /// The deletion that the stored answer is about, so that its end can find the
+    /// answer.
     pub monitor_id: Option<Uuid>,
     pub created_at: OffsetDateTime,
     pub updated_at: OffsetDateTime,

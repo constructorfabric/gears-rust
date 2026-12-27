@@ -8,6 +8,8 @@
 //! * `created_at`   `TIMESTAMPTZ` / `TEXT` NOT NULL DEFAULT now.
 //! * `state`        `SMALLINT`             NOT NULL DEFAULT 0.
 //! * `attempt_id`   `UUID` / `TEXT`        NULL.
+//! * `actor_id`, `actor_type`, `actor_tenant_id` and `correlation_id`: who made the
+//!   last attempt, and in which request. NULL for a row of an earlier release.
 //! * `updated_at`   `TIMESTAMPTZ` / `TEXT` NOT NULL DEFAULT now.
 //! * `confirmed_at` `TIMESTAMPTZ` / `TEXT` NULL, set in every state but 0.
 //!
@@ -41,6 +43,13 @@ pub struct Model {
     pub state: i16,
     /// The last attempt to delete the user.
     pub attempt_id: Option<Uuid>,
+    /// The subject that has made it, for the audit. Its home tenant is there too, or
+    /// neither of them.
+    pub actor_id: Option<Uuid>,
+    pub actor_type: Option<String>,
+    pub actor_tenant_id: Option<Uuid>,
+    /// The `x-request-id` of its request.
+    pub correlation_id: Option<String>,
     /// The last progress, or the last time that the sweep failed.
     pub updated_at: OffsetDateTime,
     /// When it was first known that the user is gone.

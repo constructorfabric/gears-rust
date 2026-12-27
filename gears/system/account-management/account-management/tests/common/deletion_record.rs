@@ -11,22 +11,24 @@ use account_management::domain::user::pending_deprovision::DeletionPhase::{
     self, Completed, Confirmed, Pending,
 };
 use account_management::domain::user::pending_deprovision::{
-    Confirmation, DeletionBacklog, PendingDeletion, PendingDeprovisionRepo, SETTLE_AFTER,
+    AttemptId, Confirmation, DeletionBacklog, PendingDeletion, PendingDeprovisionRepo, SETTLE_AFTER,
 };
-use account_management::domain::user_group::audit::AuditActor;
+use account_management::domain::user_group::audit::{AuditActor, RequestedBy};
 use account_management::infra::storage::entity::{
-    pending_user_deprovisions, tenants, user_group_write_state,
+    pending_user_deprovisions, tenants, user_group_memberships, user_group_write_state,
 };
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
 use toolkit_db::secure::{
     SecureDeleteExt, SecureEntityExt, SecureInsertExt, SecureOnConflict, SecureUpdateExt,
 };
+use toolkit_security::AccessScope;
 use uuid::Uuid;
 
+use super::driver_log::logged;
 use super::groups::committed_events;
-use super::membership::{ADMIN, Members, assert_conflict, assert_fresh};
-use super::{DELETED, Harness, SUSPENDED, allow_all, ctx_for_with_subject};
+use super::membership::{Members, asked_by_admin, assert_conflict, assert_fresh};
+use super::{DELETED, Harness, SUSPENDED, allow_all};
 
 /// The table as a replica of the release before `m0013` sees it.
 mod previous_release {
@@ -161,26 +163,48 @@ impl Members {
         self.deletion(user).await.expect("a record")
     }
 
-    async fn begin(&self, user: Uuid, attempt: Uuid) {
-        let begun = self.deletions().begin(self.tenant, user, attempt).await;
+    async fn begin(&self, user: Uuid, attempt: AttemptId) {
+        self.begin_by(user, attempt, &asked_by_admin(self.tenant))
+            .await;
+    }
+
+    async fn begin_by(&self, user: Uuid, attempt: AttemptId, by: &RequestedBy) {
+        let begun = self.deletions().begin(self.tenant, user, attempt, by).await;
         begun.expect("begin");
     }
 
-    async fn refused(&self, user: Uuid, attempt: Uuid) -> bool {
+    async fn refused(&self, user: Uuid, attempt: AttemptId) -> bool {
         let refused = self.deletions().refused(self.tenant, user, attempt).await;
         refused.expect("refused")
     }
 
-    /// The user is gone, and `actor` has deleted it. Returns the number of
-    /// links that go.
-    async fn confirm_by(&self, user: Uuid, actor: Option<AuditActor>) -> u64 {
+    /// The user is gone, and `by` has deleted it. Returns the number of links that
+    /// go.
+    async fn confirm_by(&self, user: Uuid, by: Option<RequestedBy>) -> u64 {
+        let before = self.links_of(user).await;
         let confirmed = self
             .deletions()
-            .confirmed(self.tenant, user, actor, Box::new(|| {}))
+            .confirmed(self.tenant, user, by, Box::new(|_| {}))
             .await;
         let confirmed = confirmed.expect("confirmed");
-        assert!(!confirmed.completed, "nobody has finished it");
-        confirmed.links
+        assert_eq!(
+            confirmed,
+            Confirmation::CleanupFollows,
+            "nobody has finished it"
+        );
+        before - self.links_of(user).await
+    }
+
+    /// The number of links of the user in the tenant.
+    async fn links_of(&self, user: Uuid) -> u64 {
+        let conn = self.harness.provider.conn().expect("conn");
+        user_group_memberships::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::for_tenant(self.tenant))
+            .filter(Condition::all().add(user_group_memberships::Column::UserId.eq(user)))
+            .count(&conn)
+            .await
+            .expect("count")
     }
 
     async fn confirm(&self, user: Uuid) -> u64 {
@@ -190,13 +214,13 @@ impl Members {
     async fn complete(&self, user: Uuid) {
         let completed = self
             .deletions()
-            .completed(self.tenant, user, Box::new(|| {}))
+            .completed(self.tenant, user, Box::new(|_| {}))
             .await;
         completed.expect("completed");
     }
 
     async fn not_deleted(&self, read: &PendingDeletion) -> bool {
-        let removed = self.deletions().not_deleted(read, Box::new(|| {})).await;
+        let removed = self.deletions().not_deleted(read, Box::new(|_| {})).await;
         removed.expect("not deleted")
     }
 
@@ -225,6 +249,8 @@ macro_rules! deletion_record_scenarios {
             the_first_confirmation_counts
             a_confirmation_does_not_reopen_a_completed_deletion
             a_new_attempt_starts_from_any_phase
+            a_second_deletion_has_a_confirmation_of_its_own
+            the_record_names_who_has_made_the_last_attempt
             only_a_refusal_of_the_last_attempt_removes_the_record
             a_refusal_after_the_confirmation_changes_nothing
             a_confirmation_removes_the_links_of_this_user_in_this_tenant
@@ -232,12 +258,13 @@ macro_rules! deletion_record_scenarios {
             a_confirmation_leaves_one_event_for_each_link
             a_confirmation_needs_neither_a_record_nor_a_link
             a_record_belongs_to_one_user_of_one_tenant
-            every_change_takes_the_write_row_of_the_tenant
+            every_step_of_a_deletion_takes_the_write_row_of_the_tenant
             no_deletion_starts_in_a_tenant_that_is_not_active
             a_deletion_ends_in_a_suspended_tenant
             unfinished_deletions_come_in_the_order_of_their_last_progress
             unfinished_deletions_of_a_deleted_tenant_are_left_alone
             a_record_that_has_changed_is_neither_removed_nor_postponed
+            a_postponement_looks_at_the_state_the_attempt_and_the_time
             a_record_that_has_not_changed_is_removed
             only_the_call_that_ends_a_deletion_is_told
             completed_deletions_expire_after_five_minutes
@@ -259,7 +286,7 @@ macro_rules! deletion_record_scenarios {
 
 pub async fn a_deletion_goes_through_its_phases(harness: Harness) {
     let m = Members::new(harness).await;
-    let (user, attempt) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, attempt) = (Uuid::new_v4(), AttemptId::issue());
 
     m.begin(user, attempt).await;
     let pending = m.recorded(user).await;
@@ -268,6 +295,7 @@ pub async fn a_deletion_goes_through_its_phases(harness: Harness) {
         user_id: user,
         phase: Pending,
         attempt_id: Some(attempt),
+        requested_by: Some(asked_by_admin(m.tenant)),
         created_at: pending.created_at,
         updated_at: pending.created_at,
         confirmed_at: None,
@@ -329,14 +357,11 @@ pub async fn a_confirmation_does_not_reopen_a_completed_deletion(harness: Harnes
 
     let confirmed = m
         .deletions()
-        .confirmed(m.tenant, user, None, Box::new(|| {}))
+        .confirmed(m.tenant, user, None, Box::new(|_| {}))
         .await;
 
-    let expected = Confirmation {
-        links: 1,
-        completed: true,
-    };
-    assert_eq!(confirmed.expect("confirmed"), expected);
+    let confirmed = confirmed.expect("confirmed");
+    assert_eq!(confirmed, Confirmation::CompletedBefore);
     assert_eq!(m.recorded(user).await, completed);
     assert!(m.of(group).await.is_empty());
 }
@@ -354,16 +379,80 @@ pub async fn a_new_attempt_starts_from_any_phase(harness: Harness) {
     m.complete(completed).await;
 
     for user in [pending, confirmed, completed] {
-        let attempt = Uuid::new_v4();
+        let attempt = AttemptId::issue();
         m.begin(user, attempt).await;
         let row = m.recorded(user).await;
         assert_eq!((row.phase, row.attempt_id), (Pending, Some(attempt)));
     }
 }
 
+/// An account can come back with the same id: the static provider makes it from the
+/// name of the user. The record of the second deletion must live as long as that of
+/// the first one did.
+pub async fn a_second_deletion_has_a_confirmation_of_its_own(harness: Harness) {
+    let m = Members::new(harness).await;
+    let user = Uuid::new_v4();
+    m.start_user_deletion(user).await;
+    m.confirm(user).await;
+    m.complete(user).await;
+    m.age_deletion(user, SETTLE_AFTER).await;
+
+    m.start_user_deletion(user).await;
+    assert_eq!(
+        m.recorded(user).await.confirmed_at,
+        None,
+        "nobody knows yet"
+    );
+    m.confirm(user).await;
+    m.complete(user).await;
+
+    assert_eq!(m.expire(10).await, 0, "it was confirmed a moment ago");
+    assert_eq!(m.deletion_phase(user).await, Some(Completed));
+}
+
+/// A confirmation can come from another request, or from the sweep. The record still
+/// names who has asked for the deletion, for the lines that follow.
+pub async fn the_record_names_who_has_made_the_last_attempt(harness: Harness) {
+    let m = Members::new(harness).await;
+    let user = Uuid::new_v4();
+    let first = RequestedBy {
+        actor: AuditActor {
+            subject_id: Uuid::new_v4(),
+            subject_type: Some("user".to_owned()),
+            subject_tenant_id: m.child,
+        },
+        correlation_id: Some("req-1".to_owned()),
+    };
+    // Nothing of the first one is left, also where the second one has nothing.
+    let last = RequestedBy {
+        actor: AuditActor {
+            subject_id: Uuid::new_v4(),
+            subject_type: None,
+            subject_tenant_id: m.tenant,
+        },
+        correlation_id: None,
+    };
+
+    for by in [&first, &last] {
+        m.begin_by(user, AttemptId::issue(), by).await;
+        assert_eq!(m.recorded(user).await.requested_by.as_ref(), Some(by));
+    }
+    m.confirm_by(user, Some(first.clone())).await;
+    assert_eq!(m.recorded(user).await.requested_by.as_ref(), Some(&last));
+    m.complete(user).await;
+    assert_eq!(m.recorded(user).await.requested_by, Some(last));
+
+    // Without a record there is nobody else to name.
+    let (late, unknown) = (Uuid::new_v4(), Uuid::new_v4());
+    m.confirm_by(late, Some(first.clone())).await;
+    m.confirm(unknown).await;
+    assert_eq!(m.recorded(late).await.requested_by, Some(first));
+    assert_eq!(m.recorded(unknown).await.requested_by, None);
+}
+
 pub async fn only_a_refusal_of_the_last_attempt_removes_the_record(harness: Harness) {
     let m = Members::new(harness).await;
-    let (user, first, last) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    let (user, first, last) = (Uuid::new_v4(), AttemptId::issue(), AttemptId::issue());
     m.begin(user, first).await;
     m.begin(user, last).await;
 
@@ -377,7 +466,7 @@ pub async fn only_a_refusal_of_the_last_attempt_removes_the_record(harness: Harn
 
 pub async fn a_refusal_after_the_confirmation_changes_nothing(harness: Harness) {
     let m = Members::new(harness).await;
-    let (user, attempt) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, attempt) = (Uuid::new_v4(), AttemptId::issue());
     m.begin(user, attempt).await;
     m.confirm(user).await;
 
@@ -435,7 +524,7 @@ pub async fn a_confirmation_leaves_one_event_for_each_link(harness: Harness) {
     for group in groups {
         m.link(m.tenant, group, user).await;
     }
-    let admin: AuditActor = (&ctx_for_with_subject(m.tenant, ADMIN)).into();
+    let admin = asked_by_admin(m.tenant);
 
     assert_eq!(m.confirm_by(user, Some(admin.clone())).await, 2);
     // There is nothing left to remove, and so nothing to record.
@@ -451,7 +540,8 @@ pub async fn a_confirmation_leaves_one_event_for_each_link(harness: Harness) {
         assert_eq!(event.operation, "member_removed");
         assert_eq!(event.outcome, "ok");
         assert_eq!((event.group_id, event.user_id), (Some(group), Some(user)));
-        assert_eq!(event.actor.as_ref(), Some(&admin));
+        assert_eq!(event.actor.as_ref(), Some(&admin.actor));
+        assert_eq!(event.correlation_id, admin.correlation_id);
     }
     assert_ne!(events[0].event_id, events[1].event_id);
 }
@@ -476,7 +566,7 @@ pub async fn a_confirmation_needs_neither_a_record_nor_a_link(harness: Harness) 
 
 pub async fn a_record_belongs_to_one_user_of_one_tenant(harness: Harness) {
     let m = Members::new(harness).await;
-    let (user, attempt) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, attempt) = (Uuid::new_v4(), AttemptId::issue());
     m.begin(user, attempt).await;
     let elsewhere = Members {
         tenant: m.child,
@@ -494,39 +584,39 @@ pub async fn a_record_belongs_to_one_user_of_one_tenant(harness: Harness) {
 /// An addition to a user group checks under the write row of the tenant that no
 /// deletion of the user is recorded. Every change of a record must take the
 /// same row.
-pub async fn every_change_takes_the_write_row_of_the_tenant(harness: Harness) {
+pub async fn every_step_of_a_deletion_takes_the_write_row_of_the_tenant(harness: Harness) {
     let m = Members::new(harness).await;
-    let (user, attempt) = (Uuid::new_v4(), Uuid::new_v4());
+    let (user, attempt) = (Uuid::new_v4(), AttemptId::issue());
 
     m.begin(user, attempt).await;
     m.refused(user, attempt).await;
     m.begin(user, attempt).await;
-    m.postpone(&m.recorded(user).await).await;
     m.not_deleted(&m.recorded(user).await).await;
     m.confirm(user).await;
     m.complete(user).await;
 
-    assert_eq!(m.write_revision(m.tenant).await, 7, "once each");
+    assert_eq!(m.write_revision(m.tenant).await, 6, "once each");
     assert_eq!(m.write_revision(m.child).await, 0);
 }
 
 pub async fn no_deletion_starts_in_a_tenant_that_is_not_active(harness: Harness) {
     let m = Members::new(harness).await;
-    let (deletions, user, attempt) = (m.deletions(), Uuid::new_v4(), Uuid::new_v4());
+    let (deletions, user, attempt) = (m.deletions(), Uuid::new_v4(), AttemptId::issue());
+    let by = asked_by_admin(m.tenant);
     for status in [SUSPENDED, DELETED] {
         m.set_status(m.tenant, status).await;
-        let begun = deletions.begin(m.tenant, user, attempt).await;
+        let begun = deletions.begin(m.tenant, user, attempt, &by).await;
         assert!(
-            matches!(begun, Err(DomainError::Validation { .. })),
+            matches!(begun, Err(DomainError::TenantNotActive { .. })),
             "{begun:?}"
         );
     }
     assert_eq!(m.deletion(user).await, None);
 
     let unknown = Uuid::new_v4();
-    let begun = deletions.begin(unknown, user, attempt).await;
+    let begun = deletions.begin(unknown, user, attempt, &by).await;
     let confirmed = deletions
-        .confirmed(unknown, user, None, Box::new(|| {}))
+        .confirmed(unknown, user, None, Box::new(|_| {}))
         .await;
     for result in [begun, confirmed.map(|_links| ())] {
         assert!(
@@ -539,7 +629,7 @@ pub async fn no_deletion_starts_in_a_tenant_that_is_not_active(harness: Harness)
 /// The tenant can be suspended while a deletion is on its way.
 pub async fn a_deletion_ends_in_a_suspended_tenant(harness: Harness) {
     let m = Members::new(harness).await;
-    let (group, attempt) = (m.group().await, Uuid::new_v4());
+    let (group, attempt) = (m.group().await, AttemptId::issue());
     let (gone, refused, present) = (m.user(), m.user(), m.user());
     m.link(m.tenant, group, gone).await;
     for user in [gone, refused, present] {
@@ -595,14 +685,16 @@ pub async fn unfinished_deletions_of_a_deleted_tenant_are_left_alone(harness: Ha
 /// The sweep has read the user while somebody else went on with the deletion.
 pub async fn a_record_that_has_changed_is_neither_removed_nor_postponed(harness: Harness) {
     let m = Members::new(harness).await;
-    let (again, gone, withdrawn) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-    for user in [again, gone, withdrawn] {
+    let [again, gone, moved, withdrawn] = [(); 4].map(|()| Uuid::new_v4());
+    for user in [again, gone, moved, withdrawn] {
         m.start_user_deletion(user).await;
         let read = m.recorded(user).await;
         if user == again {
             m.start_user_deletion(user).await;
         } else if user == gone {
             m.confirm(user).await;
+        } else if user == moved {
+            m.age_deletion(user, MINUTE).await;
         } else {
             m.clear_like_the_previous_release(user).await;
         }
@@ -613,6 +705,46 @@ pub async fn a_record_that_has_changed_is_neither_removed_nor_postponed(harness:
 
         assert_eq!(m.deletion(user).await, current);
     }
+}
+
+/// Two changes can have the same time, so it does not say everything.
+pub async fn a_postponement_looks_at_the_state_the_attempt_and_the_time(harness: Harness) {
+    let m = Members::new(harness).await;
+    let user = Uuid::new_v4();
+    m.start_user_deletion(user).await;
+    m.age_deletion(user, MINUTE).await;
+    let current = m.recorded(user).await;
+
+    for other in [
+        PendingDeletion {
+            phase: Confirmed,
+            ..current.clone()
+        },
+        PendingDeletion {
+            attempt_id: Some(AttemptId::issue()),
+            ..current.clone()
+        },
+        PendingDeletion {
+            attempt_id: None,
+            ..current.clone()
+        },
+        PendingDeletion {
+            updated_at: current.updated_at - MINUTE,
+            ..current.clone()
+        },
+    ] {
+        m.postpone(&other).await;
+        assert_eq!(m.recorded(user).await, current, "{other:?}");
+    }
+    let (postponed, log) = logged(m.deletions().postpone(&current)).await;
+
+    postponed.expect("postpone");
+    assert!(m.recorded(user).await.updated_at > current.updated_at);
+    // The write row of the tenant can be the reason for the failure.
+    let [sql] = log.statements()[..] else {
+        panic!("one statement, got {log:?}");
+    };
+    assert!(!sql.contains("user_group_write_state"), "{sql}");
 }
 
 pub async fn a_record_that_has_not_changed_is_removed(harness: Harness) {
@@ -721,12 +853,12 @@ pub async fn only_the_call_that_ends_a_deletion_is_told(harness: Harness) {
     let (completed, user) = (Arc::new(AtomicUsize::new(0)), Uuid::new_v4());
     let tell = |calls: &Arc<AtomicUsize>| -> AfterCommit {
         let calls = Arc::clone(calls);
-        Box::new(move || {
+        Box::new(move |_| {
             calls.fetch_add(1, Ordering::SeqCst);
         })
     };
     let first = Arc::new(AtomicUsize::new(0));
-    m.begin(user, Uuid::new_v4()).await;
+    m.begin(user, AttemptId::issue()).await;
     // Before the confirmation, after it, and once more at the end.
     for (confirmations, ends, total) in [(0, false, 0), (2, true, 1), (1, false, 1)] {
         for _ in 0..confirmations {
@@ -741,9 +873,9 @@ pub async fn only_the_call_that_ends_a_deletion_is_told(harness: Harness) {
 
     let forgotten = Arc::new(AtomicUsize::new(0));
     let present = Uuid::new_v4();
-    m.begin(present, Uuid::new_v4()).await;
+    m.begin(present, AttemptId::issue()).await;
     let old = m.recorded(present).await;
-    m.begin(present, Uuid::new_v4()).await;
+    m.begin(present, AttemptId::issue()).await;
     let new = m.recorded(present).await;
     for (read, expected) in [(&old, 0), (&new, 1), (&new, 1)] {
         let removed = deletions.not_deleted(read, tell(&forgotten)).await;

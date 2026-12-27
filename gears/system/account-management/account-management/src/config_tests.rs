@@ -612,10 +612,10 @@ fn user_group_limits_out_of_range_are_refused() {
             .expect_err("out of range");
         assert!(err.contains("user_groups.max_groups_per_user"), "{err}");
     }
-    for accepted in [1, 30_000] {
+    for accepted in [1, 24_000] {
         user_groups(&serde_json::json!({ "read_timeout_ms": accepted })).expect("in range");
     }
-    for refused in [0, 30_001] {
+    for refused in [0, 24_001] {
         let err = user_groups(&serde_json::json!({ "read_timeout_ms": refused }))
             .expect_err("out of range");
         assert!(err.contains("user_groups.read_timeout_ms"), "{err}");

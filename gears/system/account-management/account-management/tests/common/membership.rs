@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex};
 
 use account_management::config::ListingConfig;
 use account_management::domain::error::DomainError;
-use account_management::domain::user::pending_deprovision::PendingDeprovisionRepo;
+use account_management::domain::user::pending_deprovision::{AttemptId, PendingDeprovisionRepo};
 use account_management::domain::user::point_read::UserPointRead;
+use account_management::domain::user_group::audit::RequestedBy;
 use account_management::domain::user_group::grants::GrantMode::{self, Disabled, Required};
 use account_management::domain::user_group::grants::StoredGrantMode;
 use account_management::domain::user_group::membership::model::{AdmissionLimits, LinkFilter};
@@ -51,7 +52,7 @@ use super::grant_authority::{
     AssignError, Behavior, Decision, Meanwhile, ROLE_NOT_ASSIGNABLE, TestGrantAuthority,
     start_beside, start_unless, store_mode, stored_mode,
 };
-use super::groups::{Granted, UnkeyedGroups, committed_events, one_group};
+use super::groups::{Granted, UnkeyedGroups, committed_events, group_name, one_group};
 use super::{
     Harness, TestServices, allow_all, build_services, ctx_for_with_subject, mock_enforcer,
     seed_active_child, seed_root, sorted, types_registry_for_users,
@@ -75,7 +76,8 @@ pub struct TestIdp {
     down: AtomicBool,
     /// The users whose record cannot be read, with the text of the failure.
     broken: Mutex<HashMap<Uuid, String>>,
-    reads: AtomicUsize,
+    /// The tenant and the user of each read.
+    reads: Mutex<Vec<(Uuid, Uuid)>>,
     meanwhile: Mutex<VecDeque<Meanwhile>>,
     deletions: AtomicUsize,
     /// For each deletion whose answer gets lost, whether the user is gone.
@@ -113,7 +115,12 @@ impl TestIdp {
     }
 
     pub fn reads(&self) -> usize {
-        self.reads.load(Ordering::SeqCst)
+        self.reads.lock().unwrap().len()
+    }
+
+    /// The tenant and the user of each read, in order.
+    pub fn users_read(&self) -> Vec<(Uuid, Uuid)> {
+        self.reads.lock().unwrap().clone()
     }
 
     /// How often AM has asked for the deletion of a user.
@@ -147,9 +154,9 @@ impl IdpPluginClient for TestIdp {
         _ctx: &SecurityContext,
         req: &IdpGetUserRequest,
     ) -> Result<IdpUser, IdpUserOperationFailure> {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        // The answer is on its way while something else happens.
         let key = (req.tenant_context.tenant_id, req.user_id);
+        self.reads.lock().unwrap().push(key);
+        // The answer is on its way while something else happens.
         let user = self.users.lock().unwrap().get(&key).cloned();
         let meanwhile = self.meanwhile.lock().unwrap().pop_front();
         if let Some(meanwhile) = meanwhile {
@@ -350,7 +357,7 @@ impl Members {
         let group = NewUserGroup {
             tenant_id,
             id: Uuid::new_v4(),
-            name: format!("group {}", Uuid::new_v4()),
+            name: group_name(&format!("group {}", Uuid::new_v4())),
         };
         UnkeyedGroups::new(&self.harness.provider, &self.harness.outbox)
             .create(&AccessScope::for_tenant(tenant_id), &group)
@@ -442,8 +449,9 @@ impl Members {
     }
 
     pub async fn start_user_deletion(&self, user: Uuid) {
-        let (deletions, attempt) = (self.deletions(), Uuid::new_v4());
-        let begun = deletions.begin(self.tenant, user, attempt).await;
+        let (deletions, attempt) = (self.deletions(), AttemptId::issue());
+        let by = asked_by_admin(self.tenant);
+        let begun = deletions.begin(self.tenant, user, attempt, &by).await;
         begun.expect("begin");
     }
 
@@ -575,6 +583,14 @@ impl Members {
     }
 }
 
+/// The request of [`ADMIN`] to delete a user of this tenant.
+pub fn asked_by_admin(tenant: Uuid) -> RequestedBy {
+    RequestedBy {
+        actor: (&ctx_for_with_subject(tenant, ADMIN)).into(),
+        correlation_id: Some("req-42".to_owned()),
+    }
+}
+
 #[track_caller]
 pub fn assert_fresh(changed: Changed) {
     match changed {
@@ -585,16 +601,13 @@ pub fn assert_fresh(changed: Changed) {
 
 #[track_caller]
 pub fn assert_replayed(changed: Changed) {
-    let Ok(Written::Replayed(answer)) = changed else {
-        panic!("expected a replay, got {changed:?}");
-    };
-    assert_eq!((answer.status, answer.etag, answer.body), (204, None, None));
+    assert!(matches!(changed, Ok(Written::Replayed(()))), "{changed:?}");
 }
 
 #[track_caller]
 pub fn assert_conflict(changed: Changed, expected: &str) {
     match changed {
-        Err(DomainError::UserGroupConflict { reason, .. }) if reason == expected => {}
+        Err(DomainError::UserGroupConflict { reason, .. }) if reason.as_wire() == expected => {}
         other => panic!("expected {expected}, got {other:?}"),
     }
 }
@@ -872,10 +885,16 @@ pub async fn a_removal_is_forgotten_after_five_minutes(harness: Harness) {
         [now, old, recent],
         "one batch, the oldest first"
     );
-    let rest = m.service.delete_old_removals().await;
+    let rest = m
+        .service
+        .delete_old_removals(&CancellationToken::new())
+        .await;
     assert_eq!(rest.expect("delete"), 1);
     assert_eq!(left().await, [now, recent]);
-    let none = m.service.delete_old_removals().await;
+    let none = m
+        .service
+        .delete_old_removals(&CancellationToken::new())
+        .await;
     assert_eq!(none.expect("delete"), 0);
 }
 
@@ -885,7 +904,7 @@ pub async fn a_rename_and_another_member_do_not_disturb_an_addition(harness: Har
     let elsewhere = m.clone();
     m.idp.meanwhile(async move {
         let patch = UserGroupPatch {
-            name: Some("renamed".to_owned()),
+            name: Some(group_name("renamed")),
         };
         let scope = AccessScope::for_tenant(elsewhere.tenant);
         UnkeyedGroups::new(&elsewhere.harness.provider, &elsewhere.harness.outbox)
@@ -1023,8 +1042,9 @@ pub async fn a_user_who_is_being_deleted_is_not_added(harness: Harness) {
 pub async fn a_user_whose_deletion_was_refused_can_be_added(harness: Harness) {
     let m = Members::new(harness).await;
     let (group, user) = (m.group().await, m.user());
-    let (deletions, attempt) = (m.deletions(), Uuid::new_v4());
-    let begun = deletions.begin(m.tenant, user, attempt).await;
+    let (deletions, attempt) = (m.deletions(), AttemptId::issue());
+    let by = asked_by_admin(m.tenant);
+    let begun = deletions.begin(m.tenant, user, attempt, &by).await;
     begun.expect("begin");
     assert_conflict(m.add(group, user).await, "USER_DELETION_PENDING");
 

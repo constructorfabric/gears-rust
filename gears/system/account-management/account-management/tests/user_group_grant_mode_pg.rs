@@ -27,7 +27,7 @@ use common::grant_authority::{
     Race, assert_a_group_without_a_mode_is_checked, assert_one_mode_is_left,
     assert_the_mode_changes_only_from_what_was_read, races,
 };
-use common::groups::{UnkeyedGroups, insert_membership, stored_members};
+use common::groups::{UnkeyedGroups, group_name, insert_membership, stored_members};
 use common::pg::{PgHarness, bring_up_postgres};
 use common::*;
 
@@ -54,7 +54,7 @@ async fn create_group(h: &PgHarness, tenant_id: Uuid, name: &str) -> GroupRef {
     let group = NewUserGroup {
         tenant_id,
         id: Uuid::new_v4(),
-        name: name.to_owned(),
+        name: group_name(name),
     };
     UnkeyedGroups::new(&h.provider, &h.outbox)
         .create(&AccessScope::for_tenant(tenant_id), &group)

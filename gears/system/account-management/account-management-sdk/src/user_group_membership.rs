@@ -29,17 +29,26 @@ pub struct UserGroupMember {
 }
 
 impl UserGroupMember {
+    /// A member whose names are not known.
     #[must_use]
-    pub const fn new(
-        user_id: Uuid,
-        display_name: Option<String>,
-        username: Option<String>,
-    ) -> Self {
+    pub const fn new(user_id: Uuid) -> Self {
         Self {
             user_id,
-            display_name,
-            username,
+            display_name: None,
+            username: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_display_name(mut self, display_name: impl Into<String>) -> Self {
+        self.display_name = Some(display_name.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_username(mut self, username: impl Into<String>) -> Self {
+        self.username = Some(username.into());
+        self
     }
 }
 
@@ -59,19 +68,27 @@ pub struct UserGroupMembership {
 }
 
 impl UserGroupMembership {
+    /// A link whose names are not known.
     #[must_use]
-    pub const fn new(
-        user_id: Uuid,
-        group_id: Uuid,
-        group_name: Option<String>,
-        user_display_name: Option<String>,
-    ) -> Self {
+    pub const fn new(user_id: Uuid, group_id: Uuid) -> Self {
         Self {
             user_id,
             group_id,
-            group_name,
-            user_display_name,
+            group_name: None,
+            user_display_name: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_group_name(mut self, group_name: impl Into<String>) -> Self {
+        self.group_name = Some(group_name.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_user_display_name(mut self, user_display_name: impl Into<String>) -> Self {
+        self.user_display_name = Some(user_display_name.into());
+        self
     }
 }
 

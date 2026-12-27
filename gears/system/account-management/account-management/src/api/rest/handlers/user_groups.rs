@@ -5,40 +5,52 @@
 //!
 //! The version of a group travels in headers: `ETag: "3"` on an answer and
 //! `If-Match: "3"` on a change or a deletion. A create, a rename and a deletion
-//! also take an `Idempotency-Key`. The answer to a repeated request is the
-//! stored one with `Idempotency-Replayed: true`.
+//! also take an `Idempotency-Key`. The answer to a repeated request is made from
+//! what the first one was told, in the same way, and has `Idempotency-Replayed:
+//! true` in addition.
+//!
+//! An address in `Location` has the prefix of the gateway, see [`address_of`].
 
 use std::sync::Arc;
 
 use axum::Extension;
-use axum::extract::Path;
+use axum::extract::{OriginalUri, Path};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use tracing::field::Empty;
 use uuid::Uuid;
 
-use account_management_sdk::{UserGroup, UserGroupWriteOptions, field};
+use account_management_sdk::{UserGroup, UserGroupWriteOptions, field, precondition};
 use toolkit::api::canonical_prelude::*;
-use toolkit_canonical_errors::InvalidArgument;
+use toolkit_canonical_errors::{Http, InvalidArgument};
 use toolkit_odata::Page;
 use toolkit_security::SecurityContext;
 
+use crate::api::rest::address::address_of;
 use crate::api::rest::dto::{
     UserGroupCreateRequestDto, UserGroupDeletionDto, UserGroupDto, UserGroupUpdateRequestDto,
 };
 use crate::domain::error::DomainError;
-use crate::domain::user_group::audit::{self, GroupAuditEvent};
-use crate::domain::user_group::deletion::model::{
-    DeletionOutcome, GroupDeletion, RETRY_AFTER_SECS,
-};
+use crate::domain::user_group::audit::{GroupAuditEvent, Operation};
+use crate::domain::user_group::deletion::model::DeletionResult;
 use crate::domain::user_group::deletion::service::UserGroupDeletionService;
-use crate::domain::user_group::replay::{
-    StoredAnswer, Written, deletion_path, group_etag, group_path,
-};
+use crate::domain::user_group::replay::Written;
 use crate::domain::user_group::service::UserGroupService;
+use crate::infra::sdk_error_mapping::UserGroupResource;
 
 const IDEMPOTENCY_KEY: HeaderName = HeaderName::from_static("idempotency-key");
 const IDEMPOTENCY_REPLAYED: HeaderName = HeaderName::from_static("idempotency-replayed");
+
+/// The route of one group. The `Location` of a new group leads there.
+pub(crate) const ENTRY_PATH: &str =
+    "/account-management/v1/tenants/{tenant_id}/user-groups/{group_id}";
+/// The route of one deletion. The `Location` of a deletion that is not over leads there.
+pub(crate) const DELETION_PATH: &str =
+    "/account-management/v1/tenants/{tenant_id}/user-group-deletions/{operation_id}";
+
+/// The seconds after which a client should read the outcome of a deletion that is not
+/// over.
+const RETRY_AFTER_SECS: u32 = 30;
 
 /// `POST /account-management/v1/tenants/{tenant_id}/user-groups`
 ///
@@ -49,33 +61,32 @@ const IDEMPOTENCY_REPLAYED: HeaderName = HeaderName::from_static("idempotency-re
 /// `not_found` (404 -- the tenant), `aborted` (409 -- `GROUP_NAME_TAKEN`,
 /// `IDEMPOTENCY_KEY_REUSED`, or contention), `service_unavailable` (503).
 #[tracing::instrument(
-    skip(svc, ctx, headers, body),
+    skip(svc, ctx, uri, headers, body),
     fields(tenant_id = %tenant_id, request_id = Empty)
 )]
 pub async fn create_user_group(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<UserGroupService>>,
+    OriginalUri(uri): OriginalUri,
     Path(tenant_id): Path<Uuid>,
     headers: HeaderMap,
     body: Result<extract::Json<UserGroupCreateRequestDto>, CanonicalError>,
 ) -> ApiResult<Response> {
     let input = read_body(body).inspect_err(|_| {
-        GroupAuditEvent::new(&ctx, audit::CREATE, tenant_id, None)
+        GroupAuditEvent::new(&ctx, Operation::CreateGroup, tenant_id, None)
             .denied(field::VALIDATION)
             .log();
     })?;
-    match svc
+    let created = svc
         .create(&ctx, tenant_id, input.into(), write_options(&headers))
-        .await?
-    {
-        Written::Fresh(group) => {
-            let location = [(header::LOCATION, group_path(group.tenant_id, group.id))];
-            let etag = etag(&group);
-            let body = Json(UserGroupDto::from(group));
-            Ok((StatusCode::CREATED, location, etag, body).into_response())
-        }
-        Written::Replayed(answer) => replayed(answer),
-    }
+        .await?;
+    Ok(answer(created, |group| {
+        let ids = [("tenant_id", tenant_id), ("group_id", group.id)];
+        let location = [(header::LOCATION, address_of(&uri, ENTRY_PATH, &ids))];
+        let etag = etag(&group);
+        let body = Json(UserGroupDto::from(group));
+        (StatusCode::CREATED, location, etag, body).into_response()
+    }))
 }
 
 /// `GET /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}`
@@ -141,12 +152,14 @@ pub async fn update_user_group(
     headers: HeaderMap,
     body: Result<extract::Json<UserGroupUpdateRequestDto>, CanonicalError>,
 ) -> ApiResult<Response> {
-    let event = || GroupAuditEvent::new(&ctx, audit::UPDATE, tenant_id, Some(group_id));
-    let expected_version =
-        expected_version(&headers).inspect_err(|err| event().refused(err).log())?;
+    let event = || GroupAuditEvent::new(&ctx, Operation::RenameGroup, tenant_id, Some(group_id));
+    let expected_version = expected_version(&headers).inspect_err(|_| {
+        let reason = precondition::PRECONDITION_REQUIRED_TYPE;
+        event().denied(reason).log();
+    })?;
     let input = read_body(body).inspect_err(|_| event().denied(field::VALIDATION).log())?;
     let options = write_options(&headers);
-    match svc
+    let changed = svc
         .update(
             &ctx,
             tenant_id,
@@ -155,13 +168,10 @@ pub async fn update_user_group(
             input.into(),
             options,
         )
-        .await?
-    {
-        Written::Fresh(group) => {
-            Ok((etag(&group), Json(UserGroupDto::from(group))).into_response())
-        }
-        Written::Replayed(answer) => replayed(answer),
-    }
+        .await?;
+    Ok(answer(changed, |group| {
+        (etag(&group), Json(UserGroupDto::from(group))).into_response()
+    }))
 }
 
 /// `DELETE /account-management/v1/tenants/{tenant_id}/user-groups/{group_id}`
@@ -177,42 +187,37 @@ pub async fn update_user_group(
 /// (409 -- `USER_GROUP_HAS_ASSIGNMENTS`, `IDEMPOTENCY_KEY_REUSED`, or
 /// contention), `service_unavailable` (503).
 #[tracing::instrument(
-    skip(svc, ctx, headers),
+    skip(svc, ctx, uri, headers),
     fields(tenant_id = %tenant_id, group_id = %group_id, request_id = Empty)
 )]
 pub async fn delete_user_group(
     Extension(ctx): Extension<SecurityContext>,
     Extension(svc): Extension<Arc<UserGroupDeletionService>>,
+    OriginalUri(uri): OriginalUri,
     Path((tenant_id, group_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
 ) -> ApiResult<Response> {
-    let expected_version = expected_version(&headers).inspect_err(|err| {
-        GroupAuditEvent::new(&ctx, audit::DELETE, tenant_id, Some(group_id))
-            .refused(err)
+    let expected_version = expected_version(&headers).inspect_err(|_| {
+        GroupAuditEvent::new(&ctx, Operation::DeleteGroup, tenant_id, Some(group_id))
+            .denied(precondition::PRECONDITION_REQUIRED_TYPE)
             .log();
     })?;
     let options = write_options(&headers);
-    match svc
+    let result = svc
         .delete(&ctx, tenant_id, group_id, expected_version, options)
-        .await?
-    {
-        Written::Fresh(GroupDeletion {
-            outcome: Some(DeletionOutcome::Deleted),
-            ..
-        }) => Ok(no_content().into_response()),
-        Written::Fresh(deletion) => {
+        .await?;
+    Ok(answer(result, |result| match result {
+        DeletionResult::Deleted { .. } => no_content().into_response(),
+        DeletionResult::Unfinished { operation_id } => {
+            let ids = [("tenant_id", tenant_id), ("operation_id", operation_id)];
             let headers = [
-                (
-                    header::LOCATION,
-                    deletion_path(tenant_id, deletion.operation_id),
-                ),
+                (header::LOCATION, address_of(&uri, DELETION_PATH, &ids)),
                 (header::RETRY_AFTER, RETRY_AFTER_SECS.to_string()),
             ];
-            let body = Json(UserGroupDeletionDto::from(deletion));
-            Ok((StatusCode::ACCEPTED, headers, body).into_response())
+            let body = Json(UserGroupDeletionDto::pending(operation_id, group_id));
+            (StatusCode::ACCEPTED, headers, body).into_response()
         }
-        Written::Replayed(answer) => replayed(answer),
-    }
+    }))
 }
 
 /// `GET /account-management/v1/tenants/{tenant_id}/user-group-deletions/{operation_id}`
@@ -254,42 +259,27 @@ pub(super) fn write_options(headers: &HeaderMap) -> UserGroupWriteOptions {
     options.with_idempotency_key(lines.join(", "))
 }
 
-/// The answer that the first of the repeated requests got.
-pub(super) fn replayed(answer: StoredAnswer) -> ApiResult<Response> {
-    let mut response = answer
-        .body
-        .map_or_else(|| ().into_response(), |body| Json(body).into_response());
-    *response.status_mut() = StatusCode::from_u16(answer.status).map_err(bad_answer)?;
-    let headers = response.headers_mut();
-    for (name, value) in [
-        (header::ETAG, answer.etag),
-        (header::LOCATION, answer.location),
-        (
-            header::RETRY_AFTER,
-            answer.retry_after.map(|seconds| seconds.to_string()),
-        ),
-    ] {
-        if let Some(value) = value {
-            headers.insert(name, HeaderValue::try_from(value).map_err(bad_answer)?);
-        }
+/// The response to a first or a repeated request. Both come from `build`, and only
+/// the header tells them apart.
+pub(super) fn answer<T>(written: Written<T>, build: impl FnOnce(T) -> Response) -> Response {
+    let is_replayed = matches!(written, Written::Replayed(_));
+    let mut response = build(written.into_inner());
+    if is_replayed {
+        let headers = response.headers_mut();
+        headers.insert(IDEMPOTENCY_REPLAYED, HeaderValue::from_static("true"));
     }
-    headers.insert(IDEMPOTENCY_REPLAYED, HeaderValue::from_static("true"));
-    Ok(response)
-}
-
-fn bad_answer(err: impl std::fmt::Display) -> DomainError {
-    DomainError::internal(format!("a stored answer cannot be sent: {err}"))
+    response
 }
 
 /// The strong tag of the version.
 fn etag(group: &UserGroup) -> [(header::HeaderName, String); 1] {
-    [(header::ETAG, group_etag(group.version))]
+    [(header::ETAG, format!("\"{}\"", group.version))]
 }
 
 /// The version in `If-Match`. Only one strong tag as [`etag`] writes it can
 /// name a version. A missing header, `*`, a weak tag, several tags and any
 /// other value are refused in the same way.
-fn expected_version(headers: &HeaderMap) -> Result<i64, DomainError> {
+fn expected_version(headers: &HeaderMap) -> ApiResult<i64> {
     let mut values = headers.get_all(header::IF_MATCH).iter();
     let (Some(value), None) = (values.next(), values.next()) else {
         return Err(if_match_required());
@@ -306,10 +296,17 @@ fn expected_version(headers: &HeaderMap) -> Result<i64, DomainError> {
         .ok_or_else(if_match_required)
 }
 
-fn if_match_required() -> DomainError {
-    DomainError::UserGroupPreconditionRequired {
-        detail: "send the ETag of the user group as one strong tag in If-Match".to_owned(),
-    }
+/// The SDK takes the version as an argument, so only a request over REST can lack it.
+/// RFC 6585 answers it with 428.
+fn if_match_required() -> CanonicalError {
+    UserGroupResource::failed_precondition()
+        .with_precondition_violation(
+            precondition::REQUEST_SUBJECT,
+            "send the ETag of the user group as one strong tag in If-Match",
+            precondition::PRECONDITION_REQUIRED_TYPE,
+        )
+        .with_override(Http::status_code(428))
+        .create()
 }
 
 /// The parsed body. The extractor limits the length of the parser text and

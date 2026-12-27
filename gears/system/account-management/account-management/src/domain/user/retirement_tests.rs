@@ -21,7 +21,7 @@ use toolkit_security::SecurityContext;
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
-use super::service_tests::cleanup::FakeMembershipRgClient;
+use super::service_tests::cleanup::{FakeMembershipRgClient, rg_denied, rg_invalid};
 use super::service_tests::{ctx, registry_with_test_tenant_type, seed_tenant};
 use crate::domain::error::DomainError;
 use crate::domain::ports::metrics::{UserDeletionMetricsPort, UserDeletionSweepOutcome};
@@ -35,10 +35,12 @@ use crate::domain::user::pending_deprovision::DeletionPhase::{
 use crate::domain::user::pending_deprovision::{PendingDeprovisionRepo, SETTLE_AFTER};
 use crate::domain::user::point_read::UserPointRead;
 use crate::domain::user::retirement::UserDeletionSweep;
-use crate::domain::user::service::{OUTCOME_UNKNOWN, UserService};
+use crate::domain::user::service::{DELETION_LIMIT, OUTCOME_UNKNOWN, UserService};
 use crate::domain::user::test_support::{FakePendingDeprovisions, Moment, Steps};
+use crate::domain::user_group::audit::RequestedBy;
 
 const TENANT: Uuid = Uuid::from_u128(0x71);
+const ELSEWHERE: Uuid = Uuid::from_u128(0x72);
 const USER: Uuid = Uuid::from_u128(0x1);
 
 /// The time limit of a pass.
@@ -66,6 +68,8 @@ struct Directory {
     unreadable: Mutex<HashMap<Uuid, Failure>>,
     /// Never answer a read.
     silent: Mutex<bool>,
+    /// The user whose read panics.
+    panics_at: Mutex<Option<Uuid>>,
     /// What happens during the next read.
     during_read: Mutex<Option<BoxFuture<'static, ()>>>,
     reads: Mutex<Vec<(Uuid, Uuid)>>,
@@ -112,6 +116,8 @@ impl IdpPluginClient for Directory {
         if *self.silent.lock().unwrap() {
             std::future::pending::<()>().await;
         }
+        let panics_at = *self.panics_at.lock().unwrap();
+        assert_ne!(panics_at, Some(user), "a defect of the plugin");
         let meanwhile = self.during_read.lock().unwrap().take();
         if let Some(meanwhile) = meanwhile {
             meanwhile.await;
@@ -174,7 +180,7 @@ impl PrincipalLifecycleNotifier for Hooks {
     ) -> Result<(), PrincipalLifecycleHookError> {
         assert!(
             matches!(event, PrincipalLifecycleEvent::UserDeprovisioned { tenant_id, .. }
-                if *tenant_id == TENANT),
+                if [TENANT, ELSEWHERE].contains(tenant_id)),
             "{event:?}"
         );
         let takes = *self.takes.lock().unwrap();
@@ -221,6 +227,7 @@ struct Fixture {
     idp: Arc<Directory>,
     deletions: Arc<FakePendingDeprovisions>,
     hooks: Arc<Hooks>,
+    resource_group: Arc<FakeMembershipRgClient>,
     metrics: Arc<Metrics>,
     registry: Arc<MockTypesRegistry>,
     steps: Arc<Steps>,
@@ -251,15 +258,16 @@ impl Fixture {
             told_by: Mutex::default(),
         });
         let resource_group = FakeMembershipRgClient::with_steps(TENANT, Arc::clone(&steps));
+        let resource_group = Arc::new(resource_group);
         let users = UserService::new(
             Arc::clone(&tenants) as _,
             Arc::clone(&idp) as _,
             Arc::clone(&registry) as _,
             mock_enforcer(),
+            Arc::clone(&deletions) as _,
         )
-        .with_rg_membership_cleanup(Arc::new(resource_group))
-        .with_principal_lifecycle(Arc::clone(&hooks) as _)
-        .with_pending_deprovisions(Arc::clone(&deletions) as _);
+        .with_rg_membership_cleanup(Arc::clone(&resource_group) as _)
+        .with_principal_lifecycle(Arc::clone(&hooks) as _);
         let users = Arc::new(users);
         let metrics = Arc::new(Metrics::default());
         let point_read = UserPointRead::new(
@@ -280,6 +288,7 @@ impl Fixture {
             idp,
             deletions,
             hooks,
+            resource_group,
             metrics,
             registry,
             steps,
@@ -332,10 +341,10 @@ async fn a_deletion_removes_the_links_then_cleans_up_then_tells_the_hooks() {
     let expected = [&["begin", "delete"][..], &AFTER_THE_IDP].concat();
     assert_eq!(f.steps.take(), expected);
     assert_eq!(f.phase(), Some(Completed), "additions are still refused");
-    let [Some(actor)] = &f.deletions.confirmed_by()[..] else {
+    let [Some(by)] = &f.deletions.confirmed_by()[..] else {
         panic!("the caller is behind the removal of the links");
     };
-    assert_eq!(actor.subject_id, ctx().subject_id());
+    assert_eq!(by.actor.subject_id, ctx().subject_id());
 
     f.delete().await.expect("nothing to do");
     assert!(
@@ -406,7 +415,7 @@ async fn a_refusal_that_cannot_be_stored_is_still_the_answer() {
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn an_unknown_outcome_leaves_the_deletion_pending_and_the_answer_says_so() {
-    let detail = || "?".to_owned();
+    let detail = || "for alice@example.com".to_owned();
     let failures = [
         unavailable(),
         Failure::InvalidRecord { detail: detail() },
@@ -433,6 +442,22 @@ async fn an_unknown_outcome_leaves_the_deletion_pending_and_the_answer_says_so()
         assert_eq!(f.steps.take(), ["begin", "delete"], "{failure:?}");
         assert_eq!(f.phase(), Some(Pending), "{failure:?}");
     }
+    assert!(!logs_contain("alice"), "the text of the provider");
+    logs_assert(|lines| {
+        let of_the_idp: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("am.idp"))
+            .collect();
+        if of_the_idp.len() != 5 {
+            return Err(format!("one line for each failure, got {of_the_idp:?}"));
+        }
+        let digest = |line: &&&str| line.contains("provider_detail_digest=");
+        if of_the_idp.iter().all(digest) {
+            Ok(())
+        } else {
+            Err(format!("no digest: {of_the_idp:?}"))
+        }
+    });
 }
 
 #[tokio::test]
@@ -470,10 +495,7 @@ async fn a_step_that_fails_stops_the_deletion_and_a_repeated_request_finishes_it
 
         let err = f.delete().await.expect_err(step);
 
-        assert!(
-            matches!(err, DomainError::ServiceUnavailable { .. }),
-            "{step}: {err:?}"
-        );
+        assert_deleted_and_unfinished(err, step);
         let expected = [&["begin", "delete"][..], &AFTER_THE_IDP[..n]].concat();
         assert_eq!(f.steps.take(), expected, "{step}");
         f.steps.break_step(None);
@@ -481,6 +503,138 @@ async fn a_step_that_fails_stops_the_deletion_and_a_repeated_request_finishes_it
         assert_eq!(f.steps.take(), AFTER_THE_IDP, "{step}");
         assert_eq!(f.phase(), Some(Completed), "{step}");
     }
+}
+
+/// The answer to whoever has deleted a user and must not think that the user is still
+/// there.
+#[track_caller]
+fn assert_deleted_and_unfinished(err: DomainError, case: &str) {
+    assert!(
+        matches!(err, DomainError::UserCleanupPending { .. }),
+        "{case}: {err:?}"
+    );
+    let CanonicalError::ServiceUnavailable { ctx, detail, .. } = CanonicalError::from(err) else {
+        panic!("{case}: another category");
+    };
+    let reason = ctx.reason.as_deref();
+    assert_eq!(reason, Some("USER_DELETED_CLEANUP_PENDING"), "{case}");
+    assert!(detail.contains("has deleted the user"), "{case}: {detail}");
+}
+
+/// Waiting does not help against it, so it was a 500, like a user that was not deleted
+/// because the provider cannot vouch for the record. The cause is for the operator.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_hook_that_refuses_for_good_does_not_hide_that_the_user_is_deleted() {
+    let f = Fixture::new();
+    *f.hooks.refuses.lock().unwrap() = Some("no table for grants".to_owned());
+
+    let err = f.delete().await.expect_err("the hook refuses");
+
+    assert!(!err.to_string().contains("grants"), "{err}");
+    assert_deleted_and_unfinished(err, "a hook");
+    assert!(!f.idp.has(USER));
+    assert_eq!(f.phase(), Some(Confirmed));
+    logs_assert(|lines| {
+        let of_the_cause =
+            |line: &&&str| line.contains("ERROR") && line.contains("no table for grants");
+        match lines.iter().filter(of_the_cause).count() {
+            1 => Ok(()),
+            n => Err(format!("{n} lines: {lines:?}")),
+        }
+    });
+
+    // Before the deletion the same category still says that nothing was done.
+    let f = Fixture::new();
+    f.idp.break_reads_of(
+        USER,
+        Failure::InvalidRecord {
+            detail: "no tenant".to_owned(),
+        },
+    );
+    let err = f.delete().await.expect_err("an invalid record");
+    assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
+    assert!(f.idp.has(USER));
+}
+
+/// Somebody holds up the changes of the tenant when the provider has answered. The
+/// time of the next try is that of the store.
+#[tokio::test]
+async fn a_confirmation_that_has_to_wait_tells_when_to_come_back() {
+    let f = Arc::new(Fixture::new());
+    let elsewhere = Arc::clone(&f);
+    f.idp.answer_next(None, async move {
+        elsewhere.deletions.block(TENANT, true);
+    });
+
+    let err = f.delete().await.expect_err("the tenant is busy");
+
+    let DomainError::UserCleanupPending { retry_after, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(*retry_after, Some(Duration::from_secs(10)));
+    assert_eq!(CanonicalError::from(err).retry_after_seconds(), Some(10));
+}
+
+/// The gateway would end the request without an answer. The client would not know
+/// whether the user is deleted, and the answer depends on that.
+#[tokio::test(start_paused = true)]
+async fn a_request_ends_before_the_gateway_gives_up_and_says_how_far_it_came() {
+    use Moment::{After, Before};
+    for (step, moment) in [
+        ("begin", Before),
+        ("begin", After),
+        ("delete", Before),
+        ("delete", After),
+        ("confirmed", Before),
+        ("confirmed", After),
+        ("hook", Before),
+        ("completed", Before),
+    ] {
+        let case = format!("{moment:?} {step}");
+        let f = Fixture::new();
+        f.steps.stop_at(step, moment);
+        let start = tokio::time::Instant::now();
+
+        let answer = tokio::time::timeout(2 * DELETION_LIMIT, f.delete()).await;
+
+        assert_eq!(start.elapsed(), DELETION_LIMIT, "{case}");
+        let answer = answer.expect("an answer");
+        match step {
+            "begin" => {
+                let err = CanonicalError::from(answer.expect_err(&case));
+                assert_eq!(err.status_code(), 503, "{case}");
+                let detail = err.detail();
+                assert!(detail.contains("was not asked"), "{case}: {detail}");
+                assert!(f.idp.has(USER), "{case}");
+            }
+            "delete" => {
+                let err = CanonicalError::from(answer.expect_err(&case));
+                assert_eq!(err.detail(), OUTCOME_UNKNOWN, "{case}");
+            }
+            "completed" => answer.expect("nothing is left to do for the caller"),
+            _ => assert_deleted_and_unfinished(answer.expect_err(&case), &case),
+        }
+
+        // Whatever it was, the sweep ends it.
+        f.sweep_later().await;
+        let expected = (!f.idp.has(USER)).then_some(Completed);
+        assert_eq!(f.phase(), expected, "{case}");
+    }
+}
+
+/// The provider has refused, and only the record cannot be removed in time.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_is_answered_in_time_although_the_record_stays() {
+    let f = Fixture::new();
+    f.idp.fail_next(rejected());
+    f.steps.stop_at("refused", Moment::Before);
+    let start = tokio::time::Instant::now();
+
+    let err = f.delete().await.expect_err("refused");
+
+    assert_eq!(start.elapsed(), DELETION_LIMIT);
+    assert!(matches!(err, DomainError::Validation { .. }), "{err:?}");
 }
 
 #[tokio::test]
@@ -634,30 +788,77 @@ fn one_line_for_each_deleted_user(lines: &[&str]) -> Result<(), String> {
     }
 }
 
-/// The caller goes away while another gear hears of the deletion, and the sweep
-/// ends it. The user was in no group, so no other line says who it was.
+const WITHDRAWN: &str = "event=\"user_deprovision_withdrawn\"";
+
+/// The one line about `event`, which must have `parts` and not `absent`.
+fn one_line(lines: &[&str], event: &str, parts: &[&str], absent: &str) -> Result<(), String> {
+    let of_the_event = lines.iter().filter(|line| line.contains(event));
+    match of_the_event.collect::<Vec<_>>()[..] {
+        [line] if parts.iter().all(|part| line.contains(part)) && !line.contains(absent) => Ok(()),
+        ref lines => Err(format!("one {event} with {parts:?}, got {lines:?}")),
+    }
+}
+
+/// The caller goes away at some step, and the sweep goes on. Every line that comes
+/// from then on still says who has asked for the deletion, and in which request. So do
+/// the events about the groups of the user.
 #[tracing_test::traced_test]
 #[tokio::test]
-async fn the_log_names_the_person_when_the_sweep_ends_the_deletion() {
-    let f = Fixture::new();
-    f.steps.stop_at("hook", Moment::Before);
-    tokio::select! {
-        ended = f.delete() => panic!("not interrupted, {ended:?}"),
-        () = f.steps.stopped() => {}
+async fn the_log_names_the_person_whatever_the_sweep_has_to_do() {
+    let person = format!("actor_uuid={}", ctx().subject_id());
+    let by = [&*person, "correlation_id=\"req-42\""];
+    for (step, moment, events) in [
+        ("delete", Moment::After, &[CONFIRMED, ENDED][..]),
+        ("hook", Moment::Before, &[CONFIRMED, ENDED]),
+        ("delete", Moment::Before, &[WITHDRAWN]),
+    ] {
+        let case = format!("case {moment:?} {step}");
+        tracing::info!("{case}");
+        let f = Fixture::new();
+        f.steps.stop_at(step, moment);
+        let request = toolkit::api::with_request_id(Some("req-42".to_owned()), f.delete());
+        tokio::select! {
+            ended = request => panic!("not interrupted, {ended:?}"),
+            () = f.steps.stopped() => {}
+        }
+
+        f.sweep_later().await;
+
+        for by in f.deletions.confirmed_by() {
+            let by = by.expect("somebody has asked for it");
+            assert_eq!(by, requested_by(), "{case}");
+        }
+        logs_assert(|lines| {
+            let begin = lines.iter().position(|line| line.contains(&case));
+            let lines = &lines[begin.ok_or("no mark")?..];
+            let mut each = events.iter();
+            each.try_for_each(|event| one_line(lines, event, &by, "actor=\"system\""))
+        });
     }
+}
+
+/// What the record has about a request of [`ctx`] with the id `req-42`.
+fn requested_by() -> RequestedBy {
+    RequestedBy {
+        actor: (&ctx()).into(),
+        correlation_id: Some("req-42".to_owned()),
+    }
+}
+
+/// A replica of an earlier release has begun the deletion.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn the_log_says_system_when_the_record_names_nobody() {
+    let f = Fixture::new();
+    f.idp.users.lock().unwrap().clear();
+    f.deletions.insert(TENANT, USER, Pending);
 
     f.sweep_later().await;
 
-    assert_eq!(f.phase(), Some(Completed));
-    let person = format!("actor_uuid={}", ctx().subject_id());
+    assert_eq!(f.deletions.confirmed_by(), [None]);
     logs_assert(|lines| {
-        for (event, actor) in [(CONFIRMED, &*person), (ENDED, "actor=\"system\"")] {
-            let of_the_event = lines.iter().filter(|line| line.contains(event));
-            let of_the_event: Vec<_> = of_the_event.collect();
-            match of_the_event[..] {
-                [line] if line.contains(actor) => {}
-                _ => return Err(format!("one {event} by {actor}, got {of_the_event:?}")),
-            }
+        for event in [CONFIRMED, ENDED] {
+            one_line(lines, event, &["actor=\"system\""], "actor_uuid")?;
         }
         Ok(())
     });
@@ -783,10 +984,31 @@ async fn the_sweep_waits_until_a_deletion_has_stood_still_for_five_minutes() {
         assert_eq!(f.phase(), phase);
         assert_eq!(f.swept(), HashMap::from([(outcome, 1)]));
         if gone {
-            assert_eq!(f.deletions.confirmed_by(), [None], "nobody asked for it");
+            let [Some(by)] = &f.deletions.confirmed_by()[..] else {
+                panic!("the record names who asked for it");
+            };
+            assert_eq!(by.actor.subject_id, ctx().subject_id());
+            // The rights are those of AM all the same: there is no caller.
             assert_eq!(*f.hooks.told_by.lock().unwrap(), [AM_SYSTEM_ACTOR_UUID]);
         }
     }
+}
+
+/// After an outage of the provider most of the deletions belong to the same tenant.
+#[tokio::test]
+async fn the_sweep_resolves_a_tenant_once_in_a_pass() {
+    use types_registry_sdk::testing_platform::Call;
+    let f = Fixture::new();
+    f.idp.users.lock().unwrap().clear();
+    for user in 0x10..0x20 {
+        f.deletions.insert(TENANT, Uuid::from_u128(user), Pending);
+    }
+
+    f.sweep_later().await;
+
+    assert_eq!(f.registry.platform_calls(Call::BatchResolve), 1);
+    let finished = HashMap::from([(UserDeletionSweepOutcome::Finished, 16)]);
+    assert_eq!(f.swept(), finished);
 }
 
 /// Nobody asks the sweep, so it does not read the registry for a caller.
@@ -802,10 +1024,12 @@ async fn the_sweep_resolves_the_tenant_type_for_am_itself() {
     assert_eq!(f.registry.calls(Call::BatchResolve), 1, "there is no other");
 }
 
-/// Only "not found" means that the user is gone.
+/// Only "not found" means that the user is gone. An outage passes. The other
+/// failures are there again next time, until somebody has repaired something.
+#[tracing_test::traced_test]
 #[tokio::test]
 async fn a_failed_read_settles_nothing() {
-    let detail = || "?".to_owned();
+    let detail = || "for alice@example.com".to_owned();
     let failures = [
         unavailable(),
         rejected(),
@@ -823,15 +1047,128 @@ async fn a_failed_read_settles_nothing() {
         assert_eq!(f.steps.take(), ["postpone"], "{failure:?}");
         assert_eq!(f.phase(), Some(Pending), "{failure:?}");
         let outcome = match failure {
-            Failure::InvalidRecord { .. } => UserDeletionSweepOutcome::Broken,
-            _ => UserDeletionSweepOutcome::Undecided,
+            Failure::Unavailable { .. } => UserDeletionSweepOutcome::Undecided,
+            _ => UserDeletionSweepOutcome::Broken,
         };
+        let reason = failure.as_metric_label();
         assert_eq!(f.swept(), HashMap::from([(outcome, 1)]), "{failure:?}");
+
+        logs_assert(|lines| {
+            let named: Vec<_> = lines.iter().filter(|line| line.contains(reason)).collect();
+            let level = match outcome {
+                UserDeletionSweepOutcome::Broken => "ERROR",
+                _ => "WARN",
+            };
+            match named[..] {
+                [line] if line.contains(level) => Ok(()),
+                _ => Err(format!("one {level} about {reason}, got {named:?}")),
+            }
+        });
 
         f.idp.unreadable.lock().unwrap().clear();
         f.sweep_later().await;
         assert_eq!(f.phase(), Some(Completed), "{failure:?}");
     }
+    assert!(!logs_contain("alice"), "the text of the provider");
+}
+
+/// A policy that forbids the cleanup is there again in every pass. As a warning about
+/// an outage nobody would look at it. For the caller of a request the user is deleted
+/// either way.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_cleanup_that_resource_group_refuses_is_an_error_and_no_outage() {
+    let internal = || CanonicalError::internal("a defect").create();
+    let outage = || CanonicalError::service_unavailable().create();
+    let (broken, undecided) = (
+        UserDeletionSweepOutcome::Broken,
+        UserDeletionSweepOutcome::Undecided,
+    );
+    for (error, outcome, level) in [
+        (rg_denied(), broken, "ERROR"),
+        (rg_invalid(), broken, "ERROR"),
+        (internal(), broken, "ERROR"),
+        (outage(), undecided, "WARN"),
+    ] {
+        for listing in [true, false] {
+            let f = Fixture::new();
+            if listing {
+                f.resource_group.fail_listings(error.clone());
+            } else {
+                f.resource_group.fail_removals(error.clone());
+            }
+
+            let err = f.delete().await.expect_err("the cleanup is not over");
+            assert!(
+                matches!(err, DomainError::UserCleanupPending { .. }),
+                "{err:?}"
+            );
+            let user = Uuid::new_v4();
+            f.deletions.insert(TENANT, user, Confirmed);
+            f.sweep_later().await;
+
+            let swept = HashMap::from([(outcome, 2)]);
+            assert_eq!(f.swept(), swept, "{error:?}, listing: {listing}");
+            assert_eq!(f.phase(), Some(Confirmed), "the sweep goes on with it");
+            logs_assert(|lines| {
+                // The one of this round.
+                let user = user.to_string();
+                let about = |line: &&&str| {
+                    line.contains("am.lifecycle") && line.contains(&format!("user_id={user}"))
+                };
+                match lines.iter().filter(about).collect::<Vec<_>>()[..] {
+                    [line] if line.contains(level) && line.contains("resource-group") => Ok(()),
+                    ref other => Err(format!("one {level} for {error:?}, got {other:?}")),
+                }
+            });
+        }
+    }
+}
+
+/// The tenant was deleted after the pass had read its records. They go with it.
+#[tokio::test]
+async fn a_tenant_that_is_deleted_during_the_pass_is_no_error() {
+    let f = Fixture::in_tenant(TenantStatus::Deleted);
+    f.deletions.insert(TENANT, USER, Pending);
+
+    f.sweep_later().await;
+
+    let superseded = HashMap::from([(UserDeletionSweepOutcome::Superseded, 1)]);
+    assert_eq!(f.swept(), superseded);
+    assert_eq!(f.steps.take(), <[&str; 0]>::default());
+}
+
+/// The record is the oldest one, so without a place behind the others every later
+/// pass, on every replica, would begin with the panic.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_panic_of_the_provider_concerns_one_deletion_only() {
+    let f = Fixture::new();
+    let other = Uuid::from_u128(0x2);
+    f.idp.users.lock().unwrap().clear();
+    f.deletions.insert(TENANT, USER, Pending);
+    f.deletions.pass(Duration::from_secs(1));
+    f.deletions.insert(TENANT, other, Pending);
+    *f.idp.panics_at.lock().unwrap() = Some(USER);
+
+    f.sweep_later().await;
+
+    let expected = [&["postpone"][..], &AFTER_THE_IDP].concat();
+    assert_eq!(f.steps.take(), expected);
+    assert_eq!(f.phase(), Some(Pending), "a panic is no answer");
+    assert_eq!(f.deletions.phase(TENANT, other), Some(Completed));
+    let expected = HashMap::from([
+        (UserDeletionSweepOutcome::Broken, 1),
+        (UserDeletionSweepOutcome::Finished, 1),
+    ]);
+    assert_eq!(f.swept(), expected);
+    logs_assert(|lines| {
+        let is_error = |line: &&&str| line.contains("ERROR") && line.contains("panicked");
+        match lines.iter().filter(is_error).count() {
+            1 => Ok(()),
+            n => Err(format!("{n} lines: {lines:?}")),
+        }
+    });
 }
 
 /// "Internal error" would send whoever reads the log nowhere.
@@ -893,6 +1230,40 @@ async fn a_deletion_that_failed_comes_after_the_others() {
     f.sweep_later().await;
 
     assert_eq!(read(&f), [waiting, failing]);
+}
+
+/// Somebody holds the write row of a tenant. Each attempt there waits ten seconds,
+/// and a pass has 180: the deletions of the other tenants would never get a turn.
+#[tokio::test]
+async fn a_blocked_tenant_costs_one_attempt_and_goes_behind_the_others() {
+    let f = Fixture::new();
+    for user in 1..=3 {
+        f.deletions.insert(TENANT, Uuid::from_u128(user), Confirmed);
+        f.deletions.pass(Duration::from_secs(1));
+    }
+    f.deletions.insert(ELSEWHERE, USER, Confirmed);
+    f.deletions.block(TENANT, true);
+
+    f.sweep_later().await;
+
+    let one = ["resource_group", "hook"];
+    let all_behind = ["postpone"; 3];
+    let expected = [&one[..], &all_behind, &one, &["completed"]].concat();
+    assert_eq!(f.steps.take(), expected);
+    assert_eq!(f.deletions.phase(ELSEWHERE, USER), Some(Completed));
+    let expected = HashMap::from([
+        (UserDeletionSweepOutcome::Undecided, 1),
+        (UserDeletionSweepOutcome::Finished, 1),
+    ]);
+    assert_eq!(f.swept(), expected);
+
+    f.deletions.block(TENANT, false);
+    f.sweep_later().await;
+    let expected = HashMap::from([
+        (UserDeletionSweepOutcome::Finished, 3),
+        (UserDeletionSweepOutcome::Expired, 1),
+    ]);
+    assert_eq!(f.swept(), expected, "the next pass");
 }
 
 /// The hook of a gear is down. The deletion never expires, and every later pass

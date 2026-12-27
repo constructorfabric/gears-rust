@@ -82,9 +82,9 @@ impl MembershipReadRepo for Store {
         &self,
         tenant_id: Uuid,
         group_id: Uuid,
-    ) -> Result<(Option<StoredGrantMode>, Option<UserGroupState>), DomainError> {
+    ) -> Result<Option<(StoredGrantMode, Option<UserGroupState>)>, DomainError> {
         self.take((tenant_id, group_id, None)).await?;
-        Ok((self.mode, self.group))
+        Ok(self.mode.map(|mode| (mode, self.group)))
     }
 }
 
@@ -434,7 +434,7 @@ async fn every_question_is_counted_with_its_outcome() {
     };
     let ready = || process(GrantMode::Required);
     for (store, process, groups, state) in [
-        (Arc::new(working), ready(), "answered", "answered"),
+        (Arc::new(working), ready(), "success", "success"),
         (Arc::new(too_many), ready(), "inconsistent", "unavailable"),
         (
             failing(Database::Down),

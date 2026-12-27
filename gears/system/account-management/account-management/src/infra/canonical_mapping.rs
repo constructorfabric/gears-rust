@@ -35,7 +35,8 @@ use tracing::warn;
 
 use crate::domain::error::DomainError;
 use crate::infra::error_conv::{
-    is_check_violation, is_db_availability_error, is_serialization_failure, redacted_db_diagnostic,
+    DbFailure, is_check_violation, is_db_availability_error, is_outage, is_serialization_failure,
+    redacted_db_diagnostic,
 };
 
 // ---------------------------------------------------------------------------
@@ -61,19 +62,31 @@ use crate::infra::error_conv::{
 ///   is not yet registered); routing these to `Validation` keeps the
 ///   public envelope at HTTP 400 instead of collapsing to a 500 the
 ///   client cannot retry-correct.
-/// - Typed availability signal (pool timeout, transport drop) →
+/// - An outage ([`is_outage`]: no
+///   connection, a lost one, a statement that the server has ended) →
 ///   [`DomainError::ServiceUnavailable`].
-/// - Anything else → [`DomainError::Internal`] with a
-///   [`redacted_db_diagnostic`] string (no DSN / driver text leaks).
+/// - Anything else, for example a missing table, column or right →
+///   [`DomainError::Internal`] with the [`DbFailure`] as diagnostic.
+///
+/// Every arm leaves one line on `am.db` with the [`DbFailure`]. No line and no
+/// diagnostic has the text of the driver.
 #[allow(
     clippy::cognitive_complexity,
     reason = "flat classification ladder; branchy warn! paths only, no logic"
 )]
 pub(crate) fn classify_db_err_to_domain(db_err: DbErr) -> DomainError {
+    let failure = DbFailure::of(&db_err);
+    let DbFailure {
+        kind,
+        code,
+        constraint,
+    } = &failure;
+    let code = code.as_deref();
     if is_serialization_failure(&db_err) {
         warn!(
             target: "am.db",
-            error = %db_err,
+            kind,
+            code,
             "serialization failure (retry-exhausted) mapped to DomainError::Aborted"
         );
         return DomainError::Aborted {
@@ -84,7 +97,9 @@ pub(crate) fn classify_db_err_to_domain(db_err: DbErr) -> DomainError {
     if is_unique_violation(&db_err) {
         warn!(
             target: "am.db",
-            error = %db_err,
+            kind,
+            code,
+            constraint,
             "unique-constraint violation mapped to DomainError::AlreadyExists"
         );
         return DomainError::AlreadyExists {
@@ -101,34 +116,38 @@ pub(crate) fn classify_db_err_to_domain(db_err: DbErr) -> DomainError {
         // `Problem.detail` field via `with_field_violation`.
         warn!(
             target: "am.db",
-            error = %db_err,
+            kind,
+            code,
+            constraint,
             "check-constraint violation mapped to DomainError::Validation"
         );
         return DomainError::Validation {
             detail: "request violates a server-side validation constraint".to_owned(),
         };
     }
-    let wrapped = DbError::Sea(db_err);
-    if is_db_availability_error(&wrapped) {
+    if is_outage(&db_err) {
         warn!(
             target: "am.db",
-            diagnostic = redacted_db_diagnostic(&wrapped),
+            kind,
+            code,
             "DB availability failure mapped to DomainError::ServiceUnavailable"
         );
+        let wrapped = DbError::Sea(db_err);
         return DomainError::ServiceUnavailable {
             detail: redacted_db_diagnostic(&wrapped).to_owned(),
             retry_after: None,
             cause: None,
         };
     }
-    let redacted = redacted_db_diagnostic(&wrapped);
     warn!(
         target: "am.db",
-        diagnostic = redacted,
+        kind,
+        code,
+        constraint,
         "unclassified DB error mapped to DomainError::Internal"
     );
     DomainError::Internal {
-        diagnostic: format!("unclassified database error: {redacted}"),
+        diagnostic: format!("unclassified database error: {failure}"),
         cause: None,
     }
 }

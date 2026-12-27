@@ -6,7 +6,7 @@ use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
 use super::{AUDIT_PARTITIONS, AuditHandler, migrations, partition};
-use crate::domain::user_group::audit::{CREATE, GroupAuditEvent};
+use crate::domain::user_group::audit::{AuditLine, GroupAuditEvent, Operation};
 use crate::test_support::event_lines::{contains_all, event_lines, only_event_line};
 
 const CALLER: Uuid = Uuid::from_u128(0xCAFE);
@@ -21,8 +21,8 @@ fn payload() -> Value {
         .subject_tenant_id(HOME)
         .build()
         .expect("ctx");
-    let event = GroupAuditEvent::new(&ctx, CREATE, TENANT, Some(GROUP));
-    serde_json::to_value(event).expect("JSON")
+    let event = GroupAuditEvent::new(&ctx, Operation::CreateGroup, TENANT, Some(GROUP));
+    serde_json::to_value(AuditLine::from(event)).expect("JSON")
 }
 
 async fn deliver(payload: &Value) -> MessageResult {
@@ -50,7 +50,7 @@ async fn a_delivered_event_becomes_one_line_with_the_actor_apart_from_the_tenant
             only_event_line(lines)?,
             [
                 " INFO ".to_owned(),
-                format!("event=\"{CREATE}\""),
+                "event=\"user_group_create\"".to_owned(),
                 format!("event_id={event_id}"),
                 "outcome=\"ok\"".to_owned(),
                 format!("subject_id={CALLER}"),

@@ -399,10 +399,10 @@ async fn insert_operation(
         db,
         format!(
             "INSERT INTO user_group_operations \
-             (operation_id, tenant_id, group_id, target_path, actor_id, actor_tenant_id, \
-              method, replay_key, payload_hash, state, expires_at) \
-             VALUES ('{id}', '{TENANT_ID}', '{id}', '/path', '{REQUESTER}', '{TENANT_ID}', 'POST', \
-                     {key}, {hash}, {state}, {expires_at})"
+             (operation_id, tenant_id, group_id, operation, target, actor_id, actor_tenant_id, \
+              replay_key, payload_hash, state, expires_at) \
+             VALUES ('{id}', '{TENANT_ID}', '{id}', 'user_group_create', '', '{REQUESTER}', \
+                     '{TENANT_ID}', {key}, {hash}, {state}, {expires_at})"
         ),
     ))
     .await
@@ -834,6 +834,32 @@ async fn m0013_checks_the_state_and_the_time_of_the_confirmation() {
             inserted.is_ok(),
             accepted,
             "{state} {confirmed_at}: {inserted:?}"
+        );
+    }
+}
+
+/// The audit names a person with their tenant or not at all.
+#[tokio::test]
+async fn m0013_checks_that_the_requester_is_complete() {
+    let db = fresh_sqlite().await;
+    Migrator::up(&db, None).await.expect("up");
+    for (actor_id, actor_tenant_id, accepted) in [
+        ("NULL", "NULL", true),
+        ("'person'", "'home'", true),
+        ("'person'", "NULL", false),
+        ("NULL", "'home'", false),
+    ] {
+        let user = Uuid::new_v4();
+        let insert = format!(
+            "INSERT INTO pending_user_deprovisions (tenant_id, user_id, actor_id, \
+             actor_tenant_id) \
+             VALUES ('{TENANT_ID}', '{user}', {actor_id}, {actor_tenant_id})"
+        );
+        let inserted = db.execute_raw(stmt(&db, insert)).await;
+        assert_eq!(
+            inserted.is_ok(),
+            accepted,
+            "{actor_id} {actor_tenant_id}: {inserted:?}"
         );
     }
 }

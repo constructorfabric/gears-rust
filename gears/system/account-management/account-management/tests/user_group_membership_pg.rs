@@ -18,6 +18,7 @@ use std::time::Duration;
 use account_management::domain::user_group::membership::model::AdmissionLimits;
 use sea_orm::{ConnectionTrait, TransactionTrait};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use common::Harness;
@@ -142,7 +143,7 @@ async fn old_removals_are_found_through_the_index() {
         filled.expect("fill");
     }
 
-    let (deleted, log) = logged(m.service.delete_old_removals()).await;
+    let (deleted, log) = logged(m.service.delete_old_removals(&CancellationToken::new())).await;
 
     assert_eq!(deleted.expect("delete"), 1_000);
     let statements = log.statements();
@@ -158,8 +159,8 @@ async fn old_removals_are_found_through_the_index() {
     }
 }
 
-/// The retention has found an old removal when another replica removes the same
-/// user again. An addition can be in progress that must hear of the new one.
+/// The retention runs while another replica removes the same user again. An
+/// addition can be in progress that must hear of the new removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_removal_is_not_forgotten_with_the_old_one() {
     let (harness, postgres) = database().await;
@@ -174,16 +175,45 @@ async fn a_new_removal_is_not_forgotten_with_the_old_one() {
     let again = postgres.ddl_conn.begin().await.expect("begin");
     let remove = "UPDATE user_group_removals SET revision = revision + 1, removed_at = now()";
     again.execute_unprepared(remove).await.expect("remove");
-    let retention = tokio::spawn({
-        let m = m.clone();
-        async move { m.service.delete_old_removals().await }
-    });
-    postgres.until_waiting(1).await;
+    let stop = CancellationToken::new();
+    let retention = m.service.delete_old_removals(&stop);
+    let retention = tokio::time::timeout(Duration::from_secs(5), retention).await;
+    let deleted = retention.expect("it does not wait for the lock");
+    assert_eq!(deleted.expect("delete"), 0);
 
     again.commit().await.expect("commit");
 
-    assert_eq!(retention.await.expect("join").expect("delete"), 0);
+    let deleted = m.service.delete_old_removals(&stop).await;
+    assert_eq!(deleted.expect("delete"), 0, "it is a new one now");
     assert_eq!(m.removals().await.len(), 1);
+}
+
+/// The retention tick also deletes tenants. One row that somebody holds must not
+/// stop it, and the other old removals go all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_locked_removal_does_not_stop_the_retention() {
+    let (harness, postgres) = database().await;
+    let m = Members::new(harness).await;
+    let (group, held) = (m.group().await, m.user());
+    for user in [held, m.user(), m.user()] {
+        assert_fresh(m.remove(group, user).await);
+    }
+    let ddl = &postgres.ddl_conn;
+    let age = "UPDATE user_group_removals SET removed_at = removed_at - interval '1 hour'";
+    ddl.execute_unprepared(age).await.expect("age");
+    let lock = ddl.begin().await.expect("begin");
+    let row = format!("SELECT 1 FROM user_group_removals WHERE user_id = '{held}' FOR UPDATE");
+    lock.execute_unprepared(&row).await.expect("lock");
+
+    let stop = CancellationToken::new();
+    let retention = m.service.delete_old_removals(&stop);
+    let retention = tokio::time::timeout(Duration::from_secs(5), retention).await;
+
+    let deleted = retention.expect("it does not wait for the lock");
+    assert_eq!(deleted.expect("delete"), 2);
+    lock.rollback().await.expect("unlock");
+    let deleted = m.service.delete_old_removals(&stop).await;
+    assert_eq!(deleted.expect("delete"), 1, "a later tick");
 }
 
 /// Many additions in one tenant while its write row is taken: they must not use

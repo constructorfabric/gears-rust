@@ -466,7 +466,9 @@ impl From<UserGroupState> for UserGroupStateDto {
     fn from(state: UserGroupState) -> Self {
         match state {
             UserGroupState::Active => Self::Active,
-            UserGroupState::Deleting => Self::Deleting,
+            // The SDK can get another state. AM gives out none that is not here, and this
+            // one promises the least: the group accepts no change.
+            _ => Self::Deleting,
         }
     }
 }
@@ -524,6 +526,18 @@ pub struct UserGroupDeletionDto {
     pub reason: Option<String>,
 }
 
+impl UserGroupDeletionDto {
+    /// A deletion that is not over.
+    pub(crate) const fn pending(operation_id: Uuid, group_id: Uuid) -> Self {
+        Self {
+            operation_id,
+            group_id,
+            outcome: UserGroupDeletionOutcomeDto::Pending,
+            reason: None,
+        }
+    }
+}
+
 impl From<GroupDeletion> for UserGroupDeletionDto {
     fn from(deletion: GroupDeletion) -> Self {
         let reason = deletion.outcome.and_then(DeletionOutcome::public_reason);
@@ -546,8 +560,12 @@ impl From<GroupDeletion> for UserGroupDeletionDto {
 #[toolkit_macros::api_dto(request)]
 #[serde(deny_unknown_fields)]
 pub struct UserGroupCreateRequestDto {
-    /// Trimmed by the server. Must then have 1 to 255 characters and no
-    /// control character. Unique in the tenant without regard to letter case.
+    /// Composed (Unicode NFC) and trimmed by the server. Must then have 1 to
+    /// 255 characters, at least one of them visible, and none that is a control
+    /// character, a control of the text direction or invisible (U+00AD, U+200B,
+    /// U+2060, U+FEFF). Unique in the tenant without regard to letter case and
+    /// to characters that leave nothing to see (what Unicode calls
+    /// `Default_Ignorable_Code_Point`, and U+2800).
     pub name: String,
 }
 

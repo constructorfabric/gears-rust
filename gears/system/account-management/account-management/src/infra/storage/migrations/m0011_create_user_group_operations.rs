@@ -2,12 +2,17 @@
 //! remember after it has answered them.
 //!
 //! * A row with a `replay_key` holds the answer to a request with an
-//!   `Idempotency-Key`. One caller can use a key once per tenant, method and
-//!   path, which the partial unique index enforces. A caller is a subject and
+//!   `Idempotency-Key`. One caller can use a key once per tenant, `operation` and
+//!   `target`, which the partial unique index enforces. A caller is a subject and
 //!   its home tenant. `payload_hash` tells a repeated request from a reused
 //!   key.
+//! * `operation` is the name of the operation in the audit. `target` has the ids
+//!   that the request names in the tenant: none for a creation, the group, or the
+//!   group and the user.
+//! * `response` is what the request was told: the group as it was then, or how its
+//!   deletion stood. It says nothing about REST.
 //! * `group_id` is the group that the operation is about. The scope of a
-//!   caller can be checked against it after the group is gone, so it does not
+//!   caller is checked against it after the group is gone, too, so it does not
 //!   reference `user_groups`.
 //! * A row without a `replay_key` is the deletion of a group, which can outlast
 //!   its request. It is unfinished until it has an `outcome`: 0 the group is
@@ -47,12 +52,12 @@ impl MigrationTrait for Migration {
 CREATE TABLE IF NOT EXISTS user_group_operations (
     operation_id UUID PRIMARY KEY,
     tenant_id UUID NOT NULL,
-    group_id UUID,
-    target_path TEXT NOT NULL,
+    group_id UUID NOT NULL,
+    operation TEXT NOT NULL,
+    target TEXT NOT NULL,
     actor_id UUID NOT NULL,
     actor_type TEXT,
     actor_tenant_id UUID NOT NULL,
-    method TEXT NOT NULL,
     correlation_id TEXT,
     replay_key TEXT CHECK (length(replay_key) BETWEEN 1 AND 255),
     payload_hash BYTEA CHECK (length(payload_hash) = 32),
@@ -66,8 +71,8 @@ CREATE TABLE IF NOT EXISTS user_group_operations (
     CONSTRAINT ck_user_group_operations_key_hash
         CHECK ((replay_key IS NULL) = (payload_hash IS NULL)),
     CONSTRAINT ck_user_group_operations_unfinished
-        CHECK (state = 1 OR (group_id IS NOT NULL AND replay_key IS NULL
-            AND outcome IS NULL AND expires_at IS NULL)),
+        CHECK (state = 1 OR (replay_key IS NULL AND outcome IS NULL
+            AND expires_at IS NULL)),
     CONSTRAINT ck_user_group_operations_ended
         CHECK (state = 0 OR replay_key IS NOT NULL
             OR (outcome IS NOT NULL AND expires_at IS NOT NULL)),
@@ -84,12 +89,12 @@ CREATE TABLE IF NOT EXISTS user_group_operations (
 CREATE TABLE IF NOT EXISTS user_group_operations (
     operation_id TEXT PRIMARY KEY NOT NULL,
     tenant_id TEXT NOT NULL,
-    group_id TEXT,
-    target_path TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    operation TEXT NOT NULL,
+    target TEXT NOT NULL,
     actor_id TEXT NOT NULL,
     actor_type TEXT,
     actor_tenant_id TEXT NOT NULL,
-    method TEXT NOT NULL,
     correlation_id TEXT,
     replay_key TEXT CHECK (length(replay_key) BETWEEN 1 AND 255),
     payload_hash BLOB CHECK (length(payload_hash) = 32),
@@ -101,8 +106,8 @@ CREATE TABLE IF NOT EXISTS user_group_operations (
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     expires_at TEXT,
     CHECK ((replay_key IS NULL) = (payload_hash IS NULL)),
-    CHECK (state = 1 OR (group_id IS NOT NULL AND replay_key IS NULL
-        AND outcome IS NULL AND expires_at IS NULL)),
+    CHECK (state = 1 OR (replay_key IS NULL AND outcome IS NULL
+        AND expires_at IS NULL)),
     CHECK (state = 0 OR replay_key IS NOT NULL
         OR (outcome IS NOT NULL AND expires_at IS NOT NULL))
 );
@@ -117,7 +122,7 @@ CREATE TABLE IF NOT EXISTS user_group_operations (
             table,
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_user_group_operations_replay \
              ON user_group_operations \
-             (tenant_id, actor_id, actor_tenant_id, method, target_path, replay_key) \
+             (tenant_id, actor_id, actor_tenant_id, operation, target, replay_key) \
              WHERE replay_key IS NOT NULL;",
             "CREATE UNIQUE INDEX IF NOT EXISTS ux_user_group_operations_unfinished \
              ON user_group_operations (tenant_id, group_id) WHERE state = 0;",

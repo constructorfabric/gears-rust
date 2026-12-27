@@ -17,7 +17,7 @@
 //!    read or provider round-trip.
 //! 2. Resolve the tenant through the compiled [`AccessScope`], rejecting
 //!    a miss with `NotFound` and a non-`Active` tenant with
-//!    `Validation` — still before the provider is touched.
+//!    `TenantNotActive` — still before the provider is touched.
 //! 3. Bound the caller's inputs (see [`MAX_NAME_CHARS`]) so a
 //!    megabyte-scale payload never rides the wire.
 //! 4. Forward a tenant-scope-bound request to the plugin and map the
@@ -227,9 +227,9 @@ impl ServiceAccountService {
     ///   (or returned constraints AM cannot compile; fail-closed).
     /// * [`DomainError::NotFound`] — `tenant_id` does not resolve within
     ///   the caller's subtree.
-    /// * [`DomainError::Validation`] — the tenant is not `Active`, or the
-    ///   request exceeded an AM boundary cap (empty / oversized `name`,
-    ///   too many scopes, oversized scope).
+    /// * [`DomainError::TenantNotActive`] — the tenant is not `Active`.
+    /// * [`DomainError::Validation`] — the request exceeded an AM boundary
+    ///   cap (empty / oversized `name`, too many scopes, oversized scope).
     /// * [`DomainError::ServiceAccountInvalidInput`] — the provider
     ///   rejected the request with nothing retained (name already live
     ///   in the tenant, charset violation, scope outside the allowlist).

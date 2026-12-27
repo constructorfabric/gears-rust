@@ -8,17 +8,18 @@ use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMete
 
 use crate::domain::metrics::{
     AM_BOOTSTRAP_LIFECYCLE, AM_HIERARCHY_INTEGRITY_DURATION, AM_HIERARCHY_INTEGRITY_VIOLATIONS,
-    AM_TENANT_WRITE_WAIT, AM_USER_DELETION_OLDEST_UNFINISHED, AM_USER_DELETION_SWEEP,
-    AM_USER_DELETIONS, AM_USER_GROUP_DELETION_OLDEST_UNFINISHED, AM_USER_GROUP_DELETION_SWEEP,
-    AM_USER_GROUP_DELETIONS, AM_USER_GROUP_ORPHAN_CHECKS, MetricKind, MetricsFacadeBridge,
+    AM_RETIREMENT_SWEEP_PASSES, AM_TENANT_WRITE_WAIT, AM_USER_DELETION_OLDEST_UNFINISHED,
+    AM_USER_DELETION_SWEEP, AM_USER_DELETIONS, AM_USER_GROUP_DELETION_OLDEST_UNFINISHED,
+    AM_USER_GROUP_DELETION_SWEEP, AM_USER_GROUP_DELETIONS, AM_USER_GROUP_ORPHAN_CHECKS, MetricKind,
+    MetricsFacadeBridge,
 };
 use crate::domain::ports::metrics::{
     BootstrapClassification, BootstrapMetricsPort, BootstrapOutcome, BootstrapPhase,
     DependencyMetricsPort, DependencyOp, DependencyOutcome, DependencyTarget, HierarchyDepthMode,
     HierarchyDepthOutcome, IntegrityMetricsPort, IntegrityPhase, IntegrityRunOutcome,
-    OrphanCheckOutcome, OrphanMetricsPort, TenantMetricsPort, TenantRetentionJob,
-    TenantRetentionOutcome, UserDeletionMetricsPort, UserDeletionSweepOutcome,
-    UserGroupDeletionMetricsPort, UserGroupDeletionSweepOutcome,
+    OrphanCheckOutcome, OrphanMetricsPort, RetirementMetricsPort, RetirementPassOutcome,
+    TenantMetricsPort, TenantRetentionJob, TenantRetentionOutcome, UserDeletionMetricsPort,
+    UserDeletionSweepOutcome, UserGroupDeletionMetricsPort, UserGroupDeletionSweepOutcome,
 };
 use crate::domain::tenant::integrity::IntegrityCategory;
 use crate::domain::user::pending_deprovision::DeletionPhase;
@@ -325,6 +326,29 @@ fn orphan_check_counter() {
         let name = AM_USER_GROUP_ORPHAN_CHECKS;
         let checked = count_data_points_with_label(&exporter, name, "outcome", outcome);
         assert_eq!(checked, number, "{outcome}");
+    }
+}
+
+#[test]
+fn retirement_sweep_pass_counter() {
+    let (provider, exporter) = local_provider();
+    let m = AmMetricsMeter::new(&provider.meter("account-management"), "am");
+
+    for outcome in [
+        RetirementPassOutcome::Done,
+        RetirementPassOutcome::Held,
+        RetirementPassOutcome::Lost,
+        RetirementPassOutcome::CutOff,
+        RetirementPassOutcome::Failed,
+    ] {
+        m.retirement_sweep_pass(outcome);
+    }
+    provider.force_flush().unwrap();
+
+    for outcome in ["done", "held", "lost", "cut_off", "failed"] {
+        let name = AM_RETIREMENT_SWEEP_PASSES;
+        let passes = count_data_points_with_label(&exporter, name, "outcome", outcome);
+        assert_eq!(passes, 1, "{outcome}");
     }
 }
 

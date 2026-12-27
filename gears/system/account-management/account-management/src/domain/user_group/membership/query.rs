@@ -8,7 +8,8 @@ use account_management_sdk::MembershipSelector;
 use toolkit_macros::domain_model;
 use toolkit_odata::ast::Expr;
 use toolkit_odata::filter::{
-    FieldKind, FilterField, FilterNode, FilterOp, ODataValue, convert_expr_to_filter_node,
+    FieldKind, FilterError, FilterField, FilterNode, FilterOp, ODataValue,
+    convert_expr_to_filter_node,
 };
 
 use crate::domain::error::DomainError;
@@ -49,16 +50,24 @@ impl FilterField for MembershipField {
 /// # Errors
 ///
 /// [`DomainError::Validation`] when `filter` is missing or is not one of the
-/// two forms.
+/// two forms. The detail names the part that is wrong, if there is one.
 pub fn parse_selector(filter: Option<&Expr>) -> Result<MembershipSelector, DomainError> {
-    filter
-        .and_then(|filter| convert_expr_to_filter_node::<MembershipField>(filter).ok())
-        .and_then(selector)
-        .ok_or_else(|| DomainError::Validation {
-            detail: "$filter must be `user_id in (...)` with 1 to 100 user ids, or `group_id eq \
-                     ...` with one group id"
-                .to_owned(),
-        })
+    let Some(filter) = filter else {
+        return Err(neither_form(None));
+    };
+    let filter = convert_expr_to_filter_node::<MembershipField>(filter)
+        .map_err(|err| neither_form(Some(&err)))?;
+    selector(filter).ok_or_else(|| neither_form(None))
+}
+
+fn neither_form(why: Option<&FilterError>) -> DomainError {
+    let why = why.map(|why| format!(". {why}")).unwrap_or_default();
+    DomainError::Validation {
+        detail: format!(
+            "$filter must be `user_id in (...)` with 1 to 100 user ids, or `group_id eq ...` \
+             with one group id{why}"
+        ),
+    }
 }
 
 fn selector(filter: FilterNode<MembershipField>) -> Option<MembershipSelector> {
@@ -82,3 +91,8 @@ fn selector(filter: FilterNode<MembershipField>) -> Option<MembershipSelector> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "query_tests.rs"]
+mod query_tests;

@@ -18,11 +18,12 @@ use toolkit_security::{SecurityContext, pep_properties};
 use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
 use uuid::Uuid;
 
-use super::DirectoryService;
+use super::{DirectoryService, hide_tenant};
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::tenant::test_support::FakeTenantRepo;
 use crate::domain::user::point_read::UserPointRead;
+use crate::domain::user::viewer::{Failure, FailureKind};
 use crate::domain::user_group::test_support::{
     FakeUserGroupRepo, Policy, RepoCall, TENANT_TYPE, all_of, group_is, owner_in, seed_tenant,
 };
@@ -563,13 +564,39 @@ async fn a_failed_question_leaves_one_line_without_a_user() {
             if let Some(part) = parts.iter().find(|part| !line.contains(*part)) {
                 return Err(format!("no {part} in: {line}"));
             }
+            // The reason only says that there was no decision. The text of the policy
+            // service can name the viewer, so the line has only the kind.
+            if line.contains("caused_by=\"Internal\"") != (*failure == "policy") {
+                return Err(format!("another cause in: {line}"));
+            }
         }
         let tenant = TENANT.to_string();
-        let personal = [SECRET, "00000000-0000-0000-0000-0000000000"];
+        let personal = [SECRET, "00000000-0000-0000-0000-0000000000", "no rule for"];
         let leak = lines.iter().find(|line| {
             let line = line.replace(&tenant, "");
             personal.iter().any(|text| line.contains(text))
         });
         leak.map_or(Ok(()), |line| Err(format!("about a user: {line}")))
     });
+}
+
+/// Only what is known about the tenant is hidden. The same error of another step would
+/// be a defect, and somebody has to see it.
+#[test]
+fn a_failure_of_another_step_is_not_hidden() {
+    let not_found = || DomainError::NotFound {
+        detail: "no such row".to_owned(),
+        resource: "a row".to_owned(),
+    };
+    for (kind, is_hidden) in [
+        (FailureKind::Tenant, true),
+        (FailureKind::Policy, false),
+        (FailureKind::Database, false),
+    ] {
+        let failure = hide_tenant(Failure::because(kind)(not_found()));
+
+        assert_eq!(failure.kind, kind);
+        let hidden = matches!(*failure.error, DomainError::CrossTenantDenied { .. });
+        assert_eq!(hidden, is_hidden, "{kind:?}");
+    }
 }

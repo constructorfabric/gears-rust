@@ -5,14 +5,10 @@
 //! groups deletes one without a look at the links. Then the links stay, and an
 //! account that gets the same id one day would have the access of the group.
 //!
-//! Each pass asks the provider about a few linked users. It starts at a random
-//! id and goes once around. So in time it meets everybody, and no replica has to
-//! know how far another one has come.
-//!
-//! That needs user ids that are spread over all UUIDs, as the random ones of
-//! Keycloak are. Ids that begin with a time lie close together. Then nearly every
-//! pass would start before the first of them and check the same users again. For
-//! a provider with such ids a pass has to go on where the last one has ended.
+//! Each pass asks the provider about a few linked users. It goes on after the last
+//! user of the pass before, and once around. So in time a process meets everybody,
+//! however the provider issues its ids. The first pass of a process begins at a random
+//! id, because no replica knows how far another one has come.
 //!
 //! Nothing is removed. Only the explicit "not found" of the provider counts. A
 //! failure ends the pass, because it says nothing about any user.
@@ -22,7 +18,9 @@ use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use tokio::time::Instant;
+use toolkit::plugins::{ContainedFailure, call_contained};
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
 use types_registry_sdk::PlatformTypesRegistryApi;
@@ -47,8 +45,9 @@ pub struct LinkedUser {
 #[async_trait]
 pub trait LinkedUserRepo: Send + Sync {
     /// Up to `limit` linked users, each one once, whatever the number of the
-    /// groups. They come in the order of their ids from `start` on, and after the
-    /// last id from the first one on, up to `start`.
+    /// groups. They come in the order of their ids and then of their tenants. The
+    /// first one is the next after `after`, and after the last one follow those from
+    /// the beginning on, up to `after`.
     ///
     /// A user whose deletion is recorded is not among them: the sweep of
     /// [`crate::domain::user::retirement`] looks after it.
@@ -56,7 +55,11 @@ pub trait LinkedUserRepo: Send + Sync {
     /// # Errors
     ///
     /// [`DomainError`] when the store cannot be read.
-    async fn linked_users(&self, start: Uuid, limit: u64) -> Result<Vec<LinkedUser>, DomainError>;
+    async fn linked_users(
+        &self,
+        after: LinkedUser,
+        limit: u64,
+    ) -> Result<Vec<LinkedUser>, DomainError>;
 }
 
 /// See the module docs.
@@ -70,6 +73,8 @@ pub struct OrphanReport {
     metrics: Arc<dyn OrphanMetricsPort>,
     /// The most users of a pass. Zero turns the report off.
     batch: u32,
+    /// The last user that was asked about, or the random beginning.
+    last: Mutex<LinkedUser>,
 }
 
 /// What a pass has found out so far.
@@ -97,6 +102,10 @@ impl OrphanReport {
             types_registry,
             metrics,
             batch,
+            last: Mutex::new(LinkedUser {
+                tenant_id: Uuid::nil(),
+                user_id: Uuid::new_v4(),
+            }),
         }
     }
 
@@ -106,10 +115,17 @@ impl OrphanReport {
             return;
         }
         let mut seen = Seen::default();
-        let pass = tokio::time::timeout_at(until, self.check(&mut seen)).await;
-        let failure = pass
-            .unwrap_or_else(|_elapsed| Err("the time of the pass was over".to_owned()))
-            .err();
+        let left = until.saturating_duration_since(Instant::now());
+        let checked = call_contained(left, self.check(&mut seen)).await;
+        let checked = checked.unwrap_or_else(|failure| {
+            Err(match failure {
+                ContainedFailure::Elapsed => "the time of the pass was over".to_owned(),
+                ContainedFailure::Panicked => "it has panicked; the text of the panic is in the \
+                                               output of the process"
+                    .to_owned(),
+            })
+        });
+        let failure = checked.err();
 
         let absent = seen.absent.len() as u64;
         self.count(OrphanCheckOutcome::Present, seen.present);
@@ -123,7 +139,7 @@ impl OrphanReport {
                  links stay until somebody removes them"
             );
             tracing::debug!(
-                target: "am.lifecycle",
+                target: "am.events",
                 users = ?seen.absent,
                 "the members of user groups that do not exist any more"
             );
@@ -133,19 +149,26 @@ impl OrphanReport {
                 target: "am.lifecycle",
                 %reason,
                 "the check for members of user groups that do not exist any more has stopped; a \
-                 later pass starts elsewhere"
+                 later pass goes on from there"
             );
         }
     }
 
     /// Ask about one user after the other. The error is the reason for the log
     /// why the pass ends before its last user.
+    ///
+    /// Cancel-safe: `seen` changes only when the answer about a user is complete. So
+    /// it is right wherever this is dropped, or panics.
     async fn check(&self, seen: &mut Seen) -> Result<(), String> {
-        let users = self.links.linked_users(Uuid::new_v4(), self.batch.into());
+        let last = *self.last.lock();
+        let users = self.links.linked_users(last, self.batch.into());
         let users = users.await.map_err(|err| reason(&err))?;
         // Most deployments have few tenants, so a pass meets the same one often.
         let mut tenants = HashMap::new();
         for user in users {
+            // Before the question: a user about whom there is never an answer must not
+            // hold up everybody behind.
+            *self.last.lock() = user;
             let tenant = match tenants.entry(user.tenant_id) {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(new) => new.insert(self.tenant(user.tenant_id).await?),
@@ -174,7 +197,7 @@ impl OrphanReport {
             .await;
         match tenant {
             Ok(tenant) => Ok(Some((for_orphan_report(tenant_id), tenant))),
-            Err(DomainError::NotFound { .. } | DomainError::Validation { .. }) => Ok(None),
+            Err(DomainError::NotFound { .. } | DomainError::TenantNotActive { .. }) => Ok(None),
             Err(err) => Err(reason(&err)),
         }
     }

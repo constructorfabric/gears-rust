@@ -40,7 +40,10 @@ tags:
   - name: metadata
     description: Tenant-scoped extensible metadata and effective-value resolution.
   - name: users
-    description: Tenant-scoped IdP user operations (provision, list, deprovision).
+    description: |
+      Tenant-scoped IdP user operations (provision, list, deprovision). Every
+      answer has `Cache-Control: no-store`, because it can have the names of
+      people.
   - name: service-accounts
     description: |
       Tenant-scoped machine identities (confidential OAuth 2.0
@@ -50,7 +53,9 @@ tags:
   - name: user-groups
     description: |
       Groups of users that a tenant owns, and their members. AM stores them.
-      Groups are flat: a group has no parent and no child groups.
+      Groups are flat: a group has no parent and no child groups. Every
+      answer about members and links has `Cache-Control: no-store`, because it
+      can have the names of people.
   - name: conversions
     description: |
       Managed / self-managed mode conversion request lifecycle. Both
@@ -197,7 +202,9 @@ paths:
 
         503 with `Retry-After` means that too many changes of user groups,
         users and tenants were waiting. Nothing was changed and the request
-        can be repeated.
+        can be repeated. When the database gave no answer to the change, the
+        503 says in `detail` that the change may have been made. A 504 of the
+        gateway leaves that open too. Read the tenant then.
       responses:
         '204':
           description: Tenant soft-deleted
@@ -473,35 +480,48 @@ paths:
         no-op on a genuinely supported mutating operation — unsupported
         deprovision surfaces as `code=idp_unsupported_operation`.
 
-        400 (`code=validation`) means that the user still exists and nothing
-        was changed: the provider holds the user but does not manage it, for
-        example the platform administrator bound at bootstrap; delete such a
-        user in the IdP.
+        400 (`code=validation`) has two causes. The tenant is not active: this
+        says nothing about the user, whom an earlier request can have deleted.
+        Or the provider holds the user but does not manage it, for example the
+        platform administrator bound at bootstrap: then the user still exists
+        and nothing was changed; delete such a user in the IdP.
 
-        500 (`code=internal`) has two causes, and the answer does not tell
-        which. Before the deletion the provider found a record with this id but
-        could not verify its tenant or type: then the user still exists, and a
-        retry does not help until the record is repaired in the IdP. Or the
-        user is deleted, and another part of the platform has failed for good
-        to clean up: AM tries that again later. So this answer is no proof that
-        the user still exists.
+        500 (`code=internal`) comes from before this request asked the IdP to
+        delete the user. As a rule the provider found a record with this id but
+        could not verify its tenant or type. Then the user still exists, and a
+        retry does not help until the record is repaired in the IdP. An internal
+        failure of AM has the same code and says nothing about the user.
 
         When the IdP has deleted the user, AM removes it from the user groups
-        of the tenant, and then other parts of the platform clean up. If the
-        deletion at the IdP fails in any other way than a clear refusal, the
-        user may be gone or not, and the answer is 503 with a detail that says
-        so. Until this is settled the user stays in its groups and cannot be
-        added to another one. Repeat the request to finish the deletion. If
-        nobody does, AM asks the IdP after about five minutes whether the user
-        still exists; it never deletes a user on its own.
+        of the tenant, and then other parts of the platform clean up. Whatever
+        fails or takes too long after the deletion, the answer is 503 with
+        `context.reason = USER_DELETED_CLEANUP_PENDING`: the user is deleted,
+        and AM goes on with the cleanup by itself, also when a part of the
+        platform has refused for good.
+
+        If the deletion at the IdP fails in any other way than a clear refusal,
+        or does not end in time, the user may be gone or not, and the answer is
+        503 with a detail that says so. Until this is settled the user stays in
+        its groups and cannot be added to another one. Repeat the request to
+        finish the deletion. If nobody does, AM asks the IdP after about five
+        minutes whether the user still exists; it never deletes a user on its
+        own.
+
+        A 503 that says neither of the two comes from before this request asked
+        the IdP to delete the user. It says nothing about the user, whom an
+        earlier request can have deleted.
+
+        A request ends after 65 seconds at the latest and then says how far it
+        has come.
 
         AM records each step of a deletion, and takes turns for that with the
         changes of user groups in the tenant. If they keep the database busy,
         the answer is 409 (`context.reason = SERIALIZATION_CONFLICT`), and if
         too many of them wait, in the tenant or in all tenants together, it is
-        503 with `Retry-After`. The request can be repeated then, also when the
-        IdP has deleted the user already. Both can happen also in a deployment
-        that does not use user groups, when many users are deleted at once.
+        503 with `Retry-After` and a detail that says so. Nothing was deleted
+        in these two cases, and the request can be repeated. Both can happen
+        also in a deployment that does not use user groups, when many users are
+        deleted at once.
       responses:
         '204':
           description: User deprovisioned (idempotent — same response on already-absent user)
@@ -694,7 +714,8 @@ paths:
         A text that is compared with `name` is composed (Unicode NFC) like
         the stored names. `eq`, `ne` and `in` regard letter case. `contains`,
         `startswith` and `endswith` regard it on PostgreSQL, and ignore it
-        for ASCII letters on SQLite. `$orderby` accepts `id` and `name`.
+        for ASCII letters on SQLite. A text with U+0000 is 400. `$orderby`
+        accepts `id` and `name`.
         `$select` is 400.
 
         A cursor continues only the list it was issued for. With another
@@ -724,10 +745,15 @@ paths:
         Creates a user group that the tenant owns. AM issues the id. The
         tenant must be active.
 
-        The name is unique in the tenant without regard to letter case. A
-        taken name is 409 with `context.reason = GROUP_NAME_TAKEN`. The answer
-        says nothing about the other group, because the caller may not be
-        allowed to see it. A group that is being deleted holds its name too.
+        The name is unique in the tenant without regard to letter case and to
+        characters that leave nothing to see: what Unicode calls
+        `Default_Ignorable_Code_Point`, such as the joiners U+200C and U+200D
+        and the variation selectors, and U+2800. A taken name is 409
+        with `context.reason = GROUP_NAME_TAKEN`. The answer says nothing about
+        the other group, because the caller may not be allowed to see it. A
+        group that is being deleted holds its name too.
+
+        A body of more than 8 KiB is 413.
 
         A deployment that does not use the user groups of AM
         (`user_groups.enabled` is off, the default) answers 400 with a
@@ -809,7 +835,8 @@ paths:
         Renames a user group. The rules for the name are the same as on
         create. Members keep their access. A group may change only the letter
         case of its own name. A request that changes nothing returns the group
-        with the same `ETag`. The tenant must be active.
+        with the same `ETag`. The tenant must be active. A body of more than
+        8 KiB is 413.
 
         Errors next to the common ones:
           * 428 — `If-Match` is missing or is not exactly one strong tag;
@@ -882,7 +909,10 @@ paths:
 
         With an `Idempotency-Key`, a repeated request gets the first answer
         again, also when the group is gone. If that answer was 202, it stays
-        202 whatever has happened since: read the outcome at the address.
+        202 whatever has happened since: read the outcome at the address. There
+        is one exception. When the time of the first request was over while the
+        deletion was just ending, the repeated request gets 204 if the group is
+        gone, and is a new request if the group has stayed.
 
         Required permission: `delete` on `gts.cf.core.am.user_group.v1~`.
       parameters:
@@ -1573,8 +1603,18 @@ components:
         For 24 hours a repeated request with the same key gets the first
         successful answer again and changes nothing. A refused request leaves
         no answer and can be repeated with its key. The key belongs to the
-        caller, the method and the path. A repeated request still needs the
-        permission and an active tenant.
+        caller, the method and the path.
+
+        A repeated request is checked like a new one. It gets 403 when the
+        policy refuses the action, 400 when the tenant is not active, and 404
+        when the caller may not do this with the group any more, as for a
+        hidden group. In none of these cases anything is changed.
+
+        Two answers leave open whether the change was made: a 503 that says so
+        in `detail`, because the database gave no answer, and a 504 of the
+        gateway, whose time was over. Send the same request with the same key
+        then. It gets the first answer if the change was made, and makes the
+        change if not.
       schema:
         type: string
         minLength: 1
@@ -2450,8 +2490,12 @@ components:
           minLength: 1
           description: |
             Composed (Unicode NFC) and trimmed by the server, and stored in
-            that form. Must then have 1 to 255 characters and no control
-            character.
+            that form. Must then have 1 to 255 characters. At least one of them
+            must be visible, and none may be a control character, a control of
+            the text direction (U+061C, U+200E, U+200F, U+202A to U+202E,
+            U+2066 to U+2069) or one of the invisible characters U+00AD,
+            U+200B, U+2060 and U+FEFF. More than 4 KiB are refused whatever
+            would be left of them.
 
     UserGroupUpdateRequest:
       type: object
@@ -2656,7 +2700,7 @@ components:
             category; common AM-relevant fields include:
               * `retry_after_seconds` (`ServiceUnavailable`)
               * `reason` (`PermissionDenied`, `FailedPrecondition`,
-                 `Aborted`, `Unauthenticated`)
+                 `Aborted`, `Unauthenticated`, `ServiceUnavailable`)
               * `quota_violations` (`ResourceExhausted`)
               * `precondition_violations` (`FailedPrecondition`)
               * `field_violations` (`InvalidArgument`)

@@ -245,7 +245,7 @@ async fn groups(
     Ok(groups.collect())
 }
 
-async fn is_in_tenant(
+pub async fn is_in_tenant(
     directory: &dyn IdentityDirectoryPluginBackend,
     viewer: SecurityContext,
     tenant: Uuid,
@@ -398,9 +398,9 @@ pub async fn a_database_that_is_gone_is_an_outage(harness: Harness, gone: Arc<Am
     }
 }
 
-/// `without_tables` is a pool to an empty database. The driver reports a missing table
-/// as it reports a connection that is lost during a statement.
-pub async fn a_read_of_groups_without_an_answer_is_an_outage(
+/// `without_tables` is a pool to an empty database. Asking again does not help, so it is
+/// no outage.
+pub async fn a_read_of_groups_without_their_table_is_an_internal_error(
     harness: Harness,
     without_tables: Arc<AmDbProvider>,
 ) {
@@ -417,5 +417,5 @@ pub async fn a_read_of_groups_without_an_answer_is_an_outage(
     let read = groups(&directory, viewer, m.tenant, &any).await;
 
     let err = read.expect_err("no groups");
-    assert_eq!(err.status_code(), 503, "{err:?}");
+    assert_eq!(err.status_code(), 500, "{err:?}");
 }

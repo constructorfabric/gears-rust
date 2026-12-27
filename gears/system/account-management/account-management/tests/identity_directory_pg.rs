@@ -13,8 +13,8 @@
 mod common;
 
 use common::directory::{
-    a_database_that_is_gone_is_an_outage, a_read_of_groups_without_an_answer_is_an_outage,
-    the_plugin_passes_the_suite,
+    a_database_that_is_gone_is_an_outage,
+    a_read_of_groups_without_their_table_is_an_internal_error, the_plugin_passes_the_suite,
 };
 use common::pg::{PgHarness, bring_up_postgres};
 use common::{Harness, pool};
@@ -43,8 +43,8 @@ async fn a_closed_database_is_an_outage() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_missing_table_is_an_outage() {
+async fn a_missing_table_is_an_internal_error() {
     let (harness, postgres) = database().await;
     let without_tables = pool(&postgres.empty_database().await, 1).await;
-    a_read_of_groups_without_an_answer_is_an_outage(harness, without_tables).await;
+    a_read_of_groups_without_their_table_is_an_internal_error(harness, without_tables).await;
 }

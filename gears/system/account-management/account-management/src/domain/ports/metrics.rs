@@ -42,6 +42,7 @@ use toolkit_macros::domain_model;
 use crate::domain::tenant::integrity::IntegrityCategory;
 use crate::domain::tenant::retention::HardDeleteOutcome;
 use crate::domain::user::pending_deprovision::DeletionPhase;
+use crate::domain::user::point_read::PointReadFailure;
 
 // ════════════════════════════════════════════════════════════════════
 //  Label-value taxonomy
@@ -248,6 +249,7 @@ pub enum DependencyOp {
     RegisterUserGroupType,
     RegisterUserGroupTypeRaceReread,
     UniqueViolationRace,
+    GetUser,
     CascadeListGroups,
     CascadeDeleteGroup,
     CascadeCleanup,
@@ -273,6 +275,7 @@ impl DependencyOp {
             Self::RegisterUserGroupType => "register_user_group_type",
             Self::RegisterUserGroupTypeRaceReread => "register_user_group_type_race_reread",
             Self::UniqueViolationRace => "unique_violation_race",
+            Self::GetUser => "get_user",
             Self::CascadeListGroups => "cascade_list_groups",
             Self::CascadeDeleteGroup => "cascade_delete_group",
             Self::CascadeCleanup => "cascade_cleanup",
@@ -310,18 +313,15 @@ impl DependencyOutcome {
     pub const BUDGET_EXCEEDED: Self = Self("budget_exceeded");
     pub const REGISTERED_NEW: Self = Self("registered_new");
     pub const RETRIES_EXHAUSTED: Self = Self("retries_exhausted");
-    /// The dependency allowed what it was asked about.
-    pub const ADMITTED: Self = Self("admitted");
-    /// The dependency refused it.
+    /// The dependency refused what it was asked about. It does its work.
     pub const REFUSED: Self = Self("refused");
-    /// The dependency answered a question that has no yes or no.
-    pub const ANSWERED: Self = Self("answered");
     /// The dependency said that it cannot decide.
     pub const UNAVAILABLE: Self = Self("unavailable");
     pub const PANICKED: Self = Self("panicked");
     /// An internal error, and asking again does not help: a user is in too many
-    /// groups, a stored value cannot be decoded, or the question came from inside
-    /// a transaction. An outage of the database is [`Self::UNAVAILABLE`].
+    /// groups, a stored value cannot be decoded, the database refuses the
+    /// statement, or the question came from inside a transaction. An outage of the
+    /// database is [`Self::UNAVAILABLE`].
     pub const INCONSISTENT: Self = Self("inconsistent");
 
     #[must_use]
@@ -345,6 +345,12 @@ impl From<&IdpDeprovisionFailure> for DependencyOutcome {
 impl From<&IdpUserOperationFailure> for DependencyOutcome {
     fn from(f: &IdpUserOperationFailure) -> Self {
         Self(f.as_metric_label())
+    }
+}
+
+impl From<&PointReadFailure> for DependencyOutcome {
+    fn from(f: &PointReadFailure) -> Self {
+        Self(f.kind())
     }
 }
 
@@ -534,17 +540,16 @@ pub enum UserDeletionSweepOutcome {
     Finished,
     /// The user still exists, so the deletion was forgotten.
     Withdrawn,
-    /// Somebody else has gone on with the deletion in the meantime.
+    /// Somebody else has gone on with the deletion in the meantime, or has deleted
+    /// the tenant.
     Superseded,
     /// The provider, the cleanup, a hook or the database gave no answer or was
     /// not ready. A later pass tries again.
     Undecided,
-    /// An internal error, for example a hook that refuses for good. A later pass
-    /// tries again and can meet it again.
-    ///
-    /// A statement that the database has ended is one too, for example by
-    /// `statement_timeout` or by a restart. The writes of a user deletion do not
-    /// tell it from other errors, as those of a group deletion do.
+    /// An error that waiting does not help against, for example a hook that refuses
+    /// for good or a provider that has no read of a single user. A later pass tries
+    /// again and can meet it again. A pass that cannot read the unfinished deletions
+    /// for such a reason counts once.
     Broken,
     /// The record of a finished deletion was removed.
     Expired,
@@ -578,8 +583,11 @@ pub enum UserGroupDeletionSweepOutcome {
     Superseded,
     /// Nobody could say whether the group can go. A later pass tries again.
     Undecided,
-    /// The stored data contradict each other. A later pass tries again and meets
-    /// it again.
+    /// An error that waiting does not help against: the stored data contradict each
+    /// other, or the database refuses a statement. A later pass tries again and can
+    /// meet it again. A pass that cannot read the unfinished deletions for such a
+    /// reason counts once. A panic of the grant authority is [`Self::Undecided`],
+    /// because the published guard contains it.
     Broken,
 }
 
@@ -616,6 +624,37 @@ impl OrphanCheckOutcome {
         match self {
             Self::Present => "present",
             Self::Absent => "absent",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+// ── am.retirement_sweep_passes ──────────────────────────────────────
+
+/// `outcome` label on `am.retirement_sweep_passes`.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RetirementPassOutcome {
+    /// Every part has come to its end.
+    Done,
+    /// Another replica had the lease.
+    Held,
+    /// Another replica has taken the lease over during the pass.
+    Lost,
+    /// A part did not end in time.
+    CutOff,
+    /// The database did not give the lease, or a part has panicked.
+    Failed,
+}
+
+impl RetirementPassOutcome {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::Held => "held",
+            Self::Lost => "lost",
+            Self::CutOff => "cut_off",
             Self::Failed => "failed",
         }
     }
@@ -785,6 +824,13 @@ pub trait OrphanMetricsPort: Send + Sync + 'static {
     fn user_group_orphan_check(&self, outcome: OrphanCheckOutcome, number: u64);
 }
 
+/// `am.retirement_sweep_passes`: whether the sweep over unfinished deletions runs.
+pub trait RetirementMetricsPort: Send + Sync + 'static {
+    /// A pass has ended like this. One that the stop of the process has ended does
+    /// not count.
+    fn retirement_sweep_pass(&self, outcome: RetirementPassOutcome);
+}
+
 /// Repo-helper telemetry. Hosts `am.serializable_retry`; reserved for
 /// further storage-floor metrics that are not tenant- or
 /// integrity-specific.
@@ -879,6 +925,10 @@ impl UserGroupDeletionMetricsPort for NoopMetrics {
 
 impl OrphanMetricsPort for NoopMetrics {
     fn user_group_orphan_check(&self, _outcome: OrphanCheckOutcome, _number: u64) {}
+}
+
+impl RetirementMetricsPort for NoopMetrics {
+    fn retirement_sweep_pass(&self, _outcome: RetirementPassOutcome) {}
 }
 
 impl StorageMetricsPort for NoopMetrics {

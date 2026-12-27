@@ -6,12 +6,15 @@
 //! `UserService::delete_user` has already authorized the request before it
 //! touches the record. The sweep has no request.
 //!
-//! Every change of a record runs under the write row of its tenant, like the
+//! Every step of a deletion runs under the write row of its tenant, like the
 //! writes to user groups. An addition to a group checks under the same row that
 //! no deletion of the user is recorded, so either the addition sees the record
-//! or the deletion starts after the link was committed. Only
-//! `delete_expired` does without the row: it removes records of many tenants,
-//! and an addition that could miss one of them is past its deadline.
+//! or the deletion starts after the link was committed.
+//!
+//! Two changes do without the row, and leave out a record that somebody else has
+//! locked. `delete_expired` removes records of many tenants, and an addition that
+//! could miss one of them is past its deadline. `postpone` changes only the place
+//! in the queue of the sweep.
 //!
 //! The times are those of the database, so replicas with different clocks agree
 //! on them.
@@ -35,18 +38,20 @@ use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::AmDbProvider;
-use super::helpers::{TxError, map_scope_err, map_scope_to_tx};
-use super::tenant_writers::TenantWrite;
-use super::user_group::{with_audited_tenant_cleanup, with_tenant_cleanup, with_tenant_write};
-use super::user_group_membership::{database_time, delete_links_of_user};
-use crate::domain::after_commit::AfterCommit;
+use super::clock::{database_now, database_time, instant, is_older};
+use super::helpers::{TxError, map_scope_err, map_scope_to_tx, without_locked_rows};
+use super::tenant_writers::{
+    TenantWrite, with_audited_tenant_cleanup, with_tenant_cleanup, with_tenant_write,
+};
+use super::user_group_membership::delete_links_of_user;
+use crate::domain::after_commit::{AfterCommit, CommitOutcome};
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::user::pending_deprovision::{
-    Confirmation, DeletionBacklog, DeletionPhase, PendingDeletion, PendingDeprovisionRepo,
-    SETTLE_AFTER,
+    AttemptId, Confirmation, DeletionBacklog, DeletionPhase, PendingDeletion,
+    PendingDeprovisionRepo, SETTLE_AFTER,
 };
-use crate::domain::user_group::audit::AuditActor;
+use crate::domain::user_group::audit::{AuditActor, RequestedBy};
 use crate::infra::storage::entity::pending_user_deprovisions::{
     ActiveModel, Column, Entity, Model,
 };
@@ -72,10 +77,10 @@ impl PendingDeprovisionRepoImpl {
 }
 
 /// For a transaction whose result says whether it has changed the record.
-fn if_changed(after_commit: AfterCommit) -> impl FnOnce(&bool) + Send + 'static {
-    move |changed| {
+fn if_changed(after_commit: AfterCommit) -> impl FnOnce(&bool, CommitOutcome) + Send + 'static {
+    move |changed, commit| {
         if *changed {
-            after_commit();
+            after_commit(commit);
         }
     }
 }
@@ -86,19 +91,40 @@ impl PendingDeprovisionRepo for PendingDeprovisionRepoImpl {
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-        attempt: Uuid,
+        attempt: AttemptId,
+        requested_by: &RequestedBy,
     ) -> Result<(), DomainError> {
         let backend = self.backend();
+        let requested_by = requested_by.clone();
         with_tenant_write(&self.db, tenant_id, move || {
+            let requested_by = requested_by.clone();
             Box::new(move |tx: &DbTx<'_>| {
                 Box::pin(async move {
                     let now = database_time(tx, backend, tenant_id).await?;
+                    let requested_by = Some(requested_by);
                     let row = ActiveModel {
-                        attempt_id: ActiveValue::Set(Some(attempt)),
-                        ..new_row(tenant_id, user_id, DeletionPhase::Pending, now)
+                        attempt_id: ActiveValue::Set(Some(attempt.0)),
+                        ..new_row(
+                            tenant_id,
+                            user_id,
+                            DeletionPhase::Pending,
+                            requested_by,
+                            now,
+                        )
                     };
+                    // Without the time of an earlier confirmation: the same id can
+                    // come back, and this deletion is confirmed on its own.
                     let on_conflict = on_key()
-                        .update_columns([Column::State, Column::AttemptId, Column::UpdatedAt])
+                        .update_columns([
+                            Column::State,
+                            Column::AttemptId,
+                            Column::ActorId,
+                            Column::ActorType,
+                            Column::ActorTenantId,
+                            Column::CorrelationId,
+                            Column::UpdatedAt,
+                            Column::ConfirmedAt,
+                        ])
                         .map_err(map_scope_to_tx)?;
                     upsert(tx, row, on_conflict).await
                 })
@@ -122,14 +148,14 @@ impl PendingDeprovisionRepo for PendingDeprovisionRepoImpl {
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-        attempt: Uuid,
+        attempt: AttemptId,
     ) -> Result<bool, DomainError> {
         with_tenant_cleanup(&self.db, tenant_id, move || {
             Box::new(move |tx: &DbTx<'_>| {
                 Box::pin(async move {
                     let refused = key(tenant_id, user_id)
                         .add(in_phase(DeletionPhase::Pending))
-                        .add(Column::AttemptId.eq(attempt));
+                        .add(Column::AttemptId.eq(attempt.0));
                     delete(tx, refused).await
                 })
             })
@@ -141,29 +167,32 @@ impl PendingDeprovisionRepo for PendingDeprovisionRepoImpl {
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-        actor: Option<AuditActor>,
+        requested_by: Option<RequestedBy>,
         after_commit: AfterCommit,
     ) -> Result<Confirmation, DomainError> {
         let backend = self.backend();
         let outbox = Arc::clone(&self.outbox);
         // The confirmation, and whether it is the first one of this deletion.
         let confirm = move || -> TenantWrite<_> {
-            let (outbox, actor) = (Arc::clone(&outbox), actor.clone());
+            let (outbox, requested_by) = (Arc::clone(&outbox), requested_by.clone());
             Box::new(move |tx: &DbTx<'_>| {
                 Box::pin(async move {
-                    let links =
-                        delete_links_of_user(tx, &outbox, tenant_id, user_id, actor.as_ref())
-                            .await?;
+                    let by = requested_by.as_ref();
+                    delete_links_of_user(tx, &outbox, tenant_id, user_id, by).await?;
                     let recorded = load(tx, tenant_id, user_id).await?.map(|row| row.phase);
-                    let completed = recorded == Some(DeletionPhase::Completed);
-                    let confirmation = Confirmation { links, completed };
-                    if completed {
-                        return Ok((confirmation, false));
+                    if recorded == Some(DeletionPhase::Completed) {
+                        return Ok((Confirmation::CompletedBefore, false));
                     }
                     let now = database_time(tx, backend, tenant_id).await?;
                     let row = ActiveModel {
                         confirmed_at: ActiveValue::Set(Some(now)),
-                        ..new_row(tenant_id, user_id, DeletionPhase::Confirmed, now)
+                        ..new_row(
+                            tenant_id,
+                            user_id,
+                            DeletionPhase::Confirmed,
+                            requested_by,
+                            now,
+                        )
                     };
                     let first_confirmation = Expr::col((Entity, Column::ConfirmedAt)).if_null(now);
                     let on_conflict = on_key()
@@ -171,12 +200,13 @@ impl PendingDeprovisionRepo for PendingDeprovisionRepoImpl {
                         .and_then(|set| set.value(Column::ConfirmedAt, first_confirmation))
                         .map_err(map_scope_to_tx)?;
                     upsert(tx, row, on_conflict).await?;
-                    Ok((confirmation, recorded != Some(DeletionPhase::Confirmed)))
+                    let is_first = recorded != Some(DeletionPhase::Confirmed);
+                    Ok((Confirmation::CleanupFollows, is_first))
                 })
             })
         };
         let audit = if_changed(after_commit);
-        let audit = move |(_, first): &(Confirmation, bool)| audit(first);
+        let audit = move |(_, first): &(Confirmation, bool), commit| audit(first, commit);
         let confirmed = with_audited_tenant_cleanup(&self.db, tenant_id, confirm, audit).await?;
         Ok(confirmed.0)
     }
@@ -258,30 +288,27 @@ impl PendingDeprovisionRepo for PendingDeprovisionRepoImpl {
         with_audited_tenant_cleanup(&self.db, tenant_id, forget, audit).await
     }
 
+    /// Without the write row of the tenant: the sweep failed because of that row
+    /// often enough.
     async fn postpone(&self, row: &PendingDeletion) -> Result<(), DomainError> {
         let backend = self.backend();
-        let row = row.clone();
-        with_tenant_cleanup(&self.db, row.tenant_id, move || {
-            let row = row.clone();
-            Box::new(move |tx: &DbTx<'_>| {
-                Box::pin(async move {
-                    if load(tx, row.tenant_id, row.user_id).await?.as_ref() != Some(&row) {
-                        return Ok(());
-                    }
-                    let now = database_time(tx, backend, row.tenant_id).await?;
-                    Entity::update_many()
-                        .col_expr(Column::UpdatedAt, Expr::value(now))
-                        .filter(key(row.tenant_id, row.user_id))
-                        .secure()
-                        .scope_with(&AccessScope::allow_all())
-                        .exec(tx)
-                        .await
-                        .map_err(map_scope_to_tx)?;
-                    Ok(())
-                })
-            })
-        })
-        .await
+        let unchanged = unchanged(backend, row);
+        let free = Query::select()
+            .column(Column::UserId)
+            .from(Entity)
+            .cond_where(unchanged.clone())
+            .to_owned();
+        let free = Column::UserId.in_subquery(without_locked_rows(free));
+        let conn = self.db.conn()?;
+        Entity::update_many()
+            .col_expr(Column::UpdatedAt, database_now(backend))
+            .filter(unchanged.add(free))
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .exec(&conn)
+            .await
+            .map_err(map_scope_err)?;
+        Ok(())
     }
 
     async fn delete_expired(&self, limit: u64) -> Result<u64, DomainError> {
@@ -296,12 +323,14 @@ impl PendingDeprovisionRepo for PendingDeprovisionRepoImpl {
             .order_by_expr(instant(backend, Column::ConfirmedAt), Order::Asc)
             .limit(limit)
             .to_owned();
+        let batch = without_locked_rows(batch);
         let key = Expr::tuple([Expr::col(Column::TenantId), Expr::col(Column::UserId)]);
         let conn = self.db.conn()?;
         let deleted = Entity::delete_many()
-            // The condition is there twice. Postgres checks only the outer one
-            // again for a row that another transaction has changed meanwhile,
-            // and that can be a new attempt to delete the user.
+            // The condition is there twice, so that both parts find the rows
+            // through the index. Postgres checks it again for a row that another
+            // transaction has changed meanwhile, and that can be a new attempt to
+            // delete the user.
             .filter(expired.add(key.in_subquery(batch)))
             .secure()
             .scope_with(&AccessScope::allow_all())
@@ -366,6 +395,24 @@ fn key(tenant_id: Uuid, user_id: Uuid) -> Condition {
         .add(Column::UserId.eq(user_id))
 }
 
+/// The record if nothing has happened to it since it was read as `row`. Every step
+/// of the deletion changes one of these.
+fn unchanged(backend: DbBackend, row: &PendingDeletion) -> Condition {
+    let attempt = match row.attempt_id {
+        Some(AttemptId(attempt)) => Column::AttemptId.eq(attempt),
+        None => Column::AttemptId.is_null(),
+    };
+    let updated_at = Expr::value(row.updated_at);
+    let updated_at = match backend {
+        DbBackend::Sqlite => Func::cust("julianday").arg(updated_at).into(),
+        _ => updated_at,
+    };
+    key(row.tenant_id, row.user_id)
+        .add(in_phase(row.phase))
+        .add(attempt)
+        .add(instant(backend, Column::UpdatedAt).eq(updated_at))
+}
+
 fn in_phase(phase: DeletionPhase) -> SimpleExpr {
     Column::State.eq(phase.as_smallint())
 }
@@ -378,29 +425,6 @@ fn of_existing_tenants() -> SimpleExpr {
         .and_where(tenants::Column::Status.ne(TenantStatus::Deleted.as_smallint()))
         .to_owned();
     Column::TenantId.in_subquery(existing)
-}
-
-/// The column in a form that can be compared. `SQLite` keeps times as text, and
-/// the default of a column writes them in another form than AM.
-pub(super) fn instant(backend: DbBackend, column: impl ColumnTrait) -> SimpleExpr {
-    match backend {
-        DbBackend::Sqlite => Func::cust("julianday").arg(Expr::col(column)).into(),
-        _ => Expr::col(column),
-    }
-}
-
-/// Whether the time in `column` is at least `age` ago, by the clock of the
-/// database at this statement. Postgres can look for it in an index, because the
-/// start of the statement is one value for all rows. `clock_timestamp()` is not.
-pub(super) fn is_older(backend: DbBackend, column: impl ColumnTrait, age: Duration) -> SimpleExpr {
-    let seconds = [sea_orm::Value::from(age.as_secs_f64())];
-    let latest = match backend {
-        // The placeholder of the dialect. `$1` would be the first value of the
-        // whole statement.
-        DbBackend::Sqlite => Expr::cust_with_values("julianday('now') - ? / 86400.0", seconds),
-        _ => Expr::cust_with_values("statement_timestamp() - make_interval(secs => $1)", seconds),
-    };
-    instant(backend, column).lte(latest)
 }
 
 /// Whether a deletion of the user is recorded, in any phase. Under the write
@@ -433,14 +457,25 @@ fn new_row(
     tenant_id: Uuid,
     user_id: Uuid,
     phase: DeletionPhase,
+    requested_by: Option<RequestedBy>,
     now: OffsetDateTime,
 ) -> ActiveModel {
+    let (actor, correlation_id) = match requested_by {
+        Some(by) => (Some(by.actor), by.correlation_id),
+        None => (None, None),
+    };
+    let actor_id = actor.as_ref().map(|actor| actor.subject_id);
+    let actor_tenant_id = actor.as_ref().map(|actor| actor.subject_tenant_id);
     ActiveModel {
         tenant_id: ActiveValue::Set(tenant_id),
         user_id: ActiveValue::Set(user_id),
         created_at: ActiveValue::Set(now),
         state: ActiveValue::Set(phase.as_smallint()),
         attempt_id: ActiveValue::Set(None),
+        actor_id: ActiveValue::Set(actor_id),
+        actor_type: ActiveValue::Set(actor.and_then(|actor| actor.subject_type)),
+        actor_tenant_id: ActiveValue::Set(actor_tenant_id),
+        correlation_id: ActiveValue::Set(correlation_id),
         updated_at: ActiveValue::Set(now),
         confirmed_at: ActiveValue::Set(None),
     }
@@ -487,12 +522,25 @@ fn decode_phase(state: i16) -> Result<DeletionPhase, DomainError> {
     })
 }
 
+/// `None` for a row of a release without these columns. The table has both ids or none.
+fn requested_by(row: &Model) -> Option<RequestedBy> {
+    Some(RequestedBy {
+        actor: AuditActor {
+            subject_id: row.actor_id?,
+            subject_type: row.actor_type.clone(),
+            subject_tenant_id: row.actor_tenant_id?,
+        },
+        correlation_id: row.correlation_id.clone(),
+    })
+}
+
 fn entity_to_model(row: &Model) -> Result<PendingDeletion, DomainError> {
     Ok(PendingDeletion {
         tenant_id: row.tenant_id,
         user_id: row.user_id,
         phase: decode_phase(row.state)?,
-        attempt_id: row.attempt_id,
+        attempt_id: row.attempt_id.map(AttemptId),
+        requested_by: requested_by(row),
         created_at: row.created_at,
         updated_at: row.updated_at,
         confirmed_at: row.confirmed_at,

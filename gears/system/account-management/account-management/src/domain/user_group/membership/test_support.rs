@@ -24,7 +24,7 @@ use super::model::{AdmissionSnapshot, LinkFilter, MembershipLink};
 use super::repo::UserGroupMembershipRepo;
 use crate::domain::error::DomainError;
 use crate::domain::user_group::grants::{GrantAuthority, GrantMode};
-use crate::domain::user_group::replay::{StoredAnswer, Written};
+use crate::domain::user_group::replay::{RequestIdentity, Written};
 use crate::domain::user_group::repo::ChangeRecord;
 
 /// A question of the service, with the ids of tenant, group and user.
@@ -50,10 +50,12 @@ pub struct Surroundings {
     steps: Mutex<Vec<Step>>,
     /// The scope of each call to the store.
     pub scopes: Mutex<Vec<AccessScope>>,
-    /// The record of each write to the store and of each snapshot.
+    /// The record of each write to the store.
     pub records: Mutex<Vec<ChangeRecord>>,
-    /// `Ok(None)` is a new snapshot.
-    pub snapshot: Mutex<Answer<Option<StoredAnswer>>>,
+    /// The request that each snapshot was asked about.
+    pub requests: Mutex<Vec<Option<RequestIdentity>>>,
+    /// `Ok(None)` is what a repeated request gets.
+    pub snapshot: Mutex<Answer<Option<AdmissionSnapshot>>>,
     pub user: Mutex<Result<(), IdpUserOperationFailure>>,
     pub authority: Mutex<Answer<()>>,
     /// The results of the next commits. Then every commit succeeds.
@@ -70,7 +72,8 @@ impl Default for Surroundings {
             steps: Mutex::default(),
             scopes: Mutex::default(),
             records: Mutex::default(),
-            snapshot: Mutex::new(Box::new(|| Ok(None))),
+            requests: Mutex::default(),
+            snapshot: Mutex::new(Box::new(|| Ok(Some(SNAPSHOT)))),
             user: Mutex::new(Ok(())),
             authority: Mutex::new(Box::new(|| Ok(()))),
             commits: Mutex::default(),
@@ -112,12 +115,12 @@ impl UserGroupMembershipRepo for Surroundings {
         group_id: Uuid,
         user_id: Uuid,
         mode: GrantMode,
-        record: &ChangeRecord,
-    ) -> Result<Written<AdmissionSnapshot>, DomainError> {
+        replay: Option<&RequestIdentity>,
+    ) -> Result<Option<AdmissionSnapshot>, DomainError> {
         self.step(Step::Snapshot([tenant_id, group_id, user_id], mode));
-        self.give(scope, record);
-        let answer = (*self.snapshot.lock().expect("lock"))()?;
-        Ok(answer.map_or(Written::Fresh(SNAPSHOT), Written::Replayed))
+        self.scopes.lock().expect("lock").push(scope.clone());
+        self.requests.lock().expect("lock").push(replay.cloned());
+        (*self.snapshot.lock().expect("lock"))()
     }
 
     async fn commit_addition(

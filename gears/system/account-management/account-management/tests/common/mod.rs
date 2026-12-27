@@ -1612,15 +1612,13 @@ pub fn build_services_with_enforcers(
 
     let deletions =
         PendingDeprovisionRepoImpl::new(Arc::clone(&harness.provider), Arc::clone(&harness.outbox));
-    let user_service = Arc::new(
-        UserService::new(
-            Arc::clone(&harness.repo) as Arc<dyn TenantRepo>,
-            Arc::clone(&idp),
-            Arc::clone(&types_registry) as _,
-            mock_enforcer(),
-        )
-        .with_pending_deprovisions(Arc::new(deletions)),
-    );
+    let user_service = Arc::new(UserService::new(
+        Arc::clone(&harness.repo) as Arc<dyn TenantRepo>,
+        Arc::clone(&idp),
+        Arc::clone(&types_registry) as _,
+        mock_enforcer(),
+        Arc::new(deletions),
+    ));
 
     let service_account_service = Arc::new(ServiceAccountService::new(
         Arc::clone(&harness.repo) as Arc<dyn TenantRepo>,
@@ -1717,9 +1715,9 @@ pub mod groups {
     use account_management::config::ListingConfig;
     use account_management::domain::error::DomainError;
     use account_management::domain::tenant::TenantRepo;
-    use account_management::domain::user_group::audit::{self, GroupAuditEvent};
+    use account_management::domain::user_group::audit::AuditLine;
     use account_management::domain::user_group::model::{
-        NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState,
+        GroupName, NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState,
     };
     use account_management::domain::user_group::replay::Written;
     use account_management::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
@@ -1731,6 +1729,7 @@ pub mod groups {
     use account_management::infra::user_group::outbox::{
         self, AUDIT_PARTITIONS, AUDIT_QUEUE, OUTBOX_TABLE_PREFIX,
     };
+    use account_management_sdk::UserGroup;
     use async_trait::async_trait;
     use authz_resolver_sdk::constraints::{Constraint, EqPredicate, Predicate};
     use authz_resolver_sdk::models::{
@@ -1752,6 +1751,12 @@ pub mod groups {
     use uuid::Uuid;
 
     use super::{Harness, ctx_for};
+
+    /// `raw` as the name of a group.
+    #[track_caller]
+    pub fn group_name(raw: &str) -> GroupName {
+        GroupName::normalize(raw).expect("a valid name")
+    }
 
     /// The outbox without a running pipeline: it takes events, and they stay
     /// in its tables until [`EventCollector`] reads them.
@@ -2034,17 +2039,18 @@ pub mod groups {
     #[must_use]
     pub fn unkeyed(tenant_id: Uuid) -> ChangeRecord {
         ChangeRecord {
-            event: GroupAuditEvent::new(&ctx_for(tenant_id), audit::CREATE, tenant_id, None),
-            replay: None,
+            event_id: Uuid::new_v4(),
+            requested_by: (&ctx_for(tenant_id)).into(),
+            key: None,
         }
     }
 
     /// The result of a write that cannot be a repeated one.
     #[track_caller]
-    pub fn fresh<T>(written: Written<T>) -> T {
+    pub fn fresh<T: std::fmt::Debug>(written: Written<T>) -> T {
         match written {
             Written::Fresh(value) => value,
-            Written::Replayed(answer) => panic!("unexpected replay: {answer:?}"),
+            Written::Replayed(value) => panic!("unexpected replay: {value:?}"),
         }
     }
 
@@ -2065,7 +2071,7 @@ pub mod groups {
             &self,
             scope: &AccessScope,
             new: &NewUserGroup,
-        ) -> Result<UserGroupModel, DomainError> {
+        ) -> Result<UserGroup, DomainError> {
             let record = unkeyed(new.tenant_id);
             self.0.create(scope, new, &record).await.map(fresh)
         }
@@ -2077,7 +2083,7 @@ pub mod groups {
             group_id: Uuid,
             expected_version: i64,
             patch: &UserGroupPatch,
-        ) -> Result<UserGroupModel, DomainError> {
+        ) -> Result<UserGroup, DomainError> {
             let record = unkeyed(tenant_id);
             self.0
                 .update(scope, tenant_id, group_id, expected_version, patch, &record)
@@ -2094,6 +2100,13 @@ pub mod groups {
             self.0.find(scope, tenant_id, group_id).await
         }
 
+        /// The group as the store has it, in the form of the answers to a write.
+        pub async fn stored(&self, tenant_id: Uuid, group_id: Uuid) -> UserGroup {
+            let scope = AccessScope::for_tenant(tenant_id);
+            let group = self.find(&scope, tenant_id, group_id).await.expect("find");
+            group.expect("the group is stored").into()
+        }
+
         pub async fn list(
             &self,
             scope: &AccessScope,
@@ -2108,10 +2121,10 @@ pub mod groups {
     /// test.
     pub struct EventCollector {
         pub pipeline: OutboxHandle,
-        events: mpsc::UnboundedReceiver<GroupAuditEvent<String>>,
+        events: mpsc::UnboundedReceiver<AuditLine>,
     }
 
-    struct Forward(mpsc::UnboundedSender<GroupAuditEvent<String>>);
+    struct Forward(mpsc::UnboundedSender<AuditLine>);
 
     #[async_trait]
     impl LeasedMessageHandler for Forward {
@@ -2138,7 +2151,7 @@ pub mod groups {
         }
 
         /// The next event. Without a wake it would come after a minute.
-        pub async fn next(&mut self) -> GroupAuditEvent<String> {
+        pub async fn next(&mut self) -> AuditLine {
             tokio::time::timeout(Duration::from_secs(20), self.events.recv())
                 .await
                 .expect("an event in time")
@@ -2154,14 +2167,13 @@ pub mod groups {
         provider: &Arc<AmDbProvider>,
         outbox: &Arc<Outbox>,
         tenant_id: Uuid,
-    ) -> Vec<GroupAuditEvent<String>> {
+    ) -> Vec<AuditLine> {
         let mark = NewUserGroup {
             tenant_id,
             id: Uuid::new_v4(),
-            name: format!("end mark {}", Uuid::new_v4()),
+            name: group_name(&format!("end mark {}", Uuid::new_v4())),
         };
-        let mut record = unkeyed(tenant_id);
-        record.event.group_id = Some(mark.id);
+        let record = unkeyed(tenant_id);
         UserGroupRepoImpl::new(Arc::clone(provider), Arc::clone(outbox))
             .create(&AccessScope::for_tenant(tenant_id), &mark, &record)
             .await
@@ -2513,6 +2525,24 @@ pub mod pg {
         /// If the server refuses the connection.
         pub async fn another_pool(&self, connections: u32) -> Arc<AmDbProvider> {
             super::pool(&format!("{}/app", self.server), connections).await
+        }
+
+        /// The port of the server on this machine.
+        #[must_use]
+        pub fn port(&self) -> u16 {
+            let (_, port) = self.server.rsplit_once(':').expect("a port");
+            port.parse().expect("a number")
+        }
+
+        /// As [`Self::another_pool`], through whatever listens on this port and
+        /// passes the bytes on.
+        ///
+        /// # Panics
+        ///
+        /// If the server refuses the connection.
+        pub async fn pool_through(&self, port: u16, connections: u32) -> Arc<AmDbProvider> {
+            let (server, _) = self.server.rsplit_once(':').expect("a port");
+            super::pool(&format!("{server}:{port}/app"), connections).await
         }
 
         /// Another database on the same server, with the tables of AM.

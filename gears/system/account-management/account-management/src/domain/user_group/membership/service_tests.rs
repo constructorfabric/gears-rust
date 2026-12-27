@@ -10,19 +10,19 @@ use account_management_sdk::{
 use serde_json::json;
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page};
-use toolkit_security::SecurityContext;
+use toolkit_security::{SecurityContext, pep_properties};
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
 use super::{UserGroupMembershipService, pep};
-use crate::domain::error::DomainError;
+use crate::domain::error::{DomainError, UserGroupConflictReason};
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::tenant::test_support::FakeTenantRepo;
 use crate::domain::user::point_read::UserPointRead;
 use crate::domain::user_group::grants::GrantMode::Required;
 use crate::domain::user_group::membership::model::{LinkFilter, MembershipLink};
 use crate::domain::user_group::membership::test_support::{SNAPSHOT, Step, Surroundings};
-use crate::domain::user_group::replay::{StoredAnswer, Written, member_path};
+use crate::domain::user_group::replay::{KeyedOperation, RequestKey, StoredAnswer, Written};
 use crate::domain::user_group::test_support::{
     FakeUserGroupRepo, Policy, RepoCall, TENANT_TYPE, all_of, group_is, owner_in, seed_tenant,
 };
@@ -34,6 +34,14 @@ const USER: Uuid = Uuid::from_u128(0xC);
 const CALLER: Uuid = Uuid::from_u128(0xCAFE);
 
 const LINK: [Uuid; 3] = [TENANT, GROUP, USER];
+const ADDITION: KeyedOperation = KeyedOperation::AddMember {
+    group_id: GROUP,
+    user_id: USER,
+};
+const REMOVAL: KeyedOperation = KeyedOperation::RemoveMember {
+    group_id: GROUP,
+    user_id: USER,
+};
 
 /// The service with an active tenant and a caller who may do everything.
 #[domain_model]
@@ -164,13 +172,6 @@ fn addition() -> [Step; 4] {
     ]
 }
 
-fn stored_answer() -> StoredAnswer {
-    StoredAnswer {
-        etag: Some("the first answer".to_owned()),
-        ..StoredAnswer::no_content()
-    }
-}
-
 // ---- Addition -------------------------------------------------------------
 
 #[tokio::test]
@@ -181,19 +182,18 @@ async fn a_link_is_committed_after_a_yes_from_both() {
 
     assert_eq!(written, Written::Fresh(()));
     assert_eq!(f.around.take_steps(), addition());
+    let requests = f.around.requests.lock().unwrap();
+    let [Some(looked_up)] = requests.as_slice() else {
+        panic!("the key is looked up once, got {requests:?}");
+    };
+    assert_eq!((looked_up.operation, &*looked_up.key), (ADDITION, "k"));
+    assert_eq!(looked_up.caller.subject_id, CALLER);
     let records = f.around.records.lock().unwrap();
-    assert_eq!(records.len(), 2, "the snapshot and the commit");
-    for record in records.iter() {
-        let request = record.replay.as_ref().expect("the key is looked up");
-        assert_eq!(
-            (request.method, &*request.target_path, &*request.key),
-            ("PUT", &*member_path(TENANT, GROUP, USER), "k")
-        );
-        let event = &record.event;
-        assert_eq!((event.operation, event.outcome), ("member_added", "ok"));
-        assert_eq!((event.group_id, event.user_id), (Some(GROUP), Some(USER)));
-        assert_eq!(event.actor.as_ref().expect("a caller").subject_id, CALLER);
-    }
+    let [committed] = records.as_slice() else {
+        panic!("one commit, got {records:?}");
+    };
+    assert_eq!(committed.request(ADDITION).as_ref(), Some(looked_up));
+    assert_eq!(committed.requested_by.actor.subject_id, CALLER);
 }
 
 #[tokio::test]
@@ -307,7 +307,7 @@ async fn a_refused_commit_is_not_tried_again() {
     let refusals: [Refusal; 2] = [
         || DomainError::UserGroupMembershipQuotaExceeded { max: 3 },
         || DomainError::UserGroupConflict {
-            reason: "GROUP_CHANGED",
+            reason: UserGroupConflictReason::GroupChanged,
             detail: "out of date".to_owned(),
         },
     ];
@@ -325,23 +325,23 @@ async fn a_refused_commit_is_not_tried_again() {
 #[tokio::test]
 async fn a_repeated_addition_gets_the_first_answer_and_asks_nobody() {
     let f = fixture();
-    *f.around.snapshot.lock().unwrap() = Box::new(|| Ok(Some(stored_answer())));
+    *f.around.snapshot.lock().unwrap() = Box::new(|| Ok(None));
 
     let written = f.add().await.expect("answered");
 
-    assert_eq!(written, Written::Replayed(stored_answer()));
+    assert_eq!(written, Written::Replayed(()));
     assert_eq!(f.around.take_steps(), addition()[..1]);
 }
 
 #[tokio::test]
 async fn an_addition_that_was_carried_out_in_the_meantime_gets_that_answer() {
     let f = fixture();
-    let replayed = Ok(Written::Replayed(stored_answer()));
+    let replayed = Ok(Written::Replayed(()));
     f.around.commits.lock().unwrap().push_back(replayed);
 
     let written = f.add().await.expect("answered");
 
-    assert_eq!(written, Written::Replayed(stored_answer()));
+    assert_eq!(written, Written::Replayed(()));
     assert_eq!(f.around.take_steps(), addition());
 }
 
@@ -360,17 +360,9 @@ async fn a_removal_asks_nobody() {
         let [record] = records.as_slice() else {
             panic!("expected one call, got {records:?}");
         };
-        let request = record.replay.as_ref();
-        assert_eq!(request.map(|request| &*request.key), key);
-        if let Some(request) = request {
-            assert_eq!(
-                (request.method, &*request.target_path),
-                ("DELETE", &*member_path(TENANT, GROUP, USER))
-            );
-        }
-        let event = &record.event;
-        assert_eq!((event.operation, event.outcome), ("member_removed", "ok"));
-        assert_eq!((event.group_id, event.user_id), (Some(GROUP), Some(USER)));
+        let expected = key.map(|key| RequestKey::new(REMOVAL, key.to_owned(), &(), None));
+        assert_eq!(record.key, expected.transpose().expect("a valid key"));
+        assert_eq!(record.requested_by.actor.subject_id, CALLER);
     }
 }
 
@@ -510,13 +502,13 @@ async fn a_hanging_identity_provider_leaves_the_links_without_names() {
     let links = tokio::time::timeout(limit, links).await;
 
     let members = members.expect("in time").expect("members").items;
-    let nameless = |user_id| UserGroupMember::new(user_id, None, None);
+    let nameless = |user_id| UserGroupMember::new(user_id);
     assert_eq!(
         members,
         users(100).into_iter().map(nameless).collect::<Vec<_>>()
     );
     let links = links.expect("in time").expect("links").items;
-    let nameless = |user_id| UserGroupMembership::new(user_id, GROUP, None, None);
+    let nameless = |user_id| UserGroupMembership::new(user_id, GROUP);
     assert_eq!(
         links,
         users(100).into_iter().map(nameless).collect::<Vec<_>>()
@@ -677,7 +669,7 @@ async fn the_tenant_must_be_visible_and_active() {
             "{action}: {of_hidden:?}"
         );
         assert!(
-            matches!(of_suspended, DomainError::Validation { .. }),
+            matches!(of_suspended, DomainError::TenantNotActive { .. }),
             "{action}: {of_suspended:?}"
         );
         assert!(f.around.take_steps().is_empty());
@@ -696,19 +688,23 @@ async fn nobody_is_added_while_user_groups_are_off() {
     assert!(f.around.take_steps().is_empty());
     let calls = f.groups.take_calls();
     assert!(
-        matches!(calls.as_slice(), [RepoCall::FindAnswer(request)] if request.key == "k"),
-        "only the key is looked up: {calls:?}"
+        matches!(
+            calls.as_slice(),
+            [RepoCall::FindAnswer(scope, request)] if request.key == "k"
+                && scope.contains_uuid(pep_properties::OWNER_TENANT_ID, TENANT)
+        ),
+        "only the key is looked up, in the scope of the caller: {calls:?}"
     );
 }
 
 #[tokio::test]
 async fn a_repeated_addition_keeps_its_answer_while_user_groups_are_off() {
     let f = fixture_with(&["add"], false);
-    *f.groups.answer.lock().unwrap() = Some(stored_answer());
+    *f.groups.answer.lock().unwrap() = Some(StoredAnswer::Member);
 
     let written = f.add().await.expect("answered");
 
-    assert_eq!(written, Written::Replayed(stored_answer()));
+    assert_eq!(written, Written::Replayed(()));
 }
 
 #[tokio::test]

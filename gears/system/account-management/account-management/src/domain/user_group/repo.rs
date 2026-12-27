@@ -13,21 +13,30 @@
 //!
 //! 1. Before any check of the change, a request with a key is looked up. A
 //!    repeated request gets its first answer as [`Written::Replayed`], and the
-//!    write does nothing else.
+//!    write does nothing else. The answer has the name of the group. So a caller
+//!    whose `scope` does not cover that group any more gets the error of a group
+//!    outside the scope, and the change is not made a second time. It does not
+//!    matter whether the group is still there.
 //! 2. After the change, the audit event and the answer are stored. A request
 //!    that changes nothing leaves no event. A refused one leaves nothing.
 //!
 //! Both writes share these errors:
 //!
 //! * [`DomainError::NotFound`] when the tenant does not exist.
-//! * [`DomainError::Validation`] when the tenant is not active.
+//! * [`DomainError::TenantNotActive`] when the tenant is not active.
 //! * [`DomainError::UserGroupConflict`] when the caller has used the key for a
 //!   request with another payload.
+//! * [`DomainError::UserGroupNotFound`] when `scope` does not cover the group of a
+//!   repeated request any more.
 //! * [`DomainError::Aborted`] when database contention outlasts the retries.
 //!   The caller can repeat the request.
+//! * [`DomainError::ServiceUnavailable`] when too many other writers are waiting,
+//!   or the database is not available. Nothing was changed, except after
+//!   [`DomainError::outcome_unknown`]: then nobody knows.
 
 use std::collections::BTreeSet;
 
+use account_management_sdk::UserGroup;
 use async_trait::async_trait;
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page};
@@ -35,18 +44,43 @@ use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
-use crate::domain::user_group::audit::GroupAuditEvent;
+use crate::domain::user_group::audit::{GroupAuditEvent, Operation, RequestedBy};
 use crate::domain::user_group::model::{NewUserGroup, UserGroupModel, UserGroupPatch};
-use crate::domain::user_group::replay::{RequestIdentity, StoredAnswer, Written};
+use crate::domain::user_group::replay::{
+    KeyedOperation, RequestIdentity, RequestKey, StoredAnswer, Written,
+};
 
-/// What a write stores next to its change.
+/// What a write stores next to its change, as far as the repository does not know it
+/// itself. The ids come from the write, so that the record cannot name another group or
+/// another user than the change.
 #[domain_model]
 #[derive(Debug, Clone)]
 pub struct ChangeRecord {
-    /// The caller, the tenant and the group in it are those of the request.
-    pub event: GroupAuditEvent,
+    /// The id of the audit event. The line of the request has it too when the request
+    /// has failed, and nobody knows whether the change was made.
+    pub event_id: Uuid,
+    pub requested_by: RequestedBy,
     /// `None` when the request has no `Idempotency-Key`.
-    pub replay: Option<RequestIdentity>,
+    pub key: Option<RequestKey>,
+}
+
+impl ChangeRecord {
+    /// The request, if it has a key.
+    #[must_use]
+    pub fn request(&self, operation: KeyedOperation) -> Option<RequestIdentity> {
+        let caller = self.requested_by.actor.clone();
+        self.key.clone().map(|key| key.of(caller, operation))
+    }
+
+    /// The audit event of the change.
+    #[must_use]
+    pub fn event(&self, operation: Operation, tenant_id: Uuid, group_id: Uuid) -> GroupAuditEvent {
+        let by = Some(self.requested_by.clone());
+        GroupAuditEvent {
+            event_id: self.event_id,
+            ..GroupAuditEvent::requested_by(by, operation, tenant_id, Some(group_id))
+        }
+    }
 }
 
 /// The store of tenant-owned user groups.
@@ -65,7 +99,7 @@ pub trait UserGroupRepo: Send + Sync {
         scope: &AccessScope,
         new: &NewUserGroup,
         record: &ChangeRecord,
-    ) -> Result<Written<UserGroupModel>, DomainError>;
+    ) -> Result<Written<UserGroup>, DomainError>;
 
     /// The answer that a request with a key got before, without a change to
     /// anything. `None` when it is a new request or its answer has expired.
@@ -74,9 +108,12 @@ pub trait UserGroupRepo: Send + Sync {
     ///
     /// * [`DomainError::UserGroupConflict`] when the caller has used the key
     ///   for a request with another payload.
+    /// * [`DomainError::UserGroupNotFound`] when `scope` does not cover the group
+    ///   of the answer any more.
     /// * [`DomainError`] when the store cannot be read.
     async fn find_answer(
         &self,
+        scope: &AccessScope,
         tenant_id: Uuid,
         request: &RequestIdentity,
     ) -> Result<Option<StoredAnswer>, DomainError>;
@@ -143,7 +180,7 @@ pub trait UserGroupRepo: Send + Sync {
         expected_version: i64,
         patch: &UserGroupPatch,
         record: &ChangeRecord,
-    ) -> Result<Written<UserGroupModel>, DomainError>;
+    ) -> Result<Written<UserGroup>, DomainError>;
 
     /// Delete stored answers and finished deletions of groups that have expired,
     /// at most `limit` of them. Returns their number.

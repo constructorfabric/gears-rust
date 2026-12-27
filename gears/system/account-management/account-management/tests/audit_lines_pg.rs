@@ -155,7 +155,7 @@ async fn a_hard_deletion_without_its_tick_is_audited_once() {
     let (scope, at_once) = (allow_all(), Some(Duration::ZERO));
     let repo = &m.harness.repo;
     let deleted =
-        repo.schedule_deletion(&scope, tenant, Uuid::nil(), now, at_once, Box::new(|| {}));
+        repo.schedule_deletion(&scope, tenant, Uuid::nil(), now, at_once, Box::new(|_| {}));
     deleted.await.expect("soft deletion");
     let service = build_services(&m.harness).tenant_service;
     let collected = Collected::new();
@@ -268,7 +268,14 @@ async fn a_confirmation_without_its_caller_is_audited_once() {
     let [line] = log.events("user_deprovisioned")[..] else {
         panic!("one line, got {:?}", log.events("user_deprovisioned"));
     };
-    assert!(line.contains("actor=\"system\""), "{line}");
+    // The sweep has written it, outside of the request.
+    assert!(!line.contains("request_id="), "{line}");
+    for part in [
+        format!("actor_uuid={ADMIN}"),
+        format!("correlation_id=\"{REQUEST}\""),
+    ] {
+        assert!(line.contains(&part), "no `{part}` in: {line}");
+    }
 }
 
 /// The process gets its stop while the sweep forgets a deletion. Nobody would

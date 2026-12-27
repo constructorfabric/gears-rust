@@ -17,7 +17,7 @@ use sea_orm::{
 };
 use serde_json::Value;
 use toolkit_db::odata::sea_orm_filter::{
-    FieldToColumn, LimitCfg, ODataFieldMapping, PaginateOdataTryError, paginate_odata_try,
+    FieldToColumn, LimitCfg, ODataFieldMapping, PaginateOdataTypedError, paginate_odata_typed,
 };
 use toolkit_db::secure::SecureEntityExt;
 use toolkit_odata::filter::{FieldKind, FilterField as _, FilterOp, ODataValue};
@@ -29,6 +29,7 @@ use crate::domain::error::DomainError;
 use crate::domain::tenant::model::{
     ChildCountFilter, TenantAncestorRow, TenantModel, TenantStatus,
 };
+use crate::infra::canonical_mapping::classify_db_err_to_domain;
 use crate::infra::storage::entity::{tenant_closure, tenant_idp_metadata, tenants};
 
 use super::TenantRepoImpl;
@@ -344,44 +345,27 @@ pub(super) async fn find_many(
 
 /// Map a pagination failure of one listing onto the domain
 /// taxonomy. Filter / order / cursor rejections are the caller's fault
-/// (`Validation`, HTTP 400, detail forwarded); a database failure or a
-/// missing parser is ours (`Internal`, HTTP 500). Row-shape drift from
-/// `entity_to_model` is preserved verbatim.
-///
-/// A database failure cannot be split into availability (503) versus
-/// everything else here: `paginate_odata_try` hands the driver error
-/// back as `toolkit_odata::Error::Db(String)`, the typed `DbErr` is
-/// gone, and [`crate::infra::canonical_mapping::classify_db_err_to_domain`]
-/// deliberately never string-matches driver text. So it is `Internal`
-/// with a fixed, redacted diagnostic; the driver text goes to the
-/// `am.db` log only, like every other AM DB read.
+/// (`Validation`, HTTP 400, detail forwarded). A database failure goes
+/// through [`classify_db_err_to_domain`] like that of every other read, so an
+/// outage is a 503 and anything else a 500. A missing parser is ours
+/// (`Internal`, HTTP 500). Row-shape drift from `entity_to_model` is
+/// preserved verbatim.
 pub(super) fn map_listing_error(
     label: &'static str,
-    e: PaginateOdataTryError<DomainError>,
+    e: PaginateOdataTypedError<DomainError>,
 ) -> DomainError {
     match e {
-        PaginateOdataTryError::OData(toolkit_odata::Error::Db(driver_text)) => {
-            tracing::warn!(
-                target: "am.db",
-                listing = label,
-                error = %driver_text,
-                "listing page query failed; mapped to DomainError::Internal"
-            );
-            DomainError::Internal {
-                diagnostic: format!("{label}: page query failed (driver text redacted)"),
-                cause: None,
-            }
-        }
-        PaginateOdataTryError::OData(odata_err @ toolkit_odata::Error::ParsingUnavailable(_)) => {
+        PaginateOdataTypedError::Db(err) => classify_db_err_to_domain(err),
+        PaginateOdataTypedError::OData(odata_err @ toolkit_odata::Error::ParsingUnavailable(_)) => {
             DomainError::Internal {
                 diagnostic: format!("{label}: {odata_err}"),
                 cause: None,
             }
         }
-        PaginateOdataTryError::OData(odata_err) => DomainError::Validation {
+        PaginateOdataTypedError::OData(odata_err) => DomainError::Validation {
             detail: format!("{label} query rejected: {odata_err}"),
         },
-        PaginateOdataTryError::MapError(domain_err) => domain_err,
+        PaginateOdataTypedError::MapError(domain_err) => domain_err,
     }
 }
 
@@ -463,11 +447,11 @@ async fn paginate_tenant_listing(
     } else {
         std::borrow::Cow::Borrowed(query)
     };
-    // `paginate_odata_try` because `entity_to_model` is fallible —
+    // The mapper of `paginate_odata_typed` is fallible, as `entity_to_model` is —
     // a `tenants` row with an out-of-domain `status` SMALLINT or a
     // negative `depth` surfaces as `DomainError::Internal` (HTTP 500)
     // rather than panicking the worker.
-    let page = paginate_odata_try::<TenantInfoFilterField, TenantODataMapper, _, _, _, _, _>(
+    let page = paginate_odata_typed::<TenantInfoFilterField, TenantODataMapper, _, _, _, _, _>(
         base,
         &conn,
         query.as_ref(),

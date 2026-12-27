@@ -195,6 +195,16 @@ mod wire_vocabulary_round_trip {
     }
 
     #[test]
+    fn unavailable_reason_constants_round_trip_to_context_reason() {
+        let r = reason::unavailable::USER_DELETED_CLEANUP_PENDING;
+        let err = CanonicalError::service_unavailable()
+            .with_reason(r)
+            .create();
+        let json = problem(err);
+        assert_eq!(json["context"]["reason"], r);
+    }
+
+    #[test]
     fn quota_subject_constants_round_trip_to_violations() {
         for subject in [quota::INTEGRITY_CHECK, quota::USER_GROUP_MEMBERSHIPS] {
             let err = TenantScope::resource_exhausted("the limit is reached")

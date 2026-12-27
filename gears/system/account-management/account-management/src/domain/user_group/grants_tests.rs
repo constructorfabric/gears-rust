@@ -716,7 +716,7 @@ async fn a_cancelled_start_does_not_wait_long_for_the_database() {
     assert!(matches!(err, GrantModeError::Cancelled), "got {err:?}");
     assert!(begin.elapsed() <= Duration::from_secs(5));
     assert_eq!(store.stored(), Some(CLOSING));
-    assert!(logs_contain("stays `closing`"));
+    assert!(logs_contain("may still be `closing`"));
 }
 
 /// `closing` is stored by the first change, which can still be carried out
@@ -750,6 +750,103 @@ async fn a_cancelled_start_that_gives_up_on_closing_says_what_may_be_stored() {
             .then_some(())
             .ok_or_else(|| format!("expected a warning for each change, got {warnings:?}"))
     });
+}
+
+/// A write without an answer can have been carried out, as one that was given up.
+/// Whoever reads only that the database was down would not look at the mode.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_write_without_an_answer_says_what_may_be_stored() {
+    for (configured, stored, broken, possible) in [
+        (
+            Disabled,
+            REQUIRED,
+            Operation::Change(1),
+            "`closing` may be stored",
+        ),
+        (
+            Disabled,
+            REQUIRED,
+            Operation::Change(2),
+            "`closing` may be stored",
+        ),
+        (
+            Required,
+            DISABLED,
+            Operation::Change(1),
+            "`required` may be stored",
+        ),
+    ] {
+        let store = Store {
+            broken: Some(broken),
+            ..Store::with_groups(Some(stored))
+        };
+
+        let err = settle(configured, &store, Ok(&Guard::clear(&store)))
+            .await
+            .expect_err("the database is down");
+
+        assert!(matches!(err, GrantModeError::Write(_)), "got {err:?}");
+        assert!(logs_contain(possible), "{configured} {broken:?}");
+    }
+    logs_assert(
+        |lines| match lines.iter().filter(|line| line.contains("WARN")).count() {
+            3 => Ok(()),
+            n => Err(format!("{n} warnings: {lines:?}")),
+        },
+    );
+}
+
+/// Nothing was asked to change.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn a_mode_that_cannot_be_read_leaves_no_doubt_about_a_change() {
+    let store = Store {
+        broken: Some(Operation::Load),
+        ..Store::with_groups(Some(REQUIRED))
+    };
+
+    for configured in [Disabled, Required] {
+        let err = settle(configured, &store, Ok(&Guard::clear(&store)))
+            .await
+            .expect_err("the database is down");
+
+        assert!(matches!(err, GrantModeError::Store(_)), "got {err:?}");
+    }
+    assert!(!logs_contain("may be stored"));
+}
+
+/// The start of a replica with `disabled` stops the ones with `required`, and the
+/// other way round.
+#[tracing_test::traced_test]
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_start_that_gives_up_on_required_says_so() {
+    let cancel = CancellationToken::new();
+    let store = Store {
+        hanging: Some(Operation::Change(1)),
+        cancelled_at: Some((Operation::Change(1), cancel.clone())),
+        ..Store::with_groups(Some(DISABLED))
+    };
+
+    let err = settle_mode(Required, &store, no_guard(), &cancel)
+        .await
+        .expect_err("cancelled");
+
+    assert!(matches!(err, GrantModeError::Cancelled), "got {err:?}");
+    assert!(logs_contain("`required` may be stored"));
+}
+
+/// The start fails with this text, and nobody else has the reason.
+#[test]
+fn an_error_of_the_store_keeps_its_diagnostic() {
+    let unknown = || DomainError::internal("user_group_grant_mode.mode out-of-domain value: 3");
+    for err in [
+        GrantModeError::from(unknown()),
+        GrantModeError::Write(unknown()),
+    ] {
+        let text = err.to_string();
+        assert!(text.contains("out-of-domain value: 3"), "{text}");
+    }
 }
 
 // ── another mode is stored ───────────────────────────────────────────
@@ -823,10 +920,13 @@ async fn a_store_that_fails_stops_the_start() {
             .await
             .expect_err("no database");
 
-        assert!(
-            matches!(err, GrantModeError::Store(_)),
-            "{broken:?}: {err:?}"
-        );
+        let reads = matches!(broken, Operation::Load | Operation::GroupsAfter);
+        let expected = if reads {
+            matches!(err, GrantModeError::Store(_))
+        } else {
+            matches!(err, GrantModeError::Write(_))
+        };
+        assert!(expected, "{broken:?}: {err:?}");
         assert_eq!(store.stored(), left, "{broken:?}");
     }
 }
@@ -850,7 +950,7 @@ async fn a_way_back_that_fails_does_not_hide_the_reason() {
     logs_assert(|lines| {
         let told = lines
             .iter()
-            .any(|line| line.contains("ERROR") && line.contains("stays `closing`"));
+            .any(|line| line.contains("ERROR") && line.contains("may still be `closing`"));
         told.then_some(()).ok_or_else(|| "no line".to_owned())
     });
 }

@@ -109,8 +109,10 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   invalid normalized name, target type incompatible, depth ceiling exceeded.
     /// * `Unimplemented` (HTTP 501) -- the configured `IdP` plugin
     ///   reports the operation as unsupported.
-    /// * `ServiceUnavailable` (HTTP 503) -- `IdP` transport failure;
-    ///   the saga compensates the local provisioning row.
+    /// * `ServiceUnavailable` (HTTP 503) -- the `IdP` or the database gives no
+    ///   answer. The saga takes back what it has begun, and the provisioning
+    ///   reaper later removes what is left. When it was the database, the tenant
+    ///   can exist all the same: look for it before you repeat the call.
     async fn create_tenant(
         &self,
         ctx: &SecurityContext,
@@ -258,8 +260,9 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `ServiceUnavailable` (HTTP 503) -- a dependency or the database gives
     ///   no answer, or too many changes are waiting. If the error has a time to
     ///   wait, nothing was changed. If it has none, the tenant can be deleted
-    ///   already: AM reads the database once more after the change, and that
-    ///   read can fail. The request can be repeated in both cases.
+    ///   already: the answer of the database to the change got lost, or AM could
+    ///   not read the tenant once more after it. The request can be repeated in
+    ///   both cases.
     async fn delete_tenant(
         &self,
         ctx: &SecurityContext,
@@ -370,25 +373,38 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// call, AM asks the `IdP` after about five minutes whether the user still
     /// exists. It never deletes a user on its own.
     ///
+    /// A call ends after 65 seconds at the latest. What is not done by then is an
+    /// error, as if it had failed.
+    ///
     /// The actor recorded on audit lines is `ctx.subject_id()`.
     ///
     /// # Errors
     ///
     /// * `PermissionDenied` / `NotFound` -- as on
     ///   [`Self::create_user`].
-    /// * `InvalidArgument` -- tenant inactive.
+    /// * `InvalidArgument` -- one of two. The tenant is not active, and this says
+    ///   nothing about the user: an earlier call can have deleted it. Or the
+    ///   provider has refused the deletion, and the user still exists.
     /// * `Aborted` (HTTP 409, `SERIALIZATION_CONFLICT`) -- other changes in
-    ///   the tenant kept the database busy, so a step of the deletion could
-    ///   not be recorded. The request can be repeated.
-    /// * `ServiceUnavailable` (HTTP 503) -- as on [`Self::create_user`], the
-    ///   outcome at the `IdP` is not known after any failure of the deletion
-    ///   that does not vouch for the user (the detail says so), too many
-    ///   changes are waiting, or the cleanup after the deletion is not
-    ///   finished. The request can be repeated.
-    /// * `Internal` (HTTP 500) -- one of two, and the error does not tell
-    ///   which. The `IdP` has a record of the user that it cannot vouch for, and
-    ///   was not asked to delete it. Or the user is deleted, and a hook of
-    ///   another gear has failed for good. AM tries the hook again later.
+    ///   the tenant kept the database busy, so the deletion could not be
+    ///   recorded. Nothing was deleted, and the request can be repeated.
+    /// * `ServiceUnavailable` (HTTP 503) -- one of three. The request can be
+    ///   repeated after each of them.
+    ///   * With the reason
+    ///     [`USER_DELETED_CLEANUP_PENDING`](crate::reason::unavailable::USER_DELETED_CLEANUP_PENDING):
+    ///     the user is deleted, and something that follows has failed or takes
+    ///     too long, also when a hook of another gear has failed for good. AM
+    ///     goes on with it by itself.
+    ///   * The outcome at the `IdP` is not known, after any failure of the
+    ///     deletion that does not vouch for the user. The detail says so.
+    ///   * Neither of these. It comes from before this call asked the `IdP` to
+    ///     delete the user, as on [`Self::create_user`], and says nothing about
+    ///     the user, whom an earlier call can have deleted. Only if the detail
+    ///     says that too many changes are waiting, nothing was deleted.
+    /// * `Internal` (HTTP 500) -- this call has not asked the `IdP` to delete
+    ///   the user. As a rule the `IdP` has a record of the user that it cannot
+    ///   vouch for, so the user still exists. An internal failure of AM has the
+    ///   same category and says nothing about the user.
     /// * `Unimplemented` -- as on [`Self::create_user`].
     async fn delete_user(
         &self,
@@ -500,7 +516,7 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     // -----------------------------------------------------------------
     //
     // Each method has a default body, so that a client written before user
-    // groups existed still compiles. It answers `Unimplemented`.
+    // groups existed still compiles.
 
     /// Create a user group in `tenant_id`. AM issues the id. The new group is
     /// active and has version 1.
@@ -514,7 +530,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `PermissionDenied` (HTTP 403) -- the caller may not create user
     ///   groups.
     /// * `NotFound` (HTTP 404) -- the tenant does not exist or is outside the
-    ///   caller's scope.
+    ///   caller's scope, or a repeated request has created a group that the
+    ///   scope does not cover any more.
     /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, the name
     ///   breaks the rules of [`CreateUserGroupRequest::name`], or the
     ///   idempotency key is not valid.
@@ -526,7 +543,11 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   another request (`IDEMPOTENCY_KEY_REUSED`), or database contention
     ///   outlasted the retries (`SERIALIZATION_CONFLICT`).
     /// * `ServiceUnavailable` (HTTP 503) -- the policy service or the database
-    ///   is not available.
+    ///   is not available, or too many changes are waiting. If the text says that
+    ///   the change may have been made, the answer of the database got lost: send
+    ///   the request again with the same idempotency key, or read what is stored.
+    /// * `Unimplemented` (HTTP 501) -- this client does not implement user
+    ///   groups.
     async fn create_user_group(
         &self,
         ctx: &SecurityContext,
@@ -548,6 +569,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   outside the caller's scope. A hidden group gives the same error as an
     ///   absent one.
     /// * `InvalidArgument` (HTTP 400) -- the tenant is not active.
+    /// * `Unimplemented` (HTTP 501) -- this client does not implement user
+    ///   groups.
     async fn get_user_group(
         &self,
         ctx: &SecurityContext,
@@ -572,6 +595,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, the limit
     ///   is out of range, the filter or the order is not supported, `query`
     ///   selects fields, or the cursor was issued for another list.
+    /// * `Unimplemented` (HTTP 501) -- this client does not implement user
+    ///   groups.
     async fn list_user_groups(
         &self,
         ctx: &SecurityContext,
@@ -600,6 +625,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `FailedPrecondition` (HTTP 412) -- the group has another version.
     /// * `Aborted` (HTTP 409) -- as on [`Self::create_user_group`], or the
     ///   group is being deleted (`GROUP_DELETING`).
+    /// * `Unimplemented` (HTTP 501) -- this client does not implement user
+    ///   groups.
     async fn update_user_group(
         &self,
         ctx: &SecurityContext,
@@ -629,7 +656,10 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///
     /// With an [`idempotency_key`](UserGroupWriteOptions::idempotency_key), a
     /// repeated request returns the first answer, also when the group is gone.
-    /// If that answer was `Pending`, it stays so whatever has happened since.
+    /// If that answer was `Pending`, it stays so whatever has happened since. There is
+    /// one exception. When the time of the first request was over while the deletion was
+    /// just ending, the repeated request gets `Deleted` if the group is gone, and is a new
+    /// request if the group has stayed.
     ///
     /// It works in a deployment that does not use the user groups of AM any
     /// more.
@@ -638,7 +668,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///
     /// * `PermissionDenied` / `NotFound` / `ServiceUnavailable` -- as on
     ///   [`Self::get_user_group`]. `ServiceUnavailable` also when too many
-    ///   changes are waiting. Then no deletion has started.
+    ///   changes are waiting. No deletion has started then, unless the detail says
+    ///   that the change may have been made.
     /// * `InvalidArgument` (HTTP 400) -- the tenant is not active, or the
     ///   idempotency key is not valid.
     /// * `FailedPrecondition` (HTTP 412) -- the group has another version.
@@ -647,6 +678,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   new version. Or, before anything has changed, the idempotency key
     ///   belongs to another request (`IDEMPOTENCY_KEY_REUSED`), or database
     ///   contention outlasted the retries (`SERIALIZATION_CONFLICT`).
+    /// * `Unimplemented` (HTTP 501) -- this client does not implement user
+    ///   groups.
     async fn delete_user_group(
         &self,
         ctx: &SecurityContext,
@@ -670,6 +703,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   the deletion: it does not exist, belongs to another tenant or to a
     ///   group outside the caller's scope, or was over more than 24 hours ago.
     ///   All of them give the same error.
+    /// * `Unimplemented` (HTTP 501) -- this client does not implement user
+    ///   groups.
     async fn get_user_group_deletion(
         &self,
         ctx: &SecurityContext,
@@ -732,11 +767,12 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `Internal` (HTTP 500) -- the identity provider has a record of the
     ///   user that it cannot vouch for, as on [`Self::get_user`].
     /// * `Unimplemented` (HTTP 501) -- the identity provider cannot read a
-    ///   single user.
+    ///   single user, or this client does not implement user groups.
     /// * `ServiceUnavailable` (HTTP 503) -- the policy service, the database,
     ///   the identity provider or the grant authority gives no answer, too many
     ///   changes are waiting, or the grant mode of the deployment is being
-    ///   changed.
+    ///   changed. The change may have been made if the text says so, see
+    ///   [`Self::create_user_group`].
     async fn add_user_group_member(
         &self,
         ctx: &SecurityContext,
@@ -768,7 +804,10 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// * `Aborted` (HTTP 409) -- database contention outlasted the retries
     ///   (`SERIALIZATION_CONFLICT`). The request can be sent again.
     /// * `ServiceUnavailable` (HTTP 503) -- the policy service or the database
-    ///   is not available, or too many changes are waiting.
+    ///   is not available, or too many changes are waiting. The change may have
+    ///   been made if the text says so, see [`Self::create_user_group`].
+    /// * `Unimplemented` (HTTP 501) -- this client does not implement user
+    ///   groups.
     async fn remove_user_group_member(
         &self,
         ctx: &SecurityContext,
@@ -803,6 +842,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   cursor was issued for another list.
     /// * `ServiceUnavailable` (HTTP 503) -- the policy service or the database
     ///   is not available. A name that cannot be read is no error.
+    /// * `Unimplemented` (HTTP 501) -- this client does not implement user
+    ///   groups.
     async fn list_user_group_members(
         &self,
         ctx: &SecurityContext,
@@ -834,6 +875,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///   only if `selector` names it.
     /// * `InvalidArgument` (HTTP 400) -- `selector` has no user or more than
     ///   100.
+    /// * `Unimplemented` (HTTP 501) -- this client does not implement user
+    ///   groups.
     async fn list_user_group_memberships(
         &self,
         ctx: &SecurityContext,

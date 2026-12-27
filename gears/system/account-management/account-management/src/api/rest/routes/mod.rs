@@ -9,6 +9,9 @@
 use std::sync::Arc;
 
 use axum::Router;
+use axum::http::{HeaderValue, header};
+use axum::middleware::map_response;
+use axum::response::Response;
 use toolkit::api::OpenApiRegistry;
 
 use crate::api::rest::handlers::conversions::ConcreteConversionService;
@@ -28,6 +31,15 @@ mod tenants;
 mod user_group_members;
 mod user_groups;
 mod users;
+
+/// Marks a response as not cacheable: what a caller may see of a person changes with
+/// the rights of the caller.
+async fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
 
 /// Wire every Account Management REST route into the supplied
 /// `router`. Called once from
@@ -50,10 +62,13 @@ pub fn register_routes(
 ) -> Router {
     router = tenants::register_tenants_routes(router, openapi);
     router = metadata::register_metadata_routes(router, openapi);
-    router = users::register_users_routes(router, openapi);
+    // The two parts that answer with the names of people.
+    let mut people = Router::new();
+    people = users::register_users_routes(people, openapi);
+    people = user_group_members::register_user_group_members_routes(people, openapi);
+    router = router.merge(people.layer(map_response(no_store)));
     router = service_accounts::register_service_accounts_routes(router, openapi);
     router = user_groups::register_user_groups_routes(router, openapi);
-    router = user_group_members::register_user_group_members_routes(router, openapi);
     router = conversions::register_conversions_routes(router, openapi);
     router = me::register_me_routes(router, openapi);
     router = router.layer(axum::Extension(tenant_service));

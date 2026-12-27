@@ -15,12 +15,10 @@ mod common;
 use std::sync::Arc;
 
 use account_management::Migrator;
-use account_management::domain::error::DomainError;
+use account_management::domain::error::{DomainError, UserGroupConflictReason};
 use account_management::domain::tenant::TenantRepo;
 use account_management::domain::tenant::retention::HardDeleteOutcome;
-use account_management::domain::user_group::model::{
-    NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState,
-};
+use account_management::domain::user_group::model::{NewUserGroup, UserGroupPatch, UserGroupState};
 use account_management::domain::user_group::replay::Written;
 use account_management::domain::user_group::service::UserGroupService;
 use account_management::infra::storage::entity::{tenants, user_group_operations, user_groups};
@@ -28,17 +26,20 @@ use account_management_sdk::{
     CreateUserGroupRequest, UpdateUserGroupRequest, UserGroup, UserGroupWriteOptions,
 };
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait,
+};
 use sea_orm_migration::{MigratorTrait, SchemaManager};
 use time::OffsetDateTime;
 use tokio::sync::Barrier;
+use tokio_util::sync::CancellationToken;
 use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_odata::{CursorV1, ODataQuery, parse_filter_string};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use common::groups::{
-    self, UnkeyedGroups, committed_events, fresh, insert_membership, insert_removal,
+    self, UnkeyedGroups, committed_events, fresh, group_name, insert_membership, insert_removal,
     stored_members, stored_removals,
 };
 use common::pg::{PgHarness, bring_up_postgres};
@@ -79,11 +80,11 @@ fn new_group(tenant_id: Uuid, name: &str) -> NewUserGroup {
     NewUserGroup {
         tenant_id,
         id: Uuid::new_v4(),
-        name: name.to_owned(),
+        name: group_name(name),
     }
 }
 
-async fn create(repo: &UnkeyedGroups, tenant_id: Uuid, name: &str) -> UserGroupModel {
+async fn create(repo: &UnkeyedGroups, tenant_id: Uuid, name: &str) -> UserGroup {
     repo.create(
         &AccessScope::for_tenant(tenant_id),
         &new_group(tenant_id, name),
@@ -123,7 +124,7 @@ fn assert_name_taken(err: &DomainError) {
         matches!(
             err,
             DomainError::UserGroupConflict {
-                reason: "GROUP_NAME_TAKEN",
+                reason: UserGroupConflictReason::NameTaken,
                 ..
             }
         ),
@@ -142,7 +143,7 @@ async fn two_renames_of_one_version_end_with_one_rename() {
         let renames = ["first", "second"].map(|writer| {
             let (repo, start) = (Arc::clone(&repo), Arc::clone(&start));
             let patch = UserGroupPatch {
-                name: Some(format!("{writer} {round}")),
+                name: Some(group_name(&format!("{writer} {round}"))),
             };
             tokio::spawn(async move {
                 start.wait().await;
@@ -239,7 +240,7 @@ async fn two_renames_to_one_name_end_with_one_rename() {
             let group = create(&repo, tenant, &format!("{old} {round}")).await;
             let (repo, start) = (Arc::clone(&repo), Arc::clone(&start));
             let patch = UserGroupPatch {
-                name: Some(format!("{new} {round}")),
+                name: Some(group_name(&format!("{new} {round}"))),
             };
             renames.push(tokio::spawn(async move {
                 let scope = AccessScope::for_tenant(tenant);
@@ -333,7 +334,7 @@ async fn a_create_that_races_the_tenant_deletion_leaves_no_group_in_a_deleted_te
                         Uuid::nil(),
                         OffsetDateTime::now_utc(),
                         None,
-                        Box::new(|| {}),
+                        Box::new(|_| {}),
                     )
                     .await
             })
@@ -351,7 +352,7 @@ async fn a_create_that_races_the_tenant_deletion_leaves_no_group_in_a_deleted_te
             (Ok(_), Err(DomainError::TenantHasResources { .. })) => {
                 assert_eq!((groups, status), (1, ACTIVE), "round {round}");
             }
-            (Err(DomainError::Validation { .. }), Ok(_)) => {
+            (Err(DomainError::TenantNotActive { .. }), Ok(_)) => {
                 assert_eq!((groups, status), (0, DELETED), "round {round}");
             }
             _ => panic!(
@@ -394,7 +395,7 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
 
     let outcome = h
         .repo
-        .hard_delete_one(&allow_all(), child, worker, false, Box::new(|| {}))
+        .hard_delete_one(&allow_all(), child, worker, false, Box::new(|_| {}))
         .await
         .expect("hard delete");
 
@@ -415,13 +416,10 @@ async fn a_written_group_is_answered_as_postgres_stores_it() {
     let (_h, repo, tenant) = setup().await;
     let scope = AccessScope::for_tenant(tenant);
     let group = create(&repo, tenant, "Group").await;
-    assert_eq!(
-        repo.find(&scope, tenant, group.id).await.expect("find"),
-        Some(group.clone())
-    );
+    assert_eq!(repo.stored(tenant, group.id).await, group);
 
     let patch = UserGroupPatch {
-        name: Some("Renamed".to_owned()),
+        name: Some(group_name("Renamed")),
     };
     let updated = repo
         .update(&scope, tenant, group.id, group.version, &patch)
@@ -430,10 +428,7 @@ async fn a_written_group_is_answered_as_postgres_stores_it() {
 
     assert_eq!(updated.name, "Renamed");
     assert_eq!(updated.version, 2);
-    assert_eq!(
-        repo.find(&scope, tenant, group.id).await.expect("find"),
-        Some(updated)
-    );
+    assert_eq!(repo.stored(tenant, group.id).await, updated);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -457,7 +452,7 @@ async fn an_unknown_tenant_is_not_found_for_a_create_and_a_deletion() {
             Uuid::nil(),
             OffsetDateTime::now_utc(),
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect_err("no such tenant");
@@ -599,7 +594,7 @@ async fn two_concurrent_creates_with_one_key_create_one_group() {
         for task in creates {
             let written = task.await.expect("join").expect("both get an answer");
             replays += usize::from(matches!(written, Written::Replayed(_)));
-            ids.push(written.into_group().expect("group").id);
+            ids.push(written.into_inner().id);
         }
 
         assert_eq!((ids[0], replays), (ids[1], 1), "round {round}");
@@ -627,14 +622,13 @@ async fn a_replayed_answer_is_the_first_one_as_postgres_stores_it() {
 
     let created = keyed_create(&service, tenant, "Night shift").await;
     let created = fresh(created.expect("create"));
-    let renamed = fresh(rename(created.id).await.expect("rename"));
+    let group = created.id;
+    let renamed = fresh(rename(group).await.expect("rename"));
 
     let again = keyed_create(&service, tenant, "Night shift").await;
-    assert!(matches!(again, Ok(Written::Replayed(_))), "{again:?}");
-    assert_eq!(again.and_then(Written::into_group).expect("group"), created);
-    let again = rename(created.id).await;
-    assert!(matches!(again, Ok(Written::Replayed(_))), "{again:?}");
-    assert_eq!(again.and_then(Written::into_group).expect("group"), renamed);
+    assert_eq!(again.expect("replay"), Written::Replayed(created));
+    let again = rename(group).await;
+    assert_eq!(again.expect("replay"), Written::Replayed(renamed));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -679,10 +673,47 @@ async fn an_expired_answer_is_replaced_and_swept() {
     assert_ne!(fresh(second.expect("create")).id, first.id);
     assert_eq!(count_operations(&h).await, 1);
 
-    assert_eq!(service.delete_expired_operations().await.expect("sweep"), 0);
+    assert_eq!(
+        service
+            .delete_expired_operations(&CancellationToken::new())
+            .await
+            .expect("sweep"),
+        0
+    );
     expire().await;
-    assert_eq!(service.delete_expired_operations().await.expect("sweep"), 1);
+    assert_eq!(
+        service
+            .delete_expired_operations(&CancellationToken::new())
+            .await
+            .expect("sweep"),
+        1
+    );
     assert_eq!(count_operations(&h).await, 0);
+}
+
+/// See `a_locked_removal_does_not_stop_the_retention` for the other half of the tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_answer_does_not_stop_the_retention() {
+    let (h, _repo, tenant) = setup().await;
+    let service = service(&h);
+    for name in ["Night shift", "Day shift"] {
+        fresh(keyed_create(&service, tenant, name).await.expect("create"));
+    }
+    let expire = "UPDATE user_group_operations SET expires_at = now()";
+    h.ddl_conn.execute_unprepared(expire).await.expect("expire");
+    let lock = h.ddl_conn.begin().await.expect("begin");
+    let row = "SELECT 1 FROM user_group_operations LIMIT 1 FOR UPDATE";
+    lock.execute_unprepared(row).await.expect("lock");
+
+    let stop = CancellationToken::new();
+    let retention = service.delete_expired_operations(&stop);
+    let retention = tokio::time::timeout(std::time::Duration::from_secs(5), retention).await;
+
+    let deleted = retention.expect("it does not wait for the lock");
+    assert_eq!(deleted.expect("delete"), 1);
+    lock.rollback().await.expect("unlock");
+    let deleted = service.delete_expired_operations(&stop).await;
+    assert_eq!(deleted.expect("delete"), 1, "a later tick");
 }
 
 /// The first attempt fails at its last statement, after the group and the

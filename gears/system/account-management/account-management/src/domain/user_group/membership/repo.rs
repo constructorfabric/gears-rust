@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::domain::error::DomainError;
 use crate::domain::user_group::grants::GrantMode;
 use crate::domain::user_group::membership::model::{AdmissionSnapshot, LinkFilter, MembershipLink};
-use crate::domain::user_group::replay::Written;
+use crate::domain::user_group::replay::{RequestIdentity, Written};
 use crate::domain::user_group::repo::ChangeRecord;
 
 /// The store of the links between users and groups. A link consists of ids.
@@ -34,8 +34,8 @@ use crate::domain::user_group::repo::ChangeRecord;
 )]
 pub trait UserGroupMembershipRepo: Send + Sync {
     /// Read what an addition is checked against. The connection is free again
-    /// when this returns. A request that was carried out before gets its first
-    /// answer.
+    /// when this returns. `None` when `replay`, the request if it has a key, was
+    /// carried out before: then there is nothing to check.
     ///
     /// # Errors
     ///
@@ -54,8 +54,8 @@ pub trait UserGroupMembershipRepo: Send + Sync {
         group_id: Uuid,
         user_id: Uuid,
         mode: GrantMode,
-        record: &ChangeRecord,
-    ) -> Result<Written<AdmissionSnapshot>, DomainError>;
+        replay: Option<&RequestIdentity>,
+    ) -> Result<Option<AdmissionSnapshot>, DomainError>;
 
     /// Store the link if `snapshot` is still true. The caller must have got a
     /// yes from the identity provider and from the grant authority after it.

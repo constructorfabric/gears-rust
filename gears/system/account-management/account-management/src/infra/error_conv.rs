@@ -2,11 +2,15 @@
 //! boundary mapping in [`crate::infra::canonical_mapping`].
 //!
 //! These are **just the typed predicates** the boundary mapping
-//! relies on: backend-aware retryable-contention detection, connectivity
-//! signals, and the redacted diagnostic helper that drops operator-
-//! supplied text (DSN, env-var values) before logging.
+//! relies on: backend-aware retryable-contention detection, outages
+//! ([`is_outage`]), and what a log line may say about an error: the redacted
+//! diagnostic helper that drops operator-supplied text (DSN, env-var values), and
+//! [`DbFailure`] with the kind and the code of an error.
 
-use sea_orm::{DbBackend, DbErr, RuntimeErr, SqlxError};
+use std::borrow::Cow;
+use std::fmt;
+
+use sea_orm::{ConnAcquireErr, DbBackend, DbErr, RuntimeErr, SqlxError};
 use toolkit_db::DbError;
 use toolkit_db::contention::is_retryable_contention;
 
@@ -78,53 +82,168 @@ fn contains_anchored_sqlite_check_code(msg: &str) -> bool {
 /// `lock_timeout` lets it (SQLSTATE `55P03`). `SQLite` has no such error: its
 /// `busy_timeout` ends as contention.
 pub(crate) fn is_lock_timeout(err: &DbErr) -> bool {
-    let (DbErr::Exec(err) | DbErr::Query(err)) = err else {
-        return false;
-    };
-    let RuntimeErr::SqlxError(err) = err else {
-        return false;
-    };
-    matches!(&**err, SqlxError::Database(err) if err.code().as_deref() == Some("55P03"))
+    code(err).as_deref() == Some("55P03")
 }
 
-/// Returns `true` iff `err` is a typed database connectivity / outage
-/// signal — pool acquire timeout, connection closed, connection-level
-/// runtime error, or a raw `std::io::Error` surfaced through
-/// [`DbError::Io`]. Used to route those failures to
+/// Whether `PostgreSQL` has ended a statement that took longer than
+/// `statement_timeout` lets it (SQLSTATE `57014`). A statement that somebody has
+/// cancelled by hand has the same code.
+pub(crate) fn is_statement_timeout(err: &DbErr) -> bool {
+    code(err).as_deref() == Some("57014")
+}
+
+/// Whether the database or the way to it has failed, and not the statement: the
+/// same statement can succeed later, and nobody has to repair anything in AM.
+///
+/// Whatever else can happen to a statement is no outage. A missing table, column
+/// or right, a violated constraint and a value that cannot be decoded are there
+/// again next time.
+///
+/// Classification is deliberately conservative: only **typed** signals count.
+/// Unstructured `RuntimeErr::Internal(String)` text — including driver messages
+/// like `"connection closed by peer"` — is no outage; string-matching driver text
+/// is fragile.
+pub(crate) fn is_outage(err: &DbErr) -> bool {
+    match err {
+        // No connection of the pool in time, a closed pool, or sea-orm's
+        // documented "problem with the database connection".
+        DbErr::ConnectionAcquire(_) | DbErr::Conn(_) => true,
+        // The driver reports a connection that breaks during a statement here.
+        other => driver_error(other).is_some_and(is_outage_of_the_driver),
+    }
+}
+
+fn is_outage_of_the_driver(err: &SqlxError) -> bool {
+    use SqlxError::{Database, Io, PoolClosed, PoolTimedOut, Protocol, Tls, WorkerCrashed};
+    match err {
+        Io(_) | Tls(_) | Protocol(_) | PoolTimedOut | PoolClosed | WorkerCrashed => true,
+        Database(err) => err.code().is_some_and(|code| is_outage_code(&code)),
+        _ => false,
+    }
+}
+
+/// The length of a SQLSTATE. A code of `SQLite` is a number with four digits at
+/// most.
+const SQLSTATE_LENGTH: usize = 5;
+
+/// Whether the server says with this code that it could not carry out the
+/// statement.
+fn is_outage_code(code: &str) -> bool {
+    if code.len() == SQLSTATE_LENGTH {
+        // Connection exceptions, insufficient resources and operator
+        // intervention, with `statement_timeout` as 57014.
+        let class = ["08", "53", "57"]
+            .iter()
+            .any(|class| code.starts_with(class));
+        // The limits for an idle and for a whole transaction, and an I/O error.
+        return class || matches!(code, "25P03" | "25P04" | "58030");
+    }
+    // SQLITE_IOERR, SQLITE_FULL and SQLITE_CANTOPEN. The higher bytes only have
+    // a detail.
+    code.parse::<u32>()
+        .is_ok_and(|code| matches!(code & 0xFF, 10 | 13 | 14))
+}
+
+/// The error of the driver in an error of a statement.
+fn driver_error(err: &DbErr) -> Option<&SqlxError> {
+    let (DbErr::Conn(err) | DbErr::Exec(err) | DbErr::Query(err)) = err else {
+        return None;
+    };
+    match err {
+        RuntimeErr::SqlxError(err) => Some(err),
+        RuntimeErr::Internal(_) => None,
+    }
+}
+
+/// The SQLSTATE of the answer of `PostgreSQL`, or the code of `SQLite`.
+fn code(err: &DbErr) -> Option<Cow<'_, str>> {
+    driver_error(err)?.as_database_error()?.code()
+}
+
+/// What a log line and a diagnostic say about an error of the database. The text
+/// of the driver is not in it, because it can name a host or repeat what is stored
+/// in a row.
+#[derive(Debug)]
+pub(crate) struct DbFailure<'a> {
+    /// A stable token, for example `io` or `database` for an answer of the server.
+    pub kind: &'static str,
+    /// The SQLSTATE, or the code of `SQLite`.
+    pub code: Option<Cow<'a, str>>,
+    /// The violated constraint. Only `PostgreSQL` says it.
+    pub constraint: Option<&'a str>,
+}
+
+impl<'a> DbFailure<'a> {
+    /// What has happened, without the text of the driver.
+    pub(crate) fn of(err: &'a DbErr) -> Self {
+        let answer = driver_error(err).and_then(SqlxError::as_database_error);
+        Self {
+            kind: kind(err),
+            code: code(err),
+            constraint: answer.and_then(|answer| answer.constraint()),
+        }
+    }
+}
+
+impl fmt::Display for DbFailure<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.kind)?;
+        if let Some(code) = &self.code {
+            write!(f, " (code {code})")?;
+        }
+        if let Some(constraint) = self.constraint {
+            write!(f, ", constraint {constraint}")?;
+        }
+        Ok(())
+    }
+}
+
+/// A stable token for the log.
+fn kind(err: &DbErr) -> &'static str {
+    use SqlxError::{
+        ColumnDecode, ColumnIndexOutOfBounds, ColumnNotFound, Database, Decode, Io, PoolClosed,
+        PoolTimedOut, Protocol, Tls, TypeNotFound, WorkerCrashed,
+    };
+    if let Some(err) = driver_error(err) {
+        return match err {
+            // The server has answered, and the code says what.
+            Database(_) => "database",
+            Io(_) => "io",
+            Tls(_) => "tls",
+            Protocol(_) => "protocol",
+            PoolTimedOut => "pool_timeout",
+            PoolClosed => "pool_closed",
+            WorkerCrashed => "worker_crashed",
+            Decode(_)
+            | ColumnDecode { .. }
+            | ColumnNotFound(_)
+            | ColumnIndexOutOfBounds { .. }
+            | TypeNotFound { .. } => "decode",
+            _ => "driver",
+        };
+    }
+    match err {
+        DbErr::ConnectionAcquire(ConnAcquireErr::Timeout) => "pool_timeout",
+        DbErr::ConnectionAcquire(ConnAcquireErr::ConnectionClosed) => "pool_closed",
+        DbErr::Conn(_) => "connection",
+        DbErr::Type(_) | DbErr::Json(_) | DbErr::TryIntoErr { .. } => "decode",
+        _ => "other",
+    }
+}
+
+/// Returns `true` iff `err` is a typed database outage: [`is_outage`], or a raw
+/// `std::io::Error` surfaced through [`DbError::Io`]. Used to route those
+/// failures to
 /// [`toolkit_canonical_errors::CanonicalError::ServiceUnavailable`]
 /// (HTTP 503) rather than `Internal` (HTTP 500), so clients see a
 /// "retry later, transient infra outage" status that matches reality.
-///
-/// Classification is deliberately conservative: only **typed** signals
-/// from `sea_orm::DbErr` and the toolkit-db wrapper count. Unstructured
-/// `RuntimeErr::Internal(String)` text — including driver messages like
-/// `"connection closed by peer"` — stays in the `Internal` bucket;
-/// string-matching driver text is fragile and the project's existing
-/// classifiers (`is_retryable_contention`, `is_unique_violation`) are
-/// SQLSTATE-typed for the same reason.
 pub(crate) fn is_db_availability_error(err: &DbError) -> bool {
-    // `DbError::Io(_)`: toolkit-db's typed `std::io::Error` wrapper —
-    // only emitted for genuine system-level IO failures (socket reset, etc.).
-    // `DbErr::ConnectionAcquire(_)` covers `Timeout` and `ConnectionClosed`
-    // (the only `ConnAcquireErr` variants).
-    // `DbErr::Conn(_)` is sea-orm's documented "problem with the database
-    // connection" discriminant — connection-level by definition.
-    // `DbErr::Exec(_)` / `DbErr::Query(_)` wrap a `RuntimeErr` whose
-    // layering hides whether the failure was connectivity or query-level,
-    // so they fall through to the `Internal` bucket rather than guess.
-    //
-    // Note on `DbError::Sqlx(_)`: AM is `SeaORM`-only — connectivity
-    // failures round-trip through `DbErr::ConnectionAcquire` /
-    // `DbErr::Conn` (handled above) before they would surface as raw
-    // `sqlx::Error`. Deconstructing the wrapped error here would
-    // require depending on `sqlx` directly, which the project-wide
-    // `cargo gears lint` rule `de0706_no_direct_sqlx` forbids — outside of
-    // `toolkit-db`, code must talk to the SecORM abstraction, not raw
-    // `sqlx`. The variant therefore falls through to `Internal`.
-    matches!(
-        err,
-        DbError::Io(_) | DbError::Sea(DbErr::ConnectionAcquire(_) | DbErr::Conn(_))
-    )
+    match err {
+        DbError::Io(_) => true,
+        DbError::Sea(err) => is_outage(err),
+        DbError::Sqlx(err) => is_outage_of_the_driver(err),
+        _ => false,
+    }
 }
 
 /// Returns a non-secret string description of `err` suitable for the

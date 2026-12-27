@@ -14,11 +14,7 @@ pub const ADMISSION_LIFETIME: Duration = Duration::seconds(60);
 
 /// How long a removal is remembered. An addition that was checked before the
 /// removal is past its deadline by then.
-#[allow(
-    clippy::duration_suboptimal_units,
-    reason = "from_mins is unstable on workspace MSRV; keep from_secs"
-)]
-pub const REMOVAL_LIFETIME: std::time::Duration = std::time::Duration::from_secs(300);
+pub const REMOVAL_LIFETIME: std::time::Duration = std::time::Duration::from_mins(5);
 
 const _: () =
     assert!(REMOVAL_LIFETIME.as_secs() > ADMISSION_LIFETIME.whole_seconds().unsigned_abs());

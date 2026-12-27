@@ -392,7 +392,10 @@ fn map_fence_scope_err<E>(err: ScopeError) -> AckError<E> {
 ///
 /// * [`Self::shutdown`] — cooperative: cancels the task and awaits
 ///   its exit. Use this when you want to observe the final
-///   [`RenewalState::ShuttingDown`] before continuing.
+///   [`RenewalState::ShuttingDown`] before continuing. A renewal that
+///   waits for the database holds it up without a limit;
+///   [`LeaseManager::run_exclusively`](super::manager::LeaseManager::run_exclusively)
+///   sets one.
 /// * Dropping the handle — safety net for early-return paths. The
 ///   [`Drop`] impl cancels the cancellation token; the runtime
 ///   detaches the held `JoinHandle` and the task drives itself to
@@ -416,6 +419,18 @@ impl RenewalHandle {
         self.cancel.cancel();
         if let Some(join) = self.join.take() {
             _ = join.await;
+        }
+    }
+
+    /// As [`Self::shutdown`], but end the task at `until` where it stands. Its last
+    /// renewal can still reach the database. It changes nothing once the lease is
+    /// released.
+    pub(super) async fn shutdown_until(mut self, until: tokio::time::Instant) {
+        self.cancel.cancel();
+        if let Some(mut join) = self.join.take()
+            && tokio::time::timeout_at(until, &mut join).await.is_err()
+        {
+            join.abort();
         }
     }
 }

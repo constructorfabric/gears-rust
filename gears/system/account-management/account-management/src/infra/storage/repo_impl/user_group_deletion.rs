@@ -6,6 +6,10 @@
 //! groups and to their links. So a group has a role, a new member and an end
 //! only one after the other, and the second of two attempts to end a deletion
 //! finds the outcome of the first.
+//! Only its place in the queue of the sweep changes without that row.
+//!
+//! What a transaction does with the group is decided in the domain, see [`transition`].
+//! Here are the lock, the reads and the writes.
 //!
 //! The times of a deletion are those of the database, so replicas with
 //! different clocks agree on its turn in the sweep.
@@ -14,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sea_orm::sea_query::{Expr, SimpleExpr};
+use sea_orm::sea_query::{Expr, Query, SimpleExpr};
 use sea_orm::{
     ActiveValue, ColumnTrait, Condition, DbBackend, EntityTrait, FromQueryResult, Order,
     QueryFilter, QueryOrder, QuerySelect,
@@ -26,27 +30,34 @@ use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::AmDbProvider;
-use super::helpers::{TxError, as_outage, map_retry_result, map_scope_err, map_scope_to_tx};
-use super::pending_deprovision::{instant, is_older};
-use super::user_group::{
-    COMPLETED, answer_to_json, find_answer, group_key, insert_operation, refuse_other_version,
-    request_key, still_counts, store_answer, unclassified_tenant_cleanup, visible_group,
-    with_tenant_cleanup, with_tenant_write,
+use super::clock::{database_now, database_time, instant, is_older};
+use super::helpers::{
+    TxError, map_retry_result, map_scope_err, map_scope_to_tx, without_locked_rows,
 };
+use super::tenant_writers::{unclassified_tenant_cleanup, with_tenant_write};
+use super::user_group::{group_key, load_group, visible_group};
 use super::user_group_grant_mode::load_mode;
-use super::user_group_membership::{database_time, delete_links_of_group};
+use super::user_group_membership::delete_links_of_group;
+use super::user_group_replay::{
+    COMPLETED, answer_to_json, find_answer, insert_operation, request_key, still_counts,
+    store_answer,
+};
 use crate::domain::error::DomainError;
-use crate::domain::user_group::audit::{AuditActor, GroupAuditEvent};
+use crate::domain::user_group::audit::{AuditActor, GroupAuditEvent, RequestedBy};
 use crate::domain::user_group::deletion::model::{
-    Attempt, Begun, DeletionOutcome, DeletionRequest, GroupDeletion, GroupDeletionBacklog,
+    Attempt, Begun, DeletionOutcome, DeletionRequest, DeletionResult, GroupDeletion,
+    GroupDeletionBacklog,
 };
 use crate::domain::user_group::deletion::repo::GroupDeletionRepo;
-use crate::domain::user_group::grants::GrantMode;
-use crate::domain::user_group::model::{UserGroupModel, UserGroupState};
-use crate::domain::user_group::replay::{
-    ANSWER_LIFETIME, RequestIdentity, StoredAnswer, Written, group_path,
+use crate::domain::user_group::deletion::transition::{
+    self, Beginning, Ending, EndingFacts, GroupChange,
 };
-use crate::infra::error_conv::{is_check_violation, is_serialization_failure};
+use crate::domain::user_group::grants::GrantMode;
+use crate::domain::user_group::model::UserGroupModel;
+use crate::domain::user_group::replay::{
+    ANSWER_LIFETIME, KeyedOperation, RequestIdentity, StoredAnswer,
+};
+use crate::infra::error_conv::{DbFailure, is_check_violation};
 use crate::infra::storage::entity::user_group_operations::{ActiveModel, Column, Entity, Model};
 use crate::infra::storage::entity::user_groups;
 use crate::infra::user_group::outbox;
@@ -79,7 +90,7 @@ impl GroupDeletionRepo for GroupDeletionRepoImpl {
         &self,
         scope: &AccessScope,
         request: &DeletionRequest,
-    ) -> Result<Written<Begun>, DomainError> {
+    ) -> Result<Begun, DomainError> {
         let backend = self.backend();
         let tenant_id = request.tenant_id;
         let (scope, request) = (scope.clone(), request.clone());
@@ -88,21 +99,24 @@ impl GroupDeletionRepo for GroupDeletionRepoImpl {
             Box::new(move |tx: &DbTx<'_>| {
                 Box::pin(async move {
                     let (group_id, replay) = (request.group_id, request.replay.as_ref());
-                    if let Some(answer) = find_answer(tx, tenant_id, replay).await? {
-                        return Ok(Written::Replayed(answer));
+                    if let Some(answer) = find_answer(tx, &scope, tenant_id, replay).await? {
+                        return Ok(Begun::Repeated(answer.into_deletion()?));
                     }
                     let group = visible_group(tx, &scope, tenant_id, group_id).await?;
-                    refuse_other_version(&group, request.expected_version)?;
-                    let begun = if let Some(running) = running_deletion(tx, &group).await? {
-                        Begun::Running(running)
-                    } else {
-                        change_state(tx, &scope, &group, UserGroupState::Deleting).await?;
-                        Begun::Started(insert_deletion(tx, backend, &request).await?)
+                    let running = running_deletion(tx, &group).await?;
+                    let beginning = transition::begin(&group, request.expected_version, running)?;
+                    let (operation_id, begun) = match beginning {
+                        Beginning::Join(running) => (running.operation_id, Begun::Running(running)),
+                        Beginning::Start(change) => {
+                            change_group(tx, &scope, tenant_id, group_id, change).await?;
+                            let started = insert_deletion(tx, backend, &request).await?;
+                            (started.operation_id, Begun::Started(started))
+                        }
                     };
-                    let (Begun::Started(deletion) | Begun::Running(deletion)) = &begun;
-                    let answer = || StoredAnswer::deletion_accepted(deletion);
+                    let answer =
+                        || StoredAnswer::Deletion(DeletionResult::Unfinished { operation_id });
                     store_answer(tx, tenant_id, replay, group_id, answer).await?;
-                    Ok(Written::Fresh(begun))
+                    Ok(begun)
                 })
             })
         })
@@ -112,7 +126,7 @@ impl GroupDeletionRepo for GroupDeletionRepoImpl {
     async fn end(
         &self,
         deletion: &GroupDeletion,
-        blocked: bool,
+        outcome: DeletionOutcome,
         mode: GrantMode,
         replay: Option<&RequestIdentity>,
     ) -> Result<Attempt, DomainError> {
@@ -123,35 +137,33 @@ impl GroupDeletionRepo for GroupDeletionRepoImpl {
             let (outbox, replay) = (Arc::clone(&outbox), replay.clone());
             Box::new(move |tx: &DbTx<'_>| {
                 Box::pin(async move {
-                    let stored = stored_deletion(tx, tenant_id, operation_id).await?;
-                    let (outcome, by_this_attempt) = if let Some(outcome) = stored.outcome {
-                        (outcome, false)
-                    } else {
-                        let stored_mode = load_mode(tx).await?.map(|stored| stored.mode);
-                        if stored_mode != Some(mode.into()) {
-                            return Ok(Attempt::OtherMode(stored_mode));
-                        }
-                        let outcome = if blocked {
-                            DeletionOutcome::Blocked
-                        } else {
-                            DeletionOutcome::Deleted
-                        };
-                        end_deletion(tx, backend, &stored, outcome).await?;
-                        outbox::enqueue(&outbox, tx, &audit_event(stored, outcome)).await?;
-                        (outcome, true)
+                    let deletion = stored_deletion(tx, tenant_id, operation_id).await?;
+                    let (scope, group_id) = (AccessScope::for_tenant(tenant_id), deletion.group_id);
+                    let facts = EndingFacts {
+                        deletion,
+                        stored_mode: load_mode(tx).await?.map(|stored| stored.mode),
+                        group: load_group(tx, &scope, tenant_id, group_id).await?,
                     };
-                    if let Some(request) = &replay {
+                    let attempt = match facts.decide(mode, outcome)? {
+                        Ending::Nothing(attempt) => attempt,
+                        Ending::Keep(change) => {
+                            change_group(tx, &scope, tenant_id, group_id, change).await?;
+                            end_deletion(tx, backend, &outbox, facts.deletion, outcome).await?
+                        }
+                        Ending::Delete => {
+                            delete_group(tx, &scope, tenant_id, group_id).await?;
+                            end_deletion(tx, backend, &outbox, facts.deletion, outcome).await?
+                        }
+                    };
+                    if let (Attempt::Ended { outcome, .. }, Some(request)) = (attempt, &replay) {
                         correct_answer(tx, tenant_id, operation_id, request, outcome).await?;
                     }
-                    Ok(Attempt::Ended {
-                        outcome,
-                        by_this_attempt,
-                    })
+                    Ok(attempt)
                 })
             })
         })
         .await;
-        map_retry_result(backend, ended.map_err(tell_apart))
+        map_retry_result(backend, ended.map_err(constraint_is_internal))
     }
 
     async fn find(
@@ -163,7 +175,7 @@ impl GroupDeletionRepo for GroupDeletionRepoImpl {
         let conn = self.db.conn()?;
         load(&conn, scope, tenant_id, operation_id)
             .await
-            .map_err(|err| tell_apart(err).into_domain())
+            .map_err(TxError::into_domain)
     }
 
     async fn unfinished(
@@ -191,26 +203,28 @@ impl GroupDeletionRepo for GroupDeletionRepoImpl {
         rows.into_iter().map(entity_to_model).collect()
     }
 
+    /// Without the write row of the tenant: the deletion failed because of that row
+    /// often enough. The place in the queue is no part of the state of a deletion.
+    /// Whoever has locked the deletion is about to end it.
     async fn postpone(&self, deletion: &GroupDeletion) -> Result<(), DomainError> {
-        let backend = self.backend();
         let (tenant_id, operation_id) = (deletion.tenant_id, deletion.operation_id);
-        with_tenant_cleanup(&self.db, tenant_id, move || {
-            Box::new(move |tx: &DbTx<'_>| {
-                Box::pin(async move {
-                    let now = database_time(tx, backend, tenant_id).await?;
-                    Entity::update_many()
-                        .col_expr(Column::UpdatedAt, Expr::value(now))
-                        .filter(deletion_key(tenant_id, operation_id).add(is_unfinished()))
-                        .secure()
-                        .scope_with(&AccessScope::for_tenant(tenant_id))
-                        .exec(tx)
-                        .await
-                        .map_err(map_scope_to_tx)?;
-                    Ok(())
-                })
-            })
-        })
-        .await
+        let unfinished = deletion_key(tenant_id, operation_id).add(is_unfinished());
+        let row = Query::select()
+            .column(Column::OperationId)
+            .from(Entity)
+            .cond_where(unfinished.clone())
+            .to_owned();
+        let row = Column::OperationId.in_subquery(without_locked_rows(row));
+        let conn = self.db.conn()?;
+        Entity::update_many()
+            .col_expr(Column::UpdatedAt, database_now(self.backend()))
+            .filter(unfinished.add(row))
+            .secure()
+            .scope_with(&AccessScope::for_tenant(tenant_id))
+            .exec(&conn)
+            .await
+            .map_err(map_scope_err)?;
+        Ok(())
     }
 
     async fn backlog(&self) -> Result<GroupDeletionBacklog, DomainError> {
@@ -237,26 +251,20 @@ impl GroupDeletionRepo for GroupDeletionRepoImpl {
     }
 }
 
-/// Tell a database that gave no answer from stored data that contradict each
-/// other. The first one is an outage, and the next attempt can end the deletion.
-/// The second one is an internal error, and somebody has to look at it. So the
-/// log has the words of the driver. They name the constraint, and no value of a
-/// row.
-///
-/// Contention stays as it is. It has a place of its own in the classification.
-fn tell_apart(err: TxError) -> TxError {
+/// A violated constraint means that the stored data contradict each other. It is
+/// there at every later attempt too, and somebody has to look at it. So it is an
+/// internal error here, and its diagnostic names the constraint. For another
+/// change it would be a conflict with the request.
+fn constraint_is_internal(err: TxError) -> TxError {
     match err {
-        TxError::Db(err) if is_serialization_failure(&err) => TxError::Db(err),
         TxError::Db(err) if err.sql_err().is_some() || is_check_violation(&err) => {
-            tracing::error!(
-                target: "am.lifecycle",
-                error = %err,
-                "the database refuses the deletion of a user group"
-            );
-            DomainError::internal("the deletion of a user group violates a constraint").into()
+            let failure = DbFailure::of(&err);
+            DomainError::internal(format!(
+                "the deletion of a user group violates a constraint: {failure}"
+            ))
+            .into()
         }
-        TxError::Db(err) => TxError::Db(as_outage(err)),
-        domain @ TxError::Domain(_) => domain,
+        other => other,
     }
 }
 
@@ -270,7 +278,8 @@ struct Backlog {
 /// text and no parameter: with a parameter the database could not tell that the
 /// index has every row that is asked for.
 fn is_unfinished() -> SimpleExpr {
-    Expr::cust("state = 0")
+    use sea_orm::sea_query::ExprTrait;
+    Expr::col(Column::State).eq(Expr::Constant(UNFINISHED.into()))
 }
 
 /// The deletion with this id. A stored answer has an id too, and is none.
@@ -348,15 +357,16 @@ async fn insert_deletion(
         correlation_id: request.correlation_id.clone(),
         outcome: None,
     };
+    let operation = KeyedOperation::DeleteGroup(group_id);
     let row = ActiveModel {
         operation_id: ActiveValue::Set(deletion.operation_id),
         tenant_id: ActiveValue::Set(tenant_id),
-        group_id: ActiveValue::Set(Some(group_id)),
-        target_path: ActiveValue::Set(group_path(tenant_id, group_id)),
+        group_id: ActiveValue::Set(group_id),
+        operation: ActiveValue::Set(operation.name().to_owned()),
+        target: ActiveValue::Set(operation.target()),
         actor_id: ActiveValue::Set(request.actor.subject_id),
         actor_type: ActiveValue::Set(request.actor.subject_type.clone()),
         actor_tenant_id: ActiveValue::Set(request.actor.subject_tenant_id),
-        method: ActiveValue::Set("DELETE".to_owned()),
         correlation_id: ActiveValue::Set(request.correlation_id.clone()),
         replay_key: ActiveValue::Set(None),
         payload_hash: ActiveValue::Set(None),
@@ -372,46 +382,15 @@ async fn insert_deletion(
     Ok(deletion)
 }
 
-/// Change the group as `outcome` says and store the outcome.
+/// Store that the deletion is over, with its audit event.
 async fn end_deletion(
     tx: &DbTx<'_>,
     backend: DbBackend,
-    deletion: &GroupDeletion,
+    outbox: &Outbox,
+    deletion: GroupDeletion,
     outcome: DeletionOutcome,
-) -> Result<(), TxError> {
-    let (tenant_id, group_id) = (deletion.tenant_id, deletion.group_id);
-    let scope = AccessScope::for_tenant(tenant_id);
-    let contradiction = |state: &str| {
-        DomainError::internal(format!(
-            "user group {group_id} {state}, but its deletion {} is not over",
-            deletion.operation_id
-        ))
-    };
-    let group = visible_group(tx, &scope, tenant_id, group_id).await;
-    let group = group.map_err(|err| match err {
-        TxError::Domain(DomainError::UserGroupNotFound { .. }) => {
-            contradiction("is not there any more").into()
-        }
-        other => other,
-    })?;
-    if group.state != UserGroupState::Deleting {
-        return Err(contradiction("is not being deleted").into());
-    }
-    match outcome {
-        DeletionOutcome::Blocked => {
-            change_state(tx, &scope, &group, UserGroupState::Active).await?;
-        }
-        DeletionOutcome::Deleted => {
-            delete_links_of_group(tx, tenant_id, group_id).await?;
-            user_groups::Entity::delete_many()
-                .filter(group_key(tenant_id, group_id))
-                .secure()
-                .scope_with(&scope)
-                .exec(tx)
-                .await
-                .map_err(map_scope_to_tx)?;
-        }
-    }
+) -> Result<Attempt, TxError> {
+    let tenant_id = deletion.tenant_id;
     let now = database_time(tx, backend, tenant_id).await?;
     Entity::update_many()
         .col_expr(Column::State, Expr::value(COMPLETED))
@@ -420,28 +399,51 @@ async fn end_deletion(
         .col_expr(Column::ExpiresAt, Expr::value(now + ANSWER_LIFETIME))
         .filter(deletion_key(tenant_id, deletion.operation_id))
         .secure()
-        .scope_with(&scope)
+        .scope_with(&AccessScope::for_tenant(tenant_id))
+        .exec(tx)
+        .await
+        .map_err(map_scope_to_tx)?;
+    outbox::enqueue(outbox, tx, audit_event(deletion, outcome)).await?;
+    Ok(Attempt::Ended {
+        outcome,
+        by_this_attempt: true,
+    })
+}
+
+/// Delete the group with its links.
+async fn delete_group(
+    tx: &DbTx<'_>,
+    scope: &AccessScope,
+    tenant_id: Uuid,
+    group_id: Uuid,
+) -> Result<(), TxError> {
+    delete_links_of_group(tx, tenant_id, group_id).await?;
+    user_groups::Entity::delete_many()
+        .filter(group_key(tenant_id, group_id))
+        .secure()
+        .scope_with(scope)
         .exec(tx)
         .await
         .map_err(map_scope_to_tx)?;
     Ok(())
 }
 
-/// Give the group another state and a new version. When its deletion starts,
-/// the additions that are being checked become out of date too.
-async fn change_state(
+/// Write what a step of the deletion changes in the group.
+async fn change_group(
     tx: &DbTx<'_>,
     scope: &AccessScope,
-    group: &UserGroupModel,
-    to: UserGroupState,
+    tenant_id: Uuid,
+    group_id: Uuid,
+    change: GroupChange,
 ) -> Result<(), TxError> {
-    let membership_revision = match to {
-        UserGroupState::Deleting => group.membership_revision + 1,
-        UserGroupState::Active => group.membership_revision,
-    };
+    let GroupChange {
+        state,
+        version,
+        membership_revision,
+    } = change;
     let updated = user_groups::Entity::update_many()
-        .col_expr(user_groups::Column::State, Expr::value(to.as_smallint()))
-        .col_expr(user_groups::Column::Version, Expr::value(group.version + 1))
+        .col_expr(user_groups::Column::State, Expr::value(state.as_smallint()))
+        .col_expr(user_groups::Column::Version, Expr::value(version))
         .col_expr(
             user_groups::Column::MembershipRevision,
             Expr::value(membership_revision),
@@ -451,23 +453,24 @@ async fn change_state(
             Expr::value(OffsetDateTime::now_utc()),
         )
         .secure()
-        .filter(group_key(group.tenant_id, group.id))
+        .filter(group_key(tenant_id, group_id))
         .scope_with(scope)
         .exec(tx)
         .await
         .map_err(map_scope_to_tx)?;
     if updated.rows_affected != 1 {
         return Err(DomainError::internal(format!(
-            "the change of the state of user group {} changed {} rows",
-            group.id, updated.rows_affected
+            "the change of the state of user group {group_id} changed {} rows",
+            updated.rows_affected
         ))
         .into());
     }
     Ok(())
 }
 
-/// The request with a key has waited for the outcome of the deletion. The 202
-/// that is stored for it since the beginning is not its answer any more.
+/// The request with a key has waited for the outcome of the deletion. That it is
+/// unfinished, which is stored for the request since the beginning, is not its answer
+/// any more.
 async fn correct_answer(
     tx: &DbTx<'_>,
     tenant_id: Uuid,
@@ -479,7 +482,8 @@ async fn correct_answer(
     let answer = request_key(tenant_id, request).add(Column::MonitorId.eq(operation_id));
     match outcome {
         DeletionOutcome::Deleted => {
-            let deleted = answer_to_json(&StoredAnswer::group_deleted(operation_id))?;
+            let deleted = StoredAnswer::Deletion(DeletionResult::Deleted { operation_id });
+            let deleted = answer_to_json(&deleted)?;
             Entity::update_many()
                 .col_expr(Column::Response, Expr::value(deleted))
                 .col_expr(Column::UpdatedAt, Expr::value(OffsetDateTime::now_utc()))
@@ -504,12 +508,11 @@ async fn correct_answer(
 }
 
 fn audit_event(deletion: GroupDeletion, outcome: DeletionOutcome) -> GroupAuditEvent {
-    let event = GroupAuditEvent::group_deleted(
-        deletion.actor,
-        deletion.tenant_id,
-        deletion.group_id,
-        deletion.correlation_id,
-    );
+    let requested_by = RequestedBy {
+        actor: deletion.actor,
+        correlation_id: deletion.correlation_id,
+    };
+    let event = GroupAuditEvent::group_deleted(requested_by, deletion.tenant_id, deletion.group_id);
     match outcome.public_reason() {
         Some(reason) => event.denied(reason),
         None => event,
@@ -535,7 +538,7 @@ fn entity_to_model(row: Model) -> Result<GroupDeletion, DomainError> {
     Ok(GroupDeletion {
         operation_id: row.operation_id,
         tenant_id: row.tenant_id,
-        group_id: row.group_id.ok_or_else(|| broken("group_id"))?,
+        group_id: row.group_id,
         actor: AuditActor {
             subject_id: row.actor_id,
             subject_type: row.actor_type,

@@ -17,7 +17,7 @@
 
 mod common;
 
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -34,6 +34,33 @@ fn build_users_router(h: &Harness) -> axum::Router {
         types_registry_for_users(),
     );
     build_test_router(&services)
+}
+
+/// The answers have the names and addresses of people, so no cache may keep them.
+#[tokio::test]
+async fn no_answer_about_users_is_stored_by_a_cache() {
+    let h = setup_sqlite().await.expect("sqlite");
+    let root = Uuid::new_v4();
+    seed_root(&h, root).await;
+    let router = build_users_router(&h);
+    let users = format!("/account-management/v1/tenants/{root}/users");
+    let user = format!("{users}/{}", Uuid::new_v4());
+    let elsewhere = users.replace(&root.to_string(), &Uuid::new_v4().to_string());
+    let alice = || Some(serde_json::json!({ "username": "alice" }));
+
+    for (method, uri, body, status) in [
+        ("POST", &users, alice(), StatusCode::CREATED),
+        ("GET", &users, None, StatusCode::OK),
+        ("GET", &elsewhere, None, StatusCode::NOT_FOUND),
+        ("PATCH", &user, alice(), StatusCode::NOT_FOUND),
+        ("DELETE", &user, None, StatusCode::NO_CONTENT),
+    ] {
+        let request = json_request(method, uri, body, ctx_for(root));
+        let answer = router.clone().oneshot(request).await.expect("router");
+        assert_eq!(answer.status(), status, "{method} {uri}");
+        let cache = answer.headers().get(header::CACHE_CONTROL);
+        assert_eq!(cache.expect("the header"), "no-store", "{method} {uri}");
+    }
 }
 
 // ─── POST /tenants/{id}/users ────────────────────────────────────────

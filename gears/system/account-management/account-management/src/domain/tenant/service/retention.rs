@@ -621,7 +621,7 @@ impl<R: TenantRepo> TenantService<R> {
                 warn!(
                     target: "am.retention",
                     tenant_id = %row.id,
-                    error = %err,
+                    error = %err.for_log(),
                     "hard_delete db teardown failed"
                 );
                 HardDeleteOutcome::StorageError
@@ -636,13 +636,14 @@ impl<R: TenantRepo> TenantService<R> {
 /// apart.
 fn hard_deletion_event(tenant_id: Uuid, depth: u32) -> AfterCommit {
     // It stands for an event until the platform has an event bus.
-    Box::new(move || {
+    Box::new(move |commit| {
         tracing::info!(
             target: "am.events",
             kind = "hardDeleteCleanupCompleted",
             actor = "system",
             tenant_id = %tenant_id,
             depth,
+            outcome = commit.as_str(),
             "am tenant state changed"
         );
     })

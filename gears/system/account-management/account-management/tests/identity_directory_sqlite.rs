@@ -14,8 +14,9 @@ use std::sync::Arc;
 
 use account_management::infra::storage::entity::user_groups;
 use common::directory::{
-    a_database_that_is_gone_is_an_outage, a_read_of_groups_without_an_answer_is_an_outage,
-    plugin_with, the_plugin_passes_the_suite,
+    a_database_that_is_gone_is_an_outage,
+    a_read_of_groups_without_their_table_is_an_internal_error, plugin_with,
+    the_plugin_passes_the_suite,
 };
 use common::groups::insert_groups;
 use common::membership::TestIdp;
@@ -55,10 +56,10 @@ async fn a_closed_database_is_an_outage() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_missing_table_is_an_outage() {
+async fn a_missing_table_is_an_internal_error() {
     let (harness, ()) = database().await;
     let without_tables = pool("sqlite::memory:", 1).await;
-    a_read_of_groups_without_an_answer_is_an_outage(harness, without_tables).await;
+    a_read_of_groups_without_their_table_is_an_internal_error(harness, without_tables).await;
 }
 
 /// The suite of the contract for a source that can read one record and not the other.

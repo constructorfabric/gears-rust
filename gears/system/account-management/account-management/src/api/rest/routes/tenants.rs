@@ -155,7 +155,9 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
              caller can re-read the post-delete projection (status=`deleted`, \
              `deleted_at` set) via `GET /tenants/{tenant_id}`. 503 with `Retry-After` means \
              that too many changes of user groups, users and tenants were waiting. Nothing \
-             was changed and the request can be repeated.",
+             was changed and the request can be repeated. When the database gave no answer to the \
+             change, the 503 says in `detail` that the change may have been made. A 504 of the \
+             gateway leaves that open too. Read the tenant then.",
         )
         .tag(API_TAG)
         .authenticated()

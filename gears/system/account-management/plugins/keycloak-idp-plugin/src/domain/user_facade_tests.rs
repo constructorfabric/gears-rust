@@ -941,6 +941,92 @@ async fn deprovision_user_with_session_revoke_calls_logout_then_delete() {
     .await;
 }
 
+/// How Keycloak answers any request about a user that the realm does not have.
+fn no_such_user() -> ResponseTemplate {
+    ResponseTemplate::new(404).set_body_json(serde_json::json!({ "error": "User not found" }))
+}
+
+/// Answers with 404 or 410 that say nothing about the user. The first one is Keycloak's
+/// for a realm that is missing or only half restored, and the others come from what
+/// stands before Keycloak while it starts.
+fn no_word_about_the_user() -> [(&'static str, ResponseTemplate); 7] {
+    let json = |body: serde_json::Value| ResponseTemplate::new(404).set_body_json(body);
+    [
+        (
+            "a missing realm",
+            json(serde_json::json!({ "error": "Realm not found." })),
+        ),
+        ("no body", ResponseTemplate::new(404)),
+        (
+            "a page",
+            ResponseTemplate::new(404).set_body_string("<h1>User not found</h1>"),
+        ),
+        (
+            "the bare text",
+            ResponseTemplate::new(404).set_body_string("User not found"),
+        ),
+        (
+            "another field",
+            json(serde_json::json!({ "message": "User not found" })),
+        ),
+        (
+            "a list",
+            json(serde_json::json!(["error", "User not found"])),
+        ),
+        (
+            "gone",
+            ResponseTemplate::new(410)
+                .set_body_json(serde_json::json!({ "error": "User not found" })),
+        ),
+    ]
+}
+
+/// Whoever gets an `Ok` here takes the user's access away. So it needs Keycloak's own
+/// word that the user is gone, in both requests that can say so.
+#[tokio::test]
+async fn deprovision_user_is_not_confirmed_by_any_other_404() {
+    temp_env::async_with_vars([("TEST_REALM_ADMIN_SECRET", Some("ra"))], async {
+        for reads_the_user in [false, true] {
+            for (case, response) in no_word_about_the_user() {
+                let server = MockServer::start().await;
+                mount_token_endpoint(&server, "platform").await;
+                let (tenant_id, user_id, group_id) =
+                    (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+                let user_path = format!("/admin/realms/platform/users/{user_id}");
+                if reads_the_user {
+                    mount_user_binding_returns(&server, "platform", user_id, tenant_id).await;
+                    mount_user_groups(&server, user_id, &[group_id]).await;
+                } else {
+                    Mock::given(method("GET"))
+                        .and(path(user_path.clone()))
+                        .respond_with(response.clone())
+                        .mount(&server)
+                        .await;
+                }
+                Mock::given(method("DELETE"))
+                    .and(path(user_path))
+                    .respond_with(response)
+                    .expect(u64::from(reads_the_user))
+                    .mount(&server)
+                    .await;
+                let metadata = make_metadata("platform", RealmBinding::Shared, group_id, None);
+                let req = deprovision_user_req(tenant_id, Some(metadata), user_id);
+
+                let err = build_facade(&server)
+                    .deprovision_user_inner(&build_system_ctx(Uuid::nil()), &req)
+                    .await
+                    .expect_err(case);
+
+                assert!(
+                    matches!(err, PluginError::UserOpUnavailable { .. }),
+                    "{case}, reads the user: {reads_the_user}: {err:?}"
+                );
+            }
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn deprovision_user_vendor_404_returns_ok() {
     let server = MockServer::start().await;
@@ -968,7 +1054,7 @@ async fn deprovision_user_vendor_404_returns_ok() {
             .await;
         Mock::given(method("DELETE"))
             .and(path(format!("/admin/realms/platform/users/{user_uuid}")))
-            .respond_with(ResponseTemplate::new(404))
+            .respond_with(no_such_user())
             .mount(&server)
             .await;
 
@@ -1139,7 +1225,7 @@ async fn deprovision_user_skips_delete_when_user_absent_in_kc() {
         // to Ok(None) which short-circuits the delete.
         Mock::given(method("GET"))
             .and(path(format!("/admin/realms/platform/users/{user_uuid}")))
-            .respond_with(ResponseTemplate::new(404))
+            .respond_with(no_such_user())
             .mount(&server)
             .await;
         Mock::given(method("DELETE"))
@@ -3856,12 +3942,13 @@ async fn update_user_err_for_write_response(
 #[tokio::test]
 async fn update_user_profile_put_failures_map_to_typed_errors() {
     temp_env::async_with_vars([("TEST_REALM_ADMIN_SECRET", Some("ra"))], async {
-        let cases: [WriteFailureCase; 3] = [
-            (
-                "404 after a concurrent delete",
-                ResponseTemplate::new(404),
-                |e| matches!(e, PluginError::UserOpNotFound { .. }),
-            ),
+        let cases: [WriteFailureCase; 4] = [
+            ("404 after a concurrent delete", no_such_user(), |e| {
+                matches!(e, PluginError::UserOpNotFound { .. })
+            }),
+            ("404 of a proxy", ResponseTemplate::new(404), |e| {
+                matches!(e, PluginError::UserOpUnavailable { .. })
+            }),
             (
                 "400 that is not a read-only refusal",
                 ResponseTemplate::new(400)
@@ -3893,7 +3980,7 @@ async fn update_user_profile_put_failures_map_to_typed_errors() {
 async fn update_user_reset_password_failures_map_to_typed_errors() {
     const PLAINTEXT: &str = "s3cret-value";
     temp_env::async_with_vars([("TEST_REALM_ADMIN_SECRET", Some("ra"))], async {
-        let cases: [WriteFailureCase; 4] = [
+        let cases: [WriteFailureCase; 5] = [
             (
                 "400 password-policy refusal",
                 ResponseTemplate::new(400).set_body_json(serde_json::json!({
@@ -3908,11 +3995,12 @@ async fn update_user_reset_password_failures_map_to_typed_errors() {
                     .set_body_json(serde_json::json!({ "errorMessage": "unknown_error" })),
                 |e| matches!(e, PluginError::UserOpRejected { .. }),
             ),
-            (
-                "404 after a concurrent delete",
-                ResponseTemplate::new(404),
-                |e| matches!(e, PluginError::UserOpNotFound { .. }),
-            ),
+            ("404 after a concurrent delete", no_such_user(), |e| {
+                matches!(e, PluginError::UserOpNotFound { .. })
+            }),
+            ("404 of a proxy", ResponseTemplate::new(404), |e| {
+                matches!(e, PluginError::UserOpUnavailable { .. })
+            }),
             (
                 "500 from KC",
                 ResponseTemplate::new(500).set_body_string("kc boom"),
@@ -3942,7 +4030,7 @@ async fn update_user_absent_user_is_not_found() {
         // Binding read 404s → no usable binding → absent.
         Mock::given(method("GET"))
             .and(path(format!("/admin/realms/platform/users/{user_uuid}")))
-            .respond_with(ResponseTemplate::new(404))
+            .respond_with(no_such_user())
             .mount(&server)
             .await;
 
@@ -4543,8 +4631,14 @@ async fn get_user_projects_a_verified_user_with_one_point_request() {
 async fn get_user_does_not_tell_foreign_records_from_absent_ones() {
     let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
     let responses = [
-        ("absent", ResponseTemplate::new(404)),
-        ("gone", ResponseTemplate::new(410)),
+        ("absent", no_such_user()),
+        (
+            "absent, with a field that this version does not know",
+            ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": "User not found",
+                "error_description": "For more on this error consult the server log.",
+            })),
+        ),
         (
             "bound to another tenant",
             kc_user(
@@ -4625,6 +4719,85 @@ async fn get_user_does_not_tell_foreign_records_from_absent_ones() {
         assert_eq!(admin_calls, [user_read(user_id)], "{case}");
     }
     assert_eq!(details.len(), 1, "every case reads the same: {details:?}");
+}
+
+/// Account Management takes "no such user" as proof: it removes the links of the user
+/// and tells every other gear. So a realm that is missing for a moment, or a proxy that
+/// answers for a Keycloak that is starting, must not look like it.
+#[tokio::test]
+async fn get_user_takes_no_other_404_for_an_absent_user() {
+    let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+    for (case, response) in no_word_about_the_user() {
+        let (result, _) = get_member_with_response(tenant_id, user_id, response).await;
+        let err = result.expect_err(case);
+        assert!(
+            matches!(err, PluginError::UserOpUnavailable { .. }),
+            "{case}: {err:?}"
+        );
+    }
+}
+
+/// The reason tells an operator where to look: the attribute, the field or the setting.
+/// It has no value of the record, because that can say something about a person.
+#[tokio::test]
+async fn an_invalid_record_names_what_to_correct_and_no_value() {
+    let (tenant_id, user_id) = (Uuid::new_v4(), Uuid::new_v4());
+    let bound = tenant_id.to_string();
+    let typed = |user_type: serde_json::Value| {
+        let attributes = serde_json::json!({ "tenant_id": [bound], "user_type": user_type });
+        kc_user(user_id, &attributes)
+    };
+    let record = |field: &str, value: serde_json::Value| {
+        let mut record = serde_json::json!({
+            "id": user_id.to_string(),
+            "username": "alice",
+            "attributes": { "tenant_id": [bound], "user_type": ["user"] },
+        });
+        record[field] = value;
+        ResponseTemplate::new(200).set_body_json(record)
+    };
+    let secret = || serde_json::json!({ "secret": "of a person" });
+    for (case, response, names) in [
+        (
+            "a type that is not admitted",
+            typed(serde_json::json!(["secret"])),
+            "`user_facade.additional_user_types`",
+        ),
+        ("a blank type", typed(serde_json::json!([" "])), "blank"),
+        (
+            "two types",
+            typed(serde_json::json!(["user", "secret"])),
+            "exactly one",
+        ),
+        (
+            "a type outside a list",
+            typed(serde_json::json!("secret")),
+            "exactly one",
+        ),
+        (
+            "a tenant that is no id",
+            kc_user(
+                user_id,
+                &serde_json::json!({ "tenant_id": ["secret"], "user_type": ["user"] }),
+            ),
+            "tenant_id",
+        ),
+        ("an e-mail", record("email", secret()), "`email`"),
+        ("a first name", record("firstName", secret()), "`firstName`"),
+        ("an id", record("id", serde_json::json!("secret")), "`id`"),
+    ] {
+        let (result, _) = get_member_with_response(tenant_id, user_id, response).await;
+        let err = result.expect_err(case);
+        let PluginError::UserOpInvalidRecord { detail } = err else {
+            panic!("{case}: {err:?}");
+        };
+        assert!(detail.contains(names), "{case}: {detail}");
+        assert!(!detail.contains("secret"), "{case}: {detail}");
+        assert!(!detail.contains(&user_id.to_string()), "{case}: {detail}");
+        // Only a type can be admitted by a setting.
+        let setting = detail.contains("additional_user_types");
+        assert_eq!(setting, case == "a type that is not admitted", "{detail}");
+    }
 }
 
 /// A record that cannot be vouched for is not an absent user: an answer of

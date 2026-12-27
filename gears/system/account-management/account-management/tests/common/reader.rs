@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use toolkit_canonical_errors::CanonicalError;
+use toolkit_db::DbError;
 use uuid::Uuid;
 
 use super::driver_log::logged;
@@ -319,7 +320,8 @@ pub async fn a_cancelled_switch_gives_the_answers_back(harness: Harness) {
 pub async fn a_read_inside_a_transaction_is_an_error(harness: Harness) {
     let m = Members::new(harness).await;
     let (resolver, tenant, group) = (m.resolver().await, m.tenant, m.group().await);
-    let inside = m.harness.provider.transaction(move |_| {
+    let db = m.harness.provider.db();
+    let inside = db.transaction_ref_mapped::<_, _, DbError>(move |_| {
         Box::pin(async move {
             let groups = groups_of(&*resolver, tenant, Uuid::new_v4()).await;
             let answer = state_of(&*resolver, tenant, group).await;
@@ -345,12 +347,9 @@ pub async fn a_read_inside_a_transaction_is_an_error(harness: Harness) {
 
 // ── A database that gives no answer ──────────────────────────────────
 
-/// `without_tables` is a pool to an empty database. The driver reports a missing
-/// table as it reports a connection that is lost during a statement.
-pub async fn a_statement_without_an_answer_is_unavailable(
-    harness: Harness,
-    without_tables: Arc<AmDbProvider>,
-) {
+/// `without_tables` is a pool to an empty database. Asking again does not help,
+/// so the answer is no outage, and the log says for each question what is wrong.
+pub async fn a_missing_table_is_inconsistent(harness: Harness, without_tables: Arc<AmDbProvider>) {
     let m = Members::new(harness).await;
     let resolver = resolver(&without_tables, &m.grants, NEVER_REACHED).await;
     let both = async {
@@ -364,8 +363,17 @@ pub async fn a_statement_without_an_answer_is_unavailable(
         assert!(!format!("{groups:?} {answer:?}").contains(text));
         assert!(!log.contains(text), "{log:?}");
     }
-    assert_no_answer(groups);
-    assert_no_answer(answer);
+    let groups = groups.expect_err("no empty set").status_code();
+    let answer = answer.expect_err("not absent").status_code();
+    assert_eq!((groups, answer), (500, 500));
+    let lines = log.errors();
+    let questions = ["get_direct_group_ids", "get_group_state"];
+    assert_eq!(lines.len(), questions.len(), "{log:?}");
+    for (line, question) in lines.into_iter().zip(questions) {
+        for named in [question, "unclassified database error: database (code "] {
+            assert!(line.contains(named), "{named}: {line}");
+        }
+    }
 }
 
 // ── More than one pool, and a pool without a free connection ─────────
@@ -396,7 +404,8 @@ async fn take_connection(provider: &Arc<AmDbProvider>) -> (oneshot::Sender<()>, 
     let (release, released) = oneshot::channel::<()>();
     let provider = Arc::clone(provider);
     let holder = tokio::spawn(async move {
-        let held = provider.transaction(move |_| {
+        let db = provider.db();
+        let held = db.transaction_ref_mapped::<_, _, DbError>(move |_| {
             Box::pin(async move {
                 taken.send(()).expect("somebody waits");
                 released.await.ok();

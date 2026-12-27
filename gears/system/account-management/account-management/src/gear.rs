@@ -19,8 +19,9 @@
 //! - `serve`: runs the bootstrap saga (with its `idp_wait_timeout` and `strict`
 //!   policy), then retention/reaper/integrity/conversion/retirement ticks under
 //!   one shared cancel-token, and reports ready. A panic in any tick cancels the
-//!   rest so the runtime sees an abort, not a clean shutdown. However it ends, it
-//!   stops the outbox last.
+//!   rest, and `serve` ends with an error when the process stops. Until then the
+//!   outbox goes on, because the requests do. However it ends, it stops the outbox
+//!   last.
 //!
 //! Hard dep on tenant-resolver: the in-crate `tr_plugin` publishes the TR
 //! contract from AM's local DB to avoid a cross-gear read fan-out. Trade-off:
@@ -33,6 +34,7 @@
 
 use std::sync::{Arc, OnceLock};
 
+use anyhow::Context as _;
 use parking_lot::Mutex;
 
 use async_trait::async_trait;
@@ -43,7 +45,7 @@ use toolkit::api::OpenApiRegistry;
 use toolkit::contracts::DatabaseCapability;
 use toolkit::lifecycle::ReadySignal;
 use toolkit::{Gear, GearCtx, RestApiCapability};
-use toolkit_db::outbox::OutboxHandle;
+use toolkit_db::outbox::{Outbox, OutboxHandle};
 use tracing::info;
 
 use crate::api::rest::routes as rest_routes;
@@ -54,7 +56,7 @@ use identity_resolver_sdk::{
     IdentityResolverPluginSpecV1,
 };
 
-use crate::config::{AccountManagementConfig, UserGroupsConfig};
+use crate::config::{AccountManagementConfig, IdentityPluginConfig, UserGroupsConfig};
 use crate::domain::bootstrap::BootstrapService;
 use crate::domain::conversion::repo::ConversionRepo;
 use crate::domain::conversion::service::{ConversionScope, ConversionService};
@@ -91,7 +93,7 @@ use crate::gts::plugin_instance;
 use crate::identity_plugin::{DIRECTORY_SEGMENT, DirectoryPlugin, FACTS_SEGMENT, FactsPlugin};
 use crate::infra::idp::LazyIdpProvider;
 use crate::infra::lease::LeaseManager;
-use crate::infra::metrics::build_default_adapter;
+use crate::infra::metrics::{AmMetricsMeter, build_default_adapter};
 use crate::infra::retirement::RetirementSweep;
 use crate::infra::rg::{RgResourceOwnershipChecker, RgUserGroupGuard};
 use crate::infra::storage::integrity::coordinator::IntegrityCoordinator;
@@ -114,6 +116,12 @@ use types_registry_sdk::GtsId;
 type ConcreteService = TenantService<TenantRepoImpl>;
 
 const ROOT_BINDING_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the stop waits for the writes that have begun. One of them can wait
+/// ten seconds for a lock. It counts from the beginning of the stop, so the time
+/// that the background tasks need is a part of it. The other half of
+/// `stop_timeout` is for the outbox after it.
+const WRITES_END_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Bootstrap dependencies captured in `init()` and consumed by `serve`.
 /// Separating validation (fast, in `init`) from execution (slow,
@@ -262,9 +270,10 @@ impl AccountManagementGear {
         }
     }
 
-    /// Lifecycle entry. Runs [`Self::run_background_tasks`] and then stops the
-    /// outbox of user groups, also when a task or the bootstrap failed. The
-    /// workers of the outbox do not listen to `cancel`.
+    /// Lifecycle entry. Runs [`Self::run_background_tasks`], waits for the writes
+    /// that have begun and then stops the outbox of user groups, also when a task
+    /// or the bootstrap failed. The workers of the outbox do not listen to
+    /// `cancel`.
     ///
     /// The runtime aborts this when it takes longer than `stop_timeout`. So the
     /// handle of the outbox is here from the beginning: whatever ends this
@@ -279,7 +288,18 @@ impl AccountManagementGear {
         ready: ReadySignal,
     ) -> anyhow::Result<()> {
         let outbox = self.user_group_outbox.lock().take();
-        let result = self.run_background_tasks(cancel, ready).await;
+        let tasks = self.run_background_tasks(cancel.clone(), ready);
+        let (result, stopped) = run_and_see_stop(tasks, &cancel).await;
+        let until = stopped + WRITES_END_WITHIN;
+        if let Some(repo) = self.repo.get()
+            && !repo.provider().finish_writes(until).await
+        {
+            tracing::warn!(
+                target: "am.lifecycle",
+                "changes of user groups, of user deletions or of tenants are still in the \
+                 database while account management stops; nobody will say whether they were made"
+            );
+        }
         if let Some(outbox) = outbox {
             outbox.stop().await;
         }
@@ -288,7 +308,7 @@ impl AccountManagementGear {
 
     /// Spawns retention/reaper/integrity/conversion/retirement ticks
     /// under a shared child token of `cancel`; a panic in one task cancels
-    /// the rest so the runtime sees the abort instead of a clean shutdown.
+    /// the rest, see [`run_until_stop`].
     #[allow(
         clippy::cognitive_complexity,
         reason = "five symmetric tick-task spawns (retention, reaper, integrity, conversion, retirement), each with its own logging"
@@ -405,7 +425,12 @@ impl AccountManagementGear {
                                 "hard_delete_batch tick"
                             );
                         }
-                        delete_expired_user_group_rows(&retention_groups, &retention_members).await;
+                        delete_expired_user_group_rows(
+                            &retention_groups,
+                            &retention_members,
+                            &retention_cancel,
+                        )
+                        .await;
                     }
                 }
             }
@@ -586,7 +611,7 @@ impl AccountManagementGear {
             "account-management background ticks started"
         );
 
-        let ended = join_background_tasks(
+        let ended = run_until_stop(
             [
                 ("retention", retention_handle),
                 ("reaper", reaper_handle),
@@ -595,6 +620,7 @@ impl AccountManagementGear {
                 ("retirement", retirement_handle),
             ],
             &tasks_cancel,
+            &cancel,
         )
         .await;
         info!(
@@ -603,6 +629,38 @@ impl AccountManagementGear {
         );
         ended
     }
+}
+
+/// Run `work` to its end. The time is that of the `stop`, or that of the end when
+/// it came first.
+async fn run_and_see_stop<T>(
+    work: impl Future<Output = T>,
+    stop: &CancellationToken,
+) -> (T, tokio::time::Instant) {
+    let mut work = std::pin::pin!(work);
+    tokio::select! {
+        biased;
+        result = &mut work => return (result, tokio::time::Instant::now()),
+        () = stop.cancelled() => {}
+    }
+    let stopped = tokio::time::Instant::now();
+    (work.await, stopped)
+}
+
+/// Run the background `tasks` until `stop`. When one of them has panicked, the
+/// others end too, and nothing else happens until `stop`: `serve` stops the outbox
+/// after this, and the process goes on with requests whose audit events the outbox
+/// delivers.
+async fn run_until_stop<const N: usize>(
+    tasks: [(&'static str, JoinHandle<()>); N],
+    cancel: &CancellationToken,
+    stop: &CancellationToken,
+) -> anyhow::Result<()> {
+    let ended = join_background_tasks(tasks, cancel).await;
+    if ended.is_err() {
+        stop.cancelled().await;
+    }
+    ended
 }
 
 /// Wait for the first of the `tasks` that ends, cancel the others and wait for
@@ -629,14 +687,16 @@ async fn join_background_tasks<const N: usize>(
 
 /// Delete the stored answers of user-group requests that have expired, and the
 /// removals of members that no addition can have missed any more. Such rows no
-/// longer count, so a failure can wait for the next tick.
+/// longer count, so a failure can wait for the next tick, and so can the rest when
+/// `stop` is cancelled.
 async fn delete_expired_user_group_rows(
     groups: &UserGroupService,
     members: &UserGroupMembershipService,
+    stop: &CancellationToken,
 ) {
     for (rows, deleted) in [
-        ("answers", groups.delete_expired_operations().await),
-        ("removals", members.delete_old_removals().await),
+        ("answers", groups.delete_expired_operations(stop).await),
+        ("removals", members.delete_old_removals(stop).await),
     ] {
         match deleted {
             Ok(0) => {}
@@ -661,8 +721,8 @@ async fn delete_expired_user_group_rows(
 /// cancel-token shutdown returns `Ok(())` — so we surface it as an
 /// `error!` log and propagate as an `anyhow` error.
 ///
-/// The error ends `serve`, but not the process, which goes on answering
-/// requests. So the log says what is missing from now on.
+/// The process goes on answering requests. So the log says what is missing from now
+/// on.
 fn check_task_join(
     name: &'static str,
     res: Result<(), tokio::task::JoinError>,
@@ -675,9 +735,9 @@ fn check_task_join(
                 task = name,
                 error = %e,
                 "a background task of account management has panicked, and the others stop with \
-                 it: until this process is restarted it delivers no audit events of user groups, \
-                 sweeps no unfinished deletions of users and user groups, and runs no retention, \
-                 reaper, integrity check or conversion cleanup"
+                 it: until this process is restarted it sweeps no unfinished deletions of users \
+                 and user groups, and runs no retention, reaper, integrity check or conversion \
+                 cleanup. The audit events of user groups are still delivered"
             );
             Err(anyhow::anyhow!("{name} task panicked: {e}"))
         }
@@ -736,12 +796,12 @@ impl Gear for AccountManagementGear {
         // allocation. The cost is acceptable for AM's emit volume
         // (bootstrap / retention / integrity loops, not request-hot).
         //
-        // Embedders that flip the global meter provider AFTER AM
-        // init has run MUST re-call `install_facade_bridge` (via
-        // `domain::metrics::install_facade_bridge(build_default_adapter())`)
-        // to rebind the instruments — the OTel instruments AmMetricsMeter
-        // caches at construction stay bound to whichever provider was
-        // global at install time.
+        // Embedders MUST install the global meter provider BEFORE AM
+        // init. The OTel instruments AmMetricsMeter caches at construction
+        // stay bound to whichever provider was global then, and the
+        // sweeps, the grant guard and the reader of user groups keep this
+        // adapter for the life of the process. A later call of
+        // `install_facade_bridge` does not reach them.
         //
         // `install_facade_bridge` returns `false` if it replaced a
         // previously-installed bridge — typically a parallel test
@@ -1044,8 +1104,6 @@ impl Gear for AccountManagementGear {
         let user_enforcer = enforcer.clone();
         let service_account_enforcer = enforcer.clone();
         let user_group_enforcer = enforcer.clone();
-        let user_group_membership_enforcer = enforcer.clone();
-        let directory_enforcer = enforcer.clone();
         let metadata_enforcer = enforcer.clone();
         let conversion_enforcer = enforcer.clone();
         // Snapshot `cfg.listing.max_top` before `cfg` moves into
@@ -1150,7 +1208,7 @@ impl Gear for AccountManagementGear {
         // pipeline. If `init` fails below, dropping the handle stops it.
         let user_group_outbox = crate::infra::user_group::outbox::start(db.db())
             .await
-            .map_err(|e| anyhow::anyhow!("user group outbox failed to start: {e}"))?;
+            .context("user group outbox failed to start")?;
 
         // Build the user-operations domain service alongside the
         // conversion service. Shares the same `TenantRepoImpl` for
@@ -1173,6 +1231,10 @@ impl Gear for AccountManagementGear {
                 Arc::clone(&idp),
                 Arc::clone(&request_registry),
                 user_enforcer,
+                // Records each deletion before the IdP call, so a retry or the
+                // sweep can finish one the IdP has already carried out and a
+                // DELETE for a user the tenant does not have stays a no-op.
+                Arc::clone(&pending_deprovisions),
             )
             // Wire RG-membership cleanup so `delete_user` removes
             // dangling rows from RG's `resource_group_membership` table
@@ -1185,36 +1247,11 @@ impl Gear for AccountManagementGear {
             // Tell other gears' principal-lifecycle hooks the user is
             // gone, so their state keyed by the user goes with it.
             .with_principal_lifecycle(Arc::clone(&principal_lifecycle))
-            // Record each deletion before the IdP call, so a retry or the
-            // sweep can finish one the IdP has already carried out and a
-            // DELETE for a user the tenant does not have stays a no-op.
-            .with_pending_deprovisions(Arc::clone(&pending_deprovisions))
             // Plumb the per-deployment `listing.max_top` so the user
             // listing surface honors the operator knob uniformly with
             // tenant / conversion / metadata listings.
             .with_listing_max_top(listing_max_top),
         );
-        let user_point_read = UserPointRead::new(
-            Arc::clone(&repo) as Arc<dyn TenantRepo>,
-            Arc::clone(&idp),
-            Arc::clone(&request_registry),
-        );
-        let user_deletion_sweep = UserDeletionSweep::new(
-            Arc::clone(&user_service),
-            Arc::clone(&pending_deprovisions),
-            user_point_read.clone(),
-            Arc::clone(&platform_registry),
-            Arc::clone(&metrics) as _,
-        );
-        let orphan_report = OrphanReport::new(
-            Arc::new(LinkedUserRepoImpl::new(Arc::clone(&db))),
-            pending_deprovisions,
-            user_point_read.clone(),
-            Arc::clone(&platform_registry),
-            Arc::clone(&metrics) as _,
-            user_groups_cfg.orphan_check_batch,
-        );
-
         // Build the service-account domain service. Shares the same
         // `TenantRepoImpl` + request registry client the user service uses
         // for the tenant guard, and the same resolved `IdpPluginClient`
@@ -1229,93 +1266,24 @@ impl Gear for AccountManagementGear {
             service_account_enforcer,
         ));
 
-        // The gears of this process published their grant guards before this
-        // `init`. Their clients are looked up in `post_init`, once every gear
-        // has bound them.
-        let user_group_grants = Arc::new(
-            PublishedGrantGuard::new(
-                user_groups_cfg.grants.mode,
-                std::time::Duration::from_millis(user_groups_cfg.grants.guard_timeout_ms),
-                ctx.admitted_plugin_instances::<UserGroupGrantGuardSpecV1>(),
-            )
-            .with_metrics(Arc::clone(&metrics) as _),
-        );
-
-        let user_group_repo: Arc<dyn UserGroupRepo> = Arc::new(UserGroupRepoImpl::new(
-            Arc::clone(&db),
-            Arc::clone(user_group_outbox.outbox()),
-        ));
-
-        // The Identity Resolver looks for its plugins after every `init`, so
-        // nothing here asks for it. The one for complete facts answers when
-        // `post_init` below has accepted the grant mode.
-        if identity_plugin_cfg.enabled {
-            let facts: Arc<dyn IdentityResolverPluginBackend> =
-                Arc::new(FactsPlugin::new(UserGroupReader::new(
-                    Arc::new(MembershipReadRepoImpl::new(Arc::clone(&db))),
-                    Arc::clone(&user_group_grants) as _,
-                    std::time::Duration::from_millis(user_groups_cfg.read_timeout_ms),
-                    Arc::clone(&metrics) as _,
-                )));
-            bind_to_own_instances::<IdentityResolverPluginSpecV1, _>(ctx, &facts)?;
-            let directory: Arc<dyn IdentityDirectoryPluginBackend> =
-                Arc::new(DirectoryPlugin::new(DirectoryService::new(
-                    user_point_read.clone(),
-                    Arc::clone(&repo) as _,
-                    Arc::clone(&user_group_repo),
-                    directory_enforcer,
-                )));
-            bind_to_own_instances::<IdentityDirectoryPluginSpecV1, _>(ctx, &directory)?;
-            info!(
-                vendor = %identity_plugin_cfg.vendor,
-                priority = identity_plugin_cfg.priority,
-                "account management is a provider behind the Identity Resolver"
-            );
-        } else {
-            report_identity_plugin_off(&user_groups_cfg);
-        }
-
-        let user_group_service = Arc::new(UserGroupService::new(
-            Arc::clone(&repo) as Arc<dyn TenantRepo>,
-            Arc::clone(&user_group_repo),
-            user_group_enforcer.clone(),
-            listing_max_top,
-            user_groups_cfg.enabled,
-        ));
-        let group_deletions: Arc<dyn GroupDeletionRepo> = Arc::new(GroupDeletionRepoImpl::new(
-            Arc::clone(&db),
-            Arc::clone(user_group_outbox.outbox()),
-        ));
-        let user_group_deletion_service = Arc::new(UserGroupDeletionService::new(
-            Arc::clone(&repo) as Arc<dyn TenantRepo>,
-            Arc::clone(&group_deletions),
-            Arc::clone(&user_group_grants) as _,
-            user_group_enforcer,
-        ));
-        let retirement_sweep = Arc::new(RetirementSweep::new(
-            user_deletion_sweep,
-            UserGroupDeletionSweep::new(
-                Arc::clone(&user_group_deletion_service),
-                group_deletions,
+        let user_groups = wire_user_groups(
+            ctx,
+            UserGroupInputs {
+                config: user_groups_cfg,
+                identity_plugin: identity_plugin_cfg,
+                listing_max_top,
+                db: Arc::clone(&db),
+                repo: Arc::clone(&repo),
+                idp: Arc::clone(&idp),
+                request_registry: Arc::clone(&request_registry),
+                platform_registry: Arc::clone(&platform_registry),
+                enforcer: user_group_enforcer,
                 metrics,
-            ),
-            orphan_report,
-            LeaseManager::new(db.db()),
-        ));
-        let user_group_membership_service = Arc::new(UserGroupMembershipService::new(
-            Arc::clone(&repo) as Arc<dyn TenantRepo>,
-            user_group_repo,
-            Arc::new(UserGroupMembershipRepoImpl::new(
-                Arc::clone(&db),
-                Arc::clone(user_group_outbox.outbox()),
-                AdmissionLimits::new(user_groups_cfg.max_groups_per_user),
-            )),
-            user_point_read,
-            Arc::clone(&user_group_grants) as _,
-            user_group_membership_enforcer,
-            listing_max_top,
-            user_groups_cfg.enabled,
-        ));
+                outbox: Arc::clone(user_group_outbox.outbox()),
+                user_service: Arc::clone(&user_service),
+                user_deletions: pending_deprovisions,
+            },
+        )?;
 
         // Metadata always uses the request registry, independently of `idp.required`.
         // The production adapter reads effective `inheritance_policy` for each caller;
@@ -1392,7 +1360,7 @@ impl Gear for AccountManagementGear {
                 )
             })?;
         self.user_group_service
-            .set(Arc::clone(&user_group_service))
+            .set(Arc::clone(&user_groups.groups))
             .map_err(|_| {
                 anyhow::anyhow!(
                     "{} gear already initialized (user-group service)",
@@ -1400,7 +1368,7 @@ impl Gear for AccountManagementGear {
                 )
             })?;
         self.user_group_deletion_service
-            .set(Arc::clone(&user_group_deletion_service))
+            .set(Arc::clone(&user_groups.deletions))
             .map_err(|_| {
                 anyhow::anyhow!(
                     "{} gear already initialized (user-group deletion service)",
@@ -1408,7 +1376,7 @@ impl Gear for AccountManagementGear {
                 )
             })?;
         self.user_group_membership_service
-            .set(Arc::clone(&user_group_membership_service))
+            .set(Arc::clone(&user_groups.memberships))
             .map_err(|_| {
                 anyhow::anyhow!(
                     "{} gear already initialized (user-group membership service)",
@@ -1423,19 +1391,21 @@ impl Gear for AccountManagementGear {
                     Self::MODULE_NAME
                 )
             })?;
-        self.retirement_sweep.set(retirement_sweep).map_err(|_| {
+        self.retirement_sweep.set(user_groups.sweep).map_err(|_| {
             anyhow::anyhow!(
                 "{} gear already initialized (retirement sweep)",
                 Self::MODULE_NAME
             )
         })?;
         *self.user_group_outbox.lock() = Some(user_group_outbox);
-        self.user_group_grants.set(user_group_grants).map_err(|_| {
-            anyhow::anyhow!(
-                "{} gear already initialized (user-group grants)",
-                Self::MODULE_NAME
-            )
-        })?;
+        self.user_group_grants
+            .set(user_groups.grants)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "{} gear already initialized (user-group grants)",
+                    Self::MODULE_NAME
+                )
+            })?;
         // Publish the concrete `TenantRepoImpl` so `serve()` can
         // construct the `IntegrityCoordinator` (which needs
         // `repo.provider()` to materialize a `LeaseManager`). The
@@ -1467,9 +1437,9 @@ impl Gear for AccountManagementGear {
                 Arc::clone(&tenant_service),
                 Arc::clone(&user_service),
                 Arc::clone(&service_account_service),
-                Arc::clone(&user_group_service),
-                Arc::clone(&user_group_deletion_service),
-                Arc::clone(&user_group_membership_service),
+                user_groups.groups,
+                user_groups.deletions,
+                user_groups.memberships,
                 Arc::clone(&metadata_service),
             ));
         ctx.client_hub()
@@ -1498,10 +1468,178 @@ impl Gear for AccountManagementGear {
     }
 }
 
+/// What [`wire_user_groups`] needs from `init`.
+struct UserGroupInputs {
+    config: UserGroupsConfig,
+    identity_plugin: IdentityPluginConfig,
+    listing_max_top: u32,
+    db: Arc<AmDbProvider>,
+    repo: Arc<TenantRepoImpl>,
+    idp: Arc<dyn IdpPluginClient>,
+    request_registry: Arc<dyn types_registry_sdk::TypesRegistryApi>,
+    platform_registry: Arc<dyn types_registry_sdk::PlatformTypesRegistryApi>,
+    enforcer: PolicyEnforcer,
+    metrics: Arc<AmMetricsMeter>,
+    /// Of the running pipeline. It takes the audit events.
+    outbox: Arc<Outbox>,
+    user_service: Arc<UserService>,
+    /// The records that `user_service` writes.
+    user_deletions: Arc<dyn PendingDeprovisionRepo>,
+}
+
+/// What `init` publishes of the user groups.
+struct UserGroupWiring {
+    groups: Arc<UserGroupService>,
+    deletions: Arc<UserGroupDeletionService>,
+    memberships: Arc<UserGroupMembershipService>,
+    /// For the grant mode in `post_init`.
+    grants: Arc<PublishedGrantGuard>,
+    /// For `serve`.
+    sweep: Arc<RetirementSweep>,
+}
+
+/// Wire the user groups, the plugins behind the Identity Resolver and the sweep over
+/// unfinished deletions.
+///
+/// What depends on what:
+///
+/// * The outbox runs and the user service is built before this. Every repository that
+///   commits audit events takes that one outbox, and the sweep goes on with the
+///   deletions that the user service has recorded.
+/// * The grant guards were published before `init`, and the documents are taken here.
+///   Their clients are looked up in `post_init`, once every gear has bound them. Until
+///   then the grants answer every question as unavailable.
+/// * The reader and the services share these grants, so all of them see the mode that
+///   `post_init` accepts.
+/// * The plugins are bound here and not later, because the Identity Resolver looks for
+///   them after every `init`. This is the only step that can fail.
+fn wire_user_groups(ctx: &GearCtx, inputs: UserGroupInputs) -> anyhow::Result<UserGroupWiring> {
+    let UserGroupInputs {
+        config,
+        identity_plugin,
+        listing_max_top,
+        db,
+        repo,
+        idp,
+        request_registry,
+        platform_registry,
+        enforcer,
+        metrics,
+        outbox,
+        user_service,
+        user_deletions,
+    } = inputs;
+    let tenants: Arc<dyn TenantRepo> = repo;
+    let point_read = UserPointRead::new(Arc::clone(&tenants), idp, request_registry);
+
+    let grants = Arc::new(
+        PublishedGrantGuard::new(
+            config.grants.mode,
+            std::time::Duration::from_millis(config.grants.guard_timeout_ms),
+            ctx.admitted_plugin_instances::<UserGroupGrantGuardSpecV1>(),
+        )
+        .with_metrics(Arc::clone(&metrics) as _),
+    );
+    let group_repo: Arc<dyn UserGroupRepo> =
+        Arc::new(UserGroupRepoImpl::new(Arc::clone(&db), Arc::clone(&outbox)));
+
+    if identity_plugin.enabled {
+        let facts: Arc<dyn IdentityResolverPluginBackend> =
+            Arc::new(FactsPlugin::new(UserGroupReader::new(
+                Arc::new(MembershipReadRepoImpl::new(Arc::clone(&db))),
+                Arc::clone(&grants) as _,
+                std::time::Duration::from_millis(config.read_timeout_ms),
+                Arc::clone(&metrics) as _,
+            )));
+        bind_to_own_instances::<IdentityResolverPluginSpecV1, _>(ctx, &facts)?;
+        let directory: Arc<dyn IdentityDirectoryPluginBackend> =
+            Arc::new(DirectoryPlugin::new(DirectoryService::new(
+                point_read.clone(),
+                Arc::clone(&tenants),
+                Arc::clone(&group_repo),
+                enforcer.clone(),
+            )));
+        bind_to_own_instances::<IdentityDirectoryPluginSpecV1, _>(ctx, &directory)?;
+        info!(
+            target: "am.lifecycle",
+            vendor = %identity_plugin.vendor,
+            priority = identity_plugin.priority,
+            "account management is a provider behind the Identity Resolver"
+        );
+    } else {
+        report_identity_plugin_off(&config);
+    }
+
+    let groups = Arc::new(UserGroupService::new(
+        Arc::clone(&tenants),
+        Arc::clone(&group_repo),
+        enforcer.clone(),
+        listing_max_top,
+        config.enabled,
+    ));
+    let deletion_repo: Arc<dyn GroupDeletionRepo> = Arc::new(GroupDeletionRepoImpl::new(
+        Arc::clone(&db),
+        Arc::clone(&outbox),
+    ));
+    let deletions = Arc::new(UserGroupDeletionService::new(
+        Arc::clone(&tenants),
+        Arc::clone(&deletion_repo),
+        Arc::clone(&grants) as _,
+        enforcer.clone(),
+    ));
+    let memberships = Arc::new(UserGroupMembershipService::new(
+        tenants,
+        group_repo,
+        Arc::new(UserGroupMembershipRepoImpl::new(
+            Arc::clone(&db),
+            outbox,
+            AdmissionLimits::new(config.max_groups_per_user),
+        )),
+        point_read.clone(),
+        Arc::clone(&grants) as _,
+        enforcer,
+        listing_max_top,
+        config.enabled,
+    ));
+
+    let sweep = Arc::new(RetirementSweep::new(
+        UserDeletionSweep::new(
+            user_service,
+            Arc::clone(&user_deletions),
+            point_read.clone(),
+            Arc::clone(&platform_registry),
+            Arc::clone(&metrics) as _,
+        ),
+        UserGroupDeletionSweep::new(
+            Arc::clone(&deletions),
+            deletion_repo,
+            Arc::clone(&metrics) as _,
+        ),
+        OrphanReport::new(
+            Arc::new(LinkedUserRepoImpl::new(Arc::clone(&db))),
+            user_deletions,
+            point_read,
+            platform_registry,
+            Arc::clone(&metrics) as _,
+            config.orphan_check_batch,
+        ),
+        LeaseManager::new(db.db()),
+        metrics,
+    ));
+    Ok(UserGroupWiring {
+        groups,
+        deletions,
+        memberships,
+        grants,
+        sweep,
+    })
+}
+
 /// Leave a line that AM is no provider behind the Identity Resolver, and a warning if
 /// this deployment uses the user groups of AM.
 fn report_identity_plugin_off(user_groups: &UserGroupsConfig) {
     info!(
+        target: "am.lifecycle",
         "the plugins for the Identity Resolver are disabled by config; set \
          `account-management.identity_plugin.enabled = true` to make account management a \
          provider of users and groups"
@@ -1509,6 +1647,7 @@ fn report_identity_plugin_off(user_groups: &UserGroupsConfig) {
     let grant_mode = user_groups.grants.mode;
     if user_groups.enabled || grant_mode == GrantMode::Required {
         tracing::warn!(
+            target: "am.lifecycle",
             user_groups_enabled = user_groups.enabled,
             %grant_mode,
             "user groups are in use and `account-management.identity_plugin.enabled` is off: \

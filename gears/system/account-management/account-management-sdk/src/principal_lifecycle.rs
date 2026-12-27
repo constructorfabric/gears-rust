@@ -184,9 +184,11 @@ pub enum PrincipalLifecycleHookError {
     /// delivered again on retry.
     #[error("retryable: {detail}")]
     Retryable { detail: String },
-    /// Permanent — retrying will not help without operator action. The
-    /// operation fails as an internal error (HTTP 500; when a hard delete
+    /// Permanent — retrying will not help without operator action. A tenant
+    /// erasure fails as an internal error (HTTP 500; when a hard delete
     /// delivers `TenantErased` again, the tenant is parked for an operator).
+    /// The deletion of a user fails as after [`Self::Retryable`], because the
+    /// user is deleted by then, and AM delivers the event again later.
     #[error("terminal: {detail}")]
     Terminal { detail: String },
 }

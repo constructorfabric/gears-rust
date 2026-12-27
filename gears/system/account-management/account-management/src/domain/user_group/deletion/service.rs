@@ -7,23 +7,24 @@
 
 use std::sync::Arc;
 
-use account_management_sdk::{UserGroupWriteOptions, reason};
+use account_management_sdk::UserGroupWriteOptions;
 use authz_resolver_sdk::PolicyEnforcer;
-use tokio::time::Instant;
+use tokio::time::{Instant, timeout_at};
 use toolkit_macros::domain_model;
 use toolkit_security::{AccessScope, SecurityContext};
 use uuid::Uuid;
 
 use super::model::{
-    Attempt, Begun, DeletionOutcome, DeletionRequest, GroupDeletion, REQUEST_LIMIT,
+    Attempt, Begun, DeletionOutcome, DeletionRequest, DeletionResult, GroupDeletion, REQUEST_LIMIT,
 };
 use super::repo::GroupDeletionRepo;
-use crate::domain::error::DomainError;
+use crate::domain::error::{DomainError, UserGroupConflictReason};
 use crate::domain::tenant::repo::TenantRepo;
-use crate::domain::user_group::audit::{self, GroupAuditEvent};
+use crate::domain::user_group::audit::{GroupAuditEvent, Operation};
 use crate::domain::user_group::grants::{GrantAuthority, StoredGrantMode, report_other_mode};
-use crate::domain::user_group::replay::{RequestIdentity, Written, group_path};
-use crate::domain::user_group::service::{pep, require_active_tenant};
+use crate::domain::user_group::replay::{KeyedOperation, RequestIdentity, Written, name_the_key};
+use crate::domain::user_group::service::{enter, pep};
+use crate::domain::util::correlation::correlation_id;
 
 /// The deletion of user groups. It works also in a deployment that does not use
 /// the user groups of AM any more.
@@ -52,23 +53,26 @@ impl UserGroupDeletionService {
     }
 
     /// Delete a group that still has `expected_version`, unless something
-    /// depends on it. The result has the outcome `Deleted`, or none yet: then
-    /// the sweep goes on with the deletion.
+    /// depends on it.
     ///
     /// Once the deletion is stored, only a blocker is an error. Whatever else
     /// goes wrong leaves it unfinished, and so does the end of
-    /// [`REQUEST_LIMIT`].
+    /// [`REQUEST_LIMIT`]. The limit counts from the call.
     ///
     /// # Errors
     ///
     /// * [`DomainError::CrossTenantDenied`] when the policy refuses.
     /// * [`DomainError::NotFound`] when the tenant is absent or outside the
     ///   caller's scope.
-    /// * [`DomainError::Validation`] when the tenant is not active or the
-    ///   idempotency key is not valid.
+    /// * [`DomainError::TenantNotActive`] when the tenant is not active.
+    /// * [`DomainError::Validation`] when the idempotency key is not valid.
     /// * [`DomainError::UserGroupConflict`] with `USER_GROUP_HAS_ASSIGNMENTS`
     ///   when the group has a role or a reservation for one. It is active again
     ///   and has a new version.
+    /// * [`DomainError::ServiceUnavailable`] when the time is over before the
+    ///   deletion is stored. It is [`DomainError::outcome_unknown`] if the store
+    ///   was asked already: it goes on without the request, and if the deletion was
+    ///   stored, the sweep ends it.
     /// * The errors of [`GroupDeletionRepo::begin`].
     pub async fn delete(
         &self,
@@ -77,23 +81,28 @@ impl UserGroupDeletionService {
         group_id: Uuid,
         expected_version: i64,
         options: UserGroupWriteOptions,
-    ) -> Result<Written<GroupDeletion>, DomainError> {
+    ) -> Result<Written<DeletionResult>, DomainError> {
         let until = Instant::now() + REQUEST_LIMIT;
         let (begun, replay) = self
-            .begin(ctx, tenant_id, group_id, expected_version, options)
+            .begin(ctx, tenant_id, group_id, expected_version, options, until)
             .await
             .inspect_err(|err| {
-                GroupAuditEvent::new(ctx, audit::DELETE, tenant_id, Some(group_id))
+                GroupAuditEvent::new(ctx, Operation::DeleteGroup, tenant_id, Some(group_id))
                     .refused(err)
                     .log();
-            })?;
+            })
+            .map_err(name_the_key)?;
+        let unfinished = |deletion: &GroupDeletion| {
+            let operation_id = deletion.operation_id;
+            Ok(Written::Fresh(DeletionResult::Unfinished { operation_id }))
+        };
         let deletion = match begun {
-            Written::Replayed(answer) => return Ok(Written::Replayed(answer)),
-            Written::Fresh(Begun::Running(deletion)) => return Ok(Written::Fresh(deletion)),
-            Written::Fresh(Begun::Started(deletion)) => deletion,
+            Begun::Repeated(result) => return Ok(Written::Replayed(result)),
+            Begun::Running(deletion) => return unfinished(&deletion),
+            Begun::Started(deletion) => deletion,
         };
         let attempt = self.finish(&deletion, replay.as_ref());
-        let attempt = tokio::time::timeout_at(until, attempt).await;
+        let attempt = timeout_at(until, attempt).await;
         let attempt = attempt.unwrap_or_else(|_elapsed| {
             // Its last transaction can still commit. Then the address tells it.
             Err(DomainError::service_unavailable(
@@ -101,23 +110,22 @@ impl UserGroupDeletionService {
             ))
         });
         match attempt {
-            Ok(Attempt::Ended {
-                outcome: DeletionOutcome::Blocked,
-                ..
-            }) => return Err(has_assignments(group_id)),
             Ok(Attempt::Ended { outcome, .. }) => {
-                return Ok(Written::Fresh(GroupDeletion {
-                    outcome: Some(outcome),
-                    ..deletion
-                }));
+                let operation_id = deletion.operation_id;
+                return match outcome {
+                    DeletionOutcome::Blocked => Err(has_assignments(group_id)),
+                    DeletionOutcome::Deleted => {
+                        Ok(Written::Fresh(DeletionResult::Deleted { operation_id }))
+                    }
+                };
             }
             Ok(Attempt::OtherMode(stored)) => self.report_other_mode(stored, tenant_id),
             Err(err) => report_unfinished(&deletion, &err),
         }
-        Ok(Written::Fresh(deletion))
+        unfinished(&deletion)
     }
 
-    /// Store the deletion, or find the one that is running.
+    /// Store the deletion, or find the one that is running, before `until`.
     async fn begin(
         &self,
         ctx: &SecurityContext,
@@ -125,14 +133,19 @@ impl UserGroupDeletionService {
         group_id: Uuid,
         expected_version: i64,
         options: UserGroupWriteOptions,
-    ) -> Result<(Written<Begun>, Option<RequestIdentity>), DomainError> {
-        let scope = self.enter(ctx, tenant_id, Some(group_id)).await?;
-        let target = group_path(tenant_id, group_id);
+        until: Instant,
+    ) -> Result<(Begun, Option<RequestIdentity>), DomainError> {
+        let entered = timeout_at(until, self.enter(ctx, tenant_id, Some(group_id))).await;
+        let scope = entered.unwrap_or_else(|_elapsed| {
+            Err(DomainError::service_unavailable(
+                "the request has reached its time limit; nothing was changed",
+            ))
+        })?;
         let replay = options
             .idempotency_key
             .map(|key| {
-                let version = Some(expected_version);
-                RequestIdentity::new(ctx.into(), "DELETE", target, key, &(), version)
+                let operation = KeyedOperation::DeleteGroup(group_id);
+                RequestIdentity::new(ctx.into(), operation, key, &(), Some(expected_version))
             })
             .transpose()?;
         let request = DeletionRequest {
@@ -140,10 +153,12 @@ impl UserGroupDeletionService {
             group_id,
             expected_version,
             actor: ctx.into(),
-            correlation_id: toolkit::api::current_request_id(),
+            correlation_id: correlation_id(),
             replay,
         };
-        let begun = self.deletions.begin(&scope, &request).await?;
+        let begun = timeout_at(until, self.deletions.begin(&scope, &request)).await;
+        // Its transaction goes on without the request.
+        let begun = begun.unwrap_or_else(|_elapsed| Err(DomainError::outcome_unknown()))?;
         Ok((begun, request.replay))
     }
 
@@ -153,6 +168,11 @@ impl UserGroupDeletionService {
     ///
     /// No transaction is open while the authority is asked, and no connection
     /// is held.
+    ///
+    /// NOT cancel-safe: when this is dropped while [`GroupDeletionRepo::end`] runs,
+    /// the transaction goes on without it and can still commit. Then only the stored
+    /// deletion says what became of it. Both callers drop this at their time limit,
+    /// and take that for a deletion that is not over.
     ///
     /// # Errors
     ///
@@ -176,14 +196,20 @@ impl UserGroupDeletionService {
             .find(&scope, tenant_id, operation_id)
             .await?
             .and_then(|stored| stored.outcome);
-        let blocked = match stored {
+        let outcome = match stored {
             // Somebody else was faster, and there is nothing to ask any more.
             // The request still has to put its stored answer right.
-            Some(outcome) => outcome == DeletionOutcome::Blocked,
-            None => self.grants.blocks_deletion(tenant_id, group_id).await?,
+            Some(outcome) => outcome,
+            None => {
+                if self.grants.blocks_deletion(tenant_id, group_id).await? {
+                    DeletionOutcome::Blocked
+                } else {
+                    DeletionOutcome::Deleted
+                }
+            }
         };
         let mode = self.grants.mode();
-        self.deletions.end(deletion, blocked, mode, replay).await
+        self.deletions.end(deletion, outcome, mode, replay).await
     }
 
     /// Log both modes after an [`Attempt::OtherMode`].
@@ -196,7 +222,7 @@ impl UserGroupDeletionService {
     /// # Errors
     ///
     /// * [`DomainError::CrossTenantDenied`], [`DomainError::NotFound`] and
-    ///   [`DomainError::Validation`] as on [`Self::delete`].
+    ///   [`DomainError::TenantNotActive`] as on [`Self::delete`].
     /// * [`DomainError::UserGroupNotFound`] when the caller may not delete the
     ///   group, the deletion was over more than 24 hours ago, or there is none
     ///   with this id in the tenant. The error does not tell which.
@@ -216,35 +242,28 @@ impl UserGroupDeletionService {
             })
     }
 
-    /// Authorize the caller to delete groups and resolve the tenant. Returns
-    /// the scope that the repository applies to the group. `group_id` is `None`
-    /// when the request does not name the group.
+    /// See [`enter`]. Whoever may delete a group may also see how its deletion stands.
     async fn enter(
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
         group_id: Option<Uuid>,
     ) -> Result<AccessScope, DomainError> {
-        let scope = crate::domain::authz::authz_scope(
-            &self.enforcer,
-            ctx,
-            &pep::USER_GROUP,
-            pep::actions::DELETE,
-            tenant_id,
-            group_id,
-            |request| request,
+        let (enforcer, tenants) = (&self.enforcer, &*self.tenants);
+        let (resource, action) = (&pep::USER_GROUP, pep::actions::DELETE);
+        enter(
+            enforcer, tenants, ctx, resource, action, tenant_id, group_id,
         )
-        .await?;
-        require_active_tenant(&*self.tenants, &scope, tenant_id).await?;
-        Ok(scope)
+        .await
     }
 }
 
 /// Log why the deletion is not over. The request and the sweep both come here.
 ///
-/// An internal error is no authority and no database that is down: the stored
-/// data contradict each other, and every later attempt meets it again. So it is
-/// an error, and its diagnostic is in the log, which no client sees.
+/// An authority or a database that gives no answer now can give one later. Every
+/// other error is there again at each attempt, for example stored data that
+/// contradict each other. So it is an error, and its diagnostic is in the log, which
+/// no client sees.
 pub(super) fn report_unfinished(deletion: &GroupDeletion, err: &DomainError) {
     let GroupDeletion {
         operation_id,
@@ -253,7 +272,16 @@ pub(super) fn report_unfinished(deletion: &GroupDeletion, err: &DomainError) {
         ..
     } = deletion;
     let reason = err.for_log();
-    if matches!(err, DomainError::Internal { .. }) {
+    if err.is_transient() {
+        tracing::warn!(
+            target: "am.lifecycle",
+            %tenant_id,
+            %group_id,
+            %operation_id,
+            error = %reason,
+            "the deletion of a user group could not be finished now; the sweep tries again"
+        );
+    } else {
         tracing::error!(
             target: "am.lifecycle",
             %tenant_id,
@@ -263,22 +291,13 @@ pub(super) fn report_unfinished(deletion: &GroupDeletion, err: &DomainError) {
             "the deletion of a user group cannot be finished; the sweep tries again, but it will \
              fail until somebody has repaired the cause"
         );
-    } else {
-        tracing::warn!(
-            target: "am.lifecycle",
-            %tenant_id,
-            %group_id,
-            %operation_id,
-            error = %reason,
-            "the deletion of a user group could not be finished now; the sweep tries again"
-        );
     }
 }
 
 /// The caller may not be allowed to see the role, so the text names none.
 fn has_assignments(group_id: Uuid) -> DomainError {
     DomainError::UserGroupConflict {
-        reason: reason::aborted::USER_GROUP_HAS_ASSIGNMENTS,
+        reason: UserGroupConflictReason::HasAssignments,
         detail: format!(
             "a role is assigned to user group {group_id}, or is about to be. The group was not \
              deleted. It is active again and has a new version"

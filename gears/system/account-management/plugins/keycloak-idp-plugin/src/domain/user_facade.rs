@@ -25,6 +25,7 @@
 //! [`TenantFacade`]: crate::domain::tenant_facade::TenantFacade
 
 use std::collections::HashSet;
+use std::hash::Hasher;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,6 +35,7 @@ use account_management_sdk::idp_user::{
     IdpUserPatch,
 };
 use credstore_sdk::SecretRef;
+use fnv::FnvHasher;
 use serde::Deserialize;
 use toolkit_odata::filter::{FilterField, FilterNode, FilterOp, ODataValue};
 use toolkit_odata::{CursorV1, ODataOrderBy, OrderKey, Page, PageInfo, SortDir};
@@ -65,6 +67,21 @@ fn user_not_found(user_id: Uuid) -> PluginError {
     }
 }
 
+/// Whether Keycloak says that the realm has no such user: `404` with
+/// `{"error":"User not found"}`. Every request below `/users/{id}` is answered so.
+///
+/// Nothing else says it. For a missing realm Keycloak sends the same status with
+/// `Realm not found.`, and a proxy before it can send a 404 or a 410 of its own while
+/// Keycloak starts. Account Management takes "no such user" as proof and removes the
+/// access of the user. So every other answer is a failure that may pass.
+fn says_no_such_user(status: u16, body: &str) -> bool {
+    status == 404
+        && serde_json::from_str::<serde_json::Value>(body).is_ok_and(|body| {
+            body.get("error")
+                .is_some_and(|error| error == "User not found")
+        })
+}
+
 /// The value of a user attribute that has exactly one. Keycloak stores user
 /// attributes as lists; an absent, empty or multi-valued one has no single
 /// value to trust.
@@ -85,24 +102,38 @@ fn attribute_is_unset(record: &serde_json::Value, name: &str) -> bool {
 }
 
 /// Refuse a record that exists but cannot be vouched for. `reason` goes to
-/// the operator and names what to fix.
-fn invalid_user_record(
-    user_id: Uuid,
-    tenant_id: Uuid,
-    realm_name: &str,
-    reason: &str,
-) -> PluginError {
+/// the operator and names the attribute, the field or the setting to look at. It
+/// must not have a value of the record, which can say something about a person.
+///
+/// The line does not say whose record it is. Account Management does, in
+/// `am.user.audit`, when a single user was asked for. That line has the digest and the
+/// length of the reason and not its text. They are here too, made in the same way, so
+/// that an operator finds the one line with the other.
+fn invalid_user_record(tenant_id: Uuid, realm_name: &str, reason: &str) -> PluginError {
+    let mut digest = FnvHasher::default();
+    digest.write(reason.as_bytes());
     tracing::warn!(
         target: "keycloak_idp_plugin.user_binding",
-        user_id = %user_id,
         expected_tenant_id = %tenant_id,
         realm_name = %realm_name,
         reason,
-        "user record cannot be verified; fix it in Keycloak"
+        provider_detail_digest = digest.finish(),
+        provider_detail_len = reason.chars().count(),
+        "user record cannot be verified; the reason names what to correct"
     );
     PluginError::UserOpInvalidRecord {
-        detail: format!("user {user_id}: {reason}"),
+        detail: reason.to_owned(),
     }
+}
+
+/// Why the representation of a user cannot be decoded. The text of the error would
+/// have the value, so only the name of the field is used.
+fn undecodable(err: &serde_path_to_error::Error<serde_json::Error>) -> String {
+    if err.path().iter().next().is_none() {
+        // The only field that must be there.
+        return "the record has no `id`".to_owned();
+    }
+    format!("the field `{}` cannot be decoded", err.path())
 }
 
 /// Re-tag any [`PluginError::KcRest`] surfaced inside the user-op saga as a
@@ -1329,7 +1360,7 @@ impl UserFacade {
     ///    per the DESIGN trait-doc contract.
     /// 4. `DELETE /admin/realms/{realm}/users/{user_id}`:
     ///    - 2xx → `Ok(())`.
-    ///    - 404 / 410 → `Ok(())` (idempotency contract — DESIGN "Interactions & Sequences").
+    ///    - 404 for a missing user → `Ok(())` (idempotency contract — DESIGN "Interactions & Sequences").
     ///    - 5xx / transport / timeout → [`PluginError::UserOpUnavailable`].
     ///
     /// # Errors
@@ -1357,7 +1388,7 @@ impl UserFacade {
                     realm_name,
                     *realm_binding,
                     req.user_id,
-                    // The DELETE step folds 404/410 into success per the
+                    // The DELETE step folds "no such user" into success per the
                     // idempotency contract — we don't currently distinguish
                     // the two at this layer, so `already_absent = false`
                     // for every Ok path. (DESIGN "Audit and Metrics Boundary" marks this as a
@@ -1489,7 +1520,7 @@ impl UserFacade {
 
         // ---- Steps 3-5: realm-admin work wrapped in reactive-401.
         // Both `revoke_sessions` (idempotent best-effort) and
-        // `delete_user` (idempotent: KC vendor 404/410 → ok) tolerate
+        // `delete_user` (idempotent: KC's "no such user" → ok) tolerate
         // exactly-once retry, so a single closure wrap is safe even
         // if the 401 fires on `delete_user` after `revoke_sessions`
         // already succeeded.
@@ -1869,7 +1900,7 @@ impl UserFacade {
             });
         }
         let redacted = redact_secrets(&truncate_2kb(&body_text));
-        if status == 404 || status == 410 {
+        if says_no_such_user(status, &body_text) {
             return Err(user_not_found(req.user_id));
         }
         if status == 409 {
@@ -1956,7 +1987,7 @@ impl UserFacade {
             });
         }
         let redacted = redact_secrets(&truncate_2kb(&body_text));
-        if status == 404 || status == 410 {
+        if says_no_such_user(status, &body_text) {
             return Err(user_not_found(user_id));
         }
         if status == 400 || status == 422 {
@@ -2020,7 +2051,7 @@ impl UserFacade {
             .raw_request("GET", &url, None, PATH)
             .await
             .map_err(user_translate_kc)?;
-        if status == 404 || status == 410 {
+        if says_no_such_user(status, &body_text) {
             return Ok((None, Vec::new()));
         }
         if status == 401 {
@@ -2095,7 +2126,7 @@ impl UserFacade {
     }
 
     /// `GET /admin/realms/{realm}/users/{user_id}` as Keycloak sent it. An
-    /// absent user is [`PluginError::UserOpNotFound`].
+    /// absent user is [`PluginError::UserOpNotFound`], see [`says_no_such_user`].
     async fn read_user_record(
         &self,
         realm_admin: &KcAdminClient,
@@ -2121,7 +2152,7 @@ impl UserFacade {
                 body_first_2kb: redact_secrets(&truncate_2kb(&body_text)),
             });
         }
-        if status == 404 || status == 410 {
+        if says_no_such_user(status, &body_text) {
             return Err(user_not_found(user_id));
         }
         if !(200..=299).contains(&status) {
@@ -2223,7 +2254,6 @@ impl UserFacade {
             .map_err(user_translate_kc)?;
         if !is_member {
             return Err(invalid_user_record(
-                req.user_id,
                 tenant_id,
                 &metadata.realm_name,
                 "no user_type attribute, and the user is not in the tenant group",
@@ -2248,7 +2278,7 @@ impl UserFacade {
         user_id: Uuid,
         realm_name: &str,
     ) -> Result<TenantRecord, PluginError> {
-        let invalid = |reason: &str| invalid_user_record(user_id, tenant_id, realm_name, reason);
+        let invalid = |reason: &str| invalid_user_record(tenant_id, realm_name, reason);
 
         let bound_tenant = single_attribute(&record, "tenant_id")
             .and_then(|value| Uuid::parse_str(value).ok())
@@ -2256,7 +2286,6 @@ impl UserFacade {
         if bound_tenant != tenant_id {
             tracing::warn!(
                 target: "keycloak_idp_plugin.user_binding",
-                user_id = %user_id,
                 expected_tenant_id = %tenant_id,
                 actual_tenant_id = %bound_tenant,
                 realm_name = %realm_name,
@@ -2269,14 +2298,27 @@ impl UserFacade {
         match single_attribute(&record, "user_type") {
             Some(user_type) if self.cfg.admits_user_type(user_type) => {}
             Some(user_type) if is_service_type(user_type) => return Err(user_not_found(user_id)),
+            Some(user_type) if user_type.trim().is_empty() => {
+                return Err(invalid("the user_type attribute is blank"));
+            }
+            Some(_) => {
+                return Err(invalid(
+                    "the user_type attribute has a type that is not admitted; correct it in \
+                     Keycloak, or add the type to `user_facade.additional_user_types`",
+                ));
+            }
             None if untyped => {}
-            _ => return Err(invalid("no single known user_type attribute")),
+            None => {
+                return Err(invalid(
+                    "the user_type attribute does not have exactly one text value",
+                ));
+            }
         }
 
-        let rep: UserRep = serde_json::from_value(record)
-            .map_err(|_| invalid("the representation cannot be decoded"))?;
+        let rep: UserRep =
+            serde_path_to_error::deserialize(record).map_err(|err| invalid(&undecodable(&err)))?;
         if rep.id != user_id {
-            return Err(invalid("the record carries another id"));
+            return Err(invalid("the `id` of the record is not the requested one"));
         }
         if !untyped {
             return Ok(TenantRecord::User(rep));
@@ -2600,8 +2642,9 @@ impl UserFacade {
     }
 
     /// `DELETE /admin/realms/{realm}/users/{user_id}` — the primary
-    /// effect of `deprovision_user`. 404 / 410 are folded into success
-    /// per the idempotency contract (DESIGN "Interactions & Sequences"). 5xx / transport →
+    /// effect of `deprovision_user`. Keycloak's answer that there is no such user
+    /// ([`says_no_such_user`]) is folded into success per the idempotency contract
+    /// (DESIGN "Interactions & Sequences"). Any other 404 or 410, 5xx / transport →
     /// [`PluginError::UserOpUnavailable`].
     async fn delete_user(
         &self,
@@ -2624,7 +2667,7 @@ impl UserFacade {
             )
             .await
             .map_err(user_translate_kc)?;
-        if (200..=299).contains(&status) || status == 404 || status == 410 {
+        if (200..=299).contains(&status) || says_no_such_user(status, &body_text) {
             return Ok(());
         }
         if status == 401 {
@@ -2648,7 +2691,7 @@ impl UserFacade {
     /// the user-tenant binding as a tenant identity attribute on the user
     /// record). Returns:
     ///
-    /// * `Ok(None)` — KC returned 404 (user absent from this realm), OR the
+    /// * `Ok(None)` — KC says that the realm has no such user, OR the
     ///   user exists but has no `tenant_id` attribute / the value is not a
     ///   parseable `Uuid`. Both collapse to the same "no usable binding"
     ///   outcome — the caller treats this as `mismatch` for safety so that
@@ -2657,9 +2700,9 @@ impl UserFacade {
     /// * `Err(PluginError::KcRest)` with `Http(401)` — surfaced verbatim so
     ///   the enclosing `with_reactive_401` wrapper re-mints the bearer
     ///   and retries the closure once.
-    /// * `Err(PluginError::UserOpUnavailable)` — any other non-2xx / non-404
-    ///   response or JSON decode failure (transient infra signal — AM may
-    ///   retry).
+    /// * `Err(PluginError::UserOpUnavailable)` — any other non-2xx response, a
+    ///   404 that does not name the user included, or JSON decode failure
+    ///   (transient infra signal — AM may retry).
     async fn read_user_owner_tenant(
         &self,
         realm_admin: &KcAdminClient,
@@ -2676,7 +2719,7 @@ impl UserFacade {
             .raw_request("GET", &url, None, "/admin/realms/{realm}/users/{user_id}")
             .await
             .map_err(user_translate_kc)?;
-        if status == 404 || status == 410 {
+        if says_no_such_user(status, &body_text) {
             return Ok(None);
         }
         if status == 401 {

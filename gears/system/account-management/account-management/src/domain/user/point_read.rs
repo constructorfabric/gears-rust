@@ -21,7 +21,9 @@ use types_registry_sdk::{PlatformTypesRegistryApi, TypesRegistryApi};
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
-use crate::domain::idp::UserOperationFailureExt;
+use crate::domain::idp::{UserOperationFailureExt, redact_provider_detail};
+use crate::domain::metrics::{AM_DEPENDENCY_HEALTH, MetricKind, emit_metric};
+use crate::domain::ports::metrics::{DependencyOp, DependencyOutcome, DependencyTarget};
 use crate::domain::tenant::TenantContext;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::resolve::{resolve_active_tenant, resolve_tenant_for_cleanup};
@@ -87,7 +89,9 @@ impl UserPointRead {
     /// "not found" of the provider is `None`. Every other failure is an error,
     /// because absence must never be guessed.
     ///
-    /// A failure leaves a line in the log.
+    /// A failure leaves a line in the log. The one about a record that cannot be
+    /// vouched for names the user: the provider does not, and somebody has to
+    /// correct the record.
     ///
     /// # Errors
     ///
@@ -120,12 +124,28 @@ impl UserPointRead {
                     cause: None,
                 })
             }
+            Err(PointReadFailure::Provider(
+                failure @ IdpUserOperationFailure::InvalidRecord { .. },
+            )) => {
+                let (digest, len) = redact_provider_detail(failure.detail());
+                tracing::error!(
+                    target: "am.user.audit",
+                    tenant_id = %tenant_id,
+                    user_id = %user_id,
+                    provider_detail_digest = digest,
+                    provider_detail_len = len,
+                    "the IdP has a record of this user that it cannot vouch for; its log says \
+                     what to correct"
+                );
+                Err(PointReadFailure::Provider(failure).into_error())
+            }
             Err(PointReadFailure::Provider(failure)) => Err(failure.into_domain_error(tenant_id)),
         }
     }
 
     /// As [`Self::find`], without a line in the log. For a caller that reads
-    /// many users and reports the failures together.
+    /// many users and reports the failures together. Every read is counted, also
+    /// those of [`Self::find`], except one that the caller drops.
     ///
     /// # Errors
     ///
@@ -137,12 +157,26 @@ impl UserPointRead {
         user_id: Uuid,
     ) -> Result<Option<IdpUser>, PointReadFailure> {
         let req = IdpGetUserRequest::new(IdpTenantContext::from(tenant), user_id);
-        match self.idp.get_user(ctx, &req).await {
+        let read = match self.idp.get_user(ctx, &req).await {
             Ok(user) if user.id == user_id => Ok(Some(user)),
             Ok(user) => Err(PointReadFailure::AnotherRecord(user.id)),
             Err(IdpUserOperationFailure::NotFound { .. }) => Ok(None),
             Err(failure) => Err(PointReadFailure::Provider(failure)),
-        }
+        };
+        // That there is no such user is an answer too.
+        let outcome = read
+            .as_ref()
+            .map_or_else(DependencyOutcome::from, |_| DependencyOutcome::SUCCESS);
+        emit_metric(
+            AM_DEPENDENCY_HEALTH,
+            MetricKind::Counter,
+            &[
+                ("target", DependencyTarget::Idp.as_str()),
+                ("op", DependencyOp::GetUser.as_str()),
+                ("outcome", outcome.as_str()),
+            ],
+        );
+        read
     }
 
     /// As [`Self::find`], for a caller that needs the user.
@@ -179,11 +213,37 @@ pub(crate) enum PointReadFailure {
 }
 
 impl PointReadFailure {
-    /// A stable token for the log.
+    /// A stable token for the log and for the metric.
     pub(crate) const fn kind(&self) -> &'static str {
         match self {
             Self::Provider(failure) => failure.as_metric_label(),
             Self::AnotherRecord(_) => "another_record",
+        }
+    }
+
+    /// The error for a caller that leaves the line in the log itself. It has the
+    /// kind of the failure and the digest of the text of the provider.
+    pub(crate) fn into_error(self) -> DomainError {
+        let kind = self.kind();
+        let failure = match self {
+            Self::Provider(failure) => failure,
+            Self::AnotherRecord(returned) => {
+                return DomainError::internal(format!(
+                    "the identity provider returned user {returned} for the user (plugin contract \
+                     violation)"
+                ));
+            }
+        };
+        let (digest, len) = redact_provider_detail(failure.detail());
+        let text = format!(
+            "the identity provider could not read the user: {kind} (detail redacted; \
+             digest=0x{digest:016x} len={len})"
+        );
+        match failure {
+            IdpUserOperationFailure::Unavailable { .. } => {
+                DomainError::IdpUnavailable { detail: text }
+            }
+            _ => DomainError::internal(text),
         }
     }
 

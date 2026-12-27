@@ -28964,7 +28964,7 @@
         "description": "Request body for\n`POST /account-management/v1/tenants/{tenant_id}/user-groups`.",
         "properties": {
           "name": {
-            "description": "Trimmed by the server. Must then have 1 to 255 characters and no\ncontrol character. Unique in the tenant without regard to letter case.",
+            "description": "Composed (Unicode NFC) and trimmed by the server. Must then have 1 to\n255 characters, at least one of them visible, and none that is a control\ncharacter, a control of the text direction or invisible (U+00AD, U+200B,\nU+2060, U+FEFF). Unique in the tenant without regard to letter case and\nto characters that leave nothing to see (what Unicode calls\n`Default_Ignorable_Code_Point`, and U+2800).",
             "type": "string"
           }
         },
@@ -30037,7 +30037,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}": {
       "delete": {
-        "description": "Soft-delete a tenant. Flips `status=deleted` and stamps `deleted_at` to arm the retention sweep; the row is hard-deleted by the background reaper once the retention window elapses. Preconditions: the tenant has no non-deleted children (`tenant_has_children`), owns nothing that blocks deletion (`tenant_has_resources`; answered by the tenant's resource groups whose type blocks deletion, by every registered tenant-lifecycle hook and by the tenant's user groups), and is not the platform root (`root_tenant_cannot_delete`). Returns 204 No Content on success; the caller can re-read the post-delete projection (status=`deleted`, `deleted_at` set) via `GET /tenants/{tenant_id}`. 503 with `Retry-After` means that too many changes of user groups, users and tenants were waiting. Nothing was changed and the request can be repeated.",
+        "description": "Soft-delete a tenant. Flips `status=deleted` and stamps `deleted_at` to arm the retention sweep; the row is hard-deleted by the background reaper once the retention window elapses. Preconditions: the tenant has no non-deleted children (`tenant_has_children`), owns nothing that blocks deletion (`tenant_has_resources`; answered by the tenant's resource groups whose type blocks deletion, by every registered tenant-lifecycle hook and by the tenant's user groups), and is not the platform root (`root_tenant_cannot_delete`). Returns 204 No Content on success; the caller can re-read the post-delete projection (status=`deleted`, `deleted_at` set) via `GET /tenants/{tenant_id}`. 503 with `Retry-After` means that too many changes of user groups, users and tenants were waiting. Nothing was changed and the request can be repeated. When the database gave no answer to the change, the 503 says in `detail` that the change may have been made. A 504 of the gateway leaves that open too. Read the tenant then.",
         "operationId": "account_management.delete_tenant",
         "parameters": [
           {
@@ -33665,7 +33665,7 @@
             "description": "OData v4 filter expression\n- user_id: in\n- group_id: eq",
             "in": "query",
             "name": "$filter",
-            "required": false,
+            "required": true,
             "schema": {
               "type": "string"
             }
@@ -33963,7 +33963,7 @@
         }
       },
       "post": {
-        "description": "Create a user group that the tenant owns. AM issues the id. The name is composed (Unicode NFC) and trimmed, is stored in that form, and must then have 1 to 255 characters and no control character. It is unique in the tenant without regard to letter case: a taken name is 409 with `context.reason = GROUP_NAME_TAKEN`, and the answer says nothing about the other group. An `Idempotency-Key` that was used with another body is 409 with `IDEMPOTENCY_KEY_REUSED`. The tenant must be active. A deployment that does not use the user groups of AM answers 400 with a violation of type `USER_GROUPS_DISABLED`.",
+        "description": "Create a user group that the tenant owns. AM issues the id. The name is composed (Unicode NFC) and trimmed, is stored in that form, and must then have 1 to 255 characters. At least one of them must be visible, and none may be a control character, a control of the text direction or one of the invisible characters U+00AD, U+200B, U+2060 and U+FEFF. The name is unique in the tenant without regard to letter case and to characters that leave nothing to see (what Unicode calls `Default_Ignorable_Code_Point`, and U+2800): a taken name is 409 with `context.reason = GROUP_NAME_TAKEN`, and the answer says nothing about the other group. An `Idempotency-Key` that was used with another body is 409 with `IDEMPOTENCY_KEY_REUSED`. The tenant must be active. A deployment that does not use the user groups of AM answers 400 with a violation of type `USER_GROUPS_DISABLED`.",
         "operationId": "account_management.create_user_group",
         "parameters": [
           {
@@ -33976,7 +33976,7 @@
             }
           },
           {
-            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path.",
+            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path. A repeated request is checked like a new one: 403 when the policy refuses the action, 400 when the tenant is not active, 404 when the caller may not do this with the group any more. A 503 that says so in `detail` and a 504 of the gateway leave open whether the change was made: send the same request with the same key then.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": false,
@@ -34085,7 +34085,7 @@
                 }
               }
             },
-            "description": "The request body is over the size limit"
+            "description": "The request body is larger than 8 KiB"
           },
           "415": {
             "content": {
@@ -34125,7 +34125,7 @@
                 }
               }
             },
-            "description": "Policy service or database unavailable"
+            "description": "Policy service or database unavailable, or too many changes are waiting. If the detail says that the change may have been made, send the request again with the same Idempotency-Key, or read what is stored now"
           }
         },
         "security": [
@@ -34141,7 +34141,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}/user-groups/{group_id}": {
       "delete": {
-        "description": "Delete a user group with its memberships, if nothing depends on it. The users remain. While a role is assigned to the group, or is about to be, the group is not deleted: 409 with `context.reason = USER_GROUP_HAS_ASSIGNMENTS`. It is then active again and has a new ETag. There is no way to force a deletion. AM asks the grant authority. If it gives no answer in time, the answer is 202 with the address of the deletion in `Location`. AM goes on by itself until it knows. Until then the members keep their access, and the group accepts neither a change nor a new member. Another request with the current ETag gets the same address. 409 has `IDEMPOTENCY_KEY_REUSED` for an `Idempotency-Key` that was used with another `If-Match`. A repeated request with a key gets its first answer, also when the group is gone. If that was 202, it stays 202: read the outcome at the address. It works also in a deployment that does not use the user groups of AM any more.",
+        "description": "Delete a user group with its memberships, if nothing depends on it. The users remain. While a role is assigned to the group, or is about to be, the group is not deleted: 409 with `context.reason = USER_GROUP_HAS_ASSIGNMENTS`. It is then active again and has a new ETag. There is no way to force a deletion. AM asks the grant authority. If it gives no answer in time, the answer is 202 with the address of the deletion in `Location`. AM goes on by itself until it knows. Until then the members keep their access, and the group accepts neither a change nor a new member. Another request with the current ETag gets the same address. 409 has `IDEMPOTENCY_KEY_REUSED` for an `Idempotency-Key` that was used with another `If-Match`. A repeated request with a key gets its first answer, also when the group is gone. If that was 202, it stays 202: read the outcome at the address. Only when the time of the first request was over while the deletion was just ending, the repeated request gets 204 if the group is gone, and is a new request if it has stayed. It works also in a deployment that does not use the user groups of AM any more.",
         "operationId": "account_management.delete_user_group",
         "parameters": [
           {
@@ -34172,7 +34172,7 @@
             }
           },
           {
-            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path.",
+            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path. A repeated request is checked like a new one: 403 when the policy refuses the action, 400 when the tenant is not active, 404 when the caller may not do this with the group any more. A 503 that says so in `detail` and a 504 of the gateway leave open whether the change was made: send the same request with the same key then.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": false,
@@ -34321,7 +34321,7 @@
                 }
               }
             },
-            "description": "Policy service or database unavailable"
+            "description": "Policy service or database unavailable, or too many changes are waiting. If the detail says that the change may have been made, send the request again with the same Idempotency-Key, or read what is stored now"
           }
         },
         "security": [
@@ -34500,7 +34500,7 @@
             }
           },
           {
-            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path.",
+            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path. A repeated request is checked like a new one: 403 when the policy refuses the action, 400 when the tenant is not active, 404 when the caller may not do this with the group any more. A 503 that says so in `detail` and a 504 of the gateway leave open whether the change was made: send the same request with the same key then.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": false,
@@ -34613,7 +34613,7 @@
                 }
               }
             },
-            "description": "The request body is over the size limit"
+            "description": "The request body is larger than 8 KiB"
           },
           "415": {
             "content": {
@@ -34663,7 +34663,7 @@
                 }
               }
             },
-            "description": "Policy service or database unavailable"
+            "description": "Policy service or database unavailable, or too many changes are waiting. If the detail says that the change may have been made, send the request again with the same Idempotency-Key, or read what is stored now"
           }
         },
         "security": [
@@ -34855,7 +34855,7 @@
             }
           },
           {
-            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path.",
+            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path. A repeated request is checked like a new one: 403 when the policy refuses the action, 400 when the tenant is not active, 404 when the caller may not do this with the group any more. A 503 that says so in `detail` and a 504 of the gateway leave open whether the change was made: send the same request with the same key then.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": false,
@@ -34954,7 +34954,7 @@
                 }
               }
             },
-            "description": "Policy service or database unavailable, or too many changes are waiting"
+            "description": "Policy service or database unavailable, or too many changes are waiting. If the detail says that the change may have been made, send the request again with the same Idempotency-Key, or read what is stored now"
           }
         },
         "security": [
@@ -34999,7 +34999,7 @@
             }
           },
           {
-            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path.",
+            "description": "Makes the request safe to repeat: 1 to 255 visible ASCII characters, anything else is 400. For 24 hours a repeated request with the same key gets the first successful answer again and changes nothing. The key belongs to the caller, the method and the path. A repeated request is checked like a new one: 403 when the policy refuses the action, 400 when the tenant is not active, 404 when the caller may not do this with the group any more. A 503 that says so in `detail` and a 504 of the gateway leave open whether the change was made: send the same request with the same key then.",
             "in": "header",
             "name": "Idempotency-Key",
             "required": true,
@@ -35108,7 +35108,7 @@
                 }
               }
             },
-            "description": "The identity provider, the grant authority, the policy service or the database gives no answer, too many changes are waiting, or the grant mode is being changed"
+            "description": "The identity provider, the grant authority, the policy service or the database gives no answer, too many changes are waiting, or the grant mode is being changed. If the detail says that the change may have been made, send the request again with the same Idempotency-Key"
           }
         },
         "security": [
@@ -35491,7 +35491,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}/users/{user_id}": {
       "delete": {
-        "description": "Deprovision a user from the tenant via the configured IdP plugin. Idempotent: returns 204 No Content whether the IdP removed the row or reported the user as already absent; a subsequent retry of the same DELETE also returns 204. Provider implementations MUST NOT silently no-op on a genuinely supported mutating operation -- unsupported deprovision surfaces as `code=idp_unsupported_operation`. 400 (`code=validation`) means that the user still exists and nothing was changed: the provider holds the user but does not manage it, for example the platform administrator bound at bootstrap; delete such a user in the IdP. 500 (`code=internal`) has two causes, and the answer does not tell which. Before the deletion the provider found a record with this id but could not verify its tenant or type: then the user still exists, and a retry does not help until the record is repaired in the IdP. Or the user is deleted, and another part of the platform has failed for good to clean up: AM tries that again later. So this answer is no proof that the user still exists. When the IdP has deleted the user, AM removes it from the user groups of the tenant, and then other parts of the platform clean up. If the deletion at the IdP fails in any other way than a clear refusal, the user may be gone or not, and the answer is 503 with a detail that says so. Until this is settled the user stays in its groups and cannot be added to another one. Repeat the request to finish the deletion. If nobody does, AM asks the IdP after about five minutes whether the user still exists; it never deletes a user on its own. AM records each step of a deletion, and takes turns for that with the changes of user groups in the tenant. If they keep the database busy, the answer is 409 (`context.reason = SERIALIZATION_CONFLICT`), and if too many of them wait, in the tenant or in all tenants together, it is 503 with `Retry-After`. The request can be repeated then, also when the IdP has deleted the user already. Both can happen also in a deployment that does not use user groups, when many users are deleted at once.",
+        "description": "Deprovision a user from the tenant via the configured IdP plugin. Idempotent: returns 204 No Content whether the IdP removed the row or reported the user as already absent; a subsequent retry of the same DELETE also returns 204. Provider implementations MUST NOT silently no-op on a genuinely supported mutating operation -- unsupported deprovision surfaces as `code=idp_unsupported_operation`. 400 (`code=validation`) has two causes. The tenant is not active: this says nothing about the user, whom an earlier request can have deleted. Or the provider holds the user but does not manage it, for example the platform administrator bound at bootstrap: then the user still exists and nothing was changed; delete such a user in the IdP. 500 (`code=internal`) comes from before this request asked the IdP to delete the user. As a rule the provider found a record with this id but could not verify its tenant or type. Then the user still exists, and a retry does not help until the record is repaired in the IdP. An internal failure of AM has the same code and says nothing about the user. When the IdP has deleted the user, AM removes it from the user groups of the tenant, and then other parts of the platform clean up. Whatever fails or takes too long after the deletion, the answer is 503 with `context.reason = USER_DELETED_CLEANUP_PENDING`: the user is deleted, and AM goes on with the cleanup by itself. If the deletion at the IdP fails in any other way than a clear refusal, or does not end in time, the user may be gone or not, and the answer is 503 with a detail that says so. Until this is settled the user stays in its groups and cannot be added to another one. Repeat the request to finish the deletion. If nobody does, AM asks the IdP after about five minutes whether the user still exists; it never deletes a user on its own. A 503 that says neither of the two comes from before this request asked the IdP to delete the user. It says nothing about the user, whom an earlier request can have deleted. AM records each step of a deletion, and takes turns for that with the changes of user groups in the tenant. If they keep the database busy, the answer is 409 (`context.reason = SERIALIZATION_CONFLICT`), and if too many of them wait, in the tenant or in all tenants together, it is 503 with `Retry-After` and a detail that says so. Nothing was deleted in these two cases, and the request can be repeated. Both can happen also in a deployment that does not use user groups, when many users are deleted at once.",
         "operationId": "account_management.delete_tenant_user",
         "parameters": [
           {
@@ -35565,7 +35565,7 @@
                 }
               }
             },
-            "description": "Other changes in the tenant kept the database busy; the request can be repeated"
+            "description": "Other changes in the tenant kept the database busy; nothing was deleted, and the request can be repeated"
           },
           "429": {
             "content": {
@@ -35605,7 +35605,7 @@
                 }
               }
             },
-            "description": "IdP unavailable (transport failure or timeout), too many changes are waiting, or the cleanup after the deletion is not finished; the request can be repeated"
+            "description": "IdP unavailable (transport failure or timeout), too many changes are waiting, or the user is deleted and the cleanup is not finished (`USER_DELETED_CLEANUP_PENDING`); the request can be repeated"
           }
         },
         "security": [
@@ -35616,7 +35616,8 @@
         "summary": "Deprovision a user from a tenant",
         "tags": [
           "Tenant Users"
-        ]
+        ],
+        "x-toolkit-request-timeout": "1m 10s"
       },
       "patch": {
         "description": "Apply a JSON Merge Patch (RFC 7396) to a user's mutable attributes via the configured IdP plugin. AM persists no local user state; the update is a pass-through and the IdP remains the source of truth. Omitted fields are left unchanged; an explicit `null` clears a nullable profile field (`email`, `display_name`, `first_name`, `last_name`); `username` may be renamed (send a value) but NOT cleared (an explicit `null` is rejected); `password` sets a new credential and is never echoed back. Returns 200 OK with the post-update user body projected through `gts.cf.core.am.user.v1~`. An empty patch is rejected with `code=validation`. Unlike DELETE, a patch against a user the IdP reports absent returns 404 -- it is NOT folded into success. A username rename that collides with an existing login returns 409. Attributes the provider manages and does not allow AM to override (e.g. federated from a read-only mapper) return 400 with one `context.field_violations[]` entry per refused property, each naming the refused request property in `.field` with `.reason=IDP_MANAGED_FIELD`, so a client can disable those inputs in one pass; this is deliberately NOT a 403, since writability is a property of the provider's schema rather than of the caller's grants.",

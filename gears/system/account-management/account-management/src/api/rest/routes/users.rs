@@ -1,11 +1,14 @@
 //! `OperationBuilder` route registration for the
 //! `/account-management/v1/tenants/{tenant_id}/users*` endpoints.
 
+use std::time::Duration;
+
 use axum::Router;
 use toolkit::api::OpenApiRegistry;
 use toolkit::api::operation_builder::{OperationBuilder, OperationBuilderODataExt};
 
 use crate::api::rest::{dto, handlers};
+use crate::domain::user::service::DELETION_LIMIT;
 
 const API_TAG: &str = "Tenant Users";
 
@@ -13,6 +16,48 @@ const API_TAG: &str = "Tenant Users";
 const COLLECTION_PATH: &str = "/account-management/v1/tenants/{tenant_id}/users";
 /// Single-user path: `DELETE /tenants/{tenant_id}/users/{user_id}`.
 const ENTRY_PATH: &str = "/account-management/v1/tenants/{tenant_id}/users/{user_id}";
+
+/// The time limit of a deletion in the gateway, whose default for a request is 30
+/// seconds. AM itself stops a little earlier, so that the client always hears whether the
+/// user is deleted.
+///
+/// A lower `defaults.max_request_timeout` of the gateway would win over it. The design
+/// says so to operators, in "Operating User Groups".
+const DELETION_TIMEOUT: Duration = DELETION_LIMIT.saturating_add(Duration::from_secs(5));
+
+/// What a client has to know about the deletion of a user.
+const DELETION: &str = "Deprovision a user from the tenant via the configured IdP plugin. Idempotent: \
+     returns 204 No Content whether the IdP removed the row or reported the user as \
+     already absent; a subsequent retry of the same DELETE also returns 204. \
+     Provider implementations MUST NOT silently no-op on a genuinely supported \
+     mutating operation -- unsupported deprovision surfaces as \
+     `code=idp_unsupported_operation`. 400 (`code=validation`) has two causes. The tenant \
+     is not active: this says nothing about the user, whom an earlier request can have \
+     deleted. Or the provider holds the user but does not manage it, for example the \
+     platform administrator bound at bootstrap: then the user still exists and nothing \
+     was changed; delete such a user in the IdP. 500 (`code=internal`) comes from before \
+     this request asked the IdP to delete the user. As a rule the provider found a record \
+     with this id but could not verify its tenant or type. Then the user still exists, \
+     and a retry does not help until the record is repaired in the IdP. An internal \
+     failure of AM has the same code and says nothing about the user. When the IdP has \
+     deleted the user, AM removes it from the user groups of the tenant, and then other \
+     parts of the platform clean up. Whatever fails or takes too long after the \
+     deletion, the answer is 503 with `context.reason = USER_DELETED_CLEANUP_PENDING`: \
+     the user is deleted, and AM goes on with the cleanup by itself. If the deletion at \
+     the IdP fails in any other way than a clear refusal, or does not end in time, the \
+     user may be gone or not, and the answer is 503 with a detail that says so. Until \
+     this is settled the user stays in its groups and cannot be added to another one. \
+     Repeat the request to finish the deletion. If nobody does, AM asks the IdP after \
+     about five minutes whether the user still exists; it never deletes a user on its \
+     own. A 503 that says neither of the two comes from before this request asked the \
+     IdP to delete the user. It says nothing about the user, whom an earlier request can \
+     have deleted. AM records each step of a deletion, and takes turns for that with the \
+     changes of user groups in the tenant. If they keep the database busy, the answer is \
+     409 (`context.reason = SERIALIZATION_CONFLICT`), and if too many of them wait, in \
+     the tenant or in all tenants together, it is 503 with `Retry-After` and a detail \
+     that says so. Nothing was deleted in these two cases, and the request can be \
+     repeated. Both can happen also in a deployment that does not use user groups, when \
+     many users are deleted at once.";
 
 pub(super) fn register_users_routes(mut router: Router, openapi: &dyn OpenApiRegistry) -> Router {
     // GET /account-management/v1/tenants/{tenant_id}/users
@@ -115,40 +160,13 @@ pub(super) fn register_users_routes(mut router: Router, openapi: &dyn OpenApiReg
     router = OperationBuilder::delete(ENTRY_PATH)
         .operation_id("account_management.delete_tenant_user")
         .summary("Deprovision a user from a tenant")
-        .description(
-            "Deprovision a user from the tenant via the configured IdP plugin. Idempotent: \
-             returns 204 No Content whether the IdP removed the row or reported the user as \
-             already absent; a subsequent retry of the same DELETE also returns 204. \
-             Provider implementations MUST NOT silently no-op on a genuinely supported \
-             mutating operation -- unsupported deprovision surfaces as \
-             `code=idp_unsupported_operation`. 400 (`code=validation`) means that the user still \
-             exists and nothing was changed: the provider holds the user but does not manage \
-             it, for example the platform administrator bound at bootstrap; delete such a user \
-             in the IdP. 500 (`code=internal`) has two causes, and the answer does not tell \
-             which. Before the deletion the provider found a record with this id but could not \
-             verify its tenant or type: then the user still exists, and a retry does not help \
-             until the record is repaired in the IdP. Or the user is deleted, and another part \
-             of the platform has failed for good to clean up: AM tries that again later. So \
-             this answer is no proof that the user still exists. When the IdP has deleted the \
-             user, AM removes it from the user groups of the tenant, and then other parts of \
-             the platform clean up. If the deletion at the IdP fails in any other way than a \
-             clear refusal, the user may be gone or not, and the answer is 503 with a detail \
-             that says so. Until this is settled the user stays \
-             in its groups and cannot be added to another one. Repeat the request to finish \
-             the deletion. If nobody does, AM asks the IdP after about five minutes whether \
-             the user still exists; it never deletes a user on its own. AM records each step \
-             of a deletion, and takes turns for that with the changes of user groups in the \
-             tenant. If they keep the database busy, the answer is 409 \
-             (`context.reason = SERIALIZATION_CONFLICT`), and if too many of them wait, in the \
-             tenant or in all tenants together, it is 503 with `Retry-After`. The request can be \
-             repeated then, also when the IdP has deleted the user already. Both can happen also in a deployment that does not use user groups, \
-             when many users are deleted at once.",
-        )
+        .description(DELETION)
         .tag(API_TAG)
         .authenticated()
         .no_license_required()
         .path_param("tenant_id", "Tenant UUID")
         .path_param("user_id", "IdP-issued UUID user identifier")
+        .request_timeout(DELETION_TIMEOUT)
         .handler(handlers::delete_user)
         .no_content_response(http::StatusCode::NO_CONTENT, "User deprovisioned")
         .standard_errors(openapi)
@@ -160,13 +178,15 @@ pub(super) fn register_users_routes(mut router: Router, openapi: &dyn OpenApiReg
         .problem_response(
             openapi,
             http::StatusCode::CONFLICT,
-            "Other changes in the tenant kept the database busy; the request can be repeated",
+            "Other changes in the tenant kept the database busy; nothing was deleted, and the \
+             request can be repeated",
         )
         .problem_response(
             openapi,
             http::StatusCode::SERVICE_UNAVAILABLE,
             "IdP unavailable (transport failure or timeout), too many changes are waiting, or \
-             the cleanup after the deletion is not finished; the request can be repeated",
+             the user is deleted and the cleanup is not finished \
+             (`USER_DELETED_CLEANUP_PENDING`); the request can be repeated",
         )
         .register(router, openapi);
 

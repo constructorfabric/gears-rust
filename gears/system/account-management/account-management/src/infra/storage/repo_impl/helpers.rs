@@ -8,12 +8,14 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
 
-use sea_orm::{ColumnTrait, Condition, DbBackend, DbErr, RuntimeErr, SqlxError};
+use sea_orm::sea_query::{LockBehavior, LockType, SelectStatement};
+use sea_orm::{ColumnTrait, Condition, DbBackend, DbErr};
 use toolkit_db::DbError;
 use toolkit_db::contention::is_retryable_contention;
 use toolkit_db::secure::{DbTx, ScopeError, TxConfig};
 use uuid::Uuid;
 
+use crate::domain::after_commit::CommitOutcome;
 use crate::domain::error::DomainError;
 use crate::domain::metrics::{AM_SERIALIZABLE_RETRY, MetricKind, emit_metric};
 use crate::domain::tenant::model::{TenantModel, TenantStatus};
@@ -112,40 +114,11 @@ pub fn map_scope_to_tx(err: ScopeError) -> TxError {
 
 /// Map a [`ScopeError`] surfaced outside a retry boundary into a typed
 /// [`DomainError`]. Used by non-transactional code paths and by
-/// `transaction_with_config` bodies that don't need retry — eager
+/// `transaction_ref_mapped_with_config` bodies that don't need retry — eager
 /// classification is appropriate here because there is no retry helper
 /// to consult the raw `DbErr`.
 pub(super) fn map_scope_err(err: ScopeError) -> DomainError {
     map_scope_to_tx(err).into_domain()
-}
-
-/// Turn the error of a statement that the database did not carry out into the one
-/// of a lost connection, so that it is classified as an outage: a server that
-/// restarts and a `statement_timeout` end a statement, and a later one can
-/// succeed. The driver reports a value that cannot be decoded in the same way.
-/// That one stays as it is, because it is there again next time.
-///
-/// Only for a caller that has looked for contention and for violated
-/// constraints already, or that cannot cause them.
-pub(super) fn as_outage(err: DbErr) -> DbErr {
-    match err {
-        DbErr::Query(err) | DbErr::Exec(err) if !is_decoding(&err) => DbErr::Conn(err),
-        other => other,
-    }
-}
-
-/// As [`map_scope_err`], for a read whose caller must learn that the database gave
-/// no answer: a statement without one is an outage, see [`as_outage`].
-pub(super) fn map_read_err(err: ScopeError) -> DomainError {
-    map_scope_err(match err {
-        ScopeError::Db(err) => ScopeError::Db(as_outage(err)),
-        other => other,
-    })
-}
-
-fn is_decoding(err: &RuntimeErr) -> bool {
-    use SqlxError::{ColumnDecode, Decode};
-    matches!(err, RuntimeErr::SqlxError(err) if matches!(**err, Decode(_) | ColumnDecode { .. }))
 }
 
 pub(super) fn entity_to_model(row: tenants::Model) -> Result<TenantModel, DomainError> {
@@ -176,6 +149,15 @@ pub(super) fn entity_to_model(row: tenants::Model) -> Result<TenantModel, Domain
 /// `Condition` parameter accepted by `SecureSelect::filter`.
 pub(super) fn id_eq(id: Uuid) -> Condition {
     Condition::all().add(tenants::Column::Id.eq(id))
+}
+
+/// Leave out the rows that another transaction has locked, and lock the others
+/// until the statement ends. For background work that has a selection of rows in
+/// its statement: it must not wait for somebody else, and a row that it leaves out
+/// is there again at the next pass. `SQLite` has no locks on rows.
+pub(super) fn without_locked_rows(mut rows: SelectStatement) -> SelectStatement {
+    rows.lock_with_behavior(LockType::Update, LockBehavior::SkipLocked);
+    rows
 }
 
 /// Maximum number of attempts for a SERIALIZABLE transaction before the
@@ -249,13 +231,13 @@ where
 }
 
 /// As [`with_serializable_retry`], for a change that calls
-/// [`super::user_group::lock_tenant_writes`]. It waits for its turn first, and
+/// [`super::tenant_writers::lock_tenant_writes`]. It waits for its turn first, and
 /// `after_commit` is called after it, see [`super::tenant_writers`].
 pub(super) async fn with_serializable_retry_in_turn<F, T>(
     db: &AmDbProvider,
     tenant_id: Uuid,
     op: F,
-    after_commit: impl FnOnce(&T) + Send + 'static,
+    after_commit: impl FnOnce(&T, CommitOutcome) + Send + 'static,
 ) -> Result<T, DomainError>
 where
     F: Fn() -> TenantWrite<T> + Send + Sync + 'static,

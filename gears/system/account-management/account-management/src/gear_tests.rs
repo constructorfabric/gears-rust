@@ -29,7 +29,10 @@ use crate::domain::tenant::test_support::{
 
 use crate::domain::bootstrap::BootstrapService;
 use crate::domain::tenant::TenantRepo;
-use crate::gear::{handle_bootstrap_failure, join_background_tasks, report_identity_plugin_off};
+use crate::gear::{
+    handle_bootstrap_failure, join_background_tasks, report_identity_plugin_off, run_and_see_stop,
+    run_until_stop,
+};
 use crate::test_support::event_lines::contains_all;
 
 /// Test-only helper that combines bootstrap config validation + saga
@@ -194,6 +197,7 @@ async fn a_tick_that_panics_ends_the_others_and_the_log_says_what_stops() {
 
     let err = ended.expect("nobody goes on").expect_err("the panic");
     assert!(err.to_string().contains("retention"), "{err}");
+    assert!(!logs_contain("delivers no audit events"), "it still does");
     logs_assert(|lines| {
         let mut errors = lines.iter().filter(|line| line.contains("ERROR"));
         let (Some(line), None) = (errors.next(), errors.next()) else {
@@ -204,11 +208,60 @@ async fn a_tick_that_panics_ends_the_others_and_the_log_says_what_stops() {
             [
                 "task=\"retention\"",
                 "no such row",
-                "delivers no audit events of user groups",
                 "sweeps no unfinished deletions of users and user groups",
+                "audit events of user groups are still delivered",
             ],
         )
     });
+}
+
+/// The process goes on with its requests, and every change of a group has an audit
+/// event. `serve` stops their delivery when this ends.
+#[tokio::test(start_paused = true)]
+async fn after_a_tick_that_panics_the_audit_events_go_on_until_the_stop() {
+    let stop = CancellationToken::new();
+    let tasks = |end: fn()| {
+        let task = tokio::spawn(async move { end() });
+        [("retention", task)]
+    };
+    let cancel = stop.child_token();
+    let broken = run_until_stop(tasks(|| panic!("no such row")), &cancel, &stop);
+    let mut broken = std::pin::pin!(broken);
+
+    let early = tokio::time::timeout(std::time::Duration::from_hours(1), &mut broken).await;
+    assert!(early.is_err(), "the outbox would stop now");
+
+    stop.cancel();
+    broken.await.expect_err("the panic");
+    let clean = run_until_stop(tasks(|| {}), &cancel, &stop).await;
+    clean.expect("a clean stop");
+}
+
+/// The background tasks can need most of the time that the runtime gives to a
+/// stop. The writes must not add their own time to it: the outbox comes after them.
+#[tokio::test(start_paused = true)]
+async fn the_time_of_a_stop_counts_from_its_beginning() {
+    const SECOND: std::time::Duration = std::time::Duration::from_secs(1);
+    let stop = CancellationToken::new();
+    let begin = tokio::time::Instant::now();
+    let tasks = async {
+        stop.cancelled().await;
+        tokio::time::sleep(SECOND * 9).await;
+        "stopped"
+    };
+
+    let ((ended, stopped), ()) = tokio::join!(run_and_see_stop(tasks, &stop), async {
+        tokio::time::sleep(SECOND).await;
+        stop.cancel();
+    });
+
+    assert_eq!(begin.elapsed(), SECOND * 10);
+    assert_eq!((ended, stopped - begin), ("stopped", SECOND));
+
+    // They end without a stop when the bootstrap fails.
+    let failed = tokio::time::sleep(SECOND);
+    let ((), stopped) = run_and_see_stop(failed, &CancellationToken::new()).await;
+    assert_eq!(stopped - begin, SECOND * 11);
 }
 
 /// Without the plugins authorization learns nothing about the groups of AM. That is
@@ -1601,6 +1654,10 @@ mod restart_tests {
                 created_at: ActiveValue::Set(long_ago),
                 state: ActiveValue::Set(phase.as_smallint()),
                 attempt_id: ActiveValue::Set(None),
+                actor_id: ActiveValue::Set(None),
+                actor_type: ActiveValue::Set(None),
+                actor_tenant_id: ActiveValue::Set(None),
+                correlation_id: ActiveValue::Set(None),
                 updated_at: ActiveValue::Set(long_ago),
                 confirmed_at: ActiveValue::Set(Some(long_ago)),
             };
@@ -1856,7 +1913,7 @@ mod restart_tests {
 
     #[tokio::test]
     async fn the_running_gear_delivers_audit_events_until_it_stops() {
-        use crate::domain::user_group::audit::{CREATE, GroupAuditEvent};
+        use crate::domain::user_group::audit::{AuditLine, GroupAuditEvent, Operation};
         use crate::infra::user_group::outbox::AUDIT_QUEUE;
 
         let data = DataRoot::new();
@@ -1865,10 +1922,11 @@ mod restart_tests {
             .await
             .expect("boot");
         let outbox = outbox_of(&booted);
-        let event = GroupAuditEvent::new(&SecurityContext::anonymous(), CREATE, Uuid::nil(), None);
+        let (nobody, operation) = (SecurityContext::anonymous(), Operation::CreateGroup);
+        let event = GroupAuditEvent::new(&nobody, operation, Uuid::nil(), None);
         let record = toolkit_db::outbox::Record::to(AUDIT_QUEUE, 0)
             .payload(
-                serde_json::to_vec(&event).expect("JSON"),
+                serde_json::to_vec(&AuditLine::from(event)).expect("JSON"),
                 "application/json",
             )
             .trace("audit-event")
@@ -1889,6 +1947,83 @@ mod restart_tests {
         assert_stopped(&outbox).await;
     }
 
+    /// A client has hung up while its change waits in the database. The process
+    /// stops only when the change is over, with its audit event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stop_waits_for_a_change_without_a_caller() {
+        use crate::domain::user_group::model::{GroupName, NewUserGroup};
+        use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
+        use crate::infra::storage::entity::user_groups;
+        use crate::infra::storage::repo_impl::UserGroupRepoImpl;
+        use sea_orm::EntityTrait;
+        use toolkit_db::secure::{SecureDeleteExt, SecureEntityExt};
+
+        let data = DataRoot::new();
+        let config = am_config(ROOT_TENANT_TYPE, false, false);
+        let booted = data.boot(config).await.expect("boot");
+        seed_root(&booted).await;
+        // SQLite has one writer at a time, and this one does not end.
+        let (unlock, unlocked) = tokio::sync::oneshot::channel::<()>();
+        let (locked, is_locked) = tokio::sync::oneshot::channel();
+        let writer = tokio::spawn({
+            let db = booted.am_db.clone();
+            async move {
+                let held = db.transaction_ref_mapped::<_, _, toolkit_db::DbError>(|tx| {
+                    Box::pin(async move {
+                        user_groups::Entity::delete_many()
+                            .secure()
+                            .scope_with(&AccessScope::allow_all())
+                            .exec(tx)
+                            .await
+                            .expect("a write");
+                        locked.send(()).expect("the test listens");
+                        unlocked.await.expect("the test unlocks");
+                        Ok(())
+                    })
+                });
+                held.await.expect("commit");
+            }
+        });
+        is_locked.await.expect("the writer has begun");
+        let repo = booted.am.inner().repo.get().expect("init has run");
+        let groups = UserGroupRepoImpl::new(Arc::clone(repo.provider()), outbox_of(&booted));
+        let new = NewUserGroup {
+            tenant_id: Uuid::parse_str(ROOT_ID).expect("uuid"),
+            id: Uuid::new_v4(),
+            name: GroupName::normalize("Night shift").expect("a valid name"),
+        };
+        let ctx = SecurityContext::anonymous();
+        let record = ChangeRecord {
+            event_id: Uuid::new_v4(),
+            requested_by: (&ctx).into(),
+            key: None,
+        };
+        let caller = tokio::spawn(async move {
+            let everywhere = AccessScope::allow_all();
+            groups.create(&everywhere, &new, &record).await.map(drop)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        caller.abort();
+        assert!(caller.await.expect_err("it waits").is_cancelled());
+
+        let am_db = booted.am_db.clone();
+        let mut stop = tokio::spawn(booted.shutdown());
+        let early = tokio::time::timeout(std::time::Duration::from_millis(500), &mut stop).await;
+        assert!(early.is_err(), "the change is not over");
+        unlock.send(()).expect("the writer waits");
+        writer.await.expect("the writer");
+
+        stop.await.expect("the stop");
+        let conn = am_db.conn().expect("conn");
+        let groups = user_groups::Entity::find()
+            .secure()
+            .scope_with(&AccessScope::allow_all())
+            .count(&conn)
+            .await
+            .expect("count");
+        assert_eq!(groups, 1, "the change is made");
+    }
+
     /// The runtime aborts `serve` when it needs too long to stop. The gear itself
     /// lives on, and must not keep the workers of the outbox alive with it.
     #[tokio::test]
@@ -1906,8 +2041,8 @@ mod restart_tests {
         drop(still_in_the_registry);
     }
 
-    /// `serve` ends with an error here because the bootstrap fails. A
-    /// background tick that panics ends it in the same way.
+    /// `serve` ends with an error here because the bootstrap fails, and AM never
+    /// becomes ready.
     #[tokio::test]
     async fn a_failing_gear_stops_the_outbox_too() {
         let data = DataRoot::new();
@@ -1950,12 +2085,12 @@ mod restart_tests {
             user_group_operations::ActiveModel {
                 operation_id: ActiveValue::Set(Uuid::new_v4()),
                 tenant_id: ActiveValue::Set(Uuid::nil()),
-                group_id: ActiveValue::Set(None),
-                target_path: ActiveValue::Set("/path".to_owned()),
+                group_id: ActiveValue::Set(Uuid::nil()),
+                operation: ActiveValue::Set("user_group_create".to_owned()),
+                target: ActiveValue::Set(String::new()),
                 actor_id: ActiveValue::Set(Uuid::nil()),
                 actor_type: ActiveValue::Set(None),
                 actor_tenant_id: ActiveValue::Set(Uuid::nil()),
-                method: ActiveValue::Set("POST".to_owned()),
                 correlation_id: ActiveValue::Set(None),
                 replay_key: ActiveValue::Set(Some("key".to_owned())),
                 payload_hash: ActiveValue::Set(Some(vec![0; 32])),

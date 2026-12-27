@@ -16,7 +16,7 @@ use toolkit_gts::gts_id;
 use account_management_sdk::error::AccountManagementError;
 use toolkit_canonical_errors::CanonicalError;
 
-use super::DomainError;
+use super::{DomainError, UnfinishedChange, UserGroupConflictReason};
 
 /// Drive a `DomainError` through the production path consumers see:
 /// the single canonical ladder, then the opt-in SDK projection.
@@ -98,18 +98,10 @@ fn a_stale_user_group_version_maps_to_412() {
 }
 
 #[test]
-fn a_missing_user_group_version_maps_to_428() {
-    assert_eq!(
-        status_of(DomainError::UserGroupPreconditionRequired { detail: "x".into() }),
-        428
-    );
-}
-
-#[test]
 fn a_user_group_conflict_maps_to_409() {
     assert_eq!(
         status_of(DomainError::UserGroupConflict {
-            reason: account_management_sdk::reason::aborted::GROUP_NAME_TAKEN,
+            reason: UserGroupConflictReason::NameTaken,
             detail: "x".into(),
         }),
         409
@@ -338,6 +330,57 @@ fn service_unavailable_without_hint_omits_retry_after() {
     assert!(retry_after_seconds.is_none());
 }
 
+/// What the background work repeats without an alarm. Every other error is one.
+#[test]
+fn only_an_outage_and_contention_pass_by_themselves() {
+    let detail = || "?".to_owned();
+    for transient in [
+        DomainError::service_unavailable("db down"),
+        DomainError::outcome_unknown(),
+        DomainError::IdpUnavailable { detail: detail() },
+        DomainError::Aborted {
+            reason: detail(),
+            detail: detail(),
+        },
+    ] {
+        assert!(transient.is_transient(), "{transient:?}");
+    }
+    for permanent in [
+        DomainError::internal("broken"),
+        DomainError::Validation { detail: detail() },
+        DomainError::CrossTenantDenied { cause: None },
+        DomainError::UnsupportedOperation {
+            detail: detail(),
+            resource: UnsupportedResource::User,
+        },
+        DomainError::NotFound {
+            detail: detail(),
+            resource: detail(),
+        },
+    ] {
+        assert!(!permanent.is_transient(), "{permanent:?}");
+    }
+}
+
+/// The reason of a policy outage only says that there was no decision. The log gets
+/// the kind of the failure and not its text, which can name a user.
+#[test]
+fn the_log_gets_the_kind_of_a_policy_outage() {
+    let down = CanonicalError::service_unavailable().create();
+    let defect = CanonicalError::internal("no rule for a user").create();
+    for (failure, kind) in [(down, "Service Unavailable"), (defect, "Internal")] {
+        let err = DomainError::from(authz_resolver_sdk::EnforcerError::EvaluationFailed(failure));
+
+        assert_eq!(err.policy_failure(), Some(kind), "{err:?}");
+    }
+    let other = DomainError::ServiceUnavailable {
+        detail: "the store is down".to_owned(),
+        retry_after: None,
+        cause: Some(Box::new(UnfinishedChange::TimeIsUp)),
+    };
+    assert_eq!(other.policy_failure(), None);
+}
+
 // ---------------------------------------------------------------------------
 // Test-only accessors
 // ---------------------------------------------------------------------------
@@ -359,6 +402,7 @@ impl DomainError {
         match self {
             Self::InvalidTenantType { .. } => "invalid_tenant_type",
             Self::Validation { .. } => "validation",
+            Self::TenantNotActive { .. } => "tenant_not_active",
             Self::MetadataValidation { .. } => "metadata_validation",
             Self::RootTenantCannotDelete => "root_tenant_cannot_delete",
             Self::RootTenantCannotConvert => "root_tenant_cannot_convert",
@@ -373,7 +417,6 @@ impl DomainError {
             Self::MetadataEntryNotFound { .. } => "metadata_entry_not_found",
             Self::UserGroupNotFound { .. } => "user_group_not_found",
             Self::UserGroupPreconditionFailed { .. } => "user_group_precondition_failed",
-            Self::UserGroupPreconditionRequired { .. } => "user_group_precondition_required",
             Self::UserGroupConflict { .. } => "user_group_conflict",
             Self::MetadataVersionMismatch { .. } => "metadata_version_mismatch",
             Self::AlreadyExists { .. } => "already_exists",
@@ -400,6 +443,7 @@ impl DomainError {
             Self::CrossTenantDenied { .. } => "cross_tenant_denied",
             Self::UserGroupGrantRefused { .. } => "user_group_grant_refused",
             Self::ServiceUnavailable { .. } => "service_unavailable",
+            Self::UserCleanupPending { .. } => "user_cleanup_pending",
             Self::IdpUnavailable { .. } => "idp_unavailable",
             Self::UnsupportedOperation { .. } => "unsupported_operation",
             Self::IntegrityCheckInProgress => "integrity_check_in_progress",
@@ -427,6 +471,7 @@ impl DomainError {
         match self {
             Self::InvalidTenantType { .. }
             | Self::Validation { .. }
+            | Self::TenantNotActive { .. }
             | Self::MetadataValidation { .. }
             | Self::RootTenantCannotDelete
             | Self::RootTenantCannotConvert
@@ -452,7 +497,6 @@ impl DomainError {
             | Self::MetadataEntryNotFound { .. }
             | Self::UserGroupNotFound { .. } => 404,
             Self::UserGroupPreconditionFailed { .. } => 412,
-            Self::UserGroupPreconditionRequired { .. } => 428,
             Self::AlreadyExists { .. }
             | Self::UserAlreadyExists { .. }
             | Self::Aborted { .. }
@@ -464,7 +508,9 @@ impl DomainError {
                 _ => 403,
             },
             Self::CrossTenantDenied { .. } | Self::UserGroupGrantRefused { .. } => 403,
-            Self::ServiceUnavailable { .. } | Self::IdpUnavailable { .. } => 503,
+            Self::ServiceUnavailable { .. }
+            | Self::UserCleanupPending { .. }
+            | Self::IdpUnavailable { .. } => 503,
             Self::UnsupportedOperation { .. } => 501,
             Self::IntegrityCheckInProgress
             | Self::IntegrityCheckLeaseLost

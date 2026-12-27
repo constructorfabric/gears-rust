@@ -39,17 +39,21 @@ use std::time::Duration;
 
 use sea_orm::ExprTrait;
 use sea_orm::sea_query::Expr;
-use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter};
+use sea_orm::{
+    ActiveValue, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, TransactionTrait,
+};
 use time::OffsetDateTime;
+use tokio_util::sync::CancellationToken;
 use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
+use account_management::domain::error::DomainError;
 use account_management::infra::lease::{AckError, CoordError, LeaseManager, RenewalState};
 use account_management::infra::storage::entity::am_leases;
 use account_management::infra::storage::repo_impl::AmDbProvider;
 
-use common::pg::bring_up_postgres;
+use common::pg::{PgHarness, bring_up_postgres};
 
 const KEY: &str = "hierarchy_integrity";
 const TRACER_KEY: &str = "with-ack-tx-tracer";
@@ -439,6 +443,102 @@ impl From<toolkit_db::DbError> for DummyErr {
             other => Self::Custom(format!("{other:?}")),
         }
     }
+}
+
+/// Somebody has locked the row of the lease, and a renewal waits for it. The end of
+/// the work does not wait with it: the lease expires by itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_of_exclusive_work_does_not_wait_for_a_locked_row() {
+    let h = bring_up_postgres().await.expect("postgres testcontainer");
+    let mgr = LeaseManager::new(h.provider.db());
+    let ttl = Duration::from_secs(3);
+    let lock = std::sync::Mutex::new(None);
+    let work = async {
+        let holder = h.ddl_conn.begin().await.expect("begin");
+        let row = "SELECT 1 FROM am_leases FOR UPDATE";
+        holder.execute_unprepared(row).await.expect("lock");
+        *lock.lock().expect("lock") = Some(holder);
+        // The renewal comes after a third of the time.
+        h.until_waiting(1).await;
+        42
+    };
+    let stop = CancellationToken::new();
+    let done = mgr.run_exclusively(KEY, ttl, &stop, work);
+
+    let done = tokio::time::timeout(Duration::from_secs(20), done).await;
+
+    let done = done.expect("the end has a limit");
+    assert_eq!(done.expect("the work is done"), Some(42));
+    let holder = lock.into_inner().expect("lock").expect("the work has run");
+    holder.rollback().await.expect("unlock");
+    tokio::time::sleep(ttl).await;
+    let next = mgr.run_exclusively(KEY, ttl, &stop, async { 43 }).await;
+    assert_eq!(next.expect("the lease has expired"), Some(43));
+}
+
+/// A lease that is over, and a session by hand that has locked its row.
+async fn locked_lease(h: &PgHarness, mgr: &LeaseManager) -> sea_orm::DatabaseTransaction {
+    let guard = mgr.acquire(KEY, Duration::from_mins(1)).await;
+    guard
+        .expect("a free lease")
+        .release()
+        .await
+        .expect("release");
+    let holder = h.ddl_conn.begin().await.expect("begin");
+    let row = "SELECT 1 FROM am_leases FOR UPDATE";
+    holder.execute_unprepared(row).await.expect("lock");
+    holder
+}
+
+/// Whoever wants the lease gets an answer, and the next attempt can succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn nobody_waits_without_an_end_for_a_lease() {
+    let h = bring_up_postgres().await.expect("postgres testcontainer");
+    let mgr = LeaseManager::new(h.provider.db());
+    let holder = locked_lease(&h, &mgr).await;
+
+    let refused = mgr.acquire(KEY, Duration::from_mins(1));
+    let refused = tokio::time::timeout(Duration::from_secs(20), refused).await;
+
+    let err = refused.expect("the wait has a limit").expect_err("locked");
+    let err = DomainError::from(err);
+    assert!(
+        matches!(err, DomainError::ServiceUnavailable { .. }),
+        "{err:?}"
+    );
+    holder.rollback().await.expect("unlock");
+    let guard = mgr.acquire(KEY, Duration::from_mins(1)).await;
+    guard.expect("the row is free");
+}
+
+/// Somebody has locked the row of the lease, and the process stops while it waits for
+/// it. It waits a little longer, because the lease could be its own in this moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_does_not_wait_long_for_a_lease() {
+    let h = bring_up_postgres().await.expect("postgres testcontainer");
+    let mgr = LeaseManager::new(h.provider.db());
+    let holder = locked_lease(&h, &mgr).await;
+    let stop = CancellationToken::new();
+    let work = async { panic!("nobody has the lease") };
+
+    let ended = mgr.run_exclusively(KEY, Duration::from_mins(1), &stop, work);
+    let (ended, stopped) = tokio::join!(
+        async {
+            let ended = ended.await;
+            (ended, std::time::Instant::now())
+        },
+        async {
+            h.until_waiting(1).await;
+            stop.cancel();
+            std::time::Instant::now()
+        }
+    );
+
+    let (ended, at): (Result<Option<()>, _>, _) = ended;
+    assert!(matches!(ended, Ok(None)), "{ended:?}");
+    let late = at - stopped;
+    assert!(late < Duration::from_secs(7), "{late:?}");
+    holder.rollback().await.expect("unlock");
 }
 
 async fn insert_tracer(tx: &toolkit_db::secure::DbTx<'_>) -> Result<(), DummyErr> {

@@ -1171,7 +1171,7 @@ async fn soft_delete_cancels_pending_conversion_in_same_tx() {
 
     let tombstone = h
         .repo
-        .schedule_deletion(&allow_all(), child, deleter, now, None, Box::new(|| {}))
+        .schedule_deletion(&allow_all(), child, deleter, now, None, Box::new(|_| {}))
         .await
         .expect("soft delete");
     assert_eq!(tombstone.status, TenantStatus::Deleted);
@@ -1221,7 +1221,7 @@ async fn soft_delete_retry_leaves_resolved_conversion_untouched() {
             first_deleter,
             now,
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("first delete");
@@ -1236,7 +1236,7 @@ async fn soft_delete_retry_leaves_resolved_conversion_untouched() {
             Uuid::from_u128(0xD2),
             later,
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("idempotent retry");
@@ -1283,7 +1283,7 @@ async fn soft_delete_does_not_touch_other_tenants_conversions() {
             Uuid::nil(),
             now,
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("delete doomed");
@@ -1358,7 +1358,7 @@ async fn erased_tenant_name_is_not_served_by_parent_conversion_reads() {
             Uuid::from_u128(0xDE1),
             now,
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("soft delete");
@@ -1430,7 +1430,7 @@ async fn erasure_rewrites_only_the_erased_tenants_conversion_rows() {
             Uuid::nil(),
             now,
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("delete grandchild");
@@ -1441,7 +1441,7 @@ async fn erasure_rewrites_only_the_erased_tenants_conversion_rows() {
             Uuid::nil(),
             now,
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("delete doomed");
@@ -1525,7 +1525,7 @@ async fn erasure_of_a_tenant_already_named_by_its_id_rewrites_its_conversion_row
             Uuid::nil(),
             now,
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("soft delete");
@@ -1580,7 +1580,7 @@ async fn conversion_insert_after_delete_and_erasure_is_refused() {
             Uuid::from_u128(0xDE1),
             now,
             None,
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("soft delete");

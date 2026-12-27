@@ -133,10 +133,19 @@ pub fn demand_stored_mode(
     if stored == Some(process.into()) {
         return Ok(());
     }
+    Err(refuse_other_mode(process, stored, tenant_id))
+}
+
+/// The refusal of [`demand_stored_mode`], for a caller that has compared the modes
+/// itself. It tells the operator.
+#[must_use]
+pub fn refuse_other_mode(
+    process: GrantMode,
+    stored: Option<StoredGrantMode>,
+    tenant_id: Uuid,
+) -> DomainError {
     report_other_mode(process, stored, tenant_id);
-    Err(DomainError::service_unavailable(
-        "the user group grant mode is being changed",
-    ))
+    DomainError::service_unavailable("the user group grant mode is being changed")
 }
 
 /// Tell the operator that another mode is stored than the one of this process,
@@ -158,6 +167,7 @@ pub(crate) fn report_other_mode(
          have that setting already"
     };
     tracing::error!(
+        target: "am.lifecycle",
         %process,
         stored = %stored.map_or_else(|| "none".to_owned(), |stored| stored.to_string()),
         %tenant_id,
@@ -296,8 +306,12 @@ pub enum GrantModeError {
     Overtaken,
     #[error("the start was cancelled before the grant mode was settled")]
     Cancelled,
-    #[error("the stored grant mode cannot be read or written: {0}")]
+    #[error("the stored grant mode or the user groups cannot be read: {}", .0.for_log())]
     Store(#[from] DomainError),
+    /// A change of the stored mode has failed. After an outage nobody knows whether
+    /// it was made.
+    #[error("the grant mode could not be stored: {}", .0.for_log())]
+    Write(#[source] DomainError),
 }
 
 /// The groups that the guard is asked about at the same time, at most.
@@ -343,7 +357,9 @@ pub async fn settle_mode(
     cancel: &CancellationToken,
 ) -> Result<(), GrantModeError> {
     match configured {
-        GrantMode::Required => finish(cancel, switch_on(modes)).await,
+        GrantMode::Required => {
+            finish_change(cancel, StoredGrantMode::Required, switch_on(modes)).await
+        }
         GrantMode::Disabled => switch_off(modes, guard, cancel).await,
     }
 }
@@ -351,13 +367,13 @@ pub async fn settle_mode(
 /// Run a step that writes. When the start is cancelled the step may still end,
 /// because nobody can tell whether a write that was given up is carried out.
 /// But the process is about to end, so it has [`TIME_AFTER_CANCEL`] at most.
-async fn finish<T, E: Into<GrantModeError>>(
+async fn finish<T>(
     cancel: &CancellationToken,
-    step: impl Future<Output = Result<T, E>>,
+    step: impl Future<Output = Result<T, GrantModeError>>,
 ) -> Result<T, GrantModeError> {
     tokio::select! {
         biased;
-        done = step => done.map_err(Into::into),
+        done = step => done,
         () = async {
             cancel.cancelled().await;
             tokio::time::sleep(TIME_AFTER_CANCEL).await;
@@ -365,19 +381,31 @@ async fn finish<T, E: Into<GrantModeError>>(
     }
 }
 
-/// As [`finish`], for a step that can leave `closing` stored if it is given up.
-async fn finish_closing<T, E: Into<GrantModeError>>(
+/// As [`finish`], for a step that can leave `mode` stored although it has failed:
+/// it was given up, or the answer of the database got lost.
+async fn finish_change<T>(
     cancel: &CancellationToken,
-    step: impl Future<Output = Result<T, E>>,
+    mode: StoredGrantMode,
+    step: impl Future<Output = Result<T, GrantModeError>>,
 ) -> Result<T, GrantModeError> {
     let done = finish(cancel, step).await;
-    if matches!(done, Err(GrantModeError::Cancelled)) {
-        tracing::warn!(
-            "the start was cancelled and the database did not answer in time, so `closing` may be \
-             stored as the user group grant mode. Then no member can be added until a restart of \
-             account management settles it"
-        );
-    }
+    let failure = match &done {
+        Err(failure @ GrantModeError::Cancelled) => failure,
+        Err(failure @ GrantModeError::Write(err)) if err.is_transient() => failure,
+        _ => return done,
+    };
+    let consequence = if mode == StoredGrantMode::Required {
+        "replicas that run with `disabled` add no member, give authorization no state of a group \
+         and end no deletion of a group"
+    } else {
+        "no replica can add a member"
+    };
+    tracing::warn!(
+        target: "am.lifecycle",
+        %failure,
+        "the start has failed before the database had answered, so `{mode}` may be stored as the \
+         user group grant mode. Then {consequence} until a restart of account management settles it"
+    );
     done
 }
 
@@ -394,7 +422,8 @@ async fn switch_off(
     guard: Result<&dyn AssignmentCheck, String>,
     cancel: &CancellationToken,
 ) -> Result<(), GrantModeError> {
-    let begun = finish_closing(cancel, begin_closing(modes, guard)).await?;
+    let begun = begin_closing(modes, guard);
+    let begun = finish_change(cancel, StoredGrantMode::Closing, begun).await?;
     let Some((closing, guard)) = begun else {
         return Ok(());
     };
@@ -407,7 +436,8 @@ async fn switch_off(
         reopen(modes, closing, cancel).await;
         return Err(err);
     }
-    finish_closing(cancel, replace(modes, closing, StoredGrantMode::Disabled)).await
+    let disabled = replace(modes, closing, StoredGrantMode::Disabled);
+    finish_change(cancel, StoredGrantMode::Closing, disabled).await
 }
 
 /// Store `closing` if a check is needed before `disabled` can be stored. Returns
@@ -433,7 +463,10 @@ async fn begin_closing<'a>(
             Some(closing) => closing,
             None => modes.load().await?.ok_or(GrantModeError::Overtaken)?,
         },
-        None => modes.store_first(StoredGrantMode::Closing).await?,
+        None => {
+            let first = modes.store_first(StoredGrantMode::Closing).await;
+            first.map_err(GrantModeError::Write)?
+        }
     };
     match found.mode {
         StoredGrantMode::Closing => Ok(Some((found, guard))),
@@ -448,7 +481,8 @@ async fn store_first(
     modes: &dyn GrantModeRepo,
     mode: StoredGrantMode,
 ) -> Result<(), GrantModeError> {
-    if modes.store_first(mode).await?.mode == mode {
+    let first = modes.store_first(mode).await;
+    if first.map_err(GrantModeError::Write)?.mode == mode {
         Ok(())
     } else {
         Err(GrantModeError::Overtaken)
@@ -474,10 +508,16 @@ async fn change(
     modes: &dyn GrantModeRepo,
     from: GrantModeRecord,
     to: StoredGrantMode,
-) -> Result<Option<GrantModeRecord>, DomainError> {
-    let changed = modes.change(from, to).await?;
+) -> Result<Option<GrantModeRecord>, GrantModeError> {
+    let changed = modes.change(from, to).await;
+    let changed = changed.map_err(GrantModeError::Write)?;
     if changed.is_some() {
-        tracing::info!(from = %from.mode, %to, "user group grant mode changed");
+        tracing::info!(
+            target: "am.lifecycle",
+            from = %from.mode,
+            %to,
+            "user group grant mode changed"
+        );
     }
     Ok(changed)
 }
@@ -488,12 +528,14 @@ async fn reopen(modes: &dyn GrantModeRepo, closing: GrantModeRecord, cancel: &Ca
     match finish(cancel, change(modes, closing, StoredGrantMode::Required)).await {
         Ok(Some(_)) => {}
         Ok(None) => tracing::info!(
+            target: "am.lifecycle",
             "another process has changed the user group grant mode in the meantime; it stays"
         ),
         Err(err) => tracing::error!(
+            target: "am.lifecycle",
             error = %err,
-            "the user group grant mode stays `closing`; no member can be added until a start of \
-             account management settles it"
+            "the user group grant mode could not be set back and may still be `closing`; then no \
+             member can be added until a start of account management settles it"
         ),
     }
 }
@@ -519,6 +561,7 @@ async fn demand_no_assignment(
             })
             .await?;
         tracing::info!(
+            target: "am.lifecycle",
             groups = asked,
             "no role assignment on the user groups asked about so far"
         );

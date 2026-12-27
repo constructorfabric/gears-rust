@@ -45,6 +45,12 @@ impl Log {
             .collect()
     }
 
+    /// The lines with this target.
+    pub fn lines_of(&self, target: &str) -> Vec<&str> {
+        let lines = self.0.iter().filter(|line| line.target == target);
+        lines.map(|line| line.text.as_str()).collect()
+    }
+
     /// The SQL of every statement, in order. Without the ones that the pool sends
     /// to set up a new connection, which can happen at any time.
     pub fn statements(&self) -> Vec<&str> {

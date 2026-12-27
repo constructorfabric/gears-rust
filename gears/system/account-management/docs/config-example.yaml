@@ -184,14 +184,12 @@ user_groups:
   # How long AM may take to give the Identity Resolver the groups of a user or
   # the state of a group, in milliseconds. The wait for a database connection
   # counts too. Without an answer in time the call is an error.
-  # Range: [1, 30_000].
+  # Range: [1, 24_000].
   #
   # Keep it below `plugin_timeout_ms` of the gear `identity-resolver` (5000 by
   # default). Otherwise the resolver gives up first. Its caller gets the same
   # error, but AM knows nothing of it: there is no warning of AM, and the metric
   # `am_dependency_health_total` does not count the call. AM cannot check this.
-  # The other setting ends at 25000, so a value of 25000 or more here never takes
-  # effect for the plugin of AM: the resolver always gives up first.
   #
   # A read that has run out of time keeps its connection until PostgreSQL ends
   # the statement. So give the statements a limit in the database too, a little
@@ -199,16 +197,20 @@ user_groups:
   # example `statement_timeout: "30s"` in the `params` of the database of this
   # gear. Without it a statement that hangs can hold its connection for ever.
   # The changes of user groups, the deletions of users and those of tenants need
-  # no setting for the wait for a lock. It ends after ten seconds by itself, also
-  # when the client has hung up, and the client gets a 503 with `Retry-After`. A
-  # `statement_timeout` must be above these ten seconds. Otherwise it ends the
-  # statement first, and the client gets a 500.
+  # no setting. Their wait for a lock ends after ten seconds and a statement after
+  # 54, also when the client has hung up, and the client gets a 503 with
+  # `Retry-After`. A lower `statement_timeout` holds for them too. It should be
+  # above the ten seconds. Otherwise it ends the statement before the wait for the
+  # lock is over. The client gets a 503 then too, but the log does not say that
+  # somebody holds a lock, and the retirement sweep does not see that the tenant is
+  # blocked.
   read_timeout_ms: 2000
 
   # How many members of groups AM checks once a minute, one replica at a time.
   # Each one is a read at the IdP. It reports members who do not exist there any
-  # more: a number in the log (target `am.lifecycle`, the ids at level `debug`)
-  # and the metric `am_user_group_orphan_checks_total`. It removes nothing.
+  # more: a number in the log (target `am.lifecycle`, and the ids at level
+  # `debug` of the target `am.events`) and the metric
+  # `am_user_group_orphan_checks_total`. It removes nothing.
   # 0 → no check. Range: [0, 1_000].
   #
   # The reads go one after the other and have 30 seconds together. If the log
@@ -256,6 +258,11 @@ user_groups:
     # takes longer is no permission: a new member is refused with 503. The
     # deletion of a group is answered with 202, and AM asks again later.
     # Range: [1, 59_999], because a new member must be stored within 60 seconds.
+    #
+    # The start that changes `mode` from `required` to `disabled` asks the guard
+    # about every group, eight at a time, before AM answers any request. With very
+    # many groups this takes minutes, and a start that was stopped begins with the
+    # first group again. So give the startup probe enough time for this one start.
     guard_timeout_ms: 10000
 
 # =============================================================================

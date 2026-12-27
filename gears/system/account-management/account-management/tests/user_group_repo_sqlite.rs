@@ -17,11 +17,10 @@ use account_management::domain::metrics::{
 use account_management::domain::tenant::TenantRepo;
 use account_management::domain::tenant::model::TenantStatus;
 use account_management::domain::tenant::retention::HardDeleteOutcome;
-use account_management::domain::user_group::model::{
-    NewUserGroup, UserGroupModel, UserGroupPatch, UserGroupState,
-};
+use account_management::domain::user_group::model::{NewUserGroup, UserGroupPatch};
 use account_management::infra::storage::entity::{tenants, user_group_write_state, user_groups};
 use account_management::infra::storage::repo_impl::AmDbProvider;
+use account_management_sdk::{UserGroup, UserGroupState};
 use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveValue, ColumnTrait, Condition, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
@@ -30,9 +29,10 @@ use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt, secure_insert};
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
+use common::driver_log::logged;
 use common::group_deletion::begin_deletion;
 use common::groups::{
-    UnkeyedGroups, insert_membership, insert_removal, stored_members, stored_removals,
+    UnkeyedGroups, group_name, insert_membership, insert_removal, stored_members, stored_removals,
 };
 use common::*;
 
@@ -62,32 +62,34 @@ impl Fixture {
         AccessScope::for_tenant(self.tenant)
     }
 
-    async fn try_create(&self, name: &str) -> Result<UserGroupModel, DomainError> {
+    async fn try_create(&self, name: &str) -> Result<UserGroup, DomainError> {
         self.repo
             .create(&self.scope(), &new_group(self.tenant, name))
             .await
     }
 
-    async fn create(&self, name: &str) -> UserGroupModel {
+    async fn create(&self, name: &str) -> UserGroup {
         self.try_create(name).await.expect("create")
     }
 
     async fn update(
         &self,
-        group: &UserGroupModel,
+        group: &UserGroup,
         patch: UserGroupPatch,
-    ) -> Result<UserGroupModel, DomainError> {
+    ) -> Result<UserGroup, DomainError> {
         self.repo
             .update(&self.scope(), self.tenant, group.id, group.version, &patch)
             .await
     }
 
-    async fn stored(&self, group_id: Uuid) -> UserGroupModel {
-        self.repo
-            .find(&self.scope(), self.tenant, group_id)
-            .await
-            .expect("find")
-            .expect("the group is stored")
+    async fn stored(&self, group_id: Uuid) -> UserGroup {
+        self.repo.stored(self.tenant, group_id).await
+    }
+
+    async fn membership_revision(&self, group_id: Uuid) -> i64 {
+        let group = self.repo.find(&self.scope(), self.tenant, group_id).await;
+        let group = group.expect("find").expect("the group is stored");
+        group.membership_revision
     }
 
     async fn delete_tenant(&self, tenant_id: Uuid) -> Result<TenantStatus, DomainError> {
@@ -99,7 +101,7 @@ impl Fixture {
                 Uuid::nil(),
                 OffsetDateTime::now_utc(),
                 None,
-                Box::new(|| {}),
+                Box::new(|_| {}),
             )
             .await
             .map(|tenant| tenant.status)
@@ -110,13 +112,13 @@ fn new_group(tenant_id: Uuid, name: &str) -> NewUserGroup {
     NewUserGroup {
         tenant_id,
         id: Uuid::new_v4(),
-        name: name.to_owned(),
+        name: group_name(name),
     }
 }
 
 fn rename(name: &str) -> UserGroupPatch {
     UserGroupPatch {
-        name: Some(name.to_owned()),
+        name: Some(group_name(name)),
     }
 }
 
@@ -154,7 +156,7 @@ fn assert_conflict(err: &DomainError, expected: &str) {
     let DomainError::UserGroupConflict { reason, .. } = err else {
         panic!("expected UserGroupConflict {expected}, got {err:?}");
     };
-    assert_eq!(*reason, expected);
+    assert_eq!(reason.as_wire(), expected);
 }
 
 // ---------------------------------------------------------------------
@@ -171,7 +173,7 @@ async fn a_created_group_is_active_at_version_1() {
     assert_eq!(group.name, "Operations");
     assert_eq!(group.state, UserGroupState::Active);
     assert_eq!(group.version, 1);
-    assert_eq!(group.membership_revision, 0);
+    assert_eq!(f.membership_revision(group.id).await, 0);
     assert_eq!(group.created_at, group.updated_at);
     assert_eq!(f.stored(group.id).await, group);
 }
@@ -185,7 +187,7 @@ async fn a_rename_adds_one_to_the_version() {
 
     assert_eq!(renamed.name, "Day shift");
     assert_eq!(renamed.version, 2);
-    assert_eq!(renamed.membership_revision, 0);
+    assert_eq!(f.membership_revision(group.id).await, 0);
     assert_eq!(renamed.created_at, group.created_at);
     assert!(renamed.updated_at > group.updated_at);
     assert_eq!(f.stored(group.id).await, renamed);
@@ -437,7 +439,10 @@ async fn a_tenant_that_is_not_active_refuses_writes() {
         .await
         .expect_err("the tenant is suspended");
 
-    assert!(matches!(err, DomainError::Validation { .. }), "got {err:?}");
+    assert!(
+        matches!(err, DomainError::TenantNotActive { .. }),
+        "got {err:?}"
+    );
     assert_eq!(count_groups(&f.harness.provider, suspended).await, 0);
 }
 
@@ -551,14 +556,12 @@ async fn hard_deletion_removes_the_write_row_of_the_tenant_only() {
     .await
     .expect("claim");
 
-    let outcome = f
-        .harness
-        .repo
-        .hard_delete_one(&allow_all(), child, worker, false, Box::new(|| {}))
-        .await
-        .expect("hard delete");
+    let (repo, scope) = (&f.harness.repo, allow_all());
+    let hard_deletion = repo.hard_delete_one(&scope, child, worker, false, Box::new(|_| {}));
+    let (outcome, log) = logged(hard_deletion).await;
 
-    assert_eq!(outcome, HardDeleteOutcome::Cleaned);
+    assert_eq!(outcome.expect("hard delete"), HardDeleteOutcome::Cleaned);
+    assert!(log.lines_of("am.retention").is_empty(), "{log:?}");
     assert_eq!(write_revision(&f.harness.provider, child).await, None);
     assert_eq!(write_revision(&f.harness.provider, f.tenant).await, Some(1));
 }
@@ -606,14 +609,22 @@ async fn a_deleted_tenant_that_still_has_a_group_is_hard_deleted() {
         .await
         .expect("claim");
 
-    let outcome = f
-        .harness
-        .repo
-        .hard_delete_one(&allow_all(), child, worker, false, Box::new(|| {}))
-        .await
-        .expect("hard delete");
+    let (repo, scope) = (&f.harness.repo, allow_all());
+    let hard_deletion = repo.hard_delete_one(&scope, child, worker, false, Box::new(|_| {}));
+    let (outcome, log) = logged(hard_deletion).await;
 
-    assert_eq!(outcome, HardDeleteOutcome::Cleaned);
+    assert_eq!(outcome.expect("hard delete"), HardDeleteOutcome::Cleaned);
+    // Nobody was asked about the roles of these groups, so an operator hears of them.
+    let [line] = log.lines_of("am.retention")[..] else {
+        panic!("one line, got {:?}", log.lines_of("am.retention"));
+    };
+    for part in [
+        format!("tenant_id={child}"),
+        "groups=2 members=1".to_owned(),
+    ] {
+        assert!(line.contains(&part), "no `{part}` in: {line}");
+    }
+    assert!(!line.contains(&user.to_string()), "{line}");
     let tenant = fetch_tenant(&f.harness.provider, child).await;
     assert_eq!(tenant.expect("read tenant"), None);
     assert_eq!(count_groups(&f.harness.provider, child).await, 0);
@@ -642,7 +653,7 @@ async fn file_backed(dir: &tempfile::TempDir) -> (Arc<UnkeyedGroups>, Arc<AmDbPr
 /// the other one is refused because the name is taken.
 async fn one_wins_the_name<F>(writes: [F; 2])
 where
-    F: Future<Output = Result<UserGroupModel, DomainError>> + Send + 'static,
+    F: Future<Output = Result<UserGroup, DomainError>> + Send + 'static,
 {
     let start = Arc::new(Barrier::new(2));
     let tasks = writes.map(|write| {

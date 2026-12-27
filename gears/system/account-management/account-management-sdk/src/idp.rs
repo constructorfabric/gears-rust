@@ -605,7 +605,11 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     /// (typically HTTP 404 / 410 from the `IdP` SDK) to `Ok(())`, not
     /// to `Err`, so `DELETE /tenants/{tenant_id}/users/{user_id}`
     /// stays retry-safe per
-    /// `cpt-cf-account-management-fr-idp-user-deprovision`.
+    /// `cpt-cf-account-management-fr-idp-user-deprovision`. Only a response
+    /// about this user is one. A 404 for a missing realm, or one that a proxy
+    /// sends in the place of the provider, is
+    /// [`IdpUserOperationFailure::Unavailable`]: AM takes `Ok(())` as proof and
+    /// removes the access of the user.
     ///
     /// A user of the tenant that the provider does not manage is refused
     /// with [`IdpUserOperationFailure::Rejected`] before anything about it
@@ -644,7 +648,8 @@ pub trait IdpPluginClient: Send + Sync + 'static {
     /// tenant". AM uses it for single-user reads, before it admits a user
     /// deletion, and to settle one whose outcome is not known. In that case
     /// `NotFound` removes the user from every user group of the tenant, so it
-    /// MUST NOT stand for a failed read.
+    /// MUST NOT stand for a failed read, nor for a 404 that is not about this
+    /// user, see [`Self::deprovision_user`].
     ///
     /// Invariants:
     /// * The work MUST NOT depend on how many users the tenant has. A

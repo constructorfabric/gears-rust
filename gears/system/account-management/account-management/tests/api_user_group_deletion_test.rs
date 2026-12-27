@@ -226,6 +226,34 @@ async fn a_check_without_an_answer_is_202_with_the_address_of_the_outcome() {
     }
 }
 
+/// The gateway mounts the routes below its `prefix_path`. The 202 tells the client to
+/// read the outcome at exactly this address, so it must lead there.
+#[tokio::test]
+async fn the_address_of_a_deletion_has_the_prefix_of_the_gateway() {
+    let mut api = api().await;
+    let group = api.m.group().await;
+    api.router = Router::new().nest("/cf", api.router);
+    api.m.authority.behave(Behavior::Fail);
+    let delete = async || {
+        let uri = format!("/cf{}", group_uri(api.m.tenant, group));
+        let mut request = json_request("DELETE", &uri, None, ctx_for(api.m.tenant));
+        let version = HeaderValue::from_static("\"1\"");
+        request.headers_mut().insert(header::IF_MATCH, version);
+        let answer = send(&api.router, keyed(request, &[b"k"])).await;
+        answer.expect(StatusCode::ACCEPTED)
+    };
+
+    let (first, repeated) = (delete().await, delete().await);
+
+    let location = deletion_uri(api.m.tenant, first.operation());
+    let location = format!("/cf{location}");
+    for answer in [&first, &repeated] {
+        assert_eq!(answer.header(&header::LOCATION), location);
+    }
+    let read = api.get(&location).await.expect(StatusCode::OK);
+    assert_eq!(read.body, first.body);
+}
+
 #[tokio::test]
 async fn a_second_deletion_with_the_current_etag_gets_the_same_address() {
     let api = api().await;
@@ -564,15 +592,14 @@ async fn the_sdk_client_deletes_and_reads_the_outcome() {
         let read = sdk.get_user_group_deletion(&ctx, tenant, pending.operation_id);
         read.await.expect("the deletion")
     };
-    let expected =
-        |outcome, reason| UserGroupDeletion::new(pending.operation_id, waiting, outcome, reason);
-    assert_eq!(pending, expected(Pending, None));
+    let expected = |outcome| UserGroupDeletion::new(pending.operation_id, waiting, outcome);
+    assert_eq!(pending, expected(Pending));
     assert_eq!(read().await, pending);
     let reserved = api.m.authority.reserve(OWNER_ADMIN, tenant, waiting, OWNER);
     reserved.expect("reserve");
     api.m.sweep_groups_later().await;
     let reason = "USER_GROUP_HAS_ASSIGNMENTS".to_owned();
-    assert_eq!(read().await, expected(Blocked, Some(reason)));
+    assert_eq!(read().await, expected(Blocked { reason }));
 }
 
 /// The key names the same request over both. The answer of the SDK has an id
@@ -598,6 +625,6 @@ async fn a_deletion_can_be_repeated_over_rest_and_the_sdk() {
     let over_rest = over_rest.expect(StatusCode::ACCEPTED);
     let again = sdk.delete_user_group(&ctx, tenant, waiting, 1, key()).await;
     let pending = UserGroupDeletionOutcome::Pending;
-    let expected = UserGroupDeletion::new(over_rest.operation(), waiting, pending, None);
+    let expected = UserGroupDeletion::new(over_rest.operation(), waiting, pending);
     assert_eq!(again.expect("replayed"), expected);
 }

@@ -34,7 +34,7 @@ use account_management::domain::tenant::TenantRepo;
 use account_management::domain::tenant::closure::build_activation_rows;
 use account_management::domain::tenant::model::{NewTenant, TenantStatus};
 use account_management::domain::tenant::retention::{HardDeleteEligibility, HardDeleteOutcome};
-use account_management::domain::user::pending_deprovision::PendingDeprovisionRepo;
+use account_management::domain::user::pending_deprovision::{AttemptId, PendingDeprovisionRepo};
 use account_management::infra::storage::repo_impl::PendingDeprovisionRepoImpl;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -454,7 +454,7 @@ async fn schedule_deletion_rewrites_closure_to_deleted() {
     let now = OffsetDateTime::now_utc();
     let outcome = h
         .repo
-        .schedule_deletion(&allow_all(), leaf, Uuid::nil(), now, None, Box::new(|| {}))
+        .schedule_deletion(&allow_all(), leaf, Uuid::nil(), now, None, Box::new(|_| {}))
         .await
         .expect("schedule_deletion");
     assert_eq!(outcome.status, TenantStatus::Deleted);
@@ -610,13 +610,14 @@ async fn hard_delete_one_cleans_tenant_and_closure_rows() {
         std::sync::Arc::clone(&h.outbox),
     );
     let (leaf_user, root_user) = (Uuid::new_v4(), Uuid::new_v4());
-    let attempt = Uuid::new_v4();
+    let attempt = AttemptId::issue();
+    let by = (&ctx_for(root)).into();
     pending
-        .begin(leaf, leaf_user, attempt)
+        .begin(leaf, leaf_user, attempt, &by)
         .await
         .expect("begin leaf");
     pending
-        .begin(root, root_user, attempt)
+        .begin(root, root_user, attempt, &by)
         .await
         .expect("begin root");
 
@@ -631,7 +632,7 @@ async fn hard_delete_one_cleans_tenant_and_closure_rows() {
             Uuid::nil(),
             scheduled_at,
             Some(Duration::from_secs(1)),
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("schedule_deletion");
@@ -663,7 +664,7 @@ async fn hard_delete_one_cleans_tenant_and_closure_rows() {
     let told = std::sync::Arc::new(AtomicUsize::new(0));
     for _ in 0..2 {
         let calls = std::sync::Arc::clone(&told);
-        let after_commit = Box::new(move || {
+        let after_commit = Box::new(move |_| {
             calls.fetch_add(1, Ordering::SeqCst);
         });
         let outcome = h
@@ -734,7 +735,7 @@ async fn hard_delete_one_rejects_lost_claim() {
             Uuid::nil(),
             scheduled_at,
             Some(Duration::from_secs(1)),
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("schedule_deletion");
@@ -749,7 +750,7 @@ async fn hard_delete_one_rejects_lost_claim() {
     let stale_worker = Uuid::new_v4();
     let outcome = h
         .repo
-        .hard_delete_one(&allow_all(), leaf, stale_worker, false, Box::new(|| {}))
+        .hard_delete_one(&allow_all(), leaf, stale_worker, false, Box::new(|_| {}))
         .await
         .expect("hard_delete_one");
     assert_eq!(outcome, HardDeleteOutcome::NotEligible);
@@ -788,7 +789,7 @@ async fn hard_delete_one_defers_an_erasure_it_did_not_deliver() {
             Uuid::nil(),
             now,
             Some(Duration::from_secs(1)),
-            Box::new(|| {}),
+            Box::new(|_| {}),
         )
         .await
         .expect("schedule_deletion");
@@ -804,7 +805,7 @@ async fn hard_delete_one_defers_an_erasure_it_did_not_deliver() {
 
     let outcome = h
         .repo
-        .hard_delete_one(&allow_all(), leaf, worker_id, false, Box::new(|| {}))
+        .hard_delete_one(&allow_all(), leaf, worker_id, false, Box::new(|_| {}))
         .await
         .expect("hard_delete_one");
     assert_eq!(outcome, HardDeleteOutcome::CascadeRetryable);
@@ -815,7 +816,7 @@ async fn hard_delete_one_defers_an_erasure_it_did_not_deliver() {
 
     let outcome = h
         .repo
-        .hard_delete_one(&allow_all(), leaf, worker_id, true, Box::new(|| {}))
+        .hard_delete_one(&allow_all(), leaf, worker_id, true, Box::new(|_| {}))
         .await
         .expect("hard_delete_one");
     assert_eq!(outcome, HardDeleteOutcome::Cleaned);

@@ -21,9 +21,11 @@
 use std::time::Duration;
 
 use sea_orm::ExprTrait;
-use sea_orm::sea_query::{Expr, SimpleExpr};
+use sea_orm::sea_query::{Expr, Func, SimpleExpr};
 use sea_orm::{ActiveValue, ColumnTrait, DbErr, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use toolkit_db::Db;
 use toolkit_db::secure::{
     DbTx, ScopeError, SecureInsertExt, SecureOnConflict, SecureUpdateExt, TxConfig,
@@ -36,6 +38,16 @@ use crate::infra::storage::entity::am_leases;
 
 use super::error::CoordError;
 use super::guard::{LeaseGuard, RenewalState};
+
+/// How long [`LeaseManager::run_exclusively`] may need after its work, or after a stop
+/// on the way to the lease. It is short for the stop of the process, which has more to
+/// do.
+const LONGEST_END: Duration = Duration::from_secs(5);
+
+/// How long [`LeaseManager::acquire`] waits for the row of a lease that is over. A
+/// peer that takes the lease has the row for two statements. Whoever has it for
+/// longer works on the database by hand.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
 /// Acquire-side entry point for the AM-local lease primitive. Cheap
 /// to construct (clones an `Arc<DbHandle>` internally via `Db`) and
@@ -65,7 +77,8 @@ impl LeaseManager {
     /// * [`CoordError::LeaseHeld`] — peer holds the slot (live row,
     ///   non-expired `locked_until`).
     /// * [`CoordError::Db`] — any DB failure not covered by the
-    ///   retry helper's contention classification.
+    ///   retry helper's contention classification, and the end of the wait for
+    ///   the row after [`LONGEST_WAIT`] on `PostgreSQL`.
     pub async fn acquire(&self, key: &str, ttl: Duration) -> Result<LeaseGuard, CoordError> {
         let my_uuid = Uuid::new_v4();
         let engine = self.db.db_engine();
@@ -81,6 +94,7 @@ impl LeaseManager {
                     // String. `my_uuid` is `Copy`.
                     let key = key_owned.clone();
                     Box::pin(async move {
+                        tx.set_lock_timeout(LONGEST_WAIT).await?;
                         if take_over_expired(tx, engine, &key, my_uuid, ttl).await?
                             || insert_unless_there(tx, &key, my_uuid, ttl).await?
                         {
@@ -104,6 +118,14 @@ impl LeaseManager {
     /// Run `work` while this process holds the lease `key`. The lease is
     /// renewed for as long as `work` takes, and released after it.
     ///
+    /// On `stop` the work ends at once, and the answer is `None`. The lease is
+    /// released, so that a restarted process need not wait for it. That is also so when
+    /// the stop comes while the lease is taken: the COMMIT can be under way then, so
+    /// this waits for its answer first.
+    ///
+    /// Everything after the work or the stop has [`LONGEST_END`] together. A database
+    /// that does not answer then keeps nobody here: the lease expires by itself.
+    ///
     /// When the lease is lost, `work` is dropped where it stands, but another
     /// holder may have begun a moment before. So this is for work whose steps
     /// check for themselves that they are still right.
@@ -118,27 +140,71 @@ impl LeaseManager {
         &self,
         key: &str,
         ttl: Duration,
+        stop: &CancellationToken,
         work: impl Future<Output = T>,
-    ) -> Result<T, CoordError> {
-        let guard = self.acquire(key, ttl).await?;
+    ) -> Result<Option<T>, CoordError> {
+        let Some(guard) = self.acquire_unless_stopped(key, ttl, stop).await? else {
+            return Ok(None);
+        };
         let mut renewal = guard.spawn_renewal(ttl / 3);
         let done = tokio::select! {
             biased;
             _ = renewal.state.wait_for(|state| *state == RenewalState::Lost) => None,
-            done = work => Some(done),
+            done = stop.run_until_cancelled(work) => Some(done),
         };
-        renewal.shutdown().await;
+        let until = Instant::now() + LONGEST_END;
+        renewal.shutdown_until(until).await;
         let done = done.ok_or(CoordError::LeaseLost)?;
-        if let Err(err) = guard.release().await {
-            tracing::warn!(
-                target: "am.lease",
-                key,
-                error = %err,
-                "a lease could not be released; it stays taken until it expires"
-            );
-        }
+        release_until(guard, until).await;
         Ok(done)
     }
+
+    /// [`Self::acquire`], or `None` on `stop`. A lease that was taken all the same is
+    /// released again.
+    async fn acquire_unless_stopped(
+        &self,
+        key: &str,
+        ttl: Duration,
+        stop: &CancellationToken,
+    ) -> Result<Option<LeaseGuard>, CoordError> {
+        if stop.is_cancelled() {
+            return Ok(None);
+        }
+        let mut acquire = Box::pin(self.acquire(key, ttl));
+        if let Some(acquired) = stop.run_until_cancelled(&mut acquire).await {
+            return acquired.map(Some);
+        }
+        let until = Instant::now() + LONGEST_END;
+        match tokio::time::timeout_at(until, acquire).await {
+            Ok(Ok(guard)) => release_until(guard, until).await,
+            // A peer has it, or it was not taken.
+            Ok(Err(_)) => {}
+            Err(_elapsed) => tracing::warn!(
+                target: "am.lease",
+                key,
+                "the database did not say in time whether a lease was taken; if it was, it \
+                 stays taken until it expires"
+            ),
+        }
+        Ok(None)
+    }
+}
+
+/// Release the lease. If that takes longer than `until` or fails, the lease expires
+/// by itself, and the log says so.
+async fn release_until(guard: LeaseGuard, until: Instant) {
+    let key = guard.key().to_owned();
+    let failure = match tokio::time::timeout_at(until, guard.release()).await {
+        Ok(Ok(())) => return,
+        Ok(Err(err)) => err.to_string(),
+        Err(_elapsed) => "the database did not answer in time".to_owned(),
+    };
+    tracing::warn!(
+        target: "am.lease",
+        key,
+        error = %failure,
+        "a lease could not be released; it stays taken until it expires"
+    );
 }
 
 /// Take the row of a lease that is over, or that its holder has released.
@@ -223,7 +289,9 @@ pub(super) fn now_expr(engine: &str) -> SimpleExpr {
 /// than `datetime` does.
 pub(super) fn locked_until_expr(engine: &str) -> SimpleExpr {
     match engine {
-        "sqlite" => Expr::cust("datetime(locked_until)"),
+        "sqlite" => Func::cust("datetime")
+            .arg(Expr::col(am_leases::Column::LockedUntil))
+            .into(),
         _ => Expr::col(am_leases::Column::LockedUntil),
     }
 }

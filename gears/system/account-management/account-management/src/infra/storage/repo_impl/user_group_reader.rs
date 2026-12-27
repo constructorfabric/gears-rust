@@ -9,14 +9,16 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sea_orm::sea_query::{Expr, Query};
-use sea_orm::{ColumnTrait, Condition, EntityTrait, FromQueryResult, Order, QuerySelect};
+use sea_orm::sea_query::Expr;
+use sea_orm::{
+    ColumnTrait, Condition, EntityTrait, FromQueryResult, Order, QuerySelect, QueryTrait,
+};
 use toolkit_db::secure::SecureEntityExt;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
 use super::AmDbProvider;
-use super::helpers::map_read_err;
+use super::helpers::map_scope_err;
 use super::user_group::{decode_state, group_key};
 use super::user_group_grant_mode::decode_mode;
 use crate::domain::error::DomainError;
@@ -71,7 +73,7 @@ impl MembershipReadRepo for MembershipReadRepoImpl {
                     .into_model::<LinkedGroup>()
             })
             .await
-            .map_err(map_read_err)?;
+            .map_err(map_scope_err)?;
         Ok(links.into_iter().map(|link| link.group_id).collect())
     }
 
@@ -79,13 +81,16 @@ impl MembershipReadRepo for MembershipReadRepoImpl {
         &self,
         tenant_id: Uuid,
         group_id: Uuid,
-    ) -> Result<(Option<StoredGrantMode>, Option<UserGroupState>), DomainError> {
+    ) -> Result<Option<(StoredGrantMode, Option<UserGroupState>)>, DomainError> {
         let conn = self.db.conn()?;
-        let state = Query::select()
+        let state = user_groups::Entity::find()
+            .select_only()
             .column(user_groups::Column::State)
-            .from(user_groups::Entity)
-            .cond_where(group_key(tenant_id, group_id))
-            .to_owned();
+            .secure()
+            .scope_with(&AccessScope::for_tenant(tenant_id))
+            .filter(group_key(tenant_id, group_id))
+            .into_inner()
+            .into_query();
         let rows = user_group_grant_mode::Entity::find()
             .secure()
             .scope_with(&AccessScope::allow_all())
@@ -97,11 +102,11 @@ impl MembershipReadRepo for MembershipReadRepoImpl {
                     .into_model::<ModeAndState>()
             })
             .await
-            .map_err(map_read_err)?;
+            .map_err(map_scope_err)?;
         let Some(found) = rows.first() else {
-            return Ok((None, None));
+            return Ok(None);
         };
         let state = found.state.map(decode_state).transpose()?;
-        Ok((Some(decode_mode(found.mode)?), state))
+        Ok(Some((decode_mode(found.mode)?, state)))
     }
 }

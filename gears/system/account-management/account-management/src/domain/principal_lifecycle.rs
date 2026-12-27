@@ -39,7 +39,8 @@ pub trait PrincipalLifecycleNotifier: Send + Sync {
 
 /// Map a delivery failure onto the error a request-path operation returns:
 /// retryable becomes 503 so the client retries the whole operation (which is
-/// idempotent end to end), terminal becomes 500.
+/// idempotent end to end), terminal becomes 500. The deletion of a user wraps both in
+/// [`DomainError::UserCleanupPending`], because the user is deleted by then.
 ///
 /// A hook's own text can name its backend and repeat that backend's error
 /// body, so the 503, whose detail reaches the client, carries a fixed

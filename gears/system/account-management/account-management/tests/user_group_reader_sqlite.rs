@@ -20,9 +20,8 @@ use account_management::domain::user_group::grants::GrantMode;
 use account_management::infra::storage::entity::{user_group_memberships, user_groups};
 use common::membership::Members;
 use common::reader::{
-    a_confirmed_removal_is_seen_through_another_pool,
-    a_read_without_a_free_connection_ends_in_time, a_statement_without_an_answer_is_unavailable,
-    the_plugin_passes_the_suite,
+    a_confirmed_removal_is_seen_through_another_pool, a_missing_table_is_inconsistent,
+    a_read_without_a_free_connection_ends_in_time, the_plugin_passes_the_suite,
 };
 use common::resolver::groups_of;
 use common::{Harness, allow_all, ctx_for, pool, setup_sqlite, setup_sqlite_file, sqlite_file};
@@ -176,10 +175,10 @@ async fn a_read_ends_in_time_when_the_only_connection_is_taken() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_missing_table_is_unavailable() {
+async fn an_answer_without_a_table_is_inconsistent() {
     let harness = setup_sqlite().await.expect("setup_sqlite");
     let without_tables = pool("sqlite::memory:", 1).await;
-    a_statement_without_an_answer_is_unavailable(harness, without_tables).await;
+    a_missing_table_is_inconsistent(harness, without_tables).await;
 }
 
 /// Asking again gives the same bytes, so it is not an outage. `SQLite` keeps any

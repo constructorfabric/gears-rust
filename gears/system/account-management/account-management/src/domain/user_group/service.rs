@@ -10,8 +10,9 @@
 //!    write, because the repository reports an inactive tenant without a look
 //!    at the scope.
 //!
-//! [`UserGroupService::enter`] does both. [`UserGroupService::create`] narrows
-//! the scope between them, see [`creation_scope`].
+//! [`enter`] does both, here and for the members and the deletions of groups.
+//! [`UserGroupService::create`] narrows the scope between them, see
+//! [`creation_scope`].
 //!
 //! The scope then goes to the repository, which applies it to every group the
 //! caller names or lists.
@@ -20,7 +21,7 @@
 //! it up inside the transaction of the change, so a repeated request passes
 //! the two steps above like any other. A create or a rename that is refused
 //! leaves one audit line here. The line of a change comes from the outbox,
-//! see [`audit`].
+//! see [`crate::domain::user_group::audit`].
 
 use std::sync::Arc;
 
@@ -30,6 +31,7 @@ use account_management_sdk::{
 };
 use authz_resolver_sdk::PolicyEnforcer;
 use authz_resolver_sdk::pep::ResourceType;
+use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
 use toolkit_odata::{ODataQuery, Page, short_filter_hash};
 use toolkit_security::{
@@ -38,16 +40,15 @@ use toolkit_security::{
 };
 use uuid::Uuid;
 
+use crate::domain::authz::authz_scope;
 use crate::domain::error::DomainError;
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::resolve::find_active_tenant;
-use crate::domain::user_group::audit::{self, GroupAuditEvent};
+use crate::domain::user_group::audit::{GroupAuditEvent, Operation};
 use crate::domain::user_group::listing::{PageLimit, bind_cursor, refuse_select};
-use crate::domain::user_group::model::{
-    NewUserGroup, UserGroupModel, UserGroupPatch, normalize_group_name,
-};
+use crate::domain::user_group::model::{GroupName, NewUserGroup, UserGroupModel, UserGroupPatch};
 use crate::domain::user_group::replay::{
-    RequestIdentity, StoredAnswer, Written, collection_path, group_path,
+    KeyedOperation, RequestIdentity, RequestKey, StoredAnswer, Written, name_the_key,
 };
 use crate::domain::user_group::repo::{ChangeRecord, UserGroupRepo};
 
@@ -58,14 +59,20 @@ const SWEEP_BATCH: u64 = 256;
 const SWEEP_ROUNDS: u32 = 40;
 
 /// Call `delete` with the size of a batch until a batch is not full. After
-/// [`SWEEP_ROUNDS`] batches the rest waits for the next tick. Returns the number
-/// of deleted rows.
-pub(super) async fn sweep<F>(delete: impl Fn(u64) -> F + Send) -> Result<u64, DomainError>
+/// [`SWEEP_ROUNDS`] batches, and when `stop` is cancelled, the rest waits for the
+/// next tick. Returns the number of deleted rows.
+pub(super) async fn sweep<F>(
+    stop: &CancellationToken,
+    delete: impl Fn(u64) -> F + Send,
+) -> Result<u64, DomainError>
 where
     F: Future<Output = Result<u64, DomainError>> + Send,
 {
     let mut deleted = 0;
     for _ in 0..SWEEP_ROUNDS {
+        if stop.is_cancelled() {
+            break;
+        }
         let batch = delete(SWEEP_BATCH).await?;
         deleted += batch;
         if batch < SWEEP_BATCH {
@@ -144,7 +151,7 @@ impl UserGroupService {
     ///
     /// # Errors
     ///
-    /// * The errors of [`Self::enter`]. A caller whose scope covers only
+    /// * The errors of [`enter`]. A caller whose scope covers only
     ///   single groups of the tenant gets [`DomainError::NotFound`] for the
     ///   tenant.
     /// * [`DomainError::Validation`] when the name or the idempotency key is
@@ -159,13 +166,11 @@ impl UserGroupService {
         input: CreateUserGroupRequest,
         options: UserGroupWriteOptions,
     ) -> Result<Written<UserGroup>, DomainError> {
-        self.try_create(ctx, tenant_id, input, options)
+        let event = GroupAuditEvent::new(ctx, Operation::CreateGroup, tenant_id, None);
+        self.try_create(ctx, tenant_id, input, options, event.event_id)
             .await
-            .inspect_err(|err| {
-                GroupAuditEvent::new(ctx, audit::CREATE, tenant_id, None)
-                    .refused(err)
-                    .log();
-            })
+            .inspect_err(|err| event.refused(err).log())
+            .map_err(name_the_key)
     }
 
     async fn try_create(
@@ -174,40 +179,50 @@ impl UserGroupService {
         tenant_id: Uuid,
         input: CreateUserGroupRequest,
         options: UserGroupWriteOptions,
+        event_id: Uuid,
     ) -> Result<Written<UserGroup>, DomainError> {
-        let scope = self
-            .authorize(ctx, pep::actions::CREATE, tenant_id, None)
-            .await?;
+        let scope = authz_scope(
+            &self.enforcer,
+            ctx,
+            &pep::USER_GROUP,
+            pep::actions::CREATE,
+            tenant_id,
+            None,
+            |request| request,
+        )
+        .await?;
         let scope = creation_scope(&scope);
         require_active_tenant(&*self.tenants, &scope, tenant_id).await?;
-        let target = collection_path(tenant_id);
-        let replay = options
+        // Before the key: its hash covers the name, which can be very long until here.
+        let name = GroupName::normalize(&input.name)?;
+        let operation = KeyedOperation::CreateGroup;
+        let key = options
             .idempotency_key
-            .map(|key| RequestIdentity::new(ctx.into(), "POST", target, key, &input, None))
+            .map(|key| RequestKey::new(operation, key, &input, None))
             .transpose()?;
+        let record = ChangeRecord {
+            event_id,
+            requested_by: ctx.into(),
+            key,
+        };
         if !self.enabled {
-            return answer_while_disabled(&*self.groups, tenant_id, replay.as_ref())
-                .await
-                .map(Written::Replayed);
+            let request = record.request(operation);
+            let answer = answer_while_disabled(&*self.groups, &scope, tenant_id, request.as_ref());
+            return answer.await?.into_group().map(Written::Replayed);
         }
         let new = NewUserGroup {
             tenant_id,
             id: Uuid::new_v4(),
-            name: normalize_group_name(&input.name)?,
+            name,
         };
-        let record = ChangeRecord {
-            event: GroupAuditEvent::new(ctx, audit::CREATE, tenant_id, Some(new.id)),
-            replay,
-        };
-        let written = self.groups.create(&scope, &new, &record).await?;
-        Ok(written.map(Into::into))
+        self.groups.create(&scope, &new, &record).await
     }
 
     /// Read one group in any state.
     ///
     /// # Errors
     ///
-    /// * The errors of [`Self::enter`].
+    /// * The errors of [`enter`].
     /// * [`DomainError::UserGroupNotFound`] when the group is absent or
     ///   outside the caller's scope.
     pub async fn get(
@@ -228,7 +243,7 @@ impl UserGroupService {
     ///
     /// # Errors
     ///
-    /// * The errors of [`Self::enter`].
+    /// * The errors of [`enter`].
     /// * [`DomainError::Validation`] when the limit is not 1 to 100, `query`
     ///   selects fields, or the cursor was issued for another list.
     /// * The errors of [`UserGroupRepo::list`].
@@ -252,7 +267,7 @@ impl UserGroupService {
     ///
     /// # Errors
     ///
-    /// * The errors of [`Self::enter`].
+    /// * The errors of [`enter`].
     /// * [`DomainError::Validation`] when `input` sets no field, or the name
     ///   or the idempotency key is not valid.
     /// * The errors of [`UserGroupRepo::update`].
@@ -265,15 +280,26 @@ impl UserGroupService {
         input: UpdateUserGroupRequest,
         options: UserGroupWriteOptions,
     ) -> Result<Written<UserGroup>, DomainError> {
-        self.try_update(ctx, tenant_id, group_id, expected_version, input, options)
-            .await
-            .inspect_err(|err| {
-                GroupAuditEvent::new(ctx, audit::UPDATE, tenant_id, Some(group_id))
-                    .refused(err)
-                    .log();
-            })
+        let event = GroupAuditEvent::new(ctx, Operation::RenameGroup, tenant_id, Some(group_id));
+        let id = event.event_id;
+        self.try_update(
+            ctx,
+            tenant_id,
+            group_id,
+            expected_version,
+            input,
+            options,
+            id,
+        )
+        .await
+        .inspect_err(|err| event.refused(err).log())
+        .map_err(name_the_key)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the request of the caller, and the id of its event"
+    )]
     async fn try_update(
         &self,
         ctx: &SecurityContext,
@@ -282,6 +308,7 @@ impl UserGroupService {
         expected_version: i64,
         input: UpdateUserGroupRequest,
         options: UserGroupWriteOptions,
+        event_id: Uuid,
     ) -> Result<Written<UserGroup>, DomainError> {
         let scope = self
             .enter(ctx, pep::actions::UPDATE, tenant_id, Some(group_id))
@@ -291,27 +318,26 @@ impl UserGroupService {
                 detail: "the request changes no field of the user group".to_owned(),
             });
         }
-        let target = group_path(tenant_id, group_id);
-        let replay = options
+        // Before the key, as in `try_create`.
+        let name = input
+            .name
+            .as_deref()
+            .map(GroupName::normalize)
+            .transpose()?;
+        let key = options
             .idempotency_key
             .map(|key| {
-                let version = Some(expected_version);
-                RequestIdentity::new(ctx.into(), "PATCH", target, key, &input, version)
+                let operation = KeyedOperation::RenameGroup(group_id);
+                RequestKey::new(operation, key, &input, Some(expected_version))
             })
             .transpose()?;
-        let patch = UserGroupPatch {
-            name: input
-                .name
-                .as_deref()
-                .map(normalize_group_name)
-                .transpose()?,
-        };
+        let patch = UserGroupPatch { name };
         let record = ChangeRecord {
-            event: GroupAuditEvent::new(ctx, audit::UPDATE, tenant_id, Some(group_id)),
-            replay,
+            event_id,
+            requested_by: ctx.into(),
+            key,
         };
-        let written = self
-            .groups
+        self.groups
             .update(
                 &scope,
                 tenant_id,
@@ -320,12 +346,12 @@ impl UserGroupService {
                 &patch,
                 &record,
             )
-            .await?;
-        Ok(written.map(Into::into))
+            .await
     }
 
     /// Delete stored answers and finished deletions of groups that have expired,
-    /// for the background task of the gear. Returns their number.
+    /// for the background task of the gear, until `stop` is cancelled. Returns
+    /// their number.
     ///
     /// One batch would not be enough, because every change of a member leaves an
     /// answer too.
@@ -333,22 +359,14 @@ impl UserGroupService {
     /// # Errors
     ///
     /// The errors of [`UserGroupRepo::delete_expired_operations`].
-    pub async fn delete_expired_operations(&self) -> Result<u64, DomainError> {
-        sweep(|limit| self.groups.delete_expired_operations(limit)).await
+    pub async fn delete_expired_operations(
+        &self,
+        stop: &CancellationToken,
+    ) -> Result<u64, DomainError> {
+        sweep(stop, |limit| self.groups.delete_expired_operations(limit)).await
     }
 
-    /// Authorize `action` and resolve the tenant. Returns the scope that the
-    /// repository applies to `user_groups`.
-    ///
-    /// # Errors
-    ///
-    /// * [`DomainError::CrossTenantDenied`] when the policy refuses the action
-    ///   or its answer cannot be compiled.
-    /// * [`DomainError::NotFound`] when the tenant does not exist or is
-    ///   outside the caller's scope.
-    /// * [`DomainError::Validation`] when the tenant is not active.
-    /// * [`DomainError::ServiceUnavailable`] when the policy service or the
-    ///   database is not available.
+    /// See [`enter`].
     async fn enter(
         &self,
         ctx: &SecurityContext,
@@ -356,34 +374,51 @@ impl UserGroupService {
         tenant_id: Uuid,
         group_id: Option<Uuid>,
     ) -> Result<AccessScope, DomainError> {
-        let scope = self.authorize(ctx, action, tenant_id, group_id).await?;
-        require_active_tenant(&*self.tenants, &scope, tenant_id).await?;
-        Ok(scope)
-    }
-
-    async fn authorize(
-        &self,
-        ctx: &SecurityContext,
-        action: &str,
-        tenant_id: Uuid,
-        group_id: Option<Uuid>,
-    ) -> Result<AccessScope, DomainError> {
-        crate::domain::authz::authz_scope(
-            &self.enforcer,
-            ctx,
-            &pep::USER_GROUP,
-            action,
-            tenant_id,
-            group_id,
-            |request| request,
+        let (enforcer, tenants) = (&self.enforcer, &*self.tenants);
+        let resource = &pep::USER_GROUP;
+        enter(
+            enforcer, tenants, ctx, resource, action, tenant_id, group_id,
         )
         .await
     }
 }
 
+/// The two steps before every operation on user groups: authorize `action` on
+/// `resource`, and resolve the tenant. Returns the scope that the repository applies
+/// to the groups and to their members. `group_id` is `None` when the request does not
+/// name a group.
+///
+/// # Errors
+///
+/// * [`DomainError::CrossTenantDenied`] when the policy refuses the action
+///   or its answer cannot be compiled.
+/// * [`DomainError::NotFound`] when the tenant does not exist or is
+///   outside the caller's scope.
+/// * [`DomainError::TenantNotActive`] when the tenant is not active.
+/// * [`DomainError::ServiceUnavailable`] when the policy service or the
+///   database is not available.
+pub(crate) async fn enter(
+    enforcer: &PolicyEnforcer,
+    tenants: &dyn TenantRepo,
+    ctx: &SecurityContext,
+    resource: &ResourceType,
+    action: &str,
+    tenant_id: Uuid,
+    group_id: Option<Uuid>,
+) -> Result<AccessScope, DomainError> {
+    let as_it_is = |request| request;
+    let scope = authz_scope(
+        enforcer, ctx, resource, action, tenant_id, group_id, as_it_is,
+    )
+    .await?;
+    require_active_tenant(tenants, &scope, tenant_id).await?;
+    Ok(scope)
+}
+
 /// The answer to a request that the switch `user_groups.enabled` stops: the
 /// first answer for a repeated request, and a refusal for a new one. Only for a
-/// caller who has passed the policy and the tenant check.
+/// caller who has passed the policy and the tenant check. `scope` is what the
+/// policy has given for this request.
 ///
 /// # Errors
 ///
@@ -391,6 +426,7 @@ impl UserGroupService {
 /// * The errors of [`UserGroupRepo::find_answer`].
 pub(crate) async fn answer_while_disabled(
     groups: &dyn UserGroupRepo,
+    scope: &AccessScope,
     tenant_id: Uuid,
     replay: Option<&RequestIdentity>,
 ) -> Result<StoredAnswer, DomainError> {
@@ -398,7 +434,7 @@ pub(crate) async fn answer_while_disabled(
         return Err(DomainError::UserGroupsDisabled);
     };
     groups
-        .find_answer(tenant_id, request)
+        .find_answer(scope, tenant_id, request)
         .await?
         .ok_or(DomainError::UserGroupsDisabled)
 }

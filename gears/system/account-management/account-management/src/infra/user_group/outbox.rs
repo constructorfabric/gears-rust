@@ -16,7 +16,7 @@ use toolkit_db::secure::DbTx;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
-use crate::domain::user_group::audit::GroupAuditEvent;
+use crate::domain::user_group::audit::{AuditLine, GroupAuditEvent};
 use crate::infra::storage::repo_impl::helpers::TxError;
 
 /// The prefix of the outbox tables. It is part of the schema.
@@ -84,7 +84,7 @@ pub async fn start(db: Db) -> Result<OutboxHandle, OutboxError> {
 pub(crate) async fn enqueue(
     outbox: &Outbox,
     tx: &DbTx<'_>,
-    event: &GroupAuditEvent,
+    event: GroupAuditEvent,
 ) -> Result<(), TxError> {
     let record = Record::to(AUDIT_QUEUE, partition(event.tenant_id))
         .payload(payload(event)?, PAYLOAD_TYPE)
@@ -105,7 +105,7 @@ pub(crate) async fn enqueue_all(
 ) -> Result<(), TxError> {
     let mut records = Records::to(AUDIT_QUEUE).payload_type(PAYLOAD_TYPE);
     for event in events {
-        records = records.push(partition(event.tenant_id), payload(&event)?);
+        records = records.push(partition(event.tenant_id), payload(event)?);
     }
     let records = records.build().map_err(map_outbox_err)?;
     let wake = outbox.enqueue_batch(tx, records).await;
@@ -114,8 +114,8 @@ pub(crate) async fn enqueue_all(
     Ok(())
 }
 
-fn payload(event: &GroupAuditEvent) -> Result<Vec<u8>, DomainError> {
-    serde_json::to_vec(event)
+fn payload(event: GroupAuditEvent) -> Result<Vec<u8>, DomainError> {
+    serde_json::to_vec(&AuditLine::from(event))
         .map_err(|err| DomainError::internal(format!("an audit event cannot be written: {err}")))
 }
 
@@ -139,9 +139,9 @@ struct AuditHandler;
 #[async_trait]
 impl LeasedMessageHandler for AuditHandler {
     async fn handle(&self, message: &OutboxMessage) -> MessageResult {
-        match serde_json::from_slice::<GroupAuditEvent<String>>(&message.payload) {
-            Ok(event) => {
-                event.log();
+        match serde_json::from_slice::<AuditLine>(&message.payload) {
+            Ok(line) => {
+                line.log();
                 MessageResult::Ok
             }
             Err(err) => {

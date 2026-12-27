@@ -14,47 +14,41 @@
 //! minute after its pass, however long that took, and the pass of another one
 //! comes first.
 
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
+use futures::FutureExt;
 use parking_lot::Mutex;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
+use crate::domain::ports::metrics::{RetirementMetricsPort, RetirementPassOutcome};
 use crate::domain::user::retirement::UserDeletionSweep;
 use crate::domain::user_group::deletion::sweep::UserGroupDeletionSweep;
 use crate::domain::user_group::orphans::OrphanReport;
+use crate::domain::util::attempt::report_step;
 use crate::infra::lease::{CoordError, LeaseManager};
 
 /// The key of the lease in `am_leases`.
 pub const LEASE_KEY: &str = "retirement_sweep";
 
 /// How long the others wait for a replica that has died during a pass.
-#[allow(
-    clippy::duration_suboptimal_units,
-    reason = "from_mins is unstable on workspace MSRV; keep from_secs"
-)]
-const LEASE_TTL: Duration = Duration::from_secs(60);
+const LEASE_TTL: Duration = Duration::from_mins(1);
 
-#[allow(
-    clippy::duration_suboptimal_units,
-    reason = "from_mins is unstable on workspace MSRV; keep from_secs"
-)]
-const INTERVAL: Duration = Duration::from_secs(60);
+const INTERVAL: Duration = Duration::from_mins(1);
 
 /// How long a pass works. It leaves room for one deletion that uses up the time
 /// of the Resource Group cleanup (60 s) and of a few hooks (30 s each), and a
 /// provider that does not answer cannot hold the lease for longer.
-#[allow(
-    clippy::duration_suboptimal_units,
-    reason = "from_mins is unstable on workspace MSRV; keep from_secs"
-)]
-const PASS_LIMIT: Duration = Duration::from_secs(180);
+const PASS_LIMIT: Duration = Duration::from_mins(3);
 
 /// What a pass has left after [`PASS_LIMIT`] to put the last record behind the
-/// others. It is as long as a change waits at most for its turn and then for the
-/// row of the tenant. After that the pass is cut off: with a part that never
-/// ends it would keep the lease for ever, and no replica could sweep.
+/// others. That is one short statement, which waits neither for the turn nor for
+/// the row of the tenant, but maybe for a connection. After that the pass is cut off:
+/// with a part that never ends it would keep the lease for ever, and no replica could
+/// sweep.
 const GRACE: Duration = Duration::from_secs(20);
 
 /// The longest report of links without a user in a pass. A pass is over when all
@@ -74,6 +68,7 @@ pub struct RetirementSweep {
     group_deletions: UserGroupDeletionSweep,
     orphans: OrphanReport,
     leases: LeaseManager,
+    metrics: Arc<dyn RetirementMetricsPort>,
 }
 
 impl RetirementSweep {
@@ -83,12 +78,14 @@ impl RetirementSweep {
         group_deletions: UserGroupDeletionSweep,
         orphans: OrphanReport,
         leases: LeaseManager,
+        metrics: Arc<dyn RetirementMetricsPort>,
     ) -> Self {
         Self {
             user_deletions,
             group_deletions,
             orphans,
             leases,
+            metrics,
         }
     }
 
@@ -142,36 +139,52 @@ impl RetirementSweep {
         }
     }
 
-    /// One pass, unless another replica is at it. On `stop` it ends at once and
-    /// releases the lease, so that a restarted process need not wait for it.
+    /// One pass, unless another replica is at it. On `stop` its work ends at once, and
+    /// the lease is released, so that a restarted process need not wait for it.
     ///
-    /// Returns whether this replica had the lease.
+    /// Returns whether this replica had the lease. After a `stop` the answer means
+    /// nothing.
     pub async fn pass(&self, stop: &CancellationToken) -> bool {
-        let work = stop.run_until_cancelled(self.parts());
         match self
             .leases
-            .run_exclusively(LEASE_KEY, LEASE_TTL, work)
+            .run_exclusively(LEASE_KEY, LEASE_TTL, stop, self.parts())
             .await
         {
-            Ok(_done_or_stopped) => true,
+            Ok(Some(outcome)) => {
+                self.metrics.retirement_sweep_pass(outcome);
+                true
+            }
+            Ok(None) => true,
             Err(CoordError::LeaseHeld) => {
+                self.metrics
+                    .retirement_sweep_pass(RetirementPassOutcome::Held);
                 tracing::debug!(target: "am.lifecycle", "another replica is sweeping");
                 false
             }
-            Err(err) => {
+            Err(CoordError::LeaseLost) => {
+                self.metrics
+                    .retirement_sweep_pass(RetirementPassOutcome::Lost);
                 tracing::warn!(
                     target: "am.lifecycle",
-                    error = %err,
-                    "the retirement sweep did not run to its end; the next pass goes on"
+                    "the retirement sweep has lost its lease on the way; the next pass goes on"
                 );
-                matches!(err, CoordError::LeaseLost)
+                true
+            }
+            Err(err @ CoordError::Db(_)) => {
+                self.metrics
+                    .retirement_sweep_pass(RetirementPassOutcome::Failed);
+                report_step(
+                    "the retirement sweep could not take its lease, and nothing was swept",
+                    &err.into(),
+                );
+                false
             }
         }
     }
 
     /// Every kind of unfinished work is one part of a pass and has its whole
-    /// time, so that none can hold up another.
-    async fn parts(&self) {
+    /// time, so that none can hold up another. None can end another either.
+    async fn parts(&self) -> RetirementPassOutcome {
         let now = Instant::now();
         let until = now + PASS_LIMIT;
         let running = Mutex::new(Vec::new());
@@ -194,13 +207,19 @@ impl RetirementSweep {
                 ),
             )
         };
-        if tokio::time::timeout_at(until + GRACE, parts).await.is_err() {
+        let Ok(ended) = tokio::time::timeout_at(until + GRACE, parts).await else {
             tracing::warn!(
                 target: "am.lifecycle",
                 cut_off = ?*running.lock(),
                 "a pass of the retirement sweep did not end in time and was cut off; a later one \
                  goes on"
             );
+            return RetirementPassOutcome::CutOff;
+        };
+        if matches!(ended, (true, true, true)) {
+            RetirementPassOutcome::Done
+        } else {
+            RetirementPassOutcome::Failed
         }
     }
 }
@@ -213,12 +232,24 @@ fn once_a_minute() -> Interval {
 }
 
 /// Do the `work` of a part. Its name is among the `running` ones until then.
+///
+/// A panic ends only this part, and not the others or the release of the lease.
+/// `false` when there was one.
 async fn part(
     running: &Mutex<Vec<&'static str>>,
     name: &'static str,
     work: Pin<Box<dyn Future<Output = ()> + Send + '_>>,
-) {
+) -> bool {
     running.lock().push(name);
-    work.await;
+    let ended = AssertUnwindSafe(work).catch_unwind().await.is_ok();
     running.lock().retain(|other| *other != name);
+    if !ended {
+        tracing::error!(
+            target: "am.lifecycle",
+            part = name,
+            "a part of the retirement sweep has panicked; the others go on, and the next pass \
+             begins it again"
+        );
+    }
+    ended
 }

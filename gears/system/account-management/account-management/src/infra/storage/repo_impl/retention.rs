@@ -30,8 +30,8 @@ use crate::domain::tenant::retention::{TenantProvisioningRow, TenantRetentionRow
 use crate::domain::user_group::membership::model::REMOVAL_LIFETIME;
 use crate::infra::storage::entity::{tenants, user_group_operations, user_group_removals};
 
-use super::helpers::{RETENTION_CLAIM_TTL, map_scope_err};
-use super::pending_deprovision::{instant, is_older};
+use super::clock::{instant, is_older};
+use super::helpers::{RETENTION_CLAIM_TTL, map_scope_err, without_locked_rows};
 use super::{AmDbProvider, TenantRepoImpl};
 
 /// Apply the leaf-first ORDER BY chain used by `scan_retention_due`:
@@ -128,7 +128,8 @@ pub(super) async fn scan_retention_due(
     let scope = scope.clone();
     let rows = repo
         .db
-        .transaction_with_config(
+        .db()
+        .transaction_ref_mapped_with_config(
             TxConfig {
                 isolation: Some(TxIsolationLevel::ReadCommitted),
                 access_mode: Some(TxAccessMode::ReadWrite),
@@ -456,7 +457,8 @@ pub(super) async fn clear_retention_claim(
 
 /// Delete up to `limit` rows of `user_group_operations` that
 /// expired at `now` or before: stored answers, and deletions of groups that are
-/// over. An unfinished deletion has no expiry, so it is never among them.
+/// over. An unfinished deletion has no expiry, so it is never among them. A row
+/// that somebody has locked waits for a later tick.
 pub(super) async fn delete_expired_operations(
     db: &AmDbProvider,
     now: OffsetDateTime,
@@ -469,6 +471,7 @@ pub(super) async fn delete_expired_operations(
         .order_by(user_group_operations::Column::ExpiresAt, Order::Asc)
         .limit(limit)
         .to_owned();
+    let expired = without_locked_rows(expired);
     let conn = db.conn()?;
     let deleted = user_group_operations::Entity::delete_many()
         .filter(user_group_operations::Column::OperationId.in_subquery(expired))
@@ -482,7 +485,9 @@ pub(super) async fn delete_expired_operations(
 }
 
 /// Delete up to `limit` rows of `user_group_removals` that are older than
-/// [`REMOVAL_LIFETIME`] by the clock of the database, the oldest first.
+/// [`REMOVAL_LIFETIME`] by the clock of the database, the oldest first. A row that
+/// somebody has locked waits for a later tick: a user can be removed from the same
+/// group once more.
 pub(super) async fn delete_old_removals(db: &AmDbProvider, limit: u64) -> Result<u64, DomainError> {
     use user_group_removals::{Column, Entity};
     let backend = db.db().backend();
@@ -495,11 +500,12 @@ pub(super) async fn delete_old_removals(db: &AmDbProvider, limit: u64) -> Result
         .order_by_expr(instant(backend, Column::RemovedAt), Order::Asc)
         .limit(limit)
         .to_owned();
+    let batch = without_locked_rows(batch);
     let conn = db.conn()?;
     let deleted = Entity::delete_many()
-        // The condition is there twice. Postgres checks only the outer one again
-        // for a row that another transaction has changed meanwhile, and that can
-        // be a new removal of the same user.
+        // The condition is there twice, so that both parts find the rows through
+        // the index. Postgres checks it again for a row that another transaction
+        // has changed meanwhile, and that can be a new removal of the same user.
         .filter(old.add(Expr::tuple(key.map(Expr::col)).in_subquery(batch)))
         .secure()
         // Rows of every tenant: this is a background task of AM itself.
@@ -536,7 +542,8 @@ pub(super) async fn scan_stuck_provisioning(
     let scope = scope.clone();
     let rows = repo
         .db
-        .transaction_with_config(
+        .db()
+        .transaction_ref_mapped_with_config(
             TxConfig {
                 isolation: Some(TxIsolationLevel::ReadCommitted),
                 access_mode: Some(TxAccessMode::ReadWrite),

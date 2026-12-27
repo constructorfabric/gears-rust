@@ -175,7 +175,8 @@ pub async fn run_check_under_lease(
     let scope_owned = scope.clone();
     let report = repo
         .db
-        .transaction_with_config(cfg, move |tx| {
+        .db()
+        .transaction_ref_mapped_with_config(cfg, move |tx| {
             Box::pin(async move { integrity::run_integrity_check(tx, &scope_owned).await })
         })
         .await?;

@@ -31,8 +31,8 @@ use account_management::domain::user_group::grants::{
 use account_management::infra::storage::repo_impl::{AmDbProvider, GrantModeRepoImpl};
 use account_management::infra::user_group::guard::PublishedGrantGuard;
 use account_management_sdk::{
-    AssignmentPolicy, MemberAddition, UserGroupGrantGuard, UserGroupGrantGuardError,
-    UserGroupGrantGuardSpecV1,
+    AssignmentPolicy, BlockingAssignments, MemberAddition, UserGroupGrantGuard,
+    UserGroupGrantGuardError, UserGroupGrantGuardSpecV1, UserGroupGrantGuardUnavailable,
 };
 use async_trait::async_trait;
 use identity_resolver_sdk::{IdentityResolverApi, UserGroupState};
@@ -290,7 +290,7 @@ impl TestGrantAuthority {
     }
 
     /// Count a question and behave as told.
-    async fn take_question(&self) -> Result<(), UserGroupGrantGuardError> {
+    async fn take_question(&self) -> Result<(), UserGroupGrantGuardUnavailable> {
         let behavior = {
             let mut state = self.state.lock().unwrap();
             state.questions += 1;
@@ -298,7 +298,7 @@ impl TestGrantAuthority {
         };
         match behavior {
             Behavior::Answer => Ok(()),
-            Behavior::Fail => Err(UserGroupGrantGuardError::Unavailable {
+            Behavior::Fail => Err(UserGroupGrantGuardUnavailable {
                 detail: "the test wants a failure".to_owned(),
             }),
             Behavior::Hang => std::future::pending().await,
@@ -349,7 +349,10 @@ impl UserGroupGrantGuard for TestGrantAuthority {
         ctx: &SecurityContext,
         addition: &MemberAddition,
     ) -> Result<(), UserGroupGrantGuardError> {
-        self.take_question().await?;
+        let taken = self.take_question().await;
+        taken.map_err(|UserGroupGrantGuardUnavailable { detail }| {
+            UserGroupGrantGuardError::Unavailable { detail }
+        })?;
         let (decided, meanwhile) = {
             let mut state = self.state.lock().unwrap();
             let missing = state
@@ -379,7 +382,7 @@ impl UserGroupGrantGuard for TestGrantAuthority {
         &self,
         tenant_id: Uuid,
         group_id: Uuid,
-    ) -> Result<bool, UserGroupGrantGuardError> {
+    ) -> Result<BlockingAssignments, UserGroupGrantGuardUnavailable> {
         self.take_question().await?;
         let (blocked, during_check) = {
             let mut state = self.state.lock().unwrap();
@@ -392,7 +395,11 @@ impl UserGroupGrantGuard for TestGrantAuthority {
         if let Some(during_check) = during_check {
             during_check.await;
         }
-        Ok(blocked)
+        Ok(if blocked {
+            BlockingAssignments::Present
+        } else {
+            BlockingAssignments::Absent
+        })
     }
 }
 

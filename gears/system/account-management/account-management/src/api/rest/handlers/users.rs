@@ -291,9 +291,11 @@ pub async fn update_user(
 /// `validation` (400 — tenant not in `Active` status; `resolve_active_tenant`
 /// rejects `Provisioning` / `Suspended` / `Deleted` per
 /// `feature-idp-user-operations-contract` `DoD` line 292), `cross_tenant_denied`
-/// (403), tenant `not_found` (404), `idp_unavailable` (503),
-/// `idp_unsupported_operation` (501 — provider genuinely does not support
-/// deprovisioning; this MUST NOT silently no-op per PRD §5.5).
+/// (403), tenant `not_found` (404), `aborted` (409 — other changes in the tenant
+/// kept the database busy), `idp_unavailable` (503), `service_unavailable` with the
+/// reason `USER_DELETED_CLEANUP_PENDING` (503 — the user is deleted, and what follows
+/// is not finished), `idp_unsupported_operation` (501 — provider genuinely does not
+/// support deprovisioning; this MUST NOT silently no-op per PRD §5.5).
 #[tracing::instrument(
     skip(svc, ctx),
     fields(tenant_id = %tenant_id, user_id = %user_id, request_id = Empty)

@@ -4,14 +4,14 @@
 //! has a stored answer, as every other write to user groups, and the answer
 //! names the deletion:
 //!
-//! * [`GroupDeletionRepo::begin`] stores the answer 202. It is true from the
-//!   moment of its commit, whatever becomes of the request.
+//! * [`GroupDeletionRepo::begin`] stores that the deletion is unfinished. It is
+//!   true from the moment of its commit, whatever becomes of the request.
 //! * [`GroupDeletionRepo::end`] puts it right for the request that ends the
-//!   deletion itself: 204 replaces it, and a refusal removes it, because errors
-//!   are not stored. The answer to any other request stays as it was given.
+//!   deletion itself: "deleted" replaces it, and a refusal removes it, because
+//!   errors are not stored. The answer to any other request stays as it was given.
 //!
 //! Both run under the write row of the tenant, like every other change of a
-//! user group.
+//! user group. [`GroupDeletionRepo::postpone`] changes none.
 
 use std::time::Duration;
 
@@ -19,17 +19,19 @@ use async_trait::async_trait;
 use toolkit_security::AccessScope;
 use uuid::Uuid;
 
-use super::model::{Attempt, Begun, DeletionRequest, GroupDeletion, GroupDeletionBacklog};
+use super::model::{
+    Attempt, Begun, DeletionOutcome, DeletionRequest, GroupDeletion, GroupDeletionBacklog,
+};
 use crate::domain::error::DomainError;
 use crate::domain::user_group::grants::GrantMode;
-use crate::domain::user_group::replay::{RequestIdentity, Written};
+use crate::domain::user_group::replay::RequestIdentity;
 
 /// The store of the deletions of user groups.
 #[async_trait]
 pub trait GroupDeletionRepo: Send + Sync {
     /// Mark the group as `deleting` and store its deletion, or find the one
-    /// that is running. A repeated request gets its first answer before any
-    /// check.
+    /// that is running. A repeated request gets its first answer before the other
+    /// checks, if `scope` still covers the group.
     ///
     /// # Errors
     ///
@@ -39,7 +41,7 @@ pub trait GroupDeletionRepo: Send + Sync {
     ///   is not the expected one. A group that is being deleted has another
     ///   version than before.
     /// * [`DomainError::NotFound`] when the tenant does not exist, and
-    ///   [`DomainError::Validation`] when it is not active.
+    ///   [`DomainError::TenantNotActive`] when it is not active.
     /// * [`DomainError::UserGroupConflict`] when the caller has used the key
     ///   for another request.
     /// * [`DomainError::Aborted`] when database contention outlasts the
@@ -50,10 +52,10 @@ pub trait GroupDeletionRepo: Send + Sync {
         &self,
         scope: &AccessScope,
         request: &DeletionRequest,
-    ) -> Result<Written<Begun>, DomainError>;
+    ) -> Result<Begun, DomainError>;
 
-    /// End the deletion: if `blocked`, make the group active again, else delete
-    /// it with its links. The audit event names who asked for the deletion.
+    /// End the deletion with `outcome`: make the group active again, or delete it
+    /// with its links. The audit event names who asked for the deletion.
     ///
     /// `mode` is the grant mode of the process that found out whether the group
     /// is blocked. While another one is stored, that counts for nothing, and
@@ -76,7 +78,7 @@ pub trait GroupDeletionRepo: Send + Sync {
     async fn end(
         &self,
         deletion: &GroupDeletion,
-        blocked: bool,
+        outcome: DeletionOutcome,
         mode: GrantMode,
         replay: Option<&RequestIdentity>,
     ) -> Result<Attempt, DomainError>;
@@ -108,7 +110,9 @@ pub trait GroupDeletionRepo: Send + Sync {
         limit: u64,
     ) -> Result<Vec<GroupDeletion>, DomainError>;
 
-    /// Put the deletion behind all others that are not over.
+    /// Put the deletion behind all others that are not over. It does not wait for
+    /// the write row of the tenant, and changes nothing when somebody is ending the
+    /// deletion at the moment.
     ///
     /// # Errors
     ///

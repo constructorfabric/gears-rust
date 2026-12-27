@@ -1,6 +1,7 @@
 //! Wire `reason` vocabulary for the single-valued AM canonical
-//! categories — [`CanonicalError::Aborted`] and
-//! [`CanonicalError::PermissionDenied`].
+//! categories — [`CanonicalError::Aborted`],
+//! [`CanonicalError::PermissionDenied`] and
+//! [`CanonicalError::ServiceUnavailable`].
 //!
 //! These categories each carry a `ctx.reason` discriminator, but AM
 //! itself emits only a fixed handful of values per category, so — unlike the
@@ -15,6 +16,7 @@
 //!
 //! [`CanonicalError::Aborted`]: toolkit_canonical_errors::CanonicalError::Aborted
 //! [`CanonicalError::PermissionDenied`]: toolkit_canonical_errors::CanonicalError::PermissionDenied
+//! [`CanonicalError::ServiceUnavailable`]: toolkit_canonical_errors::CanonicalError::ServiceUnavailable
 
 /// Wire `reason` values for [`CanonicalError::Aborted`] (HTTP 409).
 ///
@@ -95,4 +97,24 @@ pub mod permission {
     /// Resource Group gives this reason, for its own addition of a member. AM
     /// itself never answers with it.
     pub const NATIVE_USER_GROUPS_ENABLED: &str = "NATIVE_USER_GROUPS_ENABLED";
+}
+
+/// Wire `reason` values for [`CanonicalError::ServiceUnavailable`] (HTTP 503). Most
+/// errors of this category have none.
+///
+/// The projection [`AccountManagementError::Unavailable`] does not carry the reason.
+/// Read it from `ctx.reason` of the [`CanonicalError`].
+///
+/// [`AccountManagementError::Unavailable`]: crate::AccountManagementError::Unavailable
+/// [`CanonicalError`]: toolkit_canonical_errors::CanonicalError
+/// [`CanonicalError::ServiceUnavailable`]: toolkit_canonical_errors::CanonicalError::ServiceUnavailable
+pub mod unavailable {
+    /// The identity provider has deleted the user, and the cleanup that follows in
+    /// the platform is not finished: the links to user groups, the cleanup in
+    /// Resource Group or a hook of another gear. AM goes on with it by itself, also
+    /// when a hook refuses for good. The same request can be repeated.
+    ///
+    /// No other error of [`crate::AccountManagementClient::delete_user`] says for
+    /// certain that the user is deleted.
+    pub const USER_DELETED_CLEANUP_PENDING: &str = "USER_DELETED_CLEANUP_PENDING";
 }

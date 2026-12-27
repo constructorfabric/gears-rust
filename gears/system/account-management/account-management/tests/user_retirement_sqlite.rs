@@ -18,25 +18,30 @@ use std::time::Duration;
 use account_management::domain::after_commit::AfterCommit;
 use account_management::domain::error::DomainError;
 use account_management::domain::ports::metrics::OrphanCheckOutcome::Failed;
+use account_management::domain::ports::metrics::RetirementPassOutcome::{CutOff, Done, Held, Lost};
+use account_management::domain::ports::metrics::{RetirementMetricsPort, RetirementPassOutcome};
 use account_management::domain::user::pending_deprovision::{
-    Confirmation, DeletionBacklog, DeletionPhase, PendingDeletion, PendingDeprovisionRepo,
-    SETTLE_AFTER,
+    AttemptId, Confirmation, DeletionBacklog, DeletionPhase, PendingDeletion,
+    PendingDeprovisionRepo, SETTLE_AFTER,
 };
-use account_management::domain::user_group::audit::AuditActor;
+use account_management::domain::user_group::audit::RequestedBy;
 use account_management::domain::user_group::deletion::model::IDLE_AFTER;
 use account_management::infra::lease::{CoordError, LeaseManager};
 use account_management::infra::retirement::LEASE_KEY;
-use account_management::infra::storage::entity::{user_group_operations, user_group_removals};
+use account_management::infra::storage::entity::{
+    am_leases, user_group_operations, user_group_removals,
+};
 use account_management::infra::storage::repo_impl::PendingDeprovisionRepoImpl;
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use sea_orm::{ActiveValue, EntityTrait};
+use sea_orm::sea_query::Expr;
+use sea_orm::{ActiveValue, ColumnTrait, EntityTrait, QueryFilter};
 use serde_json::json;
 use time::OffsetDateTime;
 use tokio::sync::{Notify, oneshot};
 use tokio::time::{Instant, advance, pause, resume};
 use tokio_util::sync::CancellationToken;
-use toolkit_db::secure::{SecureEntityExt, secure_insert};
+use toolkit_db::secure::{SecureEntityExt, SecureUpdateExt, secure_insert};
 use tracing::Instrument;
 use tracing_test::traced_test;
 use uuid::Uuid;
@@ -145,7 +150,13 @@ impl Watched {
 
 #[async_trait]
 impl PendingDeprovisionRepo for Watched {
-    async fn begin(&self, _: Uuid, _: Uuid, _: Uuid) -> Result<(), DomainError> {
+    async fn begin(
+        &self,
+        _: Uuid,
+        _: Uuid,
+        _: AttemptId,
+        _: &RequestedBy,
+    ) -> Result<(), DomainError> {
         unreachable!("the sweep begins no deletion")
     }
 
@@ -153,7 +164,7 @@ impl PendingDeprovisionRepo for Watched {
         unreachable!("the report about members is off")
     }
 
-    async fn refused(&self, _: Uuid, _: Uuid, _: Uuid) -> Result<bool, DomainError> {
+    async fn refused(&self, _: Uuid, _: Uuid, _: AttemptId) -> Result<bool, DomainError> {
         unreachable!("the sweep asks for no deletion")
     }
 
@@ -161,12 +172,12 @@ impl PendingDeprovisionRepo for Watched {
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-        actor: Option<AuditActor>,
+        requested_by: Option<RequestedBy>,
         after_commit: AfterCommit,
     ) -> Result<Confirmation, DomainError> {
         let records = &self.records;
         records
-            .confirmed(tenant_id, user_id, actor, after_commit)
+            .confirmed(tenant_id, user_id, requested_by, after_commit)
             .await
     }
 
@@ -230,10 +241,15 @@ async fn a_pass_that_hangs_gives_the_lease_back() {
     m.age_deletion(user, SETTLE_AFTER).await;
     m.idp.set_down(true);
     let deletions = Arc::new(Watched::new(&m));
-    let sweep = m.replica(Arc::clone(&deletions) as _);
+    let leases = LeaseManager::new(m.harness.provider.db());
+    let passes = Arc::new(Passes::default());
+    let sweep = m.replica_with(
+        Arc::clone(&deletions) as _,
+        leases.clone(),
+        Arc::clone(&passes) as _,
+    );
     let pass = tokio::spawn(async move { sweep.pass(&CancellationToken::new()).await });
     deletions.postponing.notified().await;
-    let leases = LeaseManager::new(m.harness.provider.db());
     let held = leases.acquire(LEASE_KEY, Duration::from_mins(1)).await;
     assert!(matches!(held, Err(CoordError::LeaseHeld)), "{held:?}");
 
@@ -247,6 +263,146 @@ async fn a_pass_that_hangs_gives_the_lease_back() {
     let next = leases.acquire(LEASE_KEY, Duration::from_mins(1)).await;
     next.expect("the lease is free");
     assert!(logs_contain("cut_off=[\"user deletions\"]"));
+    assert_eq!(passes.take(), [CutOff]);
+}
+
+/// How the passes of a replica have ended.
+#[derive(Default)]
+struct Passes(Mutex<Vec<RetirementPassOutcome>>);
+
+impl Passes {
+    fn take(&self) -> Vec<RetirementPassOutcome> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl RetirementMetricsPort for Passes {
+    fn retirement_sweep_pass(&self, outcome: RetirementPassOutcome) {
+        self.0.lock().unwrap().push(outcome);
+    }
+}
+
+/// "Nothing to do" and "nobody sweeps" must not look the same.
+#[tokio::test]
+#[traced_test]
+async fn a_pass_is_counted_by_the_way_it_ends() {
+    let harness = common::setup_sqlite().await.expect("setup_sqlite");
+    let m = Members::new(harness).await;
+    let leases = LeaseManager::new(m.harness.provider.db());
+    let passes = Arc::new(Passes::default());
+    let replica = |deletions: Watched, leases: &LeaseManager| {
+        m.replica_with(
+            Arc::new(deletions),
+            leases.clone(),
+            Arc::clone(&passes) as _,
+        )
+    };
+    let go_on = CancellationToken::new();
+
+    let healthy = replica(Watched::new(&m), &leases);
+    assert!(healthy.pass(&go_on).await);
+    assert_eq!(passes.take(), [Done]);
+
+    let held = leases.acquire(LEASE_KEY, Duration::from_mins(1)).await;
+    let held = held.expect("the lease is free");
+    assert!(!healthy.pass(&go_on).await);
+    assert_eq!(passes.take(), [Held]);
+    held.release().await.expect("release");
+
+    let stop = CancellationToken::new();
+    stop.cancel();
+    assert!(healthy.pass(&stop).await);
+    assert_eq!(passes.take(), [], "the process stops");
+
+    let mut deletions = Watched::new(&m);
+    deletions.pass_begins = Box::new(|| Box::pin(async { panic!("a defect") }));
+    assert!(replica(deletions, &leases).pass(&go_on).await);
+    assert_eq!(passes.take(), [RetirementPassOutcome::Failed]);
+
+    let without_tables = common::pool("sqlite::memory:", 1).await;
+    let no_leases = LeaseManager::new(without_tables.db());
+    let nobody = replica(Watched::new(&m), &no_leases);
+    assert!(!nobody.pass(&go_on).await);
+    assert_eq!(passes.take(), [RetirementPassOutcome::Failed]);
+    logs_assert(|lines| {
+        let is_error =
+            |line: &&&str| line.contains("ERROR") && line.contains("could not take its lease");
+        match lines.iter().filter(is_error).count() {
+            1 => Ok(()),
+            n => Err(format!("{n} errors about the lease")),
+        }
+    });
+}
+
+/// The process has stood still for longer than the lease, and another replica has
+/// taken it over. The pass must not go on beside the one of that replica.
+#[tokio::test]
+#[traced_test]
+async fn a_pass_that_loses_its_lease_ends_and_is_counted_apart() {
+    let harness = common::setup_sqlite().await.expect("setup_sqlite");
+    let m = Members::new(harness).await;
+    let (begun, passes) = (Arc::new(Notify::new()), Arc::new(Passes::default()));
+    let mut deletions = Watched::new(&m);
+    deletions.pass_begins = {
+        let begun = Arc::clone(&begun);
+        Box::new(move || {
+            begun.notify_one();
+            Box::pin(std::future::pending())
+        })
+    };
+    let leases = LeaseManager::new(m.harness.provider.db());
+    let sweep = m.replica_with(Arc::new(deletions), leases, Arc::clone(&passes) as _);
+    let pass = tokio::spawn(async move { sweep.pass(&CancellationToken::new()).await });
+    begun.notified().await;
+
+    let peer = Uuid::new_v4();
+    let conn = m.harness.provider.conn().expect("conn");
+    let taken = am_leases::Entity::update_many()
+        .col_expr(am_leases::Column::LockedBy, Expr::value(peer))
+        .filter(am_leases::Column::Key.eq(LEASE_KEY))
+        .secure()
+        .scope_with(&allow_all())
+        .exec(&conn)
+        .await;
+    assert_eq!(taken.expect("take the lease over").rows_affected, 1);
+    // The next renewal is due after a third of the minute.
+    pause();
+    advance(Duration::from_secs(21)).await;
+    resume();
+
+    let ended = tokio::time::timeout(Duration::from_secs(10), pass).await;
+    ended.expect("the pass ends").expect("join");
+    assert_eq!(passes.take(), [Lost]);
+    assert!(logs_contain("has lost its lease"));
+}
+
+/// A defect in one part takes neither the others nor the lease along, and the next
+/// pass comes.
+#[tokio::test]
+#[traced_test]
+async fn a_part_that_panics_ends_alone() {
+    let harness = common::setup_sqlite().await.expect("setup_sqlite");
+    let m = Members::new(harness).await;
+    let unfinished = m.group().await;
+    m.leave_deletion_unfinished(unfinished).await;
+    m.age_group_deletions(IDLE_AFTER).await;
+    let mut deletions = Watched::new(&m);
+    deletions.pass_begins = Box::new(|| Box::pin(async { panic!("a defect") }));
+    let sweep = m.replica(Arc::new(deletions));
+
+    assert!(sweep.pass(&CancellationToken::new()).await, "its own pass");
+
+    assert!(!m.group_exists(unfinished).await, "the other part goes on");
+    let leases = LeaseManager::new(m.harness.provider.db());
+    let next = leases.acquire(LEASE_KEY, Duration::from_mins(1)).await;
+    next.expect("the lease is free");
+    logs_assert(|lines| {
+        let is_error = |line: &&&str| line.contains("ERROR") && line.contains("has panicked");
+        match lines.iter().filter(is_error).collect::<Vec<_>>()[..] {
+            [line] if line.contains("part=\"user deletions\"") => Ok(()),
+            ref other => Err(format!("one error, got {other:?}")),
+        }
+    });
 }
 
 /// Each pass takes longer than the minute between two of them. The replica that
@@ -470,12 +626,12 @@ async fn insert_answer(am: &Harness, tenant: Uuid, key: &str, minutes: i64) {
     let row = user_group_operations::ActiveModel {
         operation_id: ActiveValue::Set(Uuid::new_v4()),
         tenant_id: ActiveValue::Set(tenant),
-        group_id: ActiveValue::Set(None),
-        target_path: ActiveValue::Set("/path".to_owned()),
+        group_id: ActiveValue::Set(Uuid::new_v4()),
+        operation: ActiveValue::Set("member_added".to_owned()),
+        target: ActiveValue::Set(String::new()),
         actor_id: ActiveValue::Set(Uuid::nil()),
         actor_type: ActiveValue::Set(None),
         actor_tenant_id: ActiveValue::Set(tenant),
-        method: ActiveValue::Set("POST".to_owned()),
         correlation_id: ActiveValue::Set(None),
         replay_key: ActiveValue::Set(Some(key.to_owned())),
         payload_hash: ActiveValue::Set(Some(vec![0; 32])),

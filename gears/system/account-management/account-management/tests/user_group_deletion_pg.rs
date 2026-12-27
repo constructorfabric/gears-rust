@@ -14,9 +14,11 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use account_management::domain::error::DomainError;
-use account_management::domain::user_group::deletion::model::{DeletionOutcome, IDLE_AFTER};
+use account_management::domain::user_group::deletion::model::DeletionOutcome::Deleted;
+use account_management::domain::user_group::deletion::model::{DeletionResult, IDLE_AFTER};
 use account_management::domain::user_group::deletion::repo::GroupDeletionRepo;
 use account_management::domain::user_group::grants::GrantMode::Required;
 use account_management::domain::user_group::replay::Written;
@@ -73,10 +75,10 @@ async fn a_deletion_waits_for_an_addition_and_takes_its_link_too() {
 
     addition.await.expect("join").expect("it came first");
     let deleted = deletion.await.expect("join").expect("deleted");
-    let Written::Fresh(deletion) = deleted else {
-        panic!("a new request, got {deleted:?}");
-    };
-    assert_eq!(deletion.outcome, Some(DeletionOutcome::Deleted));
+    assert!(
+        matches!(deleted, Written::Fresh(DeletionResult::Deleted { .. })),
+        "{deleted:?}"
+    );
     assert!(m.of(group).await.is_empty());
 }
 
@@ -113,11 +115,11 @@ async fn the_sweep_finds_the_unfinished_deletions_through_their_index() {
     let (harness, postgres) = database().await;
     let m = Members::new(harness).await;
     let fill = format!(
-        "INSERT INTO user_group_operations (operation_id, tenant_id, group_id, target_path, \
-         actor_id, actor_tenant_id, method, replay_key, payload_hash, state, response, \
+        "INSERT INTO user_group_operations (operation_id, tenant_id, group_id, operation, \
+         target, actor_id, actor_tenant_id, replay_key, payload_hash, state, response, \
          expires_at) \
-         SELECT gen_random_uuid(), '{tenant}', gen_random_uuid(), '/path', '{tenant}', \
-         '{tenant}', 'PUT', n::text, decode(repeat('00', 32), 'hex'), 1, '{{}}', now() \
+         SELECT gen_random_uuid(), '{tenant}', gen_random_uuid(), 'member_added', '', \
+         '{tenant}', '{tenant}', n::text, decode(repeat('00', 32), 'hex'), 1, '{{}}', now() \
          FROM generate_series(1, 100000) AS n",
         tenant = m.tenant
     );
@@ -153,6 +155,45 @@ async fn the_sweep_finds_the_unfinished_deletions_through_their_index() {
     }
 }
 
+/// Somebody holds the write row of the tenant, and the deletion has just failed for
+/// that reason. To put it behind the others must not wait for the same row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deletion_is_postponed_without_the_write_row_of_its_tenant() {
+    let (harness, postgres) = database().await;
+    let m = Members::new(harness).await;
+    let first = m.leave_deletion_unfinished(m.group().await).await;
+    let second = m.leave_deletion_unfinished(m.group().await).await;
+    m.age_group_deletions(IDLE_AFTER).await;
+    let deletions = m.group_deletions();
+    let queue = async || {
+        let unfinished = deletions.unfinished(Duration::ZERO, 100).await;
+        let ids = unfinished.expect("read").into_iter();
+        ids.map(|deletion| deletion.operation_id)
+            .collect::<Vec<_>>()
+    };
+    let ids = [&first, &second].map(|deletion| deletion.operation_id);
+    assert_eq!(queue().await, ids);
+    let lock = postgres.ddl_conn.begin().await.expect("begin");
+    let row = "SELECT 1 FROM user_group_write_state FOR UPDATE";
+    lock.execute_unprepared(row).await.expect("lock");
+
+    let limit = Duration::from_secs(5);
+    let postponed = tokio::time::timeout(limit, deletions.postpone(&first)).await;
+
+    postponed.expect("it does not wait").expect("postponed");
+    assert_eq!(queue().await, [ids[1], ids[0]]);
+
+    // Somebody ends the second one at the moment, so its place does not matter.
+    let row = format!(
+        "SELECT 1 FROM user_group_operations WHERE operation_id = '{}' FOR UPDATE",
+        second.operation_id
+    );
+    lock.execute_unprepared(&row).await.expect("lock");
+    let postponed = tokio::time::timeout(limit, deletions.postpone(&second)).await;
+    postponed.expect("it does not wait").expect("no error");
+    assert_eq!(queue().await, [ids[1], ids[0]]);
+}
+
 /// The recommended `statement_timeout` ends a statement as a restart of the
 /// server does. The next attempt can succeed, so nothing is broken.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -170,7 +211,7 @@ async fn a_statement_that_the_database_has_ended_is_an_outage() {
     let lock = ddl.begin().await.expect("begin");
     let sql = "LOCK TABLE user_group_operations IN ACCESS EXCLUSIVE MODE";
     lock.execute_unprepared(sql).await.expect("lock");
-    let ended = deletions.end(&deletion, false, Required, None).await;
+    let ended = deletions.end(&deletion, Deleted, Required, None).await;
     let found = deletions.find(&scope, m.tenant, deletion.operation_id);
     for err in [ended.err(), found.await.err()] {
         let outage = matches!(err, Some(DomainError::ServiceUnavailable { .. }));
@@ -184,7 +225,7 @@ async fn a_statement_that_the_database_has_ended_is_an_outage() {
     ddl.execute_unprepared(no_limit).await.expect("no limit");
     let unlimited = postgres.another_pool(1).await;
     let deletions = GroupDeletionRepoImpl::new(unlimited, Arc::clone(&m.harness.outbox));
-    let ended = deletions.end(&deletion, false, Required, None).await;
+    let ended = deletions.end(&deletion, Deleted, Required, None).await;
     ended.expect("the next attempt");
     assert!(!m.group_exists(deletion.group_id).await);
 }
@@ -208,20 +249,26 @@ async fn an_end_that_violates_a_constraint_is_no_outage() {
     refers.expect("a reference");
 
     let deletions = m.group_deletions();
-    let end = deletions.end(&deletion, false, Required, None);
-    let (ended, log) = logged(end).await;
-
+    let ended = deletions.end(&deletion, Deleted, Required, None).await;
     let err = ended.expect_err("the reference");
     assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
+
+    let ((), log) = Box::pin(logged(m.sweep_groups_later())).await;
+
     assert!(m.group_exists(deletion.group_id).await);
-    let errors = log.errors();
-    let names_it = errors.iter().any(|line| line.contains("still_needed"));
-    assert!(names_it, "{errors:?}");
-    let member = member.to_string();
-    assert!(
-        errors.iter().all(|line| !line.contains(&member)),
-        "{errors:?}"
-    );
+    let [line] = log.errors()[..] else {
+        panic!("one error, got {:?}", log.errors());
+    };
+    let deletion = deletion.operation_id.to_string();
+    for named in [
+        "code 23503",
+        "still_needed",
+        &m.tenant.to_string(),
+        &deletion,
+    ] {
+        assert!(line.contains(named), "{named}: {line}");
+    }
+    assert!(!line.contains(&member.to_string()), "{line}");
 }
 
 /// The write row makes a second one impossible. The index is there for whoever
@@ -234,13 +281,13 @@ async fn the_table_refuses_a_second_deletion_and_one_that_is_neither_running_nor
     m.leave_deletion_unfinished(group).await;
     let copy = |changes: &str| {
         format!(
-            "INSERT INTO user_group_operations (operation_id, tenant_id, group_id, target_path, \
-             actor_id, actor_tenant_id, method, replay_key, payload_hash, state, outcome, \
+            "INSERT INTO user_group_operations (operation_id, tenant_id, group_id, operation, \
+             target, actor_id, actor_tenant_id, replay_key, payload_hash, state, outcome, \
              expires_at) \
              SELECT gen_random_uuid(), tenant_id, {changes} FROM user_group_operations"
         )
     };
-    let rest = "target_path, actor_id, actor_tenant_id, method";
+    let rest = "operation, target, actor_id, actor_tenant_id";
     let hash = "decode(repeat('00', 32), 'hex')";
     for (what, changes) in [
         (

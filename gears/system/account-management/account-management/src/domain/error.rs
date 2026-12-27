@@ -26,8 +26,63 @@ use std::time::Duration;
 
 use thiserror::Error;
 use toolkit_macros::domain_model;
+use uuid::Uuid;
+
+use crate::domain::tenant::model::TenantStatus;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+/// Why a change in the database of AM has ended with
+/// [`DomainError::ServiceUnavailable`], where a caller has to tell. It is the
+/// `cause` of that error, see [`DomainError::unfinished_change`].
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum UnfinishedChange {
+    /// Nothing was changed, because other changes of the same tenant were in the
+    /// way for too long. The next one of this tenant would wait as long.
+    #[error("the changes of the tenant are blocked")]
+    TenantBusy,
+    /// Nothing was changed, because the database did not carry it out in time.
+    #[error("the time of the change was over")]
+    TimeIsUp,
+    /// The change may have been made: the database gave no answer to the COMMIT.
+    #[error("it is not known whether the change was made")]
+    OutcomeUnknown,
+}
+
+/// Why what is stored about the groups of a tenant refuses a request.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserGroupConflictReason {
+    /// The group is being deleted.
+    GroupDeleting,
+    /// The group has a role or a reservation for one.
+    HasAssignments,
+    /// Another group of the tenant has the name.
+    NameTaken,
+    /// The checks of an addition were out of date at its commit.
+    GroupChanged,
+    /// The user is being deleted.
+    UserDeletionPending,
+    /// The caller has used the `Idempotency-Key` for another request.
+    KeyReused,
+}
+
+impl UserGroupConflictReason {
+    /// The token for the client, from [`account_management_sdk::reason::aborted`].
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        use account_management_sdk::reason::aborted;
+        match self {
+            Self::GroupDeleting => aborted::GROUP_DELETING,
+            Self::HasAssignments => aborted::USER_GROUP_HAS_ASSIGNMENTS,
+            Self::NameTaken => aborted::GROUP_NAME_TAKEN,
+            Self::GroupChanged => aborted::GROUP_CHANGED,
+            Self::UserDeletionPending => aborted::USER_DELETION_PENDING,
+            Self::KeyReused => aborted::IDEMPOTENCY_KEY_REUSED,
+        }
+    }
+}
 
 /// AM domain-internal error.
 ///
@@ -63,6 +118,19 @@ pub enum DomainError {
 
     #[error("validation failed: {detail}")]
     Validation { detail: String },
+
+    /// The operation needs a tenant that is [`TenantStatus::Active`], or one that is
+    /// not deleted, and this one is in another state. Distinct from
+    /// [`Self::Validation`] so that a caller can act on it without mistaking bad
+    /// input for it. For a client both are the same HTTP 400 `invalid_argument`.
+    ///
+    /// Conversions, metadata and the creation of tenants have checks of their own, and
+    /// these still give [`Self::Validation`] for a tenant that is not active.
+    #[error("tenant {tenant_id} is not active (status={})", status.as_str())]
+    TenantNotActive {
+        tenant_id: Uuid,
+        status: TenantStatus,
+    },
 
     /// Distinct from [`Self::Validation`] so the SDK boundary can
     /// route the canonical envelope to `gts.cf.core.am.tenant_metadata.v1~`
@@ -254,21 +322,11 @@ pub enum DomainError {
     #[error("user group precondition failed: {detail}")]
     UserGroupPreconditionFailed { detail: String },
 
-    // ---- FailedPrecondition / missing condition (HTTP 428) ----
-    /// The request has no `If-Match` with exactly one usable version. Raised
-    /// at the REST boundary only: the SDK takes the version as an argument.
-    #[error("user group precondition required: {detail}")]
-    UserGroupPreconditionRequired { detail: String },
-
     // ---- Aborted / user-group state (HTTP 409) ----
     /// What is stored about the groups of the tenant refuses the request.
-    /// `reason` is one of the tokens for user groups from
-    /// [`account_management_sdk::reason::aborted`]: `GROUP_DELETING`,
-    /// `USER_GROUP_HAS_ASSIGNMENTS`, `GROUP_NAME_TAKEN`, `GROUP_CHANGED`,
-    /// `USER_DELETION_PENDING` or `IDEMPOTENCY_KEY_REUSED`.
-    #[error("user group conflict ({reason}): {detail}")]
+    #[error("user group conflict ({}): {detail}", reason.as_wire())]
     UserGroupConflict {
-        reason: &'static str,
+        reason: UserGroupConflictReason,
         detail: String,
     },
 
@@ -398,7 +456,8 @@ pub enum DomainError {
     /// (`From<authz_resolver_sdk::EnforcerError::EvaluationFailed>`,
     /// `IdP` plugin wrappers); the DB connectivity path deliberately
     /// leaves `cause: None` to avoid leaking DSN / hostname / port
-    /// fragments through `Display`.
+    /// fragments through `Display`. Only a change that has not ended has an
+    /// [`UnfinishedChange`] there.
     #[error("service unavailable: {detail}")]
     ServiceUnavailable {
         detail: String,
@@ -416,6 +475,22 @@ pub enum DomainError {
     /// boundary as [`Self::ServiceUnavailable`].
     #[error("idp unavailable: {detail}")]
     IdpUnavailable { detail: String },
+
+    /// The identity provider has deleted the user, and what follows in the platform
+    /// is not over: the links to user groups, the cleanup in Resource Group or a hook
+    /// of another gear. The deletion stays recorded, and the sweep goes on with it.
+    ///
+    /// It is an error of its own, so that nobody takes it for a deletion that never
+    /// began. That also holds for a `cause` that waiting does not help against: for the
+    /// caller the deletion is done either way. Maps to HTTP 503 with the reason
+    /// [`USER_DELETED_CLEANUP_PENDING`](account_management_sdk::reason::unavailable::USER_DELETED_CLEANUP_PENDING).
+    #[error("the user is deleted, and the cleanup is not finished")]
+    UserCleanupPending {
+        /// Of the cause, if it has one.
+        retry_after: Option<Duration>,
+        #[source]
+        cause: Box<Self>,
+    },
 
     // ---- Unimplemented (HTTP 501) ----
     /// Former `IdpUnsupportedOperation` — the `IdP` plugin signalled the
@@ -509,6 +584,33 @@ impl DomainError {
         }
     }
 
+    /// The database gave no answer to the COMMIT of a change, so the change may
+    /// have been made. The text says how the client finds out. Requests with an
+    /// `Idempotency-Key` have a better way, see
+    /// [`crate::domain::user_group::replay::name_the_key`].
+    #[must_use]
+    pub fn outcome_unknown() -> Self {
+        Self::ServiceUnavailable {
+            detail: "the database gave no answer, and the change may have been made. Read what is \
+                     stored now before you repeat the request"
+                .to_owned(),
+            retry_after: None,
+            cause: Some(Box::new(UnfinishedChange::OutcomeUnknown)),
+        }
+    }
+
+    /// Why a change of AM has not ended, if the store has said it.
+    #[must_use]
+    pub fn unfinished_change(&self) -> Option<UnfinishedChange> {
+        let Self::ServiceUnavailable {
+            cause: Some(cause), ..
+        } = self
+        else {
+            return None;
+        };
+        cause.downcast_ref().copied()
+    }
+
     /// A failed Types Registry read made for the request's caller
     /// ([`crate::domain::types_registry_reader::TypesRegistryReader::Caller`]):
     /// a refusal of that caller's credential is the caller's
@@ -559,6 +661,35 @@ impl DomainError {
             Self::Internal { diagnostic, .. } => diagnostic,
             other => other,
         }
+    }
+
+    /// Why the policy service gave no decision, for a line in the log. `None` for an
+    /// error of anything else. It is the kind and not the text: the text belongs to
+    /// the policy service and can name a user or a host.
+    #[must_use]
+    pub fn policy_failure(&self) -> Option<&'static str> {
+        use authz_resolver_sdk::EnforcerError;
+        let Self::ServiceUnavailable {
+            cause: Some(cause), ..
+        } = self
+        else {
+            return None;
+        };
+        match cause.downcast_ref()? {
+            EnforcerError::EvaluationFailed(failure) => Some(failure.title()),
+            _ => None,
+        }
+    }
+
+    /// Whether the same work can succeed later although nobody repairs anything: a
+    /// dependency or the database was not available, or other changes were in the
+    /// way. Every other error is there again next time.
+    #[must_use]
+    pub const fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::IdpUnavailable { .. } | Self::ServiceUnavailable { .. } | Self::Aborted { .. }
+        )
     }
 
     /// Convenience constructor for [`Self::Internal`] without an

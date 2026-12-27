@@ -28,7 +28,7 @@ use uuid::Uuid;
 
 use crate::domain::after_commit::AfterCommit;
 use crate::domain::error::DomainError;
-use crate::domain::user_group::audit::AuditActor;
+use crate::domain::user_group::audit::RequestedBy;
 use crate::domain::user_group::membership::model::ADMISSION_LIFETIME;
 
 /// How long a deletion must stand still before the sweep goes on with it, and
@@ -46,11 +46,7 @@ use crate::domain::user_group::membership::model::ADMISSION_LIFETIME;
 ///
 /// An addition to a group can commit [`ADMISSION_LIFETIME`] after it has seen
 /// that there is no record. The record must outlive it.
-#[allow(
-    clippy::duration_suboptimal_units,
-    reason = "from_mins is unstable on workspace MSRV; keep from_secs"
-)]
-pub const SETTLE_AFTER: Duration = Duration::from_secs(300);
+pub const SETTLE_AFTER: Duration = Duration::from_mins(5);
 
 const _: () = assert!(ADMISSION_LIFETIME.whole_seconds() < SETTLE_AFTER.as_secs().cast_signed());
 
@@ -101,6 +97,20 @@ impl DeletionPhase {
     }
 }
 
+/// One attempt to delete a user. It has a type of its own, because it stands beside the
+/// ids of the tenant and of the user.
+#[domain_model]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttemptId(pub Uuid);
+
+impl AttemptId {
+    /// The id of a new attempt.
+    #[must_use]
+    pub fn issue() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
 /// The record of a deletion.
 #[domain_model]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,25 +120,29 @@ pub struct PendingDeletion {
     pub phase: DeletionPhase,
     /// The last attempt. `None` for a record of a release without attempts, and
     /// for a confirmation that found no record.
-    pub attempt_id: Option<Uuid>,
+    pub attempt_id: Option<AttemptId>,
+    /// Who has made the last attempt. The audit names them also when the sweep goes
+    /// on with the deletion. `None` for a record of a release that does not store it.
+    pub requested_by: Option<RequestedBy>,
     /// When the first attempt began.
     pub created_at: OffsetDateTime,
     /// The last progress, or the last time that the sweep failed.
     pub updated_at: OffsetDateTime,
-    /// When it was first known that the user is gone.
+    /// When it was first known that the user is gone. `None` while the deletion is
+    /// [`DeletionPhase::Pending`].
     pub confirmed_at: Option<OffsetDateTime>,
 }
 
 /// What [`PendingDeprovisionRepo::confirmed`] has found.
 #[domain_model]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Confirmation {
-    /// How many links to user groups it has removed.
-    pub links: u64,
+pub enum Confirmation {
+    /// The user is gone. The Resource Group cleanup and the hooks follow.
+    CleanupFollows,
     /// The deletion is [`DeletionPhase::Completed`]: another request or the
     /// sweep has finished it. The Resource Group cleanup and the hooks have run
     /// and must not run again.
-    pub completed: bool,
+    CompletedBefore,
 }
 
 /// How many deletions are recorded.
@@ -149,23 +163,32 @@ pub struct DeletionBacklog {
 /// [`DomainError::Aborted`] when database contention outlasts the retries, and
 /// with [`DomainError::ServiceUnavailable`] when too many changes are waiting, in
 /// the tenant or in the process, or the database is not available. It can be repeated.
+/// After [`DomainError::outcome_unknown`] nobody knows whether it was made, and a
+/// repetition does no harm either.
 ///
 /// Only [`Self::begin`] needs an active tenant. What was started is finished in
 /// a suspended tenant too.
 #[async_trait]
 pub trait PendingDeprovisionRepo: Send + Sync {
     /// Record that `attempt` is about to delete the user, in the place of every
-    /// earlier attempt and from any phase.
+    /// earlier attempt and from any phase. An earlier confirmation is forgotten: the
+    /// provider still has the user, or has another one with the same id. The record
+    /// keeps `requested_by` for the audit.
     ///
     /// # Errors
     ///
     /// * [`DomainError::NotFound`] when the tenant does not exist.
-    /// * [`DomainError::Validation`] when the tenant is not active.
+    /// * [`DomainError::TenantNotActive`] when the tenant is not active.
     /// * The errors of every change, see the trait.
     ///
     /// After an error the caller must not ask the `IdP` to delete the user.
-    async fn begin(&self, tenant_id: Uuid, user_id: Uuid, attempt: Uuid)
-    -> Result<(), DomainError>;
+    async fn begin(
+        &self,
+        tenant_id: Uuid,
+        user_id: Uuid,
+        attempt: AttemptId,
+        requested_by: &RequestedBy,
+    ) -> Result<(), DomainError>;
 
     /// The record of the user.
     ///
@@ -189,17 +212,19 @@ pub trait PendingDeprovisionRepo: Send + Sync {
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-        attempt: Uuid,
+        attempt: AttemptId,
     ) -> Result<bool, DomainError>;
 
     /// The user is gone. Remove its links to the user groups of the tenant and
     /// store [`DeletionPhase::Confirmed`], in one transaction with one audit
     /// event for each link. A record that is [`DeletionPhase::Completed`] stays
-    /// as it is. `actor` is `None` when no request is behind it.
+    /// as it is. `requested_by` is for these events, and `None` when nobody knows who
+    /// has asked. The record keeps who has made the last attempt.
     ///
     /// It does not matter who has found out, which attempt the record holds and
     /// whether there is one: a user who is gone does not come back under the
-    /// same id. The time of the first confirmation is kept.
+    /// same id while a deletion runs. The time of the first confirmation since
+    /// [`Self::begin`] is kept.
     ///
     /// `after_commit` is called when this call has confirmed the deletion, and
     /// not when it was confirmed or completed already.
@@ -212,7 +237,7 @@ pub trait PendingDeprovisionRepo: Send + Sync {
         &self,
         tenant_id: Uuid,
         user_id: Uuid,
-        actor: Option<AuditActor>,
+        requested_by: Option<RequestedBy>,
         after_commit: AfterCommit,
     ) -> Result<Confirmation, DomainError>;
 
@@ -263,11 +288,13 @@ pub trait PendingDeprovisionRepo: Send + Sync {
     ) -> Result<bool, DomainError>;
 
     /// The sweep could not go on with `row`. Put it behind the other records if
-    /// nothing has happened to it since it was read.
+    /// nothing has happened to it since it was read. This does not wait for the
+    /// write row of the tenant, and changes nothing when somebody is changing the
+    /// record at the moment.
     ///
     /// # Errors
     ///
-    /// The errors of every change, see the trait.
+    /// [`DomainError`] when the store cannot be written.
     async fn postpone(&self, row: &PendingDeletion) -> Result<(), DomainError>;
 
     /// Remove up to `limit` records that are [`DeletionPhase::Completed`] and

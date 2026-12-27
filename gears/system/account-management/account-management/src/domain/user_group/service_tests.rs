@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use account_management_sdk::{
     CreateUserGroupRequest, TENANT_RESOURCE_TYPE, USER_GROUP_RESOURCE_TYPE, UpdateUserGroupRequest,
@@ -9,6 +10,7 @@ use account_management_sdk::{
 use authz_resolver_sdk::constraints::{
     Constraint, InPredicate, InTenantSubtreePredicate, Predicate,
 };
+use tokio_util::sync::CancellationToken;
 use toolkit_macros::domain_model;
 use toolkit_odata::{CursorV1, ODataQuery, SortDir, ast};
 use toolkit_security::{
@@ -17,16 +19,18 @@ use toolkit_security::{
 };
 use uuid::Uuid;
 
-use super::{UserGroupService, pep, tenant_scope};
+use super::{UserGroupService, pep, sweep, tenant_scope};
 use crate::domain::error::DomainError;
 use crate::domain::tenant::model::TenantStatus;
 use crate::domain::tenant::test_support::FakeTenantRepo;
-use crate::domain::user_group::replay::{StoredAnswer, Written};
+use crate::domain::user_group::audit::{AuditLine, Operation};
+use crate::domain::user_group::model::GroupName;
+use crate::domain::user_group::replay::{KeyedOperation, RequestKey, StoredAnswer, Written};
 use crate::domain::user_group::repo::ChangeRecord;
 use crate::domain::user_group::test_support::{
     FakeUserGroupRepo, Policy, RepoCall, all_of, group_is, owner_in, seed_tenant,
 };
-use crate::test_support::event_lines::{contains_all, only_event_line};
+use crate::test_support::event_lines::{contains_all, event_lines, only_event_line};
 
 const TENANT: Uuid = Uuid::from_u128(0xA);
 const OTHER_TENANT: Uuid = Uuid::from_u128(0xB);
@@ -106,7 +110,7 @@ fn with_key(key: &str) -> UserGroupWriteOptions {
 fn fresh(written: Written<UserGroup>) -> UserGroup {
     match written {
         Written::Fresh(group) => group,
-        Written::Replayed(answer) => panic!("the fake never replays: {answer:?}"),
+        Written::Replayed(group) => panic!("the fake never replays: {group:?}"),
     }
 }
 
@@ -250,7 +254,7 @@ async fn an_inactive_tenant_is_refused() {
                 .await
                 .expect_err("the tenant is not active");
             assert!(
-                matches!(err, DomainError::Validation { .. }),
+                matches!(err, DomainError::TenantNotActive { .. }),
                 "{action}: {err:?}"
             );
             assert!(f.groups.take_calls().is_empty(), "{action}");
@@ -294,7 +298,7 @@ async fn a_name_is_normalized_before_the_repository_sees_it() {
     };
     assert_eq!((new.tenant_id, new.name.as_str()), (TENANT, "Admins"));
     assert_eq!((*group_id, *expected_version), (created.id, 1));
-    assert_eq!(patch.name.as_deref(), Some("Owners"));
+    assert_eq!(patch.name.as_ref().map(GroupName::as_str), Some("Owners"));
 }
 
 #[tokio::test]
@@ -534,27 +538,26 @@ impl Fixture {
 }
 
 #[tokio::test]
-async fn a_key_identifies_the_request_by_method_path_and_payload() {
+async fn a_key_identifies_the_request_by_operation_and_payload() {
     let f = fixture();
     let group = f.groups.seed(TENANT, "Admins");
-    let collection = format!("/account-management/v1/tenants/{TENANT}/user-groups");
 
-    let created = f.created("Night shift", with_key("k")).await.replay;
-    let repeated = f.created("Night shift", with_key("k")).await.replay;
-    let other_body = f.created("Day shift", with_key("k")).await.replay;
-    let renamed = f.renamed(group, "Night shift").await.replay;
+    let created = f.created("Night shift", with_key("k")).await.key;
+    let repeated = f.created("Night shift", with_key("k")).await.key;
+    let other_body = f.created("Day shift", with_key("k")).await.key;
+    let renamed = f.renamed(group, "Night shift").await.key;
 
     let created = created.expect("an identity");
-    assert_eq!((created.method, created.key.as_str()), ("POST", "k"));
-    assert_eq!(created.target_path, collection);
+    assert_eq!(created.key, "k");
     assert_eq!(repeated.as_ref(), Some(&created));
     assert_ne!(
         other_body.expect("an identity").payload_hash,
         created.payload_hash
     );
-    let renamed = renamed.expect("an identity");
-    assert_eq!((renamed.method, renamed.key.as_str()), ("PATCH", "k"));
-    assert_eq!(renamed.target_path, format!("{collection}/{group}"));
+    let input = UpdateUserGroupRequest::new().with_name("Night shift");
+    let operation = KeyedOperation::RenameGroup(group);
+    let expected = RequestKey::new(operation, "k".to_owned(), &input, Some(1));
+    assert_eq!(renamed, Some(expected.expect("a valid key")));
 }
 
 #[tokio::test]
@@ -575,7 +578,7 @@ async fn the_expected_version_is_a_part_of_the_payload() {
             )
             .await
             .expect("rename");
-        hashes.push(f.recorded().replay.expect("an identity").payload_hash);
+        hashes.push(f.recorded().key.expect("an identity").payload_hash);
     }
     assert_ne!(hashes[0], hashes[1]);
 }
@@ -583,7 +586,7 @@ async fn the_expected_version_is_a_part_of_the_payload() {
 #[tokio::test]
 async fn a_request_without_a_key_has_no_identity() {
     let f = fixture();
-    assert_eq!(f.created("Night shift", no_key()).await.replay, None);
+    assert_eq!(f.created("Night shift", no_key()).await.key, None);
 }
 
 #[tokio::test]
@@ -608,35 +611,35 @@ async fn a_bad_key_is_refused_after_the_policy_and_before_the_repository() {
     );
 }
 
+/// The repository makes the event from this and from the ids that it writes.
 #[tokio::test]
-async fn the_event_of_a_change_names_the_caller_the_tenant_and_the_group() {
+async fn the_record_of_a_change_names_the_caller() {
     let f = fixture();
-    let created = f
-        .service
-        .create(
-            &ctx(),
-            OTHER_TENANT,
-            CreateUserGroupRequest::new("Night shift"),
-            no_key(),
-        )
-        .await
-        .map(fresh)
-        .expect("create");
-    let create = f.recorded().event;
     let group = f.groups.seed(TENANT, "Admins");
-    let rename = f.renamed(group, "Owners").await.event;
 
-    assert_eq!(create.operation, "user_group_create");
-    assert_eq!(create.tenant_id, OTHER_TENANT);
-    assert_eq!(create.group_id, Some(created.id));
-    assert_eq!(rename.operation, "user_group_update");
-    assert_eq!((rename.tenant_id, rename.group_id), (TENANT, Some(group)));
-    for event in [create, rename] {
-        let actor = event.actor.as_ref().expect("a caller");
-        assert_eq!(actor.subject_id, CALLER);
-        assert_eq!(actor.subject_tenant_id, TENANT);
-        assert_eq!((event.outcome, &event.reason), ("ok", &None));
-        assert!(!format!("{event:?}").contains("Night shift"));
+    let records = [
+        f.created("Night shift", no_key()).await,
+        f.renamed(group, "Owners").await,
+    ];
+
+    for (record, operation, token) in [
+        (&records[0], Operation::CreateGroup, "user_group_create"),
+        (&records[1], Operation::RenameGroup, "user_group_update"),
+    ] {
+        assert_eq!(record.requested_by, (&ctx()).into());
+        let event = AuditLine::from(record.event(operation, OTHER_TENANT, group));
+        assert_eq!(event.event_id, record.event_id);
+        assert_eq!((&*event.operation, &*event.outcome), (token, "ok"));
+        assert_eq!(
+            (event.tenant_id, event.group_id),
+            (OTHER_TENANT, Some(group))
+        );
+        assert_eq!((event.user_id, event.reason), (None, None));
+        let actor = event.actor.expect("a caller");
+        assert_eq!(
+            (actor.subject_id, actor.subject_tenant_id),
+            (CALLER, TENANT)
+        );
     }
 }
 
@@ -673,6 +676,39 @@ async fn a_refused_change_leaves_one_line_with_the_reason_and_without_the_name()
     assert!(!logs_contain("Night shift"));
 }
 
+/// If the change was made, its own line follows from the outbox. With the same id
+/// somebody can see that both are about one request.
+#[tracing_test::traced_test]
+#[tokio::test]
+async fn the_line_about_an_open_outcome_has_the_id_of_the_event() {
+    let f = fixture();
+    let group = f.groups.seed(TENANT, "Admins");
+    f.groups.loses_answers.store(true, Ordering::SeqCst);
+
+    let create = CreateUserGroupRequest::new("Night shift");
+    let created = f.service.create(&ctx(), TENANT, create, no_key()).await;
+    created.expect_err("no answer");
+    let create = f.recorded().event_id;
+    let renamed = f
+        .service
+        .update(&ctx(), TENANT, group, 1, rename("Owners"), no_key())
+        .await;
+    renamed.expect_err("no answer");
+    let rename = f.recorded().event_id;
+
+    logs_assert(|lines| {
+        let lines = event_lines(lines);
+        let [first, second] = lines[..] else {
+            return Err(format!("two lines, got {lines:?}"));
+        };
+        for (line, id) in [(first, create), (second, rename)] {
+            let id = format!("event_id={id}");
+            contains_all(line, [&id, "reason=\"OUTCOME_UNKNOWN\""])?;
+        }
+        Ok(())
+    });
+}
+
 #[tracing_test::traced_test]
 #[tokio::test]
 async fn a_caller_without_the_permission_leaves_a_line_too() {
@@ -689,6 +725,10 @@ async fn a_caller_without_the_permission_leaves_a_line_too() {
 // ---- User groups are off -------------------------------------------------
 
 impl Fixture {
+    async fn created_group(&self, name: &str) -> UserGroup {
+        fresh(self.try_create(name, no_key()).await.expect("create"))
+    }
+
     async fn try_create(
         &self,
         name: &str,
@@ -711,8 +751,12 @@ async fn no_group_is_created_while_user_groups_are_off() {
 
     let calls = f.groups.take_calls();
     assert!(
-        matches!(calls.as_slice(), [RepoCall::FindAnswer(request)] if request.key == "k"),
-        "only the key is looked up: {calls:?}"
+        matches!(
+            calls.as_slice(),
+            [RepoCall::FindAnswer(scope, request)] if request.key == "k"
+                && scope.contains_uuid(pep_properties::OWNER_TENANT_ID, TENANT)
+        ),
+        "only the key is looked up, in the scope of the caller: {calls:?}"
     );
     assert!(logs_contain(
         "outcome=\"denied\" reason=\"USER_GROUPS_DISABLED\""
@@ -722,16 +766,12 @@ async fn no_group_is_created_while_user_groups_are_off() {
 #[tokio::test]
 async fn a_repeated_create_keeps_its_answer_while_user_groups_are_off() {
     let f = fixture_off(&["create"]);
-    let answer = StoredAnswer {
-        status: 201,
-        etag: Some("\"1\"".to_owned()),
-        ..StoredAnswer::no_content()
-    };
-    *f.groups.answer.lock().unwrap() = Some(answer.clone());
+    let group = fixture().created_group("Admins").await;
+    *f.groups.answer.lock().unwrap() = Some(StoredAnswer::Group(group.clone()));
 
     let written = f.try_create("Admins", with_key("k")).await;
 
-    assert_eq!(written.expect("answered"), Written::Replayed(answer));
+    assert_eq!(written.expect("answered"), Written::Replayed(group));
 }
 
 /// Whoever may not create a group does not learn that nobody can.
@@ -893,6 +933,26 @@ async fn a_cursor_continues_only_the_list_it_was_issued_for() {
     assert!(f.groups.take_calls().is_empty());
 }
 
+/// A client can write its own keys into a cursor. `PostgreSQL` refuses a text with
+/// U+0000, and that would be an error of the server.
+#[tokio::test]
+async fn a_cursor_with_a_key_that_cannot_be_stored_is_refused() {
+    let f = fixture();
+    let mut cursor = cursor_of(&f.listed(ODataQuery::new()).await);
+    cursor.k[0] = "Ad\0mins".to_owned();
+
+    let refused = f
+        .list(&ctx(), TENANT, ODataQuery::new().with_cursor(cursor))
+        .await;
+
+    let err = refused.expect_err("no name has U+0000");
+    let DomainError::Validation { detail } = &err else {
+        panic!("expected Validation, got {err:?}");
+    };
+    assert!(detail.contains("INVALID_CURSOR"), "{detail}");
+    assert!(f.groups.take_calls().is_empty());
+}
+
 #[tokio::test]
 async fn a_cursor_survives_another_order_of_the_same_constraints() {
     let subtree = Predicate::InTenantSubtree(InTenantSubtreePredicate::new(
@@ -937,6 +997,24 @@ async fn the_fingerprint_does_not_show_the_scope() {
 
 // ---- Expired answers ------------------------------------------------------
 
+/// The process stops. A sweep of 40 full batches must not hold it up.
+#[tokio::test]
+async fn a_sweep_stops_between_two_batches() {
+    let stop = CancellationToken::new();
+    let batches = AtomicUsize::new(0);
+    let delete = |limit: u64| {
+        batches.fetch_add(1, Ordering::SeqCst);
+        stop.cancel();
+        async move { Ok(limit) }
+    };
+
+    let deleted = sweep(&stop, delete).await.expect("sweep");
+    assert_eq!((deleted, batches.load(Ordering::SeqCst)), (256, 1));
+
+    let deleted = sweep(&stop, delete).await.expect("sweep");
+    assert_eq!((deleted, batches.load(Ordering::SeqCst)), (0, 1), "none");
+}
+
 #[tokio::test]
 async fn one_sweep_goes_on_until_a_batch_is_not_full_but_not_for_ever() {
     const BATCH: u64 = 256;
@@ -951,7 +1029,11 @@ async fn one_sweep_goes_on_until_a_batch_is_not_full_but_not_for_ever() {
         let f = fixture();
         *f.groups.expired.lock().unwrap() = expired;
 
-        let deleted = f.service.delete_expired_operations().await.expect("sweep");
+        let deleted = f
+            .service
+            .delete_expired_operations(&CancellationToken::new())
+            .await
+            .expect("sweep");
 
         let calls = f.groups.take_calls();
         assert_eq!(

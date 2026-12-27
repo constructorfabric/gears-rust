@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use account_management_sdk::{
-    AssignmentPolicy, MemberAddition, UserGroupGrantGuard, UserGroupGrantGuardError,
-    UserGroupGrantGuardSpecV1,
+    AssignmentPolicy, BlockingAssignments, MemberAddition, UserGroupGrantGuard,
+    UserGroupGrantGuardError, UserGroupGrantGuardSpecV1, UserGroupGrantGuardUnavailable,
 };
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -96,8 +96,8 @@ fn refusal(reason: &str) -> Result<bool, UserGroupGrantGuardError> {
     })
 }
 
-type Answer<'a, T> =
-    std::pin::Pin<Box<dyn Future<Output = Result<T, UserGroupGrantGuardError>> + Send + 'a>>;
+type Answer<'a, T, E = UserGroupGrantGuardError> =
+    std::pin::Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 // Written without `async_trait` to be able to panic before the future exists.
 impl UserGroupGrantGuard for Guard {
@@ -125,7 +125,7 @@ impl UserGroupGrantGuard for Guard {
         &'life0 self,
         tenant_id: Uuid,
         group_id: Uuid,
-    ) -> Answer<'async_trait, bool>
+    ) -> Answer<'async_trait, BlockingAssignments, UserGroupGrantGuardUnavailable>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
@@ -133,7 +133,16 @@ impl UserGroupGrantGuard for Guard {
         self.calls.fetch_add(1, Ordering::SeqCst);
         assert!(!matches!(self.behavior, Behavior::PanicAtOnce), "at once");
         assert_eq!((tenant_id, group_id), (TENANT, GROUP));
-        Box::pin(self.behave())
+        Box::pin(async move {
+            match self.behave().await {
+                Ok(true) => Ok(BlockingAssignments::Present),
+                Ok(false) => Ok(BlockingAssignments::Absent),
+                // Nobody can be refused by this question.
+                Err(err) => Err(UserGroupGrantGuardUnavailable {
+                    detail: err.to_string(),
+                }),
+            }
+        })
     }
 }
 
@@ -540,9 +549,6 @@ async fn only_a_reason_in_the_documented_form_is_passed_on() {
         let DomainError::UserGroupGrantRefused { reason, .. } = err else {
             panic!("expected UserGroupGrantRefused, got {err:?}");
         };
-        // The other question must not bring it into the log either.
-        let blocked = authority.blocks_deletion(TENANT, GROUP).await;
-        blocked.expect_err("no answer");
         reason
     };
 
@@ -578,8 +584,7 @@ async fn only_a_reason_in_the_documented_form_is_passed_on() {
     logs_assert(|lines| {
         let errors = lines.iter().filter(|line| line.contains(" ERROR "));
         let errors = errors.count();
-        // One for each of the two questions.
-        if errors != 2 * bad.len() {
+        if errors != bad.len() {
             return Err(format!("{errors} errors"));
         }
         let known = ["REFUSED_BY_GRANT_AUTHORITY", "", "Role"];
@@ -697,9 +702,9 @@ impl DependencyMetricsPort for Counted {
 #[tokio::test(start_paused = true)]
 async fn every_question_is_counted_with_its_outcome() {
     for (behavior, addition, assignments) in [
-        (Behavior::Allow, "admitted", "answered"),
-        (Behavior::Assigned, "admitted", "answered"),
-        (Behavior::Refuse, "refused", "refused"),
+        (Behavior::Allow, "success", "success"),
+        (Behavior::Assigned, "success", "success"),
+        (Behavior::Refuse, "refused", "unavailable"),
         (Behavior::Fail, "unavailable", "unavailable"),
         (Behavior::AnswerLate, "timeout", "timeout"),
         (Behavior::Panic, "panicked", "panicked"),

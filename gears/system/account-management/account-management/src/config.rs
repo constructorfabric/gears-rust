@@ -556,17 +556,16 @@ pub struct UserGroupsConfig {
     pub max_groups_per_user: u32,
 
     /// How long AM may take to give the Identity Resolver the groups of a user or
-    /// the state of a group, in milliseconds. 1 to 30,000. The wait for a
+    /// the state of a group, in milliseconds. 1 to 24,000. The wait for a
     /// database connection counts too. Without an answer in time the call is an
     /// error, and never an empty set.
     ///
     /// It must be below `plugin_timeout_ms` of the gear `identity-resolver`
-    /// (5,000 by default). Otherwise the resolver gives up first and drops the
-    /// call. Its caller gets the same error, but AM knows nothing of it: there is
-    /// no warning of AM, and `am_dependency_health_total` does not count the
-    /// call. AM cannot check this, because it does not see the setting of another
-    /// gear. That setting ends at 25,000, so a value of 25,000 or more here never
-    /// takes effect for the plugin: the resolver always gives up first.
+    /// (5,000 by default, 25,000 at the most). Otherwise the resolver gives up first
+    /// and drops the call. Its caller gets the same error, but AM knows nothing of
+    /// it: there is no warning of AM, and `am_dependency_health_total` does not count
+    /// the call. AM cannot check this, because it does not see the setting of another
+    /// gear.
     pub read_timeout_ms: u64,
 
     /// How many members of groups AM checks once a minute, to report those who
@@ -592,7 +591,8 @@ impl Default for UserGroupsConfig {
 }
 
 impl UserGroupsConfig {
-    const MAX_READ_TIMEOUT_MS: u64 = 30_000;
+    /// Below the highest `plugin_timeout_ms` of the Identity Resolver, which is 25,000.
+    const MAX_READ_TIMEOUT_MS: u64 = 24_000;
     const MAX_ORPHAN_CHECK_BATCH: u32 = 1_000;
 
     fn validate(&self) -> Result<(), String> {
@@ -771,7 +771,7 @@ impl AccountManagementConfig {
     ///   the saga's `parent.depth + 1` arithmetic against silent
     ///   saturation.
     /// * `user_groups.max_groups_per_user` outside `1..=10_000`,
-    ///   `user_groups.read_timeout_ms` outside `1..=30_000`,
+    ///   `user_groups.read_timeout_ms` outside `1..=24_000`,
     ///   `user_groups.orphan_check_batch` above 1,000, and
     ///   `user_groups.grants.guard_timeout_ms` outside `1..60_000`.
     ///

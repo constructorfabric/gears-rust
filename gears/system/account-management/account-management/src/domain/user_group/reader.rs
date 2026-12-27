@@ -58,7 +58,8 @@ pub trait MembershipReadRepo: Send + Sync {
     ) -> Result<Vec<Uuid>, DomainError>;
 
     /// The stored grant mode and the state of the group in the tenant, both at
-    /// the same moment. Without a stored mode there is no state either.
+    /// the same moment. `None` without a stored mode, and no state when the tenant has
+    /// no such group.
     ///
     /// # Errors
     ///
@@ -67,7 +68,7 @@ pub trait MembershipReadRepo: Send + Sync {
         &self,
         tenant_id: Uuid,
         group_id: Uuid,
-    ) -> Result<(Option<StoredGrantMode>, Option<UserGroupState>), DomainError>;
+    ) -> Result<Option<(StoredGrantMode, Option<UserGroupState>)>, DomainError>;
 }
 
 /// Answers questions about user groups without a check of the caller.
@@ -161,9 +162,10 @@ impl UserGroupReader {
         group_id: Uuid,
     ) -> Result<Option<KnownGroup>, DomainError> {
         self.grants.demand_accepted()?;
-        let (stored, state) = self.memberships.mode_and_state(tenant_id, group_id).await?;
+        let stored = self.memberships.mode_and_state(tenant_id, group_id).await?;
         let mode = self.grants.mode();
-        demand_stored_mode(mode, stored, tenant_id)?;
+        demand_stored_mode(mode, stored.map(|(mode, _)| mode), tenant_id)?;
+        let state = stored.and_then(|(_, state)| state);
         Ok(state.map(|state| KnownGroup {
             state,
             role_assignable: mode == GrantMode::Required,
@@ -175,8 +177,8 @@ impl UserGroupReader {
     /// as the database has ended the statement.
     ///
     /// The log has the reason of every `inconsistent` answer, because nobody who
-    /// asks gets it. Most of them come back each time. A database error that AM
-    /// cannot classify is among them, and after it the next answer can be there.
+    /// asks gets it. Such an answer comes back each time, until somebody has
+    /// repaired the cause.
     async fn ask<T>(
         &self,
         question: DependencyOp,
@@ -185,10 +187,11 @@ impl UserGroupReader {
     ) -> Result<T, DomainError> {
         let answer = tokio::time::timeout(self.timeout, answer).await;
         let outcome = match &answer {
-            Ok(Ok(_)) => DependencyOutcome::ANSWERED,
+            Ok(Ok(_)) => DependencyOutcome::SUCCESS,
             Ok(Err(DomainError::ServiceUnavailable { .. })) => DependencyOutcome::UNAVAILABLE,
             Ok(Err(err)) => {
                 tracing::error!(
+                    target: "am.domain",
                     question = question.as_str(),
                     %tenant_id,
                     reason = %err.for_log(),
@@ -202,6 +205,7 @@ impl UserGroupReader {
             .dependency_health(question, DependencyTarget::UserGroupReader, Some(outcome));
         answer.unwrap_or_else(|_elapsed| {
             tracing::warn!(
+                target: "am.domain",
                 question = question.as_str(),
                 %tenant_id,
                 limit_ms = self.timeout.as_millis(),

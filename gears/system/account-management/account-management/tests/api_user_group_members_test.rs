@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use account_management::AccountManagementClientImpl;
+use account_management::domain::user::service::DELETION_LIMIT;
 use account_management::domain::user_group::membership::model::{
     ADMISSION_LIFETIME, AdmissionLimits,
 };
@@ -39,7 +40,7 @@ use uuid::Uuid;
 
 use common::event_lines::{contains_all, event_lines};
 use common::grant_authority::{Behavior, ROLE_NOT_ASSIGNABLE};
-use common::groups::{Rights, one_group, this_tenant, whole_tenant};
+use common::groups::{Granted, Rights, one_group, this_tenant, whole_tenant};
 use common::membership::{Members, OWNER, OWNER_ADMIN, Settings};
 use common::rest::{Answer, REPLAYED, encoded, keyed, send};
 use common::*;
@@ -208,6 +209,34 @@ async fn a_member_is_added_listed_and_removed() {
     assert!(left.items().is_empty());
 }
 
+/// The lists have the names of people, and what a caller sees of them changes with the
+/// rights. So no cache may keep an answer, a refusal included.
+#[tokio::test]
+async fn no_answer_about_members_is_stored_by_a_cache() {
+    let api = api().await;
+    let (group, user) = (api.m.group().await, api.m.user());
+    let tenant = api.m.tenant;
+    let member = member_uri(tenant, group, user);
+    let hidden = members_uri(tenant, Uuid::new_v4());
+
+    for (method, uri, status) in [
+        ("PUT", &member, StatusCode::NO_CONTENT),
+        ("GET", &members_uri(tenant, group), StatusCode::OK),
+        (
+            "GET",
+            &links_uri(tenant, &of_users(&[user]), ""),
+            StatusCode::OK,
+        ),
+        ("DELETE", &member, StatusCode::NO_CONTENT),
+        ("GET", &hidden, StatusCode::NOT_FOUND),
+        ("GET", &links_uri(tenant, "", ""), StatusCode::BAD_REQUEST),
+    ] {
+        let answer = api.call(method, uri, &[b"k"]).await.expect(status);
+        let cache = answer.header(&header::CACHE_CONTROL);
+        assert_eq!(cache, "no-store", "{method} {uri}");
+    }
+}
+
 #[tokio::test]
 async fn each_permission_opens_its_own_operation_only() {
     let api = api().await;
@@ -327,6 +356,46 @@ async fn a_repeated_addition_does_not_undo_a_removal() {
         let answer = answer.expect(StatusCode::NO_CONTENT);
         let header = answer.headers.get(REPLAYED);
         assert_eq!(header.map(|value| value.to_str().unwrap()), replayed);
+    }
+}
+
+/// The stored answer needs the right to the group, like every other answer about it.
+/// Without the right a repeated request is answered like a new one, and the change is
+/// not made a second time.
+#[tokio::test]
+async fn a_repeated_change_is_answered_only_to_who_may_change_the_group() {
+    let api = api().await;
+    let (group, other, user) = (api.m.group().await, api.m.group().await, api.m.user());
+    let uri = member_uri(api.m.tenant, group, user);
+    let limited_to = |granted: Uuid, enabled: bool| {
+        let rights = Granted::enforcer(vec![one_group(api.m.tenant, granted)]);
+        let m = if enabled {
+            api.m.clone()
+        } else {
+            api.m.switched_off()
+        };
+        Api::of(m.seen_through(rights))
+    };
+
+    for (method, members) in [("PUT", vec![user]), ("DELETE", vec![])] {
+        let first = limited_to(group, true).call(method, &uri, &[b"k"]).await;
+        first.expect(StatusCode::NO_CONTENT);
+        for enabled in [true, false] {
+            let hidden = limited_to(other, enabled);
+            let repeated = hidden.call(method, &uri, &[b"k"]).await;
+            let new = limited_to(other, true).call(method, &uri, &[b"new"]).await;
+            let (repeated, new) = (
+                repeated.expect(StatusCode::NOT_FOUND),
+                new.expect(StatusCode::NOT_FOUND),
+            );
+            assert_eq!(repeated.body, new.body, "{method}, enabled: {enabled}");
+            assert_eq!(repeated.headers.get(REPLAYED), None);
+
+            let visible = limited_to(group, enabled).call(method, &uri, &[b"k"]).await;
+            let visible = visible.expect(StatusCode::NO_CONTENT);
+            assert_eq!(visible.header(&REPLAYED), "true");
+        }
+        assert_eq!(api.m.of(group).await, members, "{method}");
     }
 }
 
@@ -556,7 +625,13 @@ async fn a_deletion_in_progress_refuses_a_member_and_still_shows_the_links() {
         (user_refused, "USER_DELETION_PENDING"),
         (group_refused, "GROUP_DELETING"),
     ] {
-        assert_reason(&refused.expect(StatusCode::CONFLICT), reason);
+        let refused = refused.expect(StatusCode::CONFLICT);
+        assert_reason(&refused, reason);
+        // The reason says enough about a person.
+        let detail = refused.body["detail"].as_str().expect("a detail");
+        for user in [leaving, user] {
+            assert!(!detail.contains(&user.to_string()), "{detail}");
+        }
     }
     for uri in [
         members_uri(api.m.tenant, group),
@@ -612,10 +687,11 @@ impl OpenApiRegistry for Limits {
     }
 }
 
-/// The gateway ends a request after 30 seconds by default. An addition may need
-/// twice that time, and a client that gets a 504 does not know how it ended.
+/// The gateway ends a request after 30 seconds by default. An addition and the
+/// deletion of a user may need twice that time, and a client that gets a 504 does not
+/// know how it ended.
 #[tokio::test]
-async fn the_gateway_waits_for_an_addition_as_long_as_it_may_take() {
+async fn the_gateway_waits_for_a_request_as_long_as_it_may_take() {
     let limits = Limits::default();
     drop(router_with(&api().await.m.services(), &limits));
 
@@ -628,6 +704,14 @@ async fn the_gateway_waits_for_an_addition_as_long_as_it_may_take() {
     let checks = ADMISSION_LIFETIME.unsigned_abs();
     assert!(checks < addition && addition <= checks + Duration::from_secs(10));
     assert_eq!(limit(&format!("DELETE {member}")), RouteTimeout::Inherit);
+
+    let user = "DELETE /account-management/v1/tenants/{tenant_id}/users/{user_id}";
+    let RouteTimeout::Custom(deletion) = limit(user) else {
+        panic!("the deletion of a user has no time limit of its own");
+    };
+    assert!(DELETION_LIMIT < deletion);
+    // What the design tells operators about `defaults.max_request_timeout`.
+    assert!(deletion.max(addition) <= Duration::from_secs(70));
 }
 
 /// A deployment that has groups can switch them off and still take rights away.

@@ -1,7 +1,9 @@
 //! Public contract of tenant-owned user groups.
 //!
 //! A user group belongs to one tenant. Its name is unique in the tenant
-//! without regard to letter case. References to a group always use its id.
+//! without regard to letter case and to characters that leave nothing to see:
+//! what Unicode calls `Default_Ignorable_Code_Point`, and U+2800. References to
+//! a group always use its id.
 //!
 //! The operations are methods of [`crate::AccountManagementClient`]. The REST
 //! API offers the same operations with the same checks.
@@ -16,6 +18,7 @@ use uuid::Uuid;
 /// Lifecycle state of a user group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum UserGroupState {
     Active,
     /// The group is being deleted. It is still readable and holds its name,
@@ -43,26 +46,43 @@ pub struct UserGroup {
 }
 
 impl UserGroup {
-    /// Build a user group from its fields.
+    /// An active group at version 1. Its times are the beginning of the Unix time,
+    /// until the methods below set them.
     #[must_use]
-    pub const fn new(
-        id: Uuid,
-        tenant_id: Uuid,
-        name: String,
-        state: UserGroupState,
-        version: i64,
-        created_at: OffsetDateTime,
-        updated_at: OffsetDateTime,
-    ) -> Self {
+    pub fn new(id: Uuid, tenant_id: Uuid, name: impl Into<String>) -> Self {
         Self {
             id,
             tenant_id,
-            name,
-            state,
-            version,
-            created_at,
-            updated_at,
+            name: name.into(),
+            state: UserGroupState::Active,
+            version: 1,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
         }
+    }
+
+    #[must_use]
+    pub const fn with_state(mut self, state: UserGroupState) -> Self {
+        self.state = state;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_version(mut self, version: i64) -> Self {
+        self.version = version;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_created_at(mut self, created_at: OffsetDateTime) -> Self {
+        self.created_at = created_at;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_updated_at(mut self, updated_at: OffsetDateTime) -> Self {
+        self.updated_at = updated_at;
+        self
     }
 }
 
@@ -71,7 +91,10 @@ impl UserGroup {
 #[non_exhaustive]
 pub struct CreateUserGroupRequest {
     /// Composed (Unicode NFC) and trimmed by AM, and stored in that form. Must
-    /// then have 1 to 255 characters and no control character.
+    /// then have 1 to 255 characters. At least one of them must be visible, and
+    /// none may be a control character, a control of the text direction or one of
+    /// the invisible characters U+00AD, U+200B, U+2060 and U+FEFF. More than 4 KiB
+    /// are refused whatever would be left of them.
     pub name: String,
 }
 
@@ -126,6 +149,11 @@ pub struct UserGroupWriteOptions {
     /// ([`IDEMPOTENCY_KEY_REUSED`](crate::reason::aborted::IDEMPOTENCY_KEY_REUSED)).
     /// Only successful answers are kept. REST carries the key in the
     /// `Idempotency-Key` header.
+    ///
+    /// A repeated request is checked like a new one: `PermissionDenied` when the
+    /// policy refuses the action, `InvalidArgument` when the tenant is not
+    /// active, `NotFound` when the scope of the caller does not cover the group
+    /// any more. Nothing is changed in any of these cases.
     pub idempotency_key: Option<String>,
 }
 
@@ -138,8 +166,8 @@ impl UserGroupWriteOptions {
 }
 
 /// How far the deletion of a user group has come.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum UserGroupDeletionOutcome {
     /// AM does not know yet whether something still depends on the group. Its
@@ -147,7 +175,11 @@ pub enum UserGroupDeletionOutcome {
     Pending,
     /// Something depends on the group, so it was not deleted. It is active
     /// again and has a new version.
-    Blocked,
+    Blocked {
+        /// [`USER_GROUP_HAS_ASSIGNMENTS`](crate::reason::aborted::USER_GROUP_HAS_ASSIGNMENTS).
+        /// It names no role.
+        reason: String,
+    },
     /// The group and its memberships are gone. The users remain.
     Deleted,
 }
@@ -160,13 +192,9 @@ pub struct UserGroupDeletion {
     /// [`crate::AccountManagementClient::get_user_group_deletion`].
     pub operation_id: Uuid,
     pub group_id: Uuid,
+    /// In JSON its fields stand beside the ids.
+    #[serde(flatten)]
     pub outcome: UserGroupDeletionOutcome,
-    /// Why the group was not deleted, only with
-    /// [`UserGroupDeletionOutcome::Blocked`]:
-    /// [`USER_GROUP_HAS_ASSIGNMENTS`](crate::reason::aborted::USER_GROUP_HAS_ASSIGNMENTS).
-    /// It names no role.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
 }
 
 impl UserGroupDeletion {
@@ -176,13 +204,11 @@ impl UserGroupDeletion {
         operation_id: Uuid,
         group_id: Uuid,
         outcome: UserGroupDeletionOutcome,
-        reason: Option<String>,
     ) -> Self {
         Self {
             operation_id,
             group_id,
             outcome,
-            reason,
         }
     }
 }
@@ -190,7 +216,6 @@ impl UserGroupDeletion {
 /// The fields that `$filter` and `$orderby` accept on a list of user groups.
 /// Exists only for `#[derive(ODataFilterable)]`.
 #[derive(ODataFilterable)]
-#[allow(dead_code)]
 pub struct UserGroupQuery {
     #[odata(filter(kind = "Uuid"))]
     pub id: Uuid,

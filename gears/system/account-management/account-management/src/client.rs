@@ -328,7 +328,7 @@ where
         self.user_group_service
             .create(ctx, tenant_id, input, options)
             .await
-            .and_then(Written::into_group)
+            .map(Written::into_inner)
             .map_err(CanonicalError::from)
     }
 
@@ -368,7 +368,7 @@ where
         self.user_group_service
             .update(ctx, tenant_id, group_id, expected_version, input, options)
             .await
-            .and_then(Written::into_group)
+            .map(Written::into_inner)
             .map_err(CanonicalError::from)
     }
 
@@ -383,7 +383,7 @@ where
         self.user_group_deletion_service
             .delete(ctx, tenant_id, group_id, expected_version, options)
             .await
-            .and_then(|written| written.into_deletion(group_id))
+            .map(|deletion| deletion.into_inner().of_group(group_id))
             .map_err(CanonicalError::from)
     }
 

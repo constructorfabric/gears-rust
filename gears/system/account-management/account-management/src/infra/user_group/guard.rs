@@ -26,8 +26,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use account_management_sdk::{
-    AssignmentPolicy, MemberAddition, UserGroupGrantGuard, UserGroupGrantGuardError,
-    UserGroupGrantGuardSpecV1, reason,
+    AssignmentPolicy, BlockingAssignments, MemberAddition, UserGroupGrantGuard,
+    UserGroupGrantGuardError, UserGroupGrantGuardSpecV1, UserGroupGrantGuardUnavailable, reason,
 };
 use async_trait::async_trait;
 use serde_json::Value;
@@ -134,12 +134,14 @@ impl PublishedGrantGuard {
             .set(accepted)
             .map_err(|_| anyhow::anyhow!("the grant mode is already accepted"))?;
         tracing::info!(
+            target: "am.lifecycle",
             mode = %self.mode,
             guards = ?self.ids(),
             "user group grant mode accepted"
         );
         if self.mode == GrantMode::Disabled && !self.published.is_empty() {
             tracing::warn!(
+                target: "am.lifecycle",
                 guards = ?self.ids(),
                 "a grant guard is published and not used, because user_groups.grants.mode is \
                  `disabled`: roles cannot be assigned to user groups, and new members are not \
@@ -293,10 +295,11 @@ impl BoundGuard {
         } = *addition;
         let call = async { self.client.check_member_addition(ctx, addition).await };
         let question = DependencyOp::CheckMemberAddition;
-        match self.ask(question, DependencyOutcome::ADMITTED, call).await {
+        match self.ask(question, call).await {
             Ok(()) => Ok(()),
             Err(Failure::Refused { reason, detail }) => {
                 tracing::warn!(
+                    target: "am.domain",
                     guard = %self.id,
                     %tenant_id,
                     %group_id,
@@ -310,13 +313,11 @@ impl BoundGuard {
         }
     }
 
-    /// Run one call to the guard and count it. `given` is the outcome of an
-    /// answer. `call` must not touch the guard before it is polled, so that a
-    /// panic is caught wherever it happens.
+    /// Run one call to the guard and count it. `call` must not touch the guard
+    /// before it is polled, so that a panic is caught wherever it happens.
     async fn ask<T>(
         &self,
         question: DependencyOp,
-        given: DependencyOutcome,
         call: impl Future<Output = Result<T, UserGroupGrantGuardError>>,
     ) -> Result<T, Failure> {
         let answer = match call_contained(self.call_timeout, call).await {
@@ -331,7 +332,9 @@ impl BoundGuard {
             Err(ContainedFailure::Elapsed) => Err(Failure::TimedOut(self.call_timeout)),
             Err(ContainedFailure::Panicked) => Err(Failure::Panicked),
         };
-        let outcome = answer.as_ref().map_or_else(Failure::outcome, |_| given);
+        let outcome = answer
+            .as_ref()
+            .map_or_else(Failure::outcome, |_| DependencyOutcome::SUCCESS);
         self.metrics
             .dependency_health(question, DependencyTarget::GrantGuard, Some(outcome));
         answer
@@ -346,6 +349,7 @@ impl BoundGuard {
         }
         let replacement = reason::permission::REFUSED_BY_GRANT_AUTHORITY;
         tracing::error!(
+            target: "am.domain",
             guard = %self.id,
             replacement,
             "grant guard gave a reason that is not an UPPER_SNAKE token of at most \
@@ -357,9 +361,23 @@ impl BoundGuard {
     /// The client learns only that there is no answer. The log has the reason.
     fn no_answer(&self, tenant_id: Uuid, group_id: Uuid, failure: &Failure) -> DomainError {
         if matches!(failure, Failure::Panicked) {
-            tracing::error!(guard = %self.id, %tenant_id, %group_id, %failure, "{NO_ANSWER}");
+            tracing::error!(
+                target: "am.domain",
+                guard = %self.id,
+                %tenant_id,
+                %group_id,
+                %failure,
+                "{NO_ANSWER}"
+            );
         } else {
-            tracing::warn!(guard = %self.id, %tenant_id, %group_id, %failure, "{NO_ANSWER}");
+            tracing::warn!(
+                target: "am.domain",
+                guard = %self.id,
+                %tenant_id,
+                %group_id,
+                %failure,
+                "{NO_ANSWER}"
+            );
         }
         DomainError::service_unavailable("the grant authority could not decide")
     }
@@ -369,18 +387,17 @@ impl BoundGuard {
 impl AssignmentCheck for BoundGuard {
     async fn has_assignment(&self, tenant_id: Uuid, group_id: Uuid) -> Result<bool, DomainError> {
         let call = async {
-            self.client
-                .has_blocking_assignments(tenant_id, group_id)
+            let answer = self.client.has_blocking_assignments(tenant_id, group_id);
+            let answer = answer
                 .await
+                .map_err(|UserGroupGrantGuardUnavailable { detail }| {
+                    UserGroupGrantGuardError::Unavailable { detail }
+                })?;
+            Ok(answer == BlockingAssignments::Present)
         };
-        // Nobody is refused here, so a refusal is no answer to the question.
-        self.ask(
-            DependencyOp::HasBlockingAssignments,
-            DependencyOutcome::ANSWERED,
-            call,
-        )
-        .await
-        .map_err(|failure| self.no_answer(tenant_id, group_id, &failure))
+        self.ask(DependencyOp::HasBlockingAssignments, call)
+            .await
+            .map_err(|failure| self.no_answer(tenant_id, group_id, &failure))
     }
 }
 

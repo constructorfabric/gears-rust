@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use axum::Router;
 use toolkit::api::OpenApiRegistry;
-use toolkit::api::operation_builder::{OperationBuilder, OperationBuilderODataExt};
+use toolkit::api::operation_builder::OperationBuilder;
 
 use super::user_groups::{
-    API_TAG, GROUP_PARAM, TENANT_PARAM, UNAVAILABLE, idempotency_key, idempotency_replayed,
+    API_TAG, CHANGE_UNAVAILABLE, GROUP_PARAM, TENANT_PARAM, UNAVAILABLE, idempotency_key,
+    idempotency_replayed,
 };
 use crate::api::rest::{dto, handlers};
 use crate::domain::user_group::membership::model::ADMISSION_LIFETIME;
@@ -103,7 +104,9 @@ pub(super) fn register_user_group_members_routes(
             openapi,
             http::StatusCode::SERVICE_UNAVAILABLE,
             "The identity provider, the grant authority, the policy service or the database \
-             gives no answer, too many changes are waiting, or the grant mode is being changed",
+             gives no answer, too many changes are waiting, or the grant mode is being changed. If \
+             the detail says that the change may have been made, send the request again with the \
+             same Idempotency-Key",
         )
         .register(router, openapi);
 
@@ -132,7 +135,7 @@ pub(super) fn register_user_group_members_routes(
         .problem_response(
             openapi,
             http::StatusCode::SERVICE_UNAVAILABLE,
-            "Policy service or database unavailable, or too many changes are waiting",
+            CHANGE_UNAVAILABLE,
         )
         .register(router, openapi);
 
@@ -196,7 +199,7 @@ pub(super) fn register_user_group_members_routes(
             http::StatusCode::OK,
             "Page of links",
         )
-        .with_odata_filter::<MembershipField>()
+        .with_required_odata_filter::<MembershipField>()
         .standard_errors(openapi)
         .problem_response(openapi, http::StatusCode::SERVICE_UNAVAILABLE, UNAVAILABLE)
         .register(router, openapi);

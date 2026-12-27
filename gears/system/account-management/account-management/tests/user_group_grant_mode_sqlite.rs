@@ -24,7 +24,7 @@ use account_management::domain::user_group::grants::{
 use account_management::domain::user_group::model::NewUserGroup;
 use account_management::infra::storage::repo_impl::GrantModeRepoImpl;
 use account_management::infra::user_group::guard::PublishedGrantGuard;
-use account_management_sdk::{AssignmentPolicy, UserGroupGrantGuard};
+use account_management_sdk::{AssignmentPolicy, BlockingAssignments, UserGroupGrantGuard};
 use sea_orm_migration::{MigratorTrait, SchemaManager};
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -39,7 +39,7 @@ use common::grant_authority::{
     assert_a_group_without_a_mode_is_checked, assert_one_mode_is_left,
     assert_the_mode_changes_only_from_what_was_read, races, start_beside, store_mode, stored_mode,
 };
-use common::groups::UnkeyedGroups;
+use common::groups::{UnkeyedGroups, group_name};
 use common::*;
 use process::{Data, Process, status_of_the_resolver};
 
@@ -54,7 +54,7 @@ async fn create_group(harness: &Harness, tenant_id: Uuid, name: &str) -> GroupRe
     let group = NewUserGroup {
         tenant_id,
         id: Uuid::new_v4(),
-        name: name.to_owned(),
+        name: group_name(name),
     };
     UnkeyedGroups::new(&harness.provider, &harness.outbox)
         .create(&AccessScope::for_tenant(tenant_id), &group)
@@ -392,11 +392,15 @@ async fn a_reservation_blocks_the_deletion_before_it_gives_a_role() {
 #[tokio::test]
 async fn a_role_becomes_active_only_after_a_yes() {
     for (answer, expected, still_blocked) in [
-        (Ok(false), AssignError::GroupNotEligible, false),
+        (
+            Ok(false),
+            AssignError::GroupNotEligible,
+            BlockingAssignments::Absent,
+        ),
         (
             Err("timeout".to_owned()),
             AssignError::NoAnswer("timeout".to_owned()),
-            true,
+            BlockingAssignments::Present,
         ),
     ] {
         let asked = Arc::new(Mutex::new(Vec::new()));
