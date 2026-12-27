@@ -107,7 +107,11 @@ impl WorkerAction for Notifier {
             self.heads.merge(taken);
             let backoff = self.backoff;
             self.backoff = (backoff * 2).min(NOTIFY_BACKOFF_MAX);
-            tracing::warn!(%err, ?backoff, "postgres event-broker head notify failed; retrying");
+            tracing::warn!(
+                kind = kind(&err),
+                ?backoff,
+                "postgres event-broker head notify failed; retrying"
+            );
             return Ok(Directive::sleep(backoff));
         }
         self.backoff = NOTIFY_BACKOFF_FIRST;
@@ -138,6 +142,20 @@ impl Notifier {
     }
 }
 
+/// The error kind only: no `Display` or `Debug` text, so a database
+/// message never reaches a log through this site. `toolkit-taskward`
+/// stringifies `WorkerAction::Error` and `TracingListener` logs it
+/// verbatim, so any future `Err(sqlx::Error)` return from an action must
+/// be narrowed to a kind string first.
+fn kind(err: &sqlx::Error) -> &'static str {
+    match err {
+        sqlx::Error::PoolClosed => "pool_closed",
+        sqlx::Error::Io(_) => "io",
+        sqlx::Error::Database(_) => "database",
+        _ => "other",
+    }
+}
+
 /// Starts the worker notifying `heads` over `pool`; it runs until `stop`.
 pub fn spawn(
     heads: &Arc<HeadsToNotify>,
@@ -151,4 +169,17 @@ pub fn spawn(
         .on_panic(PanicPolicy::CatchAndRetry)
         .build(Notifier::new(Arc::clone(heads), pool.clone()));
     tasks.spawn(worker.run());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_drops_the_error_message() {
+        let secret = sqlx::Error::Io(std::io::Error::other("dsn password=secret"));
+        assert_eq!(kind(&secret), "io");
+        assert!(!kind(&secret).contains("secret"));
+        assert_eq!(kind(&sqlx::Error::PoolClosed), "pool_closed");
+    }
 }

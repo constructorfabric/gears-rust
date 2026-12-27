@@ -10,11 +10,18 @@ use tokio_util::sync::CancellationToken;
 ///
 /// Returns `(Arc<Notify>, JoinHandle<()>)`. The spawned task calls
 /// `notify_one()` every `interval` and exits when `cancel` is cancelled.
+///
+/// # Panics
+///
+/// Panics if `interval` is zero: a zero interval would spin the spawned
+/// task, flooding the `Notify` with stored permits. Callers that need to
+/// disable a timer use `Option` and skip spawning, not a zero interval.
 #[must_use]
 pub fn poker(
     interval: Duration,
     cancel: CancellationToken,
 ) -> (Arc<Notify>, tokio::task::JoinHandle<()>) {
+    assert!(!interval.is_zero(), "poker: interval must be non-zero");
     let notify = Arc::new(Notify::new());
     let n = notify.clone();
     let handle = tokio::spawn(async move {
@@ -32,6 +39,12 @@ pub fn poker(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    #[should_panic(expected = "poker: interval must be non-zero")]
+    fn zero_interval_panics() {
+        let (_notify, _handle) = poker(Duration::ZERO, CancellationToken::new());
+    }
 
     #[tokio::test]
     async fn periodic_notification() {

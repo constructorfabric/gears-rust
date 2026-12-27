@@ -228,6 +228,10 @@ impl LeaseConfig {
 // WorkerTuning — unified per-worker configuration with adaptive pacing
 // ---------------------------------------------------------------------------
 
+/// Upper bound on a worker's base `stop_grace`. A larger value would make
+/// gear stop effectively unbounded; processors add wind-down on top of it.
+pub const MAX_STOP_GRACE: Duration = Duration::from_secs(60);
+
 /// Per-worker timing and behavior configuration.
 ///
 /// Controls adaptive pacing (min/active/idle intervals with ramp-down),
@@ -264,6 +268,7 @@ pub struct WorkerTuning {
     pub active_interval: Duration,
     /// Safety-net poll interval while Idle (poker timer).
     /// If no notifier fires within this window, the worker wakes.
+    /// Must be greater than zero.
     pub idle_interval: Duration,
     /// Subtracted per consecutive Proceed (ramp-down step).
     pub ramp_step: Duration,
@@ -306,6 +311,8 @@ impl WorkerTuning {
         self
     }
 
+    /// Set the safety-net poll interval while Idle. It must be greater than
+    /// zero: [`validate`](Self::validate) panics on [`Duration::ZERO`].
     #[must_use]
     pub fn idle_interval(mut self, d: Duration) -> Self {
         self.idle_interval = d;
@@ -610,7 +617,9 @@ impl WorkerTuning {
     /// # Panics
     ///
     /// Panics if `min_interval > active_interval`, `retry_base > retry_max`,
-    /// `batch_size == 0`, `retry_base` is zero, or `degradation_threshold` is zero.
+    /// `stop_grace` is over 60 seconds, or any of `batch_size`,
+    /// `idle_interval`, `retry_base`, `degradation_threshold` and `stop_grace`
+    /// is zero.
     pub fn validate(&self) {
         assert!(
             self.batch_size >= 1,
@@ -621,6 +630,10 @@ impl WorkerTuning {
             "WorkerTuning: min_interval ({:?}) must be <= active_interval ({:?})",
             self.min_interval,
             self.active_interval
+        );
+        assert!(
+            !self.idle_interval.is_zero(),
+            "WorkerTuning: idle_interval must be > 0 (got ZERO)"
         );
         assert!(
             !self.retry_base.is_zero(),
@@ -636,6 +649,16 @@ impl WorkerTuning {
             self.degradation_threshold >= 1,
             "WorkerTuning: degradation_threshold must be >= 1 (got {})",
             self.degradation_threshold
+        );
+        assert!(
+            !self.stop_grace.is_zero(),
+            "WorkerTuning: stop_grace must be > 0 (got ZERO)"
+        );
+        assert!(
+            self.stop_grace <= MAX_STOP_GRACE,
+            "WorkerTuning: stop_grace ({:?}) must be <= {:?}",
+            self.stop_grace,
+            MAX_STOP_GRACE
         );
     }
 }
@@ -749,6 +772,55 @@ mod tests {
         WorkerTuning::processor_default()
             .degradation_threshold(0)
             .validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "idle_interval must be > 0")]
+    fn validate_rejects_zero_idle_interval() {
+        WorkerTuning::processor_default()
+            .idle_interval(Duration::ZERO)
+            .validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "stop_grace must be > 0")]
+    fn validate_rejects_zero_stop_grace() {
+        WorkerTuning::processor_default()
+            .stop_grace(Duration::ZERO)
+            .validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "stop_grace")]
+    fn validate_rejects_huge_stop_grace() {
+        WorkerTuning::processor_default()
+            .stop_grace(Duration::from_secs(3600))
+            .validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "stop_grace")]
+    fn validate_rejects_max_stop_grace() {
+        WorkerTuning::processor_default()
+            .stop_grace(Duration::MAX)
+            .validate();
+    }
+
+    #[test]
+    fn validate_accepts_all_default_profiles() {
+        let tunings = [
+            WorkerTuning::sequencer_default(),
+            WorkerTuning::processor_default(),
+            WorkerTuning::processor_low_latency(),
+            WorkerTuning::processor_high_throughput(),
+            WorkerTuning::vacuum(),
+            WorkerTuning::reconciler(),
+            WorkerTuning::notifier(),
+            WorkerTuning::trace_sweeper(),
+        ];
+        for tuning in tunings {
+            tuning.validate();
+        }
     }
 
     #[test]

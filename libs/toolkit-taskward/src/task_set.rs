@@ -1,5 +1,7 @@
 //! Named tasks under one cancellation token, joined on shutdown.
 
+use std::time::Duration;
+
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, warn};
@@ -60,21 +62,53 @@ impl TaskSet {
     /// 3. Logs per-task outcome
     ///
     /// Dropping this future aborts all tasks, including the one being joined.
-    pub async fn shutdown(mut self) {
-        self.cancel.cancel();
+    pub async fn shutdown(self) {
+        self.shutdown_inner(None).await;
+    }
 
-        for mut task in std::mem::take(&mut self.tasks) {
-            // Each handle retains abort-on-drop ownership while shutdown awaits
-            // it. Cancelling this drain also aborts the remaining iterator.
-            match (&mut task.handle).await {
-                Ok(()) => {
+    /// Like [`shutdown`](Self::shutdown), but bounded by an overall
+    /// `timeout` from cancellation. When the deadline elapses, the task
+    /// being joined and every remaining task are aborted (dropping their
+    /// handles) and shutdown returns. `Duration::ZERO` cancels and aborts
+    /// all tasks immediately without awaiting any join.
+    pub async fn shutdown_with_timeout(self, timeout: Duration) {
+        self.shutdown_inner(Some(timeout)).await;
+    }
+
+    async fn shutdown_inner(mut self, timeout: Option<Duration>) {
+        self.cancel.cancel();
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+        let mut remaining = std::mem::take(&mut self.tasks).into_iter();
+        while let Some(mut task) = remaining.next() {
+            // Each handle retains abort-on-drop ownership while shutdown
+            // awaits it. Cancelling this drain also aborts the remaining
+            // iterator.
+            let joined = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    tokio::time::timeout(left, &mut task.handle).await.ok()
+                }
+                None => Some((&mut task.handle).await),
+            };
+            match joined {
+                Some(Ok(())) => {
                     debug!(name = task.name, "task stopped");
                 }
-                Err(e) if e.is_panic() => {
+                Some(Err(e)) if e.is_panic() => {
                     error!(name = task.name, error = %e, "task panicked");
                 }
-                Err(e) => {
+                Some(Err(e)) => {
                     warn!(name = task.name, error = %e, "task join error");
+                }
+                None => {
+                    warn!(
+                        name = task.name,
+                        "shutdown deadline elapsed; aborting remaining tasks"
+                    );
+                    // Dropping `task` and `remaining` aborts their handles.
+                    drop(task);
+                    drop(remaining);
+                    return;
                 }
             }
         }
@@ -125,6 +159,55 @@ mod tests {
                 .unwrap()
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_timeout_aborts_non_cooperative_task() {
+        struct OnDrop(tokio::sync::mpsc::UnboundedSender<()>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap_or_default();
+            }
+        }
+        let (dropped, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = TaskSet::new(CancellationToken::new());
+        tasks.spawn("hung", async move {
+            let _guard = OnDrop(dropped);
+            std::future::pending::<()>().await;
+        });
+        let start = std::time::Instant::now();
+        tasks
+            .shutdown_with_timeout(Duration::from_millis(100))
+            .await;
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "shutdown must be bounded"
+        );
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_timeout_zero_aborts_immediately() {
+        struct OnDrop(tokio::sync::mpsc::UnboundedSender<()>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap_or_default();
+            }
+        }
+        let (dropped, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tasks = TaskSet::new(CancellationToken::new());
+        tasks.spawn("hung", async move {
+            let _guard = OnDrop(dropped);
+            std::future::pending::<()>().await;
+        });
+        tasks.shutdown_with_timeout(Duration::ZERO).await;
+        tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
     }
 
     #[tokio::test]
