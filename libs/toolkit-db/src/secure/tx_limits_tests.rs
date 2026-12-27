@@ -1,7 +1,9 @@
-//! [`DbTx::set_lock_timeout`] on each engine. The tests live in the crate because
-//! they read settings of a connection in the `Db`'s own pool.
+//! The limits of one transaction, [`DbTx::set_lock_timeout`] and
+//! [`DbTx::set_statement_timeout`], on each engine. The tests live in the crate
+//! because they read settings of a connection in the `Db`'s own pool.
 //!
 //! [`DbTx::set_lock_timeout`]: super::DbTx::set_lock_timeout
+//! [`DbTx::set_statement_timeout`]: super::DbTx::set_statement_timeout
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -155,6 +157,81 @@ mod postgres {
         })
         .await;
     }
+
+    const STATEMENT_LIMIT: &str =
+        "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'";
+
+    /// The limit for statements that a transaction with this one has. The operator
+    /// has set `before` for the connection.
+    async fn limited_statements(db: &Db, before: &str, limit: Duration) -> String {
+        let before = format!("SET statement_timeout = '{before}'");
+        db.sea_internal().execute_unprepared(&before).await.unwrap();
+        let shown = db.transaction_ref(|tx| {
+            Box::pin(async move {
+                tx.set_statement_timeout(limit).await?;
+                Ok(value(tx.tx, STATEMENT_LIMIT).await)
+            })
+        });
+        shown.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_server_ends_a_statement_after_the_limit() {
+        with_server(async |dsn| {
+            let db = with_one_connection(dsn).await;
+            let begin = std::time::Instant::now();
+
+            let ended = db.transaction_ref(|tx| {
+                Box::pin(async move {
+                    tx.set_statement_timeout(LIMIT).await?;
+                    tx.tx.execute_unprepared("SELECT pg_sleep(20)").await?;
+                    Ok(())
+                })
+            });
+
+            let err = ended.await.expect_err("the statement was too long");
+            assert_eq!(sqlstate(&err).as_deref(), Some("57014"), "{err:?}");
+            let elapsed = begin.elapsed();
+            assert!(elapsed >= LIMIT, "{elapsed:?}");
+            assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+        })
+        .await;
+    }
+
+    /// Whoever runs the database may want an end sooner. `0` is no limit.
+    #[tokio::test]
+    async fn a_limit_for_statements_is_never_raised() {
+        with_server(async |dsn| {
+            let db = with_one_connection(dsn).await;
+            for (before, limit, expected) in [
+                ("0", Duration::from_secs(54), "54000"),
+                ("2min", Duration::from_secs(54), "54000"),
+                ("54001ms", Duration::from_secs(54), "54000"),
+                ("54s", Duration::from_secs(54), "54000"),
+                ("30s", Duration::from_secs(54), "30000"),
+                ("1ms", Duration::from_secs(54), "1"),
+                ("0", Duration::ZERO, "1"),
+                ("0", Duration::MAX, "2147483647"),
+            ] {
+                let limited = limited_statements(&db, before, limit).await;
+                assert_eq!(limited, expected, "{before}, {limit:?}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_limit_for_statements_ends_with_the_transaction() {
+        with_server(async |dsn| {
+            let db = with_one_connection(dsn).await;
+
+            assert_eq!(limited_statements(&db, "90s", LIMIT).await, "300");
+
+            let next: String = value(&db.sea_internal(), STATEMENT_LIMIT).await;
+            assert_eq!(next, "90000");
+        })
+        .await;
+    }
 }
 
 /// The busy timeout applies there, and stays as it is.
@@ -168,6 +245,7 @@ async fn on_sqlite_nothing_happens() {
     let inside = db.transaction_ref(|tx| {
         Box::pin(async move {
             tx.set_lock_timeout(LIMIT).await?;
+            tx.set_statement_timeout(LIMIT).await?;
             Ok(value(tx.tx, busy_timeout).await)
         })
     });
@@ -179,10 +257,10 @@ async fn on_sqlite_nothing_happens() {
     );
 }
 
-/// The limit of the session would stay for the next user of the connection.
+/// A limit of the session would stay for the next user of the connection.
 #[cfg(all(feature = "mysql", feature = "integration"))]
 #[tokio::test]
-async fn on_mysql_the_limit_is_refused_and_the_transaction_goes_on() {
+async fn on_mysql_the_limits_are_refused_and_the_transaction_goes_on() {
     use testcontainers::{ImageExt, runners::AsyncRunner};
 
     let server = test_containers::mysql()
@@ -199,19 +277,24 @@ async fn on_mysql_the_limit_is_refused_and_the_transaction_goes_on() {
 
     let inside = db.transaction_ref(|tx| {
         Box::pin(async move {
-            let refused = tx.set_lock_timeout(LIMIT).await;
+            let refused = [
+                tx.set_lock_timeout(LIMIT).await,
+                tx.set_statement_timeout(LIMIT).await,
+            ];
             Ok((refused, value(tx.tx, limit).await))
         })
     });
 
     let (refused, inside): (_, i64) = inside.await.unwrap();
-    assert!(
-        matches!(
-            refused,
-            Err(DbError::Sea(DbErr::BackendNotSupported { .. }))
-        ),
-        "{refused:?}"
-    );
+    for refused in refused {
+        assert!(
+            matches!(
+                refused,
+                Err(DbError::Sea(DbErr::BackendNotSupported { .. }))
+            ),
+            "{refused:?}"
+        );
+    }
     assert_eq!(
         [inside, value(&db.sea_internal(), limit).await],
         [before; 2]

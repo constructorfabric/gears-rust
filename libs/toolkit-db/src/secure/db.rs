@@ -1273,8 +1273,16 @@ pub struct DbTx<'a> {
     pub(crate) tx: &'a DatabaseTransaction,
 }
 
-/// The largest `lock_timeout` that `PostgreSQL` takes, in milliseconds.
-const LONGEST_LOCK_TIMEOUT_MS: u128 = i32::MAX as u128;
+/// The longest `lock_timeout` and `statement_timeout` that `PostgreSQL` takes, in
+/// milliseconds.
+const LONGEST_TIMEOUT_MS: u128 = i32::MAX as u128;
+
+/// `limit` in whole milliseconds, as `PostgreSQL` takes it. Zero would mean "no
+/// limit" there.
+fn timeout_millis(limit: Duration) -> u128 {
+    let millis = limit.as_nanos().div_ceil(1_000_000);
+    millis.clamp(1, LONGEST_TIMEOUT_MS)
+}
 
 impl DbTx<'_> {
     /// Let each statement of this transaction that comes after this call wait
@@ -1305,21 +1313,64 @@ impl DbTx<'_> {
     ///   transaction can go on.
     /// - The error of the database when it refuses the statement.
     pub async fn set_lock_timeout(&self, limit: Duration) -> Result<(), DbError> {
+        // The statement takes no parameter. The text has only the number.
+        let set = format!("SET LOCAL lock_timeout = {}", timeout_millis(limit));
+        self.set_limit(&set, "a lock timeout for one transaction")
+            .await
+    }
+
+    /// Let the server end each statement of this transaction that comes after this
+    /// call and takes longer than `limit`.
+    ///
+    /// For a caller that gives a transaction up after some time. The server does
+    /// not notice that. It goes on with the statement, and keeps the connection and
+    /// the locks for as long. With a limit a little below the time of the caller
+    /// the server is the first to give up.
+    ///
+    /// The call never raises the limit that the connection has already: whoever
+    /// runs the database may want an end sooner. The limit ends with the
+    /// transaction. A transaction that runs again has to set it again.
+    ///
+    /// - `PostgreSQL`: `statement_timeout` for this transaction. A statement that
+    ///   takes too long fails with SQLSTATE `57014`, and the transaction can only
+    ///   be rolled back. The limit is for one statement, and a transaction with
+    ///   several can take longer. **It does not hold for the work of the COMMIT**:
+    ///   the server checks deferred constraints and waits for a synchronous standby
+    ///   without any limit.
+    /// - `SQLite`: nothing happens. The statement runs in this process.
+    ///
+    /// `limit` is rounded and bounded as in [`Self::set_lock_timeout`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::set_lock_timeout`].
+    pub async fn set_statement_timeout(&self, limit: Duration) -> Result<(), DbError> {
+        let millis = timeout_millis(limit);
+        // The third argument is LOCAL. The setting is a text with a unit, for
+        // example `30s`, and `0` is no limit.
+        let set = format!(
+            "SELECT set_config('statement_timeout', '{millis}', true) \
+             WHERE current_setting('statement_timeout')::interval \
+             NOT BETWEEN interval '1 millisecond' AND interval '{millis} milliseconds'"
+        );
+        self.set_limit(&set, "a statement timeout for one transaction")
+            .await
+    }
+
+    /// Run `set`, which limits this transaction on `PostgreSQL`. `what` names the
+    /// limit for the error of a database that has none.
+    async fn set_limit(&self, set: &str, what: &'static str) -> Result<(), DbError> {
         use sea_orm::{ConnectionTrait, DbBackend, DbErr};
 
         match self.tx.get_database_backend() {
             DbBackend::Postgres => {
-                let millis = limit.as_nanos().div_ceil(1_000_000);
-                let millis = millis.clamp(1, LONGEST_LOCK_TIMEOUT_MS);
-                // The statement takes no parameter. The text has only the number.
-                let set = format!("SET LOCAL lock_timeout = {millis}");
-                self.tx.execute_unprepared(&set).await?;
+                self.tx.execute_unprepared(set).await?;
                 Ok(())
             }
             DbBackend::Sqlite => Ok(()),
             other => Err(DbErr::BackendNotSupported {
                 db: other.as_str(),
-                ctx: "a lock timeout for one transaction",
+                ctx: what,
             }
             .into()),
         }

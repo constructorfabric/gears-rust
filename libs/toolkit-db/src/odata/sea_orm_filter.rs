@@ -9,7 +9,7 @@ use crate::secure::{Scoped, SecureSelect};
 use bigdecimal::ToPrimitive;
 use chrono::SecondsFormat;
 use sea_orm::{
-    Condition, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
+    Condition, DbErr, EntityTrait, ExprTrait, QueryFilter, QueryOrder, QuerySelect,
     sea_query::{Expr, LikeExpr, Order},
 };
 use toolkit_odata::filter::{
@@ -756,16 +756,16 @@ where
     Mapper: Fn(E::Model) -> Result<D, MapErr>,
     C: DBRunner,
 {
-    let (rows, page_info) =
-        paginate_odata_collect::<F, M, E, C>(select, conn, query, tiebreaker, limit_cfg)
-            .await
-            .map_err(PaginateOdataTryError::OData)?;
-    let items = rows
-        .into_iter()
-        .map(model_to_domain)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(PaginateOdataTryError::MapError)?;
-    Ok(Page { items, page_info })
+    paginate_odata_typed::<F, M, E, D, Mapper, MapErr, C>(
+        select,
+        conn,
+        query,
+        tiebreaker,
+        limit_cfg,
+        model_to_domain,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 /// Error envelope for [`paginate_odata_try`]. Carries the
@@ -784,8 +784,94 @@ pub enum PaginateOdataTryError<MapErr> {
     MapError(MapErr),
 }
 
+/// As [`paginate_odata_try`], for a caller that tells the errors of the
+/// database apart, for example a lost connection from a missing column. The
+/// other two functions only have the text of such an error, in
+/// [`ODataError::Db`].
+///
+/// # Errors
+/// * [`PaginateOdataTypedError::OData`] — the filter, the order or the cursor of
+///   the query cannot be used. It is never [`ODataError::Db`].
+/// * [`PaginateOdataTypedError::Db`] — the database did not answer the query.
+/// * [`PaginateOdataTypedError::MapError`] — as in [`paginate_odata_try`].
+pub async fn paginate_odata_typed<F, M, E, D, Mapper, MapErr, C>(
+    select: SecureSelect<E, Scoped>,
+    conn: &C,
+    query: &toolkit_odata::ODataQuery,
+    tiebreaker: (&str, SortDir),
+    limit_cfg: LimitCfg,
+    model_to_domain: Mapper,
+) -> Result<Page<D>, PaginateOdataTypedError<MapErr>>
+where
+    F: FilterField,
+    M: ODataFieldMapping<F, Entity = E>,
+    E: EntityTrait,
+    Mapper: Fn(E::Model) -> Result<D, MapErr>,
+    C: DBRunner,
+{
+    let (rows, page_info) =
+        paginate_odata_collect::<F, M, E, C>(select, conn, query, tiebreaker, limit_cfg)
+            .await
+            .map_err(|err| match err {
+                CollectError::OData(err) => PaginateOdataTypedError::OData(err),
+                CollectError::Db(err) => PaginateOdataTypedError::Db(err),
+            })?;
+    let items = rows
+        .into_iter()
+        .map(model_to_domain)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(PaginateOdataTypedError::MapError)?;
+    Ok(Page { items, page_info })
+}
+
+/// Error envelope for [`paginate_odata_typed`].
+#[derive(thiserror::Error, Debug)]
+pub enum PaginateOdataTypedError<MapErr> {
+    /// The filter, the order or the cursor of the query cannot be used.
+    #[error("OData pagination failed: {0}")]
+    OData(#[from] ODataError),
+    /// The database did not answer the query. The text can come from the driver,
+    /// so it belongs neither into an answer nor into a log line.
+    #[error("page query failed: {0}")]
+    Db(#[source] DbErr),
+    /// See [`PaginateOdataTryError::MapError`].
+    #[error("model→domain mapping failed: {0}")]
+    MapError(MapErr),
+}
+
+impl<MapErr> From<PaginateOdataTypedError<MapErr>> for PaginateOdataTryError<MapErr> {
+    fn from(err: PaginateOdataTypedError<MapErr>) -> Self {
+        match err {
+            PaginateOdataTypedError::OData(err) => Self::OData(err),
+            PaginateOdataTypedError::Db(err) => Self::OData(ODataError::Db(err.to_string())),
+            PaginateOdataTypedError::MapError(err) => Self::MapError(err),
+        }
+    }
+}
+
+/// Why [`paginate_odata_collect`] has no rows.
+enum CollectError {
+    OData(ODataError),
+    Db(DbErr),
+}
+
+impl From<ODataError> for CollectError {
+    fn from(err: ODataError) -> Self {
+        Self::OData(err)
+    }
+}
+
+impl From<CollectError> for ODataError {
+    fn from(err: CollectError) -> Self {
+        match err {
+            CollectError::OData(err) => err,
+            CollectError::Db(err) => Self::Db(err.to_string()),
+        }
+    }
+}
+
 /// Internal page-collector shared by [`paginate_odata`] and
-/// [`paginate_odata_try`]. Returns the raw `Vec<E::Model>` rows plus
+/// [`paginate_odata_typed`]. Returns the raw `Vec<E::Model>` rows plus
 /// the assembled [`PageInfo`] (cursor tokens + clamped limit) so the
 /// public wrappers can apply either an infallible or a fallible
 /// `model -> domain` projection on top.
@@ -795,7 +881,7 @@ async fn paginate_odata_collect<F, M, E, C>(
     query: &toolkit_odata::ODataQuery,
     tiebreaker: (&str, SortDir),
     limit_cfg: LimitCfg,
-) -> Result<(Vec<E::Model>, PageInfo), ODataError>
+) -> Result<(Vec<E::Model>, PageInfo), CollectError>
 where
     F: FilterField,
     M: ODataFieldMapping<F, Entity = E>,
@@ -826,7 +912,7 @@ where
         let field = F::from_name(&order_key.field)
             .ok_or_else(|| ODataError::InvalidOrderByField(order_key.field.clone()))?;
         if !M::is_orderable(field) {
-            return Err(ODataError::InvalidOrderByField(order_key.field.clone()));
+            return Err(ODataError::InvalidOrderByField(order_key.field.clone()).into());
         }
     }
 
@@ -838,7 +924,7 @@ where
         && let Some(cf) = cur.f.as_deref()
         && query.filter_hash.as_deref() != Some(cf)
     {
-        return Err(ODataError::FilterMismatch);
+        return Err(ODataError::FilterMismatch.into());
     }
 
     let mut s = select.inner;
@@ -886,7 +972,7 @@ where
         SeaOrmRunner::Conn(db) => s.all(db).await,
         SeaOrmRunner::Tx(tx) => s.all(tx).await,
     }
-    .map_err(|e| ODataError::Db(e.to_string()))?;
+    .map_err(CollectError::Db)?;
 
     let has_more = (rows.len() as u64) > limit;
 
