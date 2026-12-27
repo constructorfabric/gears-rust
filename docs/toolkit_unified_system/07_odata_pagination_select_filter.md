@@ -96,6 +96,8 @@ OperationBuilder::get("/users-info/v1/users")
     .register(router, openapi);
 ```
 
+An operation that refuses a request without `$filter` uses `.with_required_odata_filter::<F>()` instead of `.with_odata_filter::<F>()`, so that the parameter is `required` in the OpenAPI document. The handler still has to refuse such a request.
+
 ## Handler with OData
 
 ### List handler (paginated with $select)

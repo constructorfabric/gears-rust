@@ -859,6 +859,25 @@ where
         self
     }
 
+    /// As [`OperationBuilderODataExt::with_odata_filter`], for an operation that
+    /// refuses a request without `$filter`: the parameter is `required` in the
+    /// `OpenAPI` document. The handler still has to refuse such a request.
+    ///
+    /// # Panics
+    /// As [`OperationBuilderODataExt::with_odata_filter`].
+    pub fn with_required_odata_filter<T>(self) -> Self
+    where
+        T: toolkit_odata::filter::FilterField,
+    {
+        let mut builder = self.with_odata_filter::<T>();
+        for param in &mut builder.spec.params {
+            if param.name == "$filter" {
+                param.required = true;
+            }
+        }
+        builder
+    }
+
     /// Attach zone-based throttling configuration to this operation.
     ///
     /// Binds the operation to gateway throttling zones (by name). The limits

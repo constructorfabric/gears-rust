@@ -1069,6 +1069,48 @@ impl toolkit_odata::filter::FilterField for SortableField {
 }
 
 #[test]
+fn a_filter_is_required_only_where_the_operation_says_so() {
+    let registry = MockRegistry::new();
+    let operation = |path: &str| OperationBuilder::<Missing, Missing, ()>::get(path);
+    let mut router = operation("/tests/v1/items")
+        .with_odata_filter::<ServedOpsField>()
+        .anonymous()
+        .handler(test_handler)
+        .json_response(http::StatusCode::OK, "Success")
+        .register(Router::new(), &registry);
+    router = operation("/tests/v1/links")
+        .query_param("cursor", false, "Cursor")
+        .with_required_odata_filter::<ServedOpsField>()
+        .anonymous()
+        .handler(test_handler)
+        .json_response(http::StatusCode::OK, "Success")
+        .register(router, &registry);
+    drop(router);
+
+    let ops = registry.operations.lock().unwrap();
+    let [optional, required] = &ops[..] else {
+        panic!("two operations");
+    };
+    let filter = |spec: &OperationSpec| {
+        let mut filters = spec.params.iter().filter(|param| param.name == "$filter");
+        let filter = filters.next().unwrap().clone();
+        assert!(filters.next().is_none(), "one parameter");
+        filter
+    };
+    assert!(!filter(optional).required);
+    assert!(filter(required).required);
+    // Everything else is the same.
+    assert_eq!(filter(required).description, filter(optional).description);
+    let cursor = required.params.iter().find(|param| param.name == "cursor");
+    assert!(!cursor.unwrap().required);
+    let fields = |spec: &OperationSpec| {
+        let filter = spec.vendor_extensions.x_odata_filter.as_ref();
+        filter.unwrap().allowed_fields.clone()
+    };
+    assert_eq!(fields(required), fields(optional));
+}
+
+#[test]
 fn a_filter_only_field_is_left_out_of_the_orderby_contract() {
     let registry = MockRegistry::new();
     let _router = OperationBuilder::<Missing, Missing, ()>::get("/tests/v1/items")
