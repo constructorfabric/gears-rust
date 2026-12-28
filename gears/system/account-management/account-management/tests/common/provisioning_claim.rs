@@ -14,19 +14,22 @@ use super::{
 };
 
 /// Only a free `Provisioning` row can be claimed, and only once. A claim of
-/// another worker counts at any age: only the reaper takes an old one over.
+/// another worker counts until it is 10 minutes old, as it does for the reaper.
+/// The worker of an older one is taken for gone.
 pub async fn assert_only_a_free_provisioning_row_is_claimed(h: &Harness) {
     let now = OffsetDateTime::now_utc();
-    let [root, free, held, parked, active, missing] = std::array::from_fn(|_| Uuid::new_v4());
+    let [root, free, held, left, parked, active, missing] = std::array::from_fn(|_| Uuid::new_v4());
     let (worker, reaper) = (Uuid::new_v4(), Uuid::new_v4());
     seed_root(h, root).await;
     seed_active_child(h, active, root, "active", 1).await;
-    for (id, claimed_by, parked_at) in [
+    for (id, claim_age, parked_at) in [
         (free, None, None),
-        (held, Some(reaper), None),
+        (held, Some(9), None),
+        (left, Some(11), None),
         (parked, None, Some(now)),
     ] {
-        let claimed_at = claimed_by.map(|_| now - Duration::hours(1));
+        let claimed_by = claim_age.map(|_| reaper);
+        let claimed_at = claim_age.map(|minutes| now - Duration::minutes(minutes));
         let name = id.to_string();
         insert_provisioning_tenant(
             &h.provider,
@@ -44,7 +47,7 @@ pub async fn assert_only_a_free_provisioning_row_is_claimed(h: &Harness) {
     }
 
     let mut claimed = Vec::new();
-    for id in [free, held, parked, active, missing, free] {
+    for id in [free, held, left, parked, active, missing, free, left] {
         let created_at = match fetch_tenant(&h.provider, id).await.expect("fetch") {
             Some(row) => row.created_at,
             None => now,
@@ -56,10 +59,14 @@ pub async fn assert_only_a_free_provisioning_row_is_claimed(h: &Harness) {
         claimed.push(claim.expect("claim"));
     }
 
-    assert_eq!(claimed, [true, false, false, false, false, false]);
+    assert_eq!(
+        claimed,
+        [true, false, true, false, false, false, false, false]
+    );
     for (id, holder) in [
         (free, Some(worker)),
         (held, Some(reaper)),
+        (left, Some(worker)),
         (parked, None),
         (active, None),
     ] {

@@ -89,6 +89,10 @@ fn seed_root(repo: &FakeTenantRepo, status: TenantStatus) {
     });
 }
 
+fn seeded_root(repo: &FakeTenantRepo) -> TenantModel {
+    repo.find_by_id_unchecked(root_id()).expect("the root")
+}
+
 fn make_bootstrap(
     repo: Arc<FakeTenantRepo>,
     outcome: FakeOutcome,
@@ -99,6 +103,7 @@ fn make_bootstrap(
         idp.clone() as Arc<dyn IdpPluginClient>,
         bootstrap_cfg(),
         root_type_cfg(),
+        Duration::ZERO,
     );
     (idp, svc)
 }
@@ -234,7 +239,7 @@ async fn handle_provision_failure_clean_compensates_and_returns_idp_unavailable(
     let err = svc
         .handle_provision_failure(
             &scope,
-            root_id(),
+            &seeded_root(&repo),
             IdpProvisionFailure::CleanFailure {
                 detail: "fake clean".into(),
             },
@@ -265,7 +270,7 @@ async fn handle_provision_failure_clean_emits_warn_log_with_redacted_detail() {
     let _ = svc
         .handle_provision_failure(
             &scope,
-            root_id(),
+            &seeded_root(&repo),
             IdpProvisionFailure::CleanFailure {
                 detail: "fake clean detail string with secret-looking content".into(),
             },
@@ -296,7 +301,7 @@ async fn handle_provision_failure_ambiguous_keeps_row_returns_internal() {
     let err = svc
         .handle_provision_failure(
             &scope,
-            root_id(),
+            &seeded_root(&repo),
             IdpProvisionFailure::Ambiguous {
                 detail: "fake ambiguous".into(),
             },
@@ -320,7 +325,7 @@ async fn handle_provision_failure_unsupported_compensates_returns_unsupported_op
     let err = svc
         .handle_provision_failure(
             &scope,
-            root_id(),
+            &seeded_root(&repo),
             IdpProvisionFailure::UnsupportedOperation {
                 detail: "fake unsupported".into(),
             },
@@ -362,7 +367,7 @@ async fn compensate_swallows_fence_mismatch_when_a_peer_reaper_holds_the_claim()
     let err = svc
         .handle_provision_failure(
             &AccessScope::allow_all(),
-            root_id(),
+            &seeded_root(&repo),
             IdpProvisionFailure::CleanFailure {
                 detail: "fake clean".into(),
             },
@@ -609,8 +614,14 @@ async fn run_rejects_oversized_raw_root_name_before_side_effects() {
     let mut cfg = bootstrap_cfg();
     // Bootstrap persists the raw config; unlike create/update it must not trim.
     cfg.root_name = format!(" {} ", "x".repeat(254));
-    let svc = BootstrapService::new(repo.clone(), idp.clone(), cfg, root_type_cfg())
-        .with_types_registry(StubTypesRegistry::arc());
+    let svc = BootstrapService::new(
+        repo.clone(),
+        idp.clone(),
+        cfg,
+        root_type_cfg(),
+        Duration::ZERO,
+    )
+    .with_types_registry(StubTypesRegistry::arc());
     let err = svc
         .run()
         .await
@@ -627,7 +638,7 @@ async fn run_preserves_valid_raw_padded_root_name() {
     let mut cfg = bootstrap_cfg();
     let name = format!(" {} ", "\u{44f}".repeat(253));
     cfg.root_name = name.clone();
-    let svc = BootstrapService::new(repo.clone(), idp, cfg, root_type_cfg())
+    let svc = BootstrapService::new(repo.clone(), idp, cfg, root_type_cfg(), Duration::ZERO)
         .with_types_registry(StubTypesRegistry::arc());
     svc.run().await.expect("255 raw scalars");
     assert_eq!(
@@ -655,6 +666,7 @@ async fn local_root_config_validation_has_no_optional_registry_bypass() {
             Arc::new(FakeIdpProvisioner::new(FakeOutcome::Ok)),
             cfg,
             root_type_cfg(),
+            Duration::ZERO,
         );
         let err = svc
             .preflight_root_config()
@@ -913,6 +925,7 @@ async fn run_takes_over_when_peer_compensates_mid_resume_wait() {
         idp.clone() as Arc<dyn IdpPluginClient>,
         bootstrap_cfg_long_deadline(),
         root_type_cfg(),
+        Duration::ZERO,
     )
     .with_types_registry(StubTypesRegistry::arc());
     let idp_for_assert = Arc::clone(&idp);
@@ -1007,6 +1020,7 @@ async fn insert_retry_exhaustion_surfaces_service_unavailable() {
         idp.clone() as Arc<dyn IdpPluginClient>,
         bootstrap_cfg_long_deadline(),
         root_type_cfg(),
+        Duration::ZERO,
     )
     .with_types_registry(StubTypesRegistry::arc());
 
@@ -1053,6 +1067,7 @@ async fn run_rejects_existing_root_id_drift_before_insert() {
         idp.clone() as Arc<dyn IdpPluginClient>,
         bootstrap_cfg_long_deadline(),
         root_type_cfg(),
+        Duration::ZERO,
     );
     let svc = svc.with_types_registry(StubTypesRegistry::arc());
 
@@ -1101,6 +1116,7 @@ async fn step3_failure_under_idp_required_keeps_provisioning_row_on_unsupported_
         idp.clone() as Arc<dyn IdpPluginClient>,
         bootstrap_cfg(),
         root_type_cfg(),
+        Duration::ZERO,
     );
     let svc = svc
         .with_types_registry(StubTypesRegistry::arc())
@@ -1240,6 +1256,114 @@ async fn run_warns_of_a_late_idp_part_that_it_cannot_remove() {
         match lines.iter().filter(told).count() {
             1 => Ok(()),
             n => Err(format!("one warning about the IdP part, got {n}")),
+        }
+    });
+}
+
+/// Run the bootstrap with an `IdP` that does not say how the provisioning of
+/// the root ended, or gives no answer before the deadline. The next claim of the
+/// root ends with `claim`.
+async fn run_with_unknown_outcome(
+    outcome: FakeOutcome,
+    claim: NextClaimOutcome,
+) -> (Arc<FakeTenantRepo>, DomainError) {
+    let repo = Arc::new(FakeTenantRepo::new());
+    repo.expect_next_claim(claim);
+    let (idp, svc) = make_bootstrap(Arc::clone(&repo), outcome);
+    let svc = svc.with_types_registry(StubTypesRegistry::arc());
+    counted::start();
+
+    let result = tokio::time::timeout(PATIENCE * 3, svc.run()).await;
+
+    let error = result
+        .expect("the bootstrap ends")
+        .expect_err("nobody knows whether the IdP has the root");
+    assert_eq!(idp.provision_call_count(), 1);
+    assert_eq!(deprovision_count(&idp), 0, "the IdP is for the reaper");
+    (repo, error)
+}
+
+/// The reaper of another replica has removed the root while the provisioning
+/// still ran, or it will be there soon. The row is there for the reaper. The
+/// `IdP` can still be at work, so the reaper does not ask it at once.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn run_keeps_the_root_when_nobody_knows_how_its_provisioning_ended() {
+    let removed = || NextClaimOutcome::PeerRemovesFirst;
+    for (outcome, claim) in [
+        (FakeOutcome::Ambiguous, removed()),
+        (FakeOutcome::Hang, removed()),
+        (FakeOutcome::Hang, NextClaimOutcome::Ok),
+    ] {
+        let timed_out = matches!(outcome, FakeOutcome::Hang);
+
+        let (repo, error) = run_with_unknown_outcome(outcome, claim).await;
+
+        let idp_unavailable = matches!(error, DomainError::IdpUnavailable { .. });
+        assert_eq!(idp_unavailable, timed_out, "got {error:?}");
+        assert_eq!(root_status(&repo), Some(TenantStatus::Provisioning));
+        assert!(repo.has_claim(root_id()));
+        let counts = counted::samples(AM_BOOTSTRAP_LIFECYCLE, "phase=ambiguous_provisioning");
+        assert!(counts.is_empty(), "{counts:?}");
+    }
+    assert!(!logs_contain("may remain"));
+}
+
+/// The root is much younger than the provisioning timeout, so no reaper can have
+/// been there. The bootstrap does not touch it, and ends at its deadline.
+#[tokio::test(start_paused = true)]
+async fn run_leaves_a_young_root_of_an_unknown_outcome_as_it_is() {
+    let repo = Arc::new(FakeTenantRepo::new());
+    repo.expect_next_claim(NextClaimOutcome::Hang);
+    // The rows of the fake are from 2023.
+    let century = Duration::from_hours(100 * 365 * 24);
+    let svc = BootstrapService::new(
+        Arc::clone(&repo),
+        Arc::new(FakeIdpProvisioner::new(FakeOutcome::Hang)),
+        bootstrap_cfg(),
+        root_type_cfg(),
+        century,
+    )
+    .with_types_registry(StubTypesRegistry::arc());
+
+    let start = Instant::now();
+    svc.run().await.expect_err("the IdP does not answer");
+
+    let waited = start.elapsed();
+    assert!(waited < PATIENCE, "waited {waited:?}");
+    assert_eq!(root_status(&repo), Some(TenantStatus::Provisioning));
+    assert!(!repo.has_claim(root_id()), "the reaper finds the row");
+}
+
+/// The root cannot be kept for the reaper: another root has its place, or the
+/// database does not answer.
+#[tokio::test(start_paused = true)]
+#[tracing_test::traced_test]
+async fn run_warns_when_the_root_of_an_unknown_outcome_cannot_be_kept() {
+    for (claim, counted_as) in [
+        (
+            NextClaimOutcome::AnotherRootFirst,
+            "classification=idp_unconfirmed outcome=failure",
+        ),
+        (
+            NextClaimOutcome::Hang,
+            "classification=not_claimed outcome=deferred_to_reaper",
+        ),
+    ] {
+        run_with_unknown_outcome(FakeOutcome::Ambiguous, claim).await;
+
+        let phase = "phase=ambiguous_provisioning";
+        assert_eq!(
+            counted::samples(AM_BOOTSTRAP_LIFECYCLE, phase),
+            [format!("{phase} {counted_as}")]
+        );
+    }
+    let root = root_id().to_string();
+    logs_assert(|lines| {
+        let told = |line: &&&str| line.contains("may remain") && line.contains(&root);
+        match lines.iter().filter(told).count() {
+            2 => Ok(()),
+            n => Err(format!("a warning for each run, got {n}")),
         }
     });
 }
@@ -1409,6 +1533,61 @@ async fn stuck_root_without_a_claim_is_left_to_the_reaper() {
     }
 }
 
+/// A process has stopped while it held the claim of the stuck root. When the
+/// bootstrap is `strict` no reaper runs before it has succeeded, so it has to
+/// take the old claim over itself.
+#[tokio::test]
+async fn stuck_root_with_an_old_claim_is_removed_and_created_again() {
+    let repo = Arc::new(FakeTenantRepo::new());
+    seed_root_with_age(&repo, 10);
+    repo.seed_claim(root_id(), Uuid::from_u128(0xBEEF));
+    repo.age_claim(root_id());
+    let (idp, svc) = make_bootstrap(Arc::clone(&repo), FakeOutcome::Ok);
+    let svc = svc.with_types_registry(StubTypesRegistry::arc());
+
+    let root = svc.run().await.expect("a fresh root");
+
+    assert_eq!(root.status, TenantStatus::Active);
+    assert_eq!(deprovision_count(&idp), 1);
+    assert_eq!(idp.provision_call_count(), 1);
+}
+
+/// The bootstrap deadline can be longer than a claim lasts. The `IdP` call that
+/// removes the root ends before another worker can take the claim over.
+#[tokio::test(start_paused = true)]
+async fn removal_of_a_root_ends_before_its_claim_is_old() {
+    let stuck = Arc::new(FakeTenantRepo::new());
+    seed_root_with_age(&stuck, 3 * 60 * 60);
+    let not_activated = Arc::new(FakeTenantRepo::new());
+    not_activated.expect_next_activation_failure("the activation aborted");
+    for repo in [stuck, not_activated] {
+        let idp = Arc::new(FakeIdpProvisioner::new(FakeOutcome::Ok));
+        idp.set_deprovision_outcome(FakeDeprovisionOutcome::Hang);
+        let cfg = BootstrapConfig {
+            idp_wait_timeout: Duration::from_hours(1),
+            ..bootstrap_cfg()
+        };
+        let svc = BootstrapService::new(
+            Arc::clone(&repo),
+            idp.clone() as Arc<dyn IdpPluginClient>,
+            cfg,
+            root_type_cfg(),
+            Duration::ZERO,
+        )
+        .with_types_registry(StubTypesRegistry::arc());
+
+        let start = Instant::now();
+        let result = svc.run().await;
+
+        let waited = start.elapsed();
+        assert!(waited < Duration::from_mins(10), "waited {waited:?}");
+        assert!(result.is_err(), "got {result:?}");
+        assert_eq!(deprovision_count(&idp), 1);
+        assert_eq!(root_status(&repo), Some(TenantStatus::Provisioning));
+        assert!(repo.has_claim(root_id()), "the IdP can still be at work");
+    }
+}
+
 /// The bootstrap deadline can be longer than a claim lasts. A claim that has
 /// waited that long would be old when the `IdP` is called.
 #[tokio::test(start_paused = true)]
@@ -1422,6 +1601,7 @@ async fn claim_of_a_stuck_root_does_not_wait_for_the_bootstrap_deadline() {
         idp.clone() as Arc<dyn IdpPluginClient>,
         bootstrap_cfg_long_deadline(),
         root_type_cfg(),
+        Duration::ZERO,
     );
 
     let start = Instant::now();

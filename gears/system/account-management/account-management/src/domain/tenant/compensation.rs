@@ -11,6 +11,10 @@
 //! then puts it back, claimed, and goes on from there: while the claim holds, the
 //! row keeps the id from everybody else, and the reaper finds the row if the
 //! saga does not finish.
+//!
+//! When the `IdP` does not say how the provisioning ended, the saga calls it no
+//! more. It only makes sure that the row is there for the reaper
+//! ([`keep_for_reaper`]).
 
 use std::time::Duration;
 
@@ -27,13 +31,18 @@ use crate::domain::tenant::model::{TenantModel, TenantStatus};
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::service::check_idp_metadata_size;
 
-/// How long a saga gives [`claim_for_compensation`], [`claim_or_put_back`] and
-/// [`release_claim`].
+/// How long a saga gives [`claim_for_compensation`], [`claim_or_put_back`],
+/// [`keep_for_reaper`] and [`release_claim`].
 /// The reaper needs a moment for its `IdP` call and the delete, and so does an
 /// activation whose COMMIT is on its way. A transaction of a broken connection
 /// can hold the row much longer. A claim counts from the moment when it was
 /// sent, so this is short beside the time that a claim lasts.
 pub const PATIENCE: Duration = Duration::from_secs(5);
+
+/// How long an `IdP` call may run on the claim of a row. A claim counts for 10
+/// minutes (`RETENTION_CLAIM_TTL` of the storage). Then another worker can take
+/// it over and create the tenant again, and a late call would hit the new one.
+pub const CLAIM_USE: Duration = Duration::from_mins(8);
 
 /// The time between two looks at that row.
 const PAUSE: Duration = Duration::from_millis(500);
@@ -168,6 +177,53 @@ pub async fn claim_or_put_back<R: TenantRepo>(
         }
         if Instant::now() + PAUSE >= end {
             return Ok(claim);
+        }
+        tokio::time::sleep(PAUSE).await;
+    }
+}
+
+/// Whether the reaper can have been at `row`, or will be there soon: the row has
+/// at least half of the provisioning timeout behind it. The other half is what
+/// the clocks of two replicas may differ by, and the time that an `IdP` which is
+/// still at work has left before the reaper asks it.
+#[must_use]
+pub fn reaper_is_near(row: &TenantModel, provisioning_timeout: Duration) -> bool {
+    OffsetDateTime::now_utc() - row.created_at >= provisioning_timeout / 2
+}
+
+/// Make sure that the reaper finds the row of a provisioning when nobody knows
+/// how it ended, so that the reaper removes what the `IdP` may have. For a row
+/// that the reaper can have been at ([`reaper_is_near`]); a younger one is there
+/// and needs nothing.
+///
+/// The reaper can have asked the `IdP` while the provisioning still ran. That
+/// the `IdP` did not know the tenant then says nothing about the end. So this
+/// claims the row, waits for a worker that holds it and puts a removed row back,
+/// as [`claim_or_put_back`] does.
+///
+/// The caller must neither release the claim nor call the `IdP`. The `IdP` can
+/// still be at work, and without the claim the reaper would ask it at once. The
+/// reaper takes the row when the claim is old.
+///
+/// After any answer but [`CompensationClaim::Claimed`] an `IdP` part can remain
+/// that nothing in AM points to.
+///
+/// # Errors
+///
+/// The error of the repository, or no answer in time. This tries again until
+/// `patience` is over: nobody has tried to activate the tenant, so an error
+/// leaves no question open that a second look does not answer.
+pub async fn keep_for_reaper<R: TenantRepo>(
+    repo: &R,
+    row: &TenantModel,
+    patience: Duration,
+) -> Result<CompensationClaim, DomainError> {
+    let end = Instant::now() + patience;
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let kept = claim_or_put_back(repo, row, None, left).await;
+        if kept.is_ok() || Instant::now() + PAUSE >= end {
+            return kept;
         }
         tokio::time::sleep(PAUSE).await;
     }

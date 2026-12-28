@@ -62,6 +62,8 @@ pub enum BootstrapPhase {
     GtsPreflight,
     RootCreating,
     Step3Compensation,
+    StuckRecovery,
+    AmbiguousProvisioning,
     Completed,
     Failed,
 }
@@ -77,6 +79,8 @@ impl BootstrapPhase {
             Self::GtsPreflight => "gts_preflight",
             Self::RootCreating => "root_creating",
             Self::Step3Compensation => "step3_compensation",
+            Self::StuckRecovery => "stuck_recovery",
+            Self::AmbiguousProvisioning => "ambiguous_provisioning",
             Self::Completed => "completed",
             Self::Failed => "failed",
         }

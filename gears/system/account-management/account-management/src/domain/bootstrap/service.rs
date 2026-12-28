@@ -30,7 +30,8 @@
 //! * `IdpProvisionFailure::CleanFailure` → delete the provisioning row and
 //!   surface `idp_unavailable` (retry-safe).
 //! * `IdpProvisionFailure::Ambiguous` → leave the provisioning row in
-//!   place for the reaper; surface `Internal` (NOT retry-safe).
+//!   place for the reaper, and put it back if the reaper of another replica
+//!   has removed it; surface `Internal` (NOT retry-safe).
 //! * `IdpProvisionFailure::UnsupportedOperation` → delete the provisioning
 //!   row and surface `idp_unsupported_operation`.
 //! * A failed activation, and a stuck row → claim the row, remove the `IdP`
@@ -63,7 +64,8 @@ use crate::domain::system_actor::for_bootstrap;
 use crate::domain::tenant::TenantContext;
 use crate::domain::tenant::closure::build_activation_rows;
 use crate::domain::tenant::compensation::{
-    CompensationClaim, NOT_FREE, PATIENCE, claim_for_compensation, claim_or_put_back, release_claim,
+    CLAIM_USE, CompensationClaim, NOT_FREE, PATIENCE, claim_for_compensation, claim_or_put_back,
+    keep_for_reaper, reaper_is_near, release_claim,
 };
 use crate::domain::tenant::model::{NewTenant, TenantModel, TenantStatus};
 use crate::domain::tenant::repo::TenantRepo;
@@ -274,6 +276,10 @@ pub struct BootstrapService<R: TenantRepo> {
     /// Defaults to `false` so test embedders inherit the
     /// Phase-1/2 default without having to thread the flag through.
     idp_required: bool,
+    /// When a reaper takes a `Provisioning` row
+    /// (`reaper.provisioning_timeout_secs`). The saga has to know whether one
+    /// can have been at the root.
+    provisioning_timeout: Duration,
     /// Cooperative cancellation token. When cancelled, every
     /// `tokio::time::sleep` in the saga (step-sleep backoff) is
     /// interrupted via `tokio::select!`, and the saga surfaces
@@ -317,6 +323,7 @@ impl<R: TenantRepo> BootstrapService<R> {
         idp: Arc<dyn IdpPluginClient>,
         cfg: BootstrapConfig,
         root_type: RootTypeConfig,
+        provisioning_timeout: Duration,
     ) -> Self {
         // Single `validate()` call so the assertion message and the
         // boolean predicate cannot disagree.
@@ -336,6 +343,7 @@ impl<R: TenantRepo> BootstrapService<R> {
             cfg,
             root_type,
             idp_required: false,
+            provisioning_timeout,
             cancel: CancellationToken::new(),
         }
     }
@@ -1208,7 +1216,7 @@ impl<R: TenantRepo> BootstrapService<R> {
                 }
             }
             Ok(Err(failure)) => Err(self
-                .handle_provision_failure(scope, provisioning_root.id, failure)
+                .handle_provision_failure(scope, &provisioning_root, failure)
                 .await),
             Err(_elapsed) => {
                 emit_metric(
@@ -1230,12 +1238,14 @@ impl<R: TenantRepo> BootstrapService<R> {
                 // succeeded after the deadline. Treat this like
                 // `IdpProvisionFailure::Ambiguous`: leave the row in place
                 // so the provisioning reaper can take ownership and
-                // classify it on its own tick.
+                // classify it on its own tick, and put it back if the
+                // reaper of another replica has removed it meanwhile.
                 warn!(
                     target: "am.bootstrap",
                     root_id = %provisioning_root.id,
                     "bootstrap IdP provision_tenant exceeded the bootstrap deadline; leaving Provisioning row for the reaper (timeout is ambiguous, not a confirmed cancellation)"
                 );
+                self.keep_root_for_reaper(&provisioning_root).await;
                 Err(DomainError::IdpUnavailable {
                     detail: "bootstrap IdP provision_tenant timed out".to_owned(),
                 })
@@ -1320,9 +1330,10 @@ impl<R: TenantRepo> BootstrapService<R> {
     async fn handle_provision_failure(
         &self,
         scope: &AccessScope,
-        root_id: uuid::Uuid,
+        root: &TenantModel,
         failure: IdpProvisionFailure,
     ) -> DomainError {
+        let root_id = root.id;
         // Emit the same `phase=failed` metric for every terminal arm so
         // dashboards count failures symmetrically. The `classification`
         // label is the typed `IdpProvisionFailure::as_metric_label()` token
@@ -1377,6 +1388,7 @@ impl<R: TenantRepo> BootstrapService<R> {
                     detail_len_chars = len,
                     "idp provision returned Ambiguous; provisioning row left for reaper"
                 );
+                self.keep_root_for_reaper(root).await;
                 DomainError::internal(format!(
                     "idp provision ambiguous outcome (detail digest: {digest:016x}, len: {len})"
                 ))
@@ -1417,7 +1429,11 @@ impl<R: TenantRepo> BootstrapService<R> {
                 // appear in the diagnostic — `type_name_of_val` only
                 // prints the type name (`IdpProvisionFailure`), which is
                 // useless for triage.
-                self.compensate(scope, root_id, None, "unknown").await;
+                //
+                // As in the child-create saga nobody knows whether the
+                // new variant leaves something at the `IdP`, so the row
+                // stays for the reaper.
+                self.keep_root_for_reaper(root).await;
                 DomainError::internal(format!(
                     "unknown IdpProvisionFailure variant in bootstrap saga: {other:?}"
                 ))
@@ -1425,6 +1441,51 @@ impl<R: TenantRepo> BootstrapService<R> {
         }
     }
     // @cpt-end:cpt-cf-account-management-dod-platform-bootstrap-audit-and-metrics:p1:inst-dod-bootstrap-failure-telemetry
+
+    /// Nobody knows how the provisioning of `root` ended: the `IdP` did not say,
+    /// or gave no answer before the bootstrap deadline. Nothing is undone here.
+    /// This only makes sure that the row is there for a reaper
+    /// ([`keep_for_reaper`]). A row that was claimed for that holds up a
+    /// bootstrap that wants to remove it as a stuck one, until the claim is old.
+    ///
+    /// The limit is [`PATIENCE`], and not the bootstrap deadline: after a
+    /// timeout nothing is left of that.
+    async fn keep_root_for_reaper(&self, root: &TenantModel) {
+        if !reaper_is_near(root, self.provisioning_timeout) {
+            return;
+        }
+        let gone = ("idp_unconfirmed", "failure");
+        let not_claimed = ("not_claimed", "deferred_to_reaper");
+        let (reason, (classification, outcome)) = match keep_for_reaper(&*self.repo, root, PATIENCE)
+            .await
+        {
+            Ok(CompensationClaim::Claimed(_)) => return,
+            Ok(CompensationClaim::Active(_)) => (
+                "the row is gone, and a peer has created and activated the root again".to_owned(),
+                gone,
+            ),
+            Ok(CompensationClaim::Gone) => {
+                ("the row is gone and could not be put back".to_owned(), gone)
+            }
+            Ok(CompensationClaim::Held) => (NOT_FREE.to_owned(), not_claimed),
+            Err(err) => (err.to_string(), not_claimed),
+        };
+        warn!(
+            target: "am.bootstrap",
+            root_id = %root.id,
+            reason,
+            "bootstrap: nobody knows how the provisioning of the root ended, and its row was not claimed; an IdP part of this run may remain"
+        );
+        emit_metric(
+            AM_BOOTSTRAP_LIFECYCLE,
+            MetricKind::Counter,
+            &[
+                ("phase", "ambiguous_provisioning"),
+                ("classification", classification),
+                ("outcome", outcome),
+            ],
+        );
+    }
 
     /// Best-effort compensation for the bootstrap saga. Compensation
     /// failure is intentionally swallowed (logged at warn-level, no
@@ -1443,10 +1504,10 @@ impl<R: TenantRepo> BootstrapService<R> {
         claimed_by: Option<uuid::Uuid>,
         label: &str,
     ) {
-        // The delete is fenced on `claimed_by`. If the reaper races in
-        // (it takes over a claim after RETENTION_CLAIM_TTL, and an
-        // unclaimed row after its provisioning timeout), the row is
-        // left for the reaper to compensate on its own tick.
+        // The delete is fenced on `claimed_by`. If another worker races in
+        // (the reaper or a peer's bootstrap takes over a claim after
+        // RETENTION_CLAIM_TTL, and the reaper an unclaimed row after its
+        // provisioning timeout), the row is left for that one.
         if let Err(comp_err) = self
             .repo
             .compensate_provisioning(scope, root_id, claimed_by)
@@ -1550,7 +1611,8 @@ impl<R: TenantRepo> BootstrapService<R> {
     ///   [`Self::compensate`] runs and the row is removed.
     /// * `Terminal` / `Retryable` / unknown variant / deadline
     ///   timeout — the vendor tenant may still exist. Skip the
-    ///   local compensation, release the claim and leave the
+    ///   local compensation, release the claim (after a timeout keep
+    ///   it, the `IdP` can still be at work) and leave the
     ///   `Provisioning` row in place so the provisioning reaper can
     ///   take ownership on a subsequent tick. Deleting the local row
     ///   in that state would orphan the vendor resource with no
@@ -1573,6 +1635,7 @@ impl<R: TenantRepo> BootstrapService<R> {
         deadline: Instant,
     ) -> bool {
         let root_id = root.id;
+        let claimed_at = Instant::now();
         let patience = claim_patience(deadline);
         let claim = claim_or_put_back(&*self.repo, root, idp_metadata, patience);
         let worker_id = match Self::claim_root(root_id, claim, "step3_compensation").await {
@@ -1614,7 +1677,7 @@ impl<R: TenantRepo> BootstrapService<R> {
         let req = IdpDeprovisionTenantRequest::new(IdpTenantContext::from(&tenant_context));
         let sys_ctx = for_bootstrap(root_id);
         let idp_clean = match tokio::time::timeout_at(
-            deadline,
+            deprovision_deadline(deadline, claimed_at),
             self.idp.deprovision_tenant(&sys_ctx, &req),
         )
         .await
@@ -1736,9 +1799,11 @@ impl<R: TenantRepo> BootstrapService<R> {
                 );
                 warn!(
                     target: "am.bootstrap",
-                    "bootstrap step-3 compensation: idp deprovision_tenant exceeded the bootstrap deadline; leaving Provisioning row for the reaper"
+                    "bootstrap step-3 compensation: idp deprovision_tenant did not finish in time; leaving Provisioning row for the reaper, which takes it when the claim is old"
                 );
-                false
+                // The claim stays: the `IdP` can still be at work, see
+                // `remove_claimed_root`.
+                return false;
             }
         };
         if idp_clean {
@@ -1799,6 +1864,7 @@ impl<R: TenantRepo> BootstrapService<R> {
         row: &TenantModel,
         deadline: Instant,
     ) -> Result<StuckRoot, DomainError> {
+        let deprovision_by = deprovision_deadline(deadline, Instant::now());
         let patience = claim_patience(deadline);
         let claim = claim_for_compensation(&*self.repo, row, patience);
         let worker_id = match Self::claim_root(row.id, claim, "stuck_recovery").await {
@@ -1812,15 +1878,29 @@ impl<R: TenantRepo> BootstrapService<R> {
                 });
             }
         };
-        let removed = self.remove_claimed_root(row, worker_id, deadline).await;
-        if removed.is_err() {
-            self.release_claim(row.id, worker_id).await;
+        match self
+            .remove_claimed_root(row, worker_id, deprovision_by)
+            .await
+        {
+            Ok(true) => Ok(StuckRoot::Removed),
+            // The claim stays, see `remove_claimed_root`.
+            Ok(false) => Err(DomainError::IdpUnavailable {
+                detail: "stuck-row in-band compensation: no answer of the IdP in time".to_owned(),
+            }),
+            Err(err) => {
+                self.release_claim(row.id, worker_id).await;
+                Err(err)
+            }
         }
-        removed.map(|()| StuckRoot::Removed)
     }
 
     /// [`Self::attempt_stuck_row_compensation`] after the claim: the `IdP`
     /// part, then the row.
+    ///
+    /// `Ok(false)`: the `IdP` has not answered by `deprovision_by`. It can still
+    /// be at work, so the caller must not release the claim: another bootstrap
+    /// would create the root again, and the `IdP` would then remove the part of
+    /// the new one.
     #[allow(
         clippy::cognitive_complexity,
         reason = "flat dispatch over five IdP-deprovision outcomes; splitting hides the per-branch metric label + redacted warn log that mirrors `compensate_step3_failure`"
@@ -1829,8 +1909,8 @@ impl<R: TenantRepo> BootstrapService<R> {
         &self,
         row: &TenantModel,
         worker_id: uuid::Uuid,
-        deadline: Instant,
-    ) -> Result<(), DomainError> {
+        deprovision_by: Instant,
+    ) -> Result<bool, DomainError> {
         let scope = AccessScope::allow_all();
         let metadata = self.repo.find_idp_metadata(&scope, row.id).await?;
         let tenant_context = TenantContext::new(
@@ -1842,7 +1922,7 @@ impl<R: TenantRepo> BootstrapService<R> {
         let req = IdpDeprovisionTenantRequest::new(IdpTenantContext::from(&tenant_context));
         let sys_ctx = for_bootstrap(row.id);
         let idp_clean = match tokio::time::timeout_at(
-            deadline,
+            deprovision_by,
             self.idp.deprovision_tenant(&sys_ctx, &req),
         )
         .await
@@ -1963,8 +2043,9 @@ impl<R: TenantRepo> BootstrapService<R> {
                 warn!(
                     target: "am.bootstrap",
                     root_id = %row.id,
-                    "stuck-row in-band compensation: idp deprovision_tenant exceeded the bootstrap \
-                     deadline; leaving Provisioning row for the reaper"
+                    "stuck-row in-band compensation: idp deprovision_tenant did not finish in \
+                     time; leaving Provisioning row for the reaper, which takes it when the \
+                     claim is old"
                 );
                 emit_metric(
                     AM_BOOTSTRAP_LIFECYCLE,
@@ -1975,7 +2056,7 @@ impl<R: TenantRepo> BootstrapService<R> {
                         ("outcome", "deferred_to_reaper"),
                     ],
                 );
-                false
+                return Ok(false);
             }
         };
         if !idp_clean {
@@ -1985,7 +2066,8 @@ impl<R: TenantRepo> BootstrapService<R> {
         }
         self.repo
             .compensate_provisioning(&scope, row.id, Some(worker_id))
-            .await
+            .await?;
+        Ok(true)
     }
 }
 
@@ -2062,6 +2144,13 @@ fn bounded_sleep(requested: Duration, deadline: Instant) -> Duration {
 /// from the moment when it was sent.
 fn claim_patience(deadline: Instant) -> Duration {
     PATIENCE.min(deadline.saturating_duration_since(Instant::now()))
+}
+
+/// When the `IdP` has to have removed a root that is claimed at `claimed_at` or
+/// after it. The claim is over some time after [`CLAIM_USE`], and `deadline` can
+/// be later.
+fn deprovision_deadline(deadline: Instant, claimed_at: Instant) -> Instant {
+    deadline.min(claimed_at + CLAIM_USE)
 }
 
 // @cpt-begin:cpt-cf-account-management-dod-platform-bootstrap-audit-and-metrics:p1:inst-dod-bootstrap-invariant-telemetry

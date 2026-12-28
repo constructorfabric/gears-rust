@@ -309,15 +309,18 @@ pub trait TenantRepo: Send + Sync {
     ///
     /// The implementation MUST use one UPDATE that sets `claimed_by` and
     /// `claimed_at` where the id and `created_at` match, `status =
-    /// Provisioning`, `terminal_failure_at IS NULL` and `claimed_by IS NULL`.
-    /// It MUST run under READ COMMITTED: the UPDATE then waits for a transaction that
-    /// still holds the row, such as an activation whose COMMIT is on its
-    /// way, and looks at the row again afterwards.
+    /// Provisioning`, `terminal_failure_at IS NULL` and no worker holds the
+    /// row: `claimed_by IS NULL`, or `claimed_at` is `RETENTION_CLAIM_TTL` ago
+    /// or more. The reaper takes an old claim over in the same way, but it
+    /// does not run before the bootstrap has succeeded when that is `strict`.
+    /// It MUST run under READ COMMITTED: the UPDATE then waits for a
+    /// transaction that still holds the row, such as an activation whose
+    /// COMMIT is on its way, and looks at the row again afterwards.
     ///
     /// The caller then deletes the row with
     /// [`Self::compensate_provisioning`] or gives it back with
-    /// [`Self::clear_retention_claim`]. If it does neither, the reaper takes
-    /// the claim over after `RETENTION_CLAIM_TTL`.
+    /// [`Self::clear_retention_claim`]. If it does neither, the reaper or the
+    /// next call of this takes the claim over after `RETENTION_CLAIM_TTL`.
     async fn claim_provisioning(
         &self,
         scope: &AccessScope,
