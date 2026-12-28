@@ -313,7 +313,7 @@ async fn set_status_rejects_inadmissible_targets() {
     for target in [TenantStatus::Deleted, TenantStatus::Provisioning] {
         let err = h
             .repo
-            .set_status(&allow_all(), id, target, now())
+            .set_status(&allow_all(), id, false, target, now())
             .await
             .expect_err("inadmissible target");
         assert!(
@@ -328,7 +328,13 @@ async fn set_status_not_found() {
     let h = setup_sqlite().await.expect("setup");
     let err = h
         .repo
-        .set_status(&allow_all(), Uuid::new_v4(), TenantStatus::Suspended, now())
+        .set_status(
+            &allow_all(),
+            Uuid::new_v4(),
+            false,
+            TenantStatus::Suspended,
+            now(),
+        )
         .await
         .expect_err("missing");
     assert!(matches!(err, DomainError::NotFound { .. }), "got {err:?}");
@@ -369,14 +375,14 @@ async fn set_status_rejects_deleted_and_provisioning_current_state() {
 
     let e1 = h
         .repo
-        .set_status(&allow_all(), del, TenantStatus::Active, now())
+        .set_status(&allow_all(), del, false, TenantStatus::Active, now())
         .await
         .expect_err("deleted is terminal");
     assert!(matches!(e1, DomainError::Conflict { .. }), "got {e1:?}");
 
     let e2 = h
         .repo
-        .set_status(&allow_all(), prov, TenantStatus::Active, now())
+        .set_status(&allow_all(), prov, false, TenantStatus::Active, now())
         .await
         .expect_err("provisioning not transitionable");
     assert!(matches!(e2, DomainError::Conflict { .. }), "got {e2:?}");
@@ -393,7 +399,7 @@ async fn set_status_same_to_same_is_noop() {
 
     let out = h
         .repo
-        .set_status(&allow_all(), id, TenantStatus::Active, now())
+        .set_status(&allow_all(), id, false, TenantStatus::Active, now())
         .await
         .expect("same-to-same");
     assert_eq!(out.status, TenantStatus::Active);
@@ -402,6 +408,43 @@ async fn set_status_same_to_same_is_noop() {
         before.updated_at, after.updated_at,
         "no-op must not bump updated_at"
     );
+}
+
+/// The caller was authorized for the mode it read, and a conversion was committed since.
+#[tokio::test]
+async fn set_status_refuses_a_tenant_whose_mode_was_converted_meanwhile() {
+    for self_managed in [false, true] {
+        let h = setup_sqlite().await.expect("setup");
+        let id = Uuid::new_v4();
+        insert_tenant(&h.provider, id, None, "t", ACTIVE, self_managed, 0)
+            .await
+            .expect("seed");
+        insert_closure(&h.provider, id, id, 0, ACTIVE)
+            .await
+            .expect("closure self-row");
+
+        for target in [TenantStatus::Suspended, TenantStatus::Active] {
+            let err = h
+                .repo
+                .set_status(&allow_all(), id, !self_managed, target, now())
+                .await
+                .expect_err("authorized for the other mode");
+            assert!(matches!(err, DomainError::Aborted { .. }), "got {err:?}");
+        }
+        let row = fetch_tenant(&h.provider, id).await.unwrap().unwrap();
+        assert_eq!(row.status, ACTIVE, "nothing is written");
+
+        h.repo
+            .set_status(
+                &allow_all(),
+                id,
+                self_managed,
+                TenantStatus::Suspended,
+                now(),
+            )
+            .await
+            .expect("authorized for the mode the tenant has");
+    }
 }
 
 #[tokio::test]
@@ -417,7 +460,7 @@ async fn set_status_fails_when_closure_self_row_missing() {
 
     let err = h
         .repo
-        .set_status(&allow_all(), id, TenantStatus::Suspended, now())
+        .set_status(&allow_all(), id, false, TenantStatus::Suspended, now())
         .await
         .expect_err("missing self-row must fail the tx");
     assert!(matches!(err, DomainError::Internal { .. }), "got {err:?}");

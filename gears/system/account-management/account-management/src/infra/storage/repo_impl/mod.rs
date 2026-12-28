@@ -189,10 +189,11 @@ impl TenantRepo for TenantRepoImpl {
         &self,
         scope: &AccessScope,
         tenant_id: Uuid,
+        self_managed: bool,
         new_status: TenantStatus,
         now: OffsetDateTime,
     ) -> Result<TenantModel, DomainError> {
-        updates::set_status(self, scope, tenant_id, new_status, now).await
+        updates::set_status(self, scope, tenant_id, self_managed, new_status, now).await
     }
 
     async fn erase_tenant_name(

@@ -771,7 +771,8 @@ impl<R: TenantRepo> TenantService<R> {
     ///
     /// - [`DomainError::CrossTenantDenied`] when the PDP denies the
     ///   caller access to the parent tenant.
-    /// - [`DomainError::Validation`] when the parent is missing or not
+    /// - [`DomainError::Validation`] when the parent is missing, outside
+    ///   the caller's scope or not
     ///   `Active` (create under a suspended / deleted / provisioning
     ///   parent is rejected), or when `name` is empty or
     ///   all-whitespace. A valid name is persisted trimmed.
@@ -801,7 +802,7 @@ impl<R: TenantRepo> TenantService<R> {
     ) -> Result<Tenant, DomainError> {
         // PEP gate (DESIGN §4.2). resource_id=None — child not committed
         // yet; ownership PEP keys on parent_id.
-        let _scope = self
+        let scope = self
             .authorize(ctx, pep::actions::CREATE, input.parent_id, None)
             .await?;
 
@@ -821,9 +822,11 @@ impl<R: TenantRepo> TenantService<R> {
             .to_uuid();
 
         // Saga pre-step: validate parent exists + is Active.
-        // allow_all: structural read per DESIGN §4.2 — the PEP has
-        // already gated the operation; the parent-status check is a
-        // saga precondition, not a data-disclosure read. Runs BEFORE
+        // Read under the caller's scope, as `gate_listing_parent` does:
+        // the permit alone does not say that the parent is in the
+        // caller's subtree, the returned constraints do. A parent
+        // outside it, or behind a barrier, is answered as a missing one.
+        // Runs BEFORE
         // any registry-backed GTS validation so a Types Registry
         // outage cannot mask `parent tenant not found / not active`
         // as a 503 or add external latency to a request that would
@@ -831,7 +834,7 @@ impl<R: TenantRepo> TenantService<R> {
         // `update_tenant` already applies.
         let parent = self
             .repo
-            .find_by_id(&AccessScope::allow_all(), input.parent_id)
+            .find_by_id(&scope, input.parent_id)
             .await?
             .ok_or_else(|| DomainError::Validation {
                 detail: format!("parent tenant {} not found", input.parent_id),
@@ -2078,10 +2081,32 @@ impl<R: TenantRepo> TenantService<R> {
     }
     // @cpt-end:cpt-cf-account-management-dod-tenant-hierarchy-management-status-change-non-cascading:p1:inst-dod-status-change-service-unsuspend
 
+    /// The status of a managed tenant is its parent's to change: the caller must hold `update` on
+    /// the parent too, or a tenant's own administrator could end the suspension that somebody
+    /// above it ordered. A self-managed tenant is not asked about here: no administrator above it
+    /// reaches it, so its status is its own.
+    ///
+    /// # Errors
+    ///
+    /// [`DomainError::CrossTenantDenied`] when the parent is outside the caller's scope.
+    async fn gate_status_by_parent(
+        &self,
+        ctx: &SecurityContext,
+        parent_id: Uuid,
+    ) -> Result<(), DomainError> {
+        let scope = self
+            .authorize(ctx, pep::actions::UPDATE, parent_id, Some(parent_id))
+            .await?;
+        match self.repo.find_by_id(&scope, parent_id).await? {
+            Some(_) => Ok(()),
+            None => Err(DomainError::CrossTenantDenied { cause: None }),
+        }
+    }
+
     /// Shared body for [`Self::suspend_tenant`] /
     /// [`Self::unsuspend_tenant`]: PEP gate, `Provisioning`/`Deleted`
-    /// rejection, dispatch to `TenantRepo::set_status`, audit log on
-    /// non-no-op transitions.
+    /// rejection, the gate on the parent, dispatch to
+    /// `TenantRepo::set_status`, audit log on non-no-op transitions.
     async fn set_status_internal(
         &self,
         ctx: &SecurityContext,
@@ -2130,15 +2155,21 @@ impl<R: TenantRepo> TenantService<R> {
         // guard. Fires AFTER `find_by_id` so a missing-id caller
         // still gets 404 — preserves the "tenant not found" surface
         // for malformed admin scripts.
-        if current.parent_id.is_none() {
+        let Some(parent_id) = current.parent_id else {
             return Err(DomainError::RootTenantCannotChangeStatus);
+        };
+        if !current.self_managed {
+            self.gate_status_by_parent(ctx, parent_id).await?;
         }
         // Read before the write, as in `update_tenant`.
         let tenant_type = self
             .resolve_tenant_type(ctx, current.tenant_type_uuid)
             .await?;
         let now = OffsetDateTime::now_utc();
-        let updated = self.repo.set_status(&scope, id, target, now).await?;
+        let updated = self
+            .repo
+            .set_status(&scope, id, current.self_managed, target, now)
+            .await?;
         let was_no_op = updated.updated_at == current.updated_at;
         if !was_no_op {
             // TODO(events): emit AM event when platform event-bus lands.

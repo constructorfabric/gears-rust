@@ -378,6 +378,7 @@ async fn set_status_flip_rewrites_closure_descendant_status() {
         .set_status(
             &allow_all(),
             mid,
+            false,
             TenantStatus::Suspended,
             time::OffsetDateTime::now_utc(),
         )
@@ -421,6 +422,7 @@ async fn set_status_flip_rewrites_closure_descendant_status() {
         .set_status(
             &allow_all(),
             mid,
+            false,
             TenantStatus::Active,
             time::OffsetDateTime::now_utc(),
         )
