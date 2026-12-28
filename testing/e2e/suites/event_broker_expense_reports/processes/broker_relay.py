@@ -1,4 +1,4 @@
-"""A relay between an api and its broker that records which requests the api sends."""
+"""A relay between an api and its broker that records which requests the api sends, and as whom."""
 
 from __future__ import annotations
 
@@ -15,26 +15,34 @@ STREAMS_BOUND_SECONDS = 10
 class BrokerRelay:
     """Forwards every byte unchanged, and records each request before the broker gets it."""
 
-    def __init__(self, broker_url: str):
+    def __init__(self, broker_url: str, users: dict[str, str]):
+        """`users` holds each user's name by their token."""
         self.url = ""
-        # Each as its method and its path, without the query.
-        self.calls: list[str] = []
+        # Each as its user, and its method and path without the query. The user is None when the
+        # request carried no token of `users`; the token itself must not reach a failure message.
+        self.calls: list[tuple[str | None, str]] = []
         # What the relay could not forward or read; a test asserts that there is none.
         self.failures: list[str] = []
         self._broker = httpx.URL(broker_url)
+        self._users = {f"Bearer {token}": user for token, user in users.items()}
         self._connections: set[asyncio.Task] = set()
         self._recorded = asyncio.Condition()
 
-    async def calls_until_both_streams(self, start: int) -> list[str]:
-        """The calls from index `start` on, once a feed's two consumers asked for their streams."""
+    async def calls_until_streams(self, user: str, streams: int) -> list[str]:
+        """The calls of `user`, once their feeds' consumers asked for `streams` streams in all."""
         try:
             async with asyncio.timeout(STREAMS_BOUND_SECONDS), self._recorded:
-                await self._recorded.wait_for(lambda: self.calls[start:].count(STREAM) >= 2)
+                await self._recorded.wait_for(lambda: self._calls_of(user).count(STREAM) >= streams)
         except TimeoutError:
+            calls = self._calls_of(user)
             raise AssertionError(
-                f"no two streams within {STREAMS_BOUND_SECONDS} s: {self.calls[start:]}"
+                f"{calls.count(STREAM)} of {streams} streams within {STREAMS_BOUND_SECONDS} s: "
+                f"{calls}"
             ) from None
-        return self.calls[start:]
+        return self._calls_of(user)
+
+    def _calls_of(self, user: str) -> list[str]:
+        return [call for caller, call in self.calls if caller == user]
 
     async def close(self) -> None:
         for connection in self._connections:
@@ -82,8 +90,9 @@ class BrokerRelay:
             }
             if version != "HTTP/1.1" or "transfer-encoding" in headers:
                 raise ValueError(f"cannot tell where this request ends: {request}")
+            user = self._users.get(headers.get("authorization", ""))
             async with self._recorded:
-                self.calls.append(f"{method} {target.partition('?')[0]}")
+                self.calls.append((user, f"{method} {target.partition('?')[0]}"))
                 self._recorded.notify_all()
             body = await api.readexactly(int(headers.get("content-length", "0")))
             to_broker.write(head + body)
@@ -97,9 +106,9 @@ async def _forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -
 
 
 @asynccontextmanager
-async def relay_to(broker_url: str) -> AsyncIterator[BrokerRelay]:
+async def relay_to(broker_url: str, users: dict[str, str]) -> AsyncIterator[BrokerRelay]:
     """A running relay; at the end it closes every connection that it holds."""
-    relay = BrokerRelay(broker_url)
+    relay = BrokerRelay(broker_url, users)
     server = await asyncio.start_server(relay.accept, "127.0.0.1", 0)
     relay.url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
     try:
