@@ -18,9 +18,11 @@ use super::{TenantWatch, WorkerReadiness, WorkerWiringError};
 
 /// How long a started consumer may take to join its group before it is
 /// stopped and started again. A timer, not an event: no event says that a
-/// consumer will never join; its slot's first JOIN can fail and end the slot
-/// without an event reporting it
-/// (`gears/system/event-broker/event-broker-sdk/src/consumer/dispatcher.rs:632`).
+/// consumer will never join. Its slot ends without one when its first JOIN is
+/// refused, or when the attempts for its first JOIN are spent; a first JOIN
+/// that fails in transport is tried again, and that may outlast the 20 s
+/// (`first_join`,
+/// `gears/system/event-broker/event-broker-sdk/src/consumer/dispatcher.rs`).
 /// A join ends the wait early: the tenant's join notifier wakes the
 /// supervisor.
 ///

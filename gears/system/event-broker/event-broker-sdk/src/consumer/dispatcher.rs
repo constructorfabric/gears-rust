@@ -28,9 +28,9 @@ use crate::consumer::types::{
     DeliverBatch, Delivered, PartitionFrontier, SkippedEvent, SubscriptionInterest,
 };
 use crate::consumer::{
-    BatchHandlerOutcome, ConnectionDropReason, ConsumerCommitMode, ConsumerRuntimeEvent,
-    ConsumerRuntimeListener, ConsumerSettings, Delivery, EventBatch, PartitionBufferState,
-    PartitionBufferStateSnapshot, PartitionProgress, SlowConsumerTrigger,
+    BatchHandlerOutcome, ConnectionDropReason, ConsumerCommitMode, ConsumerRecovery,
+    ConsumerRuntimeEvent, ConsumerRuntimeListener, ConsumerSettings, Delivery, EventBatch,
+    PartitionBufferState, PartitionBufferStateSnapshot, PartitionProgress, SlowConsumerTrigger,
 };
 #[cfg(feature = "db")]
 use crate::consumer::{CommitOffsetInTx, TxCommitHandle};
@@ -353,8 +353,8 @@ fn all_event_types_pattern() -> GtsIdPattern {
 }
 
 /// What one subscription slot runs with, shared by the plain and the transactional
-/// slot: the broker, the JOIN shape, the buffering, retry and slow-consumer settings
-/// and the listeners.
+/// slot: the broker, the JOIN shape, the buffering, retry, recovery and slow-consumer
+/// settings and the listeners.
 #[derive(Clone)]
 pub(crate) struct SlotSettings {
     pub slot_idx: u32,
@@ -384,7 +384,9 @@ pub(crate) struct SlotSettings {
     pub handler_strikes: u16,
     pub listeners: Vec<Arc<dyn ConsumerRuntimeListener>>,
     pub listener_timeout: Duration,
-    pub max_rejoin_attempts: u32,
+    pub recovery: ConsumerRecovery,
+    /// Picks the wait before a JOIN from the longest one allowed.
+    pub recovery_wait: fn(Duration) -> Duration,
     pub subscription_id: Arc<tokio::sync::Mutex<Option<SubscriptionId>>>,
 }
 
@@ -426,7 +428,8 @@ impl SlotSettings {
             handler_strikes: settings.slow_detection.handler_strikes,
             listeners: builder.listeners.clone(),
             listener_timeout: settings.listener.timeout,
-            max_rejoin_attempts: 16,
+            recovery: settings.recovery,
+            recovery_wait: Self::half_jitter,
             subscription_id: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
@@ -443,6 +446,11 @@ impl SlotSettings {
             subscription_id,
             ..self.clone()
         }
+    }
+
+    /// A random wait between half of `longest` and `longest`.
+    fn half_jitter(longest: Duration) -> Duration {
+        rand::random_range(longest / 2..=longest)
     }
 }
 
@@ -472,9 +480,10 @@ where
     pub handler: Arc<H>,
 }
 
-/// The log lines and the re-JOIN exhaustion detail of one slot flavour.
+/// The log lines of one slot flavour, and the details of its two spent JOIN budgets.
 struct SlotTexts {
     starting: &'static str,
+    first_join_failed: &'static str,
     seek_failed: &'static str,
     rejoin_failed: &'static str,
     open_failed: &'static str,
@@ -487,12 +496,14 @@ struct SlotTexts {
     slow_detected: &'static str,
     handler_retry: &'static str,
     handler_err: &'static str,
+    first_join_exhausted: &'static str,
     rejoin_exhausted: &'static str,
 }
 
 /// The plain slot's texts.
 const PLAIN_TEXTS: SlotTexts = SlotTexts {
     starting: "slot dispatcher starting",
+    first_join_failed: "first JOIN failed; trying again",
     seek_failed: "seek after JOIN failed; re-joining",
     rejoin_failed: "re-JOIN failed; trying again",
     open_failed: "stream open failed; re-joining",
@@ -505,6 +516,7 @@ const PLAIN_TEXTS: SlotTexts = SlotTexts {
     slow_detected: "slow consumer predicate detected",
     handler_retry: "handler returned Retry; backing off",
     handler_err: "handler returned Err; treating as Retry",
+    first_join_exhausted: "max first JOIN attempts exceeded",
     rejoin_exhausted: "max re-JOIN attempts exceeded",
 };
 
@@ -512,6 +524,7 @@ const PLAIN_TEXTS: SlotTexts = SlotTexts {
 #[cfg(feature = "db")]
 const TX_TEXTS: SlotTexts = SlotTexts {
     starting: "transactional slot dispatcher starting",
+    first_join_failed: "transactional first JOIN failed; trying again",
     seek_failed: "transactional seek after JOIN failed; re-joining",
     rejoin_failed: "transactional re-JOIN failed; trying again",
     open_failed: "transactional stream open failed; re-joining",
@@ -524,6 +537,7 @@ const TX_TEXTS: SlotTexts = SlotTexts {
     slow_detected: "transactional slow consumer predicate detected",
     handler_retry: "transactional handler returned Retry; backing off",
     handler_err: "transactional handler returned Err; treating as Retry",
+    first_join_exhausted: "max transactional first JOIN attempts exceeded",
     rejoin_exhausted: "max transactional re-JOIN attempts exceeded",
 };
 
@@ -573,8 +587,10 @@ enum Rejoin {
     Cancelled,
 }
 
-/// The run-scoped re-JOIN budget: the failures spent since the last opened stream,
-/// and the last failure's error, which an exhausted run reports as its cause.
+/// The failures in a row of a run's JOINs, and the last failure's error, which an
+/// exhausted run reports as its cause. A run has two: one for its first JOIN, and one for
+/// its re-JOINs since the first JOIN was answered or the last stream opened. So a run that
+/// joined has all its re-JOINs, however many first JOINs failed.
 struct RecoveryBudget {
     failures: u32,
     last_error: Option<EventBrokerError>,
@@ -591,6 +607,31 @@ impl RecoveryBudget {
     /// Records `error` as the last failure, which an exhausted run reports as its cause.
     fn record(&mut self, error: EventBrokerError) {
         self.last_error = Some(error);
+    }
+
+    /// Counts one failure. Past `max_attempts` it returns the error that ends the run:
+    /// `SubscriptionRecoveryExhausted` with `detail`, carrying the last recorded failure.
+    fn spend(&mut self, max_attempts: u32, detail: &str) -> Result<(), EventBrokerError> {
+        self.failures += 1;
+        if self.failures > max_attempts {
+            return Err(EventBrokerError::SubscriptionRecoveryExhausted {
+                attempts: self.failures,
+                detail: detail.into(),
+                last_error: self.last_error.take().map(Box::new),
+            });
+        }
+        Ok(())
+    }
+
+    /// Waits as `slot`'s [`ConsumerRecovery`] sets for the failures so far, or until
+    /// `cancel`. Returns whether a JOIN is due: `false` when the cancel ended the wait.
+    async fn back_off(&self, slot: &SlotSettings, cancel: &CancellationToken) -> bool {
+        let wait = (slot.recovery_wait)(slot.recovery.longest_wait(self.failures));
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => false,
+            () = tokio::time::sleep(wait) => true,
+        }
     }
 }
 
@@ -649,8 +690,10 @@ trait SlotFlavour: Sync {
         let slot = self.settings();
         trace!(slot_idx = slot.slot_idx, "{}", Self::TEXTS.starting);
         let group_id = slot.group;
+        let Some(mut assignment) = self.first_join(&ctx, &group_id, &cancel).await? else {
+            return Ok(());
+        };
         let mut budget = RecoveryBudget::new();
-        let mut assignment = slot.join_subscription(&ctx, &group_id).await?;
         slot.publish_subscription_id(assignment.id).await;
 
         // Pre-stream SEEK: resolve a starting position per assigned partition
@@ -797,6 +840,48 @@ trait SlotFlavour: Sync {
         // Graceful shutdown: leave subscription.
         let _ = slot.broker.leave(&ctx, assignment.id).await;
         Ok(())
+    }
+
+    /// Sends the run's first JOIN until it is answered. `None` means the slot was
+    /// cancelled first and holds no subscription. A JOIN whose answer was lost can leave
+    /// a member on the broker until its join timeout; its id is not known here, so
+    /// nothing can LEAVE it.
+    ///
+    /// A `Transport` failure (the broker unreachable, or answering `503` as it does
+    /// while its database is unavailable) is warned and tried again after a
+    /// backoff, within a `RecoveryBudget` of the first JOIN's own: past
+    /// `recovery.max_attempts` the run ends with `SubscriptionRecoveryExhausted`. No
+    /// `SubscriptionRejoining` is emitted: it names a previous subscription, and there is
+    /// none. Any other error is a refusal that trying again would not change, and ends the
+    /// run at once.
+    ///
+    /// The cancel is watched during the backoff only, not while a JOIN is awaited.
+    async fn first_join(
+        &self,
+        ctx: &SecurityContext,
+        group_id: &ConsumerGroupId,
+        cancel: &CancellationToken,
+    ) -> Result<Option<SubscriptionAssignment>, EventBrokerError> {
+        let slot = self.settings();
+        let mut budget = RecoveryBudget::new();
+        loop {
+            match slot.join_subscription(ctx, group_id).await {
+                Ok(assignment) => return Ok(Some(assignment)),
+                Err(e @ EventBrokerError::Transport(_)) => {
+                    warn!(
+                        slot_idx = slot.slot_idx,
+                        error = %e,
+                        "{}", Self::TEXTS.first_join_failed
+                    );
+                    budget.record(e);
+                }
+                Err(e) => return Err(e),
+            }
+            budget.spend(slot.recovery.max_attempts, Self::TEXTS.first_join_exhausted)?;
+            if !budget.back_off(slot, cancel).await {
+                return Ok(None);
+            }
+        }
     }
 
     /// Reads the open stream's frames until the stream ends, the slot is cancelled,
@@ -1332,21 +1417,21 @@ trait SlotFlavour: Sync {
     /// Re-JOINs in place of `previous_subscription_id` and seeds the new subscription's
     /// positions: a fresh subscription id has no SEEK history on the broker.
     ///
-    /// Each attempt counts one failure in the run's `RecoveryBudget`, emits
-    /// `SubscriptionRejoining` and waits 250 ms times the failures so far, then JOINs
+    /// Each attempt counts one failure in the re-JOINs' `RecoveryBudget`, emits
+    /// `SubscriptionRejoining` and waits as [`ConsumerRecovery`] sets, then JOINs
     /// and SEEKs. A failed JOIN is warned, recorded in the budget and attempted again;
     /// a failed SEEK is warned, its subscription left, recorded, and attempted again.
-    /// The budget is the run's and carries over between calls, so every re-JOIN attempt
-    /// (after a stream end, a failed open, or a failed JOIN or SEEK) spends one, and
-    /// only an opened stream resets it. Past `max_rejoin_attempts` the run ends with
-    /// `SubscriptionRecoveryExhausted`, carrying the last recorded failure. Every
-    /// attempt counts before it waits, so the loop ends within the budget whatever each
-    /// attempt does.
+    /// The budget starts when the first JOIN is answered and carries over between calls,
+    /// so every re-JOIN attempt (after a stream end, a failed open, or a failed JOIN or
+    /// SEEK) spends one, and only an opened stream resets it. Past
+    /// `recovery.max_attempts` the run ends with `SubscriptionRecoveryExhausted`, carrying
+    /// the last recorded failure. Every attempt counts before it waits, so the loop ends
+    /// within the budget whatever each attempt does.
     ///
-    /// A cancel during the backoff, or set when a JOIN is due, returns
-    /// [`Rejoin::Cancelled`] without another JOIN. The JOIN and SEEK awaits do not watch
-    /// the cancel; one that lands there is seen at the next backoff, unless the budget
-    /// runs out first, or by the caller once a subscription is seeded.
+    /// A cancel set before or during the backoff returns [`Rejoin::Cancelled`] without
+    /// another JOIN. The JOIN and SEEK awaits do not watch the cancel; one that lands
+    /// there is seen at the next backoff, unless the budget runs out first, or by the
+    /// caller once a subscription is seeded.
     async fn rejoin_and_seek(
         &self,
         ctx: &SecurityContext,
@@ -1357,28 +1442,13 @@ trait SlotFlavour: Sync {
     ) -> Result<Rejoin, EventBrokerError> {
         let slot = self.settings();
         loop {
-            budget.failures += 1;
-            if budget.failures > slot.max_rejoin_attempts {
-                return Err(EventBrokerError::SubscriptionRecoveryExhausted {
-                    attempts: budget.failures,
-                    detail: Self::TEXTS.rejoin_exhausted.into(),
-                    last_error: budget.last_error.take().map(Box::new),
-                });
-            }
+            budget.spend(slot.recovery.max_attempts, Self::TEXTS.rejoin_exhausted)?;
             slot.emit_runtime_event(ConsumerRuntimeEvent::SubscriptionRejoining {
                 consumer_group: *group_id,
                 previous_subscription: previous_subscription_id,
             })
             .await;
-            let backoff = Duration::from_millis(250) * budget.failures;
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Ok(Rejoin::Cancelled),
-                () = tokio::time::sleep(backoff) => {}
-            }
-            // Untested: only a cancel from another thread after the select lands here. It
-            // saves one JOIN and SEEK, which the caller's loop-top check would then LEAVE.
-            if cancel.is_cancelled() {
+            if !budget.back_off(slot, cancel).await {
                 return Ok(Rejoin::Cancelled);
             }
             let assignment = match slot.join_subscription(ctx, group_id).await {

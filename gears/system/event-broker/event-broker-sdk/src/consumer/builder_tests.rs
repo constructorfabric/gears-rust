@@ -2,8 +2,8 @@ use crate::api::{JoinRequest, SubscriptionAssignment};
 use crate::broker_stub::BrokerStub;
 use crate::consumer::{
     BatchHandler, BatchHandlerOutcome, ConsumerBuffering, ConsumerBuilder, ConsumerGroupRef,
-    ConsumerHandle, ConsumerListenerSettings, ConsumerProfile, Delivery, EventBatch, EventHandler,
-    Fallback, HandlerOutcome, InMemoryOffsetManager,
+    ConsumerHandle, ConsumerListenerSettings, ConsumerProfile, ConsumerRecovery, Delivery,
+    EventBatch, EventHandler, Fallback, HandlerOutcome, InMemoryOffsetManager,
 };
 use crate::error::{ConsumerError, EventBrokerError};
 use crate::gts::EventV1;
@@ -78,7 +78,8 @@ enum BrokerCall {
 
 /// A broker that records the calls a consumer start makes. It lists no event types,
 /// or refuses the lookup as unauthorized, creates `CREATED_GROUP` for every create
-/// request, and refuses every JOIN, which ends the slot that sent it.
+/// request, and fails every JOIN in transport, so the slot that sent it waits to
+/// try again.
 struct RecordingBroker {
     refuses_type_lookup: bool,
     calls: Mutex<Vec<BrokerCall>>,
@@ -955,9 +956,11 @@ mod tx_typestate {
     /// so the assert after the stop does not rely on a slot sending its JOIN before it
     /// first checks its cancel. A yield lets each slot run until it next waits, and a
     /// slot sends its JOIN in its first run, so the 16 yields allowed are far more than
-    /// the wait needs. The broker refuses each JOIN, which ends that slot, so the
-    /// bounded stop returns at once.
-    #[tokio::test]
+    /// the wait needs. Each JOIN fails in transport, so its slot waits 125 to 250 ms
+    /// to try again. The paused clock moves only when every task waits, and a test that
+    /// yields is not waiting, so those 125 ms cannot pass before the stop, however long
+    /// the process is held up. The stop cancels the wait, so no slot sends a second JOIN.
+    #[tokio::test(start_paused = true)]
     async fn the_slots_of_one_transactional_consumer_resolve_one_group() {
         let broker = Arc::new(RecordingBroker::listing_no_event_types());
         let ready = ConsumerBuilder::new(broker.clone())
@@ -1075,9 +1078,9 @@ mod run_blocking {
 
     /// How long a `run_blocking` call may take to end. On the paused clock this
     /// bound is virtual time: a run whose cause arrives ends inside it (the 16
-    /// re-JOIN backoffs of a spent budget sum to about 34 s virtual), and a run
+    /// waits of a spent budget sum to at most 62.75 s virtual), and a run
     /// that would hang makes the outer timer the only pending one, which fires.
-    const RUN_BOUND: Duration = Duration::from_secs(60);
+    const RUN_BOUND: Duration = Duration::from_secs(70);
 
     const ORDERS_TOPIC: &str = gts_id!("cf.core.events.topic.v1~example.mock.route.orders.v1");
     const ORDER_CREATED: &str =
@@ -1366,7 +1369,9 @@ mod run_blocking {
 
     /// Every re-JOIN after the first is refused with the REST 401: the budget is
     /// spent after 16 refused re-JOINs (the start JOIN succeeded uncounted), and
-    /// `run_blocking` returns the exhausted error with the 401 as its cause.
+    /// `run_blocking` returns the exhausted error with the 401 as its cause. The 16
+    /// waits sum to 62.75 s at their longest, and half of each is fixed. A run whose
+    /// waits are not random takes the whole 62.75 s.
     #[tokio::test(start_paused = true)]
     async fn run_blocking_returns_the_first_slot_failure_with_its_cause() {
         let broker = Arc::new(RunBlockingBroker::with(
@@ -1381,10 +1386,12 @@ mod run_blocking {
             .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
             .handler(NoopHandler);
         let cancel = CancellationToken::new();
+        let started = tokio::time::Instant::now();
 
         let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
             .await
             .expect("the run ends within the bound");
+        let elapsed = started.elapsed();
 
         let Err(EventBrokerError::SubscriptionRecoveryExhausted {
             attempts,
@@ -1410,6 +1417,69 @@ mod run_blocking {
         );
         assert_eq!(broker.join_count(), 17);
         assert_eq!(broker.leaves_seen(), vec![joined_subscription(1)]);
+        assert!(
+            (Duration::from_millis(31_375)..Duration::from_millis(62_750)).contains(&elapsed),
+            "the 16 waits took {elapsed:?}"
+        );
+    }
+
+    /// `.recovery(..)` sets the slot's attempts and waits: with 2 attempts the third
+    /// failure ends the run, after two waits of 0.5 to 1 s each.
+    #[tokio::test(start_paused = true)]
+    async fn the_recovery_setting_bounds_the_attempts_and_the_waits_of_a_slot() {
+        let broker = Arc::new(RunBlockingBroker::with(
+            every_rejoin_join_refused,
+            no_seek_failure,
+            StreamShape::Ends,
+        ));
+        let ready = ConsumerBuilder::new(broker.clone())
+            .security_context(identified_context())
+            .client_agent("orders-worker/1.4.0")
+            .topics([ginst(ORDERS_TOPIC)])
+            .recovery(ConsumerRecovery {
+                base_delay: Duration::from_secs(1),
+                max_delay: Duration::from_secs(1),
+                max_attempts: 2,
+            })
+            .offset_manager(InMemoryOffsetManager::new(Fallback::Earliest))
+            .handler(NoopHandler);
+        let cancel = CancellationToken::new();
+        let started = tokio::time::Instant::now();
+
+        let result = tokio::time::timeout(RUN_BOUND, ready.run_blocking(cancel))
+            .await
+            .expect("the run ends within the bound");
+        let elapsed = started.elapsed();
+
+        let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+            attempts,
+            detail,
+            last_error,
+        }) = result
+        else {
+            panic!("expected SubscriptionRecoveryExhausted, got {result:?}");
+        };
+        assert_eq!(
+            (attempts, detail.as_str()),
+            (3, "max re-JOIN attempts exceeded")
+        );
+        let Some(error) = last_error else {
+            panic!("expected the refused re-JOIN as the last error, got None");
+        };
+        let EventBrokerError::Other { canonical } = *error else {
+            panic!("expected the refused re-JOIN as the last error, got {error:?}");
+        };
+        assert!(
+            matches!(canonical, CanonicalError::Unauthenticated { .. }),
+            "expected a canonical Unauthenticated as the last error, got {canonical:?}"
+        );
+        assert_eq!(broker.join_count(), 3);
+        assert_eq!(broker.leaves_seen(), vec![joined_subscription(1)]);
+        // Each wait can round up to the timer's next millisecond.
+        assert!(
+            (Duration::from_secs(1)..=Duration::from_millis(2_002)).contains(&elapsed),
+            "the 2 waits took {elapsed:?}"
+        );
     }
 
     /// A first JOIN refused with 403 ends the run at once through the failure

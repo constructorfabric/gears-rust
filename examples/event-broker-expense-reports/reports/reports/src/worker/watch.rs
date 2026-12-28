@@ -12,17 +12,19 @@ use tokio::sync::Notify;
 /// re-join its group, and its supervisor restarts it.
 ///
 /// A consumer's slot spends at most 16 re-join attempts in a row
-/// (`max_rejoin_attempts`,
-/// `gears/system/event-broker/event-broker-sdk/src/consumer/dispatcher.rs:429`)
-/// and then ends without an event that says so (#4430; once that event
-/// exists, the watch uses it instead of this count), so the restart must come
-/// before the 16th. The slot waits 0.25 s times the attempt before each one,
-/// so against a broker that refuses connections the 8th attempt starts 7 s
-/// after the stream ended, where the slot gives up after 34 s; against a
-/// broker that accepts connections and never answers, each attempt also
-/// waits out the broker client's 35 s request timeout: the 8th starts after
-/// about 252 s, the slot gives up after 594 s. 8 still leaves a short outage
-/// (under 7 s while the broker refuses) to the slot's own re-joins.
+/// (`max_attempts` of the SDK's `ConsumerRecovery`, which the worker leaves at
+/// its default) and then ends without an event that says so (#4430; once that
+/// event exists, the watch uses it instead of this count), so the restart must
+/// come before the 16th. Failures of the slot's first join are not counted in
+/// the 16. The slot waits before each attempt: the longest wait doubles from
+/// 0.25 s to 5 s, and the wait is random between half of the longest and the
+/// whole of it. So against a broker that refuses connections the 8th attempt
+/// is counted 8.9 to 17.75 s after the stream ended, where the slot gives up
+/// after 31.4 to 62.75 s; against a broker that accepts connections and never
+/// answers, each attempt also waits out the broker client's 35 s request
+/// timeout: the 8th is counted after 254 to 263 s, the slot gives up after 591
+/// to 623 s. 8 always leaves an outage of less than about 9 s, while the
+/// broker refuses, to the slot's own re-joins.
 pub const REJOIN_RESTART_AT: u32 = 8;
 
 /// Tells a tenant's supervisor that its consumer cannot re-join its group:

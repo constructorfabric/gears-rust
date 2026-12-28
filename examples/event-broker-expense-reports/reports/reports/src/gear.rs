@@ -94,7 +94,7 @@ const REPLICA_ID_VARIABLE: &str = "REPLICA_ID";
 /// cancels, so `serve` returns no error for a failed start-up and the runtime
 /// logs no `lifecycle task error`. A consumer that does not join its group
 /// within 20 s, or that joined and then fails 8 re-join attempts in a row (the
-/// broker down for about 7 s while it refuses connections), is stopped and
+/// broker down for about 9 to 18 s while it refuses connections), is stopped and
 /// started again, and the worker is Unhealthy until it joined again; a consumer
 /// start that fails is tried again after a wait of 1 s, doubling up to 30 s.
 /// `serve` keeps the started worker until the runtime cancels; it then stops
