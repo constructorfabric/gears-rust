@@ -1439,53 +1439,118 @@ async fn the_hop_and_the_filtered_listing_have_an_index_to_use() {
     );
 }
 
-/// A scope replacement's exclusion of the edges it declared stays hashed when
-/// the server moves the statement to a generic plan.
+/// A scope replacement's two edge deletes stay cheap when the server moves
+/// them to a generic plan.
 ///
-/// The text is one for every list length (`infra::storage::members`), so a few
-/// small replacements on a connection are enough for that move. `<> ALL($1)`
-/// is not hashed there: each edge of the scope is compared with the whole
-/// list, which took seconds at 20 000 edges.
+/// Each text is one for every list length (`infra::storage::members`), so a
+/// few small replacements on a connection are enough for that move, and there
+/// an array in a filter is walked in full for every row. So the declared keys
+/// have to be hashed, and the stale ids have to be an index condition: at
+/// 20 000 edges either one as a filter took a second or more.
 #[tokio::test]
-async fn the_declared_edge_exclusion_is_hashed_under_a_generic_plan() {
-    use sea_orm::{ConnectionTrait as _, TransactionTrait as _};
+async fn the_edge_deletes_of_a_replacement_do_not_walk_their_lists() {
+    use graph_storage::infra::storage::entity::edge;
+    use graph_storage::infra::store::scope::{abandoned_edges, incident_edges};
+    use sea_orm::{
+        ColumnTrait as _, Condition, ConnectionTrait as _, DbBackend, EntityTrait as _,
+        QueryFilter as _, QueryTrait as _, Statement, TransactionTrait as _,
+    };
     let Some(stand) = stand().await else {
         return;
     };
+    let tenant = tenant_on(&stand).await;
+    let scope = AccessScope::for_tenant(tenant);
+    let ctx = conformance::ctx(tenant, &scope, None);
+    stand
+        .store
+        .register_types(&ctx, conformance::ontology_batch())
+        .await
+        .expect("the ontology registers");
+    let nodes = (0..400)
+        .map(|i| conformance::node(&format!("n{i}"), "n"))
+        .collect();
+    let edges = (0..400)
+        .map(|i| conformance::edge(&format!("n{i}"), &format!("n{}", (i * 7 + 1) % 400)))
+        .collect();
+    conformance::ingest_batch(stand.store.as_ref(), &ctx, conformance::batch(nodes, edges))
+        .await
+        .expect("the graph is seeded");
+
     let raw = sea_orm::Database::connect(&stand.dsn)
         .await
         .expect("a plain connection to read plans");
-    let tx = raw.begin().await.expect("one session for the setting");
+    raw.execute_unprepared("ANALYZE edge")
+        .await
+        .expect("statistics are fresh");
+    let tx = raw.begin().await.expect("one session for the settings");
     tx.execute_unprepared(
-        "SET LOCAL plan_cache_mode = force_generic_plan; \
-         PREPARE stale (uuid, text, text, text[]) AS \
-         DELETE FROM edge WHERE tenant_id IN ($1) \
-         AND scope_attribute = $2 AND scope_value = $3 \
-         AND edge_key NOT IN (SELECT unnest($4))",
+        "SET LOCAL enable_seqscan = off; SET LOCAL plan_cache_mode = force_generic_plan",
     )
     .await
-    .expect("the statement prepares");
-    let plan = tx
-        .query_all_raw(sea_orm::Statement::from_string(
-            sea_orm::DatabaseBackend::Postgres,
-            format!(
-                "EXPLAIN EXECUTE stale ('{}', 'repository', 'acme/infra', '{{a,b}}')",
-                Uuid::nil()
-            ),
-        ))
-        .await
-        .expect("the statement plans")
-        .iter()
-        .map(|row| row.try_get_by_index::<String>(0).expect("a plan line"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    .expect("the planner settings apply");
+    let plan = |name: &'static str, condition: Condition, types: &'static str, args: String| {
+        let tx = &tx;
+        async move {
+            let sql = edge::Entity::delete_many()
+                .filter(condition)
+                .filter(edge::Column::TenantId.is_in([tenant]))
+                .build(DbBackend::Postgres)
+                .sql;
+            tx.execute_unprepared(&format!("PREPARE {name} ({types}) AS {sql}"))
+                .await
+                .expect("the statement prepares");
+            tx.query_all_raw(Statement::from_string(
+                DbBackend::Postgres,
+                format!("EXPLAIN EXECUTE {name} ({args}, '{tenant}')"),
+            ))
+            .await
+            .expect("the statement plans")
+            .iter()
+            .map(|row| row.try_get_by_index::<String>(0).expect("a plan line"))
+            .collect::<Vec<_>>()
+        }
+    };
+
+    let declared = ["a", "b"].map(str::to_owned).into();
+    let abandoned = plan(
+        "abandoned",
+        abandoned_edges(&[1, 2], "repository", "acme/infra", &declared),
+        "int[], text, text, text[], uuid",
+        "'{1,2}', 'repository', 'acme/infra', '{a,b}'".to_owned(),
+    )
+    .await
+    .join("\n");
     assert!(
-        plan.contains("scope_value = $3"),
-        "the plan under test is the generic one:\n{plan}"
+        abandoned.contains("scope_value = $3"),
+        "the plan under test is the generic one:\n{abandoned}"
     );
     assert!(
-        plan.contains("hashed SubPlan"),
-        "the exclusion is looked up in a hash, not scanned per row:\n{plan}"
+        abandoned.contains("hashed SubPlan") && !abandoned.contains("node_id"),
+        "a kept edge costs one hash lookup and no look at the stale nodes:\n{abandoned}"
+    );
+
+    let incident = plan(
+        "incident",
+        incident_edges(&[1, 2], &[1, 2]),
+        "int[], bigint[], bigint[], uuid",
+        "'{1,2}', '{1,2}', '{1,2}'".to_owned(),
+    )
+    .await;
+    for endpoint in ["src_node_id = ANY ($2)", "dst_node_id = ANY ($3)"] {
+        assert!(
+            incident
+                .iter()
+                .any(|line| line.contains("Index Cond") && line.contains(endpoint)),
+            "a departing node's edges are found through an index, `{endpoint}`:\n{}",
+            incident.join("\n")
+        );
+    }
+    assert!(
+        !incident
+            .iter()
+            .any(|line| line.contains("Filter") && line.contains("node_id")),
+        "the stale ids are not a filter:\n{}",
+        incident.join("\n")
     );
 }
 
