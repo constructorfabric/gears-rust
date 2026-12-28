@@ -3012,8 +3012,6 @@ impl RefundHandler {
         self.stamp_fx_carry_forward(scope, req, &chart, &mut lines)
             .await?;
 
-        // The reversal posts into the period of its stage-1.
-        let reverses_period_id = reverses.map(|_| period_id.clone());
         let entry = NewEntry {
             entry_id: Uuid::now_v7(),
             tenant_id: req.tenant_id,
@@ -3025,8 +3023,10 @@ impl RefundHandler {
             // The engine's `(tenant, REFUND, psp_refund_id:phase)` idempotency key —
             // one claim per PSP-refund phase (design §7).
             source_business_id: business_id.to_owned(),
+            // The reversal posts into the current period and names the period its
+            // stage-1 was posted in, which can be an earlier one.
             reverses_entry_id: reverses.map(|e| e.entry_id),
-            reverses_period_id,
+            reverses_period_id: reverses.map(|e| e.period_id.clone()),
             posted_at_utc: OffsetDateTime::now_utc(),
             effective_at: eff_date,
             origin: ORIGIN_SYSTEM.to_owned(),

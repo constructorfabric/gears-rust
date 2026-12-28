@@ -57,7 +57,7 @@ use bss_ledger::infra::storage::migrations::Migrator;
 use bss_ledger::infra::storage::repo::ReferenceRepo;
 use bss_ledger_sdk::{AccountClass, CurrencySpec, PostedMoney, Side, canonical_decimal};
 use rust_decimal::Decimal;
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement};
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, Statement, TransactionTrait};
 use sea_orm_migration::MigratorTrait;
 use testcontainers_modules::testcontainers::runners::AsyncRunner;
 use time::OffsetDateTime;
@@ -1082,6 +1082,112 @@ async fn rejected_stage1_reverses_and_frees_cap() {
         )
         .await
         .expect("the freed cap admits a fresh full refund");
+}
+
+/// Move everything the tenant has posted so far to the month before, and close that
+/// month: the state a refund is in when the PSP answers after the turn of the month. The
+/// claims get another hash, since theirs holds the accounting date. The journal refuses an
+/// UPDATE, so the triggers are off for this one transaction.
+async fn age_the_journal_by_a_month(raw: &DatabaseConnection, s: &Seller) -> String {
+    let now = OffsetDateTime::now_utc();
+    let before =
+        bss_ledger::domain::instant::yyyymm(now - time::Duration::days(i64::from(now.day())));
+    let txn = raw.begin().await.unwrap();
+    txn.execute_raw(pg("SET LOCAL session_replication_role = replica"))
+        .await
+        .unwrap();
+    for sql in [
+        format!(
+            "INSERT INTO bss.ledger_fiscal_period (tenant_id, legal_entity_id, period_id, fiscal_tz, status)
+             VALUES ('{}','{}','{before}','UTC','CLOSED')",
+            s.tenant, s.tenant
+        ),
+        format!(
+            "UPDATE bss.ledger_journal_entry SET period_id='{before}' WHERE tenant_id='{}'",
+            s.tenant
+        ),
+        format!(
+            "UPDATE bss.ledger_journal_line SET period_id='{before}' WHERE tenant_id='{}'",
+            s.tenant
+        ),
+        format!(
+            "UPDATE bss.ledger_idempotency_dedup SET payload_hash='of-last-month' WHERE tenant_id='{}'",
+            s.tenant
+        ),
+        format!(
+            "UPDATE bss.chain_state SET last_period_id='{before}' WHERE tenant_id='{}'",
+            s.tenant
+        ),
+    ] {
+        txn.execute_raw(pg(sql)).await.unwrap();
+    }
+    txn.commit().await.unwrap();
+    before
+}
+
+/// A PSP can refuse a refund after the turn of the month. The reversal posts into the
+/// current month and names the month its `initiated` was posted in.
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn a_refund_initiated_last_month_can_be_rejected_or_voided() {
+    let container = test_containers::postgres().start().await.unwrap();
+    let port = container.get_host_port_ipv4(5432).await.unwrap();
+    let url = format!("postgres://postgres:postgres@127.0.0.1:{port}/postgres");
+    let (raw, provider, s) = setup(&url).await;
+    let ctx = SecurityContext::anonymous();
+    let scope = AccessScope::for_tenant(s.tenant);
+    settle(&provider, &s, "PAY-MONTH", 1000).await;
+    let refund = |id: &str, psp: &str, phase| {
+        let pattern = RefundPattern::AUnallocated;
+        refund_req(&s, id, psp, "PAY-MONTH", pattern, phase, None, 350)
+    };
+    for psp in ["PSP-LATE1", "PSP-LATE2"] {
+        refund_handler(&provider)
+            .post_refund(&ctx, &scope, refund(psp, psp, RefundPhase::Initiated))
+            .await
+            .expect("stage-1 posts");
+    }
+    let before = age_the_journal_by_a_month(&raw, &s).await;
+
+    // The PSP repeats the first phase: it replays, whatever the day.
+    let repeat = refund_handler(&provider)
+        .post_refund(
+            &ctx,
+            &scope,
+            refund("PSP-LATE1", "PSP-LATE1", RefundPhase::Initiated),
+        )
+        .await
+        .expect("a repeat in another month replays");
+    assert!(repeat.replayed);
+    assert_eq!(bal(&raw, &s, s.unallocated).await, Some(text(300)));
+
+    for (id, psp, phase) in [
+        ("RF-LATE1", "PSP-LATE1", RefundPhase::Rejected),
+        ("RF-LATE2", "PSP-LATE2", RefundPhase::Voided),
+    ] {
+        let posting = refund_handler(&provider)
+            .post_refund(&ctx, &scope, refund(id, psp, phase))
+            .await
+            .expect("the reversal posts in the current month");
+        assert_eq!(
+            scalar_text(
+                &raw,
+                &format!(
+                    "SELECT period_id || ' reverses ' || reverses_period_id \
+                     FROM bss.ledger_journal_entry WHERE entry_id='{}'",
+                    posting.entry_id
+                ),
+            )
+            .await,
+            Some(format!("{} reverses {before}", s.period_id))
+        );
+    }
+    assert_eq!(bal(&raw, &s, s.refund_clearing).await, Some(text(0)));
+    assert_eq!(bal(&raw, &s, s.unallocated).await, Some(text(1000)));
+    assert_eq!(
+        settlement_counter(&raw, &s, "PAY-MONTH", "refunded").await,
+        Some(text(0))
+    );
 }
 
 #[tokio::test]
