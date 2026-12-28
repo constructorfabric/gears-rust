@@ -48,13 +48,6 @@ async fn postgres() -> PgHarness {
         .expect("postgres testcontainer (Docker daemon required)")
 }
 
-fn harness(h: &PgHarness) -> Harness {
-    Harness {
-        repo: Arc::clone(&h.repo),
-        provider: Arc::clone(&h.provider),
-    }
-}
-
 // ---------------------------------------------------------------------
 // The claim
 // ---------------------------------------------------------------------
@@ -62,37 +55,37 @@ fn harness(h: &PgHarness) -> Harness {
 #[tokio::test]
 async fn pg_only_a_free_provisioning_row_is_claimed() {
     let h = postgres().await;
-    assert_only_a_free_provisioning_row_is_claimed(&harness(&h)).await;
+    assert_only_a_free_provisioning_row_is_claimed(&h.harness()).await;
 }
 
 #[tokio::test]
 async fn pg_created_at_tells_the_row() {
     let h = postgres().await;
-    assert_created_at_tells_the_row(&harness(&h)).await;
+    assert_created_at_tells_the_row(&h.harness()).await;
 }
 
 #[tokio::test]
 async fn pg_a_claimed_row_is_not_activated() {
     let h = postgres().await;
-    assert_a_claimed_row_is_not_activated(&harness(&h)).await;
+    assert_a_claimed_row_is_not_activated(&h.harness()).await;
 }
 
 #[tokio::test]
 async fn pg_a_removed_row_is_put_back() {
     let h = postgres().await;
-    assert_a_removed_row_is_put_back(&harness(&h)).await;
+    assert_a_removed_row_is_put_back(&h.harness()).await;
 }
 
 #[tokio::test]
 async fn pg_a_row_put_back_is_held() {
     let h = postgres().await;
-    assert_a_row_put_back_is_held(&harness(&h)).await;
+    assert_a_row_put_back_is_held(&h.harness()).await;
 }
 
 #[tokio::test]
 async fn pg_a_row_without_a_place_is_not_put_back() {
     let h = postgres().await;
-    assert_a_row_without_a_place_is_not_put_back(&harness(&h)).await;
+    assert_a_row_without_a_place_is_not_put_back(&h.harness()).await;
 }
 
 /// Wait until a session waits for a lock.
@@ -118,7 +111,7 @@ async fn until_a_session_waits(conn: &DatabaseConnection) {
 async fn pg_the_claim_waits_for_an_activation_in_flight() {
     let h = postgres().await;
     let root = Uuid::new_v4();
-    seed_root(&harness(&h), root).await;
+    seed_root(&h.harness(), root).await;
 
     for activated in [true, false] {
         let now = OffsetDateTime::now_utc();
@@ -158,7 +151,7 @@ async fn pg_the_claim_waits_for_an_activation_in_flight() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pg_a_saga_does_not_wait_for_a_stuck_activation() {
     let h = postgres().await;
-    let am = harness(&h);
+    let am = h.harness();
     let root = Uuid::new_v4();
     seed_root(&am, root).await;
     let now = OffsetDateTime::now_utc();
@@ -313,7 +306,7 @@ impl IdpPluginClient for TenantsAtTheIdp {
 async fn pg_a_tenant_survives_the_lost_answer_of_its_activation() {
     let h = postgres().await;
     let root = Uuid::new_v4();
-    seed_root(&harness(&h), root).await;
+    seed_root(&h.harness(), root).await;
     let (wire, port) = Wire::to(h.port).await;
     let am = h.harness_through(port).await.expect("connect");
     let idp = Arc::new(TenantsAtTheIdp::default());

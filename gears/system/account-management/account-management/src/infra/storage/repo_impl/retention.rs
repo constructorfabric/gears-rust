@@ -384,7 +384,8 @@ pub(super) async fn claim_provisioning(
 ) -> Result<bool, DomainError> {
     let scope = scope.clone();
     repo.db
-        .transaction_with_config(
+        .db()
+        .transaction_ref_mapped_with_config(
             // Not the default of the server: under a stricter level the
             // UPDATE fails instead of looking at the row again when the
             // transaction that held it has committed.

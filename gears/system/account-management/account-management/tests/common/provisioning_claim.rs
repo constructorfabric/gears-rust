@@ -158,7 +158,7 @@ pub async fn assert_a_removed_row_is_put_back(h: &Harness) {
     let now = OffsetDateTime::now_utc();
     let deleted = h
         .repo
-        .schedule_deletion(&scope, parent, Uuid::nil(), now, None)
+        .schedule_deletion(&scope, parent, Uuid::nil(), now, None, Box::new(|_| {}))
         .await;
     deleted.expect("delete the parent");
 

@@ -2727,6 +2727,7 @@ pub mod pg {
             Ok(super::Harness {
                 repo: Arc::new(TenantRepoImpl::new(Arc::clone(&provider))),
                 provider,
+                outbox: Arc::clone(&self.outbox),
             })
         }
     }
