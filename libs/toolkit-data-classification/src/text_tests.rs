@@ -25,7 +25,6 @@ macro_rules! tests_for {
                 let value = $name::from(VALUE);
 
                 assert_eq!(value.expose(), VALUE);
-                assert_eq!(value.clone().into_inner(), VALUE);
                 assert_eq!($name::from(VALUE.to_owned()).expose(), VALUE);
             }
 
@@ -40,30 +39,34 @@ macro_rules! tests_for {
                 assert_eq!(value.expose(), "");
             }
 
+            /// The plain type has no `Serialize`: the documentation of the type has a
+            /// `compile_fail` example. So a field is either exposed or skipped.
             #[test]
-            fn only_a_field_that_asks_for_it_is_serialized_with_the_value() {
+            fn a_field_is_serialized_with_the_value_or_not_at_all() {
                 #[derive(serde::Serialize)]
                 struct Holder {
-                    hidden: $name,
-                    hidden_option: Option<$name>,
+                    #[serde(skip_serializing)]
+                    skipped: $name,
                     exposed: Exposed<$name>,
                     exposed_option: Option<Exposed<$name>>,
+                    exposed_list: Vec<Exposed<$name>>,
                 }
                 let value = || $name::new(VALUE);
 
+                let holder = Holder {
+                    skipped: value(),
+                    exposed: value().into(),
+                    exposed_option: Some(VALUE.into()),
+                    exposed_list: vec![VALUE.into()],
+                };
+
+                assert_eq!(holder.skipped.expose(), VALUE);
                 assert_eq!(
-                    serde_json::to_value(Holder {
-                        hidden: value(),
-                        hidden_option: Some(value()),
-                        exposed: value().into(),
-                        exposed_option: Some(VALUE.into()),
-                    })
-                    .unwrap(),
+                    serde_json::to_value(holder).unwrap(),
                     serde_json::json!({
-                        "hidden": "[REDACTED]",
-                        "hidden_option": "[REDACTED]",
                         "exposed": VALUE,
-                        "exposed_option": VALUE
+                        "exposed_option": VALUE,
+                        "exposed_list": [VALUE]
                     })
                 );
             }
@@ -96,13 +99,16 @@ macro_rules! tests_for {
                 assert!(!error.to_string().contains("123456"), "{error}");
             }
 
-            /// Otherwise a value that was lost would look like a real one.
+            /// Otherwise a value that was lost would look like a real one. `Redacted`
+            /// and a log write this text.
             #[test]
             fn the_redacted_form_cannot_be_read_back() {
-                let written = serde_json::to_string(&$name::new(VALUE)).unwrap();
+                let written = serde_json::json!(crate::REDACTED);
 
-                let error = serde_json::from_str::<$name>(&written).unwrap_err();
+                let error = serde_json::from_value::<$name>(written.clone()).unwrap_err();
+                assert!(error.to_string().contains("redacted form"), "{error}");
 
+                let error = serde_json::from_value::<Exposed<$name>>(written).unwrap_err();
                 assert!(error.to_string().contains("redacted form"), "{error}");
             }
 
@@ -145,6 +151,40 @@ fn a_secret_converts_to_the_type_of_secrecy_and_back() {
     assert_eq!(secrecy::ExposeSecret::expose_secret(&theirs), VALUE);
 
     assert_eq!(SecretString::from(theirs).expose(), VALUE);
+}
+
+/// As `secrecy::SecretString`, so that generic code for `secrecy` takes this type.
+#[test]
+fn a_secret_has_the_traits_of_secrecy() {
+    use secrecy::{ExposeSecret, ExposeSecretMut};
+
+    fn length(secret: &impl ExposeSecret<str>) -> usize {
+        secret.expose_secret().len()
+    }
+    let mut token = SecretString::new("t-1");
+
+    assert_eq!(length(&token), 3);
+    token.expose_secret_mut().make_ascii_uppercase();
+    assert_eq!(token.expose(), "T-1");
+}
+
+/// For a field with `#[serde(default)]`, as `secrecy::SecretString`.
+#[test]
+fn the_default_of_a_secret_is_empty() {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        #[serde(default)]
+        client_secret: SecretString,
+    }
+
+    let config: Config = serde_json::from_str("{}").unwrap();
+
+    assert_eq!(config.client_secret.expose(), "");
+}
+
+#[test]
+fn personal_data_can_be_taken_out() {
+    assert_eq!(PiiString::new(VALUE).into_inner(), VALUE);
 }
 
 #[test]

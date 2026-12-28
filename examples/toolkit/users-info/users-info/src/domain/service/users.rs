@@ -244,7 +244,7 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
             .await?
             > 0
         {
-            return Err(DomainError::email_already_exists(user.email.as_str()));
+            return Err(DomainError::email_already_exists());
         }
 
         let created_user = self.repo.create(&conn, &scope, user).await?;
@@ -305,7 +305,7 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
             let global = AccessScope::allow_all();
             let count = self.repo.count_by_email(&conn, &global, new_email).await?;
             if count > 0 {
-                return Err(DomainError::email_already_exists(new_email.as_str()));
+                return Err(DomainError::email_already_exists());
             }
         }
 
@@ -372,24 +372,17 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
     }
 
     fn validate_new_user(&self, new_user: &NewUser) -> Result<(), DomainError> {
-        Self::validate_email(&new_user.email)?;
+        validate_email(&new_user.email)?;
         self.validate_display_name(&new_user.display_name)?;
         Ok(())
     }
 
     fn validate_user_patch(&self, patch: &UserPatch) -> Result<(), DomainError> {
         if let Some(ref email) = patch.email {
-            Self::validate_email(email)?;
+            validate_email(email)?;
         }
         if let Some(ref display_name) = patch.display_name {
             self.validate_display_name(display_name)?;
-        }
-        Ok(())
-    }
-
-    fn validate_email(email: &str) -> Result<(), DomainError> {
-        if email.is_empty() || !email.contains('@') || !email.contains('.') {
-            return Err(DomainError::invalid_email(email));
         }
         Ok(())
     }
@@ -430,5 +423,28 @@ impl<R: UsersRepository + 'static, CR: CitiesRepository, AR: AddressesRepository
             address,
             city,
         })
+    }
+}
+
+fn validate_email(email: &str) -> Result<(), DomainError> {
+    if email.is_empty() || !email.contains('@') || !email.contains('.') {
+        return Err(DomainError::invalid_email());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DomainError, validate_email};
+
+    #[test]
+    fn a_wrong_email_is_refused_and_the_error_does_not_contain_it() {
+        validate_email("maria@example.com").unwrap();
+
+        for wrong in ["", "maria.example.com", "maria@example"] {
+            let error = validate_email(wrong).unwrap_err();
+            assert!(matches!(error, DomainError::InvalidEmail), "{wrong}");
+            assert!(!format!("{error} {error:?}").contains("maria"), "{wrong}");
+        }
     }
 }

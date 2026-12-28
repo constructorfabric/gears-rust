@@ -139,7 +139,7 @@ In Rust nobody writes the keyword. Either the type of the field brings it, or a 
 
 ```rust
 pub template: String,
-pub sender: PiiString,
+pub sender: Exposed<PiiString>,
 #[schemars(transform = classify::opaque(PERSONAL_PARTS))] // &["/user/email", "/client_ip"]
 pub provider_response: Value,
 ```
@@ -155,6 +155,14 @@ when the object around it has a class too.
 A field cannot make the class of its own type weaker either.
 
 > An object `owner` is `pii`. Its field `role` is `public`. The whole `owner` is hidden, with `role`.
+
+**Why `pii` and `secret` are two classes.** They have different readers. A secret is used by one piece
+of code, and no person reads it. Personal data is read by people: the person, support staff, an auditor.
+With one class, a reader who may see an email address could also see every API key, or nobody could
+see the email address. The gears also treat the two differently: Settings Service records a personal
+value in its audit and hides it when it is read, and it never records a secret. So an email address
+that is typed or marked as a secret is hidden from every reader who must see it. The
+[comparison notes](../../../libs/toolkit-data-classification/docs/secret-string-vs-secrecy.md), section 8, show the output for each reader.
 
 **2. A class on an object or a list also counts for the fields inside.** They need no class of their
 own.
@@ -264,8 +272,9 @@ JSON Schema means it, because the class of such a pattern counts for every prope
 the classes and print everything. Therefore:
 
 * **For a secret or personal data, use a type that hides itself**: `SecretString`, `PiiString`, `Secret<T>`, or
-  `Pii<T>`. This is the first protection, because nobody can forget to use it. It works in logs, in errors,
-  and in answers of an API.
+  `Pii<T>`. This is the first protection, because nobody can forget to use it. It works in logs and in
+  errors. Such a field cannot be serialized by accident: the struct does not compile until the field is an
+  `Exposed<..>` or is skipped.
 * **To log or return a struct with marked fields, use `Redacted::new(&value)`.** It also hides what
   the type keeps out of the schema, because nobody could classify it.
 * **An error response must not repeat a value that was rejected.** The text of a JSON Schema validation
@@ -440,6 +449,8 @@ No gear must change anything now. Types without classes work as before.
 * **When to review this decision**: GTS gets its own keyword for data classes, or personal data is often
   shown because a class was forgotten.
 * Code: `libs/toolkit-data-classification`.
+* Why the class `pii` cannot be replaced by `secret`, with the output for each reader:
+  [secret-string-vs-secrecy.md](../../../libs/toolkit-data-classification/docs/secret-string-vs-secrecy.md), section 8.
 * Guide for developers: [17_data_classification.md](../../toolkit_unified_system/17_data_classification.md).
 
 ## Traceability

@@ -25,7 +25,8 @@ humantime-serde = ["serde", "dep:humantime"]
 # schema or a REST DTO while keeping its ISO 8601 string form on the wire.
 schemars = ["serde", "dep:schemars"]
 # `#[expand_vars]` for config fields of the types `SecretString` and `PiiString` of
-# `toolkit-data-classification`. That crate does not depend on this one.
+# `toolkit-data-classification`, also inside `Exposed`. That crate does not depend on
+# this one.
 data-classification = ["dep:toolkit-data-classification"]
 
 [dependencies]

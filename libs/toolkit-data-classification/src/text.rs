@@ -1,6 +1,7 @@
 //! Texts that hide themselves, see [`SecretString`] and [`PiiString`].
 
-/// Defines a text that hides itself wherever it is printed or serialized.
+/// Defines a text that hides itself wherever it is printed, and that cannot be
+/// serialized by accident.
 macro_rules! redacted_string {
     (
         $(#[$doc:meta])*
@@ -22,15 +23,6 @@ macro_rules! redacted_string {
             #[must_use]
             pub fn expose(&self) -> &str {
                 &self.0
-            }
-
-            /// Returns the plain value without a copy.
-            ///
-            /// The result is a normal `String`: it is not wiped from memory, and it
-            /// can be printed. Prefer [`expose`](Self::expose).
-            #[must_use]
-            pub fn into_inner(mut self) -> String {
-                std::mem::take(&mut self.0)
             }
         }
 
@@ -70,15 +62,8 @@ macro_rules! redacted_string {
             }
         }
 
-        /// Writes [`REDACTED`](crate::REDACTED), never the value.
-        ///
-        /// Use [`Exposed`](crate::Exposed) for a field that must contain the value.
-        impl serde::Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str($crate::REDACTED)
-            }
-        }
-
+        // The plain type has no `Serialize`, see the documentation of the type.
+        /// Writes the value.
         impl serde::Serialize for $crate::Exposed<$name> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 serializer.serialize_str(self.expose())
@@ -88,7 +73,8 @@ macro_rules! redacted_string {
         /// Reads a text. The error never contains the value.
         ///
         /// [`REDACTED`](crate::REDACTED) is an error, because then the value was lost
-        /// when it was written: somebody stored or sent the redacted form.
+        /// when it was written: somebody stored or sent what
+        /// [`Redacted`](crate::Redacted) or a log shows.
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
                 use serde::de::Error;
@@ -150,16 +136,23 @@ macro_rules! redacted_string {
 redacted_string! {
     /// A password, a token, a key, or another text that gives access to something.
     ///
-    /// The value cannot get out by accident:
+    /// It works like `secrecy::SecretString`, and it also has a JSON Schema. The value
+    /// cannot get out by accident:
     ///
-    /// - `{:?}` and `Serialize` write [`REDACTED`](crate::REDACTED).
+    /// - `{:?}` writes [`REDACTED`](crate::REDACTED).
     /// - There is no `Display`, so `format!("Bearer {token}")` does not compile.
+    /// - There is no `Serialize`, so a struct with such a field cannot be serialized
+    ///   before somebody decides what happens with the value. Use
+    ///   [`Exposed<SecretString>`](crate::Exposed) for a field that must contain it,
+    ///   or `#[serde(skip_serializing)]` for a field that must not be written.
     /// - There is no `==`, because its duration tells how much of a guess is right.
     ///   Compare with a constant-time function, for example from the crate `subtle`.
     /// - The JSON Schema has the class `secret`.
     /// - The memory is wiped on drop.
     ///
     /// [`expose`](Self::expose) gives the value, for example to build an HTTP header.
+    /// The traits `ExposeSecret` and `ExposeSecretMut` of `secrecy` are implemented
+    /// too, so generic code for `secrecy` takes this type.
     ///
     /// ```compile_fail
     /// let token = toolkit_data_classification::SecretString::new("t-1");
@@ -171,6 +164,15 @@ redacted_string! {
     ///
     /// let is_equal = SecretString::new("t-1") == SecretString::new("t-1");
     /// ```
+    ///
+    /// ```compile_fail
+    /// use toolkit_data_classification::SecretString;
+    ///
+    /// #[derive(serde::Serialize)]
+    /// struct TokenIssued {
+    ///     token: SecretString,
+    /// }
+    /// ```
     SecretString, class = "secret", noun = "secret"
 }
 
@@ -179,24 +181,67 @@ redacted_string! {
     ///
     /// It works like [`SecretString`]:
     ///
-    /// - `{:?}` and `Serialize` write [`REDACTED`](crate::REDACTED).
+    /// - `{:?}` writes [`REDACTED`](crate::REDACTED).
     /// - There is no `Display`, so `format!("Hello {name}")` does not compile.
+    /// - There is no `Serialize`. Personal data must usually arrive in a database, in
+    ///   an event, or in an answer, so the normal type of such a field is
+    ///   [`Exposed<PiiString>`](crate::Exposed). [`Redacted`](crate::Redacted) then
+    ///   hides it from a reader who may not see it.
     /// - The JSON Schema has the class `pii`.
     /// - The memory is wiped on drop.
     ///
     /// Two values can be compared. A value cannot be the key of a `HashMap`: the
     /// class of a key is not in the JSON Schema, so nothing would hide it.
     ///
-    /// [`expose`](Self::expose) gives the value. **`Serialize` also hides it in a
-    /// database, in an event, and in a request to another service.** If the value
-    /// must arrive there, use [`Exposed<PiiString>`](crate::Exposed) for the field.
+    /// [`expose`](Self::expose) gives the value.
     ///
     /// ```compile_fail
     /// let name = toolkit_data_classification::PiiString::new("Maria");
     /// let greeting = format!("Hello {name}");
     /// ```
+    ///
+    /// ```compile_fail
+    /// use toolkit_data_classification::PiiString;
+    ///
+    /// #[derive(serde::Serialize)]
+    /// struct Called {
+    ///     phone: PiiString,
+    /// }
+    /// ```
     #[derive(PartialEq, Eq)]
     PiiString, class = "pii", noun = "personal data"
+}
+
+impl PiiString {
+    /// Returns the plain value without a copy.
+    ///
+    /// The result is a normal `String`: it is not wiped from memory, and it can be
+    /// printed. Prefer [`expose`](Self::expose).
+    #[must_use]
+    pub fn into_inner(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+/// An empty secret, as `secrecy::SecretString` has it, for a field with
+/// `#[serde(default)]`.
+impl Default for SecretString {
+    fn default() -> Self {
+        Self(String::new())
+    }
+}
+
+/// So generic code for the `secrecy` crate takes this type.
+impl secrecy::ExposeSecret<str> for SecretString {
+    fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl secrecy::ExposeSecretMut<str> for SecretString {
+    fn expose_secret_mut(&mut self) -> &mut str {
+        &mut self.0
+    }
 }
 
 /// So a value can be passed to an API that uses the type of the `secrecy` crate.

@@ -1,5 +1,4 @@
 use thiserror::Error;
-use toolkit_data_classification::PiiString;
 use toolkit_db::DbError;
 use toolkit_db::secure::InfraError;
 use toolkit_db::secure::ScopeError;
@@ -13,12 +12,12 @@ pub enum DomainError {
     #[error("User not found: {id}")]
     UserNotFound { id: Uuid },
 
-    // The texts of errors get into logs and answers, so they do not contain the email.
+    // An error gets into logs and answers, so it does not hold the email.
     #[error("User with this email already exists")]
-    EmailAlreadyExists { email: PiiString },
+    EmailAlreadyExists,
 
     #[error("Invalid email format")]
-    InvalidEmail { email: PiiString },
+    InvalidEmail,
 
     #[error("Display name cannot be empty")]
     EmptyDisplayName,
@@ -49,17 +48,13 @@ impl DomainError {
     }
 
     #[must_use]
-    pub fn email_already_exists(email: impl Into<PiiString>) -> Self {
-        Self::EmailAlreadyExists {
-            email: email.into(),
-        }
+    pub fn email_already_exists() -> Self {
+        Self::EmailAlreadyExists
     }
 
     #[must_use]
-    pub fn invalid_email(email: impl Into<PiiString>) -> Self {
-        Self::InvalidEmail {
-            email: email.into(),
-        }
+    pub fn invalid_email() -> Self {
+        Self::InvalidEmail
     }
 
     #[must_use]
@@ -135,21 +130,6 @@ impl From<authz_resolver_sdk::EnforcerError> for DomainError {
             // An evaluation failure, or an unknown outcome class: an internal
             // failure, never a denial.
             _ => Self::InternalError,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::DomainError;
-
-    #[test]
-    fn the_text_of_an_error_does_not_contain_the_email() {
-        for error in [
-            DomainError::email_already_exists("maria@example.com"),
-            DomainError::invalid_email("maria@example.com"),
-        ] {
-            assert!(!format!("{error} {error:?}").contains("maria"));
         }
     }
 }

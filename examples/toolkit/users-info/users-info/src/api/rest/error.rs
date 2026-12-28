@@ -40,13 +40,13 @@ impl From<DomainError> for CanonicalError {
                 map_entity_not_found(entity_type.as_str(), id.to_string())
             }
 
-            DomainError::EmailAlreadyExists { .. } => {
+            DomainError::EmailAlreadyExists => {
                 UserResourceError::already_exists("This email is already in use")
                     .with_resource("email")
                     .create()
             }
 
-            DomainError::InvalidEmail { .. } => UserResourceError::invalid_argument()
+            DomainError::InvalidEmail => UserResourceError::invalid_argument()
                 .with_field_violation("email", "Email is invalid", "INVALID_FORMAT")
                 .create(),
 
@@ -94,13 +94,17 @@ mod tests {
     use super::{CanonicalError, DomainError};
 
     #[test]
-    fn the_answer_to_a_wrong_email_does_not_contain_it() {
-        for error in [
-            DomainError::email_already_exists("maria@example.com"),
-            DomainError::invalid_email("maria@example.com"),
-        ] {
-            let answer = CanonicalError::from(error);
-            assert!(!format!("{answer} {answer:?}").contains("maria"));
-        }
+    fn an_email_error_names_the_field_and_not_the_address() {
+        let exists = CanonicalError::from(DomainError::email_already_exists());
+        let invalid = CanonicalError::from(DomainError::invalid_email());
+
+        assert!(
+            format!("{exists:?}").contains("already in use"),
+            "{exists:?}"
+        );
+        assert!(
+            format!("{invalid:?}").contains("INVALID_FORMAT"),
+            "{invalid:?}"
+        );
     }
 }

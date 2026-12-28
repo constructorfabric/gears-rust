@@ -39,3 +39,4 @@ schemars = { workspace = true }
 toolkit-data-classification = { workspace = true, features = ["utoipa"] }
 utoipa = { workspace = true }
 temp-env = { workspace = true }
+jsonschema = { workspace = true }

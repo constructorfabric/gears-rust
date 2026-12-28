@@ -301,7 +301,7 @@ fn a_mark_never_stands_next_to_a_ref() {
         #[schemars(transform = classify::pii)]
         marked: Contact,
         /// The same.
-        typed: Pii<Contact>,
+        typed: Exposed<Pii<Contact>>,
     }
     let schema = schemars::schema_for!(Holder).to_value();
 
@@ -402,23 +402,6 @@ fn flattened_types_with_different_classes_keep_the_strictest() {
     }
 }
 
-/// It fails and does not lose the fields without a warning.
-#[test]
-fn a_hidden_struct_cannot_be_flattened() {
-    #[derive(Serialize)]
-    struct Outer {
-        #[serde(flatten)]
-        contact: Pii<Contact>,
-    }
-
-    let error = serde_json::to_value(Outer {
-        contact: contact().into(),
-    })
-    .unwrap_err();
-
-    assert!(!error.to_string().contains("maria"), "{error}");
-}
-
 #[test]
 fn the_types_mean_the_same_as_the_marks() {
     #[derive(JsonSchema)]
@@ -481,19 +464,20 @@ fn a_mark_cannot_make_a_type_weaker() {
 struct Profile {
     id: u32,
     email: Exposed<PiiString>,
-    /// Nobody asked to expose it.
-    phone: PiiString,
     birth_year: Exposed<Pii<u16>>,
-    token: SecretString,
+    token: Exposed<SecretString>,
+    /// Nobody may read it, so it is not written.
+    #[serde(skip_serializing)]
+    password: SecretString,
 }
 
 fn profile() -> Profile {
     Profile {
         id: 1,
         email: "maria@example.com".into(),
-        phone: "+1".into(),
         birth_year: 1990.into(),
         token: "t-1".into(),
+        password: "p-1".into(),
     }
 }
 
@@ -502,33 +486,22 @@ fn an_answer_shows_what_the_reader_may_see() {
     let cases = [
         (
             DataClass::Public,
-            json!({ "id": 1, "email": null, "phone": null, "birth_year": null, "token": null }),
+            json!({ "id": 1, "email": null, "birth_year": null, "token": null }),
         ),
         (
             DataClass::Pii,
-            json!({
-                "id": 1,
-                "email": "maria@example.com",
-                "phone": "[REDACTED]",
-                "birth_year": 1990,
-                "token": null
-            }),
+            json!({ "id": 1, "email": "maria@example.com", "birth_year": 1990, "token": null }),
         ),
-        // The type of a secret hides it, whatever the reader may see.
+        // A field that is skipped is not written, whatever the reader may see.
         (
             DataClass::Secret,
-            json!({
-                "id": 1,
-                "email": "maria@example.com",
-                "phone": "[REDACTED]",
-                "birth_year": 1990,
-                "token": "[REDACTED]"
-            }),
+            json!({ "id": 1, "email": "maria@example.com", "birth_year": 1990, "token": "t-1" }),
         ),
     ];
 
     for (visible, expected) in cases {
         let profile = profile();
+        assert_eq!(profile.password.expose(), "p-1");
         let answer = Redacted::new(&profile)
             .visible_to(visible)
             .mask(Value::Null);
@@ -630,12 +603,17 @@ fn the_table_of_the_guide_is_right() {
         plain: String,
         #[schemars(transform = classify::pii)]
         pii_mark: String,
+        // A plain type cannot be serialized, so the field is skipped.
+        #[serde(skip_serializing)]
         pii: PiiString,
         pii_exposed: Exposed<PiiString>,
+        #[serde(skip_serializing)]
         pii_value: Pii<Value>,
         pii_value_exposed: Exposed<Pii<Value>>,
+        #[serde(skip_serializing)]
         secret: SecretString,
         secret_exposed: Exposed<SecretString>,
+        #[serde(skip_serializing)]
         secret_value: Secret<Vec<String>>,
         secret_value_exposed: Exposed<Secret<Vec<String>>>,
         #[schemars(transform = classify::opaque(&["/listed"]))]
@@ -804,7 +782,12 @@ fn lint_finds_a_value_in_the_default_of_a_hidden_field() {
         host: String,
         password: Exposed<SecretString>,
         empty: Exposed<SecretString>,
-        hidden: SecretString,
+        #[serde(skip_serializing)]
+        #[expect(
+            dead_code,
+            reason = "a field that is not written has no default in the schema"
+        )]
+        skipped: SecretString,
     }
     impl Default for Config {
         fn default() -> Self {
@@ -812,7 +795,7 @@ fn lint_finds_a_value_in_the_default_of_a_hidden_field() {
                 host: "localhost".to_owned(),
                 password: "p-123".into(),
                 empty: "".into(),
-                hidden: "p-123".into(),
+                skipped: "p-123".into(),
             }
         }
     }

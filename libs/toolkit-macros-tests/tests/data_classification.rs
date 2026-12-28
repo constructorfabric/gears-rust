@@ -6,6 +6,7 @@
 use serde_json::{Value, json};
 use toolkit::var_expand::ExpandVars;
 use toolkit_data_classification::{DataClass, Exposed, Pii, PiiString, Redacted, SecretString};
+use utoipa::{PartialSchema, ToSchema};
 use uuid::Uuid;
 
 #[derive(Debug, serde::Deserialize, toolkit_macros::ExpandVars)]
@@ -18,8 +19,18 @@ struct Config {
 #[derive(schemars::JsonSchema)]
 pub struct UserDto {
     pub id: Uuid,
-    pub email: Exposed<PiiString>,
-    pub birth_year: Option<Exposed<Pii<u16>>>, // `.mask(Value::Null)` hides it as `null`
+    // `.mask(Value::Null)` hides both as `null`, so both can be `null` in the schema.
+    pub email: Option<Exposed<PiiString>>,
+    pub birth_year: Option<Exposed<Pii<u16>>>,
+}
+
+/// A config that is expanded and then written again, for example to merge it.
+#[derive(Debug, serde::Serialize, serde::Deserialize, toolkit_macros::ExpandVars)]
+struct DbConfig {
+    host: String,
+    #[expand_vars]
+    #[serde(default)]
+    password: Option<Exposed<SecretString>>,
 }
 
 #[test]
@@ -38,30 +49,87 @@ fn a_secret_in_a_config_is_expanded_and_stays_hidden() {
 
 #[test]
 fn a_dto_shows_personal_data_only_to_a_reader_who_may_see_it() {
-    let user = UserDto {
-        id: Uuid::nil(),
-        email: "maria@example.com".into(),
-        birth_year: Some(Exposed(Pii::new(1990))),
-    };
-    let answer = |class| {
-        serde_json::to_value(Redacted::new(&user).visible_to(class).mask(Value::Null)).unwrap()
-    };
-
     assert_eq!(
-        answer(DataClass::Pii),
+        answer(DataClass::Pii).unwrap(),
         json!({ "id": Uuid::nil(), "email": "maria@example.com", "birth_year": 1990 })
     );
     assert_eq!(
-        answer(DataClass::Public),
+        answer(DataClass::Public).unwrap(),
         json!({ "id": Uuid::nil(), "email": null, "birth_year": null })
     );
+}
+
+/// What a reader with the class `visible` gets.
+fn answer(visible: DataClass) -> serde_json::Result<Value> {
+    let user = UserDto {
+        id: Uuid::nil(),
+        email: Some("maria@example.com".into()),
+        birth_year: Some(Exposed(Pii::new(1990))),
+    };
+    serde_json::to_value(Redacted::new(&user).visible_to(visible).mask(Value::Null))
+}
+
+/// A client with a typed model reads both answers: a hidden field is `null`, and the
+/// `OpenAPI` document says that it can be `null`.
+#[test]
+fn both_answers_of_a_dto_fit_its_openapi_schema() {
+    let mut components = Vec::new();
+    UserDto::schemas(&mut components);
+    let mut schemas: serde_json::Map<String, Value> = components
+        .into_iter()
+        .map(|(name, schema)| (name, serde_json::to_value(schema).unwrap()))
+        .collect();
+    schemas.insert(
+        "UserDto".to_owned(),
+        serde_json::to_value(UserDto::schema()).unwrap(),
+    );
+    let document = json!({
+        "$ref": "#/components/schemas/UserDto",
+        "components": { "schemas": schemas }
+    });
+    let validator = jsonschema::validator_for(&document).unwrap();
+
+    for visible in [DataClass::Pii, DataClass::Public] {
+        let answer = answer(visible).unwrap();
+        let errors: Vec<String> = validator
+            .iter_errors(&answer)
+            .map(|error| format!("{}: {error}", error.instance_path()))
+            .collect();
+        assert_eq!(
+            errors, [""; 0],
+            "{visible}: {answer} does not fit {document}"
+        );
+    }
+    // The check is not empty: a field that cannot be `null` is refused.
+    assert!(!validator.is_valid(&json!({ "id": null, "email": null, "birth_year": null })));
+}
+
+/// The way of `toolkit/src/bootstrap/oop.rs` and `toolkit-db`: the config is
+/// expanded, written as JSON to merge it, and read again.
+#[test]
+fn a_config_with_a_secret_is_expanded_merged_and_read_again() {
+    let mut config: DbConfig =
+        serde_json::from_value(json!({ "host": "db", "password": "${TOOLKIT_TEST_DB_PASSWORD}" }))
+            .unwrap();
+    temp_env::with_var("TOOLKIT_TEST_DB_PASSWORD", Some("p4ss"), || {
+        config.expand_vars().unwrap();
+    });
+
+    let mut merged = serde_json::to_value(&config).unwrap();
+    assert_eq!(merged, json!({ "host": "db", "password": "p4ss" }));
+    merged["host"] = json!("replica");
+    let read: DbConfig = serde_json::from_value(merged).unwrap();
+
+    assert_eq!(read.host, "replica");
+    assert_eq!(read.password.as_ref().unwrap().expose(), "p4ss");
+    assert!(!format!("{read:?}").contains("p4ss"), "{read:?}");
 }
 
 #[test]
 fn the_openapi_schema_of_a_dto_has_the_classes() {
     // The fields refer to components, and the class is in the component.
     let mut components = Vec::new();
-    <UserDto as utoipa::ToSchema>::schemas(&mut components);
+    UserDto::schemas(&mut components);
     let classes: Vec<(String, Value)> = components
         .into_iter()
         .map(|(name, schema)| {

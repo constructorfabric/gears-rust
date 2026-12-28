@@ -40,15 +40,8 @@ macro_rules! redacted_value {
             }
         }
 
-        /// Writes the text [`REDACTED`](crate::REDACTED), never the value.
-        ///
-        /// Use [`Exposed`](crate::Exposed) for a field that must contain the value.
-        impl<T $(: $bound)?> serde::Serialize for $name<T> {
-            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.serialize_str(crate::REDACTED)
-            }
-        }
-
+        // The plain type has no `Serialize`, see the documentation of the type.
+        /// Writes the value.
         impl<T: serde::Serialize $(+ $bound)?> serde::Serialize for crate::Exposed<$name<T>> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
                 self.expose().serialize(serializer)
@@ -147,14 +140,13 @@ macro_rules! redacted_value {
 ///
 /// For a text, use [`PiiString`](crate::PiiString).
 ///
-/// - `{:?}` and `Serialize` write the text [`REDACTED`](crate::REDACTED).
+/// - `{:?}` writes the text [`REDACTED`](crate::REDACTED).
 /// - There is no `Display`.
+/// - There is no `Serialize`. A field that must contain the value is an
+///   [`Exposed<Pii<T>>`](crate::Exposed). [`Redacted`](crate::Redacted) hides it
+///   from a reader who may not see it, for example as `null`.
 /// - The JSON Schema is the one of `T` with the class `pii`.
 /// - The memory is **not** wiped on drop: most types cannot do that.
-///
-/// The field of an answer is then a text, although the schema says, for example,
-/// `integer`. If a client reads the field, leave it out, or use
-/// [`Exposed<Pii<T>>`](crate::Exposed) and hide it as `null`.
 ///
 /// Write `Option<Pii<T>>` and not `Pii<Option<T>>`, so that `None` is `null`. `T`
 /// must not hide itself, such as a struct around a `PiiString`: it cannot be read.
@@ -176,6 +168,13 @@ macro_rules! redacted_value {
 /// ```compile_fail
 /// let birth_year = toolkit_data_classification::Pii::new(1990);
 /// let text = format!("born in {birth_year}");
+/// ```
+///
+/// ```compile_fail
+/// #[derive(serde::Serialize)]
+/// struct Born {
+///     birth_year: toolkit_data_classification::Pii<u16>,
+/// }
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Pii<T>(T);
@@ -213,6 +212,13 @@ impl<T> Pii<T> {
 ///
 /// ```compile_fail
 /// let same = toolkit_data_classification::Secret::new([7_u8; 32]) == toolkit_data_classification::Secret::new([7_u8; 32]);
+/// ```
+///
+/// ```compile_fail
+/// #[derive(serde::Serialize)]
+/// struct Signer {
+///     key: toolkit_data_classification::Secret<Vec<u8>>,
+/// }
 /// ```
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct Secret<T: Zeroize>(T);

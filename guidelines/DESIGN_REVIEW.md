@@ -253,7 +253,7 @@ Use `serverless-runtime` when an ISV, integration, tenant, or user must replace 
 
 For every flow that contains tenant or subject data, check:
 
-- **Before data leaves the Gear:** validate, classify, and redact it before sending it to `llm-gateway`, `oagw`, `event-broker`, MCP, logs, or operator APIs. Filtering only before database storage is too late. In Rust, personal data and secrets have the types of `toolkit-data-classification`, which hide the value by default, see [Data Classification](../docs/toolkit_unified_system/17_data_classification.md).
+- **Before data leaves the Gear:** validate, classify, and redact it before sending it to `llm-gateway`, `oagw`, `event-broker`, MCP, logs, or operator APIs. Filtering only before database storage is too late. In Rust, personal data and secrets have the types of `toolkit-data-classification`, which hide the value in a log and cannot be serialized by accident, see [Data Classification](../docs/toolkit_unified_system/17_data_classification.md).
 - **Model calls:** send them through `llm-gateway`, which applies model policy, tenant approval, capability checks, and usage accounting. `oagw` controls HTTP egress but does not provide model governance.
 - **Other external APIs:** call them through `oagw`; do not connect directly from Gear domain code.
 - **Secrets:** store credentials in `credstore` and keep only references in the Gear. Never put secret values in configuration, tables, events, logs, prompts, or errors.

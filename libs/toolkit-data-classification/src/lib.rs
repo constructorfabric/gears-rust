@@ -3,9 +3,10 @@
 //! values from readers who may not see them.
 //!
 //! - [`SecretString`], [`PiiString`], [`Secret`], and [`Pii`] hide themselves
-//!   wherever they are printed or serialized. Their class becomes the keyword
-//!   [`KEYWORD`] in the JSON Schema of the type. [`Exposed`] writes a value on
-//!   purpose.
+//!   wherever they are printed, and they cannot be serialized by accident: a
+//!   struct with such a field does not compile with `#[derive(Serialize)]`. Their
+//!   class becomes the keyword [`KEYWORD`] in the JSON Schema of the type.
+//!   [`Exposed`] writes a value on purpose.
 //! - [`classify`] adds the class to a field whose type cannot change. It hides
 //!   nothing by itself.
 //! - [`SchemaClassification`] reads the marks from a schema and hides values in
@@ -57,7 +58,7 @@
 //!     id: u32,
 //!     email: Exposed<PiiString>,
 //!     birth_year: Exposed<Pii<u16>>,
-//!     api_key: SecretString,
+//!     api_key: Exposed<SecretString>,
 //! }
 //!
 //! let user = User {

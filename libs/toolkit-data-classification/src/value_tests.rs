@@ -53,13 +53,17 @@ mod serialization {
         pin: u16,
     }
 
+    /// The plain types have no `Serialize`: their documentation has `compile_fail`
+    /// examples. So a field is either exposed or skipped.
     #[test]
-    fn only_a_field_that_asks_for_it_is_serialized_with_the_value() {
+    fn a_field_is_serialized_with_the_value_or_not_at_all() {
         #[derive(Serialize)]
         struct Holder {
+            #[serde(skip_serializing)]
             year: Pii<u16>,
-            no_year: Option<Pii<u16>>,
+            no_year: Option<Exposed<Pii<u16>>>,
             shown_year: Exposed<Pii<u16>>,
+            #[serde(skip_serializing)]
             login: Secret<Login>,
             shown_login: Exposed<Secret<Login>>,
         }
@@ -78,13 +82,13 @@ mod serialization {
         assert_eq!(
             serde_json::to_value(&holder).unwrap(),
             json!({
-                "year": "[REDACTED]",
                 "no_year": null,
                 "shown_year": 1990,
-                "login": "[REDACTED]",
                 "shown_login": { "user": "maria", "pin": 1234 }
             })
         );
+        assert_eq!(*holder.year.expose(), 1990);
+        assert_eq!(holder.login.expose().pin, 1234);
         assert_eq!(format!("{:?}", holder.shown_login), "[REDACTED]");
     }
 

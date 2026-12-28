@@ -82,10 +82,10 @@ pub struct AuditV1<P> {
 pub struct SentV1 {
     pub template: String,
     pub recipient: Exposed<PiiString>,
-    pub phone: Option<PiiString>,
+    pub phone: Option<Exposed<PiiString>>,
     pub birth_year: Exposed<Pii<u16>>,
-    pub token: SecretString,
-    pub key: Secret<Vec<u8>>,
+    pub token: Exposed<SecretString>,
+    pub key: Exposed<Secret<Vec<u8>>>,
     #[schemars(transform = classify::opaque(PERSONAL_PARTS))]
     pub response: Value,
 }
@@ -98,7 +98,8 @@ fn chain() -> [Value; 3] {
     ]
 }
 
-/// The event as its owner writes it. The types that are not `Exposed` hide themselves.
+/// The event as its owner writes it. A classified field of an event type must be
+/// `Exposed`, so every value is in the event.
 fn sent_event() -> Value {
     let event = EnvelopeV1 {
         id: GtsInstanceId::new("cf.core.classify.event.v1~", "cf.core.classify._.one.v1"),
@@ -252,8 +253,7 @@ async fn the_classes_of_every_level_reach_a_reader_of_the_registry() {
                 "payload": {
                     "template": "welcome",
                     "recipient": "maria@example.com",
-                    // Not `Exposed`, so the value was never in the event.
-                    "phone": "[REDACTED]",
+                    "phone": "+49 30 1",
                     "birth_year": 1990,
                     "token": null,
                     "key": null,
@@ -319,9 +319,7 @@ fn resolve_with_gts(documents: &[Value]) -> Value {
 async fn an_instance_of_a_classified_type_is_admitted_and_can_be_hidden() {
     let server = serve().await;
     let [envelope, audit, sent] = chain();
-    let mut event = sent_event();
-    // The type of `key` hides itself, and here the text `[REDACTED]` is not valid.
-    event["data"]["payload"]["key"] = json!([1]);
+    let event = sent_event();
     publish(&server, &[envelope, audit, sent.clone(), event.clone()]).await;
 
     let id = GtsInstanceId::try_new(id_of(&event).as_ref()).unwrap();
@@ -339,8 +337,8 @@ async fn an_instance_of_a_classified_type_is_admitted_and_can_be_hidden() {
     }
 }
 
-/// `[REDACTED]` is a text. The registry refuses it where the schema wants a list, so an
-/// owner who forgot `Exposed` finds out before the value is lost.
+/// `[REDACTED]` is a text. The registry refuses it where the schema wants a list, so a
+/// document that was hidden for a reader is not taken for the event.
 #[tokio::test]
 async fn a_hidden_value_that_is_no_text_is_not_valid() {
     let server = serve().await;
@@ -353,10 +351,10 @@ async fn a_hidden_value_that_is_no_text_is_not_valid() {
         .unwrap();
 
     let mut event = sent_event();
-    assert_eq!(event["data"]["payload"]["key"], "[REDACTED]");
-    validator.validate(&event).unwrap_err();
-    event["data"]["payload"]["key"] = json!([1]);
+    assert_eq!(event["data"]["payload"]["key"], json!([1]));
     validator.validate(&event).unwrap();
+    event["data"]["payload"]["key"] = json!("[REDACTED]");
+    validator.validate(&event).unwrap_err();
 }
 
 fn base(label: &Value) -> Value {

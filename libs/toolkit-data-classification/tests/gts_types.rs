@@ -87,11 +87,11 @@ pub struct SentV1 {
 pub struct InvitedV1 {
     pub team: String,
     pub email: Exposed<PiiString>,
-    pub phone: Option<PiiString>,
-    pub token: SecretString,
+    pub phone: Option<Exposed<PiiString>>,
+    pub token: Exposed<SecretString>,
     pub birth_year: Exposed<Pii<u16>>,
     pub contact: Option<Exposed<Pii<Actor>>>,
-    pub key: Secret<Vec<u8>>,
+    pub key: Exposed<Secret<Vec<u8>>>,
 }
 
 /// Registers the types from the base to the last one, which GTS then resolves.
@@ -308,7 +308,8 @@ fn the_string_types_are_valid_in_a_gts_type() {
     assert_eq!(inspection.unclassified, ["/team"]);
     assert_eq!(inspection.strictest, DataClass::Secret);
 
-    // The owner of the type exposes the email address, so it is in the event.
+    // A classified field of an event must be exposed: a plain one does not compile.
+    // So every value is in the event, and the consumer hides it with the schema.
     let event = EnvelopeV1 {
         id: GtsInstanceId::new("test.cf.classify.event.v1~", "test.cf.classify._.one.v1"),
         data: CommonV1 {
@@ -341,11 +342,11 @@ fn the_string_types_are_valid_in_a_gts_type() {
         json!({
             "team": "support",
             "email": "maria@example.com",
-            "phone": "[REDACTED]",
-            "token": "[REDACTED]",
+            "phone": "+1",
+            "token": "t-1",
             "birth_year": 1990,
             "contact": { "kind": "user", "id": "u-1" },
-            "key": "[REDACTED]"
+            "key": [1]
         })
     );
     classification

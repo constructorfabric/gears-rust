@@ -5,16 +5,18 @@ use crate::{Pii, PiiString, REDACTED, Secret, SecretString};
 
 /// A field that is serialized with its plain value.
 ///
-/// [`SecretString`], [`PiiString`], [`Secret`], and [`Pii`] write [`REDACTED`] when
-/// they are serialized. Wrap the type of a field that must contain the value, for
-/// example in an event, in a request to another service, or in an answer to a reader
-/// who may see it:
+/// [`SecretString`], [`PiiString`], [`Secret`], and [`Pii`] cannot be serialized:
+/// a struct with such a field does not compile with `#[derive(Serialize)]`. So the
+/// developer must decide what happens with the value. Wrap the type of a field that
+/// must contain it, for example in an event, in a request to another service, in a
+/// row of a database, or in an answer to a reader who may see it:
 ///
 /// ```
 /// use toolkit_data_classification::{Exposed, PiiString};
 ///
 /// #[derive(Debug, serde::Serialize)]
 /// struct Invitation {
+///     #[serde(skip_serializing)]
 ///     sender: PiiString,
 ///     recipients: Vec<Exposed<PiiString>>,
 /// }
@@ -25,7 +27,7 @@ use crate::{Pii, PiiString, REDACTED, Secret, SecretString};
 ///
 /// assert_eq!(
 ///     serde_json::to_value(&invitation).unwrap(),
-///     serde_json::json!({ "sender": "[REDACTED]", "recipients": ["tom@example.com"] })
+///     serde_json::json!({ "recipients": ["tom@example.com"] })
 /// );
 /// assert_eq!(
 ///     format!("{invitation:?}"),
@@ -34,12 +36,14 @@ use crate::{Pii, PiiString, REDACTED, Secret, SecretString};
 /// ```
 ///
 /// Only `Serialize` changes. `Debug` still hides the value, and the JSON Schema
-/// still has the class.
+/// still has the class, so [`Redacted`](crate::Redacted) and
+/// [`SchemaClassification`](crate::SchemaClassification) can hide the value from a
+/// reader. [`REDACTED`] is what they write.
 ///
 /// Do not give such a field a default value in `#[serde(default)]`: the default is
 /// also in the JSON Schema, as plain text.
 ///
-/// It is a type and not a `serialize_with` function, because GTS ignores
+/// It is a type and not a `serialize_with` function, because GTS does not use
 /// `serialize_with` in a type that is derived from another one.
 #[derive(Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

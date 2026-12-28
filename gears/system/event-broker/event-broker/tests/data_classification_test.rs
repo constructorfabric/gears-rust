@@ -62,41 +62,13 @@ pub struct InvitedV1 {
     pub answer: Value,
 }
 
-/// The producer forgot `Exposed` for a text.
-#[gts_type_schema(
-    dir_path = "schemas",
-    base = EventV1,
-    type_id = gts_id!("cf.core.events.event.v1~cf.core.classify.called.v1~"),
-    description = "A person was called.",
-    properties = "phone",
-    traits = EventV1Traits::builder()
-        .with_topic(TOPIC)
-        .with_allowed_subject_types([SUBJECT_TYPE])
-        .build(),
-)]
-#[derive(Debug)]
-pub struct CalledV1 {
-    pub phone: PiiString,
-}
+// A producer cannot forget `Exposed`: `phone: PiiString` or `birth_year: Pii<u16>` in an
+// event type does not compile, because the plain types have no `Serialize`. The
+// documentation of the types in `toolkit-data-classification` has these cases as
+// `compile_fail` examples. So no event is published with the text `[REDACTED]` in the
+// place of a value.
 
-/// The producer forgot `Exposed` for a number.
-#[gts_type_schema(
-    dir_path = "schemas",
-    base = EventV1,
-    type_id = gts_id!("cf.core.events.event.v1~cf.core.classify.born.v1~"),
-    description = "A person was born.",
-    properties = "birth_year",
-    traits = EventV1Traits::builder()
-        .with_topic(TOPIC)
-        .with_allowed_subject_types([SUBJECT_TYPE])
-        .build(),
-)]
-#[derive(Debug)]
-pub struct BornV1 {
-    pub birth_year: Pii<u16>,
-}
-
-/// The broker over a real registry that has admitted the topic and both event types.
+/// The broker over a real registry that has admitted the topic and the event type.
 async fn broker() -> (TestRegistry, EventBrokerHarness) {
     let registry = TestRegistry::new(&[TopicV1::TYPE_ID, EventV1::<()>::TYPE_ID])
         .await
@@ -108,8 +80,6 @@ async fn broker() -> (TestRegistry, EventBrokerHarness) {
     let documents = [
         (TOPIC, json!({ "id": TOPIC, "description": "People" })),
         (InvitedV1::TYPE_ID, InvitedV1::gts_schema_with_refs()),
-        (CalledV1::TYPE_ID, CalledV1::gts_schema_with_refs()),
-        (BornV1::TYPE_ID, BornV1::gts_schema_with_refs()),
     ]
     .map(|(id, document)| (GtsId::try_new(id).unwrap(), document));
     registry.publish(publisher, &documents).await.unwrap();
@@ -267,38 +237,4 @@ async fn a_consumer_gets_personal_data_and_can_hide_it() {
     let classification = SchemaClassification::new(page.items[0].data_schema.clone());
     assert_eq!(classification.inspect("").issues, []);
     assert_eq!(shown(&classification, "", data), expected);
-}
-
-/// The broker cannot see that the text `[REDACTED]` is no phone number. A typed consumer
-/// refuses it, so nobody takes it for the value.
-#[tokio::test]
-async fn an_event_with_a_hidden_text_is_delivered_but_a_typed_consumer_refuses_it() {
-    let (_registry, harness) = broker().await;
-    let called = CalledV1 {
-        phone: "+49 30 1".into(),
-    };
-
-    let event = deliver(&harness, called).await;
-
-    assert_eq!(event.data(), Some(&json!({ "phone": "[REDACTED]" })));
-    event.decode::<CalledV1>().unwrap_err();
-}
-
-/// `[REDACTED]` is not a number, so the producer gets an error before the value is lost.
-#[tokio::test]
-async fn an_event_with_a_hidden_number_is_refused() {
-    let (_registry, harness) = broker().await;
-    let producer = producer(&harness).await;
-    let born = BornV1 {
-        birth_year: 1990.into(),
-    };
-
-    let error = producer
-        .publish(event(&harness, born), Ack::Accepted)
-        .await
-        .unwrap_err();
-
-    let error = format!("{error} {error:?}");
-    assert!(error.contains("/birth_year"), "{error}");
-    assert!(!error.contains("1990"), "{error}");
 }

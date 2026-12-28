@@ -32,8 +32,8 @@ Some fields contain personal data or secrets, such as an email address or a pass
 
 ## Core rules
 
-- **Rule**: A text that gives access to something is a `SecretString`. A text about a person is a `PiiString`. For other types, use `Secret<T>` and `Pii<T>`. All four hide themselves in logs, errors, and API answers.
-- **Rule**: `PiiString` without `Exposed` is the default. Use `Exposed<..>` only for a field whose plain value must be in the JSON that you write, and only where somebody has checked who receives it. See [When do I need Exposed?](#when-do-i-need-exposed)
+- **Rule**: A text that gives access to something is a `SecretString`. A text about a person is a `PiiString`. For other types, use `Secret<T>` and `Pii<T>`. All four hide themselves in logs and errors, and none of them can be serialized by accident.
+- **Rule**: A struct with a plain `PiiString`, `SecretString`, `Pii<T>`, or `Secret<T>` does not compile with `#[derive(Serialize)]`. A field whose value must be in the JSON that you write is an `Exposed<..>`. Return such a struct to a reader through `Redacted`, and only where somebody has checked who receives it. See [When do I need Exposed?](#when-do-i-need-exposed)
 - **Rule**: `classify::pii` is the last resort, for a field whose type you cannot change. **It hides nothing by itself.** Print and return such a struct only through `Redacted`.
 - **Rule**: Never put the result of `.expose()` into a log, an error, a metric label, a span attribute, or a URL.
 
@@ -55,6 +55,17 @@ toolkit-data-classification = { workspace = true, features = ["utoipa"] }
 
 **Why can `opaque` not list secrets?** Nobody can check the listed paths, because no schema describes the value. A path with a mistake hides nothing, and the value stays visible. For a password or a token this is too dangerous. If the value can contain a secret, hide all of it: keep it as text in a `SecretString`.
 
+**Why is personal data not just a secret?** Because the two have different readers. Nobody reads a secret: one piece of code uses it. People read personal data: the person, support staff, an auditor. Take a struct with an email address and an API key, and a support engineer who may see personal data:
+
+| The email address is | A reader without rights | The support engineer | `{:?}` in a log |
+|---|---|---|---|
+| A `String` without a class | ⚠️ sees it | sees it | ⚠️ prints it |
+| An `Exposed<SecretString>` | hidden | ⚠️ **hidden**. To see it, the engineer needs the right to see secrets, and then also sees the API key | hidden |
+| A `String` with `classify::pii` | hidden | sees it | ⚠️ prints it |
+| An `Exposed<PiiString>` | hidden | sees it | hidden |
+
+So the class `pii` is necessary, and `SecretString` cannot replace `PiiString`: its class is `secret`, and a mark cannot make it weaker. A secret is also never stored in an audit trail, and it has no `==`, but an email address must be found again and compared. The gears that need the class most are those that show the data of other gears, such as Audit: they do not know what a field means, they have only its schema. See [the comparison notes](../../libs/toolkit-data-classification/docs/secret-string-vs-secrecy.md), section 8, for the output of each row.
+
 If you are not sure, use the stricter class. Three cases are often unclear:
 
 - **An internal id, such as the UUID of a user.** It is personal data in the sense of the law, because the platform can find the person. It is usually left `public` here, because logs and audit records need it to find what belongs together. Never use an email address or a name as an id.
@@ -68,53 +79,60 @@ The class is only information. **The type of the field and the code that writes 
 | Field | `{:?}` of the struct | `{}` of the field | `Json(dto)`, `serde_json` | `Redacted::new(&dto)` | `Redacted` with `.visible_to(DataClass::Pii)` |
 |---|---|---|---|---|---|
 | `String` without a class | value | value | value | value | value |
-| `PiiString`, `Pii<T>` | `[REDACTED]` | does not compile | `[REDACTED]` | `[REDACTED]` | `[REDACTED]` |
-| `Exposed` of them | `[REDACTED]` | does not compile | value | `[REDACTED]` | value |
-| `SecretString`, `Secret<T>` | `[REDACTED]` | does not compile | `[REDACTED]` | `[REDACTED]` | `[REDACTED]` |
-| `Exposed` of them | `[REDACTED]` | does not compile | value | `[REDACTED]` | `[REDACTED]` |
+| `PiiString`, `Pii<T>` | `[REDACTED]` | does not compile | does not compile | does not compile | does not compile |
+| `Exposed` of them | `[REDACTED]` | does not compile | ⚠️ **value** | `[REDACTED]` | value |
+| `SecretString`, `Secret<T>` | `[REDACTED]` | does not compile | does not compile | does not compile | does not compile |
+| `Exposed` of them | `[REDACTED]` | does not compile | ⚠️ **value** | `[REDACTED]` | `[REDACTED]` |
 | `String` with `classify::pii` | ⚠️ **value** | ⚠️ **value** | ⚠️ **value** | `[REDACTED]` | value |
 | `Value` with `classify::opaque` | ⚠️ **value** | ⚠️ **value** | ⚠️ **value** | listed parts are `[REDACTED]` | value |
 
-A test checks this table: `tests/rust_types.rs` in `libs/toolkit-data-classification`.
+A test checks this table: `tests/rust_types.rs` in `libs/toolkit-data-classification`. "Does not compile" means that the struct cannot derive `Serialize`, unless the field has `#[serde(skip_serializing)]`. The documentation of the types has it as `compile_fail` examples.
 
-The rows with ⚠️ are the reason to prefer the types: a mark protects only where somebody remembers to use `Redacted`.
+The cells with ⚠️ show the value:
+
+- **A mark protects only where somebody remembers to use `Redacted`.** This is the reason to prefer the types.
+- **`Json(dto)` writes the value of an `Exposed` field**, because this is what `Exposed` means. Return a DTO with personal data through `Redacted`, and log a struct with `{:?}` or with `Redacted`, never with `serde_json`.
 
 ## SecretString and PiiString
 
 ```rust
 use serde_json::json;
-use toolkit_data_classification::{Exposed, PiiString, SecretString};
+use toolkit_data_classification::{Exposed, PiiString, Redacted, SecretString};
 
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct Account {
     id: u32,
-    owner: PiiString,
-    login: Exposed<PiiString>, // an exception: the reader of the JSON needs it
-    password: SecretString,
+    owner: Exposed<PiiString>, // the value is written, and `Redacted` hides it from a reader
+    #[serde(skip_serializing)]
+    password: SecretString, // the value is never written
 }
 
 let account = Account {
     id: 1,
     owner: "Maria Keller".into(),
-    login: "maria@example.com".into(),
     password: "p-123".into(),
 };
 
 assert_eq!(
     format!("{account:?}"),
-    "Account { id: 1, owner: [REDACTED], login: [REDACTED], password: [REDACTED] }"
+    "Account { id: 1, owner: [REDACTED], password: [REDACTED] }"
 );
+assert_eq!(serde_json::to_value(&account)?, json!({ "id": 1, "owner": "Maria Keller" }));
 assert_eq!(
-    serde_json::to_value(&account)?,
-    json!({
-        "id": 1,
-        "owner": "[REDACTED]",
-        "login": "maria@example.com",
-        "password": "[REDACTED]"
-    })
+    serde_json::to_value(Redacted::new(&account))?,
+    json!({ "id": 1, "owner": "[REDACTED]" })
 );
 assert_eq!(account.password.expose(), "p-123"); // on purpose, for example for an HTTP header
 # Ok::<(), serde_json::Error>(())
+```
+
+**A plain `SecretString` or `PiiString` cannot be serialized.** This works like `secrecy::SecretString`: the compiler stops, and you decide what happens with the value. Either it must be written, then the field is an `Exposed<..>`. Or it must not, then the field has `#[serde(skip_serializing)]`, or it is not a part of this struct.
+
+```rust,compile_fail
+#[derive(serde::Serialize)]
+struct Account {
+    password: toolkit_data_classification::SecretString,
+}
 ```
 
 **The class is a part of the type.** You do not add anything to such a field, and the keyword is in its JSON Schema:
@@ -128,9 +146,9 @@ So `PiiString` means the same as a `String` with `#[schemars(transform = classif
 
 Both types also:
 
-- **wipe the memory on drop.** This does not cover copies, such as the result of `into_inner()` or the buffer of a JSON parser;
+- **wipe the memory on drop.** This does not cover copies, such as the result of `PiiString::into_inner()` or the buffer of a JSON parser;
 - **never quote the value in their own error of deserialization**. If the surrounding type is wrong, for example a text instead of a list, serde still quotes the text;
-- **refuse to read `[REDACTED]`.** If it arrives, somebody wrote the redacted form and the value is lost. An example is a client that sends back what it has read. The error stops it from replacing the real value.
+- **refuse to read `[REDACTED]`.** This is the text that `Redacted` writes in place of a hidden value. If it arrives, somebody stored or sent the hidden form, and the value is lost. An example is a client that sends back what it has read. The error stops it from replacing the real value.
 
 Neither type can be the key of a `HashMap`, because the class of a key does not get into the JSON Schema. If the keys of a map are personal, put the whole map into `Pii`, for example `Pii<HashMap<String, u32>>`.
 
@@ -144,7 +162,13 @@ struct Config {
 }
 ```
 
-There is one difference between the two: `PiiString` has `==`. `SecretString` has no `==`, because the duration of a normal comparison tells how much of a guess is right. Compare secrets with a constant-time function, for example from the crate `subtle`.
+A config that is also written, for example to merge it or to store it, uses `Option<Exposed<SecretString>>` for the field. `#[expand_vars]` works through `Exposed` too.
+
+There are three differences between the two types:
+
+- **`PiiString` has `==`.** `SecretString` has no `==`, because the duration of a normal comparison tells how much of a guess is right. Compare secrets with a constant-time function, for example from the crate `subtle`.
+- **`SecretString` has what `secrecy::SecretString` has**: a `Default` (an empty secret, for a field with `#[serde(default)]`), and the traits `ExposeSecret` and `ExposeSecretMut` of `secrecy`, so generic code for `secrecy` takes it.
+- **`PiiString` has `into_inner()`.** A secret cannot be taken out as a `String`.
 
 **There are two more types with the name `SecretString`.** Use the one from `toolkit-data-classification` in new code:
 
@@ -152,7 +176,7 @@ There is one difference between the two: `PiiString` has `==`. `SecretString` ha
 |---|---|
 | `toolkit_data_classification::SecretString` | New code, and every type with a JSON Schema |
 | `toolkit_utils::SecretString` | Existing code only. It stays for backward compatibility and will be replaced. ⚠️ It has a `Display`, so `format!("Bearer {token}")` compiles and sends `Bearer [REDACTED]` |
-| `secrecy::SecretString` | Existing code, and external crates that need it. `From` converts between it and ours |
+| `secrecy::SecretString` | Existing code, and external crates that need it. `From` converts between it and ours. It has no JSON Schema, so it cannot be a field of a GTS type or of a DTO |
 
 See [ADR 0008](../adrs/toolkit/0008-toolkit-secret-and-pii-strings.md).
 
@@ -161,8 +185,8 @@ See [ADR 0008](../adrs/toolkit/0008-toolkit-secret-and-pii-strings.md).
 For a number, a date, an id, a struct, or a list, use `Pii<T>` or `Secret<T>`. They work like the texts:
 
 ```rust
-use serde_json::json;
-use toolkit_data_classification::{Exposed, Pii, Secret};
+use serde_json::{Value, json};
+use toolkit_data_classification::{Exposed, Pii, Redacted, Secret};
 
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct Address {
@@ -171,9 +195,10 @@ struct Address {
 
 #[derive(Debug, serde::Serialize, schemars::JsonSchema)]
 struct Person {
-    birth_year: Pii<u16>,
-    home: Exposed<Pii<Address>>, // the reader of this struct needs it
-    signing_key: Secret<Vec<u8>>,
+    birth_year: Exposed<Pii<u16>>,
+    home: Exposed<Pii<Address>>,
+    #[serde(skip_serializing)]
+    signing_key: Secret<Vec<u8>>, // never written
 }
 
 let person = Person {
@@ -188,13 +213,18 @@ assert_eq!(
 );
 assert_eq!(
     serde_json::to_value(&person)?,
-    json!({ "birth_year": "[REDACTED]", "home": { "city": "Bonn" }, "signing_key": "[REDACTED]" })
+    json!({ "birth_year": 1990, "home": { "city": "Bonn" } })
+);
+assert_eq!(
+    serde_json::to_value(Redacted::new(&person).mask(Value::Null))?,
+    json!({ "birth_year": null, "home": null })
 );
 assert_eq!(*person.birth_year.expose(), 1990);
 # Ok::<(), serde_json::Error>(())
 ```
 
-- **A hidden number is a text.** `birth_year` is `"[REDACTED]"`, although its schema says `integer`. A client that expects a number cannot read this. In an API answer, leave the field out, or use `Exposed` with `Redacted` and the mask `null`, see [API answers](#api-answers).
+- **A plain `Pii<T>` or `Secret<T>` cannot be serialized**, like the texts. Use `Exposed<Pii<T>>` for a field that is written.
+- **Hide a number as `null`.** Without `.mask(..)`, `Redacted` writes the text `[REDACTED]`, although the schema of `birth_year` says `integer`. A client that expects a number cannot read this. See [API answers](#api-answers).
 - **Write `Option<Pii<T>>`, not `Pii<Option<T>>`.** Then `None` is `null`.
 - **For a text, use `PiiString` and `SecretString`.** `Pii<String>` hides the value too, but it does not wipe the memory.
 - **`Secret<T>` wipes the memory on drop.** So `T` must implement `zeroize::Zeroize`. Bytes do, and a struct can derive it. `serde_json::Value` does not: keep a secret JSON document as text in a `SecretString`.
@@ -202,23 +232,22 @@ assert_eq!(*person.birth_year.expose(), 1990);
 
 ## When do I need Exposed?
 
-**Usually you do not need it.** Take `PiiString`, `SecretString`, `Pii<T>`, or `Secret<T>` alone. Add `Exposed` only if the plain value must be in the JSON that you write:
+**Whenever the field is a part of a struct that is serialized.** A plain `PiiString`, `SecretString`, `Pii<T>`, or `Secret<T>` has no `Serialize`, so the compiler asks you to decide:
 
 | Where the field is | Type |
 |---|---|
 | Domain struct, error, argument of a function | `PiiString` |
 | Body of a request that you only read | `PiiString`. Reading works without `Exposed` |
 | Your code needs the value, for example to send an email | `PiiString`, and `.expose()` at the place where you need it |
-| API answer, and the reader should see the value | `Exposed<PiiString>` |
+| A struct that is serialized, but this field must not be written | `PiiString` with `#[serde(skip_serializing)]` |
+| API answer | `Exposed<PiiString>`. If not every reader may see it, return the DTO through `Redacted` |
 | Event, JSON column, or request to another service, and the receiver needs the value | `Exposed<PiiString>` |
 
-`Exposed` changes only what `Serialize` writes. `{:?}` still prints `[REDACTED]`, and the class stays in the JSON Schema.
+`Exposed` changes only `Serialize`. `{:?}` still prints `[REDACTED]`, and the class stays in the JSON Schema, so `Redacted` and a consumer with the schema can still hide the value.
 
-**Why does `PiiString` not write the value itself?** `Serialize` does not know if it writes a log, an API answer, or an event. So it always hides the value, and `Exposed` says: this one must go out. A reviewer finds all these places with a search for `Exposed`.
+**Why can a plain `PiiString` not be serialized?** `Serialize` does not know if it writes a log, an API answer, or an event. If it wrote `[REDACTED]`, an event or a row of a database would lose the value, and nothing would fail where the mistake is. If it wrote the value, nothing in the type would show that the struct sends personal data. So the compiler asks, and `Exposed` says: this one must go out. A reviewer finds all these places with a search for `Exposed`.
 
-**Why is `Exposed<SecretString>` so rare?** It works in the same way. But personal data often has a reader who may see it: a user opens their own profile, or Audit shows who did something. A secret almost never has one. Your code uses it with `.expose()`, for example in an HTTP header. There are two exceptions: a key that is shown once when it is created, and the body of a request to the service that the secret belongs to.
-
-Many examples on this page are API answers and events, so you see `Exposed` there more often than in normal code.
+**Why is `Exposed<SecretString>` so rare?** It works in the same way. But personal data often has a reader who may see it: a user opens their own profile, or Audit shows who did something. A secret almost never has one. Your code uses it with `.expose()`, for example in an HTTP header. There are three exceptions: a key that is shown once when it is created, the body of a request to the service that the secret belongs to, and a config that is written again.
 
 ## Marks: the last resort
 
@@ -235,14 +264,14 @@ There is no mark for a secret: use `SecretString` or `Secret<T>`.
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
-use toolkit_data_classification::{PiiString, Redacted, classify};
+use toolkit_data_classification::{Exposed, PiiString, Redacted, classify};
 
 const PERSONAL_PARTS: &[&str] = &["/user/email"];
 
 #[derive(Serialize, JsonSchema)]
 struct Mail {
     template: String, // no class, so it is public
-    sender: PiiString,
+    sender: Exposed<PiiString>,
 
     // We do not know everything in this value, but we know where the email address is
     #[schemars(transform = classify::opaque(PERSONAL_PARTS))]
@@ -267,7 +296,7 @@ assert_eq!(
 # Ok::<(), serde_json::Error>(())
 ```
 
-⚠️ `{:?}` and `Json(mail)` would show the email address in `provider_response`. If you do not know what a value can contain, use `Pii<Value>` for all of it. If you misspell a mark, for example `classify::pi`, the code does not compile.
+⚠️ `{:?}` and `Json(mail)` would show the email address in `provider_response`, and `Json(mail)` also the `sender`. If you do not know what a value can contain, use `Pii<Value>` for all of it. If you misspell a mark, for example `classify::pi`, the code does not compile.
 
 ## Logs
 
@@ -332,13 +361,13 @@ See [05_errors_rfc9457.md](05_errors_rfc9457.md).
 
 ## API answers
 
-**By default, `Json(dto)` hides every `SecretString`, `PiiString`, `Secret<T>`, and `Pii<T>`.** Decide for each field what the reader needs:
+**`Json(dto)` writes the value of every `Exposed` field, and a DTO cannot have a plain `SecretString`, `PiiString`, `Secret<T>`, or `Pii<T>`.** Decide for each field what the reader needs:
 
 | Case | What to write |
 |---|---|
-| Nobody needs the value | `PiiString` or `Pii<T>`. The answer contains `[REDACTED]`. Better: leave the field out |
+| Nobody needs the value | Leave the field out of the DTO |
 | Every reader of this endpoint may see it, for example their own profile | `Exposed<PiiString>` or `Exposed<Pii<T>>` |
-| Some readers may see it, others not | The same, and return the DTO through `Redacted` |
+| Some readers may see it, others not | `Option<Exposed<PiiString>>`, and return the DTO through `Redacted` with the mask `null` |
 | A secret that is shown once, when it is created | `Exposed<SecretString>`, in a DTO that only this endpoint uses |
 
 For the third case, first ask the `PolicyEnforcer` if the reader may see personal data (see [06_authn_authz_secure_orm.md](06_authn_authz_secure_orm.md)). Then pass the strictest class that this reader may see:
@@ -350,8 +379,8 @@ use toolkit_data_classification::{DataClass, Exposed, PiiString, Redacted, Secre
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct UserDto {
     id: u32,
-    email: Exposed<PiiString>,
-    api_key: SecretString,
+    email: Option<Exposed<PiiString>>,
+    api_key: Option<Exposed<SecretString>>,
 }
 
 fn answer(user: &UserDto, may_see_personal_data: bool) -> serde_json::Result<Value> {
@@ -360,7 +389,11 @@ fn answer(user: &UserDto, may_see_personal_data: bool) -> serde_json::Result<Val
     serde_json::to_value(Redacted::new(user).visible_to(visible).mask(Value::Null))
 }
 
-let user = UserDto { id: 1, email: "maria@example.com".into(), api_key: "k-123".into() };
+let user = UserDto {
+    id: 1,
+    email: Some("maria@example.com".into()),
+    api_key: Some("k-123".into()),
+};
 
 assert_eq!(answer(&user, false)?, json!({ "id": 1, "email": null, "api_key": null }));
 assert_eq!(answer(&user, true)?, json!({ "id": 1, "email": "maria@example.com", "api_key": null }));
@@ -374,14 +407,17 @@ A DTO of a gear uses `#[api_dto]`. It does not add `JsonSchema`, which `Redacted
 #[derive(schemars::JsonSchema)]
 pub struct UserDto {
     pub id: Uuid,
-    pub email: Exposed<PiiString>,
-    pub birth_year: Option<Exposed<Pii<u16>>>, // `.mask(Value::Null)` hides it as `null`
+    // `.mask(Value::Null)` hides both as `null`, so both can be `null` in the schema.
+    pub email: Option<Exposed<PiiString>>,
+    pub birth_year: Option<Exposed<Pii<u16>>>,
 }
 ```
 
 The classes of both fields are also in the OpenAPI document. A mark, such as `classify::opaque`, is only in the JSON Schema.
 
-`.mask(..)` sets what stands in place of a hidden value. Without it, this is the text `[REDACTED]`. A client that expects a number cannot read this text, so use `null` in an API and say in the schema that the field can be `null`.
+`.mask(..)` sets what stands in place of a hidden value. Without it, this is the text `[REDACTED]`. A client that expects a number cannot read this text, so use `null` in an API.
+
+⚠️ **A field that `Redacted` can hide as `null` must be an `Option`.** Otherwise the OpenAPI document says that the field is required and cannot be `null`, and a client with a typed model cannot read the answer for a reader without rights. The test `both_answers_of_a_dto_fit_its_openapi_schema` in `libs/toolkit-macros-tests` validates both answers of this DTO against its OpenAPI schema.
 
 ⚠️ A client can send back the `null` that it has read. Do not take it for "delete the value": use a separate struct for the update, and leave a field unchanged if the caller may not see it. Only the text `[REDACTED]` is refused automatically.
 
@@ -424,11 +460,10 @@ The library does not check permissions, and it does not record who has read pers
 
 ## Databases, events, and requests to other services
 
-⚠️ `Serialize` does not know where the text goes. **A field of these types that you serialize into a JSON column, an event, or a request arrives there as `[REDACTED]`, and the value is lost.** If personal data must arrive:
+**A struct that you serialize into a JSON column, an event, or a request cannot have a plain field of these types: it does not compile.** So a value is never lost because somebody forgot something. If personal data must arrive:
 
 - For a JSON column, an event, or a request body, use `Exposed<PiiString>` or `Exposed<Pii<T>>` in the struct that is written.
 - For a column of its own, pass `value.expose()`. A SeaORM entity has plain types, so its `{:?}` shows the value: do not log an entity, and convert it to the domain struct in the repository.
-- Write a test that serializes the struct and checks the value.
 
 For example, an event for Audit needs `Exposed<PiiString>`. The mark stays in its schema, so Audit still hides the value from a reader who may not see it.
 
@@ -584,7 +619,7 @@ Both parts of the `allOf` describe `subject_label`. The strictest class wins, so
 | In most events, or you want the safest way | `Exposed<PiiString>`. It is then hidden in every log, and personal in every event | Nothing |
 | Only in a few events, such as `subject_label` | `String` | `PiiString` in `overrides(...)` |
 
-⚠️ GTS ignores `#[serde(serialize_with = "...")]` in a derived type, without a warning. Use `Exposed` instead.
+⚠️ GTS does not use `#[serde(serialize_with = "...")]` in a derived type. Use `Exposed` instead.
 
 If the whole value has one class, a type can use a GTS trait instead, as Settings Service does. See [GTS Traits](../../guidelines/GTS.md#10-gts-traits). ⚠️ The library reads only the keyword, never a trait. If `SchemaClassification` or `Redacted` must hide the value, it also needs the class in the schema.
 
@@ -608,7 +643,7 @@ Both work with classified types without a change. They store and transport the k
 - **Do not use `effective_properties()` of the old `TypesRegistryClient`.** There the field of the derived type replaces the one of the base type, with its class.
 - **You can add a class later.** Publish the type again with the same identifier. Types Registry also resolves the derived types again, so data that is already stored is hidden there too. A `SchemaClassification` that you keep does not change, so read the schema again and build a new one. Set `fresh: true` in the `ReadOptions` for this: without it, the client can answer from its cache with the old schema.
 - ⚠️ **Types Registry also accepts a new revision without the class, and a class with a misprint.** The first one makes the field visible, so a review must find it. The second one hides the field. `lint_schema` finds it before you publish.
-- ⚠️ **Do not forget `Exposed` in an event.** Without it, the event contains `[REDACTED]`. If the field is a number or a list, the event is refused, because this text does not fit the schema. If the field is a text, the event is accepted, but the value is lost, and a consumer with the same Rust type cannot read the event.
+- **A classified field of an event type is an `Exposed<..>`.** A plain `PiiString` or `Pii<T>` in an event type does not compile, so no event is published with `[REDACTED]` in the place of a value. A consumer hides the value with the schema.
 
 ## A schema that is written by hand
 
@@ -648,12 +683,12 @@ assert_eq!(
 A field without a class is public, so nobody warns you if you forget one. Write a test that lists these fields. If somebody adds a field, the test fails, and they must think about its class:
 
 ```rust
-use toolkit_data_classification::{PiiString, SchemaClassification};
+use toolkit_data_classification::{Exposed, PiiString, SchemaClassification};
 
 #[derive(serde::Serialize, schemars::JsonSchema)]
 struct User {
     id: u32,
-    email: PiiString,
+    email: Exposed<PiiString>,
 }
 
 let inspection = SchemaClassification::of::<User>().inspect("");
@@ -674,8 +709,8 @@ This test only knows the fields that are in the schema. A field with `#[schemars
 - **Two types in one Rust module must not have the same schema name**, for example through `#[serde(rename)]`. `schemars` then uses one schema for both, and the class of the other type is lost.
 - **Flatten at most one map in a struct.** `schemars` keeps the value type of only one of them. If another one has personal values, they are visible.
 - **Do not give a struct a field with the same name as a field of a flattened type.** `schemars` keeps only one of the two classes.
-- **Do not put one hiding type into another**, such as `Pii<Email>` with `struct Email(PiiString)`. Its value is always written as `[REDACTED]` and cannot be read. Nothing becomes visible.
-- **Do not mark a field with `#[serde(flatten)]`.** The mark gets lost, and the data is visible. Use the types for the fields of the inner struct. If the flattened type has a class itself, such as `Exposed<Pii<Contact>>`, `Redacted` hides the whole outer struct. A flattened `Pii<Contact>` cannot be serialized at all.
+- **Do not put one hiding type into another**, such as `Pii<Email>` with `struct Email(PiiString)`. It can be neither read nor written, because both need `Serialize` of the inner type.
+- **Do not mark a field with `#[serde(flatten)]`.** The mark gets lost, and the data is visible. Use the types for the fields of the inner struct. If the flattened type has a class itself, such as `Exposed<Pii<Contact>>`, `Redacted` hides the whole outer struct. A plain `Pii<Contact>` cannot be serialized, so it cannot be flattened either.
 - **A value of another type than the schema says is hidden if a part of it has a class.** For example, `user` is an object with a `pii` field `email`, but the value is the text `"maria@example.com"`. This can happen with old data. If the schema also allows a text, the text is visible.
 - **`Redacted` hides a value whose structure does not fit its schema, even without a class.** It compares the JSON type, the values of an `enum`, and the elements of a tuple. It is no validator: it does not check a `minimum`, a `pattern`, or a `format`. If the structure is different, the type keeps something out of the schema, for example a skipped variant of an enum, and nobody could classify it. It cannot find this in an enum that also has a variant with a `serde_json::Value`, because this variant allows everything. The `tag` of a struct (`#[serde(tag = "...")]` on a struct, not on an enum) is hidden, because `schemars` does not describe it.
 - **A part that the schema forbids is hidden**, such as a third element in a list of two (`"items": false`). If the schema has alternatives (`anyOf`, `oneOf`), an undeclared property is hidden only if all of them forbid it.
@@ -693,4 +728,5 @@ This test only knows the fields that are in the schema. A field with `#[schemars
 - [ ] Each `Exposed` has a reason, and an authorization check stands before it.
 - [ ] No result of `.expose()` is in a log, an error, a metric label, or a URL.
 - [ ] A test lists the fields without a class.
-- [ ] A test checks the value of each `Exposed` field in an event, in a JSON column, or in a request.
+- [ ] A DTO with personal data is returned through `Redacted`, and each field that it can hide is an `Option`.
+- [ ] No struct with an `Exposed` field is logged with `serde_json`: a log uses `{:?}` or `Redacted`.

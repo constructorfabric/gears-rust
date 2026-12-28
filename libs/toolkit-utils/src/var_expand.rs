@@ -185,6 +185,15 @@ impl ExpandVars for toolkit_data_classification::PiiString {
     }
 }
 
+/// A field that is written with its value is expanded like the type inside, so a
+/// config can be expanded and then serialized, for example to merge or to store it.
+#[cfg(feature = "data-classification")]
+impl<T: ExpandVars> ExpandVars for toolkit_data_classification::Exposed<T> {
+    fn expand_vars(&mut self) -> Result<(), ExpandVarsError> {
+        self.0.expand_vars()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +359,33 @@ mod tests {
             || {
                 let mut secret = Some(SecretString::from("${EXPAND_CLASSIFIED_SECRET}"));
                 let mut email = vec![PiiString::from("<${EXPAND_CLASSIFIED_PII}>")];
+                secret.expand_vars().unwrap();
+                email.expand_vars().unwrap();
+
+                assert_eq!(secret.as_ref().unwrap().expose(), "s3cr3t");
+                assert_eq!(email[0].expose(), "<maria@example.com>");
+                assert_eq!(
+                    format!("{secret:?} {email:?}"),
+                    "Some([REDACTED]) [[REDACTED]]"
+                );
+            },
+        );
+    }
+
+    #[cfg(feature = "data-classification")]
+    #[test]
+    fn an_exposed_text_is_expanded_like_the_text_inside() {
+        use toolkit_data_classification::{Exposed, PiiString, SecretString};
+
+        temp_env::with_vars(
+            [
+                ("EXPAND_EXPOSED_SECRET", Some("s3cr3t")),
+                ("EXPAND_EXPOSED_PII", Some("maria@example.com")),
+            ],
+            || {
+                let mut secret: Option<Exposed<SecretString>> =
+                    Some("${EXPAND_EXPOSED_SECRET}".into());
+                let mut email: Vec<Exposed<PiiString>> = vec!["<${EXPAND_EXPOSED_PII}>".into()];
                 secret.expand_vars().unwrap();
                 email.expand_vars().unwrap();
 

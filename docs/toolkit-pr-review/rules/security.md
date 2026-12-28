@@ -95,9 +95,13 @@ them; link it in the suggestion.
   why: it is printed by any `{:?}`, written by any `Serialize`, and not wiped from memory.
 - Personal data held in a plain type, in a struct or enum that derives `Debug` or `Serialize`
 - The result of `.expose()` or `.into_inner()` put into a log, a span attribute, a metric label, an error text or a URL
-- `Exposed<..>` in an API response with no reason or authorization check visible in the PR, or `Exposed<SecretString>` / `Exposed<Secret<T>>` in an event or a stored JSON document
-- One of these types without `Exposed` in a struct that is serialized into an event, a JSON column or a request to another service, where the receiver needs the value
-  why: `Serialize` writes `[REDACTED]`, so the value is lost without an error.
+- `Exposed<..>` in an API response that is returned with `Json(..)` and not through `Redacted`, with no reason or authorization check visible in the PR, or `Exposed<SecretString>` / `Exposed<Secret<T>>` in an event or a stored JSON document
+  why: `Exposed` writes the value. Only `Redacted` hides it from a reader.
+- A struct with an `Exposed<..>` field that is logged through `serde_json` or another serializer instead of `{:?}` or `Redacted`
+- A field that `Redacted` hides with `.mask(Value::Null)` and that is not an `Option`
+  why: the OpenAPI schema says that the field cannot be `null`, so a typed client cannot read the answer.
+- A hand-written `Serialize`, or `#[serde(serialize_with = ..)]`, that writes the value of one of these types without `Exposed`
+  why: the plain types have no `Serialize` on purpose, and a search for `Exposed` no longer finds this place.
 - A struct with a `classify::pii` or `classify::opaque` field that is logged with `{:?}` or returned through `Json(..)` instead of through `Redacted`
   why: a mark hides nothing by itself.
 - `format!("Bearer {token}")` or another `{}` on a `toolkit_utils::SecretString`

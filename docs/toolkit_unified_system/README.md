@@ -50,7 +50,7 @@ This folder contains the ToolKit developer documentation, split by topic for foc
 - **Cancellation**: Pass `CancellationToken` to background tasks for cooperative shutdown.
 - **Domain model enforcement**: Every `struct`/`enum` in `domain/` that is not strictly module-private must have `#[domain_model]` (`toolkit_macros::domain_model`). CI lint DE0309 enforces this.
 - **AuthZ via PolicyEnforcer**: Use `PolicyEnforcer` from `authz-resolver-sdk` for all authorization. Do not construct `AccessScope` manually — it must come from PDP constraints. The one exception is the `AccessScope::allow_all()` prefetch in the GET/UPDATE/DELETE flows described in `06_authn_authz_secure_orm.md`.
-- **Personal data and secrets**: Type them as `PiiString` and `SecretString`, or `Pii<T>` and `Secret<T>` for other types; all are hidden when printed or serialized. A field that must contain the value is `Exposed<..>`. See `17_data_classification.md`.
+- **Personal data and secrets**: Type them as `PiiString` and `SecretString`, or `Pii<T>` and `Secret<T>` for other types; all are hidden when printed, and a struct with such a field cannot derive `Serialize`. A field that is serialized is `Exposed<..>`, and a reader gets the struct through `Redacted`. See `17_data_classification.md`.
 - **GTS schema**: Use `gts_schema_with_refs_as_string()` for faster, correct schema generation.
 
 ## File overview
