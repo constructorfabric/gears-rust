@@ -116,7 +116,7 @@ The numbers in this document were measured without a token on the public project
 | `cpt-cf-gitlab-mirror-nfr-code-coverage` | CI | A coverage job with `--fail-under-lines 85`, copied from GitHub Mirror | The CI job itself |
 | `cpt-cf-gitlab-mirror-nfr-security` | Connections, `ContentFilter`, storage | Tokens only in the credential store; only listed fields of a project are stored; nothing shared between tenants | Tests that search all output for a known token and a known `runners_token`, and tests with two tenants |
 | `cpt-cf-gitlab-mirror-nfr-parallel-sync` | `SyncPoolRunner` | One queue per tenant, served in turn | Timed run of 10 projects against a fake server, with `max_concurrent_syncs` and `max_concurrent_syncs_per_server` set to 10 |
-| `cpt-cf-gitlab-mirror-nfr-data-governance` | `ContentFilter`, `Service` | See [Deletion, Retention and Audit](#deletion-retention-and-audit) and [3.8.7](#387-erasing-a-person) | Test that searches the database and raw responses after an erasure, also one that is asked for while a sync is writing a file |
+| `cpt-cf-gitlab-mirror-nfr-data-governance` | `ContentFilter`, `Service` | See [Deletion, Retention and Audit](#deletion-retention-and-audit) and [3.8.7](#387-erasing-a-person) | Test that searches the database, except the list of erased people, and the raw responses after an erasure, also one that is asked for while a sync is writing a file |
 
 #### Key ADRs
 
@@ -423,7 +423,7 @@ First version: `list_connections`, `list_projects`, `sync_project`, `sync_status
 
 | Dependency | Interface Used | Purpose |
 |---|---|---|
-| credstore | `credstore-sdk` | Reads the token of a connection, and the key for the list of erased people, as the caller |
+| credstore | `credstore-sdk` | Reads the token of a connection as the caller |
 | authn-resolver, authz-resolver, tenant-resolver | SDK clients | Who calls, what they may do, which tenants they see |
 | toolkit-db | Secure ORM, advisory locks, migrations | Storage |
 | toolkit | `OperationBuilder`, canonical errors, `ClientHub` | Routes, OpenAPI, errors, SDK |
@@ -647,8 +647,7 @@ With `response_dir` set, the responses are files in `<response_dir>/<tenant_id>/
 
 | Column | Description |
 |---|---|
-| `tenant_id`, `kind`, `server_url`, `value_hash` | Primary key; `kind` is `user_id`, `account`, `email` or `name`. `server_url` is set for `user_id` and `account`, because user 5 on another server is another person. It is an empty text for `email` and `name`, which count on every server. `value_hash` is a keyed hash (HMAC-SHA-256) |
-| `word_count` | For `name`: how many words it has |
+| `tenant_id`, `kind`, `server_url`, `value` | Primary key; `kind` is `user_id`, `account`, `email` or `name`. `server_url` is set for `user_id` and `account`, because user 5 on another server is another person. It is an empty text for `email` and `name`, which count on every server. `value` is the user id, account, email or name itself |
 | `erased_at` | When |
 
 Rows have no `connection_id`, and deleting a project, a connection or all data of the tenant leaves them in place; see [3.8.7](#387-erasing-a-person).
@@ -1006,22 +1005,22 @@ Without the lock, the file could land in folder `4` after the folder was deleted
 
 The steps:
 
-1. In the same transaction it stores the hashes in `gitlab_mirror__erased_people` and raises `version` of every connection of the tenant. As in [3.8.6](#386-writes-during-a-deletion), this waits for writes that are running, files included, and stops running syncs.
+1. In the same transaction it stores the person in `gitlab_mirror__erased_people` and raises `version` of every connection of the tenant. As in [3.8.6](#386-writes-during-a-deletion), this waits for writes that are running, files included, and stops running syncs.
 2. In fields, such as the author of a comment or a commit, the person is replaced with a fixed placeholder.
 3. In texts, `@account`, profile links, the email and the full name are replaced. The user id and the account are looked for in the connections to that server, the email and the full name in all connections of the tenant.
 4. All raw responses of the tenant are deleted: rows in the same transaction, and files after it, with the old version folders of all connections of the tenant. They are read again when needed.
 
 The erasure is reported as done after these folders are deleted.
 
-`ContentFilter` does steps 2 and 3 with every later answer. A hash cannot be searched for in a text, so it works the other way round: it takes each `@word`, each link to a profile, each email address and each group of words as long as an erased name, writes it in lower case with single spaces, hashes it and looks it up. For "Alice Example reviewed this" and an erased name of two words it looks up "alice example", "example reviewed" and "reviewed this".
+`ContentFilter` does steps 2 and 3 with every later answer. It compares the fields with the list and searches the texts for the accounts, emails and names in it. Upper and lower case and repeated spaces make no difference: the erased name "Alice Example" is also found in "alice example reviewed this".
 
-A name of one word is replaced only in fields, never in texts, because it could be an ordinary word. The table holds no readable name or email.
+A name of one word is replaced only in fields, never in texts, because it could be an ordinary word.
 
-**The key of the hash.** User ids are small numbers, so with a plain hash anybody who can read the table could try them all and find user 5. The hash therefore needs a secret key, which is kept in the credential store under the name in `erasure_key`. Without the key, `POST /people/erase` is refused, and a sync of a tenant that has erased people does not start. The key must not change while the list has rows.
+**What the list holds.** The user id, account, email and name are kept as they are, because a later sync can recognise the person only by them. After an erasure, this list is the only place where they stay. No route and no CLI command returns it, and it is not written to logs.
 
 **The list stays when data is deleted.** `DELETE /data` and the deletion of a project or a connection do not touch `gitlab_mirror__erased_people`. Otherwise the next sync would read the person's comments again and store the name. A connection that is added later finds the list too, because the rows name the server and not the connection.
 
-**Limit**: a server that is reached under two host names counts as two servers. The person has to be erased once for each name.
+**Limit**: a server that is reached under two host names counts as two servers. The person has to be erased once through a connection to each name, also when the connection to the second name is added later. Without that, their account and user id are stored again through the second name; the email and the full name are recognised on every server.
 
 #### 3.8.8 Scheduling, Deadline and Liveness
 
@@ -1122,7 +1121,6 @@ The CLI starts the gear in its own process and calls the same `Service` as the R
 | `sync_deadline_minutes` | 360 |
 | `response_compression` | `gzip` |
 | `response_dir`, `response_max_age_days`, `telemetry_dir` | none |
-| `erasure_key`: name of the secret for the list of erased people, see [3.8.7](#387-erasing-a-person) | none |
 
 ### Points to Check During Implementation
 
