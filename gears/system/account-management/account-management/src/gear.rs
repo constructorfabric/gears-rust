@@ -88,6 +88,7 @@ struct BootstrapParams {
     config: crate::domain::bootstrap::BootstrapConfig,
     root_type: crate::domain::root_type::RootTypeConfig,
     idp_required: bool,
+    provisioning_timeout: std::time::Duration,
     repo: Arc<TenantRepoImpl>,
     idp: Arc<dyn IdpPluginClient>,
     types_registry: Arc<dyn types_registry_sdk::PlatformTypesRegistryApi>,
@@ -888,6 +889,9 @@ impl Gear for AccountManagementGear {
                     config: boot_cfg,
                     root_type,
                     idp_required: cfg.idp.required,
+                    provisioning_timeout: std::time::Duration::from_secs(
+                        cfg.reaper.provisioning_timeout_secs,
+                    ),
                     repo: Arc::clone(&repo),
                     idp: Arc::clone(&idp),
                     types_registry: Arc::clone(&platform_registry),
@@ -1339,8 +1343,13 @@ async fn run_bootstrap_saga(
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
     let strict = params.config.strict;
-    let mut bootstrap =
-        BootstrapService::new(params.repo, params.idp, params.config, params.root_type);
+    let mut bootstrap = BootstrapService::new(
+        params.repo,
+        params.idp,
+        params.config,
+        params.root_type,
+        params.provisioning_timeout,
+    );
     bootstrap = bootstrap
         .with_types_registry(params.types_registry)
         .with_idp_required(params.idp_required)

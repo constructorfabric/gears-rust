@@ -126,6 +126,9 @@ pub struct RepoState {
     /// Empty map = no claim. Tests may seed entries directly to
     /// simulate peer-takeover scenarios.
     pub claims: HashMap<Uuid, Uuid>,
+    /// The rows whose claim is older than `RETENTION_CLAIM_TTL`. Only
+    /// `claim_provisioning` looks at this.
+    pub old_claims: HashSet<Uuid>,
     /// Mirror of `tenants.terminal_failure_at`. Stamped by
     /// [`TenantRepo::mark_provisioning_terminal_failure`] when the
     /// reaper observes [`account_management_sdk::IdpDeprovisionFailure::Terminal`];
@@ -349,6 +352,13 @@ impl FakeTenantRepo {
             .expect("lock")
             .claims
             .insert(tenant_id, claimed_by);
+    }
+
+    /// The claim of the row is now so old that it does not count any more.
+    pub fn age_claim(&self, tenant_id: Uuid) {
+        let mut state = self.state.lock().expect("lock");
+        assert!(state.claims.contains_key(&tenant_id), "no claim");
+        state.old_claims.insert(tenant_id);
     }
 
     /// Park the row: stamp `terminal_failure_at`, as the reaper does after
@@ -1151,12 +1161,11 @@ impl TenantRepo for FakeTenantRepo {
         let provisioning = state.tenants.get(&tenant_id).is_some_and(|t| {
             matches!(t.status, TenantStatus::Provisioning) && t.created_at == created_at
         });
-        if !provisioning
-            || state.terminal_failures.contains_key(&tenant_id)
-            || state.claims.contains_key(&tenant_id)
-        {
+        let held = state.claims.contains_key(&tenant_id) && !state.old_claims.contains(&tenant_id);
+        if !provisioning || state.terminal_failures.contains_key(&tenant_id) || held {
             return Ok(false);
         }
+        state.old_claims.remove(&tenant_id);
         state.claims.insert(tenant_id, worker_id);
         Ok(true)
     }

@@ -105,7 +105,8 @@ use crate::domain::metrics::{
 use crate::domain::principal_lifecycle::PrincipalLifecycleNotifier;
 use crate::domain::tenant::closure::build_activation_rows;
 use crate::domain::tenant::compensation::{
-    CompensationClaim, NOT_FREE, PATIENCE, claim_or_put_back, release_claim,
+    CompensationClaim, NOT_FREE, PATIENCE, claim_or_put_back, keep_for_reaper, reaper_is_near,
+    release_claim,
 };
 use crate::domain::tenant::context::TenantContext;
 use crate::domain::tenant::hooks::TenantHardDeleteHook;
@@ -179,7 +180,10 @@ pub(crate) fn check_idp_metadata_size(
 /// saga waits for the row that it has to compensate. The reaper can remove the
 /// row after that, and then nothing in AM points to the `IdP` part.
 #[domain_model]
-struct WarnOnDrop(Uuid);
+struct WarnOnDrop {
+    tenant_id: Uuid,
+    consequence: &'static str,
+}
 
 impl WarnOnDrop {
     fn disarm(self) {
@@ -191,9 +195,9 @@ impl Drop for WarnOnDrop {
     fn drop(&mut self) {
         warn!(
             target: "am.tenant.saga",
-            tenant_id = %self.0,
-            "saga step-3 compensation: the request was dropped before the row was claimed; \
-             the tenant may be active, or the IdP part that this request has created may remain"
+            tenant_id = %self.tenant_id,
+            "saga compensation: the request was dropped before the row was claimed; {}",
+            self.consequence
         );
         emit_metric(
             AM_TENANT_RETENTION,
@@ -204,6 +208,50 @@ impl Drop for WarnOnDrop {
             ],
         );
     }
+}
+
+/// What can be left when the saga undoes nothing.
+const MAY_REMAIN: &str = "an IdP part of this request may remain";
+
+/// The same after an activation of which nobody knows whether it is stored.
+const MAY_BE_ACTIVE: &str = "the tenant may be active, and the reaper never looks at \
+     an active one, or an IdP part of this request may remain";
+
+/// Tell an operator that the saga has not claimed the row of a tenant, and what
+/// can remain because of that. `unknown` says it for a claim that has failed. A
+/// claimed row needs no line.
+fn warn_not_claimed(
+    tenant_id: Uuid,
+    claim: Result<CompensationClaim, DomainError>,
+    unknown: &'static str,
+) {
+    let (reason, consequence, outcome) = match claim {
+        Ok(CompensationClaim::Claimed(_)) => return,
+        Ok(CompensationClaim::Active(_)) => (
+            "the row is gone; another request has created the tenant again and it is active"
+                .to_owned(),
+            MAY_REMAIN,
+            "idp_unconfirmed",
+        ),
+        Ok(CompensationClaim::Gone) => (
+            "the row is gone and could not be put back".to_owned(),
+            MAY_REMAIN,
+            "idp_unconfirmed",
+        ),
+        Ok(CompensationClaim::Held) => (NOT_FREE.to_owned(), MAY_REMAIN, "compensate_failed"),
+        Err(err) => (err.to_string(), unknown, "compensate_failed"),
+    };
+    warn!(
+        target: "am.tenant.saga",
+        tenant_id = %tenant_id,
+        reason,
+        "saga compensation: row not claimed, nothing undone; {consequence}"
+    );
+    emit_metric(
+        AM_TENANT_RETENTION,
+        MetricKind::Counter,
+        &[("retention_job", "saga_compensation"), ("outcome", outcome)],
+    );
 }
 
 /// Central AM domain service for tenant-hierarchy CRUD.
@@ -1054,10 +1102,12 @@ impl<R: TenantRepo> TenantService<R> {
                             .into_domain_error(provisioning_row.id));
                     }
                     IdpProvisionFailure::Ambiguous { detail } => {
-                        // Leave the provisioning row in place for the reaper.
+                        // Leave the provisioning row in place for the reaper,
+                        // which can have removed it meanwhile.
                         // The `From<IdpProvisionFailure> for DomainError` impl
                         // redacts the raw provider detail so vendor text
                         // never reaches the public envelope.
+                        self.keep_row_for_reaper(&provisioning_row).await;
                         return Err(IdpProvisionFailure::Ambiguous { detail }
                             .into_domain_error(provisioning_row.id));
                     }
@@ -1159,6 +1209,7 @@ impl<R: TenantRepo> TenantService<R> {
                             variant = other.as_metric_label(),
                             "unknown IdpProvisionFailure variant; treating as Ambiguous (provisioning row left for reaper)"
                         );
+                        self.keep_row_for_reaper(&provisioning_row).await;
                         return Err(other.into_domain_error(provisioning_row.id));
                     }
                 }
@@ -1418,18 +1469,17 @@ impl<R: TenantRepo> TenantService<R> {
         tenant_name: String,
         idp_metadata: Option<&Value>,
     ) -> Option<TenantModel> {
-        const MAY_REMAIN: &str = "the IdP part that this request has created may remain";
-        const MAY_BE_ACTIVE: &str = "the tenant may be active, and the reaper never looks at \
-             an active one, or the IdP part that this request has created may remain";
-
         let _ = parent;
         let provisioning_id = provisioning_row.id;
         // Step 1 — the claim. Without it nothing is undone: the row and its
         // IdP part belong to somebody else, or nobody knows to whom.
-        let on_drop = WarnOnDrop(provisioning_id);
+        let on_drop = WarnOnDrop {
+            tenant_id: provisioning_id,
+            consequence: MAY_BE_ACTIVE,
+        };
         let claim = claim_or_put_back(&*self.repo, provisioning_row, idp_metadata, PATIENCE).await;
         on_drop.disarm();
-        let (reason, consequence, outcome) = match claim {
+        match claim {
             Ok(CompensationClaim::Claimed(worker_id)) => {
                 self.compensate_claimed(
                     ctx,
@@ -1440,37 +1490,33 @@ impl<R: TenantRepo> TenantService<R> {
                     idp_metadata,
                 )
                 .await;
-                return None;
+                None
             }
             Ok(CompensationClaim::Active(row)) if row.created_at == provisioning_row.created_at => {
-                return Some(row);
+                Some(row)
             }
-            Ok(CompensationClaim::Active(_)) => (
-                "the row is gone; another request has created the tenant again and it is active"
-                    .to_owned(),
-                MAY_REMAIN,
-                "idp_unconfirmed",
-            ),
-            Ok(CompensationClaim::Gone) => (
-                "the row is gone and could not be put back".to_owned(),
-                MAY_REMAIN,
-                "idp_unconfirmed",
-            ),
-            Ok(CompensationClaim::Held) => (NOT_FREE.to_owned(), MAY_REMAIN, "compensate_failed"),
-            Err(err) => (err.to_string(), MAY_BE_ACTIVE, "compensate_failed"),
+            not_claimed => {
+                warn_not_claimed(provisioning_id, not_claimed, MAY_BE_ACTIVE);
+                None
+            }
+        }
+    }
+
+    /// The `IdP` does not say how the provisioning of `provisioning_row` ended.
+    /// The saga undoes nothing: it only makes sure that the row is there for
+    /// the reaper ([`keep_for_reaper`]). The caller propagates the answer of
+    /// the `IdP`; a row that could not be kept is logged at `am.tenant.saga`.
+    async fn keep_row_for_reaper(&self, provisioning_row: &TenantModel) {
+        if !reaper_is_near(provisioning_row, self.provisioning_timeout()) {
+            return;
+        }
+        let on_drop = WarnOnDrop {
+            tenant_id: provisioning_row.id,
+            consequence: MAY_REMAIN,
         };
-        warn!(
-            target: "am.tenant.saga",
-            tenant_id = %provisioning_id,
-            reason,
-            "saga step-3 compensation: row not claimed, nothing undone; {consequence}"
-        );
-        emit_metric(
-            AM_TENANT_RETENTION,
-            MetricKind::Counter,
-            &[("retention_job", "saga_compensation"), ("outcome", outcome)],
-        );
-        None
+        let kept = keep_for_reaper(&*self.repo, provisioning_row, PATIENCE).await;
+        on_drop.disarm();
+        warn_not_claimed(provisioning_row.id, kept, MAY_REMAIN);
     }
 
     /// Steps 2 and 3 of [`Self::compensate_failed_activation`], with the
