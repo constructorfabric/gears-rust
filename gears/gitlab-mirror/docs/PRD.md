@@ -518,6 +518,8 @@ The gear **MUST** serve mirrored data through GitLab's own REST API v4: the same
 
 A program written for GitLab's REST API **MUST** be able to read these from the mirror by changing only its base URL and its credentials. Every answer **MUST** come from the local store, with no request to GitLab. A project **MUST** be addressable by numeric id and by URL-encoded path.
 
+The credentials are a platform token, and it **MUST** come in the `Authorization: Bearer` header. A token in `PRIVATE-TOKEN` is not accepted, so a program that can send only that header does not work with the mirror. Many programs can send both. **Example:** in python-gitlab the token is given as `oauth_token` instead of `private_token`.
+
 These endpoint families **MUST** be served:
 
 - `/projects/:id`
