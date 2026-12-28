@@ -33,6 +33,10 @@
 //!   place for the reaper; surface `Internal` (NOT retry-safe).
 //! * `IdpProvisionFailure::UnsupportedOperation` → delete the provisioning
 //!   row and surface `idp_unsupported_operation`.
+//! * A failed activation, and a stuck row → claim the row, remove the `IdP`
+//!   part, delete the row. If the root turns out to be active, nothing is
+//!   undone and the saga classifies again (see
+//!   [`crate::domain::tenant::compensation`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,6 +62,9 @@ use crate::domain::root_type::{RootBindingLifecycle, RootTypeConfig, validate_ro
 use crate::domain::system_actor::for_bootstrap;
 use crate::domain::tenant::TenantContext;
 use crate::domain::tenant::closure::build_activation_rows;
+use crate::domain::tenant::compensation::{
+    CompensationClaim, NOT_FREE, PATIENCE, claim_for_compensation, claim_or_put_back, release_claim,
+};
 use crate::domain::tenant::model::{NewTenant, TenantModel, TenantStatus};
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::util::backoff::compute_next_backoff;
@@ -212,6 +219,19 @@ enum ClassifyOutcome {
     /// `NoRoot`) and gating on `pending_takeover_precheck` to drive
     /// `TakeoverPreflight` or direct `Insert` (loop `NoRoot`).
     NoRoot,
+    /// The stuck row changed under the in-band compensation: a peer has
+    /// activated or removed it. The caller classifies again.
+    Changed,
+}
+
+/// What became of a stuck root in
+/// [`BootstrapService::attempt_stuck_row_compensation`].
+#[domain_model]
+enum StuckRoot {
+    /// The `IdP` part and the row are removed.
+    Removed,
+    /// A peer has activated or removed the root meanwhile. Nothing was undone.
+    Changed,
 }
 
 /// Mutable saga state threaded through `step_*` calls by `&mut`.
@@ -512,28 +532,37 @@ impl<R: TenantRepo> BootstrapService<R> {
                     // reaper picks it up on its next tick.
                     //
                     // Observability is owned end-to-end by
-                    // `attempt_stuck_row_compensation`: every IdP
-                    // outcome (`ok` / `already_absent` /
+                    // `attempt_stuck_row_compensation`: every outcome
+                    // of the claim (`already_active` / `not_claimed`)
+                    // and of the IdP (`ok` / `already_absent` /
                     // `unsupported_noop` / `unsupported_required` /
                     // `terminal` / `retryable` / `timeout`) emits a
                     // labelled `phase=stuck_recovery` counter plus a
                     // redacted warn. No metric is emitted here so the
                     // per-variant breakdown does not double-count.
-                    if self
+                    match self
                         .attempt_stuck_row_compensation(&existing, ctx.deadline)
                         .await
-                        .is_ok()
                     {
-                        info!(
-                            target: "am.bootstrap",
-                            root_id = %existing.id,
-                            "stuck Provisioning row compensated in-band; saga restarts on NoRoot"
-                        );
-                        ClassifyOutcome::NoRoot
-                    } else {
-                        ClassifyOutcome::Terminal(BootstrapState::Terminal(Err(
+                        Ok(StuckRoot::Removed) => {
+                            info!(
+                                target: "am.bootstrap",
+                                root_id = %existing.id,
+                                "stuck Provisioning row compensated in-band; saga restarts on NoRoot"
+                            );
+                            ClassifyOutcome::NoRoot
+                        }
+                        Ok(StuckRoot::Changed) => {
+                            info!(
+                                target: "am.bootstrap",
+                                root_id = %existing.id,
+                                "a peer has activated or removed the stuck Provisioning row; classifying again"
+                            );
+                            ClassifyOutcome::Changed
+                        }
+                        Err(_) => ClassifyOutcome::Terminal(BootstrapState::Terminal(Err(
                             handle_deferred_to_reaper_stuck(&existing),
-                        )))
+                        ))),
                     }
                 } else {
                     ClassifyOutcome::Resume(existing)
@@ -546,7 +575,7 @@ impl<R: TenantRepo> BootstrapService<R> {
     async fn step_initial_classify(&self, ctx: &mut RunCtx) -> BootstrapState {
         match self.classify_with_terminal_dispatch(ctx).await {
             ClassifyOutcome::Terminal(state) => state,
-            ClassifyOutcome::Resume(_) => {
+            ClassifyOutcome::Resume(_) | ClassifyOutcome::Changed => {
                 // peer-mid-saga: fall through to the retry loop
                 // WITHOUT preflight; the peer is performing those
                 // steps and we just observe its outcome. If the row
@@ -576,6 +605,7 @@ impl<R: TenantRepo> BootstrapService<R> {
     async fn step_loop_classify(&self, ctx: &mut RunCtx) -> BootstrapState {
         match self.classify_with_terminal_dispatch(ctx).await {
             ClassifyOutcome::Terminal(state) => state,
+            ClassifyOutcome::Changed => BootstrapState::LoopClassify,
             ClassifyOutcome::Resume(existing) => {
                 ctx.already_exists_streak = 0;
                 if Instant::now() >= ctx.deadline {
@@ -769,7 +799,9 @@ impl<R: TenantRepo> BootstrapService<R> {
             .finalize(&ctx.scope, provisioning_root, ctx.deadline)
             .await
         {
-            Ok(root) => BootstrapState::Terminal(Ok(root)),
+            Ok(Some(root)) => BootstrapState::Terminal(Ok(root)),
+            // Ends as for a root that a peer has activated.
+            Ok(None) => BootstrapState::LoopClassify,
             Err(err) if matches!(err, DomainError::IdpUnavailable { .. }) => {
                 if Instant::now() >= ctx.deadline {
                     emit_metric(
@@ -1097,6 +1129,9 @@ impl<R: TenantRepo> BootstrapService<R> {
     // @cpt-end:cpt-cf-account-management-dod-platform-bootstrap-root-creation:p1:inst-dod-bootstrap-root-insert
 
     /// Saga steps 2 + 3 — `IdP` provision + activate-with-closure-self-row.
+    ///
+    /// `Ok(None)`: the activation gave an error and the root is active all the
+    /// same. The caller classifies again and finds it.
     // @cpt-begin:cpt-cf-account-management-algo-platform-bootstrap-finalization-saga:p1:inst-algo-bootstrap-finalization
     // @cpt-begin:cpt-cf-account-management-dod-platform-bootstrap-root-creation:p1:inst-dod-bootstrap-root-finalize
     // @cpt-begin:cpt-cf-account-management-dod-platform-bootstrap-idp-linking:p1:inst-dod-bootstrap-idp-link
@@ -1105,7 +1140,7 @@ impl<R: TenantRepo> BootstrapService<R> {
         scope: &AccessScope,
         provisioning_root: TenantModel,
         deadline: Instant,
-    ) -> Result<TenantModel, DomainError> {
+    ) -> Result<Option<TenantModel>, DomainError> {
         // Root tenants are the canonical bootstrap target per
         // `dod-platform-bootstrap-root-creation` — the SDK enum
         // names this branch explicitly so plugin authors see
@@ -1129,18 +1164,19 @@ impl<R: TenantRepo> BootstrapService<R> {
             Ok(Ok(result)) => {
                 let metadata = result.metadata;
                 match self
-                    .handle_provision_success(scope, provisioning_root.id, metadata.as_ref())
+                    .handle_provision_success(scope, &provisioning_root, metadata.as_ref())
                     .await
                 {
-                    Ok(activated) => Ok(activated),
+                    Ok(activated) => Ok(Some(activated)),
                     Err(err) => {
                         // Step-3 (activate_tenant) failed AFTER the IdP
                         // already created the tenant. Mirror the
-                        // child-create saga: bound the IdP-side
-                        // deprovision attempt by the bootstrap
-                        // deadline, then run the local compensation
-                        // ONLY if the IdP confirmed cleanup. On any
-                        // other outcome (timeout, retryable, terminal,
+                        // child-create saga: claim the row, bound the
+                        // claim and the IdP-side deprovision attempt
+                        // by the bootstrap deadline, then run the local
+                        // compensation ONLY if the IdP confirmed
+                        // cleanup. On any other outcome (timeout,
+                        // retryable, terminal,
                         // unsupported) leave the `Provisioning` row in
                         // place so the reaper picks it up — deleting
                         // locally while the vendor tenant is still
@@ -1150,14 +1186,24 @@ impl<R: TenantRepo> BootstrapService<R> {
                         // Forward the IdP-returned metadata into the
                         // deprovision call so the plugin sees its own
                         // per-tenant state for vendor-side teardown.
-                        self.compensate_step3_failure(
-                            scope,
-                            provisioning_root.id,
-                            metadata.as_ref(),
-                            deadline,
-                        )
-                        .await;
-                        Err(err)
+                        let already_active = self
+                            .compensate_step3_failure(
+                                scope,
+                                &provisioning_root,
+                                metadata.as_ref(),
+                                deadline,
+                            )
+                            .await;
+                        if !already_active {
+                            return Err(err);
+                        }
+                        warn!(
+                            target: "am.bootstrap",
+                            root_id = %provisioning_root.id,
+                            error = %err,
+                            "the root is active although its activation gave an error: the answer was lost, or a peer has activated the root since; nothing was undone"
+                        );
+                        Ok(None)
                     }
                 }
             }
@@ -1205,7 +1251,7 @@ impl<R: TenantRepo> BootstrapService<R> {
     async fn handle_provision_success(
         &self,
         scope: &AccessScope,
-        root_id: uuid::Uuid,
+        root: &TenantModel,
         idp_metadata: Option<&Value>,
     ) -> Result<TenantModel, DomainError> {
         emit_metric(
@@ -1241,14 +1287,14 @@ impl<R: TenantRepo> BootstrapService<R> {
         // handle_provision_success in compensate_step3_failure, which
         // runs the bounded IdP-deprovision + row-cleanup pipeline.
         self.repo
-            .upsert_idp_metadata(scope, root_id, idp_metadata)
+            .upsert_idp_metadata(scope, root.id, idp_metadata)
             .await?;
         // Root tenant has no strict ancestors; closure rows
         // collapse to the self-row.
-        let closure_rows = build_activation_rows(root_id, TenantStatus::Active, false, &[]);
+        let closure_rows = build_activation_rows(root.id, TenantStatus::Active, false, &[]);
         let activated = self
             .repo
-            .activate_tenant(scope, root_id, &closure_rows, idp_metadata)
+            .activate_tenant(scope, root.id, root.created_at, &closure_rows, idp_metadata)
             .await?;
         emit_metric(
             AM_BOOTSTRAP_LIFECYCLE,
@@ -1293,7 +1339,7 @@ impl<R: TenantRepo> BootstrapService<R> {
         );
         match failure {
             IdpProvisionFailure::CleanFailure { detail } => {
-                self.compensate(scope, root_id, "clean-failure").await;
+                self.compensate(scope, root_id, None, "clean-failure").await;
                 // Redact the provider `detail` before logging — vendor
                 // SDK strings can carry hostnames, token-bearing
                 // fragments, or stack traces that MUST NOT reach the
@@ -1336,7 +1382,7 @@ impl<R: TenantRepo> BootstrapService<R> {
                 ))
             }
             IdpProvisionFailure::UnsupportedOperation { detail } => {
-                self.compensate(scope, root_id, "unsupported").await;
+                self.compensate(scope, root_id, None, "unsupported").await;
                 DomainError::UnsupportedOperation {
                     detail,
                     resource: UnsupportedResource::Tenant,
@@ -1355,7 +1401,7 @@ impl<R: TenantRepo> BootstrapService<R> {
                 // for the actual category mapping (Validation /
                 // detail-with-field shape), so bootstrap and steady
                 // state stay in lock-step when the mapping evolves.
-                self.compensate(scope, root_id, "invalid-input").await;
+                self.compensate(scope, root_id, None, "invalid-input").await;
                 crate::domain::idp::ProvisionFailureExt::into_domain_error(
                     IdpProvisionFailure::InvalidInput { detail, field },
                     root_id,
@@ -1371,7 +1417,7 @@ impl<R: TenantRepo> BootstrapService<R> {
                 // appear in the diagnostic — `type_name_of_val` only
                 // prints the type name (`IdpProvisionFailure`), which is
                 // useless for triage.
-                self.compensate(scope, root_id, "unknown").await;
+                self.compensate(scope, root_id, None, "unknown").await;
                 DomainError::internal(format!(
                     "unknown IdpProvisionFailure variant in bootstrap saga: {other:?}"
                 ))
@@ -1387,17 +1433,23 @@ impl<R: TenantRepo> BootstrapService<R> {
     /// behind on its next tick, so propagating the comp failure here
     /// would only surface a duplicate `Internal` to the caller without
     /// changing the eventual end state.
-    async fn compensate(&self, scope: &AccessScope, root_id: uuid::Uuid, label: &str) {
-        // `expected_claimed_by = None` selects the saga-compensation
-        // fence (`claimed_by IS NULL`): bootstrap holds exclusive
-        // ownership of the row up to the IdP call boundary, so the
-        // provisioning reaper has not yet had an opportunity to claim
-        // it. If the reaper *does* race in (RETENTION_CLAIM_TTL
-        // expired during a slow IdP round-trip), the row is left for
-        // the reaper to compensate on its own tick.
+    ///
+    /// `claimed_by` is the claim of [`Self::claim_root`], or `None` when
+    /// the `IdP` has nothing to remove and so nobody claimed the row.
+    async fn compensate(
+        &self,
+        scope: &AccessScope,
+        root_id: uuid::Uuid,
+        claimed_by: Option<uuid::Uuid>,
+        label: &str,
+    ) {
+        // The delete is fenced on `claimed_by`. If the reaper races in
+        // (it takes over a claim after RETENTION_CLAIM_TTL, and an
+        // unclaimed row after its provisioning timeout), the row is
+        // left for the reaper to compensate on its own tick.
         if let Err(comp_err) = self
             .repo
-            .compensate_provisioning(scope, root_id, None)
+            .compensate_provisioning(scope, root_id, claimed_by)
             .await
         {
             warn!(
@@ -1406,14 +1458,91 @@ impl<R: TenantRepo> BootstrapService<R> {
                 label,
                 "bootstrap compensation failed; deferring to reaper"
             );
+            if let Some(worker_id) = claimed_by {
+                self.release_claim(root_id, worker_id).await;
+            }
+        }
+    }
+
+    /// Await `claim`, which is made before the `IdP` part of the root is
+    /// removed. A claim that fails or has no answer in time is
+    /// [`CompensationClaim::Held`]: nobody knows what became of the root, so
+    /// it stays as it is.
+    ///
+    /// Emits the counter of `phase` when the root was not claimed:
+    /// `already_active` / `not_claimed`. [`CompensationClaim::Gone`] means
+    /// something else in each phase, so the caller reports it.
+    async fn claim_root(
+        root_id: uuid::Uuid,
+        claim: impl Future<Output = Result<CompensationClaim, DomainError>>,
+        phase: &'static str,
+    ) -> CompensationClaim {
+        let unknown = "the root may be active, and the reaper never looks at an active one, \
+             or the IdP part of the root may remain";
+        let claim = match claim.await {
+            Ok(CompensationClaim::Held) => {
+                Err((NOT_FREE.to_owned(), "the IdP part of the root may remain"))
+            }
+            Ok(claim) => Ok(claim),
+            Err(err) => Err((err.to_string(), unknown)),
+        };
+        let (claim, classification, outcome) = match claim {
+            Ok(claim @ CompensationClaim::Active(_)) => (claim, "already_active", "reclassify"),
+            Ok(claim) => return claim,
+            Err((reason, consequence)) => {
+                warn!(
+                    target: "am.bootstrap",
+                    root_id = %root_id,
+                    phase,
+                    reason,
+                    "bootstrap compensation: root not claimed, nothing undone; {consequence}"
+                );
+                (CompensationClaim::Held, "not_claimed", "deferred_to_reaper")
+            }
+        };
+        emit_metric(
+            AM_BOOTSTRAP_LIFECYCLE,
+            MetricKind::Counter,
+            &[
+                ("phase", phase),
+                ("classification", classification),
+                ("outcome", outcome),
+            ],
+        );
+        claim
+    }
+
+    /// Give back a root that [`Self::claim_root`] has claimed and that was
+    /// not deleted ([`release_claim`]). The reaper then takes it as soon as it
+    /// is older than `provisioning_timeout_secs`, as it does with an unclaimed
+    /// one. `RETENTION_CLAIM_TTL` is the fallback if this call does not land.
+    async fn release_claim(&self, root_id: uuid::Uuid, worker_id: uuid::Uuid) {
+        if let Err(err) = release_claim(&*self.repo, root_id, worker_id).await {
+            warn!(
+                target: "am.bootstrap",
+                root_id = %root_id,
+                error = %err,
+                "bootstrap compensation: failed to clear claim; will be released by RETENTION_CLAIM_TTL"
+            );
         }
     }
 
     /// Compensation for a step-3 (`activate_tenant`) failure that
     /// landed AFTER the `IdP` successfully provisioned the tenant.
-    /// Mirrors the child-create saga's step-3 handling, with the
-    /// `idp_clean` gate that decides whether the local row deletion
-    /// is safe:
+    /// Mirrors the child-create saga's step-3 handling.
+    ///
+    /// The row is claimed first (see [`Self::claim_root`]). Returns
+    /// `true` when the root turns out to be active, and nothing is undone:
+    /// the activation went through and only its answer was lost, or a peer
+    /// has activated the root since. The caller classifies again, so it
+    /// makes no difference which. A root that another worker holds, or
+    /// that could not be claimed, is left alone too. A root that the reaper
+    /// has removed while `provision_tenant` was still running is put back
+    /// first ([`claim_or_put_back`]). If that is not possible, the `IdP`
+    /// part of this run can remain with nothing in AM that points to it.
+    ///
+    /// After the claim, the `idp_clean` gate decides whether the local
+    /// row deletion is safe:
     ///
     /// * `Ok(())` / `NotFound` / `UnsupportedOperation` — `IdP`-side
     ///   cleanup is confirmed (or trivially complete because the
@@ -1421,15 +1550,17 @@ impl<R: TenantRepo> BootstrapService<R> {
     ///   [`Self::compensate`] runs and the row is removed.
     /// * `Terminal` / `Retryable` / unknown variant / deadline
     ///   timeout — the vendor tenant may still exist. Skip the
-    ///   local compensation and leave the `Provisioning` row in
-    ///   place so the provisioning reaper can take ownership on a
-    ///   subsequent tick. Deleting the local row in that state
-    ///   would orphan the vendor resource with no AM-side handle to
-    ///   reconcile it.
+    ///   local compensation, release the claim and leave the
+    ///   `Provisioning` row in place so the provisioning reaper can
+    ///   take ownership on a subsequent tick. Deleting the local row
+    ///   in that state would orphan the vendor resource with no
+    ///   AM-side handle to reconcile it.
     ///
-    /// The deprovision attempt is bounded by the bootstrap deadline
-    /// so a hung provider cannot stretch `gear::init` past the
-    /// configured wall-clock cap.
+    /// The claim ([`claim_patience`]) and the deprovision attempt are
+    /// bounded by the bootstrap deadline, so a hung provider cannot stretch
+    /// `gear::init` past the configured wall-clock cap. The row delete that
+    /// follows has no deadline, and the release of the claim has its own
+    /// ([`PATIENCE`]).
     #[allow(
         clippy::cognitive_complexity,
         reason = "best-effort step-3 compensation: each IdpDeprovisionFailure variant logs a distinct outcome (clean / unsupported_required / non-clean / timeout) and decides whether to run the local row-delete; collapsing the arms would obscure the per-variant contract that mirrors `TenantService::compensate_failed_activation`"
@@ -1437,10 +1568,35 @@ impl<R: TenantRepo> BootstrapService<R> {
     async fn compensate_step3_failure(
         &self,
         scope: &AccessScope,
-        root_id: uuid::Uuid,
+        root: &TenantModel,
         idp_metadata: Option<&Value>,
         deadline: Instant,
-    ) {
+    ) -> bool {
+        let root_id = root.id;
+        let patience = claim_patience(deadline);
+        let claim = claim_or_put_back(&*self.repo, root, idp_metadata, patience);
+        let worker_id = match Self::claim_root(root_id, claim, "step3_compensation").await {
+            CompensationClaim::Claimed(worker_id) => worker_id,
+            CompensationClaim::Active(_) => return true,
+            CompensationClaim::Held => return false,
+            CompensationClaim::Gone => {
+                warn!(
+                    target: "am.bootstrap",
+                    root_id = %root_id,
+                    "bootstrap step-3 compensation: the row of the root is gone and could not be put back, nothing undone; the IdP part that this run has created may remain"
+                );
+                emit_metric(
+                    AM_BOOTSTRAP_LIFECYCLE,
+                    MetricKind::Counter,
+                    &[
+                        ("phase", "step3_compensation"),
+                        ("classification", "idp_unconfirmed"),
+                        ("outcome", "failure"),
+                    ],
+                );
+                return false;
+            }
+        };
         // Build the AM-internal `TenantContext` from the saga's
         // in-scope facts: `root_id`, the configured root name/type,
         // and whatever the plugin returned from `provision_tenant`
@@ -1586,13 +1742,18 @@ impl<R: TenantRepo> BootstrapService<R> {
             }
         };
         if idp_clean {
-            self.compensate(scope, root_id, "step3-failure").await;
+            self.compensate(scope, root_id, Some(worker_id), "step3-failure")
+                .await;
+        } else {
+            self.release_claim(root_id, worker_id).await;
         }
+        false
     }
 
     /// Synchronous in-band compensation for a stuck `Provisioning`
     /// root observed at bootstrap-classify time. Mirrors the body of
     /// `TenantService::reap_stuck_provisioning` for a single row:
+    /// claim the row (a peer replica can activate it at this moment),
     /// load the tenant's plugin-private metadata, build a
     /// [`TenantContext`], call
     /// [`account_management_sdk::IdpPluginClient::deprovision_tenant`],
@@ -1616,25 +1777,58 @@ impl<R: TenantRepo> BootstrapService<R> {
     /// classification=<variant>, outcome=<compensated|deferred_to_reaper>}`
     /// counter sample plus a redacted warn line on `am.bootstrap`.
     /// Operators triaging a deferred-to-reaper terminal can
-    /// distinguish `terminal`/`retryable`/`unsupported_required`/`timeout`
+    /// distinguish
+    /// `terminal`/`retryable`/`unsupported_required`/`timeout`/`not_claimed`
     /// without reading the plugin's own logs. The caller does NOT
     /// re-emit a metric — observability is owned end-to-end here.
     ///
     /// # Errors
     ///
-    /// Returns `Ok(())` when the row was successfully compensated
-    /// (next classify will see `NoRoot`); `Err(_)` when the `IdP`
+    /// Returns [`StuckRoot::Removed`] when the row was successfully
+    /// compensated (next classify will see `NoRoot`) and
+    /// [`StuckRoot::Changed`] when a peer has activated or removed it;
+    /// `Err(_)` when the row could not be claimed, the `IdP`
     /// did not confirm cleanup or compensation failed (the caller
     /// falls through to the existing `deferred_to_reaper` terminal).
-    /// Bounded by `deadline` so a hung provider cannot stretch the
-    /// saga past its wall-clock cap.
+    /// The claim ([`claim_patience`]) and the `IdP` call are bounded by
+    /// `deadline` so a hung provider cannot stretch the saga past its
+    /// wall-clock cap. The row delete is not, and the release of the claim
+    /// has its own limit ([`PATIENCE`]).
+    async fn attempt_stuck_row_compensation(
+        &self,
+        row: &TenantModel,
+        deadline: Instant,
+    ) -> Result<StuckRoot, DomainError> {
+        let patience = claim_patience(deadline);
+        let claim = claim_for_compensation(&*self.repo, row, patience);
+        let worker_id = match Self::claim_root(row.id, claim, "stuck_recovery").await {
+            CompensationClaim::Claimed(worker_id) => worker_id,
+            CompensationClaim::Active(_) | CompensationClaim::Gone => {
+                return Ok(StuckRoot::Changed);
+            }
+            CompensationClaim::Held => {
+                return Err(DomainError::Conflict {
+                    detail: format!("stuck root {} was not claimed", row.id),
+                });
+            }
+        };
+        let removed = self.remove_claimed_root(row, worker_id, deadline).await;
+        if removed.is_err() {
+            self.release_claim(row.id, worker_id).await;
+        }
+        removed.map(|()| StuckRoot::Removed)
+    }
+
+    /// [`Self::attempt_stuck_row_compensation`] after the claim: the `IdP`
+    /// part, then the row.
     #[allow(
         clippy::cognitive_complexity,
         reason = "flat dispatch over five IdP-deprovision outcomes; splitting hides the per-branch metric label + redacted warn log that mirrors `compensate_step3_failure`"
     )]
-    async fn attempt_stuck_row_compensation(
+    async fn remove_claimed_root(
         &self,
         row: &TenantModel,
+        worker_id: uuid::Uuid,
         deadline: Instant,
     ) -> Result<(), DomainError> {
         let scope = AccessScope::allow_all();
@@ -1790,7 +1984,7 @@ impl<R: TenantRepo> BootstrapService<R> {
             });
         }
         self.repo
-            .compensate_provisioning(&scope, row.id, None)
+            .compensate_provisioning(&scope, row.id, Some(worker_id))
             .await
     }
 }
@@ -1861,6 +2055,13 @@ fn handle_deferred_to_reaper_stuck(root: &TenantModel) -> DomainError {
 fn bounded_sleep(requested: Duration, deadline: Instant) -> Duration {
     let remaining = deadline.saturating_duration_since(Instant::now());
     requested.min(remaining)
+}
+
+/// How long the claim of a root may take. Not all of the time until
+/// `deadline`: that can be longer than a claim lasts, and the claim counts
+/// from the moment when it was sent.
+fn claim_patience(deadline: Instant) -> Duration {
+    PATIENCE.min(deadline.saturating_duration_since(Instant::now()))
 }
 
 // @cpt-begin:cpt-cf-account-management-dod-platform-bootstrap-audit-and-metrics:p1:inst-dod-bootstrap-invariant-telemetry
