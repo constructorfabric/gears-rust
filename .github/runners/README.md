@@ -96,6 +96,10 @@ Workflows that never run on a `push` to `main` (`api_contracts`, `e2e`, `fmt`,
 `gear-scoped-ci`, `gts-validation`) call the action without
 the key inputs and without an environment: they only read.
 
+The `clippy-features-plan` job of `ci.yml` also calls it without the key inputs
+and without an environment: it reads the manifests of the dependencies and
+compiles nothing.
+
 ## What the runner image provides
 
 On the self-hosted runners the toolchain and the tools come from the runner
