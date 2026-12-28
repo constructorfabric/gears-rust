@@ -432,10 +432,17 @@ pub trait TenantRepo: Send + Sync {
     /// * **`new_status` is `Deleted` or `Provisioning`** — both are
     ///   reachable only through the dedicated soft-delete /
     ///   provisioning flows. Returns [`DomainError::Conflict`].
+    /// * **The mode differs from `self_managed`** — the caller was
+    ///   authorized for that mode, and a conversion was committed
+    ///   since. Returns [`DomainError::Aborted`]: a retry is authorized
+    ///   for the mode the tenant has now. A conversion that took the
+    ///   tenant out of `scope` is answered as [`DomainError::NotFound`],
+    ///   as every later call of that caller is.
     async fn set_status(
         &self,
         scope: &AccessScope,
         tenant_id: Uuid,
+        self_managed: bool,
         new_status: TenantStatus,
         now: OffsetDateTime,
     ) -> Result<TenantModel, DomainError>;

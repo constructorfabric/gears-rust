@@ -289,6 +289,37 @@ fn the_unmutated_fixtures_are_valid() {
     }
 }
 
+/// The composite is governed by its larger leg while the refund leg is a new decision
+/// (`initiated`), and by the credit note alone once that leg only finishes a refund.
+#[test]
+fn a_composite_is_governed_by_the_credit_note_after_stage1() {
+    for (phase, refund_amount, note_amount, governed) in [
+        ("initiated", "900", "100", "900"),
+        ("initiated", "100", "900", "900"),
+        ("confirmed", "900", "100", "100"),
+        ("confirmed", "100", "900", "900"),
+    ] {
+        let spec = credit_note().amount.currency().clone();
+        let value = |text: &str| money(text, spec.code(), spec.scale());
+        let intent = ApprovalIntent::RefundWithCreditNote(RefundWithCreditNoteIntent {
+            refund: RefundIntent {
+                phase: phase.to_owned(),
+                amount: value(refund_amount),
+                ..refund()
+            },
+            credit_note: CreditNoteIntent {
+                amount: value(note_amount),
+                ..credit_note()
+            },
+        });
+        assert_eq!(
+            intent.amount().unwrap(),
+            Some(value(governed)),
+            "{phase}: refund {refund_amount}, credit note {note_amount}"
+        );
+    }
+}
+
 #[test]
 fn a_nested_amount_in_another_currency_is_a_currency_mismatch() {
     let other_code = |m: &PostedMoney| money(&m.amount().to_string(), "EUR", m.currency().scale());

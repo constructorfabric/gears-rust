@@ -261,6 +261,7 @@ async fn create_tenant_advisory_depth_threshold_emits_metric_and_succeeds() {
             deleted_at: None,
         };
         repo.insert_tenant_raw(model);
+        repo.seed_closure(Uuid::from_u128(0x1000), id, 0, TenantStatus::Active);
         prev = Some(id);
         deepest = id;
     }
@@ -1069,7 +1070,8 @@ async fn closure_invariants_are_preserved_across_self_managed_path() {
     svc.create_tenant(&ctx_for(root), mid_input)
         .await
         .expect("mid ok");
-    svc.create_tenant(&ctx_for(root), child_input(leaf, mid))
+    // Below the barrier only the self-managed tenant itself creates.
+    svc.create_tenant(&ctx_for(mid), child_input(leaf, mid))
         .await
         .expect("leaf ok");
 
@@ -2712,6 +2714,7 @@ async fn strict_mode_rejects_deep_child() {
             updated_at: now,
             deleted_at: None,
         });
+        repo.seed_closure(Uuid::from_u128(0x2000), id, 0, TenantStatus::Active);
         prev = Some(id);
         deepest = id;
     }

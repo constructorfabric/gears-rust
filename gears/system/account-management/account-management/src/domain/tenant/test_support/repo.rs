@@ -36,7 +36,8 @@ use crate::domain::error::DomainError;
 use crate::domain::tenant::closure::ClosureRow;
 use crate::domain::tenant::integrity::{IntegrityCategory, RepairReport, Violation};
 use crate::domain::tenant::model::{
-    ChildCountFilter, NewTenant, TenantAncestorRow, TenantModel, TenantStatus, erased_tenant_name,
+    ChildCountFilter, NewTenant, TenantAncestorRow, TenantModel, TenantStatus,
+    ensure_mode_unchanged, erased_tenant_name,
 };
 use crate::domain::tenant::repo::TenantRepo;
 use crate::domain::tenant::retention::{
@@ -1324,6 +1325,7 @@ impl TenantRepo for FakeTenantRepo {
         &self,
         scope: &AccessScope,
         tenant_id: Uuid,
+        self_managed: bool,
         new_status: TenantStatus,
         now: OffsetDateTime,
     ) -> Result<TenantModel, DomainError> {
@@ -1379,6 +1381,7 @@ impl TenantRepo for FakeTenantRepo {
                 ),
             });
         }
+        ensure_mode_unchanged(tenant_id, tenant.self_managed, self_managed)?;
         // Same-to-same: idempotent no-op (no `updated_at` bump).
         if tenant.status == new_status {
             return Ok(tenant.clone());

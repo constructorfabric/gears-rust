@@ -9704,14 +9704,14 @@
             "description": "The ex-tax line amount in major units (`>= 0`)."
           },
           "catalog_class": {
-            "description": "Catalog-supplied GL class (the default mapping); a known `AccountClass`\nliteral (e.g. `\"REVENUE\"`). `None` ⇒ no Catalog mapping.",
+            "description": "Catalog-supplied GL class (the default mapping). `\"REVENUE\"` is the only class\nan item may name; any other is a 400. `None` ⇒ no Catalog mapping.",
             "type": [
               "string",
               "null"
             ]
           },
           "contract_class": {
-            "description": "Contract-supplied GL class override; wins over `catalog_class`.",
+            "description": "Contract-supplied GL class override; wins over `catalog_class`. The same rule:\n`\"REVENUE\"` or `None`.",
             "type": [
               "string",
               "null"
@@ -10573,10 +10573,10 @@
         "type": "object"
       },
       "MappingCorrectionRequestDto": {
-        "description": "The `POST /journal-entries/{entryId}/mapping-corrections` request body: a\nstrict reversal of the mis-mapped original immediately followed by a\ncorrected re-post (`corrected_items` re-mapped to the right accounts). The\noriginal is the `{entryId}` path id; the tenant is the caller's auth context.",
+        "description": "The `POST /journal-entries/{entryId}/mapping-corrections` request body: a\nstrict reversal of the mis-mapped original together with a corrected re-post\n(`corrected_items` re-mapped to the right accounts). The original is the\n`{entryId}` path id and must hold a `SUSPENSE` line that waits for its mapping;\nthe tenant is the caller's auth context.",
         "properties": {
           "corrected_items": {
-            "description": "The corrected ex-tax lines, re-mapped to the right accounts.",
+            "description": "The corrected ex-tax lines, re-mapped to the right accounts. They replace the\noriginal's `REVENUE` and `SUSPENSE` lines and must add up to the same total;\nits receivable, tax and contract-liability lines stay as posted.",
             "items": {
               "$ref": "#/components/schemas/InvoiceItemDto"
             },
@@ -33048,7 +33048,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}/suspend": {
       "post": {
-        "description": "Flip the target tenant's `status` from `active` to `suspended`. Idempotent: a second call on an already-suspended row returns 200 with the same projection and does NOT bump `updated_at` (the service short-circuits on same-to-same inside the SERIALIZABLE write). AIP-136 specifies the colon-method shape `POST /tenants/{tenant_id}:suspend`, but axum 0.8.x pins `matchit = \"=0.8.4\"` which cannot split `{param}:suffix` in a single segment; this endpoint uses the in-tree sub-resource fallback until axum bumps matchit (PR https://github.com/tokio-rs/axum/pull/3702).",
+        "description": "Flip the target tenant's `status` from `active` to `suspended`. Idempotent: a second call on an already-suspended row returns 200 with the same projection and does NOT bump `updated_at` (the service short-circuits on same-to-same inside the SERIALIZABLE write). The status of a managed tenant is its parent's to change: without `update` on the parent the answer is 403. AIP-136 specifies the colon-method shape `POST /tenants/{tenant_id}:suspend`, but axum 0.8.x pins `matchit = \"=0.8.4\"` which cannot split `{param}:suffix` in a single segment; this endpoint uses the in-tree sub-resource fallback until axum bumps matchit (PR https://github.com/tokio-rs/axum/pull/3702).",
         "operationId": "account_management.suspend_tenant",
         "parameters": [
           {
@@ -33166,7 +33166,7 @@
     },
     "/account-management/v1/tenants/{tenant_id}/unsuspend": {
       "post": {
-        "description": "Flip the target tenant's `status` from `suspended` back to `active`. Idempotent on already-active rows (same short-circuit as `suspend_tenant`). Sub-resource fallback for the AIP-136 colon-method -- same axum/matchit constraint as the `suspend` endpoint.",
+        "description": "Flip the target tenant's `status` from `suspended` back to `active`. Idempotent on already-active rows (same short-circuit as `suspend_tenant`), and allowed to the same callers. Sub-resource fallback for the AIP-136 colon-method -- same axum/matchit constraint as the `suspend` endpoint.",
         "operationId": "account_management.unsuspend_tenant",
         "parameters": [
           {
@@ -41095,7 +41095,7 @@
     },
     "/bss-ledger/v1/journal-entries/{entryId}/mapping-corrections": {
       "post": {
-        "description": "Clears the mis-mapped original `{entryId}` with a strict reversal, then re-posts the corrected lines (MAPPING_CORRECTION, keyed on the invoice id + a stable correction id so a retry replays). The tenant is the caller's own.",
+        "description": "Clears the mis-mapped original `{entryId}` with a strict reversal and re-posts it with the corrected items (MAPPING_CORRECTION, keyed on the invoice id + a stable correction id so a retry replays). Both post together or neither does. The original must hold a SUSPENSE line that waits for its mapping, and `corrected_items` must add up to the item lines they replace (400 otherwise): a correction changes a mapping, never an amount. At or above the tenant's dual-control threshold it waits for a second approver (409 DUAL_CONTROL_REQUIRED). The tenant is the caller's own.",
         "operationId": "bss_ledger.correct_mapping",
         "parameters": [
           {
@@ -41180,6 +41180,16 @@
               }
             },
             "description": "Not Found"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "500": {
             "content": {
@@ -44072,7 +44082,7 @@
     },
     "/bss-ledger/v1/refund-with-credit-note": {
       "post": {
-        "description": "Posts a S5 refund AND its paired S3 credit note in ONE transaction as two linked entries (K-3) for the seller named by the body's refund `tenant_id` — both commit or neither, so AR is never overstated between them. The refund is gated over D2 like a plain stage-1 (the credit note rides the same approval; a high-value composite routes to dual-control as a unit, 409). A split-ambiguous / over-headroom credit note, an over-refund cap, or a closed account rolls the WHOLE composite back. The refund's origin settlement MUST resolve (a composite refunds a real payment — an absent origin is a 404, NOT a quarantine).",
+        "description": "Posts a S5 refund AND its paired S3 credit note in ONE transaction as two linked entries (K-3) for the seller named by the body's refund `tenant_id` — both commit or neither, so AR is never overstated between them. The composite is gated over D2 as a unit (409) in every phase it accepts: on the larger of the two amounts at `initiated`, on the credit note at `confirmed`. A split-ambiguous / over-headroom credit note, an over-refund cap, or a closed account rolls the WHOLE composite back. The refund's origin settlement MUST resolve (a composite refunds a real payment — an absent origin is a 404, NOT a quarantine).",
         "operationId": "bss_ledger.post_refund_with_credit_note",
         "requestBody": {
           "content": {
@@ -44135,6 +44145,16 @@
               }
             },
             "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "500": {
             "content": {
@@ -44346,7 +44366,7 @@
         }
       },
       "post": {
-        "description": "Records one phase of a PSP refund for the seller named by the body's `tenant_id` — the money-out side that unwinds a settled receipt (Pattern A on-account DR UNALLOCATED, or Pattern B restore-AR DR AR; stage-1 CR REFUND_CLEARING, stage-2 DR REFUND_CLEARING / CR CASH_CLEARING; NEVER DR CONTRACT_LIABILITY). Idempotent on `(psp_refund_id, phase)`: a re-post returns the prior posting reference (200) instead of a new one (201). A refund whose returned cash crosses the tenant's D2 threshold routes to dual-control (409 DUAL_CONTROL_REQUIRED). A refund whose origin payment has no resolvable settlement is QUARANTINED (202 refund-quarantined) — never posted; it only ever posts after an explicit de-quarantine that re-validates the caps + the then-current threshold + the dispute state. An over-refund past the settled/allocated cap is rejected (REFUND_EXCEEDS_SETTLED / REFUND_EXCEEDS_ALLOCATED).",
+        "description": "Records one phase of a PSP refund for the seller named by the body's `tenant_id` — the money-out side that unwinds a settled receipt (Pattern A on-account DR UNALLOCATED, or Pattern B restore-AR DR AR; stage-1 CR REFUND_CLEARING, stage-2 DR REFUND_CLEARING / CR CASH_CLEARING; NEVER DR CONTRACT_LIABILITY). Idempotent on `(psp_refund_id, phase)`: a re-post returns the prior posting reference (200) instead of a new one (201). `confirmed` / `rejected` / `voided` / `unknown_final` finish the refund its `initiated` phase recorded: only one of them is accepted, while that two-stage refund is open, and its payment, amount, pattern, invoice, payer, `two_stage` and `direction` must be the recorded ones (400 otherwise). A refund whose returned cash crosses the tenant's D2 threshold routes to dual-control (409 DUAL_CONTROL_REQUIRED). A refund whose origin payment has no resolvable settlement is QUARANTINED (202 refund-quarantined) — never posted; it only ever posts after an explicit de-quarantine that re-validates the caps + the then-current threshold + the dispute state. An over-refund past the settled/allocated cap is rejected (REFUND_EXCEEDS_SETTLED / REFUND_EXCEEDS_ALLOCATED).",
         "operationId": "bss_ledger.post_refund",
         "requestBody": {
           "content": {
@@ -44419,6 +44439,16 @@
               }
             },
             "description": "Forbidden"
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "500": {
             "content": {

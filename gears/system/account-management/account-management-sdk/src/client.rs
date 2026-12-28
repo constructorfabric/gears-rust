@@ -99,7 +99,8 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     ///
     /// * `PermissionDenied` (HTTP 403) -- caller is not authorized to
     ///   create a tenant under `parent_id`.
-    /// * `InvalidArgument` (HTTP 400) -- parent missing / inactive,
+    /// * `InvalidArgument` (HTTP 400) -- parent missing / inactive or
+    ///   outside the caller's scope (answered as a missing one),
     ///   invalid normalized name, target type incompatible, depth ceiling exceeded.
     /// * `Unimplemented` (HTTP 501) -- the configured `IdP` plugin
     ///   reports the operation as unsupported.
@@ -195,9 +196,15 @@ pub trait AccountManagementClient: Send + Sync + 'static {
     /// the same tenant projection. `Deleted` tenants are rejected as
     /// `FailedPrecondition` (lifecycle is terminal during retention).
     ///
+    /// The status of a managed tenant is its parent's to change: the
+    /// caller must be allowed to update the parent as well. A
+    /// self-managed tenant changes its own.
+    ///
     /// # Errors
     ///
-    /// * `PermissionDenied` / `NotFound` -- see [`Self::get_tenant`].
+    /// * `PermissionDenied` (HTTP 403) -- also when the parent of a
+    ///   managed tenant is outside the caller's scope.
+    /// * `NotFound` -- see [`Self::get_tenant`].
     /// * `FailedPrecondition` (HTTP 400) -- target tenant is in
     ///   `Deleted` status.
     async fn suspend_tenant(
@@ -208,11 +215,12 @@ pub trait AccountManagementClient: Send + Sync + 'static {
 
     /// Transition `id` from `Suspended` back to `Active`. Calling on
     /// an already-`Active` tenant is an idempotent no-op. `Deleted`
-    /// tenants are rejected as `FailedPrecondition`.
+    /// tenants are rejected as `FailedPrecondition`. Who may call it is
+    /// as for [`Self::suspend_tenant`].
     ///
     /// # Errors
     ///
-    /// * `PermissionDenied` / `NotFound` -- see [`Self::get_tenant`].
+    /// * `PermissionDenied` / `NotFound` -- see [`Self::suspend_tenant`].
     /// * `FailedPrecondition` (HTTP 400) -- target tenant is in
     ///   `Deleted` status.
     async fn unsuspend_tenant(
