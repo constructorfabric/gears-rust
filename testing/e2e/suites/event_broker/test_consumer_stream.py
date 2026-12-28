@@ -582,6 +582,27 @@ async def test_heartbeat_frame_arrives_on_idle_stream(api, test_env):
     print(f"idle heartbeat intervals (s): {intervals}")
 
 
+@pytest.mark.timeout(45, func_only=True)
+async def test_a_subscription_without_interests_opens_with_an_empty_topology(api):
+    async with api() as client:
+        group_id = await _live_group(client)
+        joined = await client.post("/subscriptions", json={
+            "consumer_group": group_id,
+            "client_agent": "e2e-test",
+            "interests": [],
+        })
+        _check_owner_request(joined)
+        assert joined.status_code == 201, joined.text
+        sub_id = _created_subscription_id(joined)
+
+    async with _live_stream(api, sub_id) as response:
+        assert response.headers["content-type"] == "text/event-stream"
+        reader = SseFrameReader(response)
+        frame = await _live_sse_frame(reader, asyncio.get_running_loop().time() + 5)
+        assert frame == {"kind": "topology", "topology_version": 1, "assigned": []}
+        assert type(frame["topology_version"]) is int
+
+
 @pytest.mark.timeout(20, func_only=True)
 async def test_topology_frame_on_rebalance(api, test_env):
     """scenario: consumer/stream/1.03-positive-stream-topology-frame-on-rebalance.md"""

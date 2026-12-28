@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import json
 import os
@@ -33,16 +34,23 @@ OWNER_TENANT = "00000000-0000-0000-0000-000000000002"
 TOPIC_SCHEMA = "gts.cf.core.events.topic.v1~"
 EVENT_SCHEMA = "gts.cf.core.events.event.v1~"
 _PLUGIN_BASE = "gts.cf.toolkit.plugins.plugin.v1~cf.core."
-_REQUIRED_ENTITIES = {
-    _PLUGIN_BASE + "authz_resolver.plugin.v1~cf.e2e.eb_test_policy.plugin.v1": "instance",
-    _PLUGIN_BASE + "authz_resolver.plugin.v1~cf.builtin.tr_authz_resolver.plugin.v1": "instance",
-    _PLUGIN_BASE + "authn_resolver.plugin.v1~cf.builtin.static_authn_resolver.plugin.v1": (
-        "instance"
-    ),
-    _PLUGIN_BASE + "tenant_resolver.plugin.v1~cf.builtin.static_tenant_resolver.plugin.v1": (
-        "instance"
-    ),
-}
+_REQUIRED_PLUGINS = tuple(
+    {"id": _PLUGIN_BASE + suffix, "vendor": vendor, "priority": priority, "properties": {}}
+    for suffix, vendor, priority in (
+        ("authz_resolver.plugin.v1~cf.e2e.eb_test_policy.plugin.v1", "e2e", 100),
+        ("authz_resolver.plugin.v1~cf.builtin.tr_authz_resolver.plugin.v1", "fixture-shipped", 1),
+        (
+            "authn_resolver.plugin.v1~cf.builtin.static_authn_resolver.plugin.v1",
+            "constructorfabric",
+            100,
+        ),
+        (
+            "tenant_resolver.plugin.v1~cf.builtin.static_tenant_resolver.plugin.v1",
+            "fixture-tenants",
+            100,
+        ),
+    )
+)
 REGISTRY_PATH = "/types-registry/v2/platform/entities"
 STARTUP_TIMEOUT = 30.0
 PEER_CALL_TIMEOUT = 3.0
@@ -70,6 +78,11 @@ def _artifact(variable: str) -> Path:
     if not path.is_file() or not os.access(path, os.X_OK):
         raise RuntimeError(f"{variable} must select an executable file")
     return path
+
+
+def _credential_forms(secret: str) -> tuple[str, str]:
+    """The credential as text, and as gRPC binary metadata carries it: base64 without padding."""
+    return secret, base64.b64encode(secret.encode()).decode().rstrip("=")
 
 
 def replace_once(text: str, old: str, new: str) -> str:
@@ -266,6 +279,8 @@ class FlightControlBrokerEnv:
         sidecars: dict | None = None,
         health_path: str = "/readyz",
         refusal: bool = False,
+        fixture_auth: bool = True,
+        broker_env: dict[str, str] | None = None,
     ):
         self._binaries = (_artifact("E2E_BINARY"), _artifact("E2E_FLIGHT_CONTROL_BINARY"))
         if self._binaries[0].samefile(self._binaries[1]):
@@ -290,6 +305,8 @@ class FlightControlBrokerEnv:
         self._additional_grants = list(additional_grants)
         self._health_path = health_path
         self._refusal = refusal
+        self._fixture_auth = fixture_auth
+        self._broker_env = dict(broker_env or {})
         self._workload = secrets.token_hex(32)
         core = json.loads(_CORE_CONFIG.read_text(encoding="utf-8"))
         self._secrets = (
@@ -322,7 +339,8 @@ class FlightControlBrokerEnv:
 
     def redact(self, message: str) -> str:
         for secret in self._secrets:
-            message = message.replace(secret, "[redacted]")
+            for form in _credential_forms(secret):
+                message = message.replace(form, "[redacted]")
         return re.sub(r"(://[^\s/:]+:)[^\s@]+@", r"\1[redacted]@", message)
 
     def log(self, role: str = "broker") -> str:
@@ -387,14 +405,44 @@ class FlightControlBrokerEnv:
         with httpx.Client(
             base_url=self.flight_control_base_url, headers=self.platform_headers, trust_env=False,
         ) as client:
-            for gts_id, kind in _REQUIRED_ENTITIES.items():
-                self._read_active(client, gts_id, kind, deadline)
+            for document in _REQUIRED_PLUGINS:
+                gts_id = document["id"]
+                entity = self._read_active(client, gts_id, "instance", deadline)
+                assert entity == registry_entity(document), f"{gts_id} plugin document: {entity}"
+            self._check_base_schemas_absent(client, deadline)
         print(
             f"Core admitted pid={self.core_pid} exe={self._core.binary} "
             f"http={self.flight_control_base_url} grpc={self.directory_endpoint} "
             f"elapsed={time.monotonic() - self._core.started:.3f}s",
             flush=True,
         )
+
+    def _check_base_schemas_absent(self, client: httpx.Client, deadline: float) -> None:
+        """Check the registry holds no base schema before the broker starts.
+
+        What `_admit_documents` reads later was then published by the broker.
+        """
+        for gts_id in (EVENT_SCHEMA, TOPIC_SCHEMA):
+            response = client.get(
+                f"{REGISTRY_PATH}/{gts_id}", params={"$select": "content"},
+                headers={"traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"},
+                timeout=_call_timeout(deadline),
+            )
+            answer = (
+                response.status_code, response.headers.get("content-type"), response.json(),
+            )
+            assert answer == (404, "application/problem+json", {
+                "type": "gts://gts.cf.core.errors.err.v1~cf.core.err.not_found.v1~",
+                "title": "Not Found",
+                "status": 404,
+                "detail": f"No entity with GTS ID: {gts_id}",
+                "instance": f"{REGISTRY_PATH}/{gts_id}",
+                "trace_id": "0123456789abcdef0123456789abcdef",
+                "context": {
+                    "resource_type": "gts.cf.core.types_registry.entity.v1~",
+                    "resource_name": gts_id,
+                },
+            }), f"{gts_id} before the broker starts: {answer}"
 
     def _read_active(self, client, gts_id: str, kind: str, deadline: float) -> dict:
         while True:
@@ -475,7 +523,7 @@ class FlightControlBrokerEnv:
             for item in self._items
         ], self.redact(polled.text)
 
-    def _wait_for_catalogue(self, deadline: float) -> None:
+    def wait_for_catalogue(self, deadline: float) -> None:
         with httpx.Client(
             base_url=f"{self.base_url}/event-broker/v1",
             headers={"Authorization": f"Bearer {OWNER_TOKEN}"},
@@ -550,13 +598,15 @@ class FlightControlBrokerEnv:
     def _start_broker(self) -> None:
         self._core.require_live()
         self._attempt += 1
+        args = ["--e2e-flight-control", "run"] if self._fixture_auth else ["run"]
         self._broker = _Child(
             self._binaries[0], self.broker_home / "config.yaml",
-            self.broker_home / f"broker-{self._attempt}.log", ["--e2e-flight-control", "run"],
+            self.broker_home / f"broker-{self._attempt}.log", args,
             {
                 # The Core gRPC hub serves the directory and private bridge.
                 "TOOLKIT_DIRECTORY_ENDPOINT": self.directory_endpoint,
                 "E2E_FLIGHT_CONTROL_ENDPOINT": self.directory_endpoint,
+                **self._broker_env,
             },
         )
         if not self._refusal:
@@ -567,7 +617,7 @@ class FlightControlBrokerEnv:
             # through route attachment with the backend unavailable.
             if self._health_path == "/readyz":
                 self._wait_for_ingest_outbox(deadline)
-                self._wait_for_catalogue(deadline)
+                self.wait_for_catalogue(deadline)
 
     def _wait_for_ingest_outbox(self, deadline: float) -> None:
         # Specification refresh can provision topics while ingest still awaits
@@ -618,6 +668,9 @@ class FlightControlBrokerEnv:
                     pass
                 _pause_until(deadline, f"Event Broker did not answer 200 at {path}")
 
+    def signal_broker(self, signum: int) -> None:
+        self._broker._signal(signum)
+
     def wait_for_broker_exit(self, timeout: float) -> int:
         return self._broker.wait(timeout)
 
@@ -658,8 +711,13 @@ class FlightControlBrokerEnv:
 
     def _check_no_credential_was_logged(self) -> None:
         """Fail naming each file and its line numbers, never the text of a line."""
-        workload, *tokens = (secret.encode() for secret in self._secrets)
-        credentials = {"workload secret": [workload], "bearer token": tokens}
+        workload, *tokens = (
+            tuple(form.encode() for form in _credential_forms(secret)) for secret in self._secrets
+        )
+        credentials = {
+            "workload secret": workload,
+            "bearer token": [form for forms in tokens for form in forms],
+        }
         leaks = []
         for home in (self.broker_home, self.core_home):
             # A rotated log has a timestamp after its `.log` suffix.

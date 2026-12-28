@@ -2546,14 +2546,25 @@ mod request_limits {
             .expect("publish routes");
         let outer = build_outer_router(Arc::clone(&server.readiness), server.late.clone());
         let result = AssertUnwindSafe(async {
-            for (path, expected) in [("/healthz", "ok"), ("/.well-known/openapi.json", openapi)] {
+            for (path, content_type, expected) in [
+                ("/healthz", "text/plain; charset=utf-8", "ok"),
+                ("/.well-known/openapi.json", "application/json", openapi),
+            ] {
                 let probe = request(Method::GET, path)
                     .header(CONTENT_LENGTH, 5)
                     .body(Body::from("abcde"))
                     .unwrap();
+                let response = send(outer.clone(), probe).await;
+                let actual_type = response.headers()[CONTENT_TYPE].clone();
+                let (status, body) = read(response).await;
                 assert_eq!(
-                    read(send(outer.clone(), probe).await).await,
-                    (StatusCode::OK, Bytes::copy_from_slice(expected.as_bytes()))
+                    (status, actual_type, body),
+                    (
+                        StatusCode::OK,
+                        axum::http::HeaderValue::from_static(content_type),
+                        Bytes::copy_from_slice(expected.as_bytes())
+                    ),
+                    "{path}"
                 );
             }
             assert_eq!(

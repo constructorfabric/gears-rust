@@ -103,6 +103,7 @@ async def test_invalid_bearer_token_returns_401(api):
         "trace_id": "0123456789abcdef0123456789abcdef",
         "context": {"reason": "AUTHN_FAILED"},
     }
+    assert UNKNOWN_TOKEN not in " ".join(resp.headers.values())
 
 
 async def _join_keyed_window(client, tenant):
