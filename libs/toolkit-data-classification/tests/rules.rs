@@ -765,6 +765,99 @@ fn a_ref_in_an_embedded_document_stays_in_it() {
     );
 }
 
+#[test]
+fn a_ref_in_a_nested_embedded_document_stays_in_the_innermost_one() {
+    let name = json!({ "$ref": "#/$defs/Name" });
+    let item = json!({
+        "$id": "http://example.com/item",
+        "$defs": { "Name": field("secret") },
+        "properties": { "name": name }
+    });
+    let order = json!({
+        "$id": "http://example.com/order",
+        "$defs": { "Name": field("pii"), "Item": item },
+        "properties": { "name": name, "item": { "$ref": "#/$defs/Item" } }
+    });
+    let schema = json!({
+        "$id": "http://example.com/root",
+        "$defs": { "Name": field("public"), "Order": order },
+        "properties": { "name": name, "order": { "$ref": "#/$defs/Order" } }
+    });
+    let classification = SchemaClassification::new(schema);
+    let shown_to = |visible| {
+        let mut value = json!({ "name": "a", "order": { "name": "b", "item": { "name": "c" } } });
+        classification
+            .redact("", &mut value, visible, &Value::Null)
+            .unwrap();
+        value
+    };
+
+    assert_eq!(
+        shown_to(DataClass::Public),
+        json!({ "name": "a", "order": { "name": null, "item": { "name": null } } })
+    );
+    assert_eq!(
+        shown_to(DataClass::Pii),
+        json!({ "name": "a", "order": { "name": "b", "item": { "name": null } } })
+    );
+}
+
+/// A name of 64 KiB is a part of the location of every field below it.
+#[test]
+fn a_long_name_alone_does_not_stop_the_inspection() {
+    let name = "a".repeat(64 << 10);
+    let inner = object(json!({ "email": field("pii"), "id": { "type": "string" } }));
+    let schema = object(json!({ name.clone(): inner }));
+
+    let inspection = SchemaClassification::new(schema).inspect("");
+
+    assert_eq!(inspection.issues, []);
+    assert_eq!(inspection.strictest, DataClass::Pii);
+    assert_eq!(inspection.unclassified, [format!("/{name}/id")]);
+}
+
+/// The locations of 5,000 fields below a name of 64 KiB would need 300 MiB.
+#[test]
+fn many_fields_below_a_long_name_are_not_inspected() {
+    let name = "a".repeat(64 << 10);
+    let fields: serde_json::Map<_, _> = (0..5_000)
+        .map(|index| (index.to_string(), json!({ "type": "string" })))
+        .collect();
+    let schema = object(json!({ name: object(fields.into()) }));
+
+    let inspection = SchemaClassification::new(schema).inspect("");
+
+    assert_eq!(inspection.strictest, DataClass::Secret);
+    assert_eq!(
+        into_pairs(inspection.issues),
+        [(String::new(), IssueKind::TooManyFields)]
+    );
+    assert!(inspection.unclassified.is_empty());
+}
+
+/// The locations of 5,000 misprints below a name of 64 KiB would need 300 MiB.
+#[test]
+fn the_linter_stops_if_the_locations_of_its_issues_are_too_large() {
+    let name = "a".repeat(64 << 10);
+    let fields: serde_json::Map<_, _> = (0..5_000)
+        .map(|index| {
+            (
+                index.to_string(),
+                json!({ "x-cf-data-clasification": "pii" }),
+            )
+        })
+        .collect();
+    let schema = object(json!({ name: object(fields.into()) }));
+
+    let issues = lint_schema(&schema);
+
+    let size: usize = issues.iter().map(|issue| issue.to_string().len()).sum();
+    assert!(size < 80 << 20, "the issues have {size} bytes");
+    let last = issues.last().unwrap();
+    assert_eq!(last.kind, IssueKind::TooManyFields);
+    assert_eq!(last.location, IssueLocation::Schema(String::new()));
+}
+
 /// `\w` matches only ASCII letters in a JSON Schema, but all letters in Rust.
 #[test]
 fn a_pattern_that_rust_reads_differently_does_not_lose_a_class() {

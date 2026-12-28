@@ -268,7 +268,8 @@ pub enum IssueKind {
     /// This value stands in the place of a schema. It can be a class that somebody
     /// wrote without the keyword.
     NotASchema(String),
-    /// The schema describes so many fields that not all of them were inspected.
+    /// The schema describes so many fields, or their paths are so long, that not
+    /// all of them were inspected.
     TooManyFields,
     /// The schema does not declare the inspected root.
     RootNotFound,
@@ -332,7 +333,9 @@ impl fmt::Display for Issue {
                 write!(f, "the value of `{found}` has a wrong JSON type")
             }
             IssueKind::NotASchema(found) => write!(f, "`{found}` is not a schema"),
-            IssueKind::TooManyFields => f.write_str("the schema has too many fields to inspect"),
+            IssueKind::TooManyFields => {
+                f.write_str("the schema has too many fields, or too long paths, to inspect")
+            }
             IssueKind::RootNotFound => f.write_str("the schema does not declare this path"),
             IssueKind::UnusablePattern(found, problem) => write!(
                 f,
@@ -413,7 +416,14 @@ fn pointer_segments(pointer: &str) -> impl Iterator<Item = String> + '_ {
 
 /// `base` extended by one segment.
 fn join_pointer(base: &str, segment: &str) -> String {
-    format!("{base}/{}", escape_segment(segment))
+    let segment = escape_segment(segment);
+    // Exactly as large as needed: a text that grows step by step can reserve twice
+    // the size of a long `base`.
+    let mut pointer = String::with_capacity(base.len() + 1 + segment.len());
+    pointer.push_str(base);
+    pointer.push('/');
+    pointer.push_str(&segment);
+    pointer
 }
 
 fn escape_segment(segment: &str) -> String {

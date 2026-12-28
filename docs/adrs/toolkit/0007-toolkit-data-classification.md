@@ -357,10 +357,16 @@ No gear must change anything now. Types without classes work as before.
 * Everything behind a `$dynamicRef` or `$recursiveRef` is hidden, because the library cannot follow them.
 * A gear should keep a `SchemaClassification` for each GTS type and not build it for each value.
 * Good, because the library reads each schema once, in linear time and without recursion over its references. A
-  schema with very many combinations cannot stop a gear. `inspect` stops after 10,000 fields and reports it. A
-  pattern that needs too much memory is not used, and `lint_schema` reports it. `redact` hides the whole
-  document and returns an error if the paths that it returns need more than 64 MiB, or if the schema does not
-  declare the root.
+  schema with very many combinations cannot stop a gear. The memory that a `SchemaClassification` keeps grows
+  with the size of the schema and not faster: a node keeps a number and no copy of its location, also in an
+  embedded document with its own `$id`. A pattern that needs too much memory is not used, and `lint_schema`
+  reports it.
+* Good, because the paths that the library builds have one budget of 64 MiB. A path contains the names above
+  its field, so many fields below one very long name need much more memory than the schema itself. `inspect`
+  stops after 10,000 fields, or before its paths need more than the budget. It then reports `TooManyFields` and
+  says that the strictest class is `secret`. `lint_schema` stops in the same way and reports the same issue.
+  `redact` hides the whole document and returns an error if the paths that it returns need more than the budget,
+  or if the schema does not declare the root.
 
 ### Confirmation
 

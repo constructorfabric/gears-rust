@@ -62,9 +62,13 @@ pub struct SchemaClassification {
     /// Names in the schema that are unknown keywords of the platform when they are
     /// used as a keyword.
     unknown_keywords: HashSet<String>,
-    /// Where the document starts that a `$ref` belongs to, for each node inside an
-    /// embedded document with its own `$id`.
-    bases: HashMap<usize, String>,
+    /// The embedded documents with their own `$id`. A `$ref` belongs to the
+    /// innermost one around it.
+    documents: Vec<Document>,
+    /// The index in `documents` for each node inside an embedded document. A node
+    /// keeps only this number: a copy of the location for every node needs the
+    /// size of the schema multiplied by itself.
+    bases: HashMap<usize, usize>,
     /// The strictest class in a node, in everything below it, and in what it refers
     /// to. Nodes without a class are missing. This and the next field are computed
     /// once: a schema can combine its nodes in more ways than anybody can visit.
@@ -77,11 +81,23 @@ pub struct SchemaClassification {
     never: HashSet<usize>,
 }
 
+/// An embedded document with its own `$id`.
+#[derive(Debug, Clone)]
+struct Document {
+    /// The document around this one, if that is not the whole schema.
+    parent: Option<usize>,
+    /// The JSON Pointer of this document in `parent`, or in the whole schema. All
+    /// of them together are never longer than the names in the schema.
+    location: String,
+}
+
 /// How many fields [`SchemaClassification::inspect`] visits. A type has far fewer.
 const MAX_INSPECTED_FIELDS: usize = 10_000;
 
-/// The size of all paths together that [`SchemaClassification::redact`] returns.
-const MAX_SIZE_OF_PATHS: usize = 64 << 20;
+/// The size of all paths together that [`SchemaClassification::redact`] returns,
+/// that [`SchemaClassification::inspect`] builds, and that
+/// [`lint_schema`](crate::lint_schema) reports.
+pub const MAX_SIZE_OF_PATHS: usize = 64 << 20;
 
 /// How many `patternProperties` are compiled, and the size of each. A few characters
 /// can describe a pattern that needs megabytes.
@@ -102,6 +118,7 @@ impl SchemaClassification {
             patterns: HashMap::new(),
             misprints: HashSet::new(),
             unknown_keywords: HashSet::new(),
+            documents: Vec::new(),
             bases: HashMap::new(),
             strictest: HashMap::new(),
             strictest_part: HashMap::new(),
@@ -109,7 +126,7 @@ impl SchemaClassification {
             never: HashSet::new(),
         };
         let mut nodes = Vec::new();
-        classification.collect(&schema, &mut String::new(), "", &mut nodes);
+        classification.collect(&schema, &mut String::new(), None, 0, &mut nodes);
         classification.collect_classes(&nodes);
         classification.collect_closed(&nodes);
         classification
@@ -144,6 +161,12 @@ impl SchemaClassification {
     }
 
     /// Lists mistakes, the fields without a class, and the strictest class.
+    ///
+    /// It stops after 10,000 fields, and before the paths in its result need more
+    /// than 64 MiB. The second limit needs very long names: a path contains all
+    /// names above its field. The result then has the issue
+    /// [`IssueKind::TooManyFields`] with an empty location, its strictest class is
+    /// `secret`, and its lists are not complete.
     #[must_use]
     pub fn inspect(&self, root: &str) -> Inspection {
         let mut inspector = Inspector::new(self);
@@ -314,13 +337,15 @@ impl SchemaClassification {
             })
     }
 
-    /// Finds the names and all nodes of the document. `base` is the location of the
-    /// innermost document with an `$id` around `value`.
+    /// Finds the names and all nodes of the document. `base` is the innermost
+    /// embedded document with an `$id` around `value`, and `base_len` is the length
+    /// of its location in `location`.
     fn collect<'a>(
         &mut self,
         value: &'a Value,
         location: &mut String,
-        base: &str,
+        mut base: Option<usize>,
+        mut base_len: usize,
         nodes: &mut Vec<&'a Node>,
     ) {
         match value {
@@ -330,9 +355,18 @@ impl SchemaClassification {
                     .get("$id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.starts_with('#'));
-                let base = if has_id { &location.clone() } else { base };
-                if !base.is_empty() {
-                    self.bases.insert(address(map), base.to_owned());
+                // The whole schema is no embedded document.
+                if has_id && !location.is_empty() {
+                    let index = self.documents.len();
+                    self.documents.push(Document {
+                        parent: base,
+                        location: location.get(base_len..).unwrap_or_default().to_owned(),
+                    });
+                    base = Some(index);
+                    base_len = location.len();
+                }
+                if let Some(base) = base {
+                    self.bases.insert(address(map), base);
                 }
                 for pattern in object(map, "patternProperties")
                     .into_iter()
@@ -353,17 +387,21 @@ impl SchemaClassification {
                     } else if is_unknown_platform_keyword(name) {
                         self.unknown_keywords.insert(name.clone());
                     }
+                    // The one buffer is extended, so that a long location is not
+                    // copied for every node below it.
                     let length = location.len();
-                    *location = join_pointer(location, name);
-                    self.collect(value, location, base, nodes);
+                    location.push('/');
+                    location.push_str(&escape_segment(name));
+                    self.collect(value, location, base, base_len, nodes);
                     location.truncate(length);
                 }
             }
             Value::Array(items) => {
                 for (index, item) in items.iter().enumerate() {
                     let length = location.len();
-                    *location = join_pointer(location, &index.to_string());
-                    self.collect(item, location, base, nodes);
+                    location.push('/');
+                    location.push_str(&index.to_string());
+                    self.collect(item, location, base, base_len, nodes);
                     location.truncate(length);
                 }
             }
@@ -673,11 +711,27 @@ impl SchemaClassification {
             .decode_utf8()
             .ok()
             .filter(|pointer| pointer.is_empty() || pointer.starts_with('/'))?;
-        let target = match self.bases.get(&address(node)) {
-            Some(base) => self.schema.pointer(&format!("{base}{pointer}")),
-            None => self.schema.pointer(&pointer),
-        };
-        target.filter(|schema| schema.is_object() || schema.is_boolean())
+        self.document_of(node)?
+            .pointer(&pointer)
+            .filter(|schema| schema.is_object() || schema.is_boolean())
+    }
+
+    /// The document that a `$ref` of `node` belongs to: the innermost embedded
+    /// document with an `$id` around it, or the whole schema.
+    fn document_of(&self, node: &Node) -> Option<&Value> {
+        // From the innermost document to the outermost one.
+        let mut locations = Vec::new();
+        let mut next = self.bases.get(&address(node)).copied();
+        while let Some(index) = next {
+            let document = self.documents.get(index)?;
+            locations.push(document.location.as_str());
+            next = document.parent;
+        }
+        let mut document = &*self.schema;
+        for location in locations.iter().rev() {
+            document = document.pointer(location)?;
+        }
+        Some(document)
     }
 
     /// Whether `name` matches `pattern`. `None` if this is not certain, because Rust
@@ -1212,6 +1266,9 @@ struct Inspector<'a> {
     classification: &'a SchemaClassification,
     /// Places that were visited, so recursive types end.
     seen: HashSet<(Vec<*const Node>, Option<DataClass>)>,
+    /// The size of all locations that were built. A few fields below a long name
+    /// need the length of the name for each of them.
+    size_of_locations: usize,
     result: Inspection,
 }
 
@@ -1220,6 +1277,7 @@ impl<'a> Inspector<'a> {
         Self {
             classification,
             seen: HashSet::new(),
+            size_of_locations: 0,
             result: Inspection::default(),
         }
     }
@@ -1239,10 +1297,11 @@ impl<'a> Inspector<'a> {
         while let Some((place, location)) = queue.pop() {
             visited += 1;
             let children = self.visit(&place, &location);
-            queue.extend(children.into_iter().rev());
+            let fits = children.is_some();
+            queue.extend(children.into_iter().flatten().rev());
             // Every place in the queue is visited later, so it counts already. A
             // schema with many properties in each object fills the queue fast.
-            if visited + queue.len() > MAX_INSPECTED_FIELDS {
+            if !fits || visited + queue.len() > MAX_INSPECTED_FIELDS {
                 self.report("", IssueKind::TooManyFields);
                 self.result.strictest = DataClass::Secret;
                 return;
@@ -1250,8 +1309,21 @@ impl<'a> Inspector<'a> {
         }
     }
 
-    /// Returns the children, if they were not visited before.
-    fn visit(&mut self, place: &Place<'a>, location: &str) -> Vec<(Place<'a>, String)> {
+    /// Counts `size` bytes of locations. Returns `false` if all locations together
+    /// are then too large to build.
+    fn fits(&mut self, size: usize) -> bool {
+        self.size_of_locations = self.size_of_locations.saturating_add(size);
+        self.size_of_locations <= MAX_SIZE_OF_PATHS
+    }
+
+    /// Returns the children, if they were not visited before. `None` if the
+    /// locations are too large.
+    fn visit(&mut self, place: &Place<'a>, location: &str) -> Option<Vec<(Place<'a>, String)>> {
+        // The result gets a copy of the location for each of these.
+        let copies = place.issues.len() + usize::from(place.is_unclassified());
+        if !self.fits(location.len().saturating_mul(copies)) {
+            return None;
+        }
         for issue in &place.issues {
             self.report(location, issue.clone());
         }
@@ -1266,18 +1338,14 @@ impl<'a> Inspector<'a> {
         if !nodes.is_empty() && self.seen.insert((nodes, place.class)) {
             self.children(place, location)
         } else {
-            Vec::new()
+            Some(Vec::new())
         }
     }
 
-    fn children(&self, place: &Place<'a>, location: &str) -> Vec<(Place<'a>, String)> {
-        let mut children = Vec::new();
-        let mut add = |schemas: Vec<&'a Value>, location: String| {
-            // `false` allows no value, so there is nothing to classify.
-            if !schemas.iter().all(|schema| is_false(schema)) {
-                children.push((self.classification.place(schemas, place.class), location));
-            }
-        };
+    /// `None` if the locations of the children are too large. This is checked
+    /// before they are built: each of them starts with a copy of `location`.
+    fn children(&mut self, place: &Place<'a>, location: &str) -> Option<Vec<(Place<'a>, String)>> {
+        let classification = self.classification;
         let names: BTreeSet<&String> = place
             .nodes
             .iter()
@@ -1287,8 +1355,34 @@ impl<'a> Inspector<'a> {
             .filter(|(name, schema)| !is_misplaced_mark(name, schema))
             .map(|(name, _)| name)
             .collect();
+        let tuple_len = place
+            .nodes
+            .iter()
+            .flat_map(|node| [node.get("items"), node.get("prefixItems")])
+            .filter_map(|items| items.and_then(Value::as_array).map(Vec::len))
+            .max()
+            .unwrap_or(0);
+
+        // One location for each name and each element, and two with a `*`. An
+        // index has at most 20 digits.
+        let count = names.len().saturating_add(tuple_len).saturating_add(2);
+        let size_of_names: usize = names.iter().map(|name| name.len()).sum();
+        let size = count
+            .saturating_mul(location.len().saturating_add(21))
+            .saturating_add(size_of_names);
+        if !self.fits(size) {
+            return None;
+        }
+
+        let mut children = Vec::new();
+        let mut add = |schemas: Vec<&'a Value>, location: String| {
+            // `false` allows no value, so there is nothing to classify.
+            if !schemas.iter().all(|schema| is_false(schema)) {
+                children.push((classification.place(schemas, place.class), location));
+            }
+        };
         for name in names {
-            let schemas = self.classification.property_schemas(place, name);
+            let schemas = classification.property_schemas(place, name);
             add(schemas, join_pointer(location, name));
         }
 
@@ -1303,22 +1397,15 @@ impl<'a> Inspector<'a> {
                         .filter(|schema| !schema.is_boolean()),
                 )
         });
-        add(any_name.collect(), format!("{location}/*"));
+        add(any_name.collect(), join_pointer(location, "*"));
 
-        let tuple_len = place
-            .nodes
-            .iter()
-            .flat_map(|node| [node.get("items"), node.get("prefixItems")])
-            .filter_map(|items| items.and_then(Value::as_array).map(Vec::len))
-            .max()
-            .unwrap_or(0);
         for index in 0..tuple_len {
             let schemas = SchemaClassification::element_schemas(place, index);
-            add(schemas, format!("{location}/{index}"));
+            add(schemas, join_pointer(location, &index.to_string()));
         }
         let schemas = SchemaClassification::element_schemas(place, tuple_len);
-        add(schemas, format!("{location}/*"));
-        children
+        add(schemas, join_pointer(location, "*"));
+        Some(children)
     }
 }
 
