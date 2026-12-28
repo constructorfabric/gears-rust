@@ -449,9 +449,9 @@ The same holds for a whole project. When a sync finds that GitLab no longer show
 
 - make sure that the project did not only move, and that the answer is not a passing error
 - stop returning the project and its data through any interface, in the same sync
-- delete the project's data after a configurable time, with a default of 24 hours, without waiting for another sync of that project
+- delete the project's data after a configurable time, with a default of 24 hours, in the next sync of any project of the same connection; without a sync the hidden data stays until it is deleted by hand
 - ask GitLab for the project once more right before the deletion, and delete nothing unless GitLab still does not show it
-- show the project again, without a new first sync, when GitLab shows it again before its data is deleted
+- show the project again at its next sync, without a new first sync, when GitLab shows it again before its data is deleted; until that sync it stays hidden
 
 A refused token or a server that does not answer **MUST NOT** hide or delete a project.
 
@@ -994,7 +994,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 - [ ] The same GitLab client program reads a merge request from GitLab and from the mirror with only the base URL and the credentials changed, and gets the same `id`, `iid` and fields
 - [ ] A sync works against a server that reports no rate limit, and the cap on requests in flight still holds
 - [ ] A connection to a server that is not allowed is refused, and a token never reaches another host
-- [ ] After a mirrored project is deleted in GitLab, the next sync makes it unreadable in the mirror, and its data is gone from the database and the raw responses after the configured time
+- [ ] After a mirrored project is deleted in GitLab, the next sync makes it unreadable in the mirror, and after the configured time the next sync of the same connection removes its data from the database and the raw responses
 - [ ] A project that takes the old path of a moved project does not mix with it
 - [ ] A sync with a date limit followed by a full one leaves the same data as a full one alone
 - [ ] The gear writes no token to any log, file, database record, telemetry or error message
@@ -1009,7 +1009,7 @@ The mirror holds personal data: names, accounts and the email addresses in commi
 | GitLab REST API v4 | Source of lists and item details | p1 |
 | GitLab GraphQL API | Source of comments in bulk and of commit authors' accounts | p1 |
 | Credential Store gear | Holds the GitLab tokens | p1 |
-| AuthN Resolver gear | Checks the caller's platform token, and gives the gear its own identity for work without a caller | p1 |
+| AuthN Resolver gear | Checks the caller's platform token | p1 |
 | AuthZ Resolver gear | Decides what the caller is allowed to do | p1 |
 | Tenant Resolver gear | Tenant hierarchy for access decisions | p1 |
 | Event Broker gear | Carries state change events once they are built | p3 |

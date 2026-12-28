@@ -182,7 +182,7 @@ The framework starts and stops the gear. `stop()` cancels the pool and waits for
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-constraint-credentials`
 
-A connection holds the name of a secret, never the token. The secret is read for every sync, as the caller, so a changed token is used from the next sync on. One check runs without a caller, the last question before a project that is gone is deleted; it reads the secret as the gear's own service account, see [3.8.4](#384-full-listing-and-removed-items). A secret that is private to one user is refused, because everyone in the tenant can read what it brings in.
+A connection holds the name of a secret, never the token. The secret is read for every sync, as the caller, so a changed token is used from the next sync on. A secret that is private to one user is refused, because everyone in the tenant can read what it brings in.
 
 The gear treats every item that GitLab returns for this token in the same way, whoever can read it in GitLab. It does not look for the reason when GitLab does not return an item.
 
@@ -272,13 +272,13 @@ Owns authorization, connections, sessions, the queue, resume, deletion and all r
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-component-sync-pool-runner`
 
-Takes queued syncs, keeps one queue per tenant, serves tenants in turn and runs up to `max_concurrent_syncs` at once, at most `max_concurrent_syncs_per_server` of them on one server. It also asks once more for projects that are gone from GitLab and deletes them, see [3.8.4](#384-full-listing-and-removed-items).
+Takes queued syncs, keeps one queue per tenant, serves tenants in turn and runs up to `max_concurrent_syncs` at once, at most `max_concurrent_syncs_per_server` of them on one server.
 
 #### ProjectPhaseRunner
 
 - [ ] `p1` - **ID**: `cpt-cf-gitlab-mirror-component-project-phase-runner`
 
-Takes one project through the phases. Hands out tasks by priority, in turn from three lanes: merge requests, issues, everything else.
+Takes one project through the phases. Before the first phase it deletes the data of projects that are gone from GitLab, see [3.8.4](#384-full-listing-and-removed-items). Hands out tasks by priority, in turn from three lanes: merge requests, issues, everything else.
 
 #### MirrorWorker
 
@@ -423,8 +423,8 @@ First version: `list_connections`, `list_projects`, `sync_project`, `sync_status
 
 | Dependency | Interface Used | Purpose |
 |---|---|---|
-| credstore | `credstore-sdk` | Reads the token of a connection, and the key for the list of erased people, as the caller; without a caller, as the gear's service account |
-| authn-resolver, authz-resolver, tenant-resolver | SDK clients | Who calls, what they may do, which tenants they see; the identity of the gear's service account |
+| credstore | `credstore-sdk` | Reads the token of a connection, and the key for the list of erased people, as the caller |
+| authn-resolver, authz-resolver, tenant-resolver | SDK clients | Who calls, what they may do, which tenants they see |
 | toolkit-db | Secure ORM, advisory locks, migrations | Storage |
 | toolkit | `OperationBuilder`, canonical errors, `ClientHub` | Routes, OpenAPI, errors, SDK |
 
@@ -919,19 +919,19 @@ Removing an item deletes in one transaction its row, its comments, reactions, ev
 | 2. Confirm | The `404` counts only with GitLab's own body, `{"message":"404 Project Not Found"}`, because a proxy in front of GitLab can answer `404` too, and only when GitLab accepted the token in this sync. After 60 seconds the project is asked for once more |
 | 3. Hide | After the second `404` the project's `state` becomes `gone`. From then on every read answers `404`, as for an unknown project: by path, by id, in lists of a group or of all projects, in the SDK and in the CLI |
 | 4. End the sync | The session ends as `failed` with the reason "GitLab no longer shows this project". `resume` leaves out projects that are `gone` |
-| 5. Ask again | When `gone_at` is older than `gone_project_hours` (default 24), GitLab is asked for the project once more by its id. `SyncPoolRunner` looks for such projects at its start and then once an hour, so no sync is needed |
+| 5. Ask again | Each sync, after its token check, looks for projects of its connection whose `gone_at` is older than `gone_project_hours` (default 24). GitLab is asked for each of them once more by its id, with the token of this sync |
 | 6. Delete | Only when the answer is still a `404`, everything stored for the project is deleted, as with `DELETE /connections/{connection}/projects/{id}` |
 
-**Example for step 5.** On Monday at 10:00 the connection has a wrong token, and a sync hides project 7. At 11:00 somebody corrects the token, but nobody starts a sync. Without step 5, the data of project 7 would be deleted on Tuesday at 10:00, although the project still exists.
+**Example for step 5.** On Monday at 10:00 the connection has a wrong token, and a sync hides project 7. At 11:00 somebody corrects the token. On Tuesday at 12:00 project 8 of the same connection is synced. Without step 5, this sync would delete the data of project 7, although the project still exists.
 
 | Answer in step 5 | What happens |
 |---|---|
 | `404` with GitLab's own body and an accepted token | The data is deleted |
-| The project | Nothing is deleted. The project stays hidden until the next sync brings it back, and `gone_at` is set to the current time |
-| The token is refused or cannot be read, `5xx`, a timeout | Nothing is deleted, a warning is logged, and the question is asked again an hour later. The data can always be deleted by hand |
+| The project | Nothing is deleted. The project stays hidden until its own next sync brings it back, and `gone_at` is set to the current time |
+| Anything else, such as `403`, `5xx` or a timeout | Nothing is deleted, a warning is logged, and the sync goes on. The next sync of the connection asks again |
 
-- **No sync in between**: the project's row in `gitlab_mirror__active_syncs` is taken before step 5 and given back after step 6. A sync cannot bring the project back while it is being deleted. When a sync holds the row, the project is left for the next hour.
-- **No caller**: steps 5 and 6 run without a user. The token is read as the gear's own service account, for the tenant of the connection.
+- **No sync in between**: the project's row in `gitlab_mirror__active_syncs` is taken before step 5 and given back after step 6. A sync cannot bring the project back while it is being deleted. When another sync holds the row, the project is left for the next sync of the connection.
+- **No timer**: nothing runs between two syncs. When nobody syncs the connection any more, the data stays hidden in the database until it is deleted by hand.
 - **Why not delete at once**: a wrong token can hide many projects from the gear. When the token is corrected, the next sync finds the project again, sets it to `active`, and does a full listing instead of a first sync.
 - **During a sync**: when a list answers `404` or a batch returns `project: null` in the middle of a sync, the sync stops reading and starts at step 1. It deletes no items, because no list was read to its end.
 - **Other errors**: `401`, `403`, `5xx` and timeouts never set a project to `gone`.
@@ -1129,7 +1129,6 @@ The CLI starts the gear in its own process and calls the same `Service` as the R
 - Batch time with a token, and on a self-hosted server
 - The batches on a CE server; the fields were checked in GitLab's source, not on a running server
 - That deleting a comment and adding a reaction leave `updated_at` unchanged; both are read from GitLab's source, not measured
-- That the platform's access rules let the gear's service account read the secret of a tenant
 - The first version in which GitLab's REST list of branches can be sorted by date; 18.4 sorts by name only
 
 ## 5. Traceability
