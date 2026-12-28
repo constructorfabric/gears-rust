@@ -4,7 +4,8 @@ use super::*;
 use crate::domain::approval::intent::{CreditGrantIntent, PayerClosureIntent};
 use crate::domain::ports::metrics::NoopLedgerMetrics;
 use crate::infra::posting::retry::retry_transaction;
-use bss_ledger_sdk::parse_decimal;
+use crate::infra::storage::repo::FxRepo;
+use bss_ledger_sdk::{CurrencySpec, parse_decimal};
 use sea_orm_migration::MigratorTrait;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{Mutex, Notify};
@@ -82,7 +83,6 @@ async fn service(
         DBProvider::new(db),
         executor.clone(),
         Arc::new(NoopLedgerMetrics),
-        FxConfig::default(),
     );
     (
         service,
@@ -597,13 +597,16 @@ async fn functional(s: &ApprovalService, ctx: &SecurityContext, scope: &AccessSc
         Some(code)
     );
 }
-async fn locked_payment(
+/// A posted EUR entry `(doc, business_id)` whose lines carry a locked `base`→`quote`
+/// rate.
+async fn locked_entry(
     s: &ApprovalService,
     ctx: &SecurityContext,
     scope: &AccessScope,
-    base: CurrencySpec,
-    quote: CurrencySpec,
-) -> ApprovalIntent {
+    (doc, business_id): (SourceDocType, &str),
+    (base, quote): (CurrencySpec, CurrencySpec),
+    rate: &str,
+) {
     use crate::domain::model::{NewEntry, NewLine};
     use crate::infra::storage::repo::fx_repo::NewRateSnapshot;
     use bss_ledger_sdk::{AccountClass, MappingStatus, Side};
@@ -613,7 +616,7 @@ async fn locked_payment(
         tenant_id: tenant,
         base_currency: base,
         quote_currency: quote,
-        rate: parse_decimal("2.000000000000000000000000001").unwrap(),
+        rate: parse_decimal(rate).unwrap(),
         as_of: OffsetDateTime::now_utc(),
         provider: "locked".into(),
         stale: false,
@@ -629,7 +632,7 @@ async fn locked_payment(
         account_class: AccountClass::Ar,
         gl_code: None,
         side: Side::Debit,
-        money: amount.clone(),
+        money: amount,
         invoice_id: None,
         due_date: None,
         revenue_stream: None,
@@ -657,8 +660,8 @@ async fn locked_payment(
         legal_entity_id: Uuid::now_v7(),
         period_id: "202610".into(),
         entry_currency: "EUR".into(),
-        source_doc_type: SourceDocType::PaymentSettle,
-        source_business_id: "pay".into(),
+        source_doc_type: doc,
+        source_business_id: business_id.into(),
         reverses_entry_id: None,
         reverses_period_id: None,
         posted_at_utc: OffsetDateTime::now_utc(),
@@ -692,6 +695,25 @@ async fn locked_payment(
     })
     .await
     .unwrap();
+}
+async fn locked_payment(
+    s: &ApprovalService,
+    ctx: &SecurityContext,
+    scope: &AccessScope,
+    base: CurrencySpec,
+    quote: CurrencySpec,
+) -> ApprovalIntent {
+    let tenant = ctx.subject_tenant_id();
+    let amount = money("1000", "EUR", 2);
+    locked_entry(
+        s,
+        ctx,
+        scope,
+        (SourceDocType::PaymentSettle, "pay"),
+        (base, quote),
+        "2.000000000000000000000000001",
+    )
+    .await;
     ApprovalIntent::Refund(crate::domain::approval::intent::RefundIntent {
         tenant_id: tenant,
         payer_tenant_id: Uuid::now_v7(),
@@ -1054,40 +1076,52 @@ async fn gate_refuses_an_intent_for_another_tenants_book() {
     );
 }
 
-/// With a functional currency set and no locked rate snapshot for the
-/// operation, a functional-basis kind is valued through the current reference
-/// quote at the functional currency's registry scale; an unknown functional
-/// scale is a named error, never a guessed one.
-#[tokio::test]
-async fn functional_valuation_falls_back_to_the_current_quote_at_registry_scale() {
-    use crate::infra::storage::repo::NewFxRate;
-    let (s, _, preparer, _, scope) = setup().await;
-    functional(&s, &preparer, &scope, "JPY").await;
+/// Store the tenant's current EUR→JPY quote.
+async fn quote(s: &ApprovalService, ctx: &SecurityContext, rate: &str) {
     FxRepo::new(s.db.clone())
-        .upsert_rate(&NewFxRate {
-            tenant_id: preparer.subject_tenant_id(),
+        .upsert_rate(&crate::infra::storage::repo::NewFxRate {
+            tenant_id: ctx.subject_tenant_id(),
             base_currency: "EUR".into(),
             quote_currency: "JPY".into(),
             provider: "ecb".into(),
-            rate: parse_decimal("160.5").unwrap(),
+            rate: parse_decimal(rate).unwrap(),
             as_of: OffsetDateTime::now_utc(),
             fallback_order: 0,
         })
         .await
         .unwrap();
-    // A credit grant has no operation rate snapshot: the current quote applies.
-    let intent = grant(&preparer, money("1000", "EUR", 2));
-    let id = pending(&s, &preparer, &scope, intent).await;
-    let row = s.get(&preparer, &scope, id).await.unwrap().unwrap();
-    assert_eq!(row.amount, Some(money("160500", "JPY", 0)));
-    assert_eq!(row.threshold_snapshot["basis"], "functional_gate");
-    assert_eq!(row.threshold_snapshot["d2_threshold"]["currency"], "JPY");
-    assert_eq!(row.threshold_snapshot["d2_threshold"]["currency_scale"], 0);
+}
 
+/// A foreign amount with no locked rate has no value the threshold can be compared
+/// with: the operation is held whatever its size and whatever quote the tenant has
+/// stored, or with no quote at all. The approval keeps the transaction amount and
+/// names no resolved threshold.
+#[tokio::test]
+async fn a_foreign_amount_without_a_locked_rate_is_held_whatever_the_stored_quote() {
+    for (stored, amount) in [
+        (Some("0.0000009"), "1000000"),
+        (Some("160.5"), "1000"),
+        (Some("160.5"), "0.01"),
+        (None, "0.01"),
+    ] {
+        let (s, _, preparer, _, scope) = setup().await;
+        functional(&s, &preparer, &scope, "JPY").await;
+        if let Some(rate) = stored {
+            quote(&s, &preparer, rate).await;
+        }
+        // A credit grant references no posted operation, so no rate is locked for it.
+        let intent = grant(&preparer, money(amount, "EUR", 2));
+        let id = pending(&s, &preparer, &scope, intent).await;
+        let row = s.get(&preparer, &scope, id).await.unwrap().unwrap();
+        assert_eq!(row.amount, Some(money(amount, "EUR", 2)));
+        assert_eq!(row.threshold_snapshot["basis"], "transaction_gate");
+        assert!(row.threshold_snapshot.get("d2_threshold").is_none());
+    }
+    // The functional currency itself needs no rate.
     let (s, _, preparer, _, scope) = setup().await;
-    functional(&s, &preparer, &scope, "ZZZZ").await;
-    let intent = grant(&preparer, money("1000", "EUR", 2));
-    assert!(matches!(
+    functional(&s, &preparer, &scope, "JPY").await;
+    let intent = grant(&preparer, money("999", "JPY", 0));
+    assert_eq!(
         s.gate(
             &preparer,
             &scope,
@@ -1095,9 +1129,194 @@ async fn functional_valuation_falls_back_to_the_current_quote_at_registry_scale(
             facts(&intent),
             "gate".into()
         )
-        .await,
-        Err(DomainError::InvalidRequest(_))
-    ));
+        .await
+        .unwrap(),
+        None
+    );
+}
+
+/// A refund with a credit note is valued leg by leg, each at its own locked rate: the
+/// refund at the payment's, the credit note at its invoice's. The larger value is compared
+/// with the threshold, and at `confirmed` the credit note is the only leg.
+#[tokio::test]
+async fn a_refund_with_a_credit_note_is_valued_leg_by_leg() {
+    use crate::domain::approval::intent::{
+        CreditNoteIntent, RefundIntent, RefundWithCreditNoteIntent,
+    };
+    let eur = CurrencySpec::try_new("EUR".into(), 2).unwrap();
+    let jpy = CurrencySpec::try_new("JPY".into(), 2).unwrap();
+    // The threshold is 1000 JPY. The payment locked 1 or 3, the invoice the other one.
+    for (payment, invoice) in [("1", "3"), ("3", "1")] {
+        let (s, _, preparer, _, scope) = setup().await;
+        let tenant = preparer.subject_tenant_id();
+        functional(&s, &preparer, &scope, "JPY").await;
+        for (doc, business_id, rate) in [
+            (SourceDocType::PaymentSettle, "pay", payment),
+            (SourceDocType::InvoicePost, "inv", invoice),
+        ] {
+            let (at, pair) = ((doc, business_id), (eur.clone(), jpy.clone()));
+            locked_entry(&s, &preparer, &scope, at, pair, rate).await;
+        }
+        let gate = async |phase: &str, refund: &str, note: &str, origin: &str| {
+            let intent = ApprovalIntent::RefundWithCreditNote(RefundWithCreditNoteIntent {
+                refund: RefundIntent {
+                    tenant_id: tenant,
+                    payer_tenant_id: Uuid::from_u128(123),
+                    refund_id: "refund".into(),
+                    psp_refund_id: format!("{phase}-{refund}-{note}-{origin}"),
+                    phase: phase.into(),
+                    pattern: "A_UNALLOCATED".into(),
+                    payment_id: "pay".into(),
+                    invoice_id: None,
+                    amount: money(refund, "EUR", 2),
+                    two_stage: true,
+                    relates_to_refund_id: None,
+                    direction: crate::domain::adjustment::refund::RefundDirection::Outbound
+                        .as_str()
+                        .into(),
+                },
+                credit_note: CreditNoteIntent {
+                    tenant_id: tenant,
+                    payer_tenant_id: Uuid::from_u128(123),
+                    credit_note_id: "note".into(),
+                    origin_invoice_id: origin.into(),
+                    origin_invoice_item_ref: None,
+                    po_allocation_group: None,
+                    revenue_stream: "subscription".into(),
+                    amount: money(note, "EUR", 2),
+                    tax_amount: money("0", "EUR", 2),
+                    tax: Vec::new(),
+                    requested_deferred: money("0", "EUR", 2),
+                    reason_code: "why".into(),
+                    goodwill: false,
+                },
+            });
+            let facts = facts(&intent);
+            let held = s
+                .gate(&preparer, &scope, intent, facts, "refund".into())
+                .await
+                .unwrap();
+            match held {
+                Some(id) => s.get(&preparer, &scope, id).await.unwrap().unwrap().amount,
+                None => None,
+            }
+        };
+        let note_is_dear = invoice == "3";
+        // 400 EUR are 400 or 1200 JPY, by the rate of the leg.
+        let at_confirmed = note_is_dear.then(|| money("1200", "JPY", 2));
+        assert_eq!(gate("confirmed", "400", "400", "inv").await, at_confirmed);
+        let at_initiated = Some(money("1200", "JPY", 2));
+        assert_eq!(gate("initiated", "400", "400", "inv").await, at_initiated);
+        // The leg with the larger amount is not the one with the larger value.
+        let (refund, note) = if note_is_dear {
+            ("500", "400")
+        } else {
+            ("400", "500")
+        };
+        assert_eq!(gate("initiated", refund, note, "inv").await, at_initiated);
+        assert_eq!(gate("initiated", "300", "300", "inv").await, None);
+        // An invoice that locked no rate gives the credit note no value: held.
+        assert!(gate("initiated", "1", "1", "other").await.is_some());
+        assert!(gate("confirmed", "1", "1", "other").await.is_some());
+    }
+}
+
+/// A chargeback loss is valued at the rate locked for the position it writes off, as
+/// the stored dispute names it: the payment's rate for held cash, the invoice's rate
+/// for a reclassed receivable. The tenant's current quote does not count, nor does an
+/// invoice named on a dispute that holds cash.
+#[tokio::test]
+async fn a_chargeback_loss_is_valued_at_the_locked_rate_of_the_disputed_position() {
+    use crate::domain::approval::intent::ChargebackLossIntent;
+    use crate::domain::payment::chargeback::DisputeVariant;
+    use crate::infra::storage::repo::DisputeRepo;
+    let eur = CurrencySpec::try_new("EUR".into(), 2).unwrap();
+    let jpy = CurrencySpec::try_new("JPY".into(), 2).unwrap();
+    for (variant, dispute, held_from) in [
+        (DisputeVariant::CashHold, "cash", "600"),
+        (DisputeVariant::ArReclass, "receivable", "400"),
+    ] {
+        let (s, _, preparer, _, scope) = setup().await;
+        let tenant = preparer.subject_tenant_id();
+        functional(&s, &preparer, &scope, "JPY").await;
+        for (doc, business_id, rate) in [
+            (SourceDocType::PaymentSettle, "pay", "2"),
+            (SourceDocType::InvoicePost, "inv", "3"),
+        ] {
+            locked_entry(
+                &s,
+                &preparer,
+                &scope,
+                (doc, business_id),
+                (eur.clone(), jpy.clone()),
+                rate,
+            )
+            .await;
+        }
+        let disputes = DisputeRepo::new(s.db.clone());
+        let scope_txn = scope.clone();
+        retry_transaction(&s.db.db(), move |tx| {
+            let disputes = disputes.clone();
+            let scope = scope_txn.clone();
+            Box::pin(async move {
+                disputes
+                    .dispute_upsert(
+                        tx,
+                        &scope,
+                        tenant,
+                        dispute,
+                        "pay",
+                        variant,
+                        1,
+                        &money("1000", "EUR", 2),
+                        &money("0", "EUR", 2),
+                    )
+                    .await?;
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+        let loss = |dispute: &str, amount: &str| {
+            ApprovalIntent::ChargebackLoss(ChargebackLossIntent {
+                tenant_id: tenant,
+                payer_tenant_id: Uuid::from_u128(123),
+                payment_id: "pay".into(),
+                dispute_id: dispute.into(),
+                invoice_id: Some("inv".into()),
+                cycle: 1,
+                funds_at_open: "not_moved".into(),
+                disputed_amount: money(amount, "EUR", 2),
+            })
+        };
+        let gate = async |intent: ApprovalIntent| {
+            s.gate(
+                &preparer,
+                &scope,
+                intent.clone(),
+                facts(&intent),
+                "chargeback-loss".into(),
+            )
+            .await
+            .unwrap()
+        };
+        // Payment: 499 × 2 = 998 and 600 × 2 = 1200. Invoice: 333 × 3 = 999 and
+        // 400 × 3 = 1200. The threshold is 1000 JPY (at the locked scale 2).
+        let inline = if variant == DisputeVariant::CashHold {
+            "499"
+        } else {
+            "333"
+        };
+        quote(&s, &preparer, "0.0000009").await;
+        let id = gate(loss(dispute, held_from)).await.expect(dispute);
+        let row = s.get(&preparer, &scope, id).await.unwrap().unwrap();
+        assert_eq!(row.amount, Some(money("1200", "JPY", 2)), "{dispute}");
+        assert_eq!(row.threshold_snapshot["basis"], "functional_gate");
+        quote(&s, &preparer, "1000").await;
+        assert_eq!(gate(loss(dispute, inline)).await, None, "{dispute}");
+        // A dispute the ledger has not recorded names no position: held.
+        assert!(gate(loss("unknown", "0.01")).await.is_some());
+    }
 }
 
 /// A comment stamped with a revision the approval has moved past (a resubmit

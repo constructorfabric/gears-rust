@@ -10,8 +10,9 @@
 //! ([`ReversalError::CannotReverseReversal`]) — you correct by re-posting, not
 //! by stacking reversals.
 //!
-//! A `MAPPING_CORRECTION` is a reversal of the mis-mapped original immediately
-//! followed by a corrected re-post; its idempotency business id is
+//! A `MAPPING_CORRECTION` is a reversal of the mis-mapped original together with a
+//! corrected re-post. It changes a mapping and nothing else
+//! ([`check_mapping_correction`]); its idempotency business id is
 //! `"<invoice_id>:<correction_id>"`, where `correction_id` is a stable hash of
 //! `(original_entry_id, reversal_entry_id)` so the same correction always keys
 //! identically (retries replay, never double-post).
@@ -20,12 +21,15 @@
 //! SHA-256 facade that already fingerprints the idempotency payload.
 
 use bss_ledger_sdk::money::{MoneyError, PostedMoney};
-use bss_ledger_sdk::{AccountClass, EntryView, PostEntry, PostLine, Side, SourceDocType};
+use bss_ledger_sdk::{
+    AccountClass, EntryView, MappingStatus, PostEntry, PostLine, Side, SourceDocType,
+};
 use toolkit_macros::domain_model;
 use toolkit_security::crypto::hash::Sha256;
 use uuid::Uuid;
 
 use crate::domain::error::DomainError;
+use crate::domain::invoice::builder::InvoiceItem;
 use crate::domain::posting::is_functional_only;
 
 /// Why a reversal could not be built.
@@ -116,6 +120,83 @@ pub fn build_reversal(
     })
 }
 
+/// One mapping correction to post: `items` replace the item lines
+/// ([`is_item_class`]) of `original`, in the period and on the date both halves use.
+#[domain_model]
+#[derive(Clone, Debug)]
+pub struct MappingCorrection {
+    pub into_period_id: String,
+    pub effective_on: chrono::NaiveDate,
+    pub posted_by_actor_id: Uuid,
+    pub items: Vec<InvoiceItem>,
+    pub original: EntryView,
+}
+
+/// The classes an invoice item posts to: `REVENUE` when it is mapped, `SUSPENSE` when
+/// its mapping is missing. The lines of an entry on any other class (the receivable, tax,
+/// the deferred part) are not a mapping, so a correction leaves them as posted.
+#[must_use]
+pub fn is_item_class(class: AccountClass) -> bool {
+    matches!(class, AccountClass::Revenue | AccountClass::Suspense)
+}
+
+/// Check that `items` correct the mapping of `original` and nothing else (design 01a,
+/// Suspense Remap): the entry holds a `SUSPENSE` line whose mapping is `PENDING`, and
+/// the items add up to exactly the item lines they replace. A wrong amount is corrected
+/// with a reversal and a new invoice, or with a note.
+///
+/// # Errors
+/// [`DomainError::InvalidRequest`] when either does not hold;
+/// [`DomainError::CurrencyMismatch`] / [`DomainError::InconsistentScale`] when an item is
+/// in another currency or scale than the entry; [`DomainError::FxOperationUnsupported`]
+/// for a cross-currency original.
+pub fn check_mapping_correction(
+    original: &EntryView,
+    items: &[InvoiceItem],
+) -> Result<(), DomainError> {
+    // Not yet supported: the reversal clears the original's functional amounts at the
+    // original rate, but the corrected item lines are rebuilt and would carry none — a
+    // silent functional drift on their grains. Refused until Slice 7 carries the
+    // functional onto them; single-currency corrections are unaffected.
+    if original.lines.iter().any(|l| l.functional_money.is_some()) {
+        return Err(DomainError::FxOperationUnsupported(format!(
+            "cross-currency mapping correction for entry {} is not yet supported \
+             (the corrected re-post cannot carry the original functional rate — Slice 7)",
+            original.entry_id
+        )));
+    }
+    let item_lines = || {
+        original
+            .lines
+            .iter()
+            .filter(|l| l.side == Side::Credit && is_item_class(l.account_class))
+    };
+    let pending = item_lines().find(|l| {
+        l.account_class == AccountClass::Suspense && l.mapping_status == MappingStatus::Pending
+    });
+    let Some(pending) = pending else {
+        return Err(DomainError::InvalidRequest(format!(
+            "entry {} has no SUSPENSE line pending its mapping; a mapping correction clears one",
+            original.entry_id
+        )));
+    };
+    let spec = pending.money.currency();
+    let total = |amounts: Vec<&PostedMoney>| {
+        crate::domain::exact_money::sum_posted(amounts, spec.clone())
+            .map_err(crate::domain::exact_money::map_exact_error)
+    };
+    let posted = total(item_lines().map(|l| &l.money).collect())?;
+    let corrected = total(items.iter().map(|i| &i.amount_ex_tax).collect())?;
+    if posted != corrected {
+        return Err(DomainError::InvalidRequest(format!(
+            "corrected_items add up to {corrected}, but the item lines of entry {} add up to \
+             {posted}; a mapping correction cannot change the amount",
+            original.entry_id
+        )));
+    }
+    Ok(())
+}
+
 /// Build the corrected re-post half of a `MAPPING_CORRECTION`: the
 /// caller-supplied `corrected_lines` (already re-mapped to the right accounts)
 /// posted under `source_doc_type = MAPPING_CORRECTION`, keyed
@@ -144,23 +225,34 @@ pub fn build_mapping_correction(
             .iter()
             .map(|l| (&l.money, l.functional_money.as_ref())),
     )?;
-    let correction = correction_id(original.entry_id, reversal_entry_id);
     Ok(PostEntry {
         entry_id: Uuid::now_v7(),
         tenant_id: original.tenant_id,
-        period_id: into_period_id,
         entry_currency: original.entry_currency.clone(),
         source_doc_type: SourceDocType::MappingCorrection,
-        source_business_id: format!("{invoice_id}:{correction}"),
+        source_business_id: mapping_correction_business_id(original, reversal_entry_id, invoice_id),
         effective_at: effective_on,
         posted_by_actor_id,
         correlation_id,
         // The correction re-books the original invoice; it points back at the
-        // entry it corrects (the reversal that cleared the bad mapping).
+        // reversal that cleared the bad mapping, which both halves' period holds.
         reverses_entry_id: Some(reversal_entry_id),
-        reverses_period_id: Some(original.period_id.clone()),
+        reverses_period_id: Some(into_period_id.clone()),
+        period_id: into_period_id,
         lines: corrected_lines,
     })
+}
+
+/// The idempotency business id of the mapping correction of `original` that
+/// `reversal_entry_id` cleared: `"<invoice_id>:<correction_id>"`.
+#[must_use]
+pub fn mapping_correction_business_id(
+    original: &EntryView,
+    reversal_entry_id: Uuid,
+    invoice_id: &str,
+) -> String {
+    let correction = correction_id(original.entry_id, reversal_entry_id);
+    format!("{invoice_id}:{correction}")
 }
 
 /// Stable correction id for a `(original, reversal)` entry pair: the hex SHA-256

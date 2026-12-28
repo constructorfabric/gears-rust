@@ -33,6 +33,10 @@
 //!      `secured_audit_record` (via the Slice-6 [`SecuredAuditSink`] port) in the
 //!      same txn. Gated like a stage-1 cash commitment.
 //!
+//!    Every phase after `initiated` finishes the refund that `initiated` recorded
+//!    ([`Self::bind_to_stage1`]): it is accepted only while that refund is open, and
+//!    its values are the recorded ones, never the request's.
+//!
 //! **Caps (design §4.4 / §4.7, Group C).** A refund is money-OUT; the cap is
 //! reserved at stage-1 initiation (before the cash leaves) and released on a
 //! stage-1 reversal, ALL under the rank-1 `payment_settlement` lock with the
@@ -70,11 +74,13 @@
 use super::refund_errors::map_refund_cap_err;
 use std::sync::Arc;
 
-use bss_ledger_sdk::{AccountClass, MappingStatus, PostedMoney, PostingRef, Side, SourceDocType};
+use bss_ledger_sdk::{
+    AccountClass, MappingStatus, PostedMoney, PostingRef, Side, SourceDocType, canonical_decimal,
+};
 use chrono::Datelike;
 use rust_decimal::Decimal;
 use sea_orm::DbErr;
-use toolkit_db::secure::{AccessScope, DbTx};
+use toolkit_db::secure::{AccessScope, DBRunner, DbTx};
 use toolkit_db::{DBProvider, DbError};
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
@@ -82,7 +88,7 @@ use uuid::Uuid;
 use crate::domain::adjustment::refund::{
     CLEARING_STATE_PENDING, CLEARING_STATE_REVERSED, CLEARING_STATE_SETTLED, PlannedLeg,
     RefundDirection, RefundLegPlan, RefundPattern, RefundPhase, RefundRequest, build_refund_legs,
-    validate_shape,
+    check_matches_stage1, validate_shape,
 };
 use crate::domain::approval::intent::{ApprovalIntent, RefundIntent, RefundWithCreditNoteIntent};
 use crate::domain::approval::policy::OperationFacts;
@@ -90,7 +96,7 @@ use crate::domain::error::DomainError;
 use crate::domain::exact_money::matching_spec;
 use crate::domain::fx::realized::carried_relief;
 use crate::domain::instant::to_naive_date;
-use crate::domain::model::{NewEntry, NewLine, RepoError};
+use crate::domain::model::{EntryRecord, NewEntry, NewLine, RepoError};
 use crate::domain::payment::chargeback::DisputePhase;
 use crate::domain::ports::metrics::LedgerMetricsPort;
 use crate::infra::adjustment::credit_note_service::{
@@ -112,7 +118,7 @@ use crate::infra::posting::idempotency::{
 use crate::infra::posting::service::{PostSidecar, PostedFacts, PostingService};
 use crate::infra::storage::entity::pending_event_queue;
 use crate::infra::storage::money_text::StoredMoney;
-use crate::infra::storage::repo::adjustment_repo::NewRefund;
+use crate::infra::storage::repo::adjustment_repo::{CreditNoteView, NewRefund};
 use crate::infra::storage::repo::dispute_repo::DisputeState;
 use crate::infra::storage::repo::payment_repo::SettlementState;
 use crate::infra::storage::repo::{
@@ -239,7 +245,8 @@ enum CapMode {
     /// Stage-1 initiation (both patterns): INCREMENT the caps (positive Δ). The
     /// post-delta CHECKs are the over-refund backstop. Used by an OUTBOUND refund —
     /// a plain stage-1 OR an additional-outbound refund-of-refund (cash out again),
-    /// which rides the same money-out cap.
+    /// which rides the same money-out cap — and by the reversal of a claw-back, which
+    /// puts back what the claw-back lowered.
     Initiate,
     /// Stage-1 reversal (PSP `rejected`/`voided`): DECREMENT the caps (negative Δ)
     /// by exactly the stage-1 amount — releasing the reservation. A decrement never
@@ -281,12 +288,9 @@ pub struct RefundHandler {
     /// holds the cash leg until the dispute resolves. Also re-read by the hold drain
     /// to decide WON (re-drive) vs LOST (cancel) vs still-OPEN (back off).
     dispute: DisputeRepo,
-    /// Reads the live `refund` row by its `(tenant, psp_refund_id, phase)` grain —
-    /// the `unknown_final` disposition's REAL clearing-state pre-read (Z5-4). The
-    /// disposition writes off the STAGE-1 (`initiated`) row's actual open clearing,
-    /// not a hardcoded `PENDING` / request amount; an already-resolved
-    /// (`SETTLED`/`REVERSED`) stage-1 makes the disposition a no-op rather than an
-    /// over-DR.
+    /// Reads the `refund` rows by their `(tenant, psp_refund_id, phase)` grain: the
+    /// stage-1 (`initiated`) record a later phase is bound to, and the terminal phase
+    /// that already finished it, if any.
     adjustment: AdjustmentRepo,
     /// The deferred-apply queue (work-state SoT): a refund-of-refund claw-back whose
     /// money-out decrement would underflow (out-of-order PSP claw-back) is enqueued
@@ -558,9 +562,10 @@ impl RefundHandler {
     /// sidecar, so neither entry re-posts); the credit note's own
     /// `(tenant, CREDIT_NOTE, credit_note_id)` claim is the secondary guard.
     ///
-    /// The refund leg is GATED over D2 like a plain stage-1 (the credit note rides
-    /// the same approval — a high-value composite routes to the queue as a unit; the
-    /// approved replay re-drives this composite). The refund's origin settlement
+    /// The composite is GATED over D2 as a unit in every phase it accepts: at
+    /// `initiated` on the larger of its two legs, at `confirmed` on the credit note
+    /// (the refund leg was decided at stage-1). The approved replay re-drives this
+    /// composite. The refund's origin settlement
     /// MUST resolve (a composite is a real refund of a real payment — it is NOT a
     /// quarantine path; an absent origin 404s `RefundOriginNotFound`).
     ///
@@ -652,6 +657,16 @@ impl RefundHandler {
             )));
         }
 
+        if let Some(posted) = self.posted_phase(scope, &refund).await? {
+            return Ok(RefundWithCreditNoteOutcome {
+                refund_entry_id: posted.entry_id,
+                credit_note_entry_id: self
+                    .posted_credit_note(scope, &credit_note, posted.entry_id)
+                    .await?,
+                replayed: true,
+            });
+        }
+
         // 2. Resolve the origin settlement (out-of-txn). A composite refunds a REAL
         //    settled receipt — an absent origin is a hard 404 here (NOT a quarantine:
         //    the credit note half has no meaning without the refund's origin).
@@ -694,17 +709,22 @@ impl RefundHandler {
             )));
         }
 
-        // 3. Dual-control gate (the composite) — the same D2 gate `post_refund_inner`
-        //    runs for a plain stage-1, valued at the LARGER of the two legs so a
-        //    high-value credit note cannot ride under the threshold behind a small
-        //    refund. The standalone credit-note path gates on the note's own amount, so
-        //    the composite MUST consider it too (segregation of duties — else a
-        //    >D2 credit note paired with a <D2 refund posts with no approver). Gated on
-        //    the forward `initiated`.
-        if gate
-            && matches!(refund.phase, RefundPhase::Initiated)
-            && let Some(approval) = &self.approval
-        {
+        // 2d. A `confirmed` leg finishes a recorded stage-1, like a plain one.
+        let refund = if refund.phase == RefundPhase::Initiated {
+            refund
+        } else {
+            self.bind_to_stage1(scope, &refund).await?
+        };
+
+        // 3. Dual-control gate (the composite), in every phase the composite accepts:
+        //    the credit note is a new posting whatever the refund's phase, and the
+        //    standalone credit-note path gates on the note's own amount, so the
+        //    composite MUST too (segregation of duties). The governed amount is the
+        //    LARGER of the two legs at `initiated`, so a high-value credit note cannot
+        //    ride under the threshold behind a small refund, and the credit note alone
+        //    at `confirmed`, whose refund leg was decided at stage-1 (the same rule
+        //    `post_refund_inner` follows).
+        if gate && let Some(approval) = &self.approval {
             // Z5-1: gate the composite AS A COMPOSITE — carry BOTH snapshots so the
             // approved replay re-drives the credit note too. (The prior code gated a
             // plain `Refund` intent, so the executor replayed a bare refund and the
@@ -714,9 +734,8 @@ impl RefundHandler {
             );
             let facts = OperationFacts {
                 kind: crate::domain::approval::ApprovalKind::Refund,
-                // The composite's governed amount (its larger leg) from the one
-                // rule the gate compares against: a refund OR a credit note above
-                // D2 must route to dual-control.
+                // The composite's governed amount from the one rule the gate
+                // compares against (`ApprovalIntent::amount`).
                 amount: intent.amount()?,
                 effective_at: None,
                 has_outstanding_balance: false,
@@ -731,13 +750,7 @@ impl RefundHandler {
             }
         }
 
-        // 4. Prepare the credit note OUT-OF-TXN (reads + split + legs + chart/scale +
-        //    normal_sides). A split-ambiguous / headroom-basis problem fails HERE,
-        //    before the refund entry is posted (no half-posted composite).
-        let prepared = credit_handler.prepare(ctx, scope, &credit_note).await?;
-
-        // 5. Build the refund's forward plan + entry, then post it with the COMPOSITE
-        //    sidecar that also applies the prepared credit note in the same txn.
+        // 4. Build the refund's forward plan + entry.
         let plan = build_refund_legs(&refund)?;
         let cap_mode = match refund.phase {
             RefundPhase::Initiated => CapMode::Initiate,
@@ -751,20 +764,32 @@ impl RefundHandler {
             .assemble_post(ctx, scope, &refund, &plan, &business_id, None)
             .await?;
 
-        // The composite outcome is filled in-txn by the sidecar (the credit-note
-        // entry id) and read back after the post commits.
+        let refund_sidecar = RefundPostSidecar {
+            cap_mode,
+            cap: RefundCap::for_request(&refund),
+            refund_row: Self::refund_row(&refund, plan.clearing_state, None),
+            payment: self.payment.clone(),
+            adjustment: self.adjustment.clone(),
+            publisher: Arc::clone(&self.publisher),
+            ctx: ctx.clone(),
+        };
+
+        // 5. Prepare the credit note OUT-OF-TXN (reads + split + legs + chart/scale +
+        //    normal_sides). A split-ambiguous / headroom-basis problem fails HERE,
+        //    before the refund entry is posted (no half-posted composite).
+        //    The two entries share one correlation id: that is the link between them.
+        let prepared = credit_handler
+            .prepare(ctx, scope, &credit_note)
+            .await?
+            .correlated_with(entry.correlation_id);
+
+        // 6. Post it with the COMPOSITE sidecar that also applies the prepared credit note
+        //    in the same txn. The composite outcome is filled in-txn by the sidecar (the
+        //    credit-note entry id) and read back after the post commits.
         let cn_entry_id: Arc<std::sync::Mutex<Option<CompositeCreditNoteOutcome>>> =
             Arc::new(std::sync::Mutex::new(None));
         let sidecar: Arc<dyn PostSidecar> = Arc::new(RefundWithCreditNoteSidecar {
-            refund: RefundPostSidecar {
-                cap_mode,
-                cap: RefundCap::for_request(&refund),
-                refund_row: Self::refund_row(&refund, plan.clearing_state, None),
-                payment: self.payment.clone(),
-                adjustment: self.adjustment.clone(),
-                publisher: Arc::clone(&self.publisher),
-                ctx: ctx.clone(),
-            },
+            refund: refund_sidecar,
             credit_note: credit_handler.clone(),
             prepared: Arc::new(prepared),
             ctx: ctx.clone(),
@@ -782,9 +807,9 @@ impl RefundHandler {
                 .refund(refund.phase.as_str(), refund.pattern.as_str());
         }
 
-        // The credit-note entry id the sidecar recorded in-txn. On a refund REPLAY
-        // the sidecar never ran, so re-read the prior credit-note entry id by its
-        // business id (the composite committed both on the original post).
+        // The credit-note entry id the sidecar recorded in-txn. When an identical request
+        // committed in between, the post replayed and the sidecar never ran, so read the
+        // committed credit note (the composite committed both).
         let cn = cn_entry_id
             .lock()
             .map_err(|_| DomainError::Internal("composite outcome mutex poisoned".to_owned()))?
@@ -792,7 +817,7 @@ impl RefundHandler {
         let credit_note_entry_id = match cn {
             Some(o) => o.entry_id,
             None => {
-                self.credit_note_entry_id_for_replay(scope, &credit_note)
+                self.posted_credit_note(scope, &credit_note, refund_posting.entry_id)
                     .await?
             }
         };
@@ -803,28 +828,106 @@ impl RefundHandler {
         })
     }
 
-    /// On a composite REPLAY (the refund's engine claim short-circuited the post, so
-    /// the sidecar never ran), resolve the paired credit note's entry id by its
-    /// `(tenant, CREDIT_NOTE, credit_note_id)` business id (the original composite
-    /// committed it). Exactly one such entry exists.
-    async fn credit_note_entry_id_for_replay(
+    /// The posting of a phase that is recorded already, or `None` for a new one. A repeat
+    /// returns what was posted and posts nothing, so it needs no approval and does not
+    /// depend on the day it arrives. (The engine's claim covers the race of two first
+    /// requests; its hash holds the accounting date.)
+    ///
+    /// # Errors
+    /// [`DomainError::IdempotencyConflict`] when the repeat disagrees with the recorded
+    /// refund; [`DomainError::Internal`] on an infra fault.
+    async fn posted_phase(
+        &self,
+        scope: &AccessScope,
+        req: &RefundRequest,
+    ) -> Result<Option<PostingRef>, DomainError> {
+        let phase = req.phase.as_str();
+        let row = self
+            .adjustment
+            .read_refund_by_psp_phase(scope, req.tenant_id, &req.psp_refund_id, phase)
+            .await
+            .map_err(|e| super::map_adjustment_repo_err("read posted refund phase", e))?;
+        if row.is_none() {
+            return Ok(None);
+        }
+        // The recorded values are the ones of stage-1, for a later phase too (it was bound
+        // to them when it posted).
+        if let Some((recorded, _)) = self.recorded_stage1(scope, req).await? {
+            check_matches_stage1(req, &recorded).map_err(|e| match e {
+                DomainError::InvalidRequest(d) => DomainError::IdempotencyConflict(d),
+                other => other,
+            })?;
+        }
+        let entry = self.phase_entry(scope, req, req.phase).await?;
+        Ok(Some(PostingRef {
+            entry_id: entry.entry_id,
+            created_seq: entry.created_seq,
+            replayed: true,
+        }))
+    }
+
+    /// The entry id of the credit note that a repeated composite names and that the first
+    /// request posted together with the refund entry `refund_entry_id`.
+    ///
+    /// # Errors
+    /// [`DomainError::InvalidRequest`] when the refund entry was posted without this credit
+    /// note: the refund is finished; [`DomainError::IdempotencyConflict`] when the request
+    /// disagrees with the recorded credit note; [`DomainError::Internal`] on an infra
+    /// fault.
+    async fn posted_credit_note(
         &self,
         scope: &AccessScope,
         credit_note: &crate::domain::adjustment::credit_note::CreditNoteRequest,
+        refund_entry_id: Uuid,
     ) -> Result<Uuid, DomainError> {
-        let mut ids = self
-            .journal
-            .entry_ids_for_business_id(scope, credit_note.tenant_id, &credit_note.credit_note_id)
+        let id = &credit_note.credit_note_id;
+        let tenant = credit_note.tenant_id;
+        let fault = |e| super::map_adjustment_repo_err("read posted credit note", e);
+        let conn = self
+            .db
+            .conn()
+            .map_err(|e| DomainError::Internal(format!("read posted credit note: {e}")))?;
+        let row = self
+            .adjustment
+            .read_credit_note_in(&conn, scope, tenant, id)
             .await
-            .map_err(|e| {
-                DomainError::Internal(format!("resolve composite credit-note entry: {e}"))
-            })?;
-        ids.pop().ok_or_else(|| {
-            DomainError::Internal(format!(
-                "composite replay: no committed credit-note entry for {}",
-                credit_note.credit_note_id
-            ))
-        })
+            .map_err(fault)?;
+        let entry = match self
+            .journal
+            .find_entry_id_by_business_key_in(&conn, scope, tenant, SourceDocType::CreditNote, id)
+            .await
+            .map_err(fault)?
+        {
+            Some(entry) => self
+                .journal
+                .find_entry_with_lines_in(&conn, scope, tenant, entry)
+                .await
+                .map_err(fault)?,
+            None => None,
+        };
+        let refund = self
+            .journal
+            .find_entry_with_lines_in(&conn, scope, tenant, refund_entry_id)
+            .await
+            .map_err(fault)?;
+        let (row, entry) = match (row, entry, refund) {
+            (Some(row), Some(entry), Some(refund))
+                if entry.correlation_id == refund.correlation_id =>
+            {
+                (row, entry)
+            }
+            _ => {
+                return Err(DomainError::InvalidRequest(format!(
+                    "the refund phase is already posted without the credit note {id}"
+                )));
+            }
+        };
+        if !matches_recorded(credit_note, &row, &entry)? {
+            return Err(DomainError::IdempotencyConflict(format!(
+                "credit note {id} is already posted with other values"
+            )));
+        }
+        Ok(entry.entry_id)
     }
 
     /// Shared body for [`Self::post_refund`] (gated) + [`Self::post_refund_approved`]
@@ -847,6 +950,9 @@ impl RefundHandler {
             return Err(DomainError::InvalidRequest(
                 "refund amount must be > 0".to_owned(),
             ));
+        }
+        if let Some(posted) = self.posted_phase(scope, &req).await? {
+            return Ok(posted);
         }
 
         // 2. Resolve the origin settlement (out-of-txn, scoped). A refund unwinds a
@@ -897,7 +1003,19 @@ impl RefundHandler {
             return Err(DomainError::RefundDisputeHeld(token));
         }
 
-        // 2b. Dual-control gate (design §1.4 D2 / §4.4). Gated
+        // 2b. Bind a later phase to the refund its `initiated` phase recorded: refused
+        //     unless that refund is still open and the request names its values. From
+        //     here on `req` carries the recorded values. AFTER the dispute-hold (a
+        //     `confirmed` that arrives with its stage-1 also held is held too, and is
+        //     bound when the hold drain re-drives it), and BEFORE the gate (so the
+        //     threshold sees the recorded amount).
+        let req = if req.phase == RefundPhase::Initiated {
+            req
+        } else {
+            self.bind_to_stage1(scope, &req).await?
+        };
+
+        // 2c. Dual-control gate (design §1.4 D2 / §4.4). Gated
         //     on the STAGE-1 cash commitment ONLY (`initiated` — where the money-out
         //     cap is reserved and the human decision belongs). `confirmed` is the
         //     mechanical stage-2 drain of an ALREADY-approved disbursement (no fresh
@@ -932,12 +1050,11 @@ impl RefundHandler {
             let intent = ApprovalIntent::Refund(RefundIntent::from(&req));
             let facts = OperationFacts {
                 kind: crate::domain::approval::ApprovalKind::Refund,
-                // DC10 / FX: pass the refund's TRANSACTION-currency minor; the
+                // DC10 / FX: pass the refund's TRANSACTION-currency amount; the
                 // dual-control gate translates it to the tenant's FUNCTIONAL
-                // (reporting) currency at the current rate before the threshold
-                // compare (it reads the operation currency off the intent via
-                // `ApprovalIntent::transaction_currency`). Single-currency tenants
-                // compare unchanged.
+                // (reporting) currency at the rate the origin settlement locked
+                // before the threshold compare. Single-currency tenants compare
+                // unchanged.
                 amount: Some(req.amount.clone()),
                 effective_at: None,
                 has_outstanding_balance: false,
@@ -1603,60 +1720,17 @@ impl RefundHandler {
     ///
     /// Idempotent on the engine's `(tenant, REFUND, psp_refund_id:unknown_final)`
     /// claim (a replay returns before the sidecar — the audit append + park entry
-    /// are at-most-once). The open clearing amount is the refund's `amount_minor`
-    /// (the stuck stage-1 amount the disposition parks); a zero amount is
-    /// rejected up-front by `post_refund_inner`.
+    /// are at-most-once). `req` is already bound to the open stage-1 refund
+    /// ([`Self::bind_to_stage1`]), so its amount is the stuck clearing.
     async fn post_unknown_final(
         &self,
         ctx: &SecurityContext,
         scope: &AccessScope,
         req: &RefundRequest,
     ) -> Result<PostingRef, DomainError> {
-        // Z5-4: read the LIVE stage-1 state instead of assuming a hardcoded
-        // PENDING / request amount. The disposition writes off the STAGE-1
-        // (`initiated`) row's open `REFUND_CLEARING`, so resolve that row on its
-        // `(tenant, psp_refund_id, initiated)` grain and use its REAL `clearing_state`
-        // + `amount_minor`:
-        //   - stage-1 `PENDING` (genuinely stuck — stage-2 never confirmed, no
-        //     reversal landed) ⇒ write off the stage-1 row's `amount_minor` (the real
-        //     open clearing), NOT the disposition request's amount;
-        //   - stage-1 already `SETTLED` (stage-2 drained the cash out) / `REVERSED`
-        //     (a reject/void already drained the clearing) ⇒ the clearing is NOT open;
-        //     a write-off DR would drive `REFUND_CLEARING` NEGATIVE (an over-DR), so
-        //     REJECT the disposition as a no-op (`InvalidRequest`) rather than corrupt
-        //     the clearing;
-        //   - no stage-1 row (e.g. a single-step refund never opened a clearing, or
-        //     the stage-1 was never recorded) ⇒ nothing to dispose; REJECT.
-        let stage1 = self
-            .adjustment
-            .read_refund_by_psp_phase(
-                scope,
-                req.tenant_id,
-                &req.psp_refund_id,
-                RefundPhase::Initiated.as_str(),
-            )
-            .await
-            .map_err(|e| DomainError::Internal(format!("read stage-1 refund row: {e}")))?;
-        let Some(stage1) = stage1 else {
-            return Err(DomainError::InvalidRequest(format!(
-                "unknown_final disposition for refund {} (psp_refund_id {}) has no recorded \
-                 stage-1 initiated refund — nothing to write off",
-                req.refund_id, req.psp_refund_id
-            )));
-        };
-        // Only a genuinely-stuck PENDING stage-1 has open clearing to write off.
-        if stage1.clearing_state != CLEARING_STATE_PENDING {
-            return Err(DomainError::InvalidRequest(format!(
-                "unknown_final disposition for refund {} (psp_refund_id {}) is a no-op: the \
-                 stage-1 refund is already {} (not PENDING) — its REFUND_CLEARING is not open, so \
-                 a write-off would over-debit it",
-                req.refund_id, req.psp_refund_id, stage1.clearing_state
-            )));
-        }
-        // The REAL open clearing amount is the stage-1 row's amount (what stage-1
-        // CR'd into REFUND_CLEARING and never drained), not the disposition request's
-        // amount_minor.
-        let open = stage1.amount.clone();
+        // `req` is bound to an open stage-1 (`bind_to_stage1`), so its amount is the
+        // open clearing: what stage-1 CR'd into REFUND_CLEARING and nothing drained.
+        let open = req.amount.clone();
 
         let plan = unknown_final_park_plan(&open);
 
@@ -1678,10 +1752,9 @@ impl RefundHandler {
             // The acting subject (the approver/operator) — the audit `actor_ref`.
             // `subject_id` is always present on an authenticated context.
             actor_ref: Some(ctx.subject_id().to_string()),
-            // The audit `before` image carries the REAL stage-1 state (Z5-4): its
-            // live `clearing_state` + the live open clearing amount, read above — NOT
-            // a hardcoded `PENDING` / the request's amount.
-            before_after: unknown_final_audit_payload(req, &stage1.clearing_state, &open),
+            // The audit `before` image: the bound stage-1 is PENDING with `open` on
+            // the clearing.
+            before_after: unknown_final_audit_payload(req, CLEARING_STATE_PENDING, &open),
             tenant: req.tenant_id,
             publisher: Arc::clone(&self.publisher),
             ctx: ctx.clone(),
@@ -2678,26 +2751,20 @@ impl RefundHandler {
     /// Group C): the PSP failed an initiated refund, so we (a) STRICTLY line-negate
     /// the stage-1 entry (`reverses_entry_id = <stage-1 entry id>`, legs = the
     /// stage-1 legs with sides inverted — `DR REFUND_CLEARING` against the restored
-    /// `UNALLOCATED`(A) / `AR`(B)), and (b) in the SAME txn RELEASE the caps the
-    /// stage-1 reserved + drain `REFUND_CLEARING` to zero. Idempotent on
-    /// `(tenant, REFUND, psp_refund_id:rejected/voided)`; the `refund` row records
-    /// the reversal with `clearing_state = REVERSED` + `reverses_entry_id`.
+    /// `UNALLOCATED`(A) / `AR`(B)), and (b) in the SAME txn undo the counter movement of
+    /// stage-1 + drain `REFUND_CLEARING` to zero. `req` is already bound to the open
+    /// stage-1 refund ([`Self::bind_to_stage1`]), so every value here is the recorded
+    /// one. Idempotent on `(tenant, REFUND, psp_refund_id:rejected/voided)`; the
+    /// `refund` row records the reversal with `clearing_state = REVERSED` +
+    /// `reverses_entry_id`.
     async fn post_reversal(
         &self,
         ctx: &SecurityContext,
         scope: &AccessScope,
         req: &RefundRequest,
     ) -> Result<PostingRef, DomainError> {
-        // Resolve the stage-1 `initiated` entry this reversal negates. The
-        // line-negation requires the original entry id (the `reverses_entry_id`
-        // foreign link); a reject/void with no prior stage-1 is an upstream contract
-        // violation (nothing to reverse). The stage-1 entry's business id is
-        // `(psp_refund_id:initiated)` — resolve it scoped (SQL-level BOLA).
-        let stage1_business_id =
-            refund_business_id(&req.psp_refund_id, RefundPhase::Initiated.as_str());
-        let stage1_entry_id = self
-            .resolve_stage1_entry(scope, req, &stage1_business_id)
-            .await?;
+        let stage1_entry = self.phase_entry(scope, req, RefundPhase::Initiated).await?;
+        let stage1_entry_id = stage1_entry.entry_id;
 
         // Build the stage-1 plan, then invert each leg's side: the reversal posts
         // exactly the stage-1 legs with DR<->CR swapped. Stage-1 was
@@ -2718,15 +2785,19 @@ impl RefundHandler {
                 req,
                 &reversal_plan,
                 &business_id,
-                Some(stage1_entry_id),
+                Some(&stage1_entry),
             )
             .await?;
 
+        // Undo what stage-1 did to the caps, by the stage-1 amount: an outbound
+        // stage-1 raised the counters, a claw-back stage-1 lowered them.
+        let cap_mode = if req.is_clawback() {
+            CapMode::Initiate
+        } else {
+            CapMode::Release
+        };
         let sidecar: Arc<dyn PostSidecar> = Arc::new(RefundPostSidecar {
-            // Release the caps the stage-1 reserved (decrement by the stage-1 amount,
-            // which equals this reversal's amount). The reversal `refund` row stamps
-            // `clearing_state = REVERSED` + `reverses_entry_id`.
-            cap_mode: CapMode::Release,
+            cap_mode,
             cap: RefundCap::for_request(req),
             refund_row: Self::refund_row(req, CLEARING_STATE_REVERSED, Some(stage1_entry_id)),
             payment: self.payment.clone(),
@@ -2740,38 +2811,154 @@ impl RefundHandler {
             .await
     }
 
-    /// Resolve the stage-1 `initiated` journal entry id a stage-1 reversal negates,
-    /// by its `(tenant, psp_refund_id:initiated)` business id (scoped). Exactly one
-    /// `initiated` entry exists per `(psp_refund_id)` (the idempotency claim
-    /// guarantees at-most-once); a reject/void with no prior stage-1 is rejected as
-    /// `InvalidRequest` (nothing to reverse — an upstream contract violation).
-    async fn resolve_stage1_entry(
+    /// Bind a later phase (`confirmed` / `rejected` / `voided` / `unknown_final`) to the
+    /// refund its `initiated` phase recorded, and return the request with every value
+    /// taken from what stage-1 stored: the `refund` row, plus the payer and the
+    /// direction from the stage-1 journal entry (the row has no column for them). Only
+    /// `refund_id` and `phase` stay the caller's.
+    ///
+    /// Out-of-txn: the stage-1 row and entry are append-only, and the "still open" half
+    /// is re-checked inside the post ([`ensure_refund_open`]).
+    ///
+    /// # Errors
+    /// [`DomainError::InvalidRequest`] when no `initiated` phase is recorded, when it
+    /// left nothing open (a single-step refund), when another terminal phase already
+    /// finished the refund, or when the request disagrees with stage-1
+    /// ([`check_matches_stage1`]); [`DomainError::Internal`] on an infra fault.
+    async fn bind_to_stage1(
         &self,
         scope: &AccessScope,
         req: &RefundRequest,
-        stage1_business_id: &str,
-    ) -> Result<Uuid, DomainError> {
-        let mut ids = self
-            .journal
-            .entry_ids_for_business_id(scope, req.tenant_id, stage1_business_id)
-            .await
-            .map_err(|e| DomainError::Internal(format!("resolve stage-1 entry: {e}")))?;
-        match ids.len() {
-            0 => Err(DomainError::InvalidRequest(format!(
-                "refund {} phase {} has no stage-1 initiated entry to reverse (psp_refund_id {})",
-                req.refund_id,
-                req.phase.as_str(),
-                req.psp_refund_id
-            ))),
-            1 => Ok(ids.remove(0)),
-            // The at-most-once idempotency claim makes >1 a hard invariant breach
-            // (two `initiated` posts for one psp_refund_id). Surface as Internal
-            // rather than silently negating an arbitrary one.
-            n => Err(DomainError::Internal(format!(
-                "refund {} found {n} stage-1 initiated entries for psp_refund_id {} (expected 1)",
+    ) -> Result<RefundRequest, DomainError> {
+        let phase = req.phase.as_str();
+        let (recorded, state) = self.recorded_stage1(scope, req).await?.ok_or_else(|| {
+            DomainError::InvalidRequest(format!(
+                "refund {} phase {phase} has no recorded initiated phase (psp_refund_id {})",
                 req.refund_id, req.psp_refund_id
-            ))),
+            ))
+        })?;
+        if state != CLEARING_STATE_PENDING {
+            return Err(DomainError::InvalidRequest(format!(
+                "refund {} phase {phase}: the initiated phase of psp_refund_id {} is {state}, it \
+                 left no open REFUND_CLEARING to finish",
+                req.refund_id, req.psp_refund_id
+            )));
         }
+        let conn = self
+            .db
+            .conn()
+            .map_err(|e| DomainError::Internal(format!("refund phase read: {e}")))?;
+        ensure_refund_open(
+            &self.adjustment,
+            &conn,
+            scope,
+            req.tenant_id,
+            &req.psp_refund_id,
+            phase,
+        )
+        .await?;
+        check_matches_stage1(req, &recorded)?;
+        Ok(recorded)
+    }
+
+    /// `req` with every value taken from what its refund's `initiated` phase stored, and the
+    /// clearing state it left. `None` when no `initiated` phase is recorded.
+    async fn recorded_stage1(
+        &self,
+        scope: &AccessScope,
+        req: &RefundRequest,
+    ) -> Result<Option<(RefundRequest, String)>, DomainError> {
+        let Some(stage1) = self
+            .adjustment
+            .read_refund_by_psp_phase(
+                scope,
+                req.tenant_id,
+                &req.psp_refund_id,
+                RefundPhase::Initiated.as_str(),
+            )
+            .await
+            .map_err(|e| super::map_adjustment_repo_err("read stage-1 refund row", e))?
+        else {
+            return Ok(None);
+        };
+        let entry = self.phase_entry(scope, req, RefundPhase::Initiated).await?;
+        // The leg of the returned cash: on the clearing, or for a single-step refund on
+        // the cash account.
+        let two_stage = stage1.clearing_state == CLEARING_STATE_PENDING;
+        let class = if two_stage {
+            AccountClass::RefundClearing
+        } else {
+            AccountClass::CashClearing
+        };
+        let returned = entry
+            .lines
+            .iter()
+            .find(|l| l.account_class == class.as_str())
+            .ok_or_else(|| {
+                DomainError::Internal(format!(
+                    "stage-1 entry {} has no {} line",
+                    entry.entry_id,
+                    class.as_str()
+                ))
+            })?;
+        let recorded = RefundRequest {
+            payer_tenant_id: returned.payer_tenant_id,
+            pattern: RefundPattern::parse(&stage1.pattern).ok_or_else(|| {
+                DomainError::Internal(format!(
+                    "stored refund unknown pattern {:?}",
+                    stage1.pattern
+                ))
+            })?,
+            payment_id: stage1.payment_id,
+            invoice_id: stage1.invoice_id,
+            amount: stage1.amount,
+            two_stage,
+            relates_to_refund_id: stage1.relates_to_refund_id,
+            // An outbound stage-1 credits this leg, a claw-back debits it.
+            direction: if returned.side == Side::Credit.as_str() {
+                RefundDirection::Outbound
+            } else {
+                RefundDirection::Clawback
+            },
+            ..req.clone()
+        };
+        Ok(Some((recorded, stage1.clearing_state)))
+    }
+
+    /// The journal entry the `phase` of `req`'s refund posted, by its
+    /// `(tenant, REFUND, psp_refund_id:phase)` business key (scoped). At most one exists
+    /// (the engine's idempotency claim), and the recorded row the caller has read committed
+    /// with it.
+    async fn phase_entry(
+        &self,
+        scope: &AccessScope,
+        req: &RefundRequest,
+        phase: RefundPhase,
+    ) -> Result<EntryRecord, DomainError> {
+        let business_id = refund_business_id(&req.psp_refund_id, phase.as_str());
+        let conn = self
+            .db
+            .conn()
+            .map_err(|e| DomainError::Internal(format!("resolve refund entry: {e}")))?;
+        let missing =
+            || DomainError::Internal(format!("recorded refund {business_id} has no posted entry"));
+        let entry_id = self
+            .journal
+            .find_entry_id_by_business_key_in(
+                &conn,
+                scope,
+                req.tenant_id,
+                SourceDocType::Refund,
+                &business_id,
+            )
+            .await
+            .map_err(|e| DomainError::Internal(format!("resolve refund entry: {e}")))?
+            .ok_or_else(missing)?;
+        self.journal
+            .find_entry_with_lines_in(&conn, scope, req.tenant_id, entry_id)
+            .await
+            .map_err(|e| DomainError::Internal(format!("read refund entry: {e}")))?
+            .ok_or_else(missing)
     }
 
     /// Resolve each planned leg's chart `account_id` + currency scale and assemble
@@ -2779,8 +2966,8 @@ impl RefundHandler {
     /// stream-less, so each resolves on `stream = None`. The header is
     /// `source_doc_type = Refund` + `source_business_id = "{psp_refund_id}:{phase}"`
     /// (the engine's idempotency key — one claim per PSP-refund phase).
-    /// `reverses_entry_id` is `Some(<stage-1 entry id>)` for a stage-1 reversal (the
-    /// strict line-negation link) and `None` for a forward post.
+    /// `reverses` is the stage-1 entry for a stage-1 reversal (the strict line-negation
+    /// link) and `None` for a forward post.
     async fn assemble_post(
         &self,
         ctx: &SecurityContext,
@@ -2788,7 +2975,7 @@ impl RefundHandler {
         req: &RefundRequest,
         plan: &RefundLegPlan,
         business_id: &str,
-        reverses_entry_id: Option<Uuid>,
+        reverses: Option<&EntryRecord>,
     ) -> Result<(NewEntry, Vec<NewLine>), DomainError> {
         let chart = load_chart(&self.reference, scope, req.tenant_id).await?;
 
@@ -2825,13 +3012,8 @@ impl RefundHandler {
         self.stamp_fx_carry_forward(scope, req, &chart, &mut lines)
             .await?;
 
-        // A line-negation reversal carries the reversed period alongside the
-        // reversed entry (the journal's `(reverses_entry_id IS NULL) =
-        // (reverses_period_id IS NULL)` CHECK). v1 posts the reversal into the
-        // current period; the reversed period is the same period_id (the stage-1
-        // entry is recent — a cross-period reverse is not a Group-C concern).
-        let reverses_period_id = reverses_entry_id.map(|_| period_id.clone());
-
+        // The reversal posts into the period of its stage-1.
+        let reverses_period_id = reverses.map(|_| period_id.clone());
         let entry = NewEntry {
             entry_id: Uuid::now_v7(),
             tenant_id: req.tenant_id,
@@ -2843,7 +3025,7 @@ impl RefundHandler {
             // The engine's `(tenant, REFUND, psp_refund_id:phase)` idempotency key —
             // one claim per PSP-refund phase (design §7).
             source_business_id: business_id.to_owned(),
-            reverses_entry_id,
+            reverses_entry_id: reverses.map(|e| e.entry_id),
             reverses_period_id,
             posted_at_utc: OffsetDateTime::now_utc(),
             effective_at: eff_date,
@@ -3072,6 +3254,102 @@ impl RefundHandler {
 /// or `rejected`/`voided`), each its own idempotent post.
 fn refund_business_id(psp_refund_id: &str, phase: &str) -> String {
     format!("{psp_refund_id}:{phase}")
+}
+
+/// Whether a repeated credit note names the values the Ledger recorded for it: the
+/// `credit_note` row, plus the payer, the allocation group, the tax and the goodwill flag
+/// from its entry.
+fn matches_recorded(
+    req: &crate::domain::adjustment::credit_note::CreditNoteRequest,
+    row: &CreditNoteView,
+    entry: &EntryRecord,
+) -> Result<bool, DomainError> {
+    let mut asked: Vec<_> = req
+        .tax
+        .iter()
+        .filter(|t| !t.amount.amount().is_zero())
+        .map(|t| {
+            (
+                Some(t.tax_jurisdiction.as_str()),
+                Some(t.tax_filing_period.as_str()),
+                t.tax_rate_ref.as_deref(),
+                canonical_decimal(t.amount.amount()),
+            )
+        })
+        .collect();
+    let lines = |class: AccountClass| {
+        entry
+            .lines
+            .iter()
+            .filter(move |l| l.account_class == class.as_str())
+    };
+    let mut posted: Vec<_> = lines(AccountClass::TaxPayable)
+        .map(|l| {
+            (
+                l.tax_jurisdiction.as_deref(),
+                l.tax_filing_period.as_deref(),
+                l.tax_rate_ref.as_deref(),
+                canonical_decimal(l.money.amount()),
+            )
+        })
+        .collect();
+    asked.sort();
+    posted.sort();
+    let recognized = req.amount_ex_tax()?.amount() - req.requested_deferred.amount();
+    let same_split =
+        row.recognized_part.amount() == recognized && row.deferred_part == req.requested_deferred;
+    Ok(row.origin_invoice_id == req.origin_invoice_id
+        && row.origin_invoice_item_ref == req.origin_invoice_item_ref
+        && row.revenue_stream == req.revenue_stream
+        && row.reason_code == req.reason_code
+        && row.amount == req.amount
+        && same_split
+        && (row.recognized_part.amount().is_zero()
+            || lines(AccountClass::Goodwill).next().is_some() == req.goodwill)
+        && entry.lines.iter().all(|l| {
+            l.payer_tenant_id == req.payer_tenant_id
+                && l.po_allocation_group == req.po_allocation_group
+        })
+        && asked == posted)
+}
+
+/// Refuse `phase` when another terminal phase already finished the refund. The stage-1
+/// row never changes, so the rows of the other phases are the state to read. A recorded
+/// `phase` itself is not refused: that repeat is the engine's idempotent replay.
+///
+/// Read once before the post for a clean refusal, and again inside the post transaction
+/// ([`PostSidecar::check_before_projection`]): when two terminal phases race, the
+/// SERIALIZABLE loser is retried and its retry reads the winner's row here.
+///
+/// # Errors
+/// [`DomainError::InvalidRequest`] naming the recorded phase; [`DomainError::Internal`]
+/// on a read fault ([`DomainError::ConcurrentModification`] on contention).
+async fn ensure_refund_open<R: DBRunner>(
+    adjustment: &AdjustmentRepo,
+    runner: &R,
+    scope: &AccessScope,
+    tenant: Uuid,
+    psp_refund_id: &str,
+    phase: &str,
+) -> Result<(), DomainError> {
+    if phase == RefundPhase::Initiated.as_str() {
+        return Ok(());
+    }
+    for other in RefundPhase::TERMINAL {
+        let other = other.as_str();
+        if other != phase
+            && adjustment
+                .read_refund_by_psp_phase_in(runner, scope, tenant, psp_refund_id, other)
+                .await
+                .map_err(|e| super::map_adjustment_repo_err("refund phase read", e))?
+                .is_some()
+        {
+            return Err(DomainError::InvalidRequest(format!(
+                "refund phase {phase} refused: psp_refund_id {psp_refund_id} is already {other}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The deferred-apply queue / dedup `business_id` for a deferred claw-back
@@ -3474,6 +3752,15 @@ struct RefundWithCreditNoteSidecar {
 
 #[async_trait::async_trait]
 impl PostSidecar for RefundWithCreditNoteSidecar {
+    /// Delegates to the wrapped refund sidecar's open-refund check.
+    async fn check_before_projection(
+        &self,
+        txn: &DbTx<'_>,
+        scope: &AccessScope,
+    ) -> Result<(), DomainError> {
+        self.refund.check_before_projection(txn, scope).await
+    }
+
     async fn run(
         &self,
         txn: &DbTx<'_>,
@@ -3630,6 +3917,15 @@ impl PostSidecar for QueuedClawbackApplySidecar {
     /// never-reconciled and never escalates it.
     fn run_before_projection(&self) -> bool {
         self.inner.run_before_projection()
+    }
+
+    /// Delegates to the wrapped refund sidecar's open-refund check.
+    async fn check_before_projection(
+        &self,
+        txn: &DbTx<'_>,
+        scope: &AccessScope,
+    ) -> Result<(), DomainError> {
+        self.inner.check_before_projection(txn, scope).await
     }
 
     async fn run(
@@ -3857,7 +4153,7 @@ fn unknown_final_audit_payload(
     before_clearing_state: &str,
     open: &PostedMoney,
 ) -> serde_json::Value {
-    let open_text = bss_ledger_sdk::canonical_decimal(open.amount());
+    let open_text = canonical_decimal(open.amount());
     serde_json::json!({
         "disposition": "REFUND_UNKNOWN_FINAL",
         "refund_id": req.refund_id,
@@ -3914,6 +4210,25 @@ struct UnknownFinalSidecar {
 
 #[async_trait::async_trait]
 impl PostSidecar for UnknownFinalSidecar {
+    /// A terminal phase re-reads the refund's other phases in the post transaction
+    /// ([`ensure_refund_open`]).
+    async fn check_before_projection(
+        &self,
+        txn: &DbTx<'_>,
+        scope: &AccessScope,
+    ) -> Result<(), DomainError> {
+        let row = &self.refund_row;
+        ensure_refund_open(
+            &self.adjustment,
+            txn,
+            scope,
+            row.tenant_id,
+            &row.psp_refund_id,
+            &row.phase,
+        )
+        .await
+    }
+
     async fn run(
         &self,
         txn: &DbTx<'_>,
@@ -3926,7 +4241,7 @@ impl PostSidecar for UnknownFinalSidecar {
         self.adjustment
             .insert_refund(txn, scope, &self.refund_row)
             .await
-            .map_err(|e| DomainError::Internal(format!("insert refund (unknown_final): {e}")))?;
+            .map_err(|e| super::map_adjustment_repo_err("insert refund (unknown_final)", e))?;
 
         // 2. Append the secured-audit record IN THE SAME txn (atomic with the loss
         //    entry, design §4.4 / K-1). `ManualAdjustment` event type + the
@@ -4016,6 +4331,25 @@ impl PostSidecar for RefundPostSidecar {
         true
     }
 
+    /// A terminal phase re-reads the refund's other phases in the post transaction
+    /// ([`ensure_refund_open`]).
+    async fn check_before_projection(
+        &self,
+        txn: &DbTx<'_>,
+        scope: &AccessScope,
+    ) -> Result<(), DomainError> {
+        let row = &self.refund_row;
+        ensure_refund_open(
+            &self.adjustment,
+            txn,
+            scope,
+            row.tenant_id,
+            &row.psp_refund_id,
+            &row.phase,
+        )
+        .await
+    }
+
     async fn run(
         &self,
         txn: &DbTx<'_>,
@@ -4044,7 +4378,7 @@ impl PostSidecar for RefundPostSidecar {
         self.adjustment
             .insert_refund(txn, scope, &self.refund_row)
             .await
-            .map_err(|e| DomainError::Internal(format!("insert refund: {e}")))?;
+            .map_err(|e| super::map_adjustment_repo_err("insert refund", e))?;
 
         // 3. Publish `billing.ledger.refund.recorded` into the SAME post txn
         //    (transactional outbox, Group G): the event commits atomically with the
