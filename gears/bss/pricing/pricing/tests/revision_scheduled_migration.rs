@@ -5,8 +5,8 @@
 //!
 //! The deployed database is the chain without 000017, with two plans, revisions in every state the
 //! old CHECK admits (superseded, published, pending, draft) and items with and without an entry,
-//! written through the gear's repositories. The whole list then runs through the real runner and
-//! applies 000017 alone: the schema dump differs by the CHECK and the new index only; each family
+//! written through the gear's repositories. The list then runs through the real runner and applies
+//! 000017 alone: the schema dump differs by the CHECK and the new index only; each family
 //! table's text differs by the CHECK only (the quotes a rename writes aside); every row of both
 //! tables survives; every foreign key holds and points at the rebuilt parent; the CHECK admits
 //! `scheduled` and still refuses a stranger; the new index refuses a second scheduled revision; an
@@ -17,9 +17,11 @@
 mod scheduled_support;
 mod schema_dump;
 
+use bss_pricing::infra::storage::migrations::Migrator;
 use bss_pricing::infra::storage::repo::{plan_item_repo, plan_revision_repo};
 use bss_pricing::module::BssPricingGear;
 use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statement};
+use sea_orm_migration::{MigratorTrait, SchemaManager};
 use serde_json::Value;
 use toolkit::contracts::DatabaseCapability;
 use toolkit_db::migration_runner::{MigrationError, MigrationResult, run_migrations_for_testing};
@@ -28,6 +30,8 @@ use toolkit_db::{ConnectOpts, DBProvider, connect_db};
 use uuid::Uuid;
 
 const MIGRATION: &str = "m20260929_000017_revision_scheduled";
+/// The later migration that adds columns to the rebuilt table (D-570).
+const TRIAL: &str = "m20261219_000025_plan_trial";
 const GUARD: &str = "m0000_pricing_refuse_a_legacy_or_stale_schema";
 const TENANT: Uuid = Uuid::from_u128(0x7e0a_0000_0000_0000_0000_0000_0017_0001);
 /// The parent first, then its only child.
@@ -199,6 +203,9 @@ fn stanza_lines(dump: &str) -> Vec<String> {
     lines
 }
 /// The deployed database before this run: the chain without 000017, the family seeded.
+///
+/// The repositories that seed it write the columns of 000025. A database that still waits for 000017
+/// has no 000025 either, so 000025 is reversed and forgotten after the seed, and both are pending.
 async fn seeded() -> (Lite, scheduled_support::Family) {
     let db = Lite::new();
     let before = db.migrate(Some(MIGRATION)).await.unwrap();
@@ -207,6 +214,16 @@ async fn seeded() -> (Lite, scheduled_support::Family) {
         "the chain before this run"
     );
     let family = scheduled_support::seed(db.pool().await, TENANT).await;
+    let raw = db.raw().await;
+    Migrator::migrations()
+        .into_iter()
+        .find(|m| m.name() == TRIAL)
+        .unwrap()
+        .down(&SchemaManager::new(&raw))
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+    db.forget(TRIAL).await;
     (db, family)
 }
 
@@ -225,8 +242,8 @@ async fn the_family_rebuild_keeps_every_row_and_key_and_widens_only_the_state_ch
         ddl_before[0]
     );
 
-    let result = db.migrate(None).await.unwrap();
-    assert_eq!(result.applied_names, [MIGRATION], "only 000017 was pending");
+    let result = db.migrate(Some(TRIAL)).await.unwrap();
+    assert_eq!(result.applied_names, [MIGRATION], "000017 alone ran");
 
     let dump_after = db.dump().await;
     let removed: Vec<&String> = dump_before
@@ -294,9 +311,10 @@ async fn the_family_rebuild_keeps_every_row_and_key_and_widens_only_the_state_ch
         "no row breaks a key"
     );
     // An upgraded database and a fresh one hold the same schema; a replay applies nothing.
+    assert_eq!(db.migrate(None).await.unwrap().applied_names, [TRIAL]);
     let fresh = Database::connect("sqlite::memory:").await.unwrap();
     assert_eq!(
-        dump_after,
+        db.dump().await,
         stanza_lines(&schema_dump::migrate_and_dump_sqlite(&fresh).await)
     );
     assert!(db.migrate(None).await.unwrap().applied_names.is_empty());

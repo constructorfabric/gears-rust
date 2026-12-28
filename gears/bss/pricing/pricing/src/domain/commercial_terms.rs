@@ -2,7 +2,7 @@
 use super::{RuleError, book, money, usage_policy};
 use bss_pricing_sdk::{
     Digest,
-    acceptance::{CommercialReason as R, Market, NewSaleQuery, Term},
+    acceptance::{AcceptedTrial, CommercialReason as R, Market, NewSaleQuery, Term},
     digest::{billing_terms_digest, money_digest, policy_digest, template_digest, terms_digest},
     numeric,
     read::{AcceptedBinding, BindingSelection, ChargeKind, PriceModel, ResolvedBindings},
@@ -98,20 +98,22 @@ pub fn validate_commercial_terms(
 /// [`validate_commercial_terms`] does, then its terms digest recomputed from that content. Each
 /// price is checked at its own stored currency spec, never the current currency table's, so a
 /// receipt replays whatever the table says later; a stored field edited without its digest is
-/// refused.
+/// refused. The frozen `trial` is there exactly when the buyer took one (D-570).
 ///
 /// The receipt was checked when it was issued, so any refusal here means the stored row is
 /// corrupt. Fulfilment answers it as a corrupt row (a logged 500), never as a client error.
 /// # Errors
-/// The first refusal of [`validate_commercial_terms`], then `ACCEPTANCE_MISMATCH` when the stored
-/// content no longer hashes to `issued_terms_digest`.
+/// The first refusal of [`validate_commercial_terms`], then `ACCEPTANCE_MISMATCH` when the trial and
+/// the query's choice of one disagree, or when the stored content no longer hashes to
+/// `issued_terms_digest`.
 pub fn validate_stored_terms(
     q: &NewSaleQuery,
     bindings: &[AcceptedBinding],
+    trial: Option<AcceptedTrial>,
     issued_terms_digest: &Digest,
 ) -> Result<(), RuleError> {
     validate_commercial_terms(q, bindings)?;
-    if terms_digest(q, bindings) != *issued_terms_digest {
+    if q.trial != trial.is_some() || terms_digest(q, bindings, trial) != *issued_terms_digest {
         return Err(R::AcceptanceMismatch.into());
     }
     Ok(())
@@ -361,6 +363,7 @@ fn validate_model_and_policy(
                 PriceModel::PerUnit { .. }
                     | PriceModel::Volume { .. }
                     | PriceModel::Graduated { .. }
+                    | PriceModel::Package { .. }
             ) {
                 return Err(R::UnsupportedModel.into());
             }

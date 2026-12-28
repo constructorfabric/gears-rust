@@ -18,6 +18,7 @@ use super::{
         validate_entry_kind,
     },
 };
+use bss_pricing_sdk::read::TrialOffer;
 use bss_products_sdk::models::{Lifecycle, Sku, SkuType};
 use std::collections::{BTreeMap, BTreeSet};
 use time::{Date, OffsetDateTime};
@@ -72,6 +73,8 @@ pub struct Revision {
     pub book_id: Uuid,
     pub state: RevisionState,
     pub available_from: Option<Date>,
+    /// The free trial the revision offers (D-570).
+    pub trial: Option<TrialOffer>,
 }
 /// An item's Products reference: its state and the receipt a reserve answered, if any.
 #[toolkit_macros::domain_model]
@@ -866,6 +869,35 @@ fn structure_rows(ctx: &PlanContext, t: &Tally) -> Vec<Check> {
         ),
     ]
 }
+/// The row of a revision that offers a free trial (D-570), absent without one: a one-time charge
+/// falls due at activation, inside the free period, so it would never be charged. It reads the
+/// entry's charge kind alone, which never changes.
+fn trial_row(ctx: &PlanContext) -> Option<Check> {
+    // @cpt-begin:cpt-cf-bss-pricing-algo-plans-revision-checks:p1:inst-plans-revision-checks-2
+    ctx.revision.trial?;
+    let mut once = Found::default();
+    for item in &ctx.items {
+        if entry(ctx, item.price_book_entry_id)
+            .is_some_and(|e| e.charge_kind == ChargeKind::OneTime)
+        {
+            once.add(
+                format!(
+                    "{} - charged once, inside the free trial",
+                    name_of(ctx, item)
+                ),
+                &[item.id],
+            );
+        }
+    }
+    Some(found_row(
+        ctx,
+        "TRIAL_ONE_TIME_ITEM",
+        "No item is charged once while the plan offers a free trial",
+        &once,
+        "ok",
+    ))
+    // @cpt-end:cpt-cf-bss-pricing-algo-plans-revision-checks:p1:inst-plans-revision-checks-2
+}
 fn sku_rows(ctx: &PlanContext, t: &Tally) -> Vec<Check> {
     vec![
         found_row(
@@ -942,6 +974,7 @@ pub fn checks(ctx: &PlanContext, today: Date) -> Vec<Check> {
     let mut out = plan_rows(ctx, sale);
     out.extend(entry_rows(ctx, &t, sale));
     out.extend(structure_rows(ctx, &t));
+    out.extend(trial_row(ctx));
     out.extend(sku_rows(ctx, &t));
     out.extend(info_rows(ctx));
     out

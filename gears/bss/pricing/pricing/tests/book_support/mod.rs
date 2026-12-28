@@ -242,6 +242,8 @@ pub async fn bare_revision(f: &Fixture, plan: Uuid, rev_no: i32, book: Uuid) -> 
             created_by: f.ctx.subject_id(),
             created_at: now,
             updated_at: now,
+            trial_unit: None,
+            trial_count: None,
         },
     )
     .await

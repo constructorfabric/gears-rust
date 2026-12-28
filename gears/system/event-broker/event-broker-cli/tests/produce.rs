@@ -4,6 +4,7 @@
 //! variables it sets (plus the plumbing in `eventctl`), then asserts the exit
 //! code, stdout and stderr whole.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -11,10 +12,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use httpmock::{HttpMockRequest, HttpMockResponse, MockServer};
+use tokio::sync::oneshot;
 
 const EVENTCTL: &str = env!("CARGO_BIN_EXE_eventctl");
 
@@ -274,8 +277,11 @@ fn produce_refuses_a_read_only_member_before_any_request() {
     assert_eq!(publish.calls(), 0);
 }
 
-/// The event type the pipe cases' bodies carry, the one the type read lists.
+/// The event type the pipe cases' bodies carry.
 const PIPE_TYPE: &str = "gts.cf.core.events.event.v1~example.reports.report.requested.v1~";
+/// A second event type, on a topic of its own: its events never share a batch
+/// with [`PIPE_TYPE`]'s.
+const WITHDRAWN_TYPE: &str = "gts.cf.core.events.event.v1~example.reports.report.withdrawn.v1~";
 /// The subject type the pipe cases' bodies carry.
 const PIPE_SUBJECT_TYPE: &str = "gts.example.finance.report.subject.v1~";
 
@@ -284,11 +290,20 @@ const EVENT_TYPES_PATH: &str = "/event-broker/v1/event-types";
 /// The batch publish route the pipe form asks.
 const BATCH_PATH: &str = "/event-broker/v1/events:batch";
 
-/// The event-types page the broker answers the type read with: the type and
-/// the topic its `topic` trait names, one page.
+/// The event-types page the broker answers the read of [`PIPE_TYPE`] with: the
+/// type and the topic its `topic` trait names, one page.
 const TYPES_BODY: &str = concat!(
     r#"{"items":[{"id":"gts.cf.core.events.event.v1~example.reports.report.requested.v1~","#,
     r#""topic":"gts.cf.core.events.topic.v1~example.finance.reports.topic.v1","description":null,"#,
+    r#""allowed_subject_types":[],"partition_key":"/subject","data_schema":{}}],"#,
+    r#""page_info":{"next_cursor":null,"prev_cursor":null,"limit":25}}"#
+);
+
+/// The event-types page the broker answers the read of [`WITHDRAWN_TYPE`]
+/// with.
+const WITHDRAWN_TYPES_BODY: &str = concat!(
+    r#"{"items":[{"id":"gts.cf.core.events.event.v1~example.reports.report.withdrawn.v1~","#,
+    r#""topic":"gts.cf.core.events.topic.v1~example.finance.withdrawals.topic.v1","description":null,"#,
     r#""allowed_subject_types":[],"partition_key":"/subject","data_schema":{}}],"#,
     r#""page_info":{"next_cursor":null,"prev_cursor":null,"limit":25}}"#
 );
@@ -301,7 +316,7 @@ const EMPTY_TYPES_BODY: &str =
 /// error object names the line, the rule and the re-run line.
 const LOCAL_REFUSAL_LINE: &str = concat!(
     r#"{"error":{"category":"invalid_argument","status":null,"code":null,"#,
-    r#""detail":"line 101: the event body is not valid JSON; re-run from line 101","#,
+    r#""detail":"line 2: the event body is not valid JSON; re-run from line 2","#,
     r#""resource_type":null,"resource_name":null}}"#,
     "\n",
 );
@@ -309,8 +324,8 @@ const LOCAL_REFUSAL_LINE: &str = concat!(
 /// The stderr of a run whose second batch the broker refused: the refused
 /// range with the re-run line, then the S1 error object of the refusal.
 const REFUSED_BATCH_STDERR: &str = concat!(
-    "eventctl: lines 101-150 were refused by the broker and are not stored; \
-     re-run from line 101\n",
+    "eventctl: lines 2-3 were refused by the broker and are not stored; \
+     re-run from line 2\n",
     r#"{"error":{"category":"permission_denied","status":403,"code":null,"#,
     r#""detail":"You do not have permission to perform this operation","#,
     r#""resource_type":"gts.cf.core.events.event.v1~","resource_name":null}}"#,
@@ -328,22 +343,47 @@ const UNKNOWN_TYPE_BATCH_STDERR: &str = concat!(
     "\n",
 );
 
-/// One pipe line: a valid body with the required members only.
-fn pipe_line(subject: u64) -> String {
+/// The terminated pipe line of event `n`: the required members and a fixed
+/// id, so the result line is known in full.
+fn pipe_line(event_type: &str, n: u64) -> String {
     format!(
-        r#"{{"type":"{PIPE_TYPE}","subject":"r-{subject}","subject_type":"{PIPE_SUBJECT_TYPE}"}}"#
-    )
+        r#"{{"type":"{event_type}","subject":"r-{n}","subject_type":"{PIPE_SUBJECT_TYPE}","id":"0193abcd-0000-7000-8000-{n:012}"}}"#
+    ) + "\n"
 }
 
-/// `n` pipe lines, each terminated.
-fn pipe_lines(n: u64) -> String {
-    (1..=n).map(pipe_line).collect::<Vec<_>>().join("\n") + "\n"
+/// The bytes of the blank line [`read_ahead`] ends with: far more than the OS
+/// pipe (64 KiB) and the child's read buffers hold together.
+const BLANK_TAIL_BYTES: usize = 256 * 1024;
+
+/// `lines` followed by one long blank line, for [`PipeInput::ahead`].
+///
+/// The child takes the blank line's bytes only after it has queued every line
+/// before it, and the blank line itself queues nothing. So once the whole text
+/// is written, the last of `lines` waits in the child's queue.
+///
+/// Exactly one line may follow the line whose type read the broker holds. The
+/// queue has room for one: with two, the child stops reading until its own
+/// request timeout ends the held read, so the test stalls and does not test
+/// this order.
+fn read_ahead(lines: &str) -> String {
+    format!("{lines}{}\n", " ".repeat(BLANK_TAIL_BYTES))
 }
 
-/// Runs `eventctl produce` with `args`, `stdin` on its standard input and
+/// What a pipe run reads on its standard input, and when.
+struct PipeInput {
+    /// Written while the broker holds its type read: a [`read_ahead`] text, or
+    /// empty.
+    ahead: String,
+    /// Opened once `ahead` is written: the broker then answers the held read.
+    gate: oneshot::Sender<()>,
+    /// Written after the gate opened. The run may end before it reads this.
+    rest: String,
+}
+
+/// Runs `eventctl produce` with `args`, `input` on its standard input and
 /// only `env` set, and returns its output. The stdin pipe closes once the
-/// lines are written, so the run reads to its end.
-fn run_pipe(args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
+/// input is written, so the run reads to its end.
+fn run_pipe(args: &[&str], input: PipeInput, env: &[(&str, &str)]) -> Output {
     use std::io::Write;
     use std::process::Stdio;
 
@@ -359,8 +399,14 @@ fn run_pipe(args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
     let Some(mut pipe) = child.stdin.take() else {
         panic!("stdin is piped");
     };
-    if let Err(error) = pipe.write_all(stdin.as_bytes()) {
+    if let Err(error) = pipe.write_all(input.ahead.as_bytes()) {
         panic!("stdin is written: {error}");
+    }
+    input.gate.send(()).ok();
+    match pipe.write_all(input.rest.as_bytes()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => panic!("stdin is written: {error}"),
     }
     drop(pipe);
     match child.wait_with_output() {
@@ -369,37 +415,10 @@ fn run_pipe(args: &[&str], stdin: &str, env: &[(&str, &str)]) -> Output {
     }
 }
 
-/// Asserts the stdout of a run whose first `count` lines were accepted: one
-/// compact JSON line per event, in line order, each with a minted id.
-fn assert_accepted_lines(stdout: &str, count: u64) {
-    let lines: Vec<&str> = stdout.lines().collect();
-    let Ok(count) = usize::try_from(count) else {
-        panic!("the count fits usize");
-    };
-    assert_eq!(lines.len(), count, "the result lines: {stdout}");
-    for (index, line) in lines.iter().enumerate() {
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line) else {
-            panic!("the result line is not JSON: {line}");
-        };
-        assert_eq!(
-            parsed["line"],
-            (index + 1) as u64,
-            "the result line: {line}"
-        );
-        assert_eq!(parsed["outcome"], "accepted", "the result line: {line}");
-        assert!(
-            parsed["id"]
-                .as_str()
-                .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok()),
-            "the result line's id: {line}"
-        );
-    }
-}
-
-/// A broker that answers the event-types read and closes every later
-/// connection before any answer: a publish whose request was already sent
-/// and whose answer never came. Returns the base URL.
-fn type_read_then_silent_broker(types_body: &'static str) -> String {
+/// A broker that answers the event-types read once the gate opens and closes
+/// every later connection before any answer: a publish whose request was
+/// already sent and whose answer never came. Returns the base URL and the gate.
+fn type_read_then_silent_broker(types_body: &'static str) -> (String, oneshot::Sender<()>) {
     use std::io::{Read, Write};
 
     let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
@@ -410,6 +429,8 @@ fn type_read_then_silent_broker(types_body: &'static str) -> String {
         Ok(address) => address,
         Err(error) => panic!("cannot read the bound address: {error}"),
     };
+    let (gate, opened) = oneshot::channel();
+    let mut opened = Some(opened);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else {
@@ -428,6 +449,9 @@ fn type_read_then_silent_broker(types_body: &'static str) -> String {
             }
             let request = String::from_utf8_lossy(&head);
             if request.contains("event-types") {
+                if let Some(opened) = opened.take() {
+                    opened.blocking_recv().ok();
+                }
                 let response = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
                      content-length: {}\r\nconnection: close\r\n\r\n{}",
@@ -439,7 +463,7 @@ fn type_read_then_silent_broker(types_body: &'static str) -> String {
             // Every other request is answered by closing the connection.
         }
     });
-    format!("http://{address}")
+    (format!("http://{address}"), gate)
 }
 
 /// Serves `router` on a loopback port and returns the base URL.
@@ -454,23 +478,72 @@ async fn served(router: Router) -> String {
     format!("http://{addr}")
 }
 
-/// The broker of the pipe cases, an axum server that keeps the publish
-/// connection alive: the type read answers `types_body` and counts its
-/// calls, and the batch route counts its calls and answers 202 until its
-/// `refuse_from`th call and the `refusal_status` problem body after. Returns
-/// the runtime that keeps the server alive, the base URL, the batch call
-/// count and the type-read call count.
+/// How the batch route of [`pipe_broker`] answers.
+#[derive(Clone, Copy)]
+enum BatchAnswers {
+    /// 202 to every request.
+    Accepted,
+    /// 202 to the first `accepted` requests, then `status` with the problem
+    /// `body`.
+    RefusedAfter {
+        accepted: usize,
+        status: StatusCode,
+        body: &'static str,
+    },
+}
+
+/// What the broker of a pipe case saw.
+struct PipeBroker {
+    /// Keeps the server alive.
+    _runtime: tokio::runtime::Runtime,
+    url: String,
+    batches: Arc<Mutex<Vec<Vec<String>>>>,
+    type_reads: Arc<AtomicUsize>,
+}
+
+impl PipeBroker {
+    /// The subjects of each batch request, in arrival order.
+    fn batches(&self) -> Vec<Vec<String>> {
+        self.batches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The number of event-types reads.
+    fn type_reads(&self) -> usize {
+        self.type_reads.load(Ordering::SeqCst)
+    }
+}
+
+/// The subjects of the events in a batch request's `body`.
+fn batch_subjects(body: &str) -> Vec<String> {
+    let Ok(batch) = serde_json::from_str::<serde_json::Value>(body) else {
+        panic!("the batch body is not JSON: {body}");
+    };
+    let Some(events) = batch["events"].as_array() else {
+        panic!("the batch body carries no events: {body}");
+    };
+    events
+        .iter()
+        .map(|event| {
+            let Some(subject) = event["subject"].as_str() else {
+                panic!("the event has no subject: {event}");
+            };
+            subject.to_owned()
+        })
+        .collect()
+}
+
+/// Starts the broker of the pipe cases, an axum server that keeps the publish
+/// connection alive. The type read answers the page `pages` lists for the type
+/// it asks for; the first read of `held_type` waits until the returned gate
+/// opens. The batch route answers as `answers` says.
 fn pipe_broker(
-    types_body: &'static str,
-    refuse_from: usize,
-    refusal_status: u16,
-    refusal_body: &'static str,
-) -> (
-    tokio::runtime::Runtime,
-    String,
-    Arc<AtomicUsize>,
-    Arc<AtomicUsize>,
-) {
+    held_type: &'static str,
+    pages: &'static [(&'static str, &'static str)],
+    answers: BatchAnswers,
+) -> (PipeBroker, oneshot::Sender<()>) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -478,112 +551,221 @@ fn pipe_broker(
         Ok(runtime) => runtime,
         Err(error) => panic!("the test runtime did not build: {error}"),
     };
-    let batches = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&batches);
-    let types = Arc::new(AtomicUsize::new(0));
-    let counted_types = Arc::clone(&types);
-    let url = runtime.block_on(async {
-        let status =
-            StatusCode::from_u16(refusal_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        let router = Router::new()
-            .route(
-                EVENT_TYPES_PATH,
-                get(move || {
-                    let counted = Arc::clone(&counted_types);
-                    async move {
-                        counted.fetch_add(1, Ordering::SeqCst);
-                        (StatusCode::OK, types_body).into_response()
+    let (gate, opened) = oneshot::channel();
+    let opened = Arc::new(Mutex::new(Some(opened)));
+    let batches = Arc::new(Mutex::new(Vec::new()));
+    let seen_batches = Arc::clone(&batches);
+    let type_reads = Arc::new(AtomicUsize::new(0));
+    let counted_reads = Arc::clone(&type_reads);
+    let router = Router::new()
+        .route(
+            EVENT_TYPES_PATH,
+            get(move |Query(query): Query<HashMap<String, String>>| {
+                counted_reads.fetch_add(1, Ordering::SeqCst);
+                let filter = query.get("$filter").cloned().unwrap_or_default();
+                let asked = pages
+                    .iter()
+                    .find(|(event_type, _)| filter == format!("id eq '{event_type}'"));
+                let wait = asked
+                    .filter(|(event_type, _)| *event_type == held_type)
+                    .and_then(|_| {
+                        opened
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                    });
+                async move {
+                    if let Some(wait) = wait {
+                        wait.await.ok();
                     }
-                }),
-            )
-            .route(
-                BATCH_PATH,
-                post(move || {
-                    let counted = Arc::clone(&counted);
-                    async move {
-                        let call = counted.fetch_add(1, Ordering::SeqCst);
-                        if call >= refuse_from {
-                            (
-                                status,
-                                [("content-type", "application/problem+json")],
-                                refusal_body,
-                            )
-                                .into_response()
-                        } else {
-                            (StatusCode::ACCEPTED, "{}").into_response()
-                        }
+                    match asked {
+                        Some((_, page)) => (StatusCode::OK, *page).into_response(),
+                        None => StatusCode::NOT_IMPLEMENTED.into_response(),
                     }
-                }),
-            );
-        served(router).await
-    });
-    (runtime, url, batches, types)
+                }
+            }),
+        )
+        .route(
+            BATCH_PATH,
+            post(move |body: String| {
+                let mut seen = seen_batches
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let earlier = seen.len();
+                seen.push(batch_subjects(&body));
+                let answer = match answers {
+                    BatchAnswers::RefusedAfter {
+                        accepted,
+                        status,
+                        body,
+                    } if earlier >= accepted => {
+                        (status, [("content-type", "application/problem+json")], body)
+                            .into_response()
+                    }
+                    BatchAnswers::Accepted | BatchAnswers::RefusedAfter { .. } => {
+                        (StatusCode::ACCEPTED, "{}").into_response()
+                    }
+                };
+                async move { answer }
+            }),
+        );
+    let url = runtime.block_on(served(router));
+    let broker = PipeBroker {
+        _runtime: runtime,
+        url,
+        batches,
+        type_reads,
+    };
+    (broker, gate)
 }
 
-/// The batch calls the broker saw.
-fn batch_calls(calls: &Arc<AtomicUsize>) -> usize {
-    calls.load(Ordering::SeqCst)
-}
+/// The result line of [`pipe_line`]'s event 1, read from line 1.
+const FIRST_LINE_ACCEPTED: &str = concat!(
+    r#"{"line":1,"id":"0193abcd-0000-7000-8000-000000000001","outcome":"accepted"}"#,
+    "\n",
+);
 
 #[test]
 fn a_refused_batch_stops_the_run_and_names_its_lines() {
-    let (_runtime, url, calls, types) = pipe_broker(TYPES_BODY, 1, 403, FORBIDDEN);
-    let out = run_pipe(
-        &["--broker", &url, "produce"],
-        &pipe_lines(150),
-        &valid_env(),
+    let (broker, gate) = pipe_broker(
+        WITHDRAWN_TYPE,
+        &[
+            (PIPE_TYPE, TYPES_BODY),
+            (WITHDRAWN_TYPE, WITHDRAWN_TYPES_BODY),
+        ],
+        BatchAnswers::RefusedAfter {
+            accepted: 1,
+            status: StatusCode::FORBIDDEN,
+            body: FORBIDDEN,
+        },
     );
+    let input = PipeInput {
+        ahead: read_ahead(
+            &[
+                pipe_line(PIPE_TYPE, 1),
+                pipe_line(WITHDRAWN_TYPE, 2),
+                pipe_line(WITHDRAWN_TYPE, 3),
+            ]
+            .concat(),
+        ),
+        gate,
+        rest: pipe_line(PIPE_TYPE, 4),
+    };
+    let out = run_pipe(&["--broker", &broker.url, "produce"], input, &valid_env());
 
-    // The first batch (lines 1-100) was stored, its result lines written;
-    // the second (lines 101-150) was refused whole, and the run stopped.
+    // Event 4 is on another topic, so it can only go out in a third batch: the
+    // refusal of the second one stops the run before it.
     assert_eq!(
         out.status.code(),
         Some(4),
         "the run's stderr: {}",
         text(&out.stderr)
     );
-    assert_accepted_lines(text(&out.stdout), 100);
+    assert_eq!(text(&out.stdout), FIRST_LINE_ACCEPTED);
     assert_eq!(text(&out.stderr), REFUSED_BATCH_STDERR);
-    assert_eq!(batch_calls(&calls), 2);
-    // The type read is seen once: the directory cached it for both batches.
-    assert_eq!(types.load(Ordering::SeqCst), 1);
+    assert_eq!(broker.batches(), [vec!["r-1"], vec!["r-2", "r-3"]]);
+    // One read per type, not one per line.
+    assert_eq!(broker.type_reads(), 2);
+}
+
+#[test]
+fn a_long_pipe_sends_every_line_once_in_order_in_batches_of_at_most_100() {
+    let (broker, gate) = pipe_broker(
+        PIPE_TYPE,
+        &[(PIPE_TYPE, TYPES_BODY)],
+        BatchAnswers::Accepted,
+    );
+    let input = PipeInput {
+        ahead: String::new(),
+        gate,
+        rest: (1..=150).map(|n| pipe_line(PIPE_TYPE, n)).collect(),
+    };
+    let out = run_pipe(&["--broker", &broker.url, "produce"], input, &valid_env());
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the run's stderr: {}",
+        text(&out.stderr)
+    );
+    let accepted: String = (1..=150)
+        .map(|n| {
+            format!(r#"{{"line":{n},"id":"0193abcd-0000-7000-8000-{n:012}","outcome":"accepted"}}"#)
+                + "\n"
+        })
+        .collect();
+    assert_eq!(text(&out.stdout), accepted);
+    assert_eq!(text(&out.stderr), "");
+    // Where the batches are cut depends on how fast the lines arrive: a batch
+    // also goes out when its linger time ends.
+    let batches = broker.batches();
+    assert_eq!(
+        batches.concat(),
+        (1..=150).map(|n| format!("r-{n}")).collect::<Vec<_>>()
+    );
+    assert!(
+        batches.iter().all(|batch| batch.len() <= 100),
+        "a batch holds more than 100 events: {batches:?}"
+    );
+    assert_eq!(broker.type_reads(), 1);
 }
 
 #[test]
 fn a_locally_refused_line_sends_the_open_batch_first() {
-    let (_runtime, url, calls, _types) = pipe_broker(TYPES_BODY, usize::MAX, 403, FORBIDDEN);
-    let stdin = format!("{}{{bad\n", pipe_lines(100));
-    let out = run_pipe(&["--broker", &url, "produce"], &stdin, &valid_env());
+    let (broker, gate) = pipe_broker(
+        PIPE_TYPE,
+        &[(PIPE_TYPE, TYPES_BODY)],
+        BatchAnswers::Accepted,
+    );
+    let input = PipeInput {
+        ahead: read_ahead(&format!("{}{{bad\n", pipe_line(PIPE_TYPE, 1))),
+        gate,
+        rest: String::new(),
+    };
+    let out = run_pipe(&["--broker", &broker.url, "produce"], input, &valid_env());
 
-    // The open batch (lines 1-100) went out before the run ended on the
-    // refused line; the malformed line's value is named nowhere.
+    // The open batch (line 1) went out before the run ended on the refused
+    // line; the malformed line's value is named nowhere.
     assert_eq!(out.status.code(), Some(7));
-    assert_accepted_lines(text(&out.stdout), 100);
+    assert_eq!(text(&out.stdout), FIRST_LINE_ACCEPTED);
     assert_eq!(text(&out.stderr), LOCAL_REFUSAL_LINE);
     assert!(!text(&out.stderr).contains("{bad"), "no value is quoted");
-    assert_eq!(batch_calls(&calls), 1);
+    assert_eq!(broker.batches(), [["r-1"]]);
 }
 
 #[test]
 fn an_unknown_type_exits_5_from_the_brokers_answer() {
-    let (_runtime, url, calls, _types) = pipe_broker(EMPTY_TYPES_BODY, 0, 404, UNKNOWN_TYPE);
-    let out = run_pipe(&["--broker", &url, "produce"], &pipe_lines(2), &valid_env());
+    let (broker, gate) = pipe_broker(
+        PIPE_TYPE,
+        &[(PIPE_TYPE, EMPTY_TYPES_BODY)],
+        BatchAnswers::RefusedAfter {
+            accepted: 0,
+            status: StatusCode::NOT_FOUND,
+            body: UNKNOWN_TYPE,
+        },
+    );
+    let input = PipeInput {
+        ahead: read_ahead(&[pipe_line(PIPE_TYPE, 1), pipe_line(PIPE_TYPE, 2)].concat()),
+        gate,
+        rest: String::new(),
+    };
+    let out = run_pipe(&["--broker", &broker.url, "produce"], input, &valid_env());
 
     // The type read left the type unresolved, so the batch went out and the
     // broker's 404 is the answer: exit 5, nothing stored, the range named.
     assert_eq!(out.status.code(), Some(5));
     assert_eq!(text(&out.stdout), "");
     assert_eq!(text(&out.stderr), UNKNOWN_TYPE_BATCH_STDERR);
-    assert_eq!(batch_calls(&calls), 1);
+    assert_eq!(broker.batches(), [["r-1", "r-2"]]);
 }
 
 /// The stderr of a run whose open batch the broker refused after a locally
 /// refused line: the refused range with the re-run line, the refused line's
 /// own line under it, then the S1 error object of the refusal.
 const REFUSED_BATCH_AFTER_A_LOCAL_REFUSAL_STDERR: &str = concat!(
-    "eventctl: lines 1-50 were refused by the broker and are not stored; \
+    "eventctl: lines 1-1 were refused by the broker and are not stored; \
      re-run from line 1\n",
-    "eventctl: line 51: the event body is not valid JSON; re-run from line 51\n",
+    "eventctl: line 2: the event body is not valid JSON; re-run from line 2\n",
     r#"{"error":{"category":"permission_denied","status":403,"code":null,"#,
     r#""detail":"You do not have permission to perform this operation","#,
     r#""resource_type":"gts.cf.core.events.event.v1~","resource_name":null}}"#,
@@ -592,13 +774,25 @@ const REFUSED_BATCH_AFTER_A_LOCAL_REFUSAL_STDERR: &str = concat!(
 
 #[test]
 fn a_locally_refused_line_keeps_its_line_when_the_open_batch_is_refused() {
-    let (_runtime, url, calls, _types) = pipe_broker(TYPES_BODY, 0, 403, FORBIDDEN);
-    let stdin = format!("{}{{bad\n", pipe_lines(50));
-    let out = run_pipe(&["--broker", &url, "produce"], &stdin, &valid_env());
+    let (broker, gate) = pipe_broker(
+        PIPE_TYPE,
+        &[(PIPE_TYPE, TYPES_BODY)],
+        BatchAnswers::RefusedAfter {
+            accepted: 0,
+            status: StatusCode::FORBIDDEN,
+            body: FORBIDDEN,
+        },
+    );
+    let input = PipeInput {
+        ahead: read_ahead(&format!("{}{{bad\n", pipe_line(PIPE_TYPE, 1))),
+        gate,
+        rest: String::new(),
+    };
+    let out = run_pipe(&["--broker", &broker.url, "produce"], input, &valid_env());
 
-    // The open batch (lines 1-50) went out before the run ended on the
-    // refused line, and its refusal ended the run over that line: both are
-    // reported, the batch refusal's exit code stands.
+    // The open batch (line 1) went out before the run ended on the refused
+    // line, and its refusal ended the run over that line: both are reported,
+    // the batch refusal's exit code stands.
     assert_eq!(
         out.status.code(),
         Some(4),
@@ -610,7 +804,7 @@ fn a_locally_refused_line_keeps_its_line_when_the_open_batch_is_refused() {
         text(&out.stderr),
         REFUSED_BATCH_AFTER_A_LOCAL_REFUSAL_STDERR
     );
-    assert_eq!(batch_calls(&calls), 1);
+    assert_eq!(broker.batches(), [["r-1"]]);
 }
 
 /// A body whose one unknown member name carries terminal control characters
@@ -658,17 +852,25 @@ fn a_refused_member_name_reaches_stderr_with_its_control_characters_escaped() {
 
 #[test]
 fn a_refused_pipe_line_names_its_member_with_its_control_characters_escaped() {
-    let (_runtime, url, calls, _types) = pipe_broker(TYPES_BODY, usize::MAX, 403, FORBIDDEN);
-    let stdin = format!("{CONTROL_KEY_BODY}\n");
+    let (broker, gate) = pipe_broker(
+        PIPE_TYPE,
+        &[(PIPE_TYPE, TYPES_BODY)],
+        BatchAnswers::Accepted,
+    );
+    let input = PipeInput {
+        ahead: String::new(),
+        gate,
+        rest: format!("{CONTROL_KEY_BODY}\n"),
+    };
     // `-o table`: the failure line's shape on a terminal (stdout a TTY).
     let out = run_pipe(
-        &["--broker", &url, "-o", "table", "produce"],
-        &stdin,
+        &["--broker", &broker.url, "-o", "table", "produce"],
+        input,
         &valid_env(),
     );
 
     assert_eq!(out.status.code(), Some(7));
-    assert_eq!(batch_calls(&calls), 0);
+    assert_eq!(broker.batches(), Vec::<Vec<String>>::new());
     assert_eq!(
         text(&out.stderr),
         format!(
@@ -717,8 +919,13 @@ fn a_refused_member_names_no_control_character_in_the_json_error_object() {
 
 #[test]
 fn a_transport_failure_after_the_send_reports_the_outcome_unknown() {
-    let url = type_read_then_silent_broker(TYPES_BODY);
-    let out = run_pipe(&["--broker", &url, "produce"], &pipe_lines(2), &valid_env());
+    let (url, gate) = type_read_then_silent_broker(TYPES_BODY);
+    let input = PipeInput {
+        ahead: read_ahead(&[pipe_line(PIPE_TYPE, 1), pipe_line(PIPE_TYPE, 2)].concat()),
+        gate,
+        rest: String::new(),
+    };
+    let out = run_pipe(&["--broker", &url, "produce"], input, &valid_env());
 
     // The batch's request was sent and nothing answered, so the batch may
     // be stored: the run reports the unknown outcome and the line to re-run

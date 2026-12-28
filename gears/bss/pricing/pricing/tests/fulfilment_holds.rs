@@ -1914,6 +1914,7 @@ fn basket(f: &AcceptanceFixture) -> bss_pricing_sdk::assessment::BasketAssessmen
             start_at: Some(q.start_at),
             term: Some(q.term.clone()),
             billing_terms: Some(q.billing_terms.clone()),
+            trial: q.trial,
         }],
     }
 }

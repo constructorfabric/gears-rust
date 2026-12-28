@@ -4,6 +4,7 @@
 //! Unix only: the signals are sent with `kill`.
 #![cfg(unix)]
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -12,13 +13,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use axum::Router;
+use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{MethodRouter, delete, get, post};
 use event_broker_cli::consume::EphemeralGroups;
 use event_broker_cli::transport::BrokerEndpoint;
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::net::unix::pipe;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
@@ -41,8 +44,9 @@ const CONSUME_SUBJECT_TYPE: &str = "gts.example.finance.report.subject.v1~";
 /// publish is built from defaults.
 const BODY: &str = r#"{"type":"gts.cf.core.events.event.v1~example.reports.report.requested.v1~","subject":"r-1","subject_type":"gts.example.finance.report.subject.v1~"}"#;
 
-/// Bounds the wait for the child's topics request to reach the broker: it
-/// covers the child's start and its connect on loopback.
+/// Bounds the wait for the child's topics request to reach the broker, and for
+/// the child to read what [`feed_ahead`] writes: it covers the child's start
+/// and its connect on loopback.
 const REQUEST_BOUND: Duration = Duration::from_secs(10);
 
 /// Bounds the wait for the child to exit once the signal was sent.
@@ -691,6 +695,64 @@ const BATCH_PATH: &str = "/event-broker/v1/events:batch";
 const ABANDONED_LINE: &str = "eventctl: lines 1-2 were sent and their outcome is unknown; \
                               re-run from line 1 (lines 1-2 may then be stored twice)\n";
 
+/// The type of the pipe line whose push closes the batch before it: its topic
+/// is not [`CONSUME_TYPE`]'s.
+const WITHDRAWN_TYPE: &str = "gts.cf.core.events.event.v1~example.reports.report.withdrawn.v1~";
+/// The event-types page the broker answers the read of [`WITHDRAWN_TYPE`]
+/// with.
+const WITHDRAWN_TYPES_BODY: &str = concat!(
+    r#"{"items":[{"id":"gts.cf.core.events.event.v1~example.reports.report.withdrawn.v1~","#,
+    r#""topic":"gts.cf.core.events.topic.v1~example.finance.withdrawals.topic.v1","description":null,"#,
+    r#""allowed_subject_types":[],"partition_key":"/subject","data_schema":{}}],"#,
+    r#""page_info":{"next_cursor":null,"prev_cursor":null,"limit":25}}"#
+);
+
+/// An event-types route that answers the read of [`WITHDRAWN_TYPE`] at once
+/// and holds the first read of [`CONSUME_TYPE`] until `opened` is answered.
+fn held_type_reads(opened: oneshot::Receiver<()>) -> MethodRouter {
+    let opened = Arc::new(tokio::sync::Mutex::new(Some(opened)));
+    get(move |Query(query): Query<HashMap<String, String>>| {
+        let opened = Arc::clone(&opened);
+        async move {
+            let filter = query.get("$filter").cloned().unwrap_or_default();
+            if filter == format!("id eq '{WITHDRAWN_TYPE}'") {
+                return WITHDRAWN_TYPES_BODY;
+            }
+            let first = opened.lock().await.take();
+            if let Some(first) = first {
+                first.await.ok();
+            }
+            STALL_TYPES_BODY
+        }
+    })
+}
+
+/// The bytes of the blank line [`feed_ahead`] ends with: more than the OS
+/// pipe (64 KiB) and one read of the child (8 KiB) hold together.
+const BLANK_TAIL_BYTES: usize = 256 * 1024;
+
+/// Writes `lines` and one long blank line to the child's stdin, then opens
+/// `gate`, the one that holds the type read of the first line, and closes the
+/// stdin.
+///
+/// The child takes the blank line's bytes only after it has queued every line
+/// before it, and the blank line itself queues nothing. So when the gate opens,
+/// the last of `lines` waits in the child's queue and is taken before the open
+/// batch's linger deadline is looked at.
+///
+/// Exactly one line may follow the held one. The queue has room for one: with
+/// two, the child stops reading and [`REQUEST_BOUND`] ends the write, so the
+/// test fails.
+async fn feed_ahead(mut stdin: tokio::process::ChildStdin, lines: &str, gate: oneshot::Sender<()>) {
+    use tokio::io::AsyncWriteExt;
+    let input = format!("{lines}{}\n", " ".repeat(BLANK_TAIL_BYTES));
+    let Ok(Ok(())) = tokio::time::timeout(REQUEST_BOUND, stdin.write_all(input.as_bytes())).await
+    else {
+        panic!("the child did not read its input within the bound");
+    };
+    gate.send(()).ok();
+}
+
 /// Serves `router` on a loopback port and returns the base URL.
 async fn served(router: Router) -> String {
     let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
@@ -809,18 +871,17 @@ async fn an_interrupt_ends_produce_while_stdin_waits() {
     );
 }
 
-// Margin: the batch route never answers, so the first signal only arms the
+// Margin: `feed_ahead` puts both lines into the one batch, however slowly the
+// child reads. The batch route never answers, so the first signal only arms the
 // finish and the run is still alive SIGNAL_GAP after it; the second signal
 // abandons, and EXIT_BOUND (2 s) covers the end from it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_interrupt_abandons_a_pipes_publish_and_exits_130() {
     let (reached, mut seen) = mpsc::channel(1);
+    let (gate, opened) = oneshot::channel();
     let url = served(
         Router::new()
-            .route(
-                EVENT_TYPES_PATH,
-                get(move || async move { (StatusCode::OK, STALL_TYPES_BODY).into_response() }),
-            )
+            .route(EVENT_TYPES_PATH, held_type_reads(opened))
             .route(
                 BATCH_PATH,
                 post(move || {
@@ -829,8 +890,6 @@ async fn a_second_interrupt_abandons_a_pipes_publish_and_exits_130() {
                         // The test has stopped waiting once the receiver is
                         // gone; the publish still never answers.
                         reached.send(()).await.ok();
-                        // The test has stopped waiting once the receiver is
-                        // gone; the publish still never answers.
                         std::future::pending::<()>().await;
                         (StatusCode::ACCEPTED, "{}")
                     }
@@ -844,10 +903,12 @@ async fn a_second_interrupt_abandons_a_pipes_publish_and_exits_130() {
     let Some(pid) = child.id() else {
         panic!("eventctl has no pid");
     };
-    feed(
+    feed_ahead(
         child.stdin.take().expect("stdin is piped"),
-        format!("{BODY}\n{BODY}\n"),
-    );
+        &pipe_lines(2),
+        gate,
+    )
+    .await;
 
     let Ok(Some(())) = tokio::time::timeout(BATCH_BOUND, seen.recv()).await else {
         panic!("the batch publish did not reach the broker");
@@ -946,57 +1007,58 @@ async fn a_pipes_stalled_stdout_reader_does_not_hold_the_exit() {
     );
 }
 
-// Margin: the reports of the batches before the answered one fill the
-// never-read stdout pipe, one result line per answered event, so 800 result
-// lines of about 78 bytes (just under the 64 KiB buffer) come only from full
-// 100-line batches; the gated ninth batch's report is the write that would
-// block. The signal is sent while the ninth batch's request is held at the
-// gate; SIGNAL_GAP keeps the kill ahead of the release, so the signal is what
-// the publish's wait sees, and PRODUCE_EXIT_BOUND (5 s) covers the end from
-// it: the 1 s gap plus processing, the rest slack. A report write after the
-// answer would block on the full pipe and hold the exit past the bound. The
-// line numbers asserted below are derived from the answered batch's size,
-// not assumed. They cover a push-closed batch only: one flushed by the
-// deadline arm with no line read after it names nothing.
+/// A pipe that takes no further byte: its write end for a child's stdout, its
+/// read end, and the bytes that fill it.
+async fn full_stdout_pipe() -> (Stdio, pipe::Receiver, String) {
+    let Ok((sender, receiver)) = pipe::pipe() else {
+        panic!("cannot create a pipe");
+    };
+    let block = ".".repeat(4096);
+    let mut filler = String::new();
+    let Ok(()) = sender.writable().await else {
+        panic!("the empty pipe is not writable");
+    };
+    loop {
+        match sender.try_write(block.as_bytes()) {
+            Ok(written) => filler.push_str(&block[..written]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) => panic!("the pipe is not filled: {error}"),
+        }
+    }
+    let Ok(fd) = sender.into_blocking_fd() else {
+        panic!("cannot make the write end blocking");
+    };
+    (Stdio::from(fd), receiver, filler)
+}
+
+// Margin: the child's stdout is full before the child starts, so any result
+// line blocks. `feed_ahead` puts line 2 into the child's queue, and its topic is
+// not line 1's: its push closes the batch of line 1 and leaves line 2 open while
+// that batch's request is held. SIGNAL_GAP keeps the kill ahead of the release,
+// so the signal is what the publish's wait sees, and PRODUCE_EXIT_BOUND (5 s)
+// covers the end from the release. A report written after the answer would block
+// on the full pipe and hold the exit past the bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answered_publish_after_a_signal_does_not_write_to_a_stalled_stdout() {
     let (reached, mut seen) = mpsc::channel(1);
-    let (release, hold) = oneshot::channel();
-    let hold = Arc::new(tokio::sync::Mutex::new(hold));
-    let batches = Arc::new(AtomicUsize::new(0));
-    let counted = Arc::clone(&batches);
-    let answered_events = Arc::new(AtomicUsize::new(0));
-    let answered = Arc::clone(&answered_events);
+    let (gate, opened) = oneshot::channel();
+    let (release, hold) = oneshot::channel::<()>();
+    let hold = Arc::new(tokio::sync::Mutex::new(Some(hold)));
     let url = served(
         Router::new()
-            .route(
-                EVENT_TYPES_PATH,
-                get(move || async move { (StatusCode::OK, STALL_TYPES_BODY).into_response() }),
-            )
+            .route(EVENT_TYPES_PATH, held_type_reads(opened))
             .route(
                 BATCH_PATH,
-                post(move |body: String| {
-                    let counted = Arc::clone(&counted);
-                    let answered = Arc::clone(&answered);
+                post(move || {
                     let reached = reached.clone();
                     let hold = Arc::clone(&hold);
                     async move {
-                        // The ninth batch (call 8, zero-based) is the gated
-                        // one: the test signals while it is in flight, then
-                        // releases it.
-                        let call = counted.fetch_add(1, Ordering::Relaxed);
-                        if call == 8 {
-                            let batch: serde_json::Value =
-                                serde_json::from_str(&body).expect("the batch body is JSON");
-                            let Some(events) = batch["events"].as_array() else {
-                                panic!("the batch body carries its events: {batch}");
-                            };
-                            answered.store(events.len(), Ordering::Relaxed);
-                            reached.send(()).await.ok();
-                            let mut gate = hold.lock().await;
+                        reached.send(()).await.ok();
+                        let first = hold.lock().await.take();
+                        if let Some(first) = first {
                             // A dropped sender (the test ended without
                             // answering) reads as an error and is ignored.
-                            let _answer = (&mut *gate).await;
+                            first.await.ok();
                         }
                         (StatusCode::ACCEPTED, "{}")
                     }
@@ -1004,24 +1066,28 @@ async fn an_answered_publish_after_a_signal_does_not_write_to_a_stalled_stdout()
             ),
     )
     .await;
-    let Ok(mut child) = spawned_pipe(&url).spawn() else {
+    let (stdout, mut stdout_pipe, filler) = full_stdout_pipe().await;
+    let mut command = spawned_pipe(&url);
+    command.stdout(stdout);
+    let Ok(mut child) = command.spawn() else {
         panic!("eventctl did not start");
     };
+    // The command still holds the pipe's write end: the read to the end below
+    // returns only once every write end is closed.
+    drop(command);
     let Some(pid) = child.id() else {
         panic!("eventctl has no pid");
     };
-    // stdout stays a never-read pipe until the child has exited: its full
-    // buffer is what must not hold the exit once the answered publish
-    // reports. Both pipes are taken so they can be read after the exit.
     let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
-    let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
-    feed(
+    feed_ahead(
         child.stdin.take().expect("stdin is piped"),
-        pipe_lines(2000),
-    );
+        &format!("{BODY}\n{}\n", BODY.replace(CONSUME_TYPE, WITHDRAWN_TYPE)),
+        gate,
+    )
+    .await;
 
     let Ok(Some(())) = tokio::time::timeout(BATCH_BOUND, seen.recv()).await else {
-        panic!("the gated batch publish did not reach the broker");
+        panic!("the batch publish did not reach the broker");
     };
     kill("-INT", pid);
     tokio::time::sleep(SIGNAL_GAP).await;
@@ -1030,63 +1096,30 @@ async fn an_answered_publish_after_a_signal_does_not_write_to_a_stalled_stdout()
     };
     let Ok(finished) = tokio::time::timeout(PRODUCE_EXIT_BOUND, child.wait()).await else {
         panic!(
-            "eventctl did not exit within {} s of the signal",
+            "eventctl did not exit within {} s of the answer",
             PRODUCE_EXIT_BOUND.as_secs()
         );
     };
     let Ok(status) = finished else {
         panic!("cannot wait for eventctl");
     };
-    let mut stderr_bytes = Vec::new();
-    tokio::io::AsyncReadExt::read_to_end(&mut stderr_pipe, &mut stderr_bytes)
+    let mut stderr = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stderr_pipe, &mut stderr)
         .await
         .expect("stderr is read");
-    let Ok(stderr) = String::from_utf8(stderr_bytes) else {
-        panic!("stderr is not UTF-8");
-    };
-    let mut stdout_bytes = Vec::new();
-    tokio::io::AsyncReadExt::read_to_end(&mut stdout_pipe, &mut stdout_bytes)
+    let mut stdout = String::new();
+    tokio::io::AsyncReadExt::read_to_string(&mut stdout_pipe, &mut stdout)
         .await
         .expect("stdout is read");
-    let Ok(stdout) = String::from_utf8(stdout_bytes) else {
-        panic!("stdout is not UTF-8");
-    };
 
     assert_eq!(status.code(), Some(130));
-    // Every batch before the answered one was reported, so the sent lines
-    // run without a gap from 1.
-    let mut result_lines = Vec::new();
-    for line in stdout.lines() {
-        let result: serde_json::Value = serde_json::from_str(line).expect("a result line is JSON");
-        result_lines.push(
-            result["line"]
-                .as_u64()
-                .expect("a result line names its line"),
-        );
-    }
-    let Some(last_sent) = result_lines.iter().copied().max() else {
-        panic!("the earlier batches' results are on stdout: {stdout}");
-    };
     assert_eq!(
-        result_lines,
-        (1..=last_sent).collect::<Vec<u64>>(),
-        "stdout holds one result per sent line and none above: {stdout}"
+        stdout.strip_prefix(&filler),
+        Some(""),
+        "the child wrote no result line"
     );
-    // The answered batch was the lines right after the last one sent, so
-    // the line whose push closed it, the one the interruption names, is
-    // N = M + k + 1.
-    let answered_batch = answered_events.load(Ordering::Relaxed) as u64;
-    let named: u64 = stderr
-        .split_once("lines ")
-        .and_then(|(_, range)| range.split_once('-'))
-        .and_then(|(first, _)| first.parse().ok())
-        .unwrap_or_else(|| panic!("the stderr line names its range: {stderr}"));
-    assert_eq!(named, last_sent + answered_batch + 1, "N is M + k + 1");
     assert_eq!(
         stderr,
-        format!(
-            "eventctl: lines {named}-{named} were read and not sent; re-run from line {named}\n"
-        ),
-        "the unsent range starts at the line after the answered batch"
+        "eventctl: lines 2-2 were read and not sent; re-run from line 2\n"
     );
 }

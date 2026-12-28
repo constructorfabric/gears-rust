@@ -14,6 +14,7 @@ enum Scenario {
     CloudletsHourlyGraduated,
     FrozenAcceptance,
     UnsupportedTerms,
+    CloudletsHourlyPackage,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -51,7 +52,7 @@ struct Amount {
 enum Refusal {
     MissingPolicy,
     UnalignedAnchor,
-    Package,
+    FlatUsage,
     MissingBillingTerms,
     Quarterly,
     CrossLinePooling,
@@ -76,6 +77,7 @@ enum Model {
     PerUnit,
     Volume,
     Graduated,
+    Package,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -108,6 +110,10 @@ struct Commercial {
     rate: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tiers: Vec<Tier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_size: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_price: Option<String>,
     minimum_fee: Option<String>,
 }
 fn fixtures() -> Vec<Fixture> {
@@ -117,15 +123,25 @@ fn fixtures() -> Vec<Fixture> {
         include_str!("seam_fixtures/cloudlets-hourly-graduated.json"),
         include_str!("seam_fixtures/frozen-acceptance.json"),
         include_str!("seam_fixtures/unsupported-terms.json"),
+        include_str!("seam_fixtures/cloudlets-hourly-package.json"),
     ]
     .into_iter()
     .map(|text| serde_json::from_str(text).unwrap())
     .collect()
 }
+/// The fixtures a new sale takes as they are.
+fn sold() -> impl Iterator<Item = Fixture> {
+    fixtures().into_iter().filter(|f| {
+        !matches!(
+            f.scenario,
+            Scenario::FrozenAcceptance | Scenario::UnsupportedTerms
+        )
+    })
+}
 #[test]
-fn all_five_fixture_envelopes_round_trip_through_closed_typed_dtos() {
+fn all_six_fixture_envelopes_round_trip_through_closed_typed_dtos() {
     let fixtures = fixtures();
-    assert_eq!(fixtures.len(), 5);
+    assert_eq!(fixtures.len(), 6);
     for f in fixtures {
         assert_eq!(f.schema_version, 1);
         assert!(!f.atlas_fixture_ids.is_empty());
@@ -167,12 +183,17 @@ impl Commercial {
             Model::PerUnit => DomainModel::PerUnit,
             Model::Volume => DomainModel::Volume,
             Model::Graduated => DomainModel::Graduated,
+            Model::Package => DomainModel::Package,
         }
     }
     fn money(&self) -> serde_json::Value {
         match self.model {
             Model::PerUnit => json!({"rate":self.rate.as_ref().unwrap()}),
             Model::Volume | Model::Graduated => json!({"tiers": self.tiers}),
+            Model::Package => json!({
+                "package_size": self.package_size.as_ref().unwrap(),
+                "package_price": self.package_price.as_ref().unwrap(),
+            }),
         }
     }
     fn price_model(&self) -> PriceModel {
@@ -191,6 +212,10 @@ impl Commercial {
             },
             Model::Volume => PriceModel::Volume { tiers: tiers() },
             Model::Graduated => PriceModel::Graduated { tiers: tiers() },
+            Model::Package => PriceModel::Package {
+                package_size: self.package_size.as_ref().unwrap().parse().unwrap(),
+                package_price: self.package_price.as_ref().unwrap().parse().unwrap(),
+            },
         }
     }
     fn amount(&self, quantity: &str) -> ExactAmount {
@@ -605,7 +630,7 @@ impl World {
 fn assert_receipt(a: &AcceptanceReceipt, q: &NewSaleQuery, now: time::OffsetDateTime) {
     assert_eq!(a.query, *q);
     assert_eq!(a.request_digest, request_digest(q));
-    assert_eq!(a.terms_digest, terms_digest(q, &a.bindings));
+    assert_eq!(a.terms_digest, terms_digest(q, &a.bindings, a.trial));
     assert_eq!(a.accepted_at, now);
     assert_eq!(a.hold_until - a.accepted_at, time::Duration::hours(24));
 }
@@ -628,7 +653,7 @@ fn fulfilment(a: &AcceptanceReceipt) -> FulfilmentQuery {
 use seam_support::compare_bindings;
 #[tokio::test]
 async fn vm_and_hourly_fixtures_round_trip_all_c01_providers() {
-    for f in fixtures().into_iter().take(3) {
+    for f in sold() {
         let w = World::new().await;
         let mut expected = vec![w.author(&f).await];
         let mut q = w.publish(&mut expected).await;
@@ -990,14 +1015,14 @@ async fn f22_f31_unsupported_inputs_fail_before_acceptance() {
         let mut q = w.publish(&mut bindings).await;
         let before = receipt_count(&w).await;
         match refusal {
-            Refusal::MissingPolicy | Refusal::Package => {
+            Refusal::MissingPolicy | Refusal::FlatUsage => {
                 // Legacy/corrupt catalog rows cannot be authored through the modern gates.
                 // Inject them after publication to prove the actual sellability provider fails closed.
                 match refusal {
                     Refusal::MissingPolicy => execute(&w,"UPDATE pricing_price_book_entry SET usage_policy_id=NULL,usage_policy_version=NULL,usage_policy_digest=NULL,usage_sku_version=NULL").await,
-                    Refusal::Package => {
-                        execute(&w,"UPDATE pricing_price_book_entry SET model='package'").await;
-                        execute(&w,r#"UPDATE pricing_price SET price_json='{"package_size":"10","package_price":"1"}'"#).await;
+                    Refusal::FlatUsage => {
+                        execute(&w,"UPDATE pricing_price_book_entry SET model='flat'").await;
+                        execute(&w,r#"UPDATE pricing_price SET price_json='{"amount":"1"}'"#).await;
                     }
                     _=>unreachable!(),
                 }
@@ -1006,7 +1031,7 @@ async fn f22_f31_unsupported_inputs_fail_before_acceptance() {
                     selected_bindings_digest(&resolved, &q.selections).unwrap();
                 let reason = match refusal {
                     Refusal::MissingPolicy => CommercialReason::MissingRatingPolicy,
-                    Refusal::Package => CommercialReason::UnsupportedModel,
+                    Refusal::FlatUsage => CommercialReason::UnsupportedModel,
                     _ => CommercialReason::UnsupportedTerms,
                 };
                 assert_reason(
@@ -1112,8 +1137,16 @@ async fn receipt_count(w: &World) -> i64 {
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 enum RestMoney {
-    PerUnit { rate: String },
-    Tiered { tiers: Vec<Tier> },
+    PerUnit {
+        rate: String,
+    },
+    Tiered {
+        tiers: Vec<Tier>,
+    },
+    Package {
+        package_size: String,
+        package_price: String,
+    },
 }
 impl RestMoney {
     fn model(&self, kind: &Model) -> PriceModel {
@@ -1135,6 +1168,16 @@ impl RestMoney {
                     PriceModel::Graduated { tiers }
                 }
             }
+            (
+                Self::Package {
+                    package_size,
+                    package_price,
+                },
+                Model::Package,
+            ) => PriceModel::Package {
+                package_size: package_size.parse().unwrap(),
+                package_price: package_price.parse().unwrap(),
+            },
             _ => panic!("REST money/model mismatch"),
         }
     }
@@ -1179,7 +1222,7 @@ struct RestBinding {
 }
 #[tokio::test]
 async fn rest_reads_preserve_money_and_add_only_optional_entry_policy() {
-    for f in fixtures().into_iter().take(3) {
+    for f in sold() {
         let w = World::new().await;
         let mut bindings = vec![w.author(&f).await];
         let q = w.publish(&mut bindings).await;

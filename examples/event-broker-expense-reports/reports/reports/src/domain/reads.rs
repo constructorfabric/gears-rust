@@ -48,7 +48,9 @@ impl ReportReads {
     /// The caller's report `report_id`, as the worker stored it. The policy
     /// is asked at the caller's own tenant, root only, and its scope bounds
     /// the query; the owner is checked again here, so a policy that left the
-    /// owner out would still not widen the read to the whole tenant.
+    /// owner out would still not widen the read to the whole tenant. The
+    /// query names the caller's tenant whatever the scope holds, since an id
+    /// is unique only in its tenant.
     ///
     /// # Errors
     ///
@@ -79,7 +81,13 @@ impl ReportReads {
             .await
             .map_err(|error| ReportsError::authorizing(ReportRead::Get, error))?;
         let conn = self.db.conn()?;
-        let row = report_row::Entity::get_in_scope(&conn, &scope, report_id.into()).await?;
+        let row = report_row::Entity::get_in_scope(
+            &conn,
+            &scope,
+            ctx.subject_tenant_id(),
+            report_id.into(),
+        )
+        .await?;
         let Some(row) = row.filter(|row| row.owner_id == ctx.subject_id()) else {
             tracing::info!(
                 tenant = %ctx.subject_tenant_id(),

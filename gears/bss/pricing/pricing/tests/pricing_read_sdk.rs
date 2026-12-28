@@ -697,9 +697,21 @@ async fn published_plans_list_the_selling_plans_with_their_revision_in_effect() 
     // BRAVO is published: it sells today beside the fixture's SEAM.
     let (bravo, bravo_rev) = plan_support::plan(&f.fixture, "bravo", book).await;
     let bravo_id = plan_support::id_of(&bravo["id"]);
+    // Its revision offers a trial, which the list names with it (D-570).
+    let (s, offered, _) = f
+        .fixture
+        .call(
+            "PATCH",
+            &format!("/plan-revisions/{bravo_rev}"),
+            serde_json::json!({"trial": {"unit": "hour", "count": 48}}),
+            Some("\"1\""),
+            None,
+        )
+        .await;
+    assert_eq!(s, 200, "{offered}");
     plan_support::publish(&f.fixture, bravo_id, bravo_rev).await;
     // BRAVO's next revision is drafted on a USD book: it is BRAVO's current revision, but the
-    // list names the currency of the revision in effect, the EUR one it sells (D-542).
+    // list names the currency and the trial of the revision in effect, the one it sells (D-542).
     let dollars = plan_support::book_in(&f.fixture, "list-usd", "USD").await;
     let (s, next, _) = f
         .fixture
@@ -722,7 +734,7 @@ async fn published_plans_list_the_selling_plans_with_their_revision_in_effect() 
         .call(
             "PATCH",
             &next_path,
-            serde_json::json!({"book_id": dollars}),
+            serde_json::json!({"book_id": dollars, "trial": null}),
             Some(&tag),
             None,
         )
@@ -761,6 +773,16 @@ async fn published_plans_list_the_selling_plans_with_their_revision_in_effect() 
     assert_eq!(all.items[0].revision.revision_id, bravo_rev);
     assert_eq!(all.items[0].name, "Plan bravo");
     assert_eq!(all.items[0].currency, "EUR");
+    assert_eq!(
+        (all.items[0].trial, all.items[1].trial),
+        (
+            Some(bss_pricing_sdk::read::TrialOffer {
+                unit: bss_pricing_sdk::read::TrialUnit::Hour,
+                count: 48,
+            }),
+            None
+        )
+    );
     assert!(
         !all.items[1].currency.is_empty(),
         "every offered plan names its currency"

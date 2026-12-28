@@ -352,9 +352,12 @@ TABLE pricing_plan_revision
   COLUMN rev_no INTEGER NOT NULL DEFAULT - PK 0
   COLUMN state TEXT NOT NULL DEFAULT - PK 0
   COLUMN tenant_id TEXT NOT NULL DEFAULT - PK 0
+  COLUMN trial_count INTEGER NULL DEFAULT - PK 0
+  COLUMN trial_unit TEXT NULL DEFAULT - PK 0
   COLUMN updated_at TEXT NOT NULL DEFAULT - PK 0
   COLUMN version INTEGER NOT NULL DEFAULT 1 PK 0
   CONSTRAINT chk_pricing_plan_revision_state CHECK (state IN ('draft','pending','scheduled','published','superseded'))
+  CONSTRAINT chk_pricing_plan_revision_trial CHECK ((trial_unit IS NULL AND trial_count IS NULL) OR (trial_unit IS NOT NULL AND trial_count IS NOT NULL AND ((trial_unit = 'day' AND trial_count BETWEEN 1 AND 365) OR (trial_unit = 'hour' AND trial_count BETWEEN 1 AND 72))))
   CONSTRAINT pricing_plan_revision_no UNIQUE (plan_id, rev_no)
   FK approved_by_unit_id -> pricing_approval_unit.id
   FK book_id -> pricing_price_book.id

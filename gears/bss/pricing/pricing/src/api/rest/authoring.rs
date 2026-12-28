@@ -835,8 +835,8 @@ fn approval_routes(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
              receipt's revision says when it was submitted and approved (D-461) and, while it is \
              pending, its vote progress (D-462). Refusals: 400 NOTE_TOO_LONG for a note over 2000 \
              characters, judged before anything is read, and BODY_UNEXPECTED for any other key; \
-             400 REVISION_CHECKS_RED with the red checks, ITEM_SKU_UNIT_MISSING (D-565) among \
-             them; 409 REVISION_NOT_DRAFT or \
+             400 REVISION_CHECKS_RED with the red checks, ITEM_SKU_UNIT_MISSING (D-565) and \
+             TRIAL_ONE_TIME_ITEM (D-570) among them; 409 REVISION_NOT_DRAFT or \
              ROW_LOCKED_PENDING; 503 REGISTRY_UNAVAILABLE when Products cannot answer the checks' \
              SKU reads.",
         )
