@@ -895,17 +895,17 @@ So a stored row that was not listed is asked for by itself before it is deleted:
 |---|---|
 | Labels | `GET /projects/:id/labels/:label_id` |
 | Milestones of the project | `GET /projects/:id/milestones/:milestone_id` |
-| Milestones of a parent group | `GET /projects/:id/milestones?include_ancestors=true&title=<title>`, because the route above does not know them |
+| Milestones of a parent group | GraphQL, `project(fullPath: $p) { id milestones(ids: ["gid://gitlab/Milestone/5948912"], includeAncestors: true) { nodes { id } } }`, because the route above does not know them. It asks by id, so the answer has this one milestone or none, and never a second page |
 | Releases | `GET /projects/:id/releases/:tag_name` |
 | Branches, tags | `GET /projects/:id/repository/branches/:name`, `GET /projects/:id/repository/tags/:name`, with the name URL-encoded |
 | Deployments, pipelines | `GET /projects/:id/deployments/:deployment_id`, `GET /projects/:id/pipelines/:pipeline_id` |
 
 | Answer | What happens |
 |---|---|
-| The row, with the same `id` or name | it stays and is updated with the answer |
-| `404` in GitLab's own form, `{"message":"404 ..."}`, or for a milestone of a group a list without its `id` | it is deleted |
-| `404 Project Not Found` | nothing is deleted; see "A project that is gone" below |
-| Anything else, such as `403`, `5xx` or a timeout | it stays, and so does `last_full_listing_at`, so the next sync reads the list again |
+| The row, with the same `id` or name | it stays and is updated with the answer; a milestone of a parent group stays as it is, because GraphQL does not return the REST object |
+| `404` in GitLab's own form, `{"message":"404 ..."}`, or for a milestone of a parent group the right project with empty `nodes` | it is deleted |
+| `404 Project Not Found`, or `project: null` from GraphQL | nothing is deleted; see "A project that is gone" below |
+| Anything else, such as `403`, `5xx`, a timeout or GraphQL `errors` | it stays, and so does `last_full_listing_at`, so the next sync reads the list again |
 
 A list that fits on one page cannot lose a row in this way, so its missing rows are deleted without a question. For longer lists it costs one request per missing row.
 
