@@ -32,10 +32,12 @@ model-registry-sdk = { package = "cf-gears-model-registry-sdk", version = "0.2.6
 # System SDKs and the gears `deps` names
 tenant-resolver-sdk = { workspace = true }
 authz-resolver-sdk = { workspace = true }
-types-registry-sdk = { workspace = true }
+# The registry itself is consumed, not linked: provider types are read through
+# its SDK (`TypesRegistryApi`), and the gear publishes its own declarations
+# through it. `rest-client`: the gear macros generate its resolving clients.
+types-registry-sdk = { workspace = true, features = ["rest-client"] }
 tenant-resolver = { workspace = true }
 authz-resolver = { workspace = true }
-types-registry = { workspace = true }
 # CredStore SDK: `CredStoreClientV2::get_record` for the secret_ref ownership
 # check (DESIGN §4 Credential Binding).
 credstore-sdk = { workspace = true }
@@ -96,6 +98,8 @@ model_registry = { package = "cf-gears-model-registry", path = ".", features = [
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 tower = { workspace = true }
 proptest = { workspace = true }
+# tests/gts_publication.rs admits the manifest through the real registry.
+types-registry = { package = "cf-gears-types-registry", path = "../../system/types-registry/types-registry", features = ["test-util"] }
 # PostgreSQL bring-up for the `integration` suites; every reference is behind
 # `cfg(feature = "integration")`. Images come from `test-containers`.
 testcontainers = { workspace = true }
