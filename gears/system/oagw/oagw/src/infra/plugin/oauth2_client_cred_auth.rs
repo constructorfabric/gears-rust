@@ -6,10 +6,10 @@ use credstore_sdk::CredStoreClientV2;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use toolkit_http_proxy::balance::{DnsResolver, Resolver as _};
+use toolkit_http_proxy::balance::{DnsResolver, Resolver};
 
 use crate::infra::plugin::read_credential;
-use crate::infra::proxy::engine::{NoPermittedAddr, first_permitted_addr};
+use crate::infra::proxy::engine::{NoPermittedAddr, SsrfFilter, first_permitted_addr};
 use crate::infra::ttl_cache::TtlCache;
 use toolkit_auth::oauth2::types::SecretString;
 use toolkit_auth::oauth2::{
@@ -28,6 +28,30 @@ use crate::domain::ssrf::SsrfGuard;
 /// cache TTL.  Prevents serving a token that is about to expire while the
 /// upstream request is still in flight.
 const TOKEN_EXPIRY_SAFETY_MARGIN: Duration = Duration::from_secs(30);
+
+/// Limit for resolving an OAuth2 endpoint host before the token request,
+/// retries included. The lookup runs before the token client's own timeouts
+/// and before the proxied request's deadline, so without a limit a slow DNS
+/// server holds the request open. The default resolver's retries alone wait
+/// 3.1 s.
+const ENDPOINT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolve `host` with `resolver`, giving up after `limit`.
+async fn resolve_within(
+    resolver: &dyn Resolver,
+    host: &str,
+    port: u16,
+    limit: Duration,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    tokio::time::timeout(limit, resolver.resolve(host, port))
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("DNS resolution did not finish in {limit:?}"),
+            ))
+        })
+}
 
 /// Parsed configuration from `AuthContext::config`.
 struct OAuth2PluginConfig {
@@ -299,57 +323,101 @@ impl OAuth2ClientCredAuthPlugin {
         self
     }
 
-    /// Reject `url` if it resolves to an address the SSRF policy blocks.
+    /// The HTTP client config of the discovery and token requests.
+    ///
+    /// Without an override the client accepts `https://` only, in every
+    /// build: a client secret or assertion never goes out in cleartext unless
+    /// the gear allows plaintext upstreams (`allow_http_upstream`). With the
+    /// SSRF guard on, the client asks it about every address it connects to,
+    /// so the address checked is the address dialed: a name that resolves to
+    /// a public address for [`Self::ensure_endpoint_allowed`] and to an
+    /// internal one a moment later (DNS rebinding), or a redirect, cannot
+    /// pass.
+    fn token_http_config(&self) -> toolkit_http::HttpClientConfig {
+        let mut config = self.http_config.clone().unwrap_or_else(|| {
+            let mut config = toolkit_http::HttpClientConfig::token_endpoint();
+            config.transport = toolkit_http::TransportSecurity::TlsOnly;
+            config
+        });
+        if self.ssrf_guard.is_enabled() {
+            config.connect_filter = Some(Arc::new(SsrfFilter(Arc::clone(&self.ssrf_guard))));
+        }
+        config
+    }
+
+    /// Refuse a URL the token client must not use, before any secret is
+    /// read or anything is resolved: one with credentials in it, and a
+    /// plaintext one unless the client allows `http://`. Holds with the SSRF
+    /// guard off too. A row stored before the write-time check, and a
+    /// discovered `token_endpoint`, get here unchecked.
+    fn ensure_url_usable(&self, url: &Url, discovered: bool) -> Result<(), PluginError> {
+        let allow_http = self.token_http_config().transport
+            == toolkit_http::TransportSecurity::AllowInsecureHttp;
+        let usable = match url.scheme() {
+            "https" => true,
+            "http" => allow_http,
+            _ => false,
+        } && url.username().is_empty()
+            && url.password().is_none()
+            && url.host_str().is_some();
+        if usable {
+            Ok(())
+        } else if discovered {
+            // The identity provider chose it: its invalid response.
+            Err(token_error(TokenError::InvalidResponse(
+                "token_endpoint in the discovery document cannot be used".into(),
+            )))
+        } else {
+            Err(PluginError::InvalidConfig(
+                "the OAuth2 endpoint must be an https:// URL without credentials".into(),
+            ))
+        }
+    }
+
+    /// Reject `url` if it resolves to no address the SSRF policy permits.
     ///
     /// Mirrors [`crate::infra::proxy::engine::ProxyEngine::target`]'s
-    /// fallback path: resolve DNS fresh on every call (no caching) so a
-    /// rebind is caught on the next token fetch, and accept the first
-    /// resolved address the guard permits, consistent with how the data
-    /// plane picks an upstream address.
+    /// fallback path: resolve DNS fresh on every call (no caching) and accept
+    /// the first resolved address the guard permits. It runs before any
+    /// secret is read; the token client checks again the address it connects
+    /// to ([`Self::token_http_config`]).
     ///
-    /// `discovered` marks the `token_endpoint` of a discovery document: the
-    /// identity provider chose that URL, so messages do not quote its host,
-    /// and a name that does not resolve is the identity provider's invalid
-    /// response, not a misconfiguration.
-    async fn ensure_endpoint_allowed(
-        &self,
-        url: &Url,
-        discovered: bool,
-    ) -> Result<(), PluginError> {
+    /// A name that does not resolve and a name the policy refuses give the
+    /// same error, as on the data plane: the caller learns nothing about
+    /// internal names or the policy. The reason goes to the log.
+    async fn ensure_endpoint_allowed(&self, url: &Url) -> Result<(), PluginError> {
         if !self.ssrf_guard.is_enabled() {
             return Ok(());
         }
-        let host = url
-            .host_str()
-            .ok_or_else(|| PluginError::InvalidConfig("endpoint URL has no host".into()))?;
-        let port = url.port_or_known_default().unwrap_or(443);
-        let what = if discovered {
-            "the discovered token_endpoint".to_owned()
-        } else {
-            format!("endpoint '{host}'")
+        let Some(host) = url.host_str() else {
+            return Err(endpoint_unreachable());
         };
+        let port = url.port_or_known_default().unwrap_or(443);
 
-        let addrs = DnsResolver::default()
-            .resolve(host, port)
-            .await
-            .map_err(|e| {
-                if discovered {
-                    token_error(TokenError::InvalidResponse(
-                        "token_endpoint in the discovery document does not resolve".into(),
-                    ))
-                } else {
-                    PluginError::InvalidConfig(format!("failed to resolve {what}: {e}"))
-                }
-            })?;
+        let addrs = resolve_within(
+            &DnsResolver::default(),
+            host,
+            port,
+            ENDPOINT_RESOLVE_TIMEOUT,
+        )
+        .await
+        .map_err(|e| {
+            tracing::warn!(host, port, error = %e, "OAuth2 endpoint: DNS resolution failed");
+            endpoint_unreachable()
+        })?;
 
+        // `first_permitted_addr` logs each address it refuses.
         first_permitted_addr(&self.ssrf_guard, host, addrs)
             .map(|_| ())
             .map_err(|e| {
-                let reason = match e {
-                    NoPermittedAddr::NoneResolved => "no address resolved".to_owned(),
-                    NoPermittedAddr::Refused(reason) => reason,
-                };
-                PluginError::InvalidConfig(format!("{what} blocked by SSRF protection: {reason}"))
+                if e == NoPermittedAddr::NoneResolved {
+                    tracing::warn!(
+                        host,
+                        port,
+                        "OAuth2 endpoint: the host resolved to no address"
+                    );
+                }
+                endpoint_unreachable()
             })
     }
 
@@ -370,17 +438,15 @@ impl OAuth2ClientCredAuthPlugin {
     ) -> Result<TokenEndpoint, PluginError> {
         match endpoint {
             TokenEndpoint::Direct(url) => {
-                self.ensure_endpoint_allowed(&url, false).await?;
+                self.ensure_url_usable(&url, false)?;
+                self.ensure_endpoint_allowed(&url).await?;
                 Ok(TokenEndpoint::Direct(url))
             }
             TokenEndpoint::Issuer(issuer) => {
-                self.ensure_endpoint_allowed(&issuer, false).await?;
+                self.ensure_url_usable(&issuer, false)?;
+                self.ensure_endpoint_allowed(&issuer).await?;
 
-                let http_config = self
-                    .http_config
-                    .clone()
-                    .unwrap_or_else(toolkit_http::HttpClientConfig::token_endpoint);
-                let client = toolkit_http::HttpClientBuilder::with_config(http_config)
+                let client = toolkit_http::HttpClientBuilder::with_config(self.token_http_config())
                     .build()
                     .map_err(|e| {
                         PluginError::Internal(format!(
@@ -393,15 +459,8 @@ impl OAuth2ClientCredAuthPlugin {
                     toolkit_auth::oauth2::discover_token_endpoint(&client, &issuer)
                         .await
                         .map_err(token_error)?;
-                // A discovered endpoint the client cannot use is the identity
-                // provider's invalid response, as in `fetch_token`'s own
-                // discovery (`toolkit-auth` `source.rs`).
-                if !matches!(token_endpoint.scheme(), "http" | "https") {
-                    return Err(token_error(TokenError::InvalidResponse(
-                        "token_endpoint in the discovery document cannot be used".into(),
-                    )));
-                }
-                self.ensure_endpoint_allowed(&token_endpoint, true).await?;
+                self.ensure_url_usable(&token_endpoint, true)?;
+                self.ensure_endpoint_allowed(&token_endpoint).await?;
 
                 Ok(TokenEndpoint::Direct(token_endpoint))
             }
@@ -491,7 +550,7 @@ impl AuthPlugin for OAuth2ClientCredAuthPlugin {
 
         let oauth_config = OAuthClientConfig {
             scopes: config.scopes,
-            http_config: self.http_config.clone(),
+            http_config: Some(self.token_http_config()),
             ..OAuthClientConfig::new(endpoint, client_id_str, credentials)
         };
 
@@ -562,6 +621,14 @@ fn is_b64token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~+/".contains(&b))
 }
 
+/// The one answer for an OAuth2 endpoint that cannot be reached: its name
+/// does not resolve, or the SSRF policy refuses every address it resolves
+/// to. 503, like an identity provider that is down, with the same body:
+/// the two differ for the caller only in how long the answer takes.
+fn endpoint_unreachable() -> PluginError {
+    PluginError::IdpUnavailable("identity provider endpoint is unreachable".into())
+}
+
 /// The auth plugin error for a failed token fetch, by the stage that
 /// failed: the identity provider unreachable, timing out or answering 408,
 /// 429 or 5xx is unavailable; 400, 401 or 403 to the token request (RFC 6749
@@ -599,6 +666,9 @@ fn token_error(e: TokenError) -> PluginError {
                 _ => PluginError::IdpInvalidResponse(answer),
             }
         }
+        // The client's connect-time check refused the address it was about to
+        // dial. Same answer as for a name that does not resolve.
+        TokenError::ConnectDenied { .. } => endpoint_unreachable(),
         TokenError::InvalidResponse(_) => invalid("identity provider sent an invalid response"),
         TokenError::UnsupportedTokenType(_) => {
             invalid("identity provider sent an unsupported token type")
@@ -1108,11 +1178,8 @@ mod tests {
         ]));
 
         let err = plugin.authenticate(&mut ctx).await.unwrap_err();
-        // Past config parsing: the HTTP client refused the scheme.
-        assert!(
-            matches!(&err, PluginError::InvalidConfig(msg) if msg.starts_with("token fetch failed")),
-            "{err:?}"
-        );
+        // Past config parsing: refused before any secret or request.
+        assert!(matches!(&err, PluginError::InvalidConfig(_)), "{err:?}");
     }
 
     /// A token the upstream cannot use (already expired, or not a valid
@@ -2053,8 +2120,8 @@ mod tests {
 
         let err = plugin.authenticate(&mut ctx).await.unwrap_err();
         assert!(
-            matches!(err, PluginError::InvalidConfig(ref m) if m.contains("SSRF")),
-            "expected an SSRF-blocked InvalidConfig, got {err:?}"
+            is_policy_refusal(&err),
+            "expected the endpoint to be refused as unreachable, got {err:?}"
         );
         // Credentials must never be looked up for a blocked endpoint: an
         // empty credstore would surface as SecretNotFound if they were.
@@ -2151,8 +2218,8 @@ mod tests {
 
                 let err = plugin.authenticate(&mut ctx).await.unwrap_err();
                 assert!(
-                    matches!(err, PluginError::InvalidConfig(ref m) if m.contains("SSRF")),
-                    "{method:?} {field}: expected an SSRF-blocked InvalidConfig, got {err:?}"
+                    is_policy_refusal(&err),
+                    "{method:?} {field}: expected the endpoint to be refused as unreachable, got {err:?}"
                 );
             }
         }
@@ -2175,8 +2242,8 @@ mod tests {
 
         let err = plugin.authenticate(&mut ctx).await.unwrap_err();
         assert!(
-            matches!(err, PluginError::InvalidConfig(ref m) if m.contains("SSRF")),
-            "expected an SSRF-blocked InvalidConfig, got {err:?}"
+            is_policy_refusal(&err),
+            "expected the endpoint to be refused as unreachable, got {err:?}"
         );
     }
 
@@ -2223,7 +2290,8 @@ mod tests {
         })
         .expect("valid SSRF policy");
 
-        let credstore = Arc::new(MockCredStoreClient::with_secrets(default_creds()));
+        // Empty: the refusal comes before any secret is read.
+        let credstore = Arc::new(MockCredStoreClient::empty());
         let server = MockServer::start();
         let discovery_mock = server.mock(|when, then| {
             when.method(GET).path("/.well-known/openid-configuration");
@@ -2245,9 +2313,171 @@ mod tests {
         let err = plugin.authenticate(&mut ctx).await.unwrap_err();
         discovery_mock.assert();
         assert!(
-            matches!(err, PluginError::InvalidConfig(ref m) if m.contains("SSRF")),
+            is_policy_refusal(&err),
             "expected the discovered endpoint to be SSRF-blocked, got {err:?}"
         );
+    }
+
+    /// The refusal itself, by its text: a connection that merely failed is
+    /// `IdpUnavailable` too, with the transport error as its text.
+    fn is_policy_refusal(err: &PluginError) -> bool {
+        matches!(err, PluginError::IdpUnavailable(_))
+            && err.to_string() == endpoint_unreachable().to_string()
+    }
+
+    fn secret_config(key: &str, url: String) -> HashMap<String, String> {
+        HashMap::from([
+            (key.to_owned(), url),
+            ("client_id_ref".into(), "cred://test-client-id".into()),
+            (
+                "client_secret_ref".into(),
+                "cred://test-client-secret".into(),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn the_address_the_token_client_connects_to_is_checked() {
+        // The check before the request sees only the configured host. A
+        // redirect stands in for a name that resolves differently for the
+        // request itself (DNS rebinding): the client is sent to an address
+        // the check never saw, and the policy must refuse it at connect.
+        let guard = SsrfGuard::from_config(&crate::domain::ssrf::SsrfPolicy {
+            // The mock server only; `::1` stays refused.
+            allow_cidrs: vec!["127.0.0.1/32".into()],
+            ..Default::default()
+        })
+        .expect("valid SSRF policy");
+        let server = MockServer::start();
+        let redirect = server.mock(|when, then| {
+            when.method(POST).path("/token");
+            then.status(307)
+                .header("location", "http://[::1]:9/internal");
+        });
+
+        let plugin = make_plugin_with_guard(
+            Arc::new(MockCredStoreClient::with_secrets(default_creds())),
+            Arc::new(guard),
+        );
+        let mut ctx = make_auth_ctx(secret_config(
+            "token_endpoint",
+            format!("{}/token", server.base_url()),
+        ));
+
+        let err = plugin.authenticate(&mut ctx).await.unwrap_err();
+        redirect.assert();
+        assert!(
+            is_policy_refusal(&err),
+            "expected the redirect target to be refused at connect, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_endpoint_is_refused_unless_the_gear_allows_http() {
+        // No `with_http_config`: the client of a gear without
+        // `allow_http_upstream`. The guard is off, so only the scheme rule
+        // stands between the secret and the cleartext endpoint.
+        let server = MockServer::start();
+        let any = server.mock(|when, then| {
+            when.any_request();
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"access_token":"t","expires_in":3600,"token_type":"Bearer"}"#);
+        });
+        for key in ["token_endpoint", "issuer_url"] {
+            let plugin = OAuth2ClientCredAuthPlugin::new(
+                // Empty: reading a secret would fail as `SecretNotFound`.
+                Arc::new(MockCredStoreClient::empty()),
+                ClientAuthMethod::Form,
+                Duration::from_secs(3600),
+                100,
+                Arc::new(SsrfGuard::disabled()),
+            );
+            let mut ctx = make_auth_ctx(secret_config(key, server.base_url()));
+
+            let err = plugin.authenticate(&mut ctx).await.unwrap_err();
+            assert!(
+                matches!(err, PluginError::InvalidConfig(_)),
+                "{key}: expected http:// to be refused, got {err:?}"
+            );
+        }
+        assert_eq!(any.calls(), 0, "nothing may be sent over plaintext");
+    }
+
+    /// A row stored before the write-time check: credentials in the URL are
+    /// refused before any secret is read, and are not quoted.
+    #[tokio::test]
+    async fn an_endpoint_with_credentials_in_it_is_refused() {
+        let plugin = make_plugin(Arc::new(MockCredStoreClient::empty()));
+        let mut ctx = make_auth_ctx(secret_config(
+            "token_endpoint",
+            "https://user:hunter2@login.example.com/token".into(),
+        ));
+
+        let err = plugin.authenticate(&mut ctx).await.unwrap_err();
+        assert!(
+            matches!(err, PluginError::InvalidConfig(ref m) if !m.contains("hunter2")),
+            "{err:?}"
+        );
+    }
+
+    /// A name that does not resolve is an unreachable identity provider
+    /// (503), with the guard on as with it off, and it answers with the same
+    /// status and body as a name the policy refuses.
+    #[tokio::test]
+    async fn an_endpoint_that_does_not_resolve_is_unavailable() {
+        let plugin = make_plugin_with_guard(
+            Arc::new(MockCredStoreClient::empty()),
+            Arc::new(default_guard()),
+        );
+        let refused = plugin
+            .authenticate(&mut make_auth_ctx(secret_config(
+                "token_endpoint",
+                "http://127.0.0.1:9/token".into(),
+            )))
+            .await
+            .unwrap_err();
+        let unresolved = plugin
+            .authenticate(&mut make_auth_ctx(secret_config(
+                "token_endpoint",
+                "http://idp.invalid/token".into(),
+            )))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(unresolved, PluginError::IdpUnavailable(_)),
+            "{unresolved:?}"
+        );
+        assert_eq!(unresolved.to_string(), refused.to_string());
+    }
+
+    /// A resolver that never answers.
+    struct StuckResolver;
+
+    #[async_trait::async_trait]
+    impl Resolver for StuckResolver {
+        async fn resolve(
+            &self,
+            _host: &str,
+            _port: u16,
+        ) -> std::io::Result<Vec<std::net::SocketAddr>> {
+            std::future::pending().await
+        }
+    }
+
+    /// The lookup that precedes the token request is outside every other
+    /// timeout, so it carries its own.
+    #[tokio::test(start_paused = true)]
+    async fn resolving_an_endpoint_host_gives_up_after_the_limit() {
+        let started = tokio::time::Instant::now();
+
+        let err = resolve_within(&StuckResolver, "idp.example", 443, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
     }
 }
 

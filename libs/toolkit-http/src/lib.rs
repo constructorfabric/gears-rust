@@ -71,7 +71,7 @@ pub use client::HttpClient;
 /// provider selection and FIPS hardening.
 pub use config::{ClientAuthConfig, TlsConfig, TlsVersion};
 pub use config::{
-    DEFAULT_USER_AGENT, ExplicitProxy, ExponentialBackoff, HttpClientConfig,
+    ConnectFilter, DEFAULT_USER_AGENT, ExplicitProxy, ExponentialBackoff, HttpClientConfig,
     IDEMPOTENCY_KEY_HEADER, OutboundProxy, RateLimitConfig, RedirectConfig, RetryConfig,
     RetryTrigger, TlsRootConfig, TransportSecurity, is_idempotent_method,
 };

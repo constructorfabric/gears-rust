@@ -662,6 +662,7 @@ Without appropriate permissions, descendant must use ancestor's configuration as
 **Server-Side Request Forgery (SSRF)**:
 - Endpoints: an endpoint IP address in a denied range, or a denied hostname, is rejected on create, update and registry reconcile with 400 naming the reason. The hostname check runs again on every alias resolution.
 - DNS: every address an endpoint host resolves to is checked on every resolution (DNS rebinding); a refused address is never connected to. With every address refused the request fails with 503 (single endpoint) or 502 (pool).
+- OAuth2 token and discovery requests: `auth.config.token_endpoint` and `auth.config.issuer_url` of the OAuth2 client credentials plugins obey the endpoint rules. On create, update and registry reconcile the URL must be `https://` (`http://` only with `allow_http_upstream`), carry no credentials, and name neither a denied hostname nor an IP address in a denied range; otherwise 400 names the key. On a proxied request the plugin checks the addresses the host resolves to before it reads any secret, and the HTTP client that sends the discovery and token requests asks the policy about every address it connects to, so a `token_endpoint` from a discovery document, a redirect target and a name that resolves differently for the request itself are checked too. A refused address is never connected to and the request is not retried; the caller gets 503 `IDENTITY_PROVIDER_UNAVAILABLE`, with the same body as for a host that does not resolve, and the reason goes to the log. A stored plaintext URL, or one with credentials, fails with 500 before any secret is read. A discovery document that names such a `token_endpoint` is the identity provider's invalid response (502). Redirects are followed to the same origin only.
 - Headers: Well-known headers stripping and validation.
 - Request Validation: Path, query parameters validation against route configuration.
 
@@ -892,7 +893,7 @@ The two backends an auth plugin depends on have their own reasons: `CREDENTIAL_S
 | Identity provider unreachable, timing out or answering 408, 429 or 5xx (discovery or token request), or the connection dropped while reading its answer | 503 `service_unavailable`, `retry_after_seconds: 5` | `IDENTITY_PROVIDER_UNAVAILABLE` |
 | Identity provider rejects the client: 400, 401 or 403 to the token request | 401 `unauthenticated` | `AUTH_PLUGIN_FAILED` |
 | Identity provider answers with an invalid response: any other status (discovery 400, 401 and 403 included), unparseable body, unsupported token type, invalid or zero lifetime, an access token that is empty or not a valid header value | 502 `service_unavailable` | `REQUEST_NOT_SENT` |
-| Plugin misconfiguration (bad config, an endpoint URL or scheme the HTTP client cannot use, a `private_key_jwt` key that is not a PKCS#8 PEM key of the type `signing_alg` needs, a `basic` user name with a `:` or a `basic` user name or password with a control character, header the gateway cannot set, signing output the gateway cannot send) | 500 `internal` | |
+| Plugin misconfiguration (bad config, a configured endpoint URL or scheme the HTTP client cannot use, a `private_key_jwt` key that is not a PKCS#8 PEM key of the type `signing_alg` needs, a `basic` user name with a `:` or a `basic` user name or password with a control character, header the gateway cannot set, signing output the gateway cannot send) | 500 `internal` | |
 | Other plugin failure (secret value not UTF-8 or not a header value, in `config` and `request_ref` mode alike; an `aws_sigv4` secret that is not an access key id, an empty secret key or a session token that is not visible ASCII; unexpected credential store error) | 401 `unauthenticated` | `AUTH_PLUGIN_INTERNAL` |
 
 A signer that has a valid config but cannot sign the request as the caller sent it (`PluginError::InvalidRequest`: a client `X-Amz-Security-Token` without `session_token_ref`, an S3 path the gateway rewrote) is not a credential failure: 400 `invalid_argument`, reason `VALIDATION`, on the field the plugin names.
@@ -1154,7 +1155,7 @@ Structured JSON logs to stdout, ingested by centralized logging system (e.g., EL
 
 ### 4.4 Security Considerations
 
-- **SSRF**: endpoint IP and hostname deny lists checked on write, resolved addresses checked on connect, scheme allowlist (HTTPS-only unless `allow_http_upstream`); see [Security Considerations](#security-considerations)
+- **SSRF**: endpoint IP and hostname deny lists checked on write, resolved addresses checked on connect, scheme allowlist (HTTPS-only unless `allow_http_upstream`); the same for the OAuth2 token and discovery requests; see [Security Considerations](#security-considerations)
 - **CORS**: Built-in handler per upstream/route, secure defaults (disabled unless configured)
 - **HTTP smuggling**: Strict header parsing, reject CR/LF, validate CL/TE combinations
 - **HTTP/2**: Adaptive per-host version detection with cached capability (1h TTL)

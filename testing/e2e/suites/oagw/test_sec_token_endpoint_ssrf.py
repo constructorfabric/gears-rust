@@ -6,7 +6,7 @@ plugin (form, basic, private_key_jwt): they share one token fetch.
 Needs this suite's ``ssrf`` profile, which turns the guard on with no
 loopback exemption (the base e2e config allows 127.0.0.0/8 for the mocks
 other tests use). Run:
-``.venv/bin/python tools/scripts/run_e2e.py --suite oagw --profile ssrf``.
+``make e2e-oagw-ssrf``.
 
 The guard-is-on precondition is checked at runtime (an upstream pointed at
 loopback must be refused), not just inferred from ``OAGW_E2E_PROFILE``, so a
@@ -33,7 +33,6 @@ from .helpers import (
     OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID,
     OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID,
     create_route,
-    create_upstream,
     create_upstream_raw,
     unique_alias,
 )
@@ -127,6 +126,9 @@ async def test_token_endpoint_in_loopback_is_not_contacted(
                 alias=unique_alias("ssrfctl"),
             )
             guard_on = rc.status_code == 400 and "SSRF protection" in rc.text
+            if rc.status_code in (200, 201):
+                # The guard is off (default profile): do not leave the row.
+                cleanup.upstream(oagw_headers, rc.json())
             if os.getenv("OAGW_E2E_PROFILE") == "ssrf":
                 assert guard_on, (
                     f"OAGW_E2E_PROFILE=ssrf but the guard did not refuse a loopback "
@@ -151,17 +153,29 @@ async def test_token_endpoint_in_loopback_is_not_contacted(
                 config["client_secret_ref"] = "cred://test-oauth2-client-secret"
             alias = unique_alias("ssrftok")
             auth = {"type": _METHODS[method], "sharing": "private", "config": config}
-            up = cleanup.upstream(oagw_headers, await create_upstream(
+            created = await create_upstream_raw(
                 client, oagw_base_url, oagw_headers, PUBLIC_ENDPOINT,
                 alias=alias, auth=auth,
-            ))
-            await create_route(
-                client, oagw_base_url, oagw_headers, up["id"], ["POST"], "/x",
             )
-            r = await client.post(
-                f"{oagw_base_url}/oagw/v1/proxy/{alias}/x",
-                headers=oagw_headers, json={},
-            )
+            if created.status_code == 400:
+                # First line of defence: the write is refused, naming the key.
+                assert "SSRF protection" in created.text and field in created.text, (
+                    f"({method}) refused for another reason: {created.text[:300]}"
+                )
+                outcome = f"write refused: {created.text[:200]}"
+            else:
+                # The write went through (a build without the write-time
+                # check): the token fetch must still not reach the listener.
+                assert created.status_code in (200, 201), created.text[:300]
+                up = cleanup.upstream(oagw_headers, created.json())
+                await create_route(
+                    client, oagw_base_url, oagw_headers, up["id"], ["POST"], "/x",
+                )
+                r = await client.post(
+                    f"{oagw_base_url}/oagw/v1/proxy/{alias}/x",
+                    headers=oagw_headers, json={},
+                )
+                outcome = f"proxy answered {r.status_code} {r.text[:200]}"
             if key_ref:
                 await client.delete(
                     f"{oagw_base_url}/credstore/v1/credentials/{key_ref}",
@@ -173,5 +187,37 @@ async def test_token_endpoint_in_loopback_is_not_contacted(
     assert internal.connections == 0, (
         f"OAGW ({method}) connected {internal.connections}x to a loopback service "
         f"named only in the tenant's auth config `{field}` (SSRF guard on); "
-        f"proxy answered {r.status_code} {r.text[:200]}"
+        f"{outcome}"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["form", "basic"])
+@pytest.mark.parametrize("field", ["token_endpoint", "issuer_url"])
+async def test_plaintext_token_endpoint_is_refused_at_write(
+    method, field, oagw_base_url, oagw_headers,
+):
+    """Without ``allow_http_upstream`` the client secret never goes to http://."""
+    if os.getenv("OAGW_E2E_PROFILE") != "ssrf":
+        pytest.skip(
+            "needs the ssrf profile (allow_http_upstream: false): "
+            "run_e2e.py --suite oagw --profile ssrf"
+        )
+    auth = {
+        "type": _METHODS[method],
+        "sharing": "private",
+        "config": {
+            field: "http://login.example.com/oauth",
+            "client_id_ref": "cred://test-oauth2-client-id",
+            "client_secret_ref": "cred://test-oauth2-client-secret",
+        },
+    }
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await create_upstream_raw(
+            client, oagw_base_url, oagw_headers, PUBLIC_ENDPOINT,
+            alias=unique_alias("ssrfhttp"), auth=auth,
+        )
+    assert resp.status_code == 400 and field in resp.text and "https://" in resp.text, (
+        f"({method}) expected the plaintext {field} to be refused: "
+        f"{resp.status_code} {resp.text[:300]}"
     )

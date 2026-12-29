@@ -36,6 +36,14 @@ pub(crate) struct SsrfFilter(
     pub(crate) Arc<SsrfGuard>,
 );
 
+/// The same policy for a `toolkit-http` client (the OAuth2 token and
+/// discovery requests): it is asked about the address the client connects to.
+impl toolkit_http::ConnectFilter for SsrfFilter {
+    fn check(&self, host: &str, addr: &SocketAddr) -> Result<(), String> {
+        AddressFilter::check(self, host, addr).map_err(str::to_owned)
+    }
+}
+
 impl AddressFilter for SsrfFilter {
     fn check<'a>(&'a self, host: &str, addr: &SocketAddr) -> Result<(), &'a str> {
         if self.0.is_resolved_ip_blocked(host, addr.ip()) {

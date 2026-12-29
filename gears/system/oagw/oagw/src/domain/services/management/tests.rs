@@ -12292,3 +12292,75 @@ async fn a_removed_and_re_added_breaker_starts_closed() {
         "re-added, it starts closed"
     );
 }
+
+// -- OAuth2 token endpoint: the upstream endpoint rules at write time --
+
+fn oauth_upstream(plugin_id: &str, key: &str, url: &str) -> CreateUpstreamRequest {
+    let mut req = make_create_upstream_hostname();
+    req.auth = Some(AuthConfig {
+        sharing: SharingMode::Private,
+        plugin_type: plugin_id.into(),
+        config: Some(std::collections::HashMap::from([
+            (key.to_owned(), url.to_owned()),
+            ("client_id_ref".to_owned(), "cred://id".to_owned()),
+            ("client_secret_ref".to_owned(), "cred://secret".to_owned()),
+        ])),
+    });
+    req
+}
+
+#[test]
+fn every_oauth2_plugin_has_its_token_endpoint_checked_at_write() {
+    use crate::domain::gts_helpers::{
+        OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID, OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID,
+    };
+    let guard = default_guard();
+    // `private_key_jwt` needs other keys; it has its own test below.
+    for plugin_id in [
+        OAUTH2_CLIENT_CRED_AUTH_PLUGIN_ID,
+        OAUTH2_CLIENT_CRED_BASIC_AUTH_PLUGIN_ID,
+    ] {
+        for key in ["token_endpoint", "issuer_url"] {
+            let field = format!("auth.config.{key}");
+            for (url, allow_http, expected) in [
+                ("https://169.254.169.254/token", false, "SSRF"),
+                ("https://localhost/token", false, "SSRF"),
+                ("http://login.example.com/token", false, "https://"),
+                ("http://127.0.0.1/token", true, "SSRF"),
+            ] {
+                let req = oauth_upstream(plugin_id, key, url);
+                let err = validate_upstream_request(&guard, allow_http, &req).unwrap_err();
+                match err {
+                    DomainError::Validation { detail, .. } => assert!(
+                        detail.contains(expected) && detail.contains(&field),
+                        "{plugin_id} {key} {url}: {detail}"
+                    ),
+                    other => panic!("{plugin_id} {key} {url}: expected Validation, got {other:?}"),
+                }
+            }
+            let ok = oauth_upstream(plugin_id, key, "https://login.example.com/token");
+            validate_upstream_request(&guard, false, &ok).unwrap();
+            let plain = oauth_upstream(plugin_id, key, "http://login.example.com/token");
+            validate_upstream_request(&guard, true, &plain).unwrap();
+        }
+    }
+}
+
+#[test]
+fn the_private_key_jwt_plugin_has_its_token_endpoint_checked_at_write() {
+    let mut req = oauth_upstream(
+        crate::domain::gts_helpers::OAUTH2_CLIENT_CRED_PRIVATE_KEY_JWT_AUTH_PLUGIN_ID,
+        "token_endpoint",
+        "https://10.0.0.7/token",
+    );
+    let config = req.auth.as_mut().unwrap().config.as_mut().unwrap();
+    config.remove("client_secret_ref");
+    config.insert("private_key_ref".into(), "cred://key".into());
+    config.insert("signing_alg".into(), "ES256".into());
+
+    let err = validate_upstream_request(&default_guard(), false, &req).unwrap_err();
+    assert!(
+        matches!(err, DomainError::Validation { ref detail, .. } if detail.contains("SSRF")),
+        "{err:?}"
+    );
+}

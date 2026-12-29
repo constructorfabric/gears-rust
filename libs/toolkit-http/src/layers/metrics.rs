@@ -102,6 +102,7 @@ fn error_type(err: &HttpError) -> &'static str {
         HttpError::Tls(_) => "tls",
         HttpError::Overloaded => "overloaded",
         HttpError::Proxy { .. } => "proxy",
+        HttpError::ConnectDenied { .. } => "connect_denied",
         _ => "other",
     }
 }
