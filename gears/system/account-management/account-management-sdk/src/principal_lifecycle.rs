@@ -17,25 +17,30 @@
 //! A gear that wants to hear about these events implements
 //! [`PrincipalLifecycleHookV1`], publishes a
 //! [`PrincipalLifecycleHookSpecV1`](crate::gts::PrincipalLifecycleHookSpecV1)
-//! plugin instance to the types registry, and registers the implementation
-//! in `ClientHub` as a scoped client keyed by that instance id:
+//! plugin instance to the types registry, and in `init` binds the
+//! implementation in `ClientHub` as a scoped client keyed by that instance id:
 //!
 //! ```ignore
 //! use account_management_sdk::{PrincipalLifecycleHookSpecV1, PrincipalLifecycleHookV1};
-//! use toolkit::client_hub::ClientScope;
 //! use toolkit::gts::PluginV1;
+//! use toolkit::plugins::bind_plugin_instances;
 //!
-//! let (instance_id, instance_json) =
+//! // `gts_publication(entities = Self::hook_instance)`: published before `init`.
+//! let (instance_id, document) =
 //!     PluginV1::<PrincipalLifecycleHookSpecV1>::build_registration(
 //!         "acme.core._.my_gear_cleanup.v1",
 //!         "acme",
 //!         0,
 //!     )?;
-//! registry.register(vec![instance_json]).await?;
-//! ctx.client_hub().register_scoped::<dyn PrincipalLifecycleHookV1>(
-//!     ClientScope::gts_id(&instance_id),
-//!     hook,
-//! );
+//! Ok(vec![(GtsId::try_new(instance_id.as_ref())?, document)])
+//!
+//! // In `init`:
+//! let hook: Arc<dyn PrincipalLifecycleHookV1> = hook;
+//! bind_plugin_instances::<PrincipalLifecycleHookSpecV1, _>(
+//!     &ctx.client_hub(),
+//!     ctx.gts_publication_manifest()?.documents(),
+//!     &hook,
+//! )?;
 //! ```
 //!
 //! AM resolves every registered hook each time it delivers an event and

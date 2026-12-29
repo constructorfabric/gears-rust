@@ -329,7 +329,7 @@ graph TB
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-component-gear`
 
-`credstore` — the stateful gear. Layers: `api/rest` (Axum routes, DTOs with redacted `Debug`, `If-Match` parsing), `domain` (service with the value write protocol and delete-and-purge of §6.2/§6.3 — authz scope evaluation, resolver port, metrics port, plugin selector port), `infra` (SecureORM repo, migrations, tenant-resolver adapter, GTS plugin selector, OTel metrics, canonical error mapping). Declares `deps = [authz-resolver, tenant-resolver, types-registry]` and capabilities `system, db, rest, stateful`. The gear runs no background work (§6.2): store cleanup (`purge` calls `delete_key`, `destroy` calls `destroy` on the plugin) is a debt recorded in PG in the transaction that made it necessary and executed by the request that caused it; leftovers are healed by a later request that touches the same record (§6.2 "Heal on access", §6.3).
+`credstore` — the stateful gear. Layers: `api/rest` (Axum routes, DTOs with redacted `Debug`, `If-Match` parsing), `domain` (service with the value write protocol and delete-and-purge of §6.2/§6.3 — authz scope evaluation, resolver port, metrics port, plugin selector port), `infra` (SecureORM repo, migrations, tenant-resolver adapter, GTS plugin selector, OTel metrics, canonical error mapping). Declares `deps = [tenant-resolver]`, consumes the authz-resolver and types-registry contracts (`#[toolkit::consumes]`) and declares capabilities `system, db, rest, stateful`. The gear runs no background work (§6.2): store cleanup (`purge` calls `delete_key`, `destroy` calls `destroy` on the plugin) is a debt recorded in PG in the transaction that made it necessary and executed by the request that caused it; leftovers are healed by a later request that touches the same record (§6.2 "Heal on access", §6.3).
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-component-static-plugin`
 
@@ -603,7 +603,7 @@ In one sentence: data flows down through the barrier; authority does not.
 
 - [ ] `p1` - **ID**: `cpt-cf-credstore-design-interface-gts`
 
-The types-registry is a hard `deps` of the gear (fail-closed `init` when `TypesRegistryClient` is absent from ClientHub) and serves two roles:
+The gear consumes the types-registry's `PlatformTypesRegistryApi`, local or remote (fail-closed `init` when the client is absent from ClientHub), for two roles:
 
 **Secret-type resolution** (§5): every operation resolves the secret's stored type UUID via `get_type_schema_by_uuid` — one lookup against the registry client's built-in TTL cache; credstore adds no cache of its own, so type re-registrations take effect within the client TTL. The resolver (`GtsSecretTypeResolver`, mirroring AM's `GtsTenantTypeChecker`) verifies the schema descends from the base type (`gts.cf.core.credstore.credential.v1~`, §5.1), merges the chain's effective traits (`x-gts-traits`, leaf wins; the base supplies no values, so the optional traits fall back to their schema defaults), and deserializes them into `SecretTypeTraits`. Failure mapping is fail-closed: an unregistered/non-secret type is `UNKNOWN_SECRET_TYPE` (400) when the caller named it, 503 when it came from a stored row (deregistration is an operational inconsistency, not a caller error); registry outage / timeout (2 s probe) / malformed traits → 503. Calls are recorded on the `types_registry` dependency-health metrics.
 

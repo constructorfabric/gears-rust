@@ -183,7 +183,7 @@ read the Tenant resource schema. Root-type eligibility remains registry-backed.
 
 > This algorithm describes the saga at the `TenantService` abstraction level. `TenantService` owns the concrete DB operations (schema layout, column-level ORM calls, transaction boundaries); the algo specifies *which* service methods are invoked and in what order, not *how* they are implemented. See DESIGN §3.2 `TenantService` component + §3.6 `seq-bootstrap` for the authoritative DB-level contract.
 
-1. [ ] - `p1` - Resolve the independently registered `root_tenant_type.gts_id` through the existing `TypesRegistryClient` using DESIGN §3.1 effective-trait resolution; this bootstrap-owned root preflight does not call downstream barrier features because bootstrap is earlier in the feature DAG - `inst-algo-saga-type-check`
+1. [ ] - `p1` - Resolve the independently registered `root_tenant_type.gts_id` through `PlatformTypesRegistryApi` using DESIGN §3.1 effective-trait resolution; this bootstrap-owned root preflight does not call downstream barrier features because bootstrap is earlier in the feature DAG - `inst-algo-saga-type-check`
 2. [ ] - `p1` - **IF** GTS is unavailable, times out, or cannot resolve effective traits - `inst-algo-saga-type-gts-unavailable`
    1. [ ] - `p1` - **RETURN** `clean_failure` with the delegated `service_unavailable` classification from `errors-observability`; no DB state persisted and no IdP call issued - `inst-algo-saga-return-gts-unavailable`
 3. [ ] - `p1` - **IF** the configured root type is not a registered two-segment tenant type directly under `gts.cf.core.am.tenant_type.v1~` - `inst-algo-saga-type-invalid-branch`

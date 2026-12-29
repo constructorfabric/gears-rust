@@ -83,9 +83,9 @@ reaper:
 # =============================================================================
 # IdP — external Identity Provider integration policy
 # =============================================================================
-# `AuthZResolverClient`, `TypesRegistryClient`, `ResourceGroupClient` are
-# declared as hard `deps` in `#[toolkit::gear(...)]` and are ALWAYS
-# fail-closed on missing client — there is no config knob for them.
+# The authz-resolver, types-registry and resource-group clients are hard
+# dependencies and are ALWAYS fail-closed on missing client — there is no
+# config knob for them.
 # `IdpPluginClient` is the only optional plugin. Tenant-lifecycle hooks
 # (`TenantLifecycleHookV1`) need no configuration: every registered one is
 # called.

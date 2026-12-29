@@ -13,10 +13,10 @@
 //!
 //! This module owns the **trait abstraction**; the production
 //! implementation ([`crate::infra::types_registry::GtsSecretTypeResolver`])
-//! wraps `types_registry_sdk::TypesRegistryClient` resolved from
+//! wraps `types_registry_sdk::PlatformTypesRegistryApi` resolved from
 //! `ClientHub`. The resolver deliberately holds no cache of its own: the
-//! registry's local client already keeps a TTL cache of `Arc<GtsTypeSchema>`
-//! keyed by id and UUID, so a per-operation resolve is one cached lookup.
+//! registry's SDK client already keeps a short TTL cache, so a per-operation
+//! resolve is one cached lookup.
 
 use async_trait::async_trait;
 use credstore_sdk::SecretTypeTraits;

@@ -124,31 +124,17 @@ Fine-grained domain action. The `action` field is free-form, so each gear maps i
 
 ### Base Type Schema — registered by the platform at startup
 
-The base Type Schema `gts.cf.toolkit.authz.permission.v1~` is shipped by the `cf-gears-toolkit-gts` crate (located at `libs/toolkit-gts/`) and self-registers via the `inventory` crate. `types-registry::init()` seeds its own in-memory registry with every inventory Type Schema + well-known Instance before publishing the client:
-
-```rust
-// gears/system/types-registry/types-registry/src/gear.rs (init)
-use toolkit_gts::{all_inventory_instances, all_inventory_type_schemas};
-
-let type_schemas = all_inventory_type_schemas()?;
-let instances = all_inventory_instances()?;
-let mut entries = type_schemas;
-entries.extend(instances);
-let results = service.register(entries); // internal service call, no ClientHub hop
-RegisterResult::ensure_all_ok(&results)?;
-// ...then publish client to ClientHub
-```
-
-No edit to a central list is ever needed — adding a new `#[gts_type_schema(...)]` struct anywhere in `toolkit-gts` (or in any crate that uses the macro) picks it up automatically. `types-registry` code stays content-agnostic: it only calls aggregator functions and never references specific type names like `PluginV1` or `AuthzPermissionV1`.
+The base Type Schema `gts.cf.toolkit.authz.permission.v1~` is shipped by the `cf-gears-toolkit-gts` crate (located at `libs/toolkit-gts/`). It belongs to no gear, so `types-registry` seeds it with its own types in `init()`, through the same admission path as any other document, before it serves its API. For now the registry still seeds every declaration linked into its process this way (the process-wide `toolkit-gts` inventory); that ends once every declaring gear publishes for itself, and the platform base types remain.
 
 ### Per-gear permission Instances — declared at compile time via `gts_instance!`
 
-Gears that define permissions depend on `cf-gears-toolkit-gts` directly and declare each permission with the typed form of the `gts_instance!` macro. The macro takes a single `AuthzPermissionV1` struct literal with the Instance Identifier in the `id` field, written canonically as `gts_id!("<suffix>")` (which prepends the `gts.` prefix at compile time; a full string literal is also accepted); the upstream macro emits a compile-time assertion that the identifier's prefix matches `<AuthzPermissionV1 as GtsSchema>::SCHEMA_ID` exactly, so a typo in the prefix is a build error rather than a silent runtime mismatch. The wrapper additionally emits an `inventory::submit!` block that lands in the process-wide `InventoryInstance` collector consumed by `types-registry::init()` — no gear-side registration code, no `types-registry-sdk` dependency, and no ordering coupling with the declaring gear's own `init()`.
+Gears that define permissions depend on `cf-gears-toolkit-gts` directly and declare each permission with the typed form of the `gts_instance!` macro. The macro takes a single `AuthzPermissionV1` struct literal with the Instance Identifier in the `id` field, written canonically as `gts_id!("<suffix>")` (which prepends the `gts.` prefix at compile time; a full string literal is also accepted); the upstream macro emits a compile-time assertion that the identifier's prefix matches `<AuthzPermissionV1 as GtsSchema>::SCHEMA_ID` exactly, so a typo in the prefix is a build error rather than a silent runtime mismatch. The declaration lands in the declaring crate's collector (`toolkit_gts::declare_gts_inventory!()` at the crate root). The gear that owns the crate lists it in `gts_publication(crates = [crate, …])`, and the runtime publishes the collected documents to `types-registry`, in this process or a remote one, and waits for their admission before any application `init()`. The gear crate depends on `types-registry-sdk` with the `rest-client` feature for this and writes no registration code.
 
 ```rust
 // gears/mini-chat/mini-chat/src/gts/permissions.rs
 use crate::domain::service::actions;
-use toolkit_gts::{AuthzPermissionV1, gts_id, gts_instance};
+use toolkit_gts::local::gts_instance;
+use toolkit_gts::{AuthzPermissionV1, gts_id};
 
 const CHAT_RESOURCE_TYPE_WILDCARD: &str =
     gts_id!("cf.core.ai_chat.chat.v1~cf.core.mini_chat.chat.*");
@@ -169,12 +155,12 @@ The struct literal must contain exactly one of `id` / `gts_id` / `gtsId`, given 
 
 > **Optional typed runtime accessor.** Prefix the struct literal with `#[gts_static(NAME)]` to additionally emit `pub static NAME: LazyLock<AuthzPermissionV1>` alongside the inventory submission, giving call-sites a direct typed handle (`&AuthzPermissionV1`) without going through the registry.
 
-> **Runtime registration fallback.** Permissions that cannot be declared at compile time (e.g. synthesized from config) can still be registered via `TypesRegistryClient::register(Vec<serde_json::Value>)` during `init()`. Reach for this only when the `gts_instance!` path is not feasible — the compile-time path is the default.
+> **Permissions built from configuration.** A permission that cannot be declared at compile time is returned by the gear's `gts_publication(entities = …)` function and published with the rest of its manifest. Reach for this only when the `gts_instance!` path is not feasible — the compile-time path is the default.
 
 ## Ownership Rationale
 
 - **`libs/toolkit-gts` (not `libs/toolkit`, not `toolkit-security`).** The permission base type is OoP-friendly (any process linking toolkit transitively gets this crate), keeps `toolkit-security` lean (no `gts` / `gts-macros` deps in a security-primitives library), and doesn't mix authz domain content into the framework crate.
-- **`types-registry` stays content-agnostic at the code level** (spirit of [issue #156](https://github.com/constructorfabric/gears-rust/issues/156)). It imports `toolkit-gts` for bootstrap but never references specific type names — only calls `all_inventory_type_schemas()` / `all_inventory_instances()` aggregators. Adding a new GTS Type requires zero edits in `types-registry`.
+- **`types-registry` stays content-agnostic at the code level** (spirit of [issue #156](https://github.com/constructorfabric/gears-rust/issues/156)). It imports `toolkit-gts` for bootstrap but never references specific type names. Adding a new GTS Type requires zero edits in `types-registry`; the one exception is a system gear's SDK crate, which cannot publish and is listed in the registry's `system_declarations.rs`.
 - **Rust struct is the single source of truth** for the Type Schema. No hand-written JSON — the macro-generated `gts_schema_with_refs_as_string()` accessor is invoked at startup to produce the JSON Schema document on demand. Zero drift possible.
 
 ## Out of Scope
