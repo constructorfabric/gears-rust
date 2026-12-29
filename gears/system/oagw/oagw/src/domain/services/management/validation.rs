@@ -125,12 +125,12 @@ fn validate_upstream_content(
 /// plus the write-only [`ApiKeyAuthConfig::check_write_policy`]; the AWS
 /// SigV4 plugin's through [`AwsSigV4AuthConfig::parse`], the HTTP Basic
 /// plugin's through [`BasicAuthConfig::parse`] and the `private_key_jwt`
-/// plugin's through [`PrivateKeyJwtConfig::parse`], the parsers the plugins use, so a required key is checked even when absent
-/// (the credential reference loop sees only the keys present). Another
-/// plugin may carry `credential_mode` and `request_secret_types` (they mean
-/// nothing there), but they must still be well-formed. A `request_ref`
-/// default `secret_ref` is a credential reference like any other and gets
-/// the same checks.
+/// plugin's through [`PrivateKeyJwtConfig::parse`], the parsers the plugins
+/// use, so a required key is checked even when absent (the credential
+/// reference loop sees only the keys present). Another plugin may carry
+/// `credential_mode` and `request_secret_types` (they mean nothing there),
+/// but they must still be well-formed. A `request_ref` default `secret_ref`
+/// is a credential reference like any other and gets the same checks.
 fn validate_credential_mode(auth: &AuthConfig) -> Result<(), DomainError> {
     let to_domain = |e: AuthConfigError| DomainError::validation_for(e.field, e.reason, e.detail);
     let config = auth.config.as_ref();

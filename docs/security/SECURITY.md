@@ -329,6 +329,7 @@ Per-upstream/route authentication plugins modify outbound requests:
 |---|---|
 | `noop` | No authentication (pass-through) |
 | `api-key` | Injects API key from credential store |
+| `basic` | Injects an HTTP Basic (RFC 7617) `Authorization` header; user name and password from credential store |
 | `oauth2-client-credentials` | Client credentials grant (form/basic), token caching with tenant isolation |
 
 ### Request Hardening

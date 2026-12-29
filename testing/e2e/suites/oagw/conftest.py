@@ -377,6 +377,9 @@ _CREDSTORE_SECRETS = {
     "test-aws-wrong-secret-access-key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYWRONGKEYXX",
     "test-basic-username": "e2e-user",
     "test-basic-password": "e2e:pass-£",
+    # Values HTTP Basic cannot carry: a colon in the user name, a line break.
+    "test-basic-username-colon": "hush:user",
+    "test-basic-password-newline": "hush-pass\n",
 }
 
 # Credential type for a plain opaque secret (ADR-0004).
@@ -421,6 +424,7 @@ def _provision_credstore_secrets(_check_oagw_reachable):
         "openai-key", "test-oauth2-client-id", "test-oauth2-client-secret",
         "test-aws-access-key-id", "test-aws-secret-access-key", "test-aws-session-token",
         "test-aws-wrong-secret-access-key", "test-basic-username", "test-basic-password",
+        "test-basic-username-colon", "test-basic-password-newline",
     ):
         try:
             resp = httpx.put(

@@ -11,6 +11,7 @@ from .helpers import (
     create_upstream,
     create_upstream_raw,
     unique_alias,
+    update_upstream_raw,
 )
 
 _SCENARIO = "positive-9.3-basic-auth-injection"
@@ -102,3 +103,59 @@ async def test_basic_auth_invalid_config_rejected_on_write(
         assert named == [field], resp.text[:500]
         for ref in ("e2e/basic", "e2e-basic-missing"):
             assert ref not in resp.text, resp.text[:500]
+
+
+@pytest.mark.scenario(_SCENARIO)
+@pytest.mark.asyncio
+async def test_basic_auth_invalid_config_rejected_on_update(
+    oagw_base_url, oagw_headers, mock_upstream_url, cleanup,
+):
+    """An update gets the same checks as a create."""
+    alias = unique_alias("auth-basic-put")
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        upstream = cleanup.upstream(oagw_headers, await create_upstream(
+            client, oagw_base_url, oagw_headers, mock_upstream_url,
+            alias=alias, auth=_basic_auth(),
+        ))
+        resp = await update_upstream_raw(
+            client, oagw_base_url, oagw_headers, upstream["id"], mock_upstream_url,
+            alias=alias, auth=_basic_auth(password_ref=None),
+        )
+        context = assert_problem(resp, 400, esrc=None, category="invalid_argument")["context"]
+        named = [(v["field"], v["reason"]) for v in context["field_violations"]]
+        assert named == [("auth.config.password_ref", "REQUIRED")], resp.text[:500]
+
+
+@pytest.mark.scenario(_SCENARIO)
+@pytest.mark.parametrize(
+    "config",
+    [
+        pytest.param({"username_ref": "cred://test-basic-username-colon"}, id="username-colon"),
+        pytest.param({"password_ref": "cred://test-basic-password-newline"}, id="password-newline"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_basic_auth_unusable_secret_stops_the_request(
+    oagw_base_url, oagw_headers, mock_upstream_url, mock_upstream, cleanup, config,
+):
+    """A secret Basic auth cannot carry passes the write, then fails each
+    request with a 500 that does not repeat it. The upstream gets nothing."""
+    _ = mock_upstream
+    alias = unique_alias("auth-basic-unusable")
+    async with httpx.AsyncClient(timeout=10.0) as client:
+        upstream = cleanup.upstream(oagw_headers, await create_upstream(
+            client, oagw_base_url, oagw_headers, mock_upstream_url,
+            alias=alias, auth=_basic_auth(**config),
+        ))
+        await create_route(
+            client, oagw_base_url, oagw_headers, upstream["id"], ["GET"], "/flaky",
+        )
+        # The mock counts every call to /flaky/{key}/0.
+        resp = await client.get(
+            f"{oagw_base_url}/oagw/v1/proxy/{alias}/flaky/{alias}/0", headers=oagw_headers,
+        )
+        assert_problem(resp, 500, category="internal")
+        assert "hush" not in resp.text, resp.text[:500]
+        counted = await client.get(f"{mock_upstream_url}/counters/flaky:{alias}")
+        counted.raise_for_status()
+        assert counted.json()["count"] == 0

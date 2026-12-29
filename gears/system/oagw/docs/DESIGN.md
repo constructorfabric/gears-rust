@@ -377,7 +377,7 @@ gears/system/oagw/
         └── infra/         # Infrastructure implementations
             ├── proxy/     # DataPlaneServiceImpl, engine adapter, endpoint selector, WebSocket relay
             ├── storage/   # Repository impls: in-memory (no database) and SeaORM (database configured)
-            ├── plugin/    # AuthPluginRegistry + built-in plugins (ApiKey, NoOp)
+            ├── plugin/    # AuthPluginRegistry + built-in plugins (NoOp, ApiKey, Basic, OAuth2, AWS SigV4)
             └── type_provisioning.rs  # GTS type registration
 ```
 

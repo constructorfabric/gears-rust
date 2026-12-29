@@ -99,7 +99,7 @@ Adheres to `cpt-cf-oagw-principle-tenant-scope` (all operations tenant-scoped vi
 **Error Scenarios**:
 - Validation fails (invalid endpoint format, missing required fields, a value the gateway cannot serve: see [Upstream Validation Algorithm](#upstream-validation-algorithm))
 - Alias conflict: `(tenant_id, alias)` uniqueness violation
-- Credential reference invalid: a malformed `secret_ref`, `client_id_ref` or `client_secret_ref` (400 `invalid_argument` on `auth.config.{key}`)
+- Credential reference invalid: a malformed value of any key listed in `inst-val-us-5` (400 `invalid_argument` on `auth.config.{key}`)
 - Credential reference not found in the credential store (400 `failed_precondition` on `auth.config.{key}`)
 - Credential store unavailable while checking that a reference is accessible (500 Internal, fail-closed; any other credential-store refusal, such as access denied, is a 400 `invalid_argument` on `auth.config.{key}`)
 
@@ -564,7 +564,7 @@ Not applicable. Management API operations are CRUD against the selected reposito
 
 ### Security Considerations
 
-Management operations authenticate callers via `toolkit-auth` and use secure ORM to scope access by tenant. When an upstream write supplies a credential reference (`secret_ref`, `client_id_ref` or `client_secret_ref`), management checks its format and asks CredStore, with the writer's context, whether it can be read. The proxy reads the secret again when handling a request. For proposed [named credentials](../ADR/0021-upstream-credentials.md), OAGW also pins and verifies the record ID. The credential resource uses create/read/override/delete/use actions. Operational suspend/resume remain available when CRUD is disabled, in REST and the new SDK; suspension needs no secret read. OAGW never stores secret values.
+Management operations authenticate callers via `toolkit-auth` and use secure ORM to scope access by tenant. When an upstream write supplies a credential reference (any key listed in `inst-val-us-5`), management checks its format and asks CredStore, with the writer's context, whether it can be read. The proxy reads the secret again when handling a request. For proposed [named credentials](../ADR/0021-upstream-credentials.md), OAGW also pins and verifies the record ID. The credential resource uses create/read/override/delete/use actions. Operational suspend/resume remain available when CRUD is disabled, in REST and the new SDK; suspension needs no secret read. OAGW never stores secret values.
 
 ### Observability Considerations
 

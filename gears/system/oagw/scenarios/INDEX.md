@@ -49,6 +49,7 @@ Create routes that map inbound method + path to outbound upstream calls.
 Configure how OAGW authenticates to the external service.
 
 - [API key injection](proxy-api/authentication/positive-9.2-api-key-injection.md) — header-based key injection from `cred_store`
+- [HTTP Basic](proxy-api/authentication/positive-9.3-basic-auth-injection.md) — user name and password from `cred_store`
 - [OAuth2 client credentials](proxy-api/authentication/positive-9.5-oauth2-client-credentials.md) — automatic token fetch + cache + refresh
 - [AWS SigV4](proxy-api/authentication/positive-9.11-aws-sigv4-signed-request.md) — Signature Version 4 with IAM access keys (Bedrock, S3, other AWS APIs)
 - [OAuth2 client credentials with `private_key_jwt`](proxy-api/authentication/positive-9.15-oauth2-client-credentials-private-key-jwt.md) — the client signs a JWT assertion with a key from `cred_store` instead of sending a secret
