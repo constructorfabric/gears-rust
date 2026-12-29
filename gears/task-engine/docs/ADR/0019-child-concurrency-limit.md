@@ -54,7 +54,7 @@ The limit can be added only when the parent is created (request field or type tr
 * The claim path does not change: claims read only `queued` rows, and a held child is `blocked`.
 * Queued children of a limited parent use places of the limit while they wait in the queue, so a parent may have fewer than N children running when the queue is busy. The limit never lets a child in while N or more are active.
 * Letting a held child in takes up to one timer tick after a place frees. The maintenance loop re-checks parents with held children, so a lost timer cannot strand them.
-* A held child counts toward the deferred limit as `blocked`; engine moves into `blocked` are never refused.
+* A held child counts toward the deferred limit as `blocked`; engine moves into `blocked` are never refused. A create or manual retry that starts held is admitted against the deferred limit instead of the queued one, so it can still get `429`.
 * A parent created without a limit cannot get one later. A client that may need one sets a high value at creation and lowers it later.
 
 ### Confirmation
