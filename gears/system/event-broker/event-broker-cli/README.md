@@ -378,7 +378,7 @@ A bounded run's outcome is not an error: the `--idle-timeout` exit
 | 5 | `NotFound` (`EventTypeNotFound`, `TopicNotFound`); a consume `--type` that is no GTS type id or that no event type answers (`TypeUnresolved`); a consume `--topic` that is no GTS instance id (`NotFound`) |
 | 6 | `AlreadyExists`, `Aborted`, `FailedPrecondition` |
 | 7 | `InvalidArgument`, `OutOfRange`; a local input refusal; a `type validate` mismatch |
-| 8 | `ServiceUnavailable`, `DeadlineExceeded`, `ResourceExhausted`; transport failure; a `consume` run whose re-JOIN budget ran out with no auth cause |
+| 8 | `ServiceUnavailable`, `DeadlineExceeded`, `ResourceExhausted`; transport failure; a `consume` run whose JOIN budget (first JOIN or re-JOIN) ran out with no auth cause |
 | 9 | `Unimplemented` |
 | 10 | `consume --count N`: `--idle-timeout` reached before N events |
 | 128 + n | ended by signal n: 129 SIGHUP, 130 SIGINT, 143 SIGTERM (Unix); on Windows only Ctrl-C and Ctrl-Break, both 130 |
@@ -439,42 +439,57 @@ The SDK decides when a `consume` run ends on every failure path; the CLI has
 no recovery machinery of its own. The arithmetic in the table uses the SDK's
 REST defaults: a 35 s request timeout, up to 3 retries on the idempotent
 methods, so one GET or DELETE that times out every time takes about 141 s;
-16 re-JOIN attempts with 34 s of backoff in all; at most 5 s of cleanup
-after the run's end. Times run from the first failed request, except P0,
-from the command's start. The CI column is `--count 1 --idle-timeout 30s`,
-whose idle clock starts at the command's start, so it bounds the prepare
-phase too.
+16 further attempts for the first JOIN, and 16 to JOIN again for each loss of
+the stream; at most 5 s of cleanup after the run's end. Before each of those
+attempts the SDK waits. The longest wait doubles from 0.25 s to 5 s, and the
+wait is random between half of the longest and the whole of it, so 16 waits
+take 31.4 to 62.75 s in all, about 47 s on average. The table counts them as
+62.75 s where requests time out. Times run from the first failed request,
+except P0, from the command's start. The CI column is
+`--count 1 --idle-timeout 30s`, whose idle clock starts at the command's
+start, so it bounds the prepare phase too.
 
 | # | Path | Hidden part (before the SDK sees the stream end) | The run ends (SDK alone): arithmetic and retry basis | Exit (SDK alone) | CI smoke check (`--count 1 --idle-timeout 30s`) | SDK limit |
 |---|---|---|---|---|---|---|
 | P0 | broker black-holed when `consume` starts (any credential) | - | the first request that gives up ends the command: with `--type`, the type read (a GET: 4 x 35 + 0.7 = about 141 s); with `--topic`, the group create (a POST: 35 s, not retried); before either, each journal entry being swept costs one DELETE (about 141 s each); client-credentials sign-in is bounded by 60 s | 8 | 10 at 30 s | - |
-| P1 | refusals at once: re-JOIN 401 or 403, SEEK refused (`--from P:N` below retention), broker refusing connections, gateway 503 | 0.25 s + one GET with up to 3 retries: about 1 s; up to about 30 s when it is answered 503 with `Retry-After` of 10 s or more (3 x 10 s) | 16 fast refusals with 34 s of backoff, then the exhaust LEAVE (a DELETE): fast, about 35 s; up to about 65 s when the LEAVE is answered 503 with `Retry-After` (35 + 3 x 10) | 3 (401; the #6171 text for an expired password), 4 (403), 7 (refused SEEK), 8 (503, refused connection) | 10 at 30 s; a refusal at once of any start-path request (type read, create, prime, first JOIN) ends at once with 3, 4 or 8 | - |
-| P2 | broker restart that refuses connections | as P1 | down for up to about 34 s: the run goes on; longer: as P1, about 35 s (65 s with a 503 `Retry-After` LEAVE) | 8 | 0 if the event arrives within 30 s, else 10 at 30 s | - |
+| P1 | refusals at once: re-JOIN 401 or 403, SEEK refused (`--from P:N` below retention), broker refusing connections, gateway 503 | 0.25 s + one GET with up to 3 retries: about 1 s; up to about 30 s when it is answered 503 with `Retry-After` of 10 s or more (3 x 10 s) | 16 fast refusals with 31.4 to 62.75 s of waits, then the exhaust LEAVE (a DELETE): fast, about 32 to 64 s; up to about 94 s when the LEAVE is answered 503 with `Retry-After` (64 + 3 x 10) | 3 (401; the #6171 text for an expired password), 4 (403), 7 (refused SEEK), 8 (503, refused connection) | 10 at 30 s; a refusal at once of the type read, the create or the prime ends at once with 3, 4 or 8, and so does a first JOIN refused with 401, 403 or any other answer that is not a transport failure, except 429 (P11), with that answer's code | - |
+| P1b | first JOIN fails in transport: 503 (the broker's database is unavailable, for example), refused connection, timeout, an error answer whose body is no canonical problem, or no token from the identity provider (its waits: P3, P5) | none: no stream has opened | sent again after each failure: 17 JOIN POSTs with 16 waits; no LEAVE, since the client has no subscription to leave: about 31 to 63 s when each fails fast, 17 x 35 + 62.75 = about 658 s when each times out; a JOIN that is answered in between goes on as a normal run, with all 16 attempts to JOIN again. A JOIN whose answer is lost can leave a member on the broker, which keeps a share of the partitions until the broker removes it (its `join_timeout_secs`, 60 s by default) | 8 | 10 at 30 s | #6183 |
+| P2 | broker restart that refuses connections | as P1 | down for less than about 31 s: the run goes on; down for 31 to 63 s: it depends on the random waits; longer: as P1, about 32 to 64 s (94 s with a 503 `Retry-After` LEAVE) | 8 | 0 if the event arrives within 30 s, else 10 at 30 s | - |
 | P3 | client revoked mid-run (client credentials), from the first request after the cached token expired | up to 4 provider waits (the GET and its 3 retries), at most 4 x 30 = 120 s | 16 JOIN POSTs (1 wait each) + the exhaust LEAVE DELETE (up to 4 waits): 451 s (fresh watcher) to 600 s (watcher at its 30 s cap: 16 x 30 + 4 x 30), 720 s with the hidden part | 8, "the broker could not be reached, or the identity provider stopped issuing tokens; `eventctl auth login` tells which" | 10 at 30 s | #6183 |
-| P4 | broker black-holed after a dropped connection (any credential) | the reconnect GET: 4 x 35 + 0.7 = about 141 s | 16 JOIN POSTs x 35 s (not retried) + 34 s of backoff + the exhaust LEAVE DELETE (4 x 35 + 0.7 s): 560 + 34 + 141 = about 735 s; about 876 s with the hidden part | 8 | 10 at 30 s | #6183 |
+| P4 | broker black-holed after a dropped connection (any credential) | the reconnect GET: 4 x 35 + 0.7 = about 141 s | 16 JOIN POSTs x 35 s (not retried) + 62.75 s of waits + the exhaust LEAVE DELETE (4 x 35 + 0.7 s): 560 + 62.75 + 141 = about 764 s; about 905 s with the hidden part | 8 | 10 at 30 s | #6183 |
 | P5 | IdP outage after the token expired (client credentials) | 4 provider waits; each wait is one token attempt on the token-endpoint preset (30 s request timeout, 3 retries: 4 x 30 + 0.7 = about 121 s) plus the watcher's backoff of up to 30 s: about 151 s a wait; 4 x 151 = about 604 s | 16 JOIN waits + 4 LEAVE waits: 20 x 151 = about 3,020 s; about 3,624 s (1 h) with the hidden part | 8 | 10 at 30 s | #6183 |
 | P6 | silent open stream: the broker stops sending frames, heartbeats included, without closing the connection | all of it: no frame, no TCP keepalive | never: the SDK has no frame-gap watchdog (the heartbeat count acts only on heartbeats that arrive) | - (only a signal ends it) | 10 at 30 s | #6182 |
-| P7 | partially black-holed broker: the JOIN answers, the SEEK times out | the previous stream's end: about 1 s, or about 141 s when its reconnect GET also times out | 16 cycles of SEEK (a POST, 35 s, not retried) + the SEEK-failure LEAVE (a DELETE, 4 x 35 + 0.7 s) + backoff, then the exhaust LEAVE: 16 x (35 + 141) + 34 + 141 = about 2,991 s | 8 | 10 at 30 s | #6183 |
-| P7b | partially black-holed broker: the JOIN and SEEK answer, the stream open times out | as P7 | the re-JOIN after the stream end spends attempt 1, then 16 cycles of the open (a GET, 4 x 35 + 0.7 = about 141 s) + the open-failure LEAVE (a DELETE: fast, or about 141 s when it also times out) + the next re-JOIN (attempts 2 to 17, the 17th refused by the budget); the budget is reset only by an opened stream; backoff 34 s: 16 x 141 + 34 = about 2,290 s with a fast LEAVE, 16 x (141 + 141) + 34 = about 4,546 s (76 min) when the LEAVE also times out | 8 | 10 at 30 s | #6183 |
+| P7 | partially black-holed broker: the JOIN answers, the SEEK times out | the previous stream's end: about 1 s, or about 141 s when its reconnect GET also times out | 16 cycles of SEEK (a POST, 35 s, not retried) + the SEEK-failure LEAVE (a DELETE, 4 x 35 + 0.7 s) + the waits, then the exhaust LEAVE: 16 x (35 + 141) + 62.75 + 141 = about 3,020 s | 8 | 10 at 30 s | #6183 |
+| P7b | partially black-holed broker: the JOIN and SEEK answer, the stream open times out | as P7 | the re-JOIN after the stream end spends attempt 1, then 16 cycles of the open (a GET, 4 x 35 + 0.7 = about 141 s) + the open-failure LEAVE (a DELETE: fast, or about 141 s when it also times out) + the next re-JOIN (attempts 2 to 17, the 17th refused by the budget); the budget is reset only by an opened stream; waits 62.75 s: 16 x 141 + 62.75 = about 2,319 s with a fast LEAVE, 16 x (141 + 141) + 62.75 = about 4,575 s (76 min) when the LEAVE also times out | 8 | 10 at 30 s | #6183 |
 | P8 | stream open answers the head and sends no first frame | none | never: the first-frame wait has no timeout | - (only a signal ends it) | 10 at 30 s | #6182 |
 | P9 | healthy quiet topic | - | does not end: the SDK drops and re-JOINs the stream about every 50 s (10 heartbeats at 5 s) and goes on | - | 10 at 30 s when the event never arrives; 0 when it does | - |
 | P10 | slow stdout reader | - | does not end: the SDK drops the stream and drains its buffers; every drained event prints | - | 0 (one event is enough) | - |
-| P11 | broker rate-limiting the consumer (429 with `Retry-After` 10 s or more) | a GET answered 429: up to 30 s | each re-JOIN POST is retried on 429 (the one method rule that covers POST): 3 x 10 = 30 s each; 16 x 30 + 34 = 514 s, + the exhaust LEAVE answered 429, 30 s: about 544 s | 8 (`ResourceExhausted`) | 10 at 30 s | #6183 |
+| P11 | broker rate-limiting the consumer (429 with `Retry-After` 10 s or more) | a GET answered 429: up to 30 s | each request, POST included, is retried on 429: 3 x 10 = 30 s. A type read, create, prime or first JOIN that stays at 429 with a canonical problem body, as the broker answers, ends the run after those 30 s, with no re-JOIN and no LEAVE; a first JOIN with any other body is a transport failure (P1b): 17 x 30 + 62.75 = about 573 s. A running consumer: 16 x 30 + 62.75 = about 543 s, + the exhaust LEAVE answered 429, 30 s: about 573 s | 8 (`ResourceExhausted`; `ServiceUnavailable` when the body is no canonical problem) | 10 at 30 s | #6183 |
 
-Maximum when the SDK alone decides and the run ends at all: P7b, about
-4,546 s (76 min), plus its hidden part; P6 and P8 never end.
+Longest when the SDK alone decides and only broker requests time out: a run
+whose stream never opens. 16 first JOINs time out and the 17th is answered
+(16 x 35 + 62.75 = about 623 s); then 17 stream opens time out, each with a
+LEAVE that times out (17 x (141 + 141) + 62.75 = about 4,857 s): together
+about 5,480 s (91 min). A run that also waits for tokens from the identity
+provider (P3, P5) can take longer. P6 and P8 never end.
 
 Two SDK limits are behind the long and endless rows: #6182, a stream that
 goes silent without closing is never detected (P6, P8), and #6183, recovery
 is bounded by attempts, not by time, so a failing consumer can run for many
-minutes (P3, P4, P5, P7, P7b, P11). When either lands, this table changes;
-the CLI does not.
+minutes (P1b, P3, P4, P5, P7, P7b, P11). When either lands, this table
+changes; the CLI does not.
 
-With `--count N --idle-timeout D`, every path on which nothing prints ends
-at `D` with exit 10, the prepare phase included, except a refusal at once of
-any start-path request (type read, create, prime, first JOIN), which ends
-with its own code. Without `--count`, an idle run exits 0, so a CI check
-always passes `--count`.
+With `--count N --idle-timeout D`, a run that prints nothing ends at `D`
+with exit 10, the prepare phase included, unless the SDK or a refusal
+ends it before `D`. It then exits with the code of its cause: a refusal at
+once of the type read, the create, the prime or the first JOIN ends it at
+once, and the table gives the time of every other path. When the JOINs fail
+at once, but not with a refusal that ends the run, a `D` of less than about
+31 s always ends the run with 10. With a longer `D` the 16 waits (31 to
+63 s) can end first, and the run then exits with the code of its cause;
+which comes first depends on the random waits and on when the JOINs began to
+fail. Without `--count`, an idle run exits 0, so a CI check always passes
+`--count`.
 
 ## Bounding a consume in CI
 

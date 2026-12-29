@@ -57,12 +57,13 @@ pub use api::{
 pub use consumer::{
     BatchHandler, BatchHandlerOutcome, CommitOffset, ConnectionDropReason, Consumer,
     ConsumerBatching, ConsumerBuffering, ConsumerBuilder, ConsumerCommitMode, ConsumerGroupRef,
-    ConsumerListenerSettings, ConsumerProfile, ConsumerRetry, ConsumerRuntimeEvent,
-    ConsumerRuntimeListener, ConsumerSettings, ConsumerSettingsOverrides, ConsumerSlowDetection,
-    ControlCode, Delivery, EventBatch, EventHandler, Fallback, FrameStream, HandlerOutcome,
-    InMemoryOffsetManager, OffsetStore, PartitionBufferState, PartitionBufferStateSnapshot,
-    PartitionPosition, PartitionProgress, SeekPosition, SlowConsumerTrigger, SubscriptionFilterRef,
-    SubscriptionInterest, TypedRouteBuilder, Undecodable, WireFrame,
+    ConsumerListenerSettings, ConsumerProfile, ConsumerRecovery, ConsumerRetry,
+    ConsumerRuntimeEvent, ConsumerRuntimeListener, ConsumerSettings, ConsumerSettingsOverrides,
+    ConsumerSlowDetection, ControlCode, Delivery, EventBatch, EventHandler, Fallback, FrameStream,
+    HandlerOutcome, InMemoryOffsetManager, OffsetStore, PartitionBufferState,
+    PartitionBufferStateSnapshot, PartitionPosition, PartitionProgress, SeekPosition,
+    SlowConsumerTrigger, SubscriptionFilterRef, SubscriptionInterest, TypedRouteBuilder,
+    Undecodable, WireFrame,
 };
 #[cfg(feature = "db")]
 pub use consumer::{

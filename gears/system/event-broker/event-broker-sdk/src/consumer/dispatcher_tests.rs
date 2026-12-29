@@ -1,5 +1,5 @@
 use crate::sequence::Sequence;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use toolkit_gts::gts_id;
@@ -25,7 +25,10 @@ use super::{
 };
 #[cfg(feature = "db")]
 use super::{CommitOffsetInTx, OffsetStore, Position, TxCommitHandle};
-use super::{ConsumerCommitMode, Fallback, InMemoryOffsetManager};
+use super::{
+    ConsumerBuilder, ConsumerCommitMode, ConsumerProfile, ConsumerRecovery, ConsumerSettings,
+    Fallback, InMemoryOffsetManager,
+};
 use crate::api::{
     AssignedPartition, BarrierMode, EventBrokerApi, FrameStream, InterestTenant, JoinRequest,
     OwnershipFilter, PartitionPosition, SeekPosition, SeekResult, SubscriptionAssignment,
@@ -639,8 +642,8 @@ async fn routed_dispatch_retry_does_not_advance_past_earlier_unprocessed_event()
     );
 }
 
-/// How long a slot run may take to end. The slot tests below sleep at most 750 ms
-/// of re-JOIN backoff in all, so this bound is far above that.
+/// How long a slot run may take to end. The slot tests below wait at most 1.5 s
+/// between JOINs in all, so this bound is far above that.
 const BOUND: Duration = Duration::from_secs(5);
 
 /// Where a broker injects its stream failure.
@@ -816,8 +819,60 @@ impl BrokerStub for OpensEveryTimeBroker {
     }
 }
 
-/// The settings of a slot on `broker` with `max_rejoin_attempts: 2`, joining a fixed group
-/// in a fixed tenant.
+/// How a consumer's slots pick the wait before a JOIN from the longest one allowed.
+fn consumer_recovery_wait() -> fn(Duration) -> Duration {
+    let broker: Arc<dyn EventBrokerApi> = Arc::new(OpensEveryTimeBroker::cancelling_at_join(
+        1,
+        CancellationToken::new(),
+    ));
+    SlotSettings::for_consumer(
+        &ConsumerBuilder::new(broker.clone()),
+        &ConsumerSettings::from_profile(ConsumerProfile::default_profile()),
+        broker,
+        Arc::new(ConsumerTypeCache::default()),
+        ConsumerGroupId(Uuid::from_u128(0x1801)),
+    )
+    .recovery_wait
+}
+
+/// Each wait is between half of the longest one and the whole of it, and the picks spread
+/// over both halves of that range. All 1,000 picks landing in one half has a chance of
+/// 2^-999.
+#[test]
+fn a_consumers_wait_between_joins_is_random_in_the_upper_half() {
+    let longest = Duration::from_secs(5);
+    let pick = consumer_recovery_wait();
+
+    let waits: Vec<Duration> = (0..1_000).map(|_| pick(longest)).collect();
+
+    let outside: Vec<Duration> = waits
+        .iter()
+        .copied()
+        .filter(|wait| *wait < Duration::from_millis(2_500) || *wait > longest)
+        .collect();
+    assert_eq!(outside, Vec::<Duration>::new());
+    let middle = Duration::from_millis(3_750);
+    assert!(waits.iter().any(|wait| *wait < middle), "no short wait");
+    assert!(waits.iter().any(|wait| *wait > middle), "no long wait");
+}
+
+/// Both ends of the range are picked, and nothing below half of the longest wait. One of the
+/// two values missing from 1,000 picks has a chance of 2^-999.
+#[test]
+fn a_consumers_wait_between_joins_reaches_both_ends_of_its_range() {
+    let pick = consumer_recovery_wait();
+
+    let waits: BTreeSet<Duration> = (0..1_000).map(|_| pick(Duration::from_nanos(2))).collect();
+
+    assert_eq!(
+        waits,
+        BTreeSet::from([Duration::from_nanos(1), Duration::from_nanos(2)])
+    );
+    assert_eq!(pick(Duration::ZERO), Duration::ZERO);
+}
+
+/// The settings of a slot on `broker` with 2 recovery attempts, joining a fixed group in a
+/// fixed tenant. Each wait between JOINs is the longest one allowed, so its length is exact.
 fn slot_settings(broker: Arc<dyn EventBrokerApi>) -> SlotSettings {
     SlotSettings {
         slot_idx: 0,
@@ -845,12 +900,16 @@ fn slot_settings(broker: Arc<dyn EventBrokerApi>) -> SlotSettings {
         handler_strikes: 3,
         listeners: Vec::new(),
         listener_timeout: Duration::from_secs(1),
-        max_rejoin_attempts: 2,
+        recovery: ConsumerRecovery {
+            max_attempts: 2,
+            ..ConsumerRecovery::default()
+        },
+        recovery_wait: |longest| longest,
         subscription_id: Arc::new(tokio::sync::Mutex::new(None)),
     }
 }
 
-/// A slot on `broker` with `max_rejoin_attempts: 2`, joining a fixed group.
+/// A slot on `broker` with 2 recovery attempts, joining a fixed group.
 fn slot_dispatcher(
     broker: Arc<dyn EventBrokerApi>,
 ) -> SlotDispatcher<BatchHandlerAdapter<AckAllBatchHandler>, InMemoryOffsetManager> {
@@ -865,7 +924,7 @@ fn slot_dispatcher(
 }
 
 /// A stream that fails before its first frame never opened, so it does not reset
-/// the re-JOIN budget: with `max_rejoin_attempts: 2` the third failed open ends the
+/// the re-JOIN budget: with 2 recovery attempts the third failed open ends the
 /// run. Each failed open leaves its subscription first.
 #[tokio::test]
 async fn a_stream_that_fails_before_its_first_frame_every_time_exhausts_the_rejoin_budget() {
@@ -1049,7 +1108,7 @@ async fn a_run_cancelled_while_awaiting_the_first_frame_ends_without_a_rejoin() 
 }
 
 /// Only an open stream starts the re-JOIN budget over, and every stream here opens,
-/// so with `max_rejoin_attempts: 2` the run outlives three re-JOINs in a row. The
+/// so with 2 recovery attempts the run outlives three re-JOINs in a row. The
 /// stub cancels it at its fourth JOIN; the run then ends at the top of its loop
 /// without opening a fifth stream, so the count is exact.
 #[tokio::test]
@@ -2989,9 +3048,11 @@ struct SeekOrJoinFailsBroker {
     seek_fails: fn(usize) -> bool,
     ending_streams: Vec<SubscriptionId>,
     streams_fail: bool,
-    /// Also cancelled inside the first seek when `cancel_in_first_seek` is set, and at
-    /// the run's first `SubscriptionRejoining` when `cancel_at_first_rejoining` is set.
+    /// Also cancelled inside the first JOIN when `cancel_in_first_join` is set, inside the
+    /// first seek when `cancel_in_first_seek` is set, and at the run's first
+    /// `SubscriptionRejoining` when `cancel_at_first_rejoining` is set.
     cancel: CancellationToken,
+    cancel_in_first_join: bool,
     cancel_in_first_seek: bool,
     cancel_at_first_rejoining: bool,
 }
@@ -3008,6 +3069,7 @@ impl SeekOrJoinFailsBroker {
             ending_streams: Vec::new(),
             streams_fail: false,
             cancel: CancellationToken::new(),
+            cancel_in_first_join: false,
             cancel_in_first_seek: false,
             cancel_at_first_rejoining: false,
         }
@@ -3026,6 +3088,9 @@ impl BrokerStub for SeekOrJoinFailsBroker {
             *joins += 1;
             *joins
         };
+        if n == 1 && self.cancel_in_first_join {
+            self.cancel.cancel();
+        }
         if (self.join_fails)(n) {
             return Err(EventBrokerError::Transport("injected".to_owned()));
         }
@@ -3128,7 +3193,7 @@ impl ConsumerRuntimeListener for CancelOnRejoiningListener {
 }
 
 /// Runs a `kind` slot on `broker` with the `slot_settings` budget
-/// (`max_rejoin_attempts: 2`) and `broker.cancel` as the run's token, within `BOUND`.
+/// (2 attempts) and `broker.cancel` as the run's token, within `BOUND`.
 async fn seek_or_join_run(broker: SeekOrJoinFailsBroker, kind: SlotKind) -> SeekOrJoinRun {
     let capture = WarnCapture::install();
     let broker = Arc::new(broker);
@@ -3356,7 +3421,7 @@ async fn a_failed_rejoin_joins_again() {
 }
 
 /// A failed SEEK counts against the re-JOIN budget like a failed open: with
-/// `max_rejoin_attempts: 2` the third failed SEEK ends the run, each subscription left
+/// 2 recovery attempts the third failed SEEK ends the run, each subscription left
 /// first.
 #[tokio::test]
 async fn a_seek_that_fails_every_time_exhausts_the_rejoin_budget() {
@@ -3412,9 +3477,9 @@ async fn a_seek_that_fails_every_time_exhausts_the_rejoin_budget() {
     assert_eq!(run.warns, vec![warn, warn, warn]);
 }
 
-/// The re-JOIN budget is the run's from its start, not only from its stream loop: a
+/// The re-JOIN budget starts when the first JOIN is answered, not at the stream loop: a
 /// failed first SEEK spends one attempt, and since no stream opens after it, each
-/// failed stream open spends another. With `max_rejoin_attempts: 2` the second failed
+/// failed stream open spends another. With 2 recovery attempts the second failed
 /// open ends the run, after three JOINs, each subscription left first.
 #[tokio::test]
 async fn a_failed_first_seek_and_failed_opens_share_one_rejoin_budget() {
@@ -3513,7 +3578,7 @@ async fn a_stop_during_the_rejoin_backoff_ends_the_run_without_another_join() {
 }
 
 /// A re-JOIN that fails every time spends the re-JOIN budget like a failed open or SEEK:
-/// with `max_rejoin_attempts: 2` the third attempt ends the run, after two failed JOINs
+/// with 2 recovery attempts the third attempt ends the run, after two failed JOINs
 /// that each re-join from the subscription whose stream ended. That stream is closed
 /// but its subscription not left, so the run leaves it on the way out.
 #[tokio::test]
@@ -3702,4 +3767,300 @@ async fn a_rejoin_budget_spent_after_a_drain_leaves_the_drained_subscription_onc
     );
     let warn = "WARN re-JOIN failed; trying again slot_idx=0 error=transport: injected";
     assert_eq!(capture.lines(), vec![warn, warn]);
+}
+
+/// A run whose first JOIN fails in transport tries it again and goes on with the one
+/// subscription it gets. Nothing was joined before it, so nothing is left and no
+/// `SubscriptionRejoining` names a previous subscription. The backoff is 250 ms after the
+/// first failure and 500 ms after the second.
+#[tokio::test(start_paused = true)]
+async fn a_first_join_that_fails_in_transport_is_tried_again() {
+    let started = tokio::time::Instant::now();
+    let run = seek_or_join_run(
+        SeekOrJoinFailsBroker {
+            join_fails: |n| n <= 2,
+            ..SeekOrJoinFailsBroker::new()
+        },
+        SlotKind::Plain,
+    )
+    .await;
+
+    let Ok(()) = run.result else {
+        panic!(
+            "expected the run to end cleanly at the cancel, got {:?}",
+            run.result
+        );
+    };
+    assert_eq!(started.elapsed(), Duration::from_millis(750));
+    assert_eq!(run.joins, 3);
+    assert_eq!(run.seeks, vec![joined_subscription(3)]);
+    assert_eq!(run.leaves, vec![joined_subscription(3)]);
+    assert_eq!(run.rejoining, Vec::new());
+    let warn = "WARN first JOIN failed; trying again slot_idx=0 error=transport: injected";
+    assert_eq!(run.warns, vec![warn, warn]);
+}
+
+/// The failures of the first JOIN take nothing from the re-JOINs. With 2 attempts allowed,
+/// two failed first JOINs are followed by two failed SEEKs, and the run still re-JOINs after
+/// each. Each budget waits 250 ms, then 500 ms.
+#[tokio::test(start_paused = true)]
+async fn failed_first_joins_leave_the_rejoins_their_whole_budget() {
+    let started = tokio::time::Instant::now();
+    let run = seek_or_join_run(
+        SeekOrJoinFailsBroker {
+            join_fails: |n| n <= 2,
+            seek_fails: |n| n <= 2,
+            ..SeekOrJoinFailsBroker::new()
+        },
+        SlotKind::Plain,
+    )
+    .await;
+
+    let Ok(()) = run.result else {
+        panic!(
+            "expected the run to end cleanly at the cancel, got {:?} after {:?}",
+            run.result, run.rejoining
+        );
+    };
+    assert_eq!(started.elapsed(), Duration::from_millis(1500));
+    assert_eq!(run.joins, 5);
+    let subscriptions = vec![
+        joined_subscription(3),
+        joined_subscription(4),
+        joined_subscription(5),
+    ];
+    assert_eq!(run.seeks, subscriptions);
+    assert_eq!(run.leaves, subscriptions);
+    assert_eq!(
+        run.rejoining,
+        vec![
+            (SLOT_GROUP, joined_subscription(3)),
+            (SLOT_GROUP, joined_subscription(4)),
+        ]
+    );
+    let join_failed = "WARN first JOIN failed; trying again slot_idx=0 error=transport: injected";
+    let seek_failed =
+        "WARN seek after JOIN failed; re-joining slot_idx=0 error=transport: injected";
+    assert_eq!(
+        run.warns,
+        vec![join_failed, join_failed, seek_failed, seek_failed]
+    );
+}
+
+/// A first JOIN that never succeeds spends its own budget: with 2 attempts allowed after the
+/// first, the third failure ends the run, after waits of 250 ms and 500 ms, naming the first
+/// JOIN and, as its cause, the failure.
+#[tokio::test(start_paused = true)]
+async fn a_first_join_that_keeps_failing_ends_the_run_within_its_own_budget() {
+    let started = tokio::time::Instant::now();
+    let run = seek_or_join_run(
+        SeekOrJoinFailsBroker {
+            join_fails: |_| true,
+            ..SeekOrJoinFailsBroker::new()
+        },
+        SlotKind::Plain,
+    )
+    .await;
+
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = &run.result
+    else {
+        panic!(
+            "expected SubscriptionRecoveryExhausted, got {:?}",
+            run.result
+        );
+    };
+    let Some(error) = last_error else {
+        panic!("expected the failed JOIN as the last error, got None");
+    };
+    let EventBrokerError::Transport(text) = error.as_ref() else {
+        panic!("expected the failed JOIN as the last error, got {error:?}");
+    };
+    assert_eq!(text, "injected");
+    assert_eq!(
+        (*attempts, detail.as_str()),
+        (3, "max first JOIN attempts exceeded")
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(750));
+    assert_eq!(run.joins, 3);
+    assert_eq!(run.seeks, Vec::new());
+    assert_eq!(run.leaves, Vec::new());
+    assert_eq!(run.rejoining, Vec::new());
+    let warn = "WARN first JOIN failed; trying again slot_idx=0 error=transport: injected";
+    assert_eq!(run.warns, vec![warn, warn, warn]);
+}
+
+/// A stop while the slot waits to try its first JOIN again ends the run there: no time
+/// passes on the paused clock, and no JOIN follows.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_during_the_first_join_backoff_ends_the_run() {
+    let started = tokio::time::Instant::now();
+    let run = seek_or_join_run(
+        SeekOrJoinFailsBroker {
+            join_fails: |_| true,
+            cancel_in_first_join: true,
+            ..SeekOrJoinFailsBroker::new()
+        },
+        SlotKind::Plain,
+    )
+    .await;
+
+    let Ok(()) = run.result else {
+        panic!(
+            "expected the stopped run to end cleanly, got {:?}",
+            run.result
+        );
+    };
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(run.joins, 1);
+    assert_eq!(run.seeks, Vec::new());
+    assert_eq!(run.leaves, Vec::new());
+    assert_eq!(run.rejoining, Vec::new());
+    assert_eq!(
+        run.warns,
+        vec!["WARN first JOIN failed; trying again slot_idx=0 error=transport: injected"]
+    );
+}
+
+/// A stop set before the backoff starts wins over a wait that is already over: no JOIN
+/// follows. Both are ready at the backoff's first poll, so a pick at random would send
+/// another JOIN in half of the runs; all 64 runs stopping by chance has a chance of 2^-64.
+#[tokio::test(start_paused = true)]
+async fn a_cancel_wins_over_a_first_join_backoff_that_is_already_over() {
+    let mut runs = Vec::new();
+    for _ in 0..64 {
+        let broker = Arc::new(SeekOrJoinFailsBroker {
+            join_fails: |_| true,
+            cancel_in_first_join: true,
+            ..SeekOrJoinFailsBroker::new()
+        });
+        let mut dispatcher = slot_dispatcher(broker.clone());
+        dispatcher.settings.recovery_wait = |_| Duration::ZERO;
+
+        let result = within_bound(dispatcher.run(
+            Arc::new(SecurityContext::anonymous()),
+            broker.cancel.clone(),
+        ))
+        .await;
+
+        let joins = *broker.joins.lock().unwrap();
+        runs.push((joins, result.map_err(|error| error.to_string())));
+    }
+
+    assert_eq!(runs, vec![(1, Ok(())); 64]);
+}
+
+/// The transactional twin of `a_first_join_that_fails_in_transport_is_tried_again`.
+#[cfg(feature = "db")]
+#[tokio::test(start_paused = true)]
+async fn a_first_join_that_fails_in_transport_is_tried_again_in_a_transactional_slot() {
+    let started = tokio::time::Instant::now();
+    let run = seek_or_join_run(
+        SeekOrJoinFailsBroker {
+            join_fails: |n| n <= 2,
+            ..SeekOrJoinFailsBroker::new()
+        },
+        SlotKind::Transactional,
+    )
+    .await;
+
+    let Ok(()) = run.result else {
+        panic!(
+            "expected the run to end cleanly at the cancel, got {:?}",
+            run.result
+        );
+    };
+    assert_eq!(started.elapsed(), Duration::from_millis(750));
+    assert_eq!(run.joins, 3);
+    assert_eq!(run.seeks, vec![joined_subscription(3)]);
+    assert_eq!(run.leaves, vec![joined_subscription(3)]);
+    assert_eq!(run.rejoining, Vec::new());
+    let warn =
+        "WARN transactional first JOIN failed; trying again slot_idx=0 error=transport: injected";
+    assert_eq!(run.warns, vec![warn, warn]);
+}
+
+/// The transactional twin of
+/// `a_first_join_that_keeps_failing_ends_the_run_within_its_own_budget`.
+#[cfg(feature = "db")]
+#[tokio::test(start_paused = true)]
+async fn a_first_join_that_keeps_failing_ends_the_run_within_its_own_budget_in_a_transactional_slot()
+ {
+    let started = tokio::time::Instant::now();
+    let run = seek_or_join_run(
+        SeekOrJoinFailsBroker {
+            join_fails: |_| true,
+            ..SeekOrJoinFailsBroker::new()
+        },
+        SlotKind::Transactional,
+    )
+    .await;
+
+    let Err(EventBrokerError::SubscriptionRecoveryExhausted {
+        attempts,
+        detail,
+        last_error,
+    }) = &run.result
+    else {
+        panic!(
+            "expected SubscriptionRecoveryExhausted, got {:?}",
+            run.result
+        );
+    };
+    let Some(error) = last_error else {
+        panic!("expected the failed JOIN as the last error, got None");
+    };
+    let EventBrokerError::Transport(text) = error.as_ref() else {
+        panic!("expected the failed JOIN as the last error, got {error:?}");
+    };
+    assert_eq!(text, "injected");
+    assert_eq!(
+        (*attempts, detail.as_str()),
+        (3, "max transactional first JOIN attempts exceeded")
+    );
+    assert_eq!(started.elapsed(), Duration::from_millis(750));
+    assert_eq!(run.joins, 3);
+    assert_eq!(run.seeks, Vec::new());
+    assert_eq!(run.leaves, Vec::new());
+    assert_eq!(run.rejoining, Vec::new());
+    let warn =
+        "WARN transactional first JOIN failed; trying again slot_idx=0 error=transport: injected";
+    assert_eq!(run.warns, vec![warn, warn, warn]);
+}
+
+/// The transactional twin of `a_cancel_during_the_first_join_backoff_ends_the_run`.
+#[cfg(feature = "db")]
+#[tokio::test(start_paused = true)]
+async fn a_cancel_during_the_first_join_backoff_ends_the_run_in_a_transactional_slot() {
+    let started = tokio::time::Instant::now();
+    let run = seek_or_join_run(
+        SeekOrJoinFailsBroker {
+            join_fails: |_| true,
+            cancel_in_first_join: true,
+            ..SeekOrJoinFailsBroker::new()
+        },
+        SlotKind::Transactional,
+    )
+    .await;
+
+    let Ok(()) = run.result else {
+        panic!(
+            "expected the stopped run to end cleanly, got {:?}",
+            run.result
+        );
+    };
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(run.joins, 1);
+    assert_eq!(run.seeks, Vec::new());
+    assert_eq!(run.leaves, Vec::new());
+    assert_eq!(run.rejoining, Vec::new());
+    assert_eq!(
+        run.warns,
+        vec![
+            "WARN transactional first JOIN failed; trying again slot_idx=0 error=transport: injected"
+        ]
+    );
 }
