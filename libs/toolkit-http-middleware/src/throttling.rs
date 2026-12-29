@@ -6,10 +6,10 @@
 //!
 //! - [`ThrottlingMapNoAuth`] — operations whose `ThrottlingSpec` has
 //!   `require_security_context = false`. Enforced *before* authentication and
-//!   restricted to IP-keyed zones (identity keying is unavailable pre-auth).
+//!   restricted to IP- and instance-keyed zones (there is no identity yet).
 //! - [`ThrottlingMap`] — operations with `require_security_context = true`.
-//!   Enforced *after* authentication; identity-keyed zones key on the identity
-//!   validated by the route's own plane (see [`compute_key`]).
+//!   Enforced *after* authentication; identity- and tenant-keyed zones key on
+//!   the identity validated by the route's own plane (see [`compute_key`]).
 //!
 //! Each `(method, path)` lands in exactly one map (decided by the per-operation
 //! flag).
@@ -21,11 +21,17 @@
 //! observed but not enforced: a request that would have been rejected is served
 //! instead, counted in the `throttling.dry_run_rejections` counter (attributes
 //! `zone`/`kind`) and logged at `warn`.
+//!
+//! In-process calls do not pass this middleware. An operation that is reachable
+//! both over REST and through its SDK charges a [`ServiceRateLimiter`] in its
+//! service layer instead of binding a rate-limit zone here.
+//!
+//! All state is per process; replicas do not coordinate.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use axum::extract::Request;
@@ -48,8 +54,24 @@ use toolkit_security::{PlatformIdentity, PlatformSecurityContext, RouteAuth, Sec
 use crate::common;
 use crate::errors::ApiGatewayGatewayError;
 
+/// A [`ThrottlingConfigError`] with a formatted message.
+macro_rules! config_error {
+    ($($arg:tt)*) => {
+        $crate::throttling::ThrottlingConfigError { message: format!($($arg)*), source: None }
+    };
+}
+
+/// Return early with a [`ThrottlingConfigError`].
+macro_rules! bail {
+    ($($arg:tt)*) => { return Err(config_error!($($arg)*)) };
+}
+
+// Declared after the macros above, which it uses.
+#[path = "throttling_service.rs"]
+mod service;
 #[path = "throttling_zones.rs"]
 mod zones;
+pub use service::{RateLimitRejection, ServiceRateLimiter, ServiceRateLimits};
 pub use zones::{InFlightLimitZone, KeyConfig, KeyType, RateLimitZone, RateSpec, RetryAfter};
 
 /// A throttling configuration the routes cannot be served with: an undefined or
@@ -64,18 +86,6 @@ pub struct ThrottlingConfigError {
 
 type Result<T> = std::result::Result<T, ThrottlingConfigError>;
 
-/// A [`ThrottlingConfigError`] with a formatted message.
-macro_rules! config_error {
-    ($($arg:tt)*) => {
-        ThrottlingConfigError { message: format!($($arg)*), source: None }
-    };
-}
-
-/// Return early with a [`ThrottlingConfigError`].
-macro_rules! bail {
-    ($($arg:tt)*) => { return Err(config_error!($($arg)*)) };
-}
-
 /// One operation's throttling binding (the gateway's `ThrottlingSpec`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RouteThrottling {
@@ -83,8 +93,8 @@ pub struct RouteThrottling {
     pub rate_limit_zone: Option<String>,
     /// Name of the in-flight (concurrency) zone, if any.
     pub in_flight_limit_zone: Option<String>,
-    /// `true`: enforced after authentication (identity keys allowed);
-    /// `false`: before it (IP keys only).
+    /// `true`: enforced after authentication (all key types allowed);
+    /// `false`: before it (IP and instance keys only).
     pub require_security_context: bool,
     /// Observe the limits without enforcing them.
     pub dry_run: bool,
@@ -118,7 +128,7 @@ pub struct ThrottlingSettings {
     /// Prefix of the throttling counter names; empty for none.
     pub metrics_prefix: String,
     /// Tenant authentication is disabled on the listener (every tenant request
-    /// runs as the default subject), so identity keys would collapse.
+    /// runs as the default subject), so identity and tenant keys would collapse.
     pub auth_disabled: bool,
 }
 
@@ -147,11 +157,18 @@ struct RateZone {
     limiter: KeyedRateLimiter,
     policy: HeaderValue,
     /// Keys currently admitted into the limiter's keyed store, capped at
-    /// `cfg.max_keys` (see [`RateZone::admit`]).
-    admitted: DashSet<String>,
-    /// Number of keys in `admitted`, kept as a counter so the hot path never
-    /// walks every shard (`DashSet::len`) to check the cap.
-    admitted_len: AtomicU64,
+    /// `cfg.max_keys` (see [`RateZone::admit`]). Admits share the lock; only
+    /// [`RateZone::reset_admitted`] takes it exclusively, to swap the value.
+    admission: RwLock<Admission>,
+}
+
+/// The admitted keys and their count, always replaced together.
+#[derive(Default)]
+struct Admission {
+    keys: DashSet<String>,
+    /// Number of `keys`, kept as a counter so the hot path never walks every
+    /// shard (`DashSet::len`) to check the cap.
+    len: AtomicU64,
 }
 
 impl RateZone {
@@ -163,9 +180,8 @@ impl RateZone {
     /// the limiter's keyed store.
     ///
     /// The cap is approximate rather than exact, deliberately: the
-    /// check-then-insert is not atomic (a concurrent race can overshoot by a
-    /// few entries, and the counter may drift by that many across one prune
-    /// interval), and the background prune resets the set while the limiter
+    /// check-then-insert is not atomic (concurrent new keys can overshoot by
+    /// their number), and the background prune resets the set while the limiter
     /// retains still-replenishing keys — a retained key that is not re-admitted
     /// gets no further `check_key` calls, replenishes untouched, and is dropped
     /// by the first sweep after the zone's replenish window
@@ -176,14 +192,19 @@ impl RateZone {
     /// in enforce mode they are rejected, in dry-run mode logged and served
     /// without consulting it.
     fn admit(&self, key: &str) -> bool {
-        if self.admitted.contains(key) {
+        // A poisoned lock still holds a usable value: a reset only swaps it.
+        let admission = self
+            .admission
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if admission.keys.contains(key) {
             return true;
         }
-        if self.admitted_len.load(Ordering::Relaxed) >= self.cfg.max_keys {
+        if admission.len.load(Ordering::Relaxed) >= self.cfg.max_keys {
             return false;
         }
-        if self.admitted.insert(key.to_owned()) {
-            self.admitted_len.fetch_add(1, Ordering::Relaxed);
+        if admission.keys.insert(key.to_owned()) {
+            admission.len.fetch_add(1, Ordering::Relaxed);
         }
         true
     }
@@ -191,12 +212,75 @@ impl RateZone {
     /// Reset admission tracking; called by the background prune right after the
     /// limiter's own stale-key sweep so freed capacity becomes admittable again.
     /// Keys that survived the limiter sweep are re-admitted on their next
-    /// request. Not atomic with concurrent admits: the counter may lag the
-    /// set by their number for one interval; the next reset resynchronises it.
+    /// request.
+    ///
+    /// Atomic with concurrent admits: each of them sees either the old set with
+    /// its counter or the new, empty pair. Resetting the two separately, in
+    /// either order, leaves the counter above the set for a moment, and a key
+    /// with budget is then refused. The old set is freed outside the lock.
     fn reset_admitted(&self) {
-        self.admitted.clear();
-        self.admitted.shrink_to_fit();
-        self.admitted_len.store(0, Ordering::Relaxed);
+        let retired = std::mem::take(
+            &mut *self
+                .admission
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        drop(retired);
+    }
+
+    /// Spend one token of `key`, returning the burst capacity left.
+    ///
+    /// A new key beyond the `max_keys` cap is refused before it can grow the
+    /// limiter's keyed store; keys already admitted are unaffected.
+    fn charge(&self, key: &String) -> std::result::Result<u32, ZoneRefusal> {
+        if !self.admit(key) {
+            return Err(ZoneRefusal::MaxKeys);
+        }
+        match self.limiter.check_key(key) {
+            Ok(snapshot) => Ok(snapshot.remaining_burst_capacity()),
+            Err(not_until) => {
+                let retry_after_seconds = match self.cfg.response_retry_after {
+                    RetryAfter::Auto => {
+                        // Round up: a positive sub-second wait must not become 0.
+                        let wait = not_until.wait_time_from(self.limiter.clock().now());
+                        wait.as_secs() + u64::from(wait.subsec_nanos() > 0)
+                    }
+                    RetryAfter::Seconds(n) => n,
+                };
+                Err(ZoneRefusal::RateLimit {
+                    retry_after_seconds,
+                })
+            }
+        }
+    }
+}
+
+/// Why a rate zone refused to spend a token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZoneRefusal {
+    /// The key's bucket is empty.
+    RateLimit { retry_after_seconds: u64 },
+    /// The key is new and the zone is at its `max_keys` cap.
+    MaxKeys,
+}
+
+impl ZoneRefusal {
+    /// The `kind` of the refusal in metrics, logs and the problem detail.
+    const fn kind(self) -> &'static str {
+        match self {
+            Self::RateLimit { .. } => "rate_limit",
+            Self::MaxKeys => "max_keys",
+        }
+    }
+
+    const fn retry_after_seconds(self) -> u64 {
+        match self {
+            Self::RateLimit {
+                retry_after_seconds,
+            } => retry_after_seconds,
+            // Admission can reopen only at the next sweep.
+            Self::MaxKeys => KEY_PRUNE_INTERVAL.as_secs(),
+        }
     }
 }
 
@@ -329,13 +413,13 @@ struct ThrottlingInner {
     dry_run: Option<Counter<u64>>,
 }
 
-/// Post-auth throttling map (identity-keyed zones allowed).
+/// Post-auth throttling map (all key types allowed).
 #[derive(Clone, Default)]
 pub struct ThrottlingMap {
     inner: Arc<ThrottlingInner>,
 }
 
-/// Pre-auth throttling map (IP-keyed zones only).
+/// Pre-auth throttling map (IP- and instance-keyed zones only).
 #[derive(Clone, Default)]
 pub struct ThrottlingMapNoAuth {
     inner: Arc<ThrottlingInner>,
@@ -413,9 +497,14 @@ impl ThrottlingMapNoAuth {
 /// Returns an error if any entry references an undefined or invalid zone, an
 /// identity-keyed zone from a pre-auth operation, an identity-keyed zone bound
 /// to an operation that allows anonymous access, or an identity-keyed zone on
-/// a tenant operation while `auth_disabled` is true. It also fails when one
-/// zone is bound by both dry-run and enforced operations. Every configured
-/// zone, bound or not, is first checked with [`validate_zones`].
+/// a tenant operation while `auth_disabled` is true. A tenant-keyed zone has
+/// the same rules and is refused on a platform operation as well. It also fails
+/// when one zone is bound by both dry-run and enforced operations. Every
+/// configured zone, bound or not, is first checked with [`validate_zones`].
+///
+/// A host that publishes [`ServiceRateLimits`] also passes the routes to
+/// [`ServiceRateLimits::reserve_http`]: this function does not know which zones
+/// the service layers took.
 pub fn build_maps(
     specs: &[ThrottledRoute],
     cfg: &ThrottlingSettings,
@@ -652,17 +741,22 @@ fn build(
     Ok(ThrottlingInner {
         routes,
         trusted_proxy_hops: cfg.trusted_proxy_hops,
-        rejections: Some(build_counter(
-            cfg,
-            "throttling.rejections",
-            "Number of requests rejected by enforced throttling (429)",
-        )),
+        rejections: Some(rejections_counter(cfg)),
         dry_run: Some(build_counter(
             cfg,
             "throttling.dry_run_rejections",
             "Number of requests that exceeded a throttling limit but were served (dry-run)",
         )),
     })
+}
+
+/// The counter of enforced rejections, shared by the HTTP and service paths.
+fn rejections_counter(cfg: &ThrottlingSettings) -> Counter<u64> {
+    build_counter(
+        cfg,
+        "throttling.rejections",
+        "Number of requests rejected by enforced throttling (429)",
+    )
 }
 
 /// Build a throttling counter, honoring the configured metrics prefix.
@@ -690,6 +784,9 @@ fn build_counter(cfg: &ThrottlingSettings, suffix: &str, description: &str) -> C
 /// anonymous or the `auth_disabled` default subject). A platform operation is
 /// allowed even with `auth_disabled`: its caller is still validated by the
 /// platform plane, never replaced by the default subject.
+///
+/// Tenant keying follows the same rules, and is refused on a platform operation
+/// too: a platform caller has no tenant. IP and instance keys need no identity.
 fn check_key_type(
     spec: &ThrottledRoute,
     cfg: &ThrottlingSettings,
@@ -697,28 +794,36 @@ fn check_key_type(
     zone: &str,
     kt: KeyType,
 ) -> Result<()> {
-    if !matches!(kt, KeyType::Identity) {
-        return Ok(());
+    match kt {
+        KeyType::Ip | KeyType::Instance => return Ok(()),
+        KeyType::Identity | KeyType::Tenant => {}
     }
+    let label = kt.label();
     if !require_ctx {
         bail!(
-            "throttling: zone '{zone}' is identity-keyed but is referenced by a pre-auth \
-             (require_security_context=false) operation; identity keying requires authentication"
+            "throttling: zone '{zone}' is {label}-keyed but is referenced by a pre-auth \
+             (require_security_context=false) operation; {label} keying requires authentication"
         );
     }
-    match spec.auth {
-        RouteAuth::Anonymous => bail!(
-            "throttling: zone '{zone}' is identity-keyed but operation {} {} allows anonymous \
+    match (spec.auth, kt) {
+        (RouteAuth::Anonymous, _) => bail!(
+            "throttling: zone '{zone}' is {label}-keyed but operation {} {} allows anonymous \
              access; every anonymous client would share one key",
             spec.method,
             spec.path
         ),
-        RouteAuth::Platform => return Ok(()),
-        RouteAuth::Authenticated => {}
+        (RouteAuth::Platform, KeyType::Tenant) => bail!(
+            "throttling: zone '{zone}' is tenant-keyed but operation {} {} is \
+             platform-authenticated; a platform caller has no tenant",
+            spec.method,
+            spec.path
+        ),
+        (RouteAuth::Platform, _) => return Ok(()),
+        (RouteAuth::Authenticated, _) => {}
     }
     if cfg.auth_disabled {
         bail!(
-            "throttling: zone '{zone}' is identity-keyed but auth_disabled=true; every request \
+            "throttling: zone '{zone}' is {label}-keyed but auth_disabled=true; every request \
              would share one key"
         );
     }
@@ -733,6 +838,13 @@ fn get_or_build_rate_zone(
     if let Some(existing) = zones.get(name) {
         return Ok(Arc::clone(existing));
     }
+    let zone = Arc::new(build_rate_zone(name, cfg)?);
+    zones.insert(name.to_owned(), Arc::clone(&zone));
+    Ok(zone)
+}
+
+/// A rate zone with fresh limiter state.
+fn build_rate_zone(name: &str, cfg: &RateLimitZone) -> Result<RateZone> {
     let rps = NonZeroU32::new(cfg.rate_limit.rps)
         .ok_or_else(|| config_error!("throttling: rate_limit zone '{name}' has rps = 0"))?;
     let burst = NonZeroU32::new(cfg.burst_limit)
@@ -747,16 +859,13 @@ fn get_or_build_rate_zone(
         message: "throttling: failed to build RateLimit-Policy header".to_owned(),
         source: Some(source),
     })?;
-    let zone = Arc::new(RateZone {
+    Ok(RateZone {
         name: name.to_owned(),
         cfg: cfg.clone(),
         limiter,
         policy,
-        admitted: DashSet::new(),
-        admitted_len: AtomicU64::new(0),
-    });
-    zones.insert(name.to_owned(), Arc::clone(&zone));
-    Ok(zone)
+        admission: RwLock::default(),
+    })
 }
 
 fn get_or_build_inflight_zone(
@@ -814,53 +923,29 @@ async fn enforce(inner: &ThrottlingInner, req: Request, next: Next) -> Response 
         ) else {
             return missing_context_response(&key, &zone.name, entry.auth);
         };
-        // `max_keys` admission cap: a new key beyond the cap is rejected before
-        // it can grow the limiter's keyed store (until the next prune frees
-        // capacity). Existing keys are unaffected. In dry-run mode the
-        // would-be rejection is logged and the limiter is deliberately NOT
-        // consulted: feeding unadmitted keys to `check_key` would create
-        // keyed-store state past the cap, unbounding memory in observe mode.
-        if zone.admit(&id) {
-            match zone.limiter.check_key(&id) {
-                Ok(snapshot) => {
-                    rate_headers = Some(RateHeaders {
-                        policy: zone.policy.clone(),
-                        burst: HeaderValue::from(zone.cfg.burst_limit),
-                        remaining: HeaderValue::from(snapshot.remaining_burst_capacity()),
-                    });
-                }
-                Err(not_until) => {
-                    if entry.spec.dry_run {
-                        // Dry-run: observe but don't enforce. Count, log, fall through.
-                        record_dry_run(inner, &key, &zone.name, "rate_limit", &id);
-                    } else {
-                        // Round up: a positive sub-second wait must not become 0.
-                        let wait = not_until.wait_time_from(zone.limiter.clock().now());
-                        let wait = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-                        let retry_after = match zone.cfg.response_retry_after {
-                            RetryAfter::Auto => Some(wait),
-                            RetryAfter::Seconds(n) => Some(n),
-                        };
-                        record_rejection(inner, &key, &zone.name, "rate_limit", &id);
-                        return throttle_response(
-                            zone.cfg.response_status_code,
-                            retry_after,
-                            Some((&zone.policy, zone.cfg.burst_limit)),
-                            "rate_limit",
-                        );
-                    }
-                }
+        // In dry-run mode a refusal is only recorded. A key refused by the
+        // `max_keys` cap never reaches the limiter in either mode: it would
+        // create keyed-store state past the cap, unbounding memory.
+        match zone.charge(&id) {
+            Ok(remaining) => {
+                rate_headers = Some(RateHeaders {
+                    policy: zone.policy.clone(),
+                    burst: HeaderValue::from(zone.cfg.burst_limit),
+                    remaining: HeaderValue::from(remaining),
+                });
             }
-        } else if entry.spec.dry_run {
-            record_dry_run(inner, &key, &zone.name, "max_keys", &id);
-        } else {
-            record_rejection(inner, &key, &zone.name, "max_keys", &id);
-            return throttle_response(
-                zone.cfg.response_status_code,
-                Some(KEY_PRUNE_INTERVAL.as_secs()),
-                Some((&zone.policy, zone.cfg.burst_limit)),
-                "max_keys",
-            );
+            Err(refusal) if entry.spec.dry_run => {
+                record_dry_run(inner, &key, &zone.name, refusal.kind(), &id);
+            }
+            Err(refusal) => {
+                record_rejection(inner, &key, &zone.name, refusal.kind(), &id);
+                return throttle_response(
+                    zone.cfg.response_status_code,
+                    Some(refusal.retry_after_seconds()),
+                    Some((&zone.policy, zone.cfg.burst_limit)),
+                    refusal.kind(),
+                );
+            }
         }
     }
 
@@ -967,10 +1052,14 @@ fn apply_rate_headers(response: &mut Response, rate_headers: Option<&RateHeaders
 /// Tenant and platform operations may share an identity zone: their keys never
 /// collide, and they share the zone's budget, including `max_keys`.
 ///
-/// Returns `None` when that identity is missing, names no caller, or the
-/// operation is anonymous. Startup validation guarantees identity zones run
-/// after authentication on authenticated or platform operations, so `None` is
-/// an invariant violation, not a limit; dry-run does not soften it.
+/// A tenant key is the [`tenant_key`] of the validated `SecurityContext`, on
+/// tenant operations only. An instance key is the constant [`INSTANCE_KEY`].
+///
+/// Returns `None` when that identity is missing, names no caller or tenant, or
+/// the operation's plane cannot provide it. It never falls back to the IP or a
+/// shared key. Startup validation guarantees identity and tenant zones run
+/// after authentication on operations that can provide the key, so `None` is an
+/// invariant violation, not a limit; dry-run does not soften it.
 fn compute_key(
     kind: KeyType,
     auth: RouteAuth,
@@ -979,6 +1068,11 @@ fn compute_key(
 ) -> Option<String> {
     match (kind, auth) {
         (KeyType::Ip, _) => Some(client_ip(req, trusted_proxy_hops)),
+        (KeyType::Instance, _) => Some(INSTANCE_KEY.to_owned()),
+        (KeyType::Tenant, RouteAuth::Authenticated) => req
+            .extensions()
+            .get::<SecurityContext>()
+            .and_then(tenant_key),
         (KeyType::Identity, RouteAuth::Authenticated) => req
             .extensions()
             .get::<SecurityContext>()
@@ -988,8 +1082,23 @@ fn compute_key(
             .get::<PlatformSecurityContext>()
             .and_then(|ctx| platform_key(ctx.identity())),
         // Rejected at startup; never key on an anonymous or synthetic context.
-        (KeyType::Identity, RouteAuth::Anonymous) => None,
+        (KeyType::Identity, RouteAuth::Anonymous)
+        | (KeyType::Tenant, RouteAuth::Anonymous | RouteAuth::Platform) => None,
     }
+}
+
+/// The one key of an instance-keyed zone.
+const INSTANCE_KEY: &str = "instance";
+
+/// The tenant key of a validated caller: its raw tenant UUID, or `None` for an
+/// anonymous context (nil subject or tenant).
+fn tenant_key(ctx: &SecurityContext) -> Option<String> {
+    (!ctx.is_anonymous()).then(|| ctx.subject_tenant_id().to_string())
+}
+
+/// The subject key of a validated caller, or `None` for an anonymous context.
+fn subject_key(ctx: &SecurityContext) -> Option<String> {
+    (!ctx.is_anonymous()).then(|| ctx.subject_id().to_string())
 }
 
 /// The identity key of a validated platform caller.
@@ -1026,17 +1135,17 @@ fn platform_key(identity: &PlatformIdentity) -> Option<String> {
     }
 }
 
-/// Internal error for an identity-keyed zone reached without the identity of
-/// the operation's plane; see [`compute_key`].
+/// Internal error for an identity- or tenant-keyed zone reached without the
+/// identity of the operation's plane; see [`compute_key`].
 fn missing_context_response(key: &ThrottleKey, zone: &str, auth: RouteAuth) -> Response {
     tracing::error!(
         method = %key.0,
         path = %key.1,
         zone,
         auth = ?auth,
-        "throttling: identity-keyed zone reached without a keyable identity"
+        "throttling: zone reached without a keyable identity"
     );
-    CanonicalError::internal("throttling: identity-keyed zone without a keyable identity")
+    CanonicalError::internal("throttling: zone reached without a keyable identity")
         .create()
         .into_response()
 }

@@ -96,6 +96,78 @@ extension (`"60s"`, or `"none"`), so an edge gateway reverse-proxying the
 route honours the same deadline via its `ProxyRegistry` route table, subject to
 the edge gateway's configured `defaults.max_request_timeout`.
 
+### Rate limits
+
+`rate_limit_zones` (token bucket) and `in_flight_limit_zones` (concurrency) define named
+limits. The zone's key decides who shares a budget:
+
+| `key.type` | One budget per | Usable on |
+|---|---|---|
+| `identity` | subject, or platform workload | `.authenticated()` and `.platform_authenticated()` operations, after authentication |
+| `tenant` | tenant of the validated `SecurityContext` | `.authenticated()` operations, after authentication |
+| `ip` | client address | every operation |
+| `instance` | gateway process | every operation |
+
+```yaml
+rate_limit_zones:
+  management_writes:
+    rate_limit: 20/s
+    burst_limit: 40
+    key: { type: tenant }
+    max_keys: 10000
+```
+
+- **Scope.** All budgets are per process. Replicas do not coordinate, so `N` replicas
+  together admit up to `N` times the configured limit.
+- **Missing identity.** Startup fails if a `tenant` or `identity` zone is bound where the key
+  cannot exist: before authentication, on an anonymous operation, with `auth_disabled: true`
+  on a tenant operation, and for `tenant` on a platform operation. A request that still
+  arrives without the identity gets HTTP 500; it never falls back to the IP or a shared key.
+- **`instance` before authentication.** A binding's `require_security_context` defaults to
+  `false`, so the zone runs before authentication: unauthenticated requests spend the one
+  budget, and a single client can lock out every caller. On an operation that
+  authenticates, set `require_security_context: true`, and limit unauthenticated traffic
+  with an `ip` zone.
+- **Key count.** `max_keys` caps the tracked keys approximately. A new key above the cap is
+  refused like an exhausted budget, with the reason `max_keys`; tracked keys keep working.
+
+An operation binds a zone with `OperationBuilder::with_throttling`. That covers HTTP only.
+When the operation is also called in process through its SDK, charge the zone in the gear's
+service layer instead. The gateway publishes `ServiceRateLimits` in the `ClientHub` before
+any gear's `init`:
+
+```rust
+use toolkit_http_middleware::throttling::{ServiceRateLimiter, ServiceRateLimits};
+
+// Gear `init`: take the zone. Fails if the zone is undefined or bound to a route.
+let limiter = ctx
+    .client_hub()
+    .get::<ServiceRateLimits>()?
+    .limiter("management_writes")?;
+
+// The service method that the REST handler and the in-process client both call.
+async fn create(&self, ctx: &SecurityContext, req: Create) -> Result<Item, CanonicalError> {
+    self.limiter.check(ctx)?; // exactly once per call, before side effects
+    // ...
+}
+```
+
+- A zone is enforced over HTTP or in service layers, never both: the second use fails
+  startup, because a REST call would be counted twice. To share one budget between several
+  operations, charge it in the service layer of all of them.
+- Service limits cover the rate only, with `tenant`, `identity` (subject) and `instance`
+  keys. There is no dry-run mode, `response_status_code` must be 429, and responses carry
+  `Retry-After` on refusal but no `RateLimit-*` headers.
+- `check` answers `resource_exhausted` (429), or `unauthenticated` (401) when the context
+  names no caller. Refusals count in `throttling.rejections`, as the HTTP ones do.
+- A gear process without the gateway has no published `ServiceRateLimits`. Its composition
+  builds **one** with `ServiceRateLimits::new`, registers it in the `ClientHub` for all its
+  gears, and calls `reserve_http` with the routes it throttles over HTTP, if any. Two
+  registries would give one zone two budgets.
+- The double-count check works within one process. A gateway that proxies to an
+  out-of-process gear cannot see the gear's service zones: throttling the proxied route as
+  well counts a request in both processes.
+
 ## License
 
 Licensed under Apache-2.0.

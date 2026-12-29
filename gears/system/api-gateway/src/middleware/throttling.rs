@@ -1,8 +1,8 @@
 //! Zone-based throttling: the shared engine, fed from the gateway's operation
 //! specs and its `rate_limit_zones` / `in_flight_limit_zones` config.
 pub use toolkit_http_middleware::throttling::{
-    ThrottleKeyPruner, ThrottlingConfigError, ThrottlingMap, ThrottlingMapNoAuth,
-    throttling_middleware, throttling_no_auth_middleware,
+    ServiceRateLimits, ThrottleKeyPruner, ThrottlingConfigError, ThrottlingMap,
+    ThrottlingMapNoAuth, throttling_middleware, throttling_no_auth_middleware,
 };
 
 use toolkit::api::{OperationSpec, ThrottlingSpec};
@@ -22,14 +22,37 @@ const METRICS_SCOPE: &str = "api-gateway";
 /// Returns an error if any entry references an undefined or invalid zone, an
 /// identity-keyed zone from a pre-auth operation, an identity-keyed zone bound
 /// to an operation that allows anonymous access, or an identity-keyed zone on
-/// a tenant operation while `auth_disabled` is true. It also fails when one
-/// zone is bound by both dry-run and enforced operations.
+/// a tenant operation while `auth_disabled` is true. A tenant-keyed zone has
+/// the same rules and is refused on a platform operation as well. It also fails
+/// when one zone is bound by both dry-run and enforced operations.
 pub fn build_maps(
     specs: &[OperationSpec],
     cfg: &ApiGatewayConfig,
 ) -> anyhow::Result<(ThrottlingMap, ThrottlingMapNoAuth, ThrottleKeyPruner)> {
     let routes: Vec<ThrottledRoute> = specs.iter().map(throttled_route).collect();
     Ok(build_shared_maps(&routes, &settings(cfg))?)
+}
+
+/// The rate-limit zones of `cfg` as gears charge them from their service layers.
+///
+/// # Errors
+/// Returns an error if a configured zone is invalid.
+pub fn service_rate_limits(cfg: &ApiGatewayConfig) -> anyhow::Result<ServiceRateLimits> {
+    Ok(ServiceRateLimits::new(&settings(cfg))?)
+}
+
+/// Record the zones the operations bind over HTTP, so that no zone is enforced
+/// both there and in a service layer. Run it before [`build_maps`].
+///
+/// # Errors
+/// Returns an error if an operation binds a zone a gear already took for its
+/// service layer.
+pub fn reserve_http_zones(
+    specs: &[OperationSpec],
+    limits: &ServiceRateLimits,
+) -> anyhow::Result<()> {
+    let routes: Vec<ThrottledRoute> = specs.iter().map(throttled_route).collect();
+    Ok(limits.reserve_http(&routes)?)
 }
 
 fn throttled_route(spec: &OperationSpec) -> ThrottledRoute {

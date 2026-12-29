@@ -43,7 +43,10 @@ maintaining their own.
     `insufficient_scope` with its challenge
   - `throttling` — per-route rate and in-flight limits from `ThrottledRoute` +
     `ThrottlingSettings`; the zone config types (`RateLimitZone`, `InFlightLimitZone`, …)
-    live here
+    live here. Keys: `identity`, `tenant`, `ip`, `instance` (one budget per process).
+    `ServiceRateLimits` gives the same zones to a gear's service layer, so REST and
+    in-process calls spend one budget; a zone has one enforcement point per process
+    (see the [`api-gateway` README](../../gears/system/api-gateway/README.md#rate-limits))
   - `mime_validation`, `license_validation` — maps built from `(method, path, …)` tuples
   - `client_ip`, `common` (path resolution,
     bearer challenges), `errors` (the gateway's canonical error resources)

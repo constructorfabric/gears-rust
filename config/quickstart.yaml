@@ -145,13 +145,16 @@ gears:
       # NOTE: because the binding sets `dry_run: true`, these zones only observe
       # and log — nothing is actually rejected until the gear flips it to false.
       #
-      # The key strategy (`ip` vs `identity`) lives in the zone `key:` block
-      # below; `ip` is used so it works with auth_disabled (no identity available
-      # pre-auth). To throttle per authenticated subject, switch both zones to
-      # `key: { type: identity }`, set the spec to `require_security_context: true`
+      # The key strategy (`ip`, `identity`, `tenant` or `instance`) lives in the
+      # zone `key:` block below; `ip` is used so it works with auth_disabled (no
+      # identity available pre-auth). To throttle per authenticated subject or per
+      # tenant, switch both zones to `key: { type: identity }` or
+      # `key: { type: tenant }`, set the spec to `require_security_context: true`
       # on an authenticated operation, and set `auth_disabled: false`; the router
-      # build rejects an identity zone on an anonymous operation or with
+      # build rejects such a zone on an anonymous operation or with
       # `auth_disabled: true`, because every client would share one key.
+      # `instance` is one budget for the whole gateway process. All budgets are
+      # per process; replicas do not share them.
       # ----------------------------------------------------------------------
       rate_limit_zones:
         rl_mini_chat_chat:
@@ -165,7 +168,8 @@ gears:
         # The quota-resolver tenant route POST /quota-resolver/v1/quota-state
         # (--features quota-resolver) binds this zone after authentication.
         # `ip` because auth_disabled is true here; with auth on, use
-        # `key: { type: identity }` to key it on the caller.
+        # `key: { type: identity }` to key it on the caller, or `tenant` for one
+        # budget per tenant.
         rl_quota_resolver_quota_state:
           rate_limit: 20/s
           burst_limit: 40

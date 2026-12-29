@@ -1,6 +1,6 @@
 # Technical Design — Throttling Follow-Up: Config-Owned Keys, a Real `max_keys` Bound, and OpenAPI Extension Recovery
 
-Status: implemented (W1–W3). The three defects described below are fixed: `ThrottlingSpec` has no closure field (W1), `RateZone::admit` and `InFlightZone::gate` enforce `max_keys` (W2), and `x-throttling-*-zone` (`libs/toolkit/src/api/openapi_registry.rs`) plus `enrich_openapi_with_zone_limits` (`gears/system/api-gateway/src/gear.rs`) restore the `x-rate-limit-*` extensions (W3). The text keeps the pre-fix analysis. The enforcement and the zone config types now live in `libs/toolkit-http-middleware/src/throttling.rs`; `gears/system/api-gateway/src/middleware/throttling.rs` projects the gateway's specs and config into it (`build_maps`).
+Status: implemented (W1–W3). The three defects described below are fixed: `ThrottlingSpec` has no closure field (W1), `RateZone::admit` and `InFlightZone::gate` enforce `max_keys` (W2), and `x-throttling-*-zone` (`libs/toolkit/src/api/openapi_registry.rs`) plus `enrich_openapi_with_zone_limits` (`gears/system/api-gateway/src/gear.rs`) restore the `x-rate-limit-*` extensions (W3). The text keeps the pre-fix analysis. The enforcement and the zone config types now live in `libs/toolkit-http-middleware/src/throttling.rs`; `gears/system/api-gateway/src/middleware/throttling.rs` projects the gateway's specs and config into it (`build_maps`). D5 and D6 were added later, for tenant and instance keys and for service-layer limits (#6009), and are implemented.
 Authorizing decisions: [ADR-0002](ADR/0002-throttling-model-config-boundary-and-portability.md), [ADR-0001](ADR/0001-distributed-throttling-cluster-cache.md)
 Supersedes nothing. Scoped follow-up to the zone-based throttling middleware.
 
@@ -75,7 +75,7 @@ emitting a zone to an external gateway (Kong / Envoy / AWS API Gateway).
   gears/system/api-gateway  (config + enforcement)
   ┌──────────────────────────────────────────────────────────────┐
   │  ApiGatewayConfig.rate_limit_zones["rl_x"]                   │
-  │    key: { type: identity | ip }   ← the whole key strategy   │
+  │    key: { type: identity | ip | tenant | instance }          │
   │    max_keys: u64                  ← enforced, see §3.2       │
   │                                                              │
   │  middleware::throttling                                      │
@@ -138,7 +138,9 @@ addition to the existing `KeyConfig`, driven by a real requirement.
 `Debug`, `Clone`, `PartialEq`, and serializable if needed — which is the actual
 portability property ADR-0002 is after.
 
-### D2: `KeyType` stays `{ Identity, Ip }` and stays in gateway config
+### D2: `KeyType` stays in gateway config
+
+At the time of W1 the enum was `{ Identity, Ip }`; D5 adds `Tenant` and `Instance`.
 
 The zone owns the key strategy. An operation names a zone; it does not describe
 how that zone keys. This is the config/code boundary ADR-0002 asks for, applied
@@ -198,6 +200,79 @@ stays closed until they finish.
 
 Both zone kinds keep the tracked-key count in an atomic counter next to the
 keyed structure, so the hot-path cap check never walks every `DashMap` shard.
+
+### D5: `Tenant` and `Instance` keys ([#6009](https://github.com/constructorfabric/gears-rust/issues/6009))
+
+`Tenant` keys on `SecurityContext::subject_tenant_id()` (the raw UUID), so all
+subjects of a tenant share one budget. It is never read from a header or a
+parameter. `build_maps` refuses it wherever no validated tenant exists: on a
+pre-auth binding, on an anonymous or platform operation, and with
+`auth_disabled`. At run time a missing or anonymous context (nil subject or
+tenant) fails the request with an internal error, in dry-run too, exactly as for
+`Identity`. It never falls back to the IP or to a shared key.
+
+`Instance` is one constant key, so the zone is one budget. "Instance" means **one
+process**. It is neither an installation-wide nor a distributed budget: `N`
+replicas admit up to `N` times the limit until ADR-0001 is implemented. It needs
+no identity and binds to every operation.
+
+**Security of a pre-auth `Instance` zone.** `require_security_context` defaults to
+`false`, which enforces the zone before authentication. Requests with no or an
+invalid token then spend the one budget, and a single unauthenticated client can
+lock out every caller. On an operation that authenticates, set
+`require_security_context: true`, and limit unauthenticated traffic with an `Ip`
+zone. The binding is allowed rather than refused, because it is a valid way to cap
+the load of an anonymous operation or of authentication itself.
+
+Both work on rate and in-flight zones. `max_keys` applies to `Tenant` as to any
+other key (D3, D4).
+
+### D6: Service-layer rate limits, with one enforcement point per zone
+
+An in-process SDK call does not pass the HTTP middleware. For an operation that
+has both entry points, the budget is charged in the service method they share.
+`ServiceRateLimits` (`libs/toolkit-http-middleware/src/throttling_service.rs`)
+holds the zones of the process; `limiter(zone)` returns a `ServiceRateLimiter`
+whose `check(&SecurityContext)` spends one token. The gateway builds it from
+`rate_limit_zones` and registers it in the `ClientHub` during `rest_bootstrap`,
+before any gear's `init`.
+
+**Boundaries.** The rules below hold within one `ServiceRateLimits` value, not
+beyond it:
+
+* *A process without the gateway* has no published registry, and nothing calls
+  `reserve_http()` for it. Its composition builds one registry, registers it in the
+  `ClientHub`, and passes the routes of its own HTTP throttling, if any, to
+  `reserve_http()`. Two gears that each call `ServiceRateLimits::new` get two
+  budgets for one zone.
+* *An edge gateway in front of an out-of-process gear* does not see the gear's
+  service claims. If the gateway throttles the proxied route and the gear charges a
+  zone of the same name, both count the request, each in its own process. Zone names
+  carry no meaning across processes; the operator chooses where the limit applies.
+
+* **No double counting.** A zone has one enforcement point per process.
+  `limiter()` refuses a zone that a route binds, and the gateway passes its routes
+  to `reserve_http()` before each router build, which refuses a zone a service
+  took. Both orders therefore fail at startup, with the operation in the message.
+  The rule is per zone rather than per operation: the gateway cannot see which
+  operation a service method belongs to, and relying on a declaration would let a
+  forgotten one count twice in silence. The cost is that an HTTP-only operation
+  cannot share a budget with a service-charged one; charge both in the service
+  layer. Calling `check` twice in one service call is not detected.
+* **Rate only.** In-flight limits need a guard held for the whole call and stay
+  HTTP-only.
+* **Keys.** `Tenant`, `Identity` (the subject) and `Instance`. `Ip` is refused, as
+  a service call has no address, and `Tenant` / `Identity` are refused with
+  `auth_disabled`. An anonymous context is refused with
+  `RateLimitRejection::MissingIdentity` (`unauthenticated`) and spends nothing.
+* **Refusals** convert to the canonical `resource_exhausted` error, so a zone with
+  a `response_status_code` other than 429 is refused. They count in
+  `throttling.rejections` with the same `zone` / `kind` attributes.
+* **Key bound.** Admission is `RateZone::admit`, as over HTTP. There is no
+  background task: a full zone is swept by the call that finds it full, at most
+  once per prune interval and never two at a time. Admission reopens only if the
+  sweep leaves fewer than `max_keys` busy buckets, so the limiter holds at most about
+  `2 × max_keys` keys. Other new keys that arrive during the sweep are refused.
 
 ## 3.1 Work Item W1 — Remove the runtime dependency from the contract
 
@@ -307,9 +382,15 @@ This is the reviewer's second suggested remedy ("a bounded keyed store").
   proportionally more. Eliminating the factor entirely requires the
   custom-`StateStore` variant below, where admission and eviction live in one
   structure by construction.
+* The set and its counter are one value behind an `RwLock`: admits take the shared
+  lock, and the sweep swaps in an empty value under the exclusive one, freeing the
+  old set outside it. Resetting the two separately is wrong in either order. Clear,
+  then zero: admits see a full counter for an empty set. Zero, then clear: keys
+  admitted in between stay counted but are removed. Both refuse keys that have room;
+  `rate_zone_reset_never_refuses_a_key_within_the_cap` fails with either.
 
-Cost: one extra hash lookup on the throttling path, and a duplicated copy of the
-key string per tracked key. The duplication is the price of a bound that
+Cost: one shared lock and one extra hash lookup on the throttling path, and a
+duplicated copy of the key string per tracked key. The duplication is the price of a bound that
 `governor` cannot provide; peak memory becomes `O(max_keys)` in the admission
 set and `O(max_keys × (1 + ⌈W/T⌉))` in the limiter — zone-config-dependent, but
 no longer unbounded in either.
@@ -369,7 +450,7 @@ no longer unbounded in either.
   keys never reach the
   limiter in any mode — enforce rejects them, dry-run logs and serves without
   consulting it — so neither mode grows the keyed store past the cap between
-  sweeps. Making the cap exact would require locking the hot path (or the
+  sweeps. Making the cap exact would require an exclusive lock on the hot path (or the
   custom `StateStore` below); not worth it for a memory bound.
 
 **Alternative considered and rejected: remove the field.** Deleting `max_keys`
@@ -494,4 +575,6 @@ work.
 | Prune off the hot path | PR #4171 review, `throttling.rs:126` | already done (background pruner) |
 | Rejection metric + `info` level | PR #4171 review, `throttling.rs:579` | already done; extended by W2 |
 | Trusted-proxy client IP derivation | PR #4171 review, `throttling.rs:523` | already done (`trusted_proxy_hops`) |
+| Tenant and instance keys | #6009 | D5 |
+| One budget for REST and in-process calls | #6009 | D6 |
 | OpenAPI throttling extensions survive the zone model | `main` `openapi_registry.rs` (removed by the throttling commit) | W3 |

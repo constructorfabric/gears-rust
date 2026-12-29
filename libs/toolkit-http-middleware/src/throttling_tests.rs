@@ -441,6 +441,15 @@ async fn rate_limit_denies_after_burst() {
     assert!(second.headers().contains_key("X-RateLimit-Limit"));
 }
 
+/// The size of a zone's admission set and its counter.
+fn admitted(zone: &RateZone) -> (u64, u64) {
+    let admission = zone.admission.read().unwrap();
+    (
+        admission.keys.len() as u64,
+        admission.len.load(Ordering::Relaxed),
+    )
+}
+
 #[test]
 fn rate_zone_admit_caps_distinct_keys_until_reset() {
     let mut zones = HashMap::new();
@@ -450,15 +459,15 @@ fn rate_zone_admit_caps_distinct_keys_until_reset() {
 
     assert!(zone.admit("a"));
     assert!(zone.admit("b"));
-    assert_eq!(zone.admitted_len.load(Ordering::Relaxed), 2);
+    assert_eq!(admitted(&zone), (2, 2));
     // Saturated: a new key is refused, already-admitted keys still pass.
     assert!(!zone.admit("c"));
     assert!(zone.admit("a"));
-    assert_eq!(zone.admitted_len.load(Ordering::Relaxed), 2);
+    assert_eq!(admitted(&zone), (2, 2));
 
     // The prune resets admission; freed capacity is admittable again.
     zone.reset_admitted();
-    assert_eq!(zone.admitted_len.load(Ordering::Relaxed), 0);
+    assert_eq!(admitted(&zone), (0, 0));
     assert!(zone.admit("c"));
 }
 
@@ -723,8 +732,8 @@ async fn throttle_key_pruner_task_stops_on_cancel() {
 }
 
 /// Concurrent admits against a small cap: the check-then-insert may overshoot
-/// by at most the number of concurrent admitters, and a reset resynchronises
-/// the counter with the (now empty) set.
+/// by at most the number of concurrent admitters, and a reset empties the set
+/// and its counter.
 #[test]
 fn rate_zone_admit_bounded_overshoot_under_concurrency() {
     const THREADS: u64 = 8;
@@ -746,15 +755,51 @@ fn rate_zone_admit_bounded_overshoot_under_concurrency() {
         }
     });
 
-    let len = zone.admitted.len() as u64;
-    let counted = zone.admitted_len.load(Ordering::Relaxed);
+    let (len, counted) = admitted(&zone);
     assert!(len >= CAP, "the cap must be reachable, got {len}");
     assert!(len <= CAP + THREADS, "overshoot must be bounded, got {len}");
     assert_eq!(counted, len, "counter must match the set after all admits");
 
     zone.reset_admitted();
-    assert_eq!(zone.admitted.len(), 0);
-    assert_eq!(zone.admitted_len.load(Ordering::Relaxed), 0);
+    assert_eq!(admitted(&zone), (0, 0));
+}
+
+/// A reset racing with admits never refuses a key the cap has room for: there
+/// are exactly `max_keys` distinct keys, so every admit must succeed. The set
+/// and its counter must change together: resetting either one first leaves a
+/// moment when the counter exceeds the set.
+#[test]
+fn rate_zone_reset_never_refuses_a_key_within_the_cap() {
+    const THREADS: u64 = 8;
+    const KEYS_PER_THREAD: u64 = 64;
+    const ROUNDS: u64 = 200;
+    let mut zones = HashMap::new();
+    let mut cfg = rate_zone_cfg(1000, 1000, KeyType::Tenant);
+    cfg.max_keys = THREADS * KEYS_PER_THREAD;
+    let zone = get_or_build_rate_zone(&mut zones, "z", &cfg).unwrap();
+
+    let refused = std::thread::scope(|s| {
+        let workers: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let zone = &zone;
+                s.spawn(move || {
+                    let keys: Vec<_> = (0..KEYS_PER_THREAD).map(|k| format!("{t}-{k}")).collect();
+                    (0..ROUNDS)
+                        .flat_map(|_| &keys)
+                        .filter(|key| !zone.admit(key))
+                        .count()
+                })
+            })
+            .collect();
+        while workers.iter().any(|worker| !worker.is_finished()) {
+            zone.reset_admitted();
+        }
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum::<usize>()
+    });
+    assert_eq!(refused, 0, "a tracked or admissible key was refused");
 }
 
 /// Same property for in-flight gates: bounded overshoot, and the sweep
@@ -1379,6 +1424,252 @@ fn build_maps_rejects_invalid_zones_even_when_unbound() {
             .to_string();
         assert_eq!(err, expected);
     }
+}
+
+fn context(subject: u128, tenant: u128) -> SecurityContext {
+    SecurityContext::builder()
+        .subject_id(uuid::Uuid::from_u128(subject))
+        .subject_tenant_id(uuid::Uuid::from_u128(tenant))
+        .build()
+        .unwrap()
+}
+
+/// Serve `route`'s path behind the partition it belongs to.
+fn throttled_app(route: &ThrottledRoute, cfg: &ThrottlingSettings) -> Router {
+    let (post, pre, _) = build_maps(std::slice::from_ref(route), cfg).unwrap();
+    Router::new()
+        .route(&route.path, get(|| async { "ok" }))
+        .layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let map = post.clone();
+                async move { throttling_middleware(map, req, next).await }
+            },
+        ))
+        .layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let map = pre.clone();
+                async move { throttling_no_auth_middleware(map, req, next).await }
+            },
+        ))
+}
+
+async fn status_for(app: &Router, ctx: Option<SecurityContext>) -> StatusCode {
+    let mut req = Request::builder().uri("/x").body(Body::empty()).unwrap();
+    if let Some(ctx) = ctx {
+        req.extensions_mut().insert(ctx);
+    }
+    app.clone().oneshot(req).await.unwrap().status()
+}
+
+/// One tenant- or instance-keyed zone of each kind, both named `z`.
+fn cfg_with_both(key: KeyType) -> ThrottlingSettings {
+    let mut cfg = cfg_with_rate("z", rate_zone_cfg(1, 2, key));
+    cfg.in_flight_limit_zones
+        .insert("z".to_owned(), inflight_zone_cfg(1, key, vec![]));
+    cfg
+}
+
+#[test]
+fn a_tenant_zone_needs_a_tenant_authenticated_operation() {
+    let cfg = cfg_with_both(KeyType::Tenant);
+    let mut auth_disabled = cfg.clone();
+    auth_disabled.auth_disabled = true;
+    // The rule holds for both zone kinds.
+    for (rate, inflight) in [("z", ""), ("", "z")] {
+        let route = |auth, require_ctx| {
+            let mut route = op(Method::GET, "/x", Some(thr(rate, inflight, require_ctx)));
+            route.auth = auth;
+            route
+        };
+        assert!(build_maps(&[route(RouteAuth::Authenticated, true)], &cfg).is_ok());
+
+        let cases = [
+            (
+                route(RouteAuth::Authenticated, false),
+                &cfg,
+                "tenant keying requires authentication",
+            ),
+            (
+                route(RouteAuth::Anonymous, true),
+                &cfg,
+                "allows anonymous access",
+            ),
+            (
+                route(RouteAuth::Platform, true),
+                &cfg,
+                "a platform caller has no tenant",
+            ),
+            // Not excused by `auth_disabled`, unlike an identity zone.
+            (
+                route(RouteAuth::Platform, true),
+                &auth_disabled,
+                "a platform caller has no tenant",
+            ),
+            (
+                route(RouteAuth::Authenticated, true),
+                &auth_disabled,
+                "auth_disabled=true",
+            ),
+        ];
+        for (route, cfg, expected) in cases {
+            let err = build_maps(&[route], cfg).err().expect(expected).to_string();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+}
+
+#[test]
+fn compute_key_tenant_reads_only_the_validated_tenant_context() {
+    let tenant = |auth, req: &Request| compute_key(KeyType::Tenant, auth, req, 0);
+    let mut req = Request::builder()
+        .header("x-tenant-id", "00000000-0000-0000-0000-000000000063")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(tenant(RouteAuth::Authenticated, &req), None);
+
+    req.extensions_mut().insert(context(42, 1));
+    assert_eq!(
+        tenant(RouteAuth::Authenticated, &req).as_deref(),
+        Some("00000000-0000-0000-0000-000000000001")
+    );
+    assert_eq!(tenant(RouteAuth::Platform, &req), None);
+    assert_eq!(tenant(RouteAuth::Anonymous, &req), None);
+
+    // A nil subject or tenant marks an anonymous context.
+    for anonymous in [SecurityContext::anonymous(), context(42, 0), context(0, 1)] {
+        req.extensions_mut().insert(anonymous);
+        assert_eq!(tenant(RouteAuth::Authenticated, &req), None);
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_zone_shares_the_budget_between_subjects_of_one_tenant() {
+    let cfg = cfg_with_rate("z", rate_zone_cfg(1, 2, KeyType::Tenant));
+    let app = throttled_app(&op(Method::GET, "/x", Some(thr("z", "", true))), &cfg);
+    assert_eq!(status_for(&app, Some(context(1, 10))).await, 200);
+    assert_eq!(status_for(&app, Some(context(2, 10))).await, 200);
+    assert_eq!(status_for(&app, Some(context(3, 10))).await, 429);
+    assert_eq!(status_for(&app, Some(context(3, 20))).await, 200);
+}
+
+#[tokio::test]
+async fn a_tenant_zone_without_a_tenant_refuses_even_in_dry_run() {
+    let cfg = cfg_with_rate("z", rate_zone_cfg(1, 2, KeyType::Tenant));
+    for dry_run in [false, true] {
+        let mut spec = thr("z", "", true);
+        spec.dry_run = dry_run;
+        let app = throttled_app(&op(Method::GET, "/x", Some(spec)), &cfg);
+        assert_eq!(status_for(&app, None).await, 500);
+        assert_eq!(
+            status_for(&app, Some(SecurityContext::anonymous())).await,
+            500
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_zone_caps_the_number_of_tenants() {
+    let mut zone = rate_zone_cfg(1, 5, KeyType::Tenant);
+    zone.max_keys = 1;
+    let app = throttled_app(
+        &op(Method::GET, "/x", Some(thr("z", "", true))),
+        &cfg_with_rate("z", zone),
+    );
+    assert_eq!(status_for(&app, Some(context(1, 10))).await, 200);
+    assert_eq!(status_for(&app, Some(context(1, 20))).await, 429);
+    assert_eq!(status_for(&app, Some(context(2, 10))).await, 200);
+}
+
+/// Serve `/x` behind a one-slot in-flight zone, returning the zone as well.
+fn inflight_app(key: KeyType, excluded: Vec<String>) -> (Router, Arc<InFlightZone>) {
+    let mut cfg = ThrottlingSettings::default();
+    cfg.in_flight_limit_zones
+        .insert("ifl".to_owned(), inflight_zone_cfg(1, key, excluded));
+    let route = op(Method::GET, "/x", Some(thr("", "ifl", true)));
+    let map = ThrottlingMap::from_specs(&[route], &cfg).unwrap();
+    let zone = map.inner.routes[&(Method::GET, "/x".to_owned())]
+        .inflight_zone
+        .clone()
+        .unwrap();
+    let app = Router::new()
+        .route("/x", get(|| async { "ok" }))
+        .layer(axum::middleware::from_fn(
+            move |req: Request, next: Next| {
+                let map = map.clone();
+                async move { throttling_middleware(map, req, next).await }
+            },
+        ));
+    (app, zone)
+}
+
+#[tokio::test]
+async fn a_tenant_in_flight_zone_shares_one_gate_per_tenant() {
+    let excluded = uuid::Uuid::from_u128(30).to_string();
+    let (app, zone) = inflight_app(KeyType::Tenant, vec![excluded.clone()]);
+    // Another request of tenant 10 is in flight.
+    let tenant = uuid::Uuid::from_u128(10).to_string();
+    let _held = zone.gate(&tenant).unwrap().try_acquire().unwrap();
+    assert_eq!(status_for(&app, Some(context(1, 10))).await, 429);
+    assert_eq!(status_for(&app, Some(context(2, 10))).await, 429);
+    assert_eq!(status_for(&app, Some(context(1, 20))).await, 200);
+
+    // An excluded tenant bypasses the zone, even with its slot taken.
+    let _excluded = zone.gate(&excluded).unwrap().try_acquire().unwrap();
+    assert_eq!(status_for(&app, Some(context(1, 30))).await, 200);
+
+    assert_eq!(status_for(&app, None).await, 500);
+    assert_eq!(
+        status_for(&app, Some(SecurityContext::anonymous())).await,
+        500
+    );
+}
+
+#[tokio::test]
+async fn an_instance_in_flight_zone_has_one_gate() {
+    let (app, zone) = inflight_app(KeyType::Instance, vec![]);
+    assert_eq!(status_for(&app, Some(context(1, 10))).await, 200);
+    let held = zone.gate(INSTANCE_KEY).unwrap().try_acquire().unwrap();
+    assert_eq!(status_for(&app, Some(context(1, 10))).await, 429);
+    assert_eq!(status_for(&app, Some(context(2, 20))).await, 429);
+    drop(held);
+    assert_eq!(status_for(&app, Some(context(2, 20))).await, 200);
+    assert_eq!(zone.keys.len(), 1);
+}
+
+#[test]
+fn an_instance_zone_binds_to_every_operation() {
+    let mut cfg = cfg_with_both(KeyType::Instance);
+    cfg.auth_disabled = true;
+    for require_ctx in [false, true] {
+        for auth in [
+            RouteAuth::Anonymous,
+            RouteAuth::Authenticated,
+            RouteAuth::Platform,
+        ] {
+            let mut route = op(Method::GET, "/x", Some(thr("z", "z", require_ctx)));
+            route.auth = auth;
+            assert!(build_maps(&[route], &cfg).is_ok(), "{auth:?} {require_ctx}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_instance_zone_has_one_budget_for_all_callers_of_this_process() {
+    let cfg = cfg_with_rate("z", rate_zone_cfg(1, 2, KeyType::Instance));
+    let route = op(Method::GET, "/x", Some(thr("z", "", true)));
+    let app = throttled_app(&route, &cfg);
+    assert_eq!(status_for(&app, Some(context(1, 10))).await, 200);
+    assert_eq!(status_for(&app, Some(context(2, 20))).await, 200);
+    assert_eq!(status_for(&app, Some(context(3, 30))).await, 429);
+    // Another process with the same configuration keeps its own budget.
+    let replica = throttled_app(&route, &cfg);
+    assert_eq!(status_for(&replica, Some(context(1, 10))).await, 200);
+
+    // Before authentication too, where no context exists.
+    let app = throttled_app(&op(Method::GET, "/x", Some(thr("z", "", false))), &cfg);
+    assert_eq!(status_for(&app, None).await, 200);
+    assert_eq!(status_for(&app, None).await, 200);
+    assert_eq!(status_for(&app, None).await, 429);
 }
 
 #[test]
