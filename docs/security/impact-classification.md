@@ -41,10 +41,10 @@ A component counts as **shipped** when it reaches a consumer through one of thes
   and the build profiles in [Deployment profiles](#deployment-profiles).
 
 Everything else in the workspace — examples, tools, test harnesses — is internal and classified
-anyway, in [Examples, tools and testing](#examples-tools-and-testing), so the table answers for every directory.
-Each row's `Paths` cell links the component's own directory or document; every workspace crate
-belongs to exactly one row, which [Sources](#sources) lists the checks for. Rationales state the
-component's role and link the source they summarize: [SECURITY.md](SECURITY.md),
+in [Examples, tools and testing](#examples-tools-and-testing).
+Each detailed row links the component's directory or document. Use the
+[High default](#classification-tables) for any workspace crate the detailed rows do not cover.
+Rationales state the component's role and link the source they summarize: [SECURITY.md](SECURITY.md),
 [ARCHITECTURE_MANIFEST.md](../ARCHITECTURE_MANIFEST.md), [GEARS.md](../GEARS.md),
 [docs/arch/](../arch/), the component's own README or PRD, or its manifest description.
 
@@ -97,7 +97,7 @@ client interface) and its plugins unless a plugin has its own row.
 | Tenant Resolver | [`gears/system/tenant-resolver`](../../gears/system/tenant-resolver) (`tenant-resolver`, `tenant-resolver-sdk`, `plugins/static-tr-plugin`, `plugins/single-tenant-tr-plugin`, `plugins/rg-tr-plugin`) | gear · interface | **High** | @aviator5 | Tenant hierarchy and information resolution for the multi-tenancy layer ([README](../../gears/system/tenant-resolver/README.md), [SECURITY.md §3](SECURITY.md#3-authentication--authorization-architecture)). Criteria (a), (e). |
 | Policy Engine | [`gears/system/policy-engine`](../../gears/system/policy-engine) (`policy-engine`, `policy-engine-sdk`) | gear | **High** | @constructorfabric/gears-rust-maintainers | Configured built-in policies and versioned Rego deny-rule bundles assigned to tenants, evaluated as the default admission-control engine plugin ([docs/PRD.md](../../gears/system/policy-engine/docs/PRD.md)). Criterion (a). |
 | Admission Control | [`gears/system/admission-control`](../../gears/system/admission-control) (`admission-control`, `admission-control-sdk`) | gear | **High** | @constructorfabric/gears-rust-maintainers | The platform's single admission gate: an enforcing gear describes one intended operation and receives one answer, admitted or refused; at most one pluggable admission engine makes the policy decision, `policy-engine` the default ([docs/PRD.md](../../gears/system/admission-control/docs/PRD.md)). Criterion (a). |
-| Credstore | [`gears/credstore`](../../gears/credstore) (`credstore`, `credstore-sdk`, `plugins/static-credstore-plugin`, `v2/credstore`, `v2/credstore-sdk`, `v2/plugins/static-credstore-plugin`, `v2/plugins/vault-credstore-plugin`) | gear · interface | **High** | @diffora | Credentials storage: secret material handling, scoping model and plugin isolation ([SECURITY.md §4](SECURITY.md#4-credentials-storage-architecture), [docs/PRD.md](../../gears/credstore/docs/PRD.md)). Criterion (b). |
+| Credstore | [`gears/credstore`](../../gears/credstore) (`credstore`, `credstore-sdk`, `plugins/static-credstore-plugin`, `plugins/vault-credstore-plugin`) | gear · interface | **High** | @diffora | Credentials storage: secret material handling, scoping model and plugin isolation ([SECURITY.md §4](SECURITY.md#4-credentials-storage-architecture), [docs/PRD.md](../../gears/credstore/docs/PRD.md)). Criterion (b). |
 | OAGW | [`gears/system/oagw`](../../gears/system/oagw) (`oagw`, `oagw-sdk`) | gear · interface | **High** | @constructorfabric/gears-rust-maintainers | Outbound API gateway: the platform PEP for egress — credential injection, credential isolation and request hardening ([SECURITY.md §5](SECURITY.md#5-outbound-api-gateway-oagw), [docs/PRD.md](../../gears/system/oagw/docs/PRD.md)). Criteria (b), (c). |
 | Resource Group | [`gears/system/resource-group`](../../gears/system/resource-group) (`resource-group`, `resource-group-sdk`) | gear · interface | **High** | @ffedoroff | Tenant-scoped resource grouping acting as a PIP in the authorization chain ([SECURITY.md §3](SECURITY.md#3-authentication--authorization-architecture), "Resource Groups", [docs/PRD.md](../../gears/system/resource-group/docs/PRD.md)). Criterion (a). |
 | Types Registry | [`gears/system/types-registry`](../../gears/system/types-registry) (`types-registry`, `types-registry-sdk`) | gear · interface | Medium | @aviator5 | System gear ([ARCHITECTURE_MANIFEST.md §3.2](../ARCHITECTURE_MANIFEST.md#32-three-tier-gear-hierarchy)): GTS schema storage service other gears query ([README](../../gears/system/types-registry/README.md)). |
@@ -209,7 +209,8 @@ Internal code with no production data path; classified for completeness.
 
 These directories hold specifications and design docs but no workspace crate at this pin (the
 [workspace member list](../../Cargo.toml) is the inventory). They are listed so the tables
-answer for every gear directory; they become classifiable once a crate of theirs joins the workspace.
+answer for every gear directory; a crate that joins the workspace from one of them takes the
+[High default](#classification-tables) until the next review.
 
 `gears/api-key`, `gears/approval-service`, `gears/graph-analytics`,
 `gears/infrastructure-resource-manager`, `gears/serverless-runtime`,
@@ -221,11 +222,12 @@ answer for every gear directory; they become classifiable once a crate of theirs
 - **High-risk changes.** A change to a High component is a high-risk change: it needs a threat
   model and a design review before it lands, and the component owner reviews it. The PR
   description names the component and its class.
-- **Between reviews.** Check the proposed role against the table. For a missing row or a changed
-  role, apply the High default before merge and record the owner and rationale in the PR.
-  The default stays in force until the quarterly review records a class and rationale.
-- **Re-classification.** Apply the [impact scale](#impact-scale) at review and document
-  the reason for any change in class.
+- **Between reviews.** Reviewers check the component's role against the table as part of the
+  change. For a missing row or a changed role, apply the High default before merge and record
+  the owner and rationale in the PR. The default stays in force until the quarterly review
+  records a class and rationale.
+- **Re-classification.** At the quarterly review, apply the [impact scale](#impact-scale) and
+  document the reason for any change in class.
 - **Consumers.** The High classes feed the platform's security work: which components need threat
   models and design reviews, which changes count as high risk in release review, and the priority
   order for security review and scanning triage.
