@@ -15,6 +15,10 @@ reason = "Ignore rust-traits.md — reference document for planned Rust SDK cont
 patterns = ["gears/system/resource-group/docs/rust-traits.md"]
 
 [[ignore]]
+reason = "Ignore TOOLKIT-NEEDS.md — the list of what the Task Engine p1 scope needs from the ToolKit; a companion of DECOMPOSITION.md, not a Constructor Studio SDLC artifact."
+patterns = ["gears/task-engine/docs/TOOLKIT-NEEDS.md"]
+
+[[ignore]]
 reason = "Ignore 'gears/system' parent directory — not a module, only a grouping for system submodules."
 patterns = ["gears/system"]
 
