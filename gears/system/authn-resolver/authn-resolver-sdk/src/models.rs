@@ -210,18 +210,6 @@ impl AuthenticationRequest {
 /// The longest presented bearer token the contract accepts: 16 KiB, in bytes.
 pub const MAX_PRESENTED_TOKEN_BYTES: usize = 16 * 1024;
 
-/// Bytes of the largest compact JSON of an [`AuthenticationRequest`] around
-/// its token: `{"bearer_token":"","fresh":false}`.
-pub const AUTHENTICATION_REQUEST_ENVELOPE_BYTES: usize =
-    r#"{"bearer_token":"","fresh":false}"#.len();
-
-/// REST must accept the largest valid SDK-encoded [`AuthenticationRequest`]
-/// (32 801 bytes). [`AuthenticationRequest::breaks_bearer_rule`] excludes C0
-/// bytes, so `serde_json` at most doubles the token size by escaping `"` and
-/// `\\`. Other encoders may exceed this bound by escaping Unicode as `\uXXXX`.
-pub const MAX_AUTHENTICATION_REQUEST_BYTES: usize =
-    2 * MAX_PRESENTED_TOKEN_BYTES + AUTHENTICATION_REQUEST_ENVELOPE_BYTES;
-
 impl fmt::Debug for AuthenticationRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AuthenticationRequest")

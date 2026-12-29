@@ -294,6 +294,12 @@ fn a_cursor_of_the_deepest_path_fits_and_one_deeper_does_not() {
     assert_eq!(cursor.as_str().len(), MAX_CURSOR_BYTES);
     assert_eq!(decode(&cursor, &binding).unwrap(), deepest);
 
+    // A client can supply a well-formed path deeper than our encoder permits.
+    let mut bytes = URL_SAFE_NO_PAD.decode(cursor.as_str()).unwrap();
+    bytes.extend_from_slice(tid(9).0.as_bytes());
+    let oversized = DescendantsCursor::from_token(URL_SAFE_NO_PAD.encode(bytes));
+    assert!(reason(&decode(&oversized, &binding).unwrap_err()).contains(INVALID_CURSOR));
+
     let mut deeper = deepest;
     deeper.push(tid(9));
     let err = encode(&binding, &deeper).unwrap_err();

@@ -67,10 +67,9 @@ pub use contract::{
 pub use error::{Rejection, RejectionReason};
 pub use gts::AuthNResolverPluginSpecV1;
 pub use models::{
-    AUTHENTICATION_REQUEST_ENVELOPE_BYTES, AuthenticationOutcome, AuthenticationRequest,
-    AuthenticationResult, CachePolicy, ClientCredentialsOutcome, ClientCredentialsRequest,
-    ClientCredentialsResult, MAX_AUTHENTICATION_REQUEST_BYTES, MAX_PRESENTED_TOKEN_BYTES,
-    TokenSha256, WireCachePolicy, WireSecret, WireSecurityContext,
+    AuthenticationOutcome, AuthenticationRequest, AuthenticationResult, CachePolicy,
+    ClientCredentialsOutcome, ClientCredentialsRequest, ClientCredentialsResult,
+    MAX_PRESENTED_TOKEN_BYTES, TokenSha256, WireCachePolicy, WireSecret, WireSecurityContext,
 };
 pub use options::{
     AuthNClientOptions, AuthNClientOptionsError, CacheSettings, InboundCacheSettings,

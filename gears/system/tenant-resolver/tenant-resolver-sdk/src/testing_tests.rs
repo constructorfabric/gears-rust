@@ -187,7 +187,7 @@ async fn the_page_size_cap_splits_a_drain() {
 async fn the_page_size_cap_keeps_the_limit_check() {
     let mock = MockTenantResolver::with_tenants(small_tree());
     mock.set_page_size(1);
-    let options = GetDescendantsOptions::new().with_limit(crate::MAX_DESCENDANTS_LIMIT + 1);
+    let options = GetDescendantsOptions::new().with_limit(crate::paging::MAX_DESCENDANTS_LIMIT + 1);
     let err = mock
         .get_descendants(ctx(), tid(1), options)
         .await

@@ -79,9 +79,7 @@ gears:
       vendor: constructorfabric  # selects the plugin: this vendor, lowest priority
       rest:
         enabled: false        # true: enable the remote AuthN role (below)
-        max_body_bytes: 65536 # per request, both routes; at most 1 MiB; with REST
-                              # enabled at least 32801 (the largest accepted bearer
-                              # as the SDK clients encode it)
+        max_body_bytes: 65536 # per request on both routes (positive byte count)
 ```
 
 Plugin selection uses GTS registration. To link the development plugin, enable `static-authn`

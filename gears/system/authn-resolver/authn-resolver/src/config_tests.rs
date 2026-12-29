@@ -2,9 +2,7 @@
 
 use serde_json::json;
 
-use authn_resolver_sdk::MAX_AUTHENTICATION_REQUEST_BYTES;
-
-use super::{AuthNResolverConfig, DEFAULT_MAX_BODY_BYTES, MAX_BODY_BYTES_CEILING};
+use super::{AuthNResolverConfig, DEFAULT_MAX_BODY_BYTES};
 
 fn parse(value: serde_json::Value) -> AuthNResolverConfig {
     serde_json::from_value(value).expect("config")
@@ -37,46 +35,18 @@ fn an_unknown_rest_key_is_refused() {
 }
 
 #[test]
-fn the_body_limit_bounds_are_inclusive() {
-    for bytes in [1, MAX_BODY_BYTES_CEILING] {
-        parse(json!({ "rest": { "max_body_bytes": bytes } }))
-            .validate()
-            .unwrap_or_else(|err| panic!("{bytes} with REST off: {err:#}"));
-    }
-    for bytes in [MAX_AUTHENTICATION_REQUEST_BYTES, MAX_BODY_BYTES_CEILING] {
+fn the_body_limit_must_be_positive() {
+    for bytes in [1, 2 * 1024 * 1024] {
         parse(json!({ "rest": { "enabled": true, "max_body_bytes": bytes } }))
             .validate()
-            .unwrap_or_else(|err| panic!("{bytes} with REST on: {err:#}"));
+            .expect("positive limit");
     }
-}
-
-/// Serving REST needs room for the largest request the contract accepts.
-#[test]
-fn an_enabled_rest_surface_needs_the_largest_authentication_request() {
-    let config = parse(json!({
-        "rest": { "enabled": true, "max_body_bytes": MAX_AUTHENTICATION_REQUEST_BYTES - 1 }
-    }));
-
-    let err = config.validate().expect_err("below the minimum");
-
+    let err = parse(json!({ "rest": { "max_body_bytes": 0 } }))
+        .validate()
+        .expect_err("zero body limit");
     assert!(
         err.to_string()
             .contains("gears.authn-resolver.config.rest.max_body_bytes"),
         "{err}"
     );
-}
-
-#[test]
-fn a_body_limit_out_of_range_names_its_path() {
-    for bytes in [0, MAX_BODY_BYTES_CEILING + 1] {
-        let config = parse(json!({ "rest": { "max_body_bytes": bytes } }));
-
-        let err = config.validate().expect_err("out of range");
-
-        assert!(
-            err.to_string()
-                .contains("gears.authn-resolver.config.rest.max_body_bytes"),
-            "{err}"
-        );
-    }
 }

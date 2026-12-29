@@ -96,7 +96,7 @@ gears:
       vendor: "constructorfabric"   # selects the plugin by vendor, lowest priority wins
       rest:
         enabled: false              # serve /tenant-resolver/v1/platform and advertise in the directory
-        max_body_bytes: 65536       # body limit of POST /tenants/lookup (1 B..1 MiB; >= 39 051 when enabled)
+        max_body_bytes: 65536       # body limit of POST /tenants/lookup (positive byte count)
 ```
 
 Selection considers locally registered plugins for the configured vendor. The lowest priority value wins.

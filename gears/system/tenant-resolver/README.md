@@ -27,6 +27,9 @@ through `#[toolkit::provides]`, always locally:
 - `get_descendants(ctx, id, options)` — Get one page of the children subtree; `page.tenant` contains the starting tenant, `page.items` contains the page, `page.page_info.next_cursor` asks for the next one
 - `is_ancestor(ctx, ancestor_id, descendant_id, options)` — Check ancestry relationship (`IsAncestorResponse { is_ancestor }`)
 
+`PlatformTenantResolverApiExt::get_many_tenants(ctx, request)` streams batches for any number of ids.
+It skips duplicate ids and stops at the first error.
+
 `PlatformTenantResolverApiExt::get_all_descendants(ctx, id, options)` follows every page and returns the whole subtree, or an
 error (it never returns a truncated subtree). The caller chooses `GetAllDescendantsOptions::bounded(n)` or
 `unbounded()`, and can set a deadline.

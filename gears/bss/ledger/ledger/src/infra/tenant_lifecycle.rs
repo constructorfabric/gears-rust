@@ -23,17 +23,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
-use tenant_resolver_sdk::{GetTenantsRequest, PlatformTenantResolverApi, TenantId, TenantStatus};
+use futures::StreamExt;
+use tenant_resolver_sdk::{
+    GetTenantsRequest, PlatformTenantResolverApi, PlatformTenantResolverApiExt, TenantId,
+    TenantStatus,
+};
 use toolkit::ClientHub;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
 use crate::config::UnregisteredTenants;
-
-/// AM binds one parameter per id. Keep batches within `MAX_GET_TENANTS_IDS` and well
-/// below the `PostgreSQL` limit of 65,535 parameters.
-const LOOKUP_CHUNK: usize = 500;
 
 /// What the platform registry says about one tenant it knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,39 +116,27 @@ impl TenantLifecycleReader for ResolverTenantLifecycleReader {
             .hub
             .try_get::<dyn PlatformTenantResolverApi>()
             .ok_or(NoRegistry)?;
+        // Request every status so the registry can explicitly confirm deletion.
+        let ids = candidates.iter().copied().map(TenantId).collect::<Vec<_>>();
+        let mut batches = resolver.get_many_tenants(
+            PlatformSecurityContext::outbound_marker(),
+            GetTenantsRequest::new(ids),
+        );
         let mut known = HashMap::with_capacity(candidates.len());
-        for chunk in candidates.chunks(LOOKUP_CHUNK) {
-            let ids: Vec<TenantId> = chunk.iter().copied().map(TenantId).collect();
-            let asked = ids.len();
-            // Request all statuses so the registry can explicitly confirm deletion.
-            let found = resolver
-                .get_tenants(
-                    PlatformSecurityContext::outbound_marker(),
-                    GetTenantsRequest::new(ids),
-                )
-                .await
-                .map_err(|e| {
-                    // Even one successful chunk makes a later outage transient.
-                    if matches!(e, CanonicalError::ServiceUnavailable { .. })
-                        && !self.answered.load(Ordering::Relaxed)
-                    {
-                        anyhow::Error::new(Unreachable)
-                    } else {
-                        anyhow::anyhow!("tenant registry lookup ({asked} candidates): {e}")
-                    }
-                })?;
+        while let Some(batch) = batches.next().await {
+            let tenants = batch.map_err(|e| {
+                if matches!(e, CanonicalError::ServiceUnavailable { .. })
+                    && !self.answered.load(Ordering::Relaxed)
+                {
+                    anyhow::Error::new(Unreachable)
+                } else {
+                    anyhow::Error::new(e).context("tenant registry lookup")
+                }
+            })?;
+            // Even an empty batch proves the registry was reachable.
             self.answered.store(true, Ordering::Relaxed);
-            // Only the chunk's own tenants: a foreign answer must neither make
-            // `known` non-empty nor overwrite an earlier chunk's lifecycle.
-            if let Some(foreign) = found.tenants.iter().find(|t| !chunk.contains(&t.id.0)) {
-                anyhow::bail!(
-                    "tenant registry answered for tenant {} it was not asked about",
-                    foreign.id
-                );
-            }
             known.extend(
-                found
-                    .tenants
+                tenants
                     .into_iter()
                     .map(|t| (t.id.0, RegistryLifecycle::from(t.status))),
             );

@@ -1,17 +1,9 @@
 //! Configuration for the tenant resolver gear.
 
 use serde::Deserialize;
-use tenant_resolver_sdk::MAX_GET_TENANTS_BODY_BYTES;
 
 /// Default [`RestConfig::max_body_bytes`]: 64 KiB.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
-
-// The default serves every lookup the contract accepts.
-const _: () = assert!(DEFAULT_MAX_BODY_BYTES >= MAX_GET_TENANTS_BODY_BYTES);
-
-/// Upper bound on [`RestConfig::max_body_bytes`]: 1 MiB. The largest lookup is
-/// far smaller; a larger body is a misuse.
-pub const MAX_BODY_BYTES_CEILING: usize = 1024 * 1024;
 
 /// Gear configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -43,7 +35,11 @@ impl TenantResolverConfig {
     ///
     /// A message naming the first invalid setting by its config path.
     pub fn validate(&self) -> anyhow::Result<()> {
-        self.rest.validate()
+        anyhow::ensure!(
+            self.rest.max_body_bytes > 0,
+            "gears.tenant-resolver.config.rest.max_body_bytes must be positive"
+        );
+        Ok(())
     }
 }
 
@@ -56,10 +52,8 @@ pub struct RestConfig {
     /// Serve `/tenant-resolver/v1/platform` and advertise this gear in the directory.
     pub enabled: bool,
 
-    /// Request body limit of `POST /tenants/lookup`; above it the answer is
-    /// `413`. `1..=1 MiB`, default 64 KiB. With `enabled` at least
-    /// [`MAX_GET_TENANTS_BODY_BYTES`] (39 051 bytes), so every lookup the
-    /// contract accepts fits.
+    /// Body limit for `POST /tenants/lookup`, in bytes (default 64 KiB).
+    /// Larger bodies receive `413` even if the id count is valid.
     pub max_body_bytes: usize,
 }
 
@@ -69,25 +63,6 @@ impl Default for RestConfig {
             enabled: false,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
-    }
-}
-
-impl RestConfig {
-    fn validate(&self) -> anyhow::Result<()> {
-        if !(1..=MAX_BODY_BYTES_CEILING).contains(&self.max_body_bytes) {
-            anyhow::bail!(
-                "gears.tenant-resolver.config.rest.max_body_bytes must be between 1 and \
-                 {MAX_BODY_BYTES_CEILING}"
-            );
-        }
-        if self.enabled && self.max_body_bytes < MAX_GET_TENANTS_BODY_BYTES {
-            anyhow::bail!(
-                "gears.tenant-resolver.config.rest.max_body_bytes must be at least \
-                 {MAX_GET_TENANTS_BODY_BYTES} when rest.enabled: the largest lookup the \
-                 contract accepts"
-            );
-        }
-        Ok(())
     }
 }
 

@@ -6,10 +6,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tenant_resolver_sdk::paging::MAX_DESCENDANTS_LIMIT;
 use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
 use tenant_resolver_sdk::{
-    BarrierMode, GetDescendantsPage, MAX_DESCENDANTS_LIMIT, PlatformTenantResolverApi, TenantId,
-    TenantInfo, TenantRef, TenantStatus, tenant_not_found,
+    BarrierMode, GetDescendantsPage, PlatformTenantResolverApi, TenantId, TenantInfo, TenantRef,
+    TenantStatus, tenant_not_found,
 };
 use toolkit_canonical_errors::CanonicalError;
 use uuid::Uuid;

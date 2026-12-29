@@ -15,11 +15,6 @@ use crate::paging::{DEFAULT_DESCENDANTS_LIMIT, DescendantsCursor};
 /// The most ids one [`GetTenantsRequest`] may carry.
 pub const MAX_GET_TENANTS_IDS: usize = 1000;
 
-/// Bytes of the largest valid [`GetTenantsRequest`] in its canonical JSON form:
-/// [`MAX_GET_TENANTS_IDS`] ids and every status once. A REST body limit below
-/// this refuses valid requests; whitespace beyond it is the caller's cost.
-pub const MAX_GET_TENANTS_BODY_BYTES: usize = 39_051;
-
 /// Unique identifier of a tenant. On the wire a plain UUID string.
 #[derive(
     Debug,
@@ -426,8 +421,9 @@ impl GetRootTenantResponse {
     }
 }
 
-/// Request of `get_tenants`: up to [`MAX_GET_TENANTS_IDS`] ids and an optional
-/// status filter.
+/// Tenant ids and an optional status filter. A single `get_tenants` call accepts
+/// up to [`MAX_GET_TENANTS_IDS`] ids. For larger inputs use
+/// [`get_many_tenants`](crate::PlatformTenantResolverApiExt::get_many_tenants).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[non_exhaustive]
 pub struct GetTenantsRequest {
@@ -468,6 +464,10 @@ impl GetTenantsRequest {
                 "TOO_MANY_IDS",
             ));
         }
+        self.validate_status()
+    }
+
+    pub(super) fn validate_status(&self) -> Result<(), CanonicalError> {
         for (i, status) in self.status.iter().enumerate() {
             if self.status[..i].contains(status) {
                 return Err(invalid_argument(

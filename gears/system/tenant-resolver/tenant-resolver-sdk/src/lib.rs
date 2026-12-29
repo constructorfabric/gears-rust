@@ -3,6 +3,7 @@
 //! Consumers read the hierarchy through [`PlatformTenantResolverApi`]. The proxy
 //! returned by [`from_hub`] looks up the resolver on each call. Calls fail with
 //! `ServiceUnavailable` until registration.
+//! [`PlatformTenantResolverApiExt::get_many_tenants`] splits large lookups into batches.
 //! [`PlatformTenantResolverApiExt::get_all_descendants`] collects all pages with an
 //! optional size bound. See [`models`] for requests and responses and [`error`] for
 //! canonical errors, including [`is_tenant_not_found`].
@@ -72,12 +73,11 @@ pub use models::{
     BarrierMode, DescendantsPageInfo, GetAncestorsOptions, GetAncestorsResponse,
     GetDescendantsOptions, GetDescendantsPage, GetRootTenantOptions, GetRootTenantResponse,
     GetTenantOptions, GetTenantResponse, GetTenantsRequest, GetTenantsResponse, HasStatus,
-    IsAncestorOptions, IsAncestorResponse, MAX_GET_TENANTS_BODY_BYTES, MAX_GET_TENANTS_IDS,
-    TenantId, TenantInfo, TenantRef, TenantStatus, matches_status,
+    IsAncestorOptions, IsAncestorResponse, MAX_GET_TENANTS_IDS, TenantId, TenantInfo, TenantRef,
+    TenantStatus, matches_status,
 };
 pub use paging::{
-    DEFAULT_DESCENDANTS_LIMIT, DescendantsCursor, MAX_CURSOR_BYTES, MAX_CURSOR_DEPTH,
-    MAX_DESCENDANTS_LIMIT, cursor_after, paginate, resume_path, validate_descendants_options,
+    DescendantsCursor, cursor_after, paginate, resume_path, validate_descendants_options,
 };
 pub use rest::{PlatformTenantResolverApiRest, platform_tenant_resolver_api_rest_http_binding};
 #[cfg(feature = "rest-client")]

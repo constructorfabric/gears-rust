@@ -1,12 +1,18 @@
 //! Helpers over [`PlatformTenantResolverApi`].
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
+use futures_util::stream::{self, BoxStream, StreamExt};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_security::PlatformSecurityContext;
 
 use crate::contract::PlatformTenantResolverApi;
 use crate::error::{deadline_exceeded, max_descendants_exceeded};
-use crate::models::{BarrierMode, GetDescendantsOptions, TenantId, TenantRef, TenantStatus};
+use crate::models::{
+    BarrierMode, GetDescendantsOptions, GetTenantsRequest, MAX_GET_TENANTS_IDS, TenantId,
+    TenantInfo, TenantRef, TenantStatus,
+};
 use crate::paging::{MAX_DESCENDANTS_LIMIT, WalkProgress};
 
 /// Options for [`PlatformTenantResolverApiExt::get_all_descendants`]. Choose
@@ -125,6 +131,19 @@ pub struct AllDescendants {
 /// require no changes to implementors. Keep them callable on `dyn PlatformTenantResolverApi`.
 #[async_trait]
 pub trait PlatformTenantResolverApiExt: PlatformTenantResolverApi {
+    /// Look up any number of ids, requesting each distinct id once. Each poll for
+    /// a new batch reads up to [`MAX_GET_TENANTS_IDS`] ids with the same status filter.
+    /// Missing ids are omitted, so a successful batch can be empty. Empty input
+    /// makes no calls. Use `TryStreamExt::try_concat` for an all-or-error result.
+    ///
+    /// The stream stops at the first error, including a repeated status
+    /// (`InvalidArgument`) or an unrequested or repeated answer (`Internal`).
+    fn get_many_tenants(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: GetTenantsRequest,
+    ) -> BoxStream<'_, Result<Vec<TenantInfo>, CanonicalError>>;
+
     /// Collect all pages or fail without returning partial results. Request up to
     /// [`MAX_DESCENDANTS_LIMIT`] items per page, or fewer as the bound approaches.
     /// Each page may reload the subtree. The resolver and its REST clients verify
@@ -149,6 +168,39 @@ pub trait PlatformTenantResolverApiExt: PlatformTenantResolverApi {
 
 #[async_trait]
 impl<T: PlatformTenantResolverApi + ?Sized> PlatformTenantResolverApiExt for T {
+    fn get_many_tenants(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: GetTenantsRequest,
+    ) -> BoxStream<'_, Result<Vec<TenantInfo>, CanonicalError>> {
+        if let Err(error) = req.validate_status() {
+            return stream::iter([Err(error)]).boxed();
+        }
+        let mut seen = HashSet::new();
+        let ids = req.ids.into_iter().filter(move |id| seen.insert(*id));
+        stream::try_unfold(ids, move |mut ids| {
+            let ctx = ctx.clone();
+            let status = req.status.clone();
+            async move {
+                let batch = ids.by_ref().take(MAX_GET_TENANTS_IDS).collect::<Vec<_>>();
+                if batch.is_empty() {
+                    return Ok(None);
+                }
+                let mut pending: HashSet<_> = batch.iter().copied().collect();
+                let request = GetTenantsRequest::new(batch).with_status(status);
+                let response = self.get_tenants(ctx, request).await?;
+                if response.tenants.iter().any(|t| !pending.remove(&t.id)) {
+                    return Err(CanonicalError::internal(
+                        "the tenant resolver returned an unexpected or repeated tenant",
+                    )
+                    .create());
+                }
+                Ok(Some((response.tenants, ids)))
+            }
+        })
+        .boxed()
+    }
+
     async fn get_all_descendants(
         &self,
         ctx: PlatformSecurityContext,
@@ -175,10 +227,10 @@ async fn drain<T: PlatformTenantResolverApi + ?Sized>(
 ) -> Result<AllDescendants, CanonicalError> {
     let mut query = options.query();
     let mut progress = WalkProgress::new(id, &query);
-    let mut tenant: Option<TenantRef> = None;
+    let mut first_tenant = None;
     let mut descendants = Vec::new();
 
-    loop {
+    let tenant = loop {
         check_deadline(options.deadline)?;
         let limit = options.page_limit(descendants.len());
         query = query.with_limit(limit);
@@ -193,11 +245,6 @@ async fn drain<T: PlatformTenantResolverApi + ?Sized>(
                 "a descendants page is larger than the requested limit",
             ));
         }
-        // The starting tenant as the first page has it: pages are not a
-        // snapshot, and a later page may show it changed.
-        if tenant.is_none() {
-            tenant = Some(page.tenant);
-        }
         if let Some(cursor) = &page.page_info.next_cursor {
             let Some(last) = page.items.last() else {
                 return Err(drain_failed("an empty descendants page has a next cursor"));
@@ -210,15 +257,16 @@ async fn drain<T: PlatformTenantResolverApi + ?Sized>(
             return Err(max_descendants_exceeded(id, max));
         }
         descendants.extend(page.items);
-        match page.page_info.next_cursor {
-            None => break,
-            Some(cursor) => query = query.with_cursor(cursor),
-        }
-    }
+        let Some(cursor) = page.page_info.next_cursor else {
+            break first_tenant.unwrap_or(page.tenant);
+        };
+        // Pages can disagree about the starting tenant. Keep the first answer.
+        first_tenant.get_or_insert(page.tenant);
+        query = query.with_cursor(cursor);
+    };
 
     // Joining a large page takes time too.
     check_deadline(options.deadline)?;
-    let tenant = tenant.ok_or_else(|| drain_failed("no descendants page was read"))?;
     Ok(AllDescendants {
         tenant,
         descendants,

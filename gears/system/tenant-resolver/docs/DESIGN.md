@@ -360,11 +360,16 @@ returns `Result<Response, CanonicalError>`. Only the consumer API has a REST pro
 | `get_descendants` | `TenantId`, `GetDescendantsOptions` | `GetDescendantsPage` | `tenant`, `items: Vec<TenantRef>` and `page_info` |
 | `is_ancestor` | `ancestor_id: TenantId`, `descendant_id: TenantId`, `IsAncestorOptions` | `IsAncestorResponse` | `is_ancestor: bool` |
 
-The SDK extension `PlatformTenantResolverApiExt` adds
-`get_all_descendants(ctx, id, options)` to every consumer binding. It takes `GetAllDescendantsOptions`
-and returns `AllDescendants` with the starting `tenant` and a `descendants` vector, or a `CanonicalError`.
-It calls `get_descendants` once per page. There is no separate backend method or REST route.
-See [§4.1](#41-paging-and-draining) for count limits, deadlines and consistency guarantees.
+The SDK extension `PlatformTenantResolverApiExt` adds two helpers to every consumer binding.
+Both use the existing backend methods and REST routes.
+
+- `get_many_tenants(ctx, request)` streams batches of `TenantInfo`. It calls `get_tenants` with up to
+  1000 distinct ids at a time, keeping the status filter. Each id is requested once. An empty input
+  makes no calls. The stream stops on the first error, including a repeated or unrequested id in a reply.
+- `get_all_descendants(ctx, id, options)` calls `get_descendants` once per page. It takes
+  `GetAllDescendantsOptions` and returns `AllDescendants` with the starting `tenant` and a `descendants`
+  vector, or a `CanonicalError`. See [§4.1](#41-paging-and-draining) for count limits, deadlines and
+  consistency guarantees.
 
 #### Endpoints Overview
 
@@ -390,8 +395,8 @@ Even the batch POST is a safe read. Its list of ids can be too large for a URL.
 - **Batch lookup.** `get_tenants` accepts up to 1000 ids and an optional list of distinct statuses.
   Missing ids are omitted, duplicate ids are returned once, and result order is unspecified.
   An empty status filter includes all statuses.
-- **Body limit.** `rest.max_body_bytes` defaults to 64 KiB, with a maximum of 1 MiB. When REST is enabled,
-  the minimum is 39,051 bytes, sufficient for the largest valid compact JSON request.
+- **Body limit.** `rest.max_body_bytes` must be positive and defaults to 64 KiB. REST returns
+  `413` for a larger body even when the lookup contains at most 1000 ids.
 - **Registration.** The SDK's `rest-server` feature
   registers generated `OperationBuilder` routes with `platform_authenticated` and extends OpenAPI
   with the applicable error responses.

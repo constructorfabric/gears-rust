@@ -1545,7 +1545,7 @@ fn seed_chain(port: &FakePort, len: usize) -> Vec<TenantId> {
 /// complete results remain valid.
 #[tokio::test]
 async fn a_page_ending_deeper_than_the_cursor_bound_fails_closed() {
-    use tenant_resolver_sdk::MAX_CURSOR_DEPTH;
+    use tenant_resolver_sdk::paging::MAX_CURSOR_DEPTH;
 
     let port = setup();
     let chain = seed_chain(&port, MAX_CURSOR_DEPTH + 2);

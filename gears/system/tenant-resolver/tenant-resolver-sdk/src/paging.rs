@@ -44,7 +44,7 @@ pub const MAX_DESCENDANTS_LIMIT: u32 = 5000;
 pub const MAX_CURSOR_DEPTH: usize = 256;
 
 /// The longest cursor accepted, in bytes: a cursor of [`MAX_CURSOR_DEPTH`] ids.
-pub const MAX_CURSOR_BYTES: usize = base64_len(HEADER_LEN + MAX_CURSOR_DEPTH * ID_LEN);
+const MAX_CURSOR_BYTES: usize = base64_len(HEADER_LEN + MAX_CURSOR_DEPTH * ID_LEN);
 
 const VERSION: u8 = 1;
 const BINDING_LEN: usize = 16;
@@ -86,16 +86,13 @@ impl toolkit_contract::query::QueryScalar for DescendantsCursor {}
 ///
 /// `InvalidArgument` with reason [`INVALID_LIMIT`] for a `limit` of `0` or above
 /// [`MAX_DESCENDANTS_LIMIT`], [`INVALID_CURSOR`](crate::error::INVALID_CURSOR)
-/// for a cursor of another query, one that does not decode or one above
-/// [`MAX_CURSOR_BYTES`].
+/// for a cursor from another query, a malformed cursor or an oversized one.
 pub fn validate_descendants_options(
     id: TenantId,
     options: &GetDescendantsOptions,
 ) -> Result<(), CanonicalError> {
     page_size(options)?;
-    if let Some(cursor) = options.cursor() {
-        decode(cursor, &binding(id, options))?;
-    }
+    resume_path(id, options)?;
     Ok(())
 }
 
@@ -175,8 +172,7 @@ pub fn paginate(
 /// # Errors
 ///
 /// `InvalidArgument` with reason [`INVALID_CURSOR`](crate::error::INVALID_CURSOR)
-/// for a cursor of another query, one that does not decode or one above
-/// [`MAX_CURSOR_BYTES`].
+/// for a cursor from another query, a malformed cursor or an oversized one.
 pub fn resume_path(
     id: TenantId,
     options: &GetDescendantsOptions,
@@ -360,17 +356,11 @@ fn decode(
     let Some((header, ids)) = bytes.split_at_checked(HEADER_LEN) else {
         return Err(invalid_cursor());
     };
-    if header[0] != VERSION
-        || header[1..] != binding[..]
-        || ids.is_empty()
-        || !ids.len().is_multiple_of(ID_LEN)
-        || ids.len() > MAX_CURSOR_DEPTH * ID_LEN
-    {
+    let (ids, tail) = ids.as_chunks::<ID_LEN>();
+    if header[0] != VERSION || header[1..] != binding[..] || ids.is_empty() || !tail.is_empty() {
         return Err(invalid_cursor());
     }
     Ok(ids
-        .as_chunks::<ID_LEN>()
-        .0
         .iter()
         .map(|chunk| TenantId(uuid::Uuid::from_bytes(*chunk)))
         .collect())

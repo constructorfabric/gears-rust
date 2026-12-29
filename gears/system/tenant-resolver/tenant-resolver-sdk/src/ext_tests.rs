@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use std::task::{Context, Waker};
 use std::time::Duration;
 
+use futures_util::TryStreamExt;
 use uuid::Uuid;
 
 use super::*;
@@ -14,7 +15,7 @@ use crate::models::{
     GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantInfo,
 };
 use crate::paging::{DescendantsCursor, paginate};
-use crate::testing::TenantTree;
+use crate::testing::{MockTenantResolver, Operation, TenantTree};
 
 fn tid(n: u128) -> TenantId {
     TenantId(Uuid::from_u128(n))
@@ -30,6 +31,74 @@ fn root() -> TenantRef {
 
 fn ctx() -> PlatformSecurityContext {
     PlatformSecurityContext::outbound_marker()
+}
+
+#[tokio::test]
+async fn many_tenants_validates_even_an_empty_lookup_without_calling_the_resolver() {
+    let api = MockTenantResolver::new();
+    let empty = GetTenantsRequest::default();
+    assert!(
+        api.get_many_tenants(ctx(), empty.clone())
+            .next()
+            .await
+            .is_none()
+    );
+    let invalid = empty.with_status([TenantStatus::Active; 2]);
+    let err = api
+        .get_many_tenants(ctx(), invalid)
+        .try_concat()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CanonicalError::InvalidArgument { .. }));
+    api.assert_not_called(Operation::GetTenants);
+}
+
+#[tokio::test]
+async fn many_tenants_reads_on_demand_and_stops_at_the_first_failure() {
+    let api = MockTenantResolver::with_tenants([]);
+    api.fail_call(
+        Operation::GetTenants,
+        2,
+        CanonicalError::service_unavailable().create(),
+    );
+    let ids = (0..=2 * MAX_GET_TENANTS_IDS)
+        .map(|i| tid(i as u128))
+        .collect::<Vec<_>>();
+    let mut batches = api.get_many_tenants(ctx(), GetTenantsRequest::new(ids));
+    api.assert_not_called(Operation::GetTenants);
+    assert_eq!(batches.try_next().await.unwrap(), Some(Vec::new()));
+    assert_eq!(api.calls(Operation::GetTenants), 1);
+    assert!(matches!(
+        batches.try_next().await,
+        Err(CanonicalError::ServiceUnavailable { .. })
+    ));
+    assert!(batches.next().await.is_none());
+    assert_eq!(api.calls(Operation::GetTenants), 2);
+}
+
+#[tokio::test]
+async fn many_tenants_rejects_repeated_answers_and_ids_from_another_batch() {
+    let api = MockTenantResolver::new();
+    let first = TenantInfo::new(tid(1), "first", TenantStatus::Active);
+    let last = TenantInfo::new(
+        tid(MAX_GET_TENANTS_IDS as u128 + 1),
+        "last",
+        TenantStatus::Active,
+    );
+    let ids = (1..=MAX_GET_TENANTS_IDS + 1)
+        .map(|i| tid(i as u128))
+        .collect::<Vec<_>>();
+    for reply in [vec![first.clone(), first], vec![last]] {
+        api.set_tenants_response(GetTenantsResponse::new(reply));
+        let req = GetTenantsRequest::new(ids.clone());
+        assert_internal(
+            &api.get_many_tenants(ctx(), req)
+                .try_concat()
+                .await
+                .unwrap_err(),
+        );
+    }
+    assert_eq!(api.calls(Operation::GetTenants), 2);
 }
 
 enum Step {

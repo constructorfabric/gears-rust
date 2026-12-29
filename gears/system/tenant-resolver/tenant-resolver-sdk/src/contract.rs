@@ -50,7 +50,8 @@ pub trait PlatformTenantResolverApi: Send + Sync {
     ) -> Result<GetRootTenantResponse, CanonicalError>;
 
     /// The tenants of `req.ids` that exist and match `req.status`. Missing ids
-    /// are skipped, each tenant appears once, order is not guaranteed.
+    /// are skipped, each tenant appears once, order is not guaranteed. For larger
+    /// lookups use [`get_many_tenants`](crate::PlatformTenantResolverApiExt::get_many_tenants).
     ///
     /// # Errors
     ///

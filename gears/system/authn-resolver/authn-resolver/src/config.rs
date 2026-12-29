@@ -1,17 +1,9 @@
 //! Configuration for the `AuthN` resolver.
 
-use authn_resolver_sdk::MAX_AUTHENTICATION_REQUEST_BYTES;
 use serde::Deserialize;
 
 /// Default [`RestConfig::max_body_bytes`]: 64 KiB.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
-
-// The default serves every bearer the contract accepts.
-const _: () = assert!(DEFAULT_MAX_BODY_BYTES >= MAX_AUTHENTICATION_REQUEST_BYTES);
-
-/// Upper bound on [`RestConfig::max_body_bytes`]: 1 MiB. A token or a pair of
-/// client credentials is far smaller; a larger body is a misuse.
-pub const MAX_BODY_BYTES_CEILING: usize = 1024 * 1024;
 
 /// Configuration.
 #[derive(Debug, Clone, Deserialize)]
@@ -43,7 +35,11 @@ impl AuthNResolverConfig {
     ///
     /// A message naming the first invalid setting by its config path.
     pub fn validate(&self) -> anyhow::Result<()> {
-        self.rest.validate()
+        anyhow::ensure!(
+            self.rest.max_body_bytes > 0,
+            "gears.authn-resolver.config.rest.max_body_bytes must be positive"
+        );
+        Ok(())
     }
 }
 
@@ -55,10 +51,8 @@ pub struct RestConfig {
     /// Serve `/authn-resolver/v1` and advertise this gear in the directory.
     pub enabled: bool,
 
-    /// Request body limit of both routes; above it the answer is `413`.
-    /// `1..=1 MiB`, default 64 KiB. With `enabled` at least
-    /// [`MAX_AUTHENTICATION_REQUEST_BYTES`] (32 801 bytes), so every bearer the
-    /// contract accepts fits.
+    /// Body limit for both routes, in bytes (default 64 KiB).
+    /// Larger bodies receive `413` before credential checks.
     pub max_body_bytes: usize,
 }
 
@@ -68,24 +62,6 @@ impl Default for RestConfig {
             enabled: false,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
         }
-    }
-}
-
-impl RestConfig {
-    fn validate(&self) -> anyhow::Result<()> {
-        if !(1..=MAX_BODY_BYTES_CEILING).contains(&self.max_body_bytes) {
-            anyhow::bail!(
-                "gears.authn-resolver.config.rest.max_body_bytes must be between 1 and {MAX_BODY_BYTES_CEILING}"
-            );
-        }
-        if self.enabled && self.max_body_bytes < MAX_AUTHENTICATION_REQUEST_BYTES {
-            anyhow::bail!(
-                "gears.authn-resolver.config.rest.max_body_bytes must be at least \
-                 {MAX_AUTHENTICATION_REQUEST_BYTES} when rest.enabled: the largest \
-                 authentication request the contract accepts"
-            );
-        }
-        Ok(())
     }
 }
 

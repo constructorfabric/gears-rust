@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use tenant_resolver_sdk::paging::MAX_DESCENDANTS_LIMIT;
 use tenant_resolver_sdk::testing::{MockTenantResolver, Operation};
 use tenant_resolver_sdk::{
-    GetDescendantsPage, MAX_DESCENDANTS_LIMIT, PlatformTenantResolverApi, TenantId, TenantInfo,
-    TenantRef, TenantStatus,
+    GetDescendantsPage, PlatformTenantResolverApi, TenantId, TenantInfo, TenantRef, TenantStatus,
 };
 use toolkit::ClientHub;
 use toolkit_canonical_errors::CanonicalError;

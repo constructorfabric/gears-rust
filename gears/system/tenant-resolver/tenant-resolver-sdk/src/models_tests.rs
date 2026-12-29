@@ -400,21 +400,3 @@ fn matches_status_with_an_empty_filter_matches_all() {
     assert!(matches_status(&tenant, &[TenantStatus::Deleted]));
     assert!(!matches_status(&tenant, &[TenantStatus::Active]));
 }
-
-/// The constant is the canonical serialization of the largest valid request:
-/// the most ids, every status once (a repeated status is refused).
-#[test]
-fn max_get_tenants_body_bytes_is_the_largest_valid_request() {
-    let ids: Vec<TenantId> = (0..MAX_GET_TENANTS_IDS)
-        .map(|n| TenantId(Uuid::from_u128(u128::MAX - n as u128)))
-        .collect();
-    let largest = GetTenantsRequest::new(ids).with_status(TenantStatus::ALL);
-    largest.validate().unwrap();
-    assert_eq!(
-        serde_json::to_vec(&largest).unwrap().len(),
-        MAX_GET_TENANTS_BODY_BYTES
-    );
-    let mut repeated = largest;
-    repeated.status.push(TenantStatus::Active);
-    assert!(repeated.validate().is_err(), "no valid request is larger");
-}

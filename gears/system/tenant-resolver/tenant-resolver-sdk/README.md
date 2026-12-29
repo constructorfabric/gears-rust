@@ -8,7 +8,7 @@ This crate defines the transport-agnostic interface for the Tenant Resolver gear
 
 - **`PlatformTenantResolverApi`** — `#[toolkit::contract]` for consumers (get tenants, traverse hierarchy, check ancestry)
 - **`TenantResolverPluginBackend`** — `#[toolkit::contract]` for plugin implementations (same methods and types)
-- **`PlatformTenantResolverApiExt`** — `get_all_descendants`, the whole subtree over every page of `get_descendants`, up to a size the caller chooses
+- **`PlatformTenantResolverApiExt`** — `get_many_tenants` batches large lookups and `get_all_descendants` collects a subtree across pages.
 - **`from_hub`** — The client a consumer holds: takes the resolver from `ClientHub` on every call. Temporary, until
   ToolKit's `ClientHub::bind`
 - **`TenantInfo`** / **`TenantRef`** — Tenant data models (full info vs. lightweight reference)
@@ -100,6 +100,20 @@ let req = GetTenantsRequest::new(vec![id1, id2]).with_status(vec![TenantStatus::
 let active = resolver.get_tenants(ctx.clone(), req).await?.tenants;
 ```
 
+For any number of ids, use `get_many_tenants`. It requests each distinct id once and applies the same
+status filter to every batch. Each batch can be empty if no tenants match. The stream stops at the
+first error. Collect it with `try_concat` when you need the complete result.
+
+```rust
+use futures_util::TryStreamExt;
+use tenant_resolver_sdk::PlatformTenantResolverApiExt;
+
+let active = resolver
+    .get_many_tenants(ctx.clone(), GetTenantsRequest::new(ids).with_status([TenantStatus::Active]))
+    .try_concat()
+    .await?;
+```
+
 ### Hierarchy Traversal
 
 ```rust
@@ -156,7 +170,7 @@ default:
 - `GetAllDescendantsOptions::bounded(n)` accepts at most `n`. More is `FailedPrecondition` with the violation type
   `error::MAX_DESCENDANTS_EXCEEDED`. A tenant returned twice counts twice; the starting tenant does not count.
 - `GetAllDescendantsOptions::unbounded()` returns all matching descendants without a count limit. The result is still
-  held in memory, and the cursor depth (`MAX_CURSOR_DEPTH`) still applies.
+  held in memory, and the cursor depth (`paging::MAX_CURSOR_DEPTH`) still applies.
 
 Use `bounded` when the operation has a limit that counts the returned descendants, `unbounded` when it needs the subtree
 whatever its size. Do not use `bounded` to cut a list: it fails instead. Add `with_deadline` when the time of the read
@@ -183,7 +197,7 @@ match resolver.get_all_descendants(ctx.clone(), tenant_id, opts).await {
 ```
 
 It also fails on any page's error; with `Internal` when a page or its next cursor does not continue the walk of the
-query; with `DeadlineExceeded` past the deadline. It requests pages of `MAX_DESCENDANTS_LIMIT` (5000), or fewer when less
+query; with `DeadlineExceeded` past the deadline. It requests pages of `paging::MAX_DESCENDANTS_LIMIT` (5000), or fewer when less
 of the bound remains. Plugins rebuild the subtree for each page, so a drain costs about one subtree load per page: up to 5000
 tenants is one load, 50 000 are ten.
 

@@ -15,9 +15,8 @@ use tenant_resolver_sdk::testing::TenantTree;
 use tenant_resolver_sdk::{
     GetAncestorsOptions, GetAncestorsResponse, GetDescendantsOptions, GetDescendantsPage,
     GetRootTenantOptions, GetRootTenantResponse, GetTenantOptions, GetTenantResponse,
-    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse,
-    MAX_GET_TENANTS_BODY_BYTES, TenantId, TenantInfo, TenantResolverPluginBackend,
-    TenantResolverPluginSpecV1, TenantStatus,
+    GetTenantsRequest, GetTenantsResponse, IsAncestorOptions, IsAncestorResponse, TenantId,
+    TenantInfo, TenantResolverPluginBackend, TenantResolverPluginSpecV1, TenantStatus,
 };
 use tokio_util::sync::CancellationToken;
 use toolkit::api::{OpenApiInfo, OpenApiRegistryImpl};
@@ -235,21 +234,20 @@ async fn a_lookup_over_its_bounds_is_400() {
 /// not parse is `400`, the wrong shape `422`, a missing content type `415`.
 #[tokio::test]
 async fn the_lookup_body_is_bounded_and_checked() {
-    let limit = MAX_GET_TENANTS_BODY_BYTES;
+    let request = json!({ "ids": [tid(1)] }).to_string();
     let router = serve(
         Arc::new(tree()),
-        json!({ "enabled": true, "max_body_bytes": limit }),
+        json!({ "enabled": true, "max_body_bytes": request.len() }),
     )
     .await
     .1;
-    let padded = |len: usize| {
-        let body = json!({ "ids": [tid(1)] }).to_string();
-        format!("{body}{}", " ".repeat(len - body.len()))
-    };
-
-    let (status, _, body) = send(&router, lookup(Some("application/json"), padded(limit))).await;
+    let (status, _, body) = send(&router, lookup(Some("application/json"), request.clone())).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, _, _) = send(&router, lookup(Some("application/json"), padded(limit + 1))).await;
+    let (status, _, _) = send(
+        &router,
+        lookup(Some("application/json"), format!("{request} ")),
+    )
+    .await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     let (status, _, _) = send(&router, lookup(Some("application/json"), "{")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);

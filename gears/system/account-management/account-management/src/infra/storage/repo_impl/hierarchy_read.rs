@@ -43,11 +43,6 @@ impl TenantHierarchyReadAdapter {
         Self { db }
     }
 
-    /// Bind parameters a `get_bulk` statement carries besides its ids:
-    /// the provisioning exclusion and at most one per status of the
-    /// filter, with room to spare.
-    const GET_BULK_RESERVED_PARAMS: usize = 16;
-
     /// Single named call site for the plugin's trust elevation. Audit
     /// and grep can point at this one function rather than every
     /// `AccessScope::allow_all()` constructed inside the trait impl.
@@ -136,12 +131,8 @@ impl TenantHierarchyReadPort for TenantHierarchyReadAdapter {
 
         let scope = Self::plugin_scope();
         let conn = self.db.conn()?;
-        // A subtree can hold more ids than one statement may bind
-        // (`SQLite`: 32 766), so the ids are split below the backend's
-        // bind-parameter budget, one statement per chunk.
-        let chunk_size = max_bind_params_for(&conn)
-            .saturating_sub(Self::GET_BULK_RESERVED_PARAMS)
-            .max(1);
+        // ToolKit leaves room for the status predicates below each backend's bind limit.
+        let chunk_size = max_bind_params_for(&conn);
         let status = Self::status_filter_to_condition(filter);
         let mut models = Vec::with_capacity(deduped.len().min(chunk_size));
         for chunk in deduped.chunks(chunk_size) {

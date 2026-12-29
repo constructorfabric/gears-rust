@@ -109,7 +109,7 @@ async fn splits_large_candidate_sets_into_bounded_batches() {
     assert_eq!(live.len(), candidates.len());
     assert_eq!(
         fake.calls(Operation::GetTenants),
-        candidates.len().div_ceil(LOOKUP_CHUNK)
+        candidates.len().div_ceil(MAX_GET_TENANTS_IDS)
     );
 }
 
@@ -220,7 +220,7 @@ async fn an_answering_registry_that_becomes_unavailable_is_a_failed_read() {
 async fn a_later_chunk_unavailable_is_a_failed_read() {
     let fake = registry(Vec::new());
     fake.fail_call(Operation::GetTenants, 2, unavailable());
-    let candidates: Vec<Uuid> = (1..=(LOOKUP_CHUNK as u128 + 1))
+    let candidates: Vec<Uuid> = (1..=(MAX_GET_TENANTS_IDS as u128 + 1))
         .map(Uuid::from_u128)
         .collect();
 
@@ -377,7 +377,13 @@ async fn an_answer_about_a_tenant_not_asked_for_is_a_failed_read() {
     hub.register::<dyn PlatformTenantResolverApi>(resolver.clone());
     let reader = ResolverTenantLifecycleReader::new(&hub);
     let error = reader.lifecycles(&[tenant(1)]).await.unwrap_err();
-    assert!(error.to_string().contains("not asked about"), "{error}");
+    assert!(
+        matches!(
+            error.downcast_ref::<CanonicalError>(),
+            Some(CanonicalError::Internal { .. })
+        ),
+        "{error:?}"
+    );
     assert_eq!(resolver.calls(Operation::GetTenants), 1);
     assert_eq!(resolver.total_calls(), 1);
 }

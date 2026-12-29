@@ -11,12 +11,13 @@
 use std::sync::Arc;
 
 use axum::Router;
+use futures_util::TryStreamExt;
 use tenant_resolver_sdk::testing::{MockTenantResolver, Operation, TenantTree};
 use tenant_resolver_sdk::{
     BarrierMode, DescendantsCursor, GetAncestorsOptions, GetDescendantsOptions,
     GetRootTenantOptions, GetTenantOptions, GetTenantsRequest, IsAncestorOptions,
-    MAX_GET_TENANTS_IDS, PlatformTenantResolverApi, PlatformTenantResolverApiRestClient, TenantId,
-    TenantInfo, TenantStatus, is_tenant_not_found,
+    MAX_GET_TENANTS_IDS, PlatformTenantResolverApi, PlatformTenantResolverApiExt,
+    PlatformTenantResolverApiRestClient, TenantId, TenantInfo, TenantStatus, is_tenant_not_found,
     register_platform_tenant_resolver_api_rest_routes, tenant_not_found,
 };
 use toolkit::api::OpenApiRegistryImpl;
@@ -73,6 +74,28 @@ async fn client_for(
         register_platform_tenant_resolver_api_rest_routes(Router::new(), &openapi, service)
             .layer(secctx);
     PlatformTenantResolverApiRestClient::new(ClientConfig::new(serve(router).await)).unwrap()
+}
+
+#[tokio::test]
+async fn many_tenants_splits_distinct_ids_and_filters_every_batch() {
+    let mut known = tenants();
+    known.push(TenantInfo::new(tid(6), "six", TenantStatus::Deleted));
+    let api = Arc::new(MockTenantResolver::with_tenants(known));
+    let client = client_for(api.clone()).await;
+    let mut ids = vec![tid(1), tid(2)];
+    ids.extend((0..MAX_GET_TENANTS_IDS - 2).map(|i| tid(i as u128 + 10)));
+    // Repeat an id across the boundary and include a deleted tenant in the last batch.
+    ids.extend([tid(1), tid(3), tid(6)]);
+    let req = GetTenantsRequest::new(ids).with_status([TenantStatus::Active]);
+    let found = client
+        .get_many_tenants(ctx(), req)
+        .try_concat()
+        .await
+        .unwrap();
+    let mut actual: Vec<_> = found.iter().map(|t| t.id).collect();
+    actual.sort_unstable();
+    assert_eq!(actual, [tid(1), tid(3)]);
+    assert_eq!(api.calls(Operation::GetTenants), 2);
 }
 
 #[tokio::test]

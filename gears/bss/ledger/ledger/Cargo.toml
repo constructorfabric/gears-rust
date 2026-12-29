@@ -93,7 +93,7 @@ authz-resolver = { workspace = true }
 # (only a tenant whose type owns a billing ledger may be provisioned, §4.12).
 account-management-sdk = { workspace = true }
 account-management = { workspace = true }
-# Platform tenant registry (`get_tenants`, batched + status-filtered) — the
+# Platform tenant registry (`get_many_tenants`, all statuses) — the
 # lifecycle gate on the reconciliation tick's ledger-derived tenant enumeration
 # (`infra::tenant_lifecycle`). Ledger data never shrinks, so without the
 # registry the tick reconciles every tenant that ever posted an entry, forever.

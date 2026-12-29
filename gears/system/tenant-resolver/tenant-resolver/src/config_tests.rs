@@ -28,36 +28,18 @@ fn unknown_fields_are_refused() {
 }
 
 #[test]
-fn the_limit_must_be_between_1_and_1_mib_naming_its_path() {
-    for bytes in [0, MAX_BODY_BYTES_CEILING + 1] {
-        let err = parse(json!({ "rest": { "max_body_bytes": bytes } }))
+fn the_body_limit_must_be_positive() {
+    for bytes in [1, 2 * 1024 * 1024] {
+        parse(json!({ "rest": { "enabled": true, "max_body_bytes": bytes } }))
             .validate()
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("gears.tenant-resolver.config.rest.max_body_bytes"),
-            "{err}"
-        );
+            .expect("positive limit");
     }
-    parse(json!({ "rest": { "max_body_bytes": MAX_BODY_BYTES_CEILING } }))
+    let err = parse(json!({ "rest": { "max_body_bytes": 0 } }))
         .validate()
-        .unwrap();
-}
-
-#[test]
-fn an_enabled_surface_must_fit_the_largest_lookup() {
-    let too_small = parse(json!({
-        "rest": { "enabled": true, "max_body_bytes": MAX_GET_TENANTS_BODY_BYTES - 1 }
-    }));
-    let err = too_small.validate().unwrap_err().to_string();
-    assert!(err.contains("rest.max_body_bytes"), "{err}");
-    assert!(err.contains("rest.enabled"), "{err}");
-
-    parse(json!({ "rest": { "enabled": true, "max_body_bytes": MAX_GET_TENANTS_BODY_BYTES } }))
-        .validate()
-        .unwrap();
-    // A disabled surface accepts any limit in bounds.
-    parse(json!({ "rest": { "max_body_bytes": 1 } }))
-        .validate()
-        .unwrap();
+        .expect_err("zero body limit");
+    assert!(
+        err.to_string()
+            .contains("gears.tenant-resolver.config.rest.max_body_bytes"),
+        "{err}"
+    );
 }
