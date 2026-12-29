@@ -1279,7 +1279,7 @@ The resource gear decides; the engine only confirms the task. With this, a resou
 
 When the platform reports that a subject was deprovisioned or removed from a tenant, the engine **MUST** act on that subject's unfinished tasks, where it is the creator (`created_by`) or the owner subject (`owner_id`). When a tenant is deleted, the same applies to all unfinished tasks of that tenant.
 
-- A task type **MAY** choose the action with a trait: `pause` (default; Task Pause, §5.1), `cancel`, or `none`. A tenant deletion always cancels.
+- A task type **MAY** choose the action with a trait: `pause` (default; Task Pause, §5.1), `cancel`, or `none`. A tenant deletion always cancels. A registered task (§5.6) cannot be paused, so `pause` cancels it.
 - The engine applies the action in bounded batches. Each step is safe to repeat, and every task is handled once, even after a crash.
 - Each change is recorded with the reason `subject_offboarded` and no actor (the engine caused it).
 
