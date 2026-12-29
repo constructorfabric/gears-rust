@@ -310,9 +310,9 @@ its path exclusions, on a schedule and by manual dispatch. Use the workflow's jo
 steps for the current suite commands. The shared-server run and suites that start
 their own servers are separate steps. Event Broker process tests run in a separate
 job. On PRs, the Docker smoke job also requires a match from `docker-changes`.
-Scheduled and manual runs bypass that path check. A scheduled failure of the full
-suite or of the Event Broker job auto-creates a GitHub issue assigned to the last
-commit author.
+Scheduled and manual runs bypass that path check. When the `e2e` job or the Event
+Broker job fails in a scheduled run, the workflow opens a GitHub issue or comments on
+the open one, and tries to assign it to the last commit author.
 
 The `tr-authz` lane is ordinary local mode with a full-config profile
 (`testing/e2e/suites/resource_group/e2e.yaml`, profile `tr-authz`, applied over
