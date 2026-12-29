@@ -119,6 +119,10 @@ registry.publish_manifest(&manifest).await?;
 registry.verify_active(&manifest).await?;
 ```
 
+The registry uses the default configuration. `TestRegistry::with_config` takes
+another one, for documents a deployment admits only by configuration, such as a
+`registration_policy` that opens a namespace to another vendor.
+
 For a missing dependency, use `reconcile_until_stalled` to inspect the report.
 Keep the fixture alive while using its `platform()` client. Dropping the
 fixture stops the workers.

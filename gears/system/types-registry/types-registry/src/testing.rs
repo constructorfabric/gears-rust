@@ -50,6 +50,16 @@ impl TestRegistry {
     /// Fails on database or worker setup errors, missing or ambiguous base types,
     /// or a refused base publication.
     pub async fn new(base_types: &[&str]) -> Result<Self> {
+        Self::with_config(base_types, TypesRegistryConfig::default()).await
+    }
+
+    /// As [`Self::new`], under `config` rather than the defaults: for documents a
+    /// deployment admits only by configuration, such as a `registration_policy`
+    /// that opens a namespace to another vendor. `config.entities` is ignored.
+    ///
+    /// # Errors
+    /// As [`Self::new`], and for an invalid `config`.
+    pub async fn with_config(base_types: &[&str], config: TypesRegistryConfig) -> Result<Self> {
         let mut bases = Vec::with_capacity(base_types.len());
         for &id in base_types {
             let mut entries = inventory::iter::<toolkit_gts::InventoryTypeSchema>
@@ -70,7 +80,6 @@ impl TestRegistry {
             );
             bases.push(schema);
         }
-        let config = TypesRegistryConfig::default();
         let seeds = SeedSet::collect(bases, &config.entity_id_fields)?;
         let budget = config.worker.operation_timeout;
 
