@@ -248,7 +248,8 @@ Pricing still computes none.
 **Amended 2026-10-01 by products P-D-233: E1b is provided; E1a is still external.** Products registers
 the one `UsageMeterSemanticsV1` in the ClientHub. For a derived meter, named
 `MeterRef { usage_type_id: "products.derived/<code>@<n>", version: "<n>" }`, it answers from its own
-store, in the caller's tenant and under products `sku:read`: `canonical_unit` the version's output
+store in the named catalog. Products requires `sku:read` in the caller's tenant or `sku:service_read`
+at the seller for a platform service subject from another tenant (P-D-285). It returns `canonical_unit` as the version's output
 unit, `fold` SUM, `accrual_policy_version` `derived-v1:<stored digest hex>`, `source_integrated` true,
 and `digest` the stored SHA-256 of the declaration's canonical bytes. A `version` that is not canonical
 or disagrees with `@<n>` is 400 `METER_POLICY_MISMATCH`; an unknown code, version or tenant is one 400
