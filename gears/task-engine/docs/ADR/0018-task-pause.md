@@ -55,7 +55,7 @@ This changes ADR-0002: the state machine now has eleven states. `paused` is a ne
 * `paused` counts toward the deferred limit, like `scheduled`, `blocked`, and `waiting`. Pausing a `queued` task is an admission and can fail with `429` when the limit is full. Resume, and engine moves into `paused` (including each step of a pause cascade to children, which moves a `queued` child to `paused`), never fail.
 * An owner-only policy needs a PDP plugin that can check subject constraints. With the bundled plugins, which check only the tenant, every holder of `pause` can pause any task in the tenant.
 * A client that does not know `paused` shows it as `Unknown` (enum evolution, PRD §5.12).
-* Each paused task records its pause root (`pause_root_id`): itself, or the paused ancestor whose cascade reached it. Resume and its cascade clear only the flags of their own root, so a child paused on its own is not resumed with its parent.
+* Each paused task records its pause root (`pause_root_id`): itself when it is paused on its own, else its paused parent's root. A task without a pause of its own follows its parent: each cascade step copies the parent's current pause, so a late batch cannot undo a newer pause or resume. A pause of its own wins: it survives the parent's resume, also when it was set after the parent's pause. When a paused task ends, its children follow it as if it were resumed, so no child keeps a pause that no live task can end.
 
 ### Confirmation
 
@@ -64,7 +64,9 @@ Tests MUST check that:
 * no worker can claim a paused task, and a resumed task keeps its priority and age;
 * a leased task keeps its lease and shows `pause_requested`;
 * while a task is paused, every move into `queued` goes to `paused`, including the admit of a held child and the create of a child under a paused parent;
-* resuming a parent leaves a child that was paused on its own paused, and resume on a child paused through its parent changes nothing and names the root;
+* resuming a parent leaves a child that was paused on its own paused, whether that pause came before or after the parent's, and resume on a child paused through its parent changes nothing and names the root;
+* resuming such a child while its parent is still paused keeps it paused through the parent;
+* when a paused parent ends, children paused through it are resumed and children paused on their own stay paused;
 * pausing a `queued` task when the deferred limit is full fails and changes nothing;
 * the creator, the owner subject, and a tenant administrator can pause, and another subject of the tenant without `pause` cannot.
 

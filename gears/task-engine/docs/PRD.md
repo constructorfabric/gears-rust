@@ -377,13 +377,13 @@ While a task is paused:
 - A `queued` task moves to the `paused` state. No worker can claim it. If the engine would move a paused task to `queued` (for example when `run_after` is reached, a wait ends, a retry delay ends, or a worker releases it), the task goes to `paused` instead.
 - A `claimed` or `running` task keeps its lease and can finish. The worker sees `pause_requested` in the heartbeat response. The worker **MAY** release the task early, with a checkpoint. A pause never takes a task away from its worker; only cancellation does that.
 - The queue timeout stops. The lifetime timeout, the SLA deadline, and wait timeouts keep running.
-- The task can still be cancelled or superseded, and retention applies as usual. When the task ends, the pause ends too.
+- The task can still be cancelled or superseded, and retention applies as usual. When the task ends, the pause ends too, also for the children paused through it (they are resumed; children paused on their own stay paused).
 
 Resume removes the pause. A `paused` task goes back to `queued` with the same priority and age as before. A leased task stops showing `pause_requested`.
 
 Pause and resume accept an optional `reason`. Calling pause on a paused task, or resume on a task that is not paused, changes nothing. The engine records each pause and resume, with the subject who did it, as a `taskPaused` or `taskUnpaused` event. Pause and resume also apply to the unfinished child tasks (§5.9), at every depth. A child created while its parent is paused starts paused: in the `paused` state if it would otherwise start `queued`.
 
-**Whose pause it is**: each paused task remembers the task whose pause call paused it (its **pause root**): itself for a direct call, the paused ancestor for a pause that reached it through a parent. Resuming a task removes only the pauses it caused. A child that was paused on its own, before or after its parent, **MUST** stay paused when the parent is resumed. Resume on a child that is paused only through its parent changes nothing and names the task to resume, as restore does for a task trashed with its parent (§5.1 Recycle Bin).
+**Whose pause it is**: each paused task remembers the task whose pause call paused it (its **pause root**): itself for a direct call, the paused ancestor for a pause that reached it through a parent. Resuming a task removes only the pauses it caused. A child that was paused on its own, before or after its parent, **MUST** stay paused when the parent is resumed. Resuming a child that was also paused through its parent ends only its own pause; it stays paused while the parent is. Resume on a child that is paused only through its parent changes nothing and names the task to resume, as restore does for a task trashed with its parent (§5.1 Recycle Bin).
 
 **Capacity**: a paused task counts toward the deferred limit (§5.2). So pausing a `queued` task **MAY** fail with `429` (`QUEUE_DEPTH_LIMIT`, `deferred`); then nothing changes. Resume never fails because of limits, and neither does an engine move into `paused`.
 
