@@ -35,7 +35,7 @@ The CI column indicates inclusion in the build and run configuration.
 |---|---|---|---|
 | `fuzz_odata_filter` | OData `$filter` string → filter AST | [`parse_filter_string`](../../libs/toolkit-odata/src/lib.rs), reached from the `$filter` branch of [`extract_odata_query`](../../libs/toolkit/src/api/odata.rs) | yes |
 | `fuzz_odata_cursor` | Pagination cursor token (base64url + JSON) | [`CursorV1::decode`](../../libs/toolkit-odata/src/lib.rs), reached from the `$cursor` branch of [`extract_odata_query`](../../libs/toolkit/src/api/odata.rs) | yes |
-| `fuzz_odata_orderby` | The signed sort-key list (`s`) of a pagination cursor | [`ODataOrderBy::from_signed_tokens`](../../libs/toolkit-odata/src/lib.rs), called by a [list handler](../../gears/credstore/credstore/src/domain/secret/service/list.rs) on the decoded cursor's `s` field; the `$orderby` query parameter takes another path, [`parse_orderby`](../../libs/toolkit/src/api/odata.rs), which this target does not exercise | yes |
+| `fuzz_odata_orderby` | The sort-key list (`s`) of a pagination cursor, each key with a `+` or `-` direction prefix | [`ODataOrderBy::from_signed_tokens`](../../libs/toolkit-odata/src/lib.rs), called by a [list handler](../../gears/credstore/credstore/src/domain/secret/service/list.rs) on the decoded cursor's `s` field; the `$orderby` query parameter takes another path, [`parse_orderby`](../../libs/toolkit/src/api/odata.rs), which this target does not exercise | yes |
 | `fuzz_http_proxy_sanitize` | OAGW request-header sanitizer: checks removal and normalization, including the rules for trailers and WebSocket upgrades | [`sanitize_request_headers`](../../libs/toolkit-http-proxy/src/sanitize.rs), called by the proxy engine at [`service.rs`](../../gears/system/oagw/oagw/src/infra/proxy/service.rs); the harness [asserts the sanitizer's invariants](../../tools/fuzz/fuzz_targets/fuzz_http_proxy_sanitize.rs) on the output | yes |
 | `fuzz_html_parser` | Uploaded HTML documents: tokenizer, entity decoding, charset sniffing, tree building, block conversion | [Html](../../gears/file-parser/file-parser/src/infra/parsers/html/mod.rs) implements [DocumentFormat](../../gears/file-parser/file-parser/src/infra/parsers/backend.rs). The [harness](../../tools/fuzz/fuzz_targets/fuzz_html_parser.rs) calls its `read` method directly with a content type hint and bounded bytes. | yes |
 
@@ -54,12 +54,12 @@ or `make fuzz-run FUZZ_TARGET=<name>` from the repository root
 |---|---|---|
 | OData `$filter` expression | [`extract_odata_query`](../../libs/toolkit/src/api/odata.rs) — the shared extractor behind list endpoints of the gears that serve OData queries; node budget `MAX_NODES` at [odata.rs](../../libs/toolkit/src/api/odata.rs) | Covered — `fuzz_odata_filter` |
 | OData `$cursor` token | the `$cursor` branch of [`extract_odata_query`](../../libs/toolkit/src/api/odata.rs) | Covered — `fuzz_odata_cursor` |
-| Signed sort-key list inside a `$cursor` token | [`ODataOrderBy::from_signed_tokens`](../../libs/toolkit-odata/src/lib.rs) | Covered — `fuzz_odata_orderby` |
+| Sort-key list inside a `$cursor` token | [`ODataOrderBy::from_signed_tokens`](../../libs/toolkit-odata/src/lib.rs) | Covered — `fuzz_odata_orderby` |
 | OData `$orderby` clause | [`parse_orderby`](../../libs/toolkit/src/api/odata.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | OData `$select` field list and unknown system-query-option rejection | [`parse_select`](../../libs/toolkit/src/api/odata.rs), [`reject_unsupported_system_query_options`](../../libs/toolkit/src/api/odata.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | Local GTS declarations and policy resource patterns | [`GtsId::try_new`](../../libs/toolkit-gts/src/local.rs) in `DeclarationMerge::add_source` and [`GtsIdPattern::try_new`](../../gears/system/policy-engine/policy-engine/src/domain/decision/compiled.rs) in policy compilation | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | Rego sources in [policy documents](../../gears/system/policy-engine/policy-engine/src/domain/decision/compiled.rs) | [`compile_screened`](../../libs/toolkit-policy-evaluation/src/rego.rs) calls the backend, which applies [`check_source`](../../libs/toolkit-policy-evaluation/src/rego_guard.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
-| CEL quota expressions | [`compile`](../../gears/system/quota-enforcement/plugins/quota-enforcement-engine-cel/src/lib.rs) | Dispositioned — operator-configured policy, not request input ([§4.2](#42-dispositions-why-a-target-is-not-worth-adding-today)) |
+| CEL quota expressions in [policy requests](../../gears/system/quota-enforcement/quota-enforcement/src/api/rest/policies.rs) | [`compile`](../../gears/system/quota-enforcement/plugins/quota-enforcement-engine-cel/src/lib.rs), after [policy validation](../../gears/system/quota-enforcement/quota-enforcement/src/domain/policies.rs) calls the engine and it checks length and nesting | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | YAML application configuration | [`AppConfig::load_or_default`](../../libs/toolkit/src/bootstrap/config/mod.rs) loads a supplied file through `StrictYaml`. The separate `resolve_password` helper expands environment references in [config/mod.rs](../../libs/toolkit/src/bootstrap/config/mod.rs) | Dispositioned — operator-controlled file ([§4.2](#42-dispositions-why-a-target-is-not-worth-adding-today)) |
 
 ### 3.2 Request and response bodies, uploaded files
@@ -68,8 +68,9 @@ or `make fuzz-run FUZZ_TARGET=<name>` from the repository root
 |---|---|---|
 | HTML uploads and local files | [`/file-parser/v1/upload`](../../gears/file-parser/file-parser/src/api/rest/routes.rs) and [`/file-parser/v1/parse-local`](../../gears/file-parser/file-parser/src/api/rest/routes.rs) ([handlers.rs](../../gears/file-parser/file-parser/src/api/rest/handlers.rs)). The [gear](../../gears/file-parser/file-parser/src/gear.rs) registers the HTML parser. The harness skips detection and routing. | Target added — `fuzz_html_parser` |
 | Uploaded documents — PDF | The [`Pdf`](../../gears/file-parser/file-parser/src/infra/parsers/pdf/mod.rs) format reads through libpdfium; the build downloads the library from a pinned release and embeds it ([file-parser build.rs](../../gears/file-parser/file-parser/build.rs)) | Dispositioned — prebuilt upstream binary the sanitizer cannot instrument ([§4.2](#42-dispositions-why-a-target-is-not-worth-adding-today)) |
-| Uploaded documents — DOCX, PPTX, XLSX (OOXML containers), legacy XLS/XLSB workbooks | The `ooxml` and `spreadsheet` format modules of the file-parser gear, behind the same [`DocumentFormat`](../../gears/file-parser/file-parser/src/infra/parsers/backend.rs) trait (for example the [XLSB reader](../../gears/file-parser/file-parser/src/infra/parsers/spreadsheet/xlsb.rs)) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
+| Uploaded documents — DOCX, PPTX, XLSX (OOXML containers), legacy XLS/XLSB workbooks | The `docx_parser`, `pptx` and `spreadsheet` modules share the `ooxml` package reader for OOXML files. Legacy XLS has a separate reader. These formats implement the same [`DocumentFormat`](../../gears/file-parser/file-parser/src/infra/parsers/backend.rs) trait (for example the [XLSB reader](../../gears/file-parser/file-parser/src/infra/parsers/spreadsheet/xlsb.rs)) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | Server-sent-events byte streams from [contract peers](../../libs/toolkit-contract/src/runtime/client.rs) | [`parse_sse_stream_with_id`](../../libs/toolkit-contract/src/runtime/sse.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
+| Server-sent-events byte streams from upstream providers (for example the [mini-chat adapters](../../gears/mini-chat/mini-chat/src/infra/llm/providers/openai_chat.rs)) | [`ServerEventsStream::from_response`](../../gears/system/oagw/oagw-sdk/src/sse/stream.rs) calls through to [`parse_server_events_stream`](../../gears/system/oagw/oagw-sdk/src/sse/parse.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | `multipart/mixed` streams | [Contract client](../../libs/toolkit-contract/src/runtime/client.rs) calling [`parse_multipart_stream`](../../libs/toolkit-contract/src/runtime/multipart.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | `application/problem+json` bodies passing through the response middleware | Deserialized by the canonical-error middleware at [canonical_error_layer.rs](../../libs/toolkit/src/api/canonical_error_layer.rs) | Dispositioned — plain serde deserialization ([§4.2](#42-dispositions-why-a-target-is-not-worth-adding-today)) |
 
@@ -77,7 +78,7 @@ or `make fuzz-run FUZZ_TARGET=<name>` from the repository root
 
 | Input | Where it enters | Coverage |
 |---|---|---|
-| OData cursor token and its signed sort-key list | §3.1 | Covered — `fuzz_odata_cursor`, `fuzz_odata_orderby` |
+| OData cursor token and its sort-key list | §3.1 | Covered — `fuzz_odata_cursor`, `fuzz_odata_orderby` |
 | JWT header in the JWKS provider | `validate_and_decode` uses `decode_header` by default or, with a handler, [`decode_header_with_handler`](../../libs/toolkit-auth/src/providers/jwks.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | JWT payload in the JWKS provider | [`validate_token`](../../libs/toolkit-auth/src/providers/jwks.rs) reads claims into a JSON value | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | gRPC `x-secctx-bin` security-context blob | [`decode_bin`](../../libs/toolkit-security/src/bin_codec.rs), extracted from gRPC metadata by [`extract_secctx`](../../libs/toolkit-transport-grpc/src/lib.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
@@ -92,14 +93,15 @@ or `make fuzz-run FUZZ_TARGET=<name>` from the repository root
 | `x-forwarded-for` / `x-real-ip` client-address resolution | The api-gateway [client-ip middleware](../../gears/system/api-gateway/src/middleware/client_ip.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | Upstream response `Retry-After` | [`parse_retry_after`](../../libs/toolkit-http/src/response.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 | OAGW client query string re-encoding | [`RequestQuery::parse`](../../gears/system/oagw/oagw/src/infra/proxy/service.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
+| `Range` header of a file-storage download | [`range::parse`](../../gears/file-storage/file-storage/src/infra/content/range.rs), called by the [sidecar](../../gears/file-storage/file-storage/src/bin/sidecar.rs) | Follow-up ([§4.1](#41-follow-up-targets-ranked)) |
 
 ### 3.5 What the map does not list
 
 Bodies and query strings whose only repo-side code is a `serde` derive (typed JSON extractors,
 typed response structs) are not separate rows: the deserializer is upstream `serde_json`, and
-the repo's own logic starts after a typed value exists. The map also excludes upstream TLS and compression codecs. The map
-lists repo-owned parsers — hand-written grammars, framing codecs, token codecs, and format
-converters — because that is the code a fuzz target can exercise directly.
+the repo's own logic starts after a typed value exists. The map also excludes upstream TLS and compression codecs.
+The map lists the primary repo-owned parsers — hand-written grammars, framing codecs, token codecs, and format
+converters — because that is the code a fuzz target can exercise directly. It is not an inventory of every parser.
 
 ## 4. Gaps
 
@@ -108,16 +110,16 @@ converters — because that is the code a fuzz target can exercise directly.
 The following inputs have no dedicated harness. Section 3 links the entry points.
 Some would need a test adapter for private functions or state.
 
-1. SSE stream framing (`parse_sse_stream_with_id`) and `multipart/mixed` framing
-   (`parse_multipart_stream`) — byte-level framing codecs on peer-response paths.
+1. SSE stream framing (`parse_sse_stream_with_id`, `parse_server_events_stream`) and `multipart/mixed` framing
+   (`parse_multipart_stream`) — byte-level framing codecs on peer and provider response paths.
 2. JWKS header handling and token decoding, and file-storage upload token verification.
 3. The binary security-context codec (`decode_bin`) — the repo-owned decoder behind
    [`extract_secctx`](../../libs/toolkit-transport-grpc/src/lib.rs).
 4. The OOXML and legacy-spreadsheet document formats — upload formats handled by the
    file-parser gear.
-5. GTS identifiers/patterns and Rego sources — declaration and policy document parsing.
+5. GTS identifiers/patterns, Rego sources and CEL quota expressions — declaration and policy document parsing.
 6. Query options (including `parse_orderby`), trace and request IDs, client-address
-   headers, `Retry-After` and OAGW query re-encoding.
+   headers, `Range`, `Retry-After` and OAGW query re-encoding.
 
 ### 4.2 Dispositions: why a target is not worth adding today
 
@@ -129,7 +131,6 @@ Some would need a test adapter for private functions or state.
 | JSON configuration | The [application configuration loader](../../libs/toolkit/src/bootstrap/config/mod.rs) reads YAML. A JSON target would exercise a different format. |
 | Markdown output | The file-parser's markdown module is a renderer — it converts an already-parsed [`ParsedDocument`](../../gears/file-parser/file-parser/src/domain/markdown.rs) to Markdown output; a Markdown input target would miss this path. |
 | `application/problem+json` and other serde-only bodies | See [§3.5](#35-what-the-map-does-not-list). |
-| CEL quota expressions | Compiled from operator-managed quota policy configuration, not from request bytes ([compile](../../gears/system/quota-enforcement/plugins/quota-enforcement-engine-cel/src/lib.rs)); the CEL parser is also upstream. |
 
 ## 5. Crash triage process
 
@@ -140,13 +141,19 @@ malformed input and is not a finding.
 
 When a crash appears:
 
-1. **Intake.** In CI, check the failed job for the
-   `fuzzing-crashes-<sanitizer>-<sha>` artifact ([clusterfuzzlite.yml](../../.github/workflows/clusterfuzzlite.yml)).
-   Locally, `make fuzz` / `make fuzz-run` write them under `tools/fuzz/artifacts/`
-   ([gears.mk](../../.gears-dna/gears.mk)). Anyone can report crashes the same way as
-   any other security-relevant finding: [SECURITY.md](../../SECURITY.md).
-2. **Reproduce and minimize.** Re-run the target on the artifact input
-   (from `tools/fuzz`, use `cargo fuzz run <target> <crash-file>`), minimize with libFuzzer's `-minimize_crash=1`,
+1. **Intake.** In CI, read the failed `Run Fuzzers` step log for the target and
+   stack trace. A small input may appear on a `Base64:` line. The
+   [workflow](../../.github/workflows/clusterfuzzlite.yml) uploads `build-out/`
+   as `fuzzing-crashes-<sanitizer>-<sha>`. This contains the built targets.
+   [ClusterFuzzLite](https://github.com/google/oss-fuzz/blob/master/infra/cifuzz/workspace_utils.py)
+   saves crash inputs separately under `out/artifacts/`, outside that upload.
+   If the log lacks the input, run the same target locally.
+   [`make fuzz` and `make fuzz-run`](../../.gears-dna/gears.mk) save local crash
+   inputs under `tools/fuzz/artifacts/`. Report crashes privately under
+   [SECURITY.md](../../SECURITY.md).
+2. **Reproduce and minimize.** Re-run the target on the input
+   (from `tools/fuzz`, use `cargo fuzz run --fuzz-dir . <target> <crash-file>`),
+   minimize with libFuzzer's `-minimize_crash=1`,
    and record the minimized input, the target, the sanitizer and the commit hash.
 3. **Classify and record.** Keep the input and technical details in the private
    report. Record the target, crash class, affected crates, owner and decision.
@@ -178,6 +185,9 @@ showed no reported crash to triage.
 
 These are the 113 failed runs and one startup failure. No run had a timed-out
 conclusion at the workflow level. Missing results do not establish success.
+The [runner](https://github.com/google/oss-fuzz/blob/master/infra/cifuzz/fuzz_target.py)
+can leave a job green after a fuzzer timeout or a crash it cannot reproduce.
+This review did not inspect logs of successful jobs.
 This review covers public records available at measurement time. It cannot
 establish whether a local run or a private report exists.
 

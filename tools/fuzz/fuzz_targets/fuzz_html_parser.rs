@@ -4,8 +4,7 @@
 //! or a limit error that names the limit, never a panic: these bytes arrive
 //! untrusted at the file-parser upload surface (raw body with a
 //! caller-supplied Content-Type hint), where the hand-rolled tokenizer, the
-//! entity decoder and the block converter all run on attacker-controlled
-//! input.
+//! entity decoder and the block converter all run on untrusted input.
 
 use bytes::Bytes;
 use file_parser::infra::parsers::html::Html;

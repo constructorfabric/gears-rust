@@ -55,11 +55,9 @@ python tools/scripts/ci.py fuzz-run fuzz_odata_filter --seconds 300
 |--------|----------|-----------|-------------|--------|
 | `fuzz_odata_filter` | HIGH | OData parsing | Fuzzes $filter query string parser | Implemented |
 | `fuzz_odata_cursor` | HIGH | Pagination | Fuzzes cursor decoder (base64+JSON) | Implemented |
-| `fuzz_odata_orderby` | MEDIUM | OData parsing | Signed cursor sort keys (`ODataOrderBy::from_signed_tokens`) | Implemented |
+| `fuzz_odata_orderby` | MEDIUM | OData parsing | Cursor sort keys with a `+`/`-` prefix (`ODataOrderBy::from_signed_tokens`) | Implemented |
 | `fuzz_http_proxy_sanitize` | HIGH | OAGW proxy | Fuzzes the request-header sanitizer | Implemented |
 | `fuzz_html_parser` | MEDIUM | file_parser | Fuzzes HTML document parser | Implemented |
-| `fuzz_yaml_config` | HIGH | Configuration | Fuzzes YAML config parser | Planned |
-| `fuzz_pdf_parser` | MEDIUM | file_parser | Fuzzes PDF document parser | Planned |
 
 Which primary untrusted input each target covers, which inputs are not yet covered and why, and
 the crash-triage record: [`docs/security/fuzz-coverage.md`](../../docs/security/fuzz-coverage.md).
@@ -77,7 +75,7 @@ If a crash is found:
 ```bash
 # Crashes are saved in artifacts/
 cd tools/fuzz
-cargo fuzz run fuzz_odata_filter artifacts/fuzz_odata_filter/crash-*
+cargo fuzz run --fuzz-dir . fuzz_odata_filter artifacts/fuzz_odata_filter/crash-*
 ```
 
 ## Corpus Management
@@ -129,6 +127,11 @@ rustup install nightly
 # Use +nightly flag with cargo-fuzz commands:
 cargo +nightly fuzz run --fuzz-dir tools/fuzz fuzz_odata_filter
 ```
+
+### Linker error on macOS
+
+If an AddressSanitizer build fails with `ld: initializer pointer has no target`,
+see [inventory#90](https://github.com/dtolnay/inventory/issues/90). Run the targets on Linux in that case.
 
 ### Build failures
 

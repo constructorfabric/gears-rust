@@ -399,7 +399,7 @@ Targets live in [`tools/fuzz/fuzz_targets/`](../../tools/fuzz/fuzz_targets/); `m
 |--------|-----------|
 | `fuzz_odata_filter` | OData `$filter` parser |
 | `fuzz_odata_cursor` | Cursor pagination decoder |
-| `fuzz_odata_orderby` | Signed cursor sort keys (`ODataOrderBy::from_signed_tokens`) |
+| `fuzz_odata_orderby` | Cursor sort keys with a `+`/`-` prefix (`ODataOrderBy::from_signed_tokens`) |
 | `fuzz_http_proxy_sanitize` | HTTP proxy request sanitization |
 | `fuzz_html_parser` | HTML document reader |
 

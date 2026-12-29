@@ -626,11 +626,9 @@ Gears use [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) with [ClusterFuz
 |---|---|---|---|
 | `fuzz_odata_filter` | HIGH | OData `$filter` query parser | Implemented |
 | `fuzz_odata_cursor` | HIGH | Pagination cursor decoder (base64+JSON) | Implemented |
-| `fuzz_odata_orderby` | MEDIUM | Signed cursor sort keys (`ODataOrderBy::from_signed_tokens`) | Implemented |
+| `fuzz_odata_orderby` | MEDIUM | Cursor sort keys with a `+`/`-` prefix (`ODataOrderBy::from_signed_tokens`) | Implemented |
 | `fuzz_http_proxy_sanitize` | HIGH | OAGW request-header sanitizer | Implemented |
 | `fuzz_html_parser` | MEDIUM | HTML document parser | Implemented |
-| `fuzz_yaml_config` | HIGH | YAML configuration parser | Planned |
-| `fuzz_pdf_parser` | MEDIUM | PDF document parser | Planned |
 
 Which primary untrusted input each target covers, which inputs are not yet covered and why,
 and the crash-triage record, are tracked in [fuzz-coverage.md](./fuzz-coverage.md).
@@ -802,7 +800,7 @@ The following areas have been identified for future hardening:
    - Detecting a discarded PDP-derived `AccessScope` or an unjustified production `AccessScope::allow_all()`
    - Detecting protected service paths with no `PolicyEnforcer` gate and direct external clients that bypass OAGW
 
-6. **Fuzz target expansion** — implemented targets cover the OData parsers, the OAGW request-header sanitizer and the HTML document parser (`fuzz_odata_filter`, `fuzz_odata_cursor`, `fuzz_odata_orderby`, `fuzz_http_proxy_sanitize`, `fuzz_html_parser`); the remaining inputs without a target, and why, are tracked in [fuzz-coverage.md](./fuzz-coverage.md) §4
+6. **Fuzz target expansion** — implemented targets cover the OData `$filter`, cursor and cursor sort-key parsers, the OAGW request-header sanitizer and the HTML document parser (`fuzz_odata_filter`, `fuzz_odata_cursor`, `fuzz_odata_orderby`, `fuzz_http_proxy_sanitize`, `fuzz_html_parser`); the remaining inputs without a target, and why, are tracked in [fuzz-coverage.md](./fuzz-coverage.md) §4
 
 7. **Kani formal verification** — expand use of the [Kani Rust Verifier](https://model-checking.github.io/kani/) for proving safety properties on critical code paths (`make kani`)
 
