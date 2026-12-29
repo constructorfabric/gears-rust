@@ -1391,7 +1391,7 @@ A terminal task **MUST NOT** change state again, except by a manual retry (`dead
 | `dead_lettered` | `error`, `timed_out` (the code of the failure that sent it there) |
 | `cancelled` | `cancelled`, `forcibly_cancelled`, `superseded`, `dependency_failed` |
 
-"The task succeeded" always means `completed` with `success` or `warning`. A worker may report only `success`, `warning`, `error`, or `cancelled` (the last only after a cancel request); other codes are rejected (`400`). `timed_out`, `forcibly_cancelled`, `superseded`, and `dependency_failed` are set only by the engine.
+"The task succeeded" always means `completed` with `success` or `warning`. A worker may report only `success`, `warning`, `error`, or `cancelled` (the last only after a cancel request, or for a task type with `worker_cancel = allowed`, §5.1 *Cancel reported by the worker*); other codes are rejected (`400`). `timed_out`, `forcibly_cancelled`, `superseded`, and `dependency_failed` are set only by the engine.
 
 **Enum evolution** (applies to all engine enums: states, result codes, urgency, wait kinds, timer types, dependency modes, concurrency dimensions):
 
