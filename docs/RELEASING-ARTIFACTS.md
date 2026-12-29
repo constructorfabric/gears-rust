@@ -1,10 +1,11 @@
 # Releasing Artifacts: the Build Process per Artifact Class
 
-Status: **maintained build description**, dated **2026-12-15**, verified against commit [`22b9f3659`](https://github.com/constructorfabric/gears-rust/commit/22b9f36598d6fb8c41537960f1f022e1b8ac2a51) (branch `main`) · **Owner: CI and release maintainers** · Approval record: [Document control and record](#document-control-and-record) · Sources for every claim: [Sources](#sources) and the links in each section.
+**Owner:** CI and release maintainers · [Document control and approval](#document-control-and-record)
 
-Framework mapping: OWASP SAMM 2.2 [I-SB-A, Secure Build — Build Process Definition](https://owaspsamm.org/model/implementation/secure-build/stream-a/), Level 1 · NIST SSDF 1.1 [PO.3.1, PO.3.3](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=16) (p. 16) and [PW.6.1, PW.6.2](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=23) (p. 23) · NIST SP 800-53 Rev. 5 [SA-10](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf#page=300) (p. 300).
-
-This document describes, for each artifact class the repository publishes — **crates**, **container images** and **Helm charts** — the build steps, the tools and their versions, the security checks that run on the build, the records the build keeps, and how a published artifact is identified. It is the companion to [RELEASING.md](RELEASING.md) (the crate release flow and its policies) and [deploy/README.md](../deploy/README.md) (the image + chart pipeline and operator-side verification); one automated pipeline produces all three classes. The description is checked against the newest published release of each class — [Checking the newest release of each class](#checking-the-newest-release-of-each-class) records that check with its commands and results.
+This companion to [RELEASING.md](RELEASING.md) and [deploy/README.md](../deploy/README.md)
+describes what the workflows attempt, where to find the tool versions and how to
+check the results. The [dated record](#checking-the-newest-release-of-each-class)
+identifies the latest artifacts checked and the evidence for each.
 
 ## Table of Contents
 
@@ -19,270 +20,253 @@ This document describes, for each artifact class the repository publishes — **
 
 ## Artifact classes
 
-| Class | What is published | Published to | Built by | Identity of a published artifact |
-|---|---|---|---|---|
-| **Crate** | Every publishable workspace crate under `gears/**` and `libs/**` | crates.io ([RELEASING.md, "What gets published"](RELEASING.md#what-gets-published)), plus a git tag per crate and a GitHub Release per `gears/**` crate — the `libs/**` crates share the single `cf-gears-toolkit` Release ([RELEASING.md, "What gets a changelog and a GitHub Release"](RELEASING.md#what-gets-a-changelog-and-a-github-release)) | the `release` job of [`release-plz.yml`](../.github/workflows/release-plz.yml) | the SHA-256 checksum the registry records for the `.crate` archive, plus the per-crate git tag `<crate>-v<version>` in this repository |
-| **Container image** | One image per component with an `image` recipe in [`deploy/components.yaml`](../deploy/components.yaml) | `ghcr.io/constructorfabric/<component>` ([GHCR docs](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)) | the `image` job of [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml) | the OCI digest of the image index, a keyless [cosign](https://docs.sigstore.dev/cosign/signing/overview/) signature on that digest, and attached SBOM + provenance attestations |
-| **Helm chart** | One chart per component (gear charts, and the `toolkit-platform` umbrella) | `oci://ghcr.io/constructorfabric/charts/<component>` ([Helm OCI docs](https://helm.sh/docs/topics/registries/)) | the `chart` job of [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml) | the OCI digest reported by `helm push`, and a keyless cosign signature on that digest |
+| Class | Destination | Identity | Release records |
+|---|---|---|---|
+| Crate | [crates.io](https://crates.io/) | SHA-256 of the published `.crate` | Registry version, per-crate tag when present and [path-dependent release notes](#crates) |
+| Container image | `ghcr.io/constructorfabric/<component>` | OCI image index digest | [Image job](../.github/workflows/publish-artifacts.yml) log, build attestations and signature |
+| Helm chart | `ghcr.io/constructorfabric/charts/<component>` | OCI manifest digest | [Chart job](../.github/workflows/publish-artifacts.yml) log and signature |
 
-The components on record are the entries of [`deploy/components.yaml`](../deploy/components.yaml): an image and a chart for each gear component, a chart only for the `toolkit-platform` umbrella ([deploy/README.md, "Adding a gear"](../deploy/README.md#adding-a-gear)). Which crates reach crates.io is decided by the crate manifests alone — `apps/**`, `examples/**` and `tools/**` are configured unpublishable, and `make check-release-config` fails CI if that drifts ([RELEASING.md, "What gets published"](RELEASING.md#what-gets-published)); an image component's crate that is not published to crates.io is marked `git_only` in [`release-plz.toml`](../release-plz.toml), so release-plz versions and tags it without a crates.io publish, which is what still puts it on the publish pipeline.
+A registry push can succeed before a later step fails. Check the records for the digest or
+checksum you consume. A version tag alone does not establish what was built or signed.
 
 ## The release pipeline
 
-One push to `main` can publish all three classes in a single workflow run
-([`release-plz.yml`](../.github/workflows/release-plz.yml)):
+In the upstream repository, [release-plz.yml](../.github/workflows/release-plz.yml)
+runs on pushes to `main` and supports manual selection of `release` or `release-pr`.
 
-1. **`release` (Publish crates)** — `release-plz release` publishes every crate whose
-   manifest version is not yet on crates.io, in dependency order, and creates the git tags
-   and GitHub Releases. The job makes up to three attempts (one initial run and at most
-   two retries); a retry-safe tag snapshot and
-   collection by [`tools/scripts/release_retry.py`](../tools/scripts/release_retry.py)
-   makes an interrupted publish self-healing on the next push
-   ([RELEASING.md, "How the flow works"](RELEASING.md#how-the-flow-works)). The job
-   enters the [`ci-trusted` environment](../.github/workflows/release-plz.yml) and
-   publishes with the `CRATES_IO_TOKEN` secret; a dedicated GitHub App token
-   (`gears-rust-release`) is used for the repository API where configured.
-2. **`plan-publish` (Plan publish)** —
-   [`tools/scripts/resolve_release.py plan`](../tools/scripts/resolve_release.py) turns
-   release-plz's `releases` output into a `{component, version}` matrix, joined against
-   [`deploy/components.yaml`](../deploy/components.yaml) (non-image crates drop out).
-3. **`publish` (Publish Images & Charts)** — for each matrix entry, the reusable workflow
-   [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml) builds and
-   pushes the image ([image job](../.github/workflows/publish-artifacts.yml)) and then
-   the chart ([chart job](../.github/workflows/publish-artifacts.yml)). The
-   `toolkit-platform` umbrella has no crate, so it is published by a manual
-   `workflow_dispatch` of the same workflow ([deploy/README.md, "Platform (manual)"](../deploy/README.md#platform-manual)).
+1. **Publish crates.** The `release` job checks out the triggering revision, clears local
+   Cargo caches, prepares the [build tools](#crates) and invokes `release-plz release`.
+   It supplies `CRATES_IO_TOKEN` as the registry token. Pushes to `main` use the
+   `ci-trusted` environment. Repository API calls use the release App token when
+   available and otherwise fall back to the workflow token.
+2. **Collect results.** The job snapshots tags and retries failed attempts after waiting
+   and fetching tags. [Collection](../tools/scripts/release_retry.py) combines action
+   output with newly observed tags matching workspace packages and manifest versions.
+   A later push can retry unpublished versions. After a successful attempt, collection
+   can also create a missing tag at the commit recorded in a published archive and
+   include it in the results. It reports an unknown commit or a missing Git-only tag as
+   an error. It does not recreate a missing GitHub Release. Maintainers may need to
+   restore that record manually.
+3. **Plan and publish components.** If collection reports releases and the run was
+   not cancelled, `plan-publish` can run even after a failed release job.
+   [The planner](../tools/scripts/resolve_release.py) matches collected tags to crate
+   prefixes in [the component manifest](../deploy/components.yaml). For each match,
+   `publish` calls [publish-artifacts.yml](../.github/workflows/publish-artifacts.yml)
+   with the component, version and `latest` enabled. A
+   [manual dispatch](../deploy/README.md#releasing) can also supply a component
+   and version directly. It defaults `latest` to false.
 
-New versions reach `main` through the **Release PR**: the `release-pr` job opens or updates
-it with the version bumps and the changelog, running `cargo-semver-checks` per crate
-([RELEASING.md, "Release PR blocked by the semver check"](RELEASING.md#release-pr-blocked-by-the-semver-check)).
-Merging it is the maintainer's release decision ([RELEASING.md, "Safety checks"](RELEASING.md#safety-checks)),
-and the merge's push is what starts the publish above.
+On a push, the separate `release-pr` job waits for `release` to finish and can proceed
+after failure unless cancelled. It proposes version bumps and changelog updates.
+[Merging that PR](RELEASING.md#how-the-flow-works) normally puts new versions on
+`main`. Publication depends on the versions and existing records, not the PR label.
 
 ## Crates
 
-**Build steps.** On the merge push, the `release` job checks out the pushed commit
-([`release-plz.yml`](../.github/workflows/release-plz.yml)), cleans the runner's cargo
-state, installs the pinned toolchain, and runs `release-plz release`: for each crate whose
-manifest version is missing from crates.io, cargo packages and publishes it in dependency
-order, then the crate is tagged `<crate>-v<version>` and its GitHub Release is created
-(the records are listed below). `cargo publish` compiles every crate, so a crate that does
-not build cannot be published; the published manifest is cargo's rewritten view of the
-source commit (workspace inheritance resolved to concrete values), not a byte-copy of the
-committed file ([RELEASING.md, "Safety checks"](RELEASING.md#safety-checks)).
+**Build and checks.** [Cargo manifests](RELEASING.md#what-gets-published) determine
+registry eligibility. For eligible versions absent from crates.io, release-plz works
+in [dependency order](RELEASING.md#dependency-ordering). Cargo packages the crate,
+normalizes its manifest and builds library and binary targets for verification.
+[Publication](RELEASING.md#safety-checks) runs no test suite and does not wait for CI.
+Selected unpublishable components use [`git_only`](../release-plz.toml) to participate
+in versioning and tagging without a registry upload.
 
-**Tools and versions.** The exact version of each tool is read from the file that holds
-it — this table links that file and names what keeps the pin current, so the row does not
-repeat a value that moves:
+- [Release PR compatibility checks](RELEASING.md#release-pr-blocked-by-the-semver-check)
+  use `cargo-semver-checks` by default. Check the workspace setting and per-package
+  `semver_check` overrides in [release-plz.toml](../release-plz.toml).
+- [CI](../.github/workflows/ci.yml) skips pushes to `main` and eligible PRs that change
+  only `**/*.md` or `docs/**`. A skipped commit has no CI result of its own and
+  inherits none. Earlier results are relevant only to the extent that the
+  [tested code is unchanged](RELEASING.md#safety-checks).
+- Check individual job conditions and results for Clippy, dependency policy, tests,
+  FIPS and architecture checks. When selected, `repo-checks` runs
+  [`make check-release-config`](../tools/scripts/check_release_config.py) for
+  publication restrictions, release metadata rules and development dependency cycles.
+  [CodeQL](../.github/workflows/codeql.yml) and
+  [ClusterFuzzLite](../.github/workflows/clusterfuzzlite.yml) have separate triggers.
 
-| Tool | Version held at | Kept current by |
-|---|---|---|
-| release-plz (action) | the annotated `uses:` pin in [`release-plz.yml`](../.github/workflows/release-plz.yml) | the `github-actions` ecosystem of [`.github/dependabot.yml`](../.github/dependabot.yml) (weekly; major bumps individual, minor/patch grouped) |
-| Rust toolchain (+ `rustfmt`, `clippy`, `rust-src`) | [`rust-toolchain.toml`](../rust-toolchain.toml) — CI and the publish job install exactly it | the pinned file; a toolchain move is a reviewed change, and the Docker builder image must move with it ([`make docker-pins`](../gears-rust.mk)) |
-| Go (build-time only, FIPS crates) | the `go-version:` input in [`release-plz.yml`](../.github/workflows/release-plz.yml) | reviewed change under the [FIPS toolchain page](security/fips/TOOLCHAIN.md) bump policy |
-| protoc | the `tool:` input of the `taiki-e/install-action` step in [`release-plz.yml`](../.github/workflows/release-plz.yml) | reviewed change (no ecosystem covers an action's `tool:` input; the action's own pin is Dependabot's) |
-| actions/checkout | the `uses:` pin in [`release-plz.yml`](../.github/workflows/release-plz.yml) | the `github-actions` ecosystem (as above) |
+**Tools and versions.** Read the [workflow](../.github/workflows/release-plz.yml)
+at the run revision for action commits, the Go version range for the FIPS build and
+the `protoc` tool input. Rust comes from [rust-toolchain.toml](../rust-toolchain.toml).
+For release-plz and `cargo-semver-checks`, open `action.yml` in
+[release-plz/action](https://github.com/release-plz/action) at the commit the workflow
+pins. Check the install log for the resolved binaries when inputs are ranges or defaults.
 
-**Security checks that run.**
-
-- In the release path itself: `cargo publish` compiles every published crate, and
-  `cargo-semver-checks` runs on every Release PR per crate with changes
-  ([RELEASING.md, "Safety checks"](RELEASING.md#safety-checks),
-  ["Release PR blocked by the semver check"](RELEASING.md#release-pr-blocked-by-the-semver-check)).
-  The release configuration itself — who may be published, who gets a changelog and a
-  Release, dev-dependency cycles — is checked by `make check-release-config` in the
-  `repo-checks` job of [`ci.yml`](../.github/workflows/ci.yml)
-  ([`tools/scripts/check_release_config.py`](../tools/scripts/check_release_config.py)).
-- On the source a release is built from: CI runs on every push to `main`
-  ([`ci.yml`](../.github/workflows/ci.yml)), and the security-relevant jobs include
-  `cargo clippy` at the workspace deny level with two supply-chain steps ("No unpinned
-  database container images", "Application crypto stays behind the facade"), the
-  `security` job's `cargo-deny` check of dependency advisories and licenses, the test and
-  integration suites including the FIPS verification lanes on three platforms, the
-  architecture lints, CodeQL analysis of the Rust code, and ClusterFuzzLite fuzzing on
-  pull requests. The release workflow itself runs no tests and does not block on CI — that
-  scoping, and where CI then covers the published tip, is documented in
-  [RELEASING.md, "Safety checks"](RELEASING.md#safety-checks).
-
-**Records the build keeps.** The crates.io version record (checksum, publish timestamp,
-yank state — one example is linked in the dated record below); the per-crate git tag in
-this repository; the GitHub Release page for crates under the
-per-path changelog rule ([RELEASING.md, "What gets a changelog and a GitHub Release"](RELEASING.md#what-gets-a-changelog-and-a-github-release));
-the crate's section in [`CHANGELOG.md`](../CHANGELOG.md) under the same rule; the
-Release PR with its review trail; and the workflow run with its logs, including the
-tag snapshot and collection records of
-[`tools/scripts/release_retry.py`](../tools/scripts/release_retry.py).
-
-**How a published crate is identified.** crates.io records the SHA-256 checksum of the
-published `.crate` archive at publish time, and Cargo locks that checksum for downstream
-consumers ([Cargo book, publishing](https://doc.rust-lang.org/cargo/reference/publishing.html)).
-A consumer re-verifies a download the way the dated
-[record](#checking-the-newest-release-of-each-class) shows: read the checksum from the
-registry metadata, download the archive, compare the SHA-256. The registry checksum plus
-the repository's `<crate>-v<version>` tag pin both the distributed archive and the source
-revision a release was built from.
+**Records and verification.** The [release policy](RELEASING.md#what-gets-a-changelog-and-a-github-release)
+and [package settings](../release-plz.toml) target a `<crate>-v<version>` tag for
+each published crate. Publishable `gears/**` crates normally have separate
+[GitHub Releases](https://github.com/constructorfabric/gears-rust/releases) and
+[CHANGELOG.md](../CHANGELOG.md) sections. The `libs/**` framework shares the
+`cf-gears-toolkit` entry. See the Release PR for review history and the run log for
+publication and recovery. To identify the archive, compare its SHA-256 with the
+registry checksum as in the [dated check](#checking-the-newest-release-of-each-class).
+Check the source tag separately against the archive’s `.cargo_vcs_info.json` when
+available, including any dirty-worktree flag.
 
 ## Container images
 
-**Build steps.** For each released component, the `image` job of
-[`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml):
+**Build.** The [resolve job](../.github/workflows/publish-artifacts.yml) reads
+[component recipes](../deploy/components.yaml) at the workflow checkout.
+[Resolution](../tools/scripts/resolve_release.py) supplies the Dockerfile, build
+arguments and checkout ref. For a crate-backed component, the ref is its release tag,
+which can point to a different commit from the publishing run. The `image` job runs
+only for an image recipe. It checks out the resolved ref, prepares tags, logs in to
+GHCR and uses Buildx to push the version tag and, if requested, `latest`.
 
-1. **Resolve** — [`tools/scripts/resolve_release.py`](../tools/scripts/resolve_release.py)
-   maps the component + version (from the release matrix, or explicit inputs for a manual
-   publish) to its Dockerfile, build arguments and the git ref of its release tag
-   ([deploy/README.md, "Releasing"](../deploy/README.md#releasing)).
-2. **Build from the release tag** — the job checks out that tag ref, so an image is built
-   from the released version's source, not from whatever `main` is at build time
-   ([`publish-artifacts.yml`, `image` job](../.github/workflows/publish-artifacts.yml)).
-3. **Build and push** — Docker Buildx builds `linux/amd64` and pushes
-   `ghcr.io/constructorfabric/<component>:<version>` (plus `:latest` when the publish is
-   the automatic one), with [SLSA v1 provenance](https://slsa.dev/provenance/v1)
-   (`provenance: mode=max`) and an [SPDX](https://spdx.dev/) SBOM attached to the image as
-   attestations ([`publish-artifacts.yml`, "Build and push"](../.github/workflows/publish-artifacts.yml)).
-4. **Sign** — `cosign sign --yes` signs the pushed digest with the runner's GitHub OIDC
-   identity (keyless); the signature is stored in the registry, and the job writes the
-   signed reference to its step summary.
+**Tools and checks.** The [image job](../.github/workflows/publish-artifacts.yml)
+pins Docker actions and specifies the target platform, `provenance: mode=max` and
+`sbom: true`. Check the run log for the Buildx version. The
+[Flight Control](../deploy/docker/flight-control.Dockerfile) and
+[gear](../deploy/docker/oop-gear.Dockerfile) recipes specify base digests.
+[`make docker-pins`](../tools/scripts/ci.py) in [E2E](../.github/workflows/e2e.yml)
+rejects missing digest pins in the checked Dockerfiles and warns on Rust builder
+version drift. Check the [CI results](#crates) for the actual source revision.
+Neither a passing CI run nor an attestation format is enforced by the image job.
 
-**Tools and versions.** As with crates, the exact version is read from the file that
-holds it:
+**Records and verification.** The job requests build attestations, signs the pushed
+digest with keyless cosign and writes the signed reference to its step summary.
+Inspect the [registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+index and the attestation manifest for the actual predicates. Both image and chart jobs
+request `packages: write` for publication and `id-token: write` for signing. Both install
+cosign with [cosign-installer](https://github.com/sigstore/cosign-installer). Without a
+`cosign-release` input, the version is the default in the installer’s `action.yml` at the
+commit the [workflow](../.github/workflows/publish-artifacts.yml) pins. Read the workflow
+at the revision of the run being checked.
 
-| Tool | Version held at | Kept current by |
-|---|---|---|
-| docker/build-push-action, docker/metadata-action, docker/setup-buildx-action, docker/login-action | the annotated `uses:` pins in [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml) | the `github-actions` ecosystem of [`.github/dependabot.yml`](../.github/dependabot.yml) |
-| cosign | installed by the pinned `sigstore/cosign-installer` action in [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml) | the `github-actions` ecosystem (the installer step pins the cosign release it fetches) |
-| Base images | the digest-pinned `FROM` lines of [`deploy/docker/flight-control.Dockerfile`](../deploy/docker/flight-control.Dockerfile) and [`deploy/docker/oop-gear.Dockerfile`](../deploy/docker/oop-gear.Dockerfile) | digest pinning enforced by `make docker-pins` (fails CI on an unpinned `FROM`); the `docker` ecosystem of dependabot.yml refreshes the digests weekly as one grouped PR, while the `rust` builder version is excluded there and moves by hand together with [`rust-toolchain.toml`](../rust-toolchain.toml), which `make docker-pins` checks it against |
+To require the publishing workflow on `main`, set `ARTIFACT` to the image or chart
+repository **with its digest** (`repository@sha256:…`) and run:
 
-The job needs `id-token: write` for the OIDC-based signing and `packages: write` for the
-push ([`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml)).
+```bash
+cosign verify "$ARTIFACT" \
+  --certificate-identity 'https://github.com/constructorfabric/gears-rust/.github/workflows/publish-artifacts.yml@refs/heads/main' \
+  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com'
+```
 
-**Security checks that run.** The base images are digest-pinned and `make docker-pins`
-fails CI on an unpinned `FROM` (and warns when the builder tag drifts from
-[`rust-toolchain.toml`](../rust-toolchain.toml)) — the check runs in the
-[`e2e.yml`](../.github/workflows/e2e.yml) workflow
-([`gears-rust.mk`](../gears-rust.mk), [`tools/scripts/ci.py`](../tools/scripts/ci.py)).
-The built source is the release tag's tree (step 2 above), which `main`'s CI has covered
-as described under [Crates](#crates). At build time, provenance and an SBOM are attached;
-at publish time, the digest is cosign-signed keylessly, which binds the artifact to the
-signing workflow's identity. `helm lint`/`template` (chart side) run per PR in
-[`helm.yml`](../.github/workflows/helm.yml).
-
-**Records the build keeps.** The GHCR package page with its versions and digests
-([`flight-control`](https://github.com/constructorfabric/gears-rust/pkgs/container/flight-control));
-the attestation manifests in the registry (in-toto statements with the SPDX document and
-the SLSA v1 provenance); the cosign signature manifest in the registry; the workflow run
-with its logs and the `Signed …` step summary; and the release run of
-[`release-plz.yml`](../.github/workflows/release-plz.yml) that maps the release to the
-published components.
-
-**How a published image is identified.** The immutable identity is the OCI digest of the
-image index; the version tag points at it. The signature is verified against the signer
-identity and OIDC issuer (no key to distribute) —
-[deploy/README.md, "Verifying signatures"](../deploy/README.md#verifying-signatures).
-The signer identity is the publishing workflow itself
-(`.github/workflows/publish-artifacts.yml@refs/heads/main` on this repository) and the
-issuer is GitHub Actions (`token.actions.githubusercontent.com`). The SBOM and provenance
-are inspected with `docker buildx imagetools inspect <image>`
-([deploy/README.md, "Verifying signatures"](../deploy/README.md#verifying-signatures)).
+This checks the signer’s workflow ref, which is distinct from the source checkout tag.
+An identity pattern that stops before the ref accepts every ref of that workflow. The
+exact identity above accepts only `main`.
 
 ## Helm charts
 
-**Build steps.** The `chart` job of [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml)
-runs after the image job succeeded (a chart that deploys an image is not published for a
-release whose image failed):
+**Build.** The [chart job](../.github/workflows/publish-artifacts.yml) requires a
+successful resolution, a chart and a run that has not been cancelled. An image job
+failure blocks it. A skipped image job is allowed for the chart-only
+[`toolkit-platform` umbrella](../deploy/README.md#platform-manual). The umbrella
+has no crate tag, so [resolution](../tools/scripts/resolve_release.py) leaves the
+checkout ref empty and checkout uses the dispatch revision.
 
-1. Install the pinned Helm and cosign, log in to GHCR.
-2. Vendor the `toolkit-common` library chart into every dependent chart with
-   [`tools/scripts/update-helm-deps.sh`](../tools/scripts/update-helm-deps.sh)
-   ([deploy/README.md, "Helm charts"](../deploy/README.md#helm-charts)).
-3. For a gear chart, stamp `image.tag` to the release version (the committed value is a
-   placeholder); the umbrella keeps its committed pins.
-4. `helm package --version <v> --app-version <v>`, then `helm push` to
-   `oci://ghcr.io/constructorfabric/charts`; the job reads the digest from the push output
-   and fails if `helm push` did not report one.
-5. `cosign sign --yes` signs that digest, keylessly as with images.
+1. Check out the resolved source, install Helm and cosign, and log in to GHCR.
+2. [Update dependencies](../tools/scripts/update-helm-deps.sh) for discovered gear
+   charts using `toolkit-common`, then for the umbrella.
+3. For an image-bearing component, set `image.tag` in the chart values to the release
+   version. Package with that version as both chart version and app version.
+4. Push to the [Helm OCI registry](https://helm.sh/docs/topics/registries/).
+   The job fails if it extracts no digest from the push output. It logs the pushed
+   reference, signs the digest and records the signed reference in the step summary.
 
-**Tools and versions.** As with the other classes, the exact version is read from the
-file that holds it:
+**Tools and checks.** The [publish workflow](../.github/workflows/publish-artifacts.yml)
+and [Helm checks](../.github/workflows/helm.yml) each specify their Helm version
+and verify the downloaded archive against their own SHA-256. The publish job uses
+runner-provided `yq` and the [cosign installer default](#container-images).
+The separate Helm workflow runs on manual dispatch and on PRs to `main` that match its
+path filter. It lints discovered charts but renders only the umbrella and Flight Control
+configurations. Publishing does not wait for those checks.
 
-| Tool | Version held at | Kept current by |
-|---|---|---|
-| Helm | the `HELM_VERSION` / `HELM_SHA256` constants of the chart job in [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml) and of [`helm.yml`](../.github/workflows/helm.yml) — the download is checked against the SHA at install | reviewed change (a run-step download is outside every ecosystem; the two workflows' constants must move together) |
-| cosign | installed by the pinned `sigstore/cosign-installer` action (as with images) | the `github-actions` ecosystem of [`.github/dependabot.yml`](../.github/dependabot.yml) |
-| yq | the runner image (the workflow installs or pins nothing) | the GitHub runner image releases |
-
-**Security checks that run.** `helm lint` and `helm template` run on the library, umbrella
-and every gear chart on pull requests ([`helm.yml`](../.github/workflows/helm.yml));
-the vendoring script runs on every build (step 2); the digest guard (step 4) fails the job
-when the pushed chart digest is not reported; and the chart digest is cosign-signed
-(keyless). The chart's `image.tag` is stamped to the release being published, so a chart
-and its image name the same version
-([`publish-artifacts.yml`, chart job](../.github/workflows/publish-artifacts.yml)).
-
-**Records the build keeps.** The chart OCI artifact under `charts/<component>` in GHCR,
-pushed by the job ([`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml));
-the digest line in the workflow log (enforced by the job); the cosign signature manifest
-in the registry; and the workflow run with its logs and step summary.
-
-**How a published chart is identified.** The digest reported by `helm push` is the
-identity, and the signature is verified the same way as images, against the `charts/`
-path ([deploy/README.md, "Verifying signatures"](../deploy/README.md#verifying-signatures)).
+**Records and verification.** Use the chart’s own GHCR digest under `charts/<component>`
+and the [exact signer check](#container-images). The stamped image tag is a version
+reference. Verify the corresponding image digest separately.
 
 ## Checking the newest release of each class
 
-The newest release of each class, as of **2026-12-15**, and the checks this document's
-description was verified with. How "newest" was determined:
+### 2026-12-29 — crates
 
-- **Crate class** — the repository's newest 100 GitHub Releases break down by day as 94
-  on 2026-12-09 — the newest 2026-12-09T22:50:18Z — and 6 on 2026-12-03, none newer
-  (check: `gh api 'repos/constructorfabric/gears-rust/releases?per_page=100'`, grouping
-  `created_at` by day). GitHub Releases cover the `gears/**` crates one per crate, while
-  every `libs/**` crate is folded into the single `cf-gears-toolkit` release and has no
-  Release of its own ([RELEASING.md, "What gets a changelog and a GitHub Release"](RELEASING.md#what-gets-a-changelog-and-a-github-release)),
-  so the crates.io record of every publishable `libs/**` crate of
-  [`release-plz.toml`](../release-plz.toml) was read too (2026-12-16). The newest
-  crates.io publish time of the batch, and overall, is
-  `cf-gears-le-issue-admission-plugin` `0.1.7` at
-  2026-12-09T22:50:16Z ([registry metadata](https://crates.io/api/v1/crates/cf-gears-le-issue-admission-plugin/0.1.7)),
-  then the registry metadata per crate; the newest `libs/**` publish is
-  `cf-gears-toolkit-durable-execution` `0.2.3` at
-  2026-12-09T22:47:07Z ([registry metadata](https://crates.io/api/v1/crates/cf-gears-toolkit-durable-execution/0.2.3)),
-  earlier than it.
-- **Image and chart classes** — the newest publish run
-  ([run 48408614904](https://github.com/constructorfabric/gears-rust/actions/runs/48408614904),
-  started 2026-12-09T21:23Z) built the images and charts of `api-contracts` `0.1.9`,
-  `api-contracts-consumer` `0.1.9`, `hello` `0.1.9` and `flight-control` `0.1.10`, all
-  green; the GHCR tag lists of those packages show these as the newest version tags; the
-  actions list of [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml)
-  shows no manual dispatch run. Check: `gh api repos/constructorfabric/gears-rust/actions/runs/48408614904/jobs`,
-  the `tags/list` call of each package, and
-  `gh api repos/constructorfabric/gears-rust/actions/workflows/publish-artifacts.yml/runs`.
-
-| Class | Artifact checked | Identity recorded | Check run on 2026-12-15 | Result |
-|---|---|---|---|---|
-| Crate | `cf-gears-le-issue-admission-plugin` `0.1.7`, published 2026-12-09T22:50:16Z | registry checksum `61b119da7729b60e89f0c015793c6bc6d82366ccbcbcd83cb659696d01e6f46c` | the crate check below, on the [registry metadata](https://crates.io/api/v1/crates/cf-gears-le-issue-admission-plugin/0.1.7) and the downloaded archive | the SHA-256 of the downloaded `.crate` equals the registry checksum; version not yanked |
-| Image | `ghcr.io/constructorfabric/flight-control:0.1.10` | index digest `sha256:f0eabd364245ed3ab59d1db7b48077ce2bf4ff1f0341e0ef7d4e1865347c059d`, amd64 child `sha256:a79bc84decde8d574239e8cde3916d523bb056f39fd0a4febe6ec730854896af` | `docker buildx imagetools inspect` (index, attestation manifest, layer predicate types) and the [Container images](#container-images) signature check | signature verified against the live Sigstore trust root; the attestation manifest carries two in-toto statement layers — an [SPDX](https://spdx.dev/) document and [SLSA v1 provenance](https://slsa.dev/provenance/v1); the signing certificate's SAN names the publishing workflow at `refs/heads/main` (see [Container images](#container-images)), the OIDC issuer is GitHub Actions, and the signature carries a Rekor transparency-log entry |
-| Chart | `ghcr.io/constructorfabric/charts/flight-control:0.1.10` | digest `sha256:f386d3edcc0e2fcf30f0196aaced60b1223c1afb01e16beb55bc50d46cd0cadf` | the [Helm charts](#helm-charts) signature check | signature verified, same signer identity and issuer as the image |
-
-The crate check, as run on 2026-12-15:
+At [the reviewed revision](https://github.com/constructorfabric/gears-rust/tree/7054f408464ae630d0481acc86b784da64a67b7e),
+Cargo reported 94 publishable `gears/**` and 36 publishable `libs/**` packages.
+All 130 had records in the [crates.io index](https://index.crates.io/config.json).
+The check compared the latest `pubtime` across all versions of each name, including yanked
+versions, independently of GitHub Releases. All names at this revision use the
+four-or-more-character index layout. Run from the workspace root in Bash:
 
 ```bash
-curl -fsSL https://crates.io/api/v1/crates/cf-gears-le-issue-admission-plugin/0.1.7 | jq -r .version.checksum
-curl -fsSL -o crate.crate https://static.crates.io/crates/cf-gears-le-issue-admission-plugin/cf-gears-le-issue-admission-plugin-0.1.7.crate
-shasum -a 256 crate.crate    # equal to the registry checksum
+set -euo pipefail
+cargo metadata --no-deps --format-version 1 |
+  jq -r '.packages[] | select(.publish != []) | .name' |
+  while read -r name; do
+    path="${name:0:2}/${name:2:2}/$name"
+    curl --retry 3 -fsSL "https://index.crates.io/$path" |
+      jq -ser --arg n "$name" '
+        if length > 0 and all(.[]; .name==$n and .pubtime!=null)
+        then max_by(.pubtime) | [.pubtime,.name,.vers,.cksum,.yanked] | @tsv
+        else error($n) end'
+  done | LC_ALL=C sort -r
 ```
 
-Records behind the table: the release page
-([`cf-gears-le-issue-admission-plugin-v0.1.7`](https://github.com/constructorfabric/gears-rust/releases/tag/cf-gears-le-issue-admission-plugin-v0.1.7)),
-the [crate registry metadata](https://crates.io/api/v1/crates/cf-gears-le-issue-admission-plugin/0.1.7)
-and [archive](https://static.crates.io/crates/cf-gears-le-issue-admission-plugin/cf-gears-le-issue-admission-plugin-0.1.7.crate),
-the [publish run](https://github.com/constructorfabric/gears-rust/actions/runs/48408614904),
-the [flight-control image package](https://github.com/constructorfabric/gears-rust/pkgs/container/flight-control),
-and the image release tag `cf-gears-flight-control-v0.1.10` at
-[`dc4ad4ed1`](https://github.com/constructorfabric/gears-rust/commit/dc4ad4ed1e37385a246a384799d215eef68bd0d4).
+The latest `libs/**` publication was
+[`cf-gears-toolkit-durable-execution` 0.3.1](https://crates.io/api/v1/crates/cf-gears-toolkit-durable-execution/0.3.1)
+at 2026-12-25T01:51:36Z. The newest in `gears/**` **and overall** was
+[`cf-gears-vault-credstore-plugin` 0.1.0](https://crates.io/api/v1/crates/cf-gears-vault-credstore-plugin/0.1.0)
+at **2026-12-29T16:34:47Z** (index precision), not yanked.
+The downloaded archive matched the registry SHA-256
+`749ab143de3f9660f8885cd28151928e9568c790fe1caf92447f9860b178731a`.
+Its source metadata and [tag](https://github.com/constructorfabric/gears-rust/releases/tag/cf-gears-vault-credstore-plugin-v0.1.0)
+both identify [the commit](https://github.com/constructorfabric/gears-rust/commit/bebb265edc9e1865856b688661287b4a725d4a88)
+of [run 52563162970](https://github.com/constructorfabric/gears-rust/actions/runs/52563162970).
+The release-plz action pinned at that commit
+[defaults to release-plz `0.5.0`](https://github.com/release-plz/action/blob/9e6a522cd311cdbedafbbb111a9aa82d2f97f90b/action.yml).
 
-A second sample, the `hello:0.1.9` image of the same run, verified with the same
-signature check. The results apply to the artifacts named above; the commands re-run on
-any version of any component.
+```bash
+n=cf-gears-vault-credstore-plugin
+v=0.1.0
+archive=$(mktemp)
+curl -fsSL "https://static.crates.io/crates/$n/$n-$v.crate" -o "$archive"
+shasum -a 256 "$archive"   # compare with the index checksum above
+tar -xzOf "$archive" "$n-$v/.cargo_vcs_info.json"
+gh api "repos/constructorfabric/gears-rust/commits/$n-v$v" --jq .sha
+```
+
+### 2026-12-29 — images and charts
+
+By successful job completion time, the last image and chart were both
+`event-broker` 0.6.1 in [run 51694465330, attempt 2](https://github.com/constructorfabric/gears-rust/actions/runs/51694465330/attempts/2),
+at 2026-12-25T02:15:22Z and 02:15:51Z respectively. The 23 later release runs
+through [52569106025](https://github.com/constructorfabric/gears-rust/actions/runs/52569106025)
+had no image or chart jobs at the check. No direct dispatch runs were listed.
+Compare the job lists for each candidate run, including retries:
+
+```bash
+api=repos/constructorfabric/gears-rust/actions
+gh api "$api/workflows/release-plz.yml/runs?per_page=100" --jq '.workflow_runs[].id'
+gh api "$api/workflows/publish-artifacts.yml/runs" --jq .total_count
+run=51694465330
+gh api "$api/runs/$run/jobs?filter=all&per_page=100" --paginate \
+  --jq '.jobs[] | [.name,.conclusion,.completed_at] | @tsv'
+```
+
+The [source tag](https://github.com/constructorfabric/gears-rust/tree/cf-gears-event-broker-server-v0.6.1)
+points to [a089bb948](https://github.com/constructorfabric/gears-rust/commit/a089bb94895b8aa6b73b3d1d5d1f50de957fc147),
+distinct from the [workflow revision](https://github.com/constructorfabric/gears-rust/blob/aa17dd18c99d2569fcf7e494a46deb6be9cf2293/.github/workflows/publish-artifacts.yml).
+Both digests passed the [exact main-ref signature check](#container-images).
+The installer pinned at that workflow revision
+[defaults to cosign `v3.1.5`](https://github.com/sigstore/cosign-installer/blob/881c63bd87e38389154debd8331404ce7ca8a3ab/action.yml).
+
+| Artifact | Digest verified |
+|---|---|
+| `ghcr.io/constructorfabric/event-broker:0.6.1` | `sha256:4d50f27b88b2ae51a371b44005491a5fe465b511207fd544cffcf72ba8753052` |
+| `ghcr.io/constructorfabric/charts/event-broker:0.6.1` | `sha256:3bdeb9d7803648d5a8193e5893630640d95cd776ad0286dd752bd0d45c6a1b52` |
+
+The image index listed a `linux/amd64` manifest and an attestation manifest.
+The latter’s layer annotations identified [SPDX](https://spdx.dev/) and
+[SLSA provenance v1](https://slsa.dev/provenance/v1) predicates. This checks
+their presence, not their contents.
+
+```bash
+image=ghcr.io/constructorfabric/event-broker
+docker buildx imagetools inspect "$image:0.6.1"
+docker buildx imagetools inspect ghcr.io/constructorfabric/charts/event-broker:0.6.1
+docker buildx imagetools inspect --raw \
+  "$image@sha256:c718afa83f814f9dd8a18b048007bfb06e3eabbcea1bda4908476ab26cba1f09" |
+  jq '.layers[].annotations'
+```
 
 ## Document control and record
 
@@ -294,49 +278,16 @@ any version of any component.
 | Acknowledgement | Review and approval of the adopting pull request by the CI and release maintainers is the recorded acknowledgement; the merge commit carries its date. |
 | Review cadence | Once a quarter, CI and release maintainers review [release workflow changes](../.github/workflows/) since the last review, reconcile the build descriptions and repeat the checks above against the newest release of each class. Keep each result in a separate dated record with the release and run links. |
 | Between reviews | Follow the [release pipeline](#the-release-pipeline) links to the workflows at the commit of the publishing run. Verify the artifact against its own build records. If evidence for a changed step is missing or predates the change, leave the changed step unverified until a run demonstrates it. |
-| Frameworks | [OWASP SAMM 2.2, I-SB-A](https://owaspsamm.org/model/implementation/secure-build/stream-a/), Level 1; [NIST SSDF 1.1, PO.3.1 / PO.3.3 (p. 16)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=16), [PW.6.1 / PW.6.2 (p. 23)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=23); [NIST SP 800-53 Rev. 5, SA-10 (p. 300)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf#page=300) |
+| Frameworks | [OWASP SAMM, I-SB-A](https://owaspsamm.org/model/implementation/secure-build/stream-a/), Level 1; [NIST SSDF, PO.3.1 / PO.3.3 (p. 16)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=16), [PW.6.1 / PW.6.2 (p. 23)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=23); [NIST SP 800-53, SA-10 (p. 300)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf#page=300) |
 
 ## Sources
 
-Every factual statement above links its source inline: the workflow files, scripts and
-manifests that define the pipeline for process claims, and the registry, repository and
-standards pages for release and identity claims. The sources behind the sections:
+For a specific release, use the workflow files and scripts linked above at the run’s
+revision, the source tree at the resolved checkout and the logs for that attempt.
+Check [Dependabot configuration](../.github/dependabot.yml) for update coverage.
+An action pin alone does not establish every tool version installed by that action.
 
-- Pipeline definitions: [`release-plz.yml`](../.github/workflows/release-plz.yml),
-  [`publish-artifacts.yml`](../.github/workflows/publish-artifacts.yml),
-  [`release-plz.toml`](../release-plz.toml),
-  [`deploy/components.yaml`](../deploy/components.yaml),
-  [`tools/scripts/resolve_release.py`](../tools/scripts/resolve_release.py),
-  [`tools/scripts/release_retry.py`](../tools/scripts/release_retry.py),
-  [`tools/scripts/update-helm-deps.sh`](../tools/scripts/update-helm-deps.sh)
-- Repository documentation: [RELEASING.md](RELEASING.md) (flow, publish rules, safety
-  checks, semver check), [deploy/README.md](../deploy/README.md) (chart layout,
-  automatic and manual releases, signature verification),
-  [CHANGELOG.md](../CHANGELOG.md)
-- Build inputs: [`rust-toolchain.toml`](../rust-toolchain.toml),
-  [`deploy/docker/flight-control.Dockerfile`](../deploy/docker/flight-control.Dockerfile),
-  [`deploy/docker/oop-gear.Dockerfile`](../deploy/docker/oop-gear.Dockerfile),
-  [`gears-rust.mk`](../gears-rust.mk) (`make docker-pins`, `make check-release-config`),
-  [`tools/scripts/check_release_config.py`](../tools/scripts/check_release_config.py),
-  [`tools/scripts/ci.py`](../tools/scripts/ci.py)
-- CI checks on the built source: [`ci.yml`](../.github/workflows/ci.yml) (clippy with
-  the container-pin and crypto-facade steps, cargo-deny, test/FIPS/architecture-lint jobs),
-  [`codeql.yml`](../.github/workflows/codeql.yml),
-  [`clusterfuzzlite.yml`](../.github/workflows/clusterfuzzlite.yml),
-  [`helm.yml`](../.github/workflows/helm.yml),
-  [`e2e.yml`](../.github/workflows/e2e.yml) (docker-pins job)
-- Release records (the dated snapshot's records are linked in
-  [Checking the newest release of each class](#checking-the-newest-release-of-each-class)):
-  [repository releases](https://github.com/constructorfabric/gears-rust/releases),
-  [dependabot.yml](../.github/dependabot.yml) (the `docker`, `github-actions` and `cargo`
-  ecosystems behind the version rows)
-- Standards: [OWASP SAMM 2.2, I-SB-A](https://owaspsamm.org/model/implementation/secure-build/stream-a/);
-  [NIST SP 800-218 (SSDF 1.1)](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf),
-  [PO.3.1 / PO.3.3, p. 16](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=16),
-  [PW.6.1 / PW.6.2, p. 23](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-218.pdf#page=23);
-  [NIST SP 800-53 Rev. 5, SA-10, p. 300](https://nvlpubs.nist.gov/nistpubs/SpecialPublications/NIST.SP.800-53r5.pdf#page=300);
-  [SLSA provenance v1](https://slsa.dev/provenance/v1); [SPDX](https://spdx.dev/);
-  [Sigstore cosign keyless signing](https://docs.sigstore.dev/cosign/signing/overview/);
-  [Cargo book, publishing](https://doc.rust-lang.org/cargo/reference/publishing.html);
-  [GitHub Container Registry](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry);
-  [Helm OCI registries](https://helm.sh/docs/topics/registries/)
+- [Release workflow history](https://github.com/constructorfabric/gears-rust/actions/workflows/release-plz.yml)
+- [Image and chart workflow history](https://github.com/constructorfabric/gears-rust/actions/workflows/publish-artifacts.yml)
+- [Cargo publishing](https://doc.rust-lang.org/cargo/reference/publishing.html)
+- [Cosign signing](https://docs.sigstore.dev/cosign/signing/overview/)
