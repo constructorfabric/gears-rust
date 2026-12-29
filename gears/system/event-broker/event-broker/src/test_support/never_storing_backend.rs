@@ -6,11 +6,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use event_broker_sdk::api::Position;
 use event_broker_sdk::backend::{
-    AppendRequest, Appended, Backend, BackendError, Dedup, LogClaim, Provisioning, TopicPartition,
-    TopicSpec, Wait, Watch,
+    AppendRequest, Appended, Backend, BackendError, Dedup, LogClaim, Phase, Provisioning,
+    TopicPartition, TopicSpec, Wait, Watch,
 };
 use event_broker_sdk::models::{Event, PartitionRange, TopicSegment};
 use event_broker_sdk::sequence::Sequence;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 /// Delegates everything to a real backend except `append`, which never
@@ -83,6 +84,10 @@ impl Backend for NeverStoringBackend {
 
     async fn start(&self) -> Result<(), BackendError> {
         self.inner.start().await
+    }
+
+    fn phase(&self) -> watch::Receiver<Phase> {
+        self.inner.phase()
     }
 
     async fn stop(&self, deadline: CancellationToken) {

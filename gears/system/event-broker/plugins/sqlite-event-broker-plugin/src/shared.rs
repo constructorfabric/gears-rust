@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use event_broker_sdk::GtsInstanceId;
-use event_broker_sdk::backend::{BackendError, Partition, Role, TopicPartition};
+use event_broker_sdk::backend::{BackendError, Partition, Phase, Role, TopicPartition};
 use sqlx::SqlitePool;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::error::{self, Operation};
@@ -40,6 +41,8 @@ pub struct Shared {
     /// The node role this instance runs under.
     pub role: Role,
     opened: OnceLock<Opened>,
+    /// `Started` from the moment `opened` is set.
+    phase: watch::Sender<Phase>,
     topics: RwLock<HashMap<GtsInstanceId, KnownTopic>>,
 }
 
@@ -50,6 +53,7 @@ impl Shared {
             settings,
             role,
             opened: OnceLock::new(),
+            phase: watch::Sender::new(Phase::Starting),
             topics: RwLock::default(),
         })
     }
@@ -64,7 +68,14 @@ impl Shared {
     pub fn set_opened(&self, opened: Opened) {
         if self.opened.set(opened).is_err() {
             tracing::warn!("sqlite event-broker backend: opened twice; keeping the first pool");
+        } else {
+            self.phase.send_replace(Phase::Started);
         }
+    }
+
+    /// Watches whether startup has opened the file.
+    pub fn phase(&self) -> watch::Receiver<Phase> {
+        self.phase.subscribe()
     }
 
     /// The open file, or `Unavailable` while startup has not opened it.

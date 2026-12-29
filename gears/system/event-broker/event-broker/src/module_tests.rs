@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use axum::routing::post;
 use cluster_sdk::cache::ClusterCacheBackend;
 use cluster_sdk::dto::{ProfileDescriptor, ProfileHealth};
 use cluster_sdk::leader::LeaderElectionBackend;
@@ -16,6 +17,7 @@ use cluster_sdk::lock::DistributedLockBackend;
 use cluster_sdk::{ClusterClient, ClusterError};
 use http_body_util::BodyExt;
 use serde_json::json;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use toolkit::api::OpenApiRegistry;
 use toolkit::api::operation_builder::OperationSpec;
@@ -29,12 +31,16 @@ use uuid::Uuid;
 
 use super::{BACKEND_STOP_GRACE, EventBrokerModule, Supervisor, start_backends, stop_backends};
 use crate::ExternallyManagedDirectoryPresence;
+use crate::api::rest::{routes, startup_gate};
 use crate::config::{DeploymentMode, EventBrokerConfig, RegistrationConfig};
+use crate::domain::backend::Name;
 use crate::domain::cluster::EventBrokerCluster;
+use crate::infra::backend::Startup;
+use crate::infra::dispatcher::DispatcherState;
 use crate::test_support::gear_db::ScratchSqlite;
 use crate::test_support::module_boot::StaticConfigProvider;
 use event_broker_sdk::backend::{
-    AppendRequest, Appended, Backend, BackendError, Dedup, LogClaim, Provisioning, Role,
+    AppendRequest, Appended, Backend, BackendError, Dedup, LogClaim, Phase, Provisioning, Role,
     TopicPartition, TopicSpec, Wait, Watch,
 };
 use event_broker_sdk::models::Event;
@@ -367,7 +373,10 @@ enum DirectoryCall {
 
 #[derive(Default)]
 struct RecordingDirectory {
+    /// Fails every registration, after recording it.
+    refuses: bool,
     journal: Mutex<Vec<DirectoryCall>>,
+    registered: tokio::sync::Notify,
     heartbeat: tokio::sync::Notify,
 }
 
@@ -405,6 +414,10 @@ impl DirectoryClient for RecordingDirectory {
                 rest_endpoint: info.rest_endpoint,
                 labels: info.labels,
             });
+        self.registered.notify_one();
+        if self.refuses {
+            anyhow::bail!("the directory refused");
+        }
         Ok(toolkit::directory::RegisterAck {
             lease: toolkit::directory::RegistrationLease {
                 session_id,
@@ -475,19 +488,19 @@ async fn embedded_roles_register_heartbeat_and_deregister_with_the_same_identity
                 advertise_addr: None,
             }
             .into(),
+            startup: Startup::empty().into(),
             ..EventBrokerModule::default()
         };
         let cancel = CancellationToken::new();
         let mut supervisor = Supervisor::new(cancel.child_token());
         let epoch = tokio::time::Instant::now();
 
-        tokio::time::timeout(
-            BOUND,
-            module.start_directory_presence(&mut supervisor, mode),
-        )
-        .await
-        .expect("presence startup is bounded")
-        .expect("embedded registration succeeds");
+        module
+            .start_directory_presence(&mut supervisor, mode)
+            .expect("the presence worker starts");
+        tokio::time::timeout(BOUND, directory.registered.notified())
+            .await
+            .expect("embedded registration succeeds");
         let initial_calls = directory.journal.lock().expect("directory journal").clone();
         let [DirectoryCall::Register { instance_id, .. }] = initial_calls.as_slice() else {
             panic!("{mode:?} registers once on entry: {initial_calls:?}");
@@ -558,6 +571,264 @@ async fn embedded_roles_register_heartbeat_and_deregister_with_the_same_identity
     }
 }
 
+/// An embedded instance of `mode` reached at `address`, whose one storage
+/// backend is `main`; and what publishes that backend's phase.
+fn starting_instance(
+    mode: DeploymentMode,
+    hub: &Arc<ClientHub>,
+    address: &str,
+) -> (EventBrokerModule, watch::Sender<Phase>) {
+    let (main, phase) = watch::channel(Phase::Starting);
+    let name = Name::parse("main").expect("a valid registry name");
+    let module = EventBrokerModule {
+        mode: mode.into(),
+        client_hub: Arc::clone(hub).into(),
+        registration: RegistrationConfig {
+            listen_addr: address.to_owned(),
+            advertise_addr: None,
+        }
+        .into(),
+        startup: Arc::new(Startup::new(vec![(name, phase)])).into(),
+        ..EventBrokerModule::default()
+    };
+    (module, main)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_starting_instance_registers_once_its_backends_have_started() {
+    for (mode, gear) in [
+        (DeploymentMode::ClusterIngest, "event-broker-ingest"),
+        (DeploymentMode::ClusterDelivery, "event-broker-delivery"),
+    ] {
+        let directory = Arc::new(RecordingDirectory::default());
+        let hub = Arc::new(ClientHub::new());
+        hub.register::<dyn DirectoryClient>(directory.clone());
+        let (module, main) = starting_instance(mode, &hub, "127.0.0.1:8080");
+        let cancel = CancellationToken::new();
+        let mut supervisor = Supervisor::new(cancel.child_token());
+        module
+            .start_directory_presence(&mut supervisor, mode)
+            .expect("the presence worker starts");
+        let mut supervised = std::pin::pin!(supervisor.supervise());
+
+        // The paused clock moves only once the worker has nothing left to do.
+        tokio::select! {
+            biased;
+            result = &mut supervised => panic!("{mode:?}: the worker ended early: {result:?}"),
+            () = tokio::time::sleep(Duration::from_secs(60)) => {}
+        }
+        assert_eq!(
+            *directory.journal.lock().expect("directory journal"),
+            [],
+            "{mode:?}"
+        );
+
+        main.send_replace(Phase::Started);
+        tokio::time::timeout(BOUND, directory.registered.notified())
+            .await
+            .expect("the start wakes the registration");
+        cancel.cancel();
+        tokio::time::timeout(BOUND, supervised)
+            .await
+            .expect("presence shutdown is bounded")
+            .expect("presence shuts down cleanly");
+
+        let calls = directory.journal.lock().expect("directory journal").clone();
+        let [DirectoryCall::Register { instance_id, .. }, _] = calls.as_slice() else {
+            panic!("{mode:?} registers, then deregisters: {calls:?}");
+        };
+        assert_eq!(
+            calls,
+            [
+                DirectoryCall::Register {
+                    gear: gear.to_owned(),
+                    instance_id: instance_id.clone(),
+                    grpc_services: vec![],
+                    version: None,
+                    rest_endpoint: Some(ServiceEndpoint {
+                        route_valid_until: None,
+                        uri: "http://127.0.0.1:8080".to_owned(),
+                    }),
+                    labels: BTreeMap::new(),
+                },
+                DirectoryCall::Deregister(gear.to_owned(), instance_id.clone()),
+            ],
+            "{mode:?}"
+        );
+    }
+}
+
+/// Also when the last backend starts just as the stop arrives.
+#[tokio::test(start_paused = true)]
+async fn a_stop_while_the_backends_start_makes_no_directory_call() {
+    for started_with_the_stop in [false, true] {
+        let directory = Arc::new(RecordingDirectory::default());
+        let hub = Arc::new(ClientHub::new());
+        hub.register::<dyn DirectoryClient>(directory.clone());
+        let mode = DeploymentMode::ClusterDelivery;
+        let (module, main) = starting_instance(mode, &hub, "127.0.0.1:8080");
+        let cancel = CancellationToken::new();
+        let mut supervisor = Supervisor::new(cancel.child_token());
+        module
+            .start_directory_presence(&mut supervisor, mode)
+            .expect("the presence worker starts");
+
+        cancel.cancel();
+        if started_with_the_stop {
+            main.send_replace(Phase::Started);
+        }
+
+        tokio::time::timeout(BOUND, supervisor.supervise())
+            .await
+            .expect("the stop ends the wait for the backends")
+            .expect("a stop is no failure");
+        assert_eq!(
+            *directory.journal.lock().expect("directory journal"),
+            [],
+            "started with the stop: {started_with_the_stop}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_registration_ends_the_supervised_workers_with_its_error() {
+    let directory = Arc::new(RecordingDirectory {
+        refuses: true,
+        ..RecordingDirectory::default()
+    });
+    let hub = Arc::new(ClientHub::new());
+    hub.register::<dyn DirectoryClient>(directory);
+    let mode = DeploymentMode::ClusterIngest;
+    let (module, main) = starting_instance(mode, &hub, "127.0.0.1:8080");
+    let mut supervisor = Supervisor::new(CancellationToken::new());
+    module
+        .start_directory_presence(&mut supervisor, mode)
+        .expect("the presence worker starts");
+    main.send_replace(Phase::Started);
+
+    let error = tokio::time::timeout(BOUND, supervisor.supervise())
+        .await
+        .expect("the refusal ends the worker")
+        .expect_err("the refusal reaches the supervisor");
+
+    assert_eq!(
+        format!("{error:#}"),
+        "worker 'directory-presence' exited with an error: the directory refused"
+    );
+}
+
+const JOIN_PATH: &str = "/event-broker/v1/subscriptions";
+
+/// Serves JOIN on `listener` behind the gate of `module`, answering `201` with
+/// the instance's `name`.
+fn serve_join(module: &EventBrokerModule, listener: tokio::net::TcpListener, name: &'static str) {
+    let startup = module.startup.get().expect("the fixture sets it").clone();
+    let join = Router::new().route(
+        JOIN_PATH,
+        post(move || async move { (StatusCode::CREATED, name) }),
+    );
+    let router = startup_gate::gated(join, startup);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+}
+
+/// The answers to 20 JOINs sent through the dispatcher.
+async fn twenty_joins(dispatcher: &Router) -> Vec<(StatusCode, String)> {
+    let mut answers = Vec::new();
+    for _ in 0..20 {
+        let request = Request::post(JOIN_PATH)
+            .body(Body::empty())
+            .expect("a valid request");
+        let response = tokio::time::timeout(BOUND, dispatcher.clone().oneshot(request))
+            .await
+            .expect("the dispatcher answers in time")
+            .expect("the router is infallible");
+        let status = response.status();
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("the body arrives")
+            .to_bytes();
+        answers.push((status, String::from_utf8_lossy(&body).into_owned()));
+    }
+    answers
+}
+
+/// Returns once `directory` lists at least `count` delivery instances.
+async fn delivery_instances_listed(directory: &Arc<dyn DirectoryClient>, count: usize) {
+    tokio::time::timeout(BOUND, async {
+        while directory
+            .list_instances("event-broker-delivery")
+            .await
+            .expect("the directory lists")
+            .len()
+            < count
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("every started instance registers");
+}
+
+#[tokio::test]
+async fn a_client_behind_the_dispatcher_reaches_only_instances_whose_backends_have_started() {
+    let (hub, _cluster) = crate::test_support::standalone_event_broker_cluster().await;
+    let directory = crate::test_support::test_directory_client(&hub);
+    let dispatcher = routes::register_dispatcher_routes(Router::new(), &NoopOpenApiRegistry).layer(
+        axum::Extension(Arc::new(
+            DispatcherState::new(Arc::clone(&directory)).expect("the dispatcher builds"),
+        )),
+    );
+    let mode = DeploymentMode::ClusterDelivery;
+    let cancel = CancellationToken::new();
+    let mut supervisor = Supervisor::new(cancel.child_token());
+    let mut phases = Vec::new();
+    // "b" first: were it to register without waiting, it would be in the
+    // directory by the time "a" is.
+    for name in ["b", "a"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a free loopback port");
+        let address = listener.local_addr().expect("a bound address").to_string();
+        let (module, main) = starting_instance(mode, &hub, &address);
+        serve_join(&module, listener, name);
+        module
+            .start_directory_presence(&mut supervisor, mode)
+            .expect("the presence worker starts");
+        phases.push(main);
+    }
+    let [b, a] = phases.as_slice() else {
+        panic!("two instances");
+    };
+
+    a.send_replace(Phase::Started);
+    delivery_instances_listed(&directory, 1).await;
+    assert_eq!(
+        twenty_joins(&dispatcher).await,
+        vec![(StatusCode::CREATED, "a".to_owned()); 20]
+    );
+
+    b.send_replace(Phase::Started);
+    delivery_instances_listed(&directory, 2).await;
+    assert_eq!(
+        twenty_joins(&dispatcher)
+            .await
+            .into_iter()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            (StatusCode::CREATED, "a".to_owned()),
+            (StatusCode::CREATED, "b".to_owned())
+        ])
+    );
+
+    cancel.cancel();
+    tokio::time::timeout(BOUND, supervisor.supervise())
+        .await
+        .expect("presence shutdown is bounded")
+        .expect("presence shuts down cleanly");
+}
+
 #[tokio::test(start_paused = true)]
 async fn nonregistering_roles_keep_a_supervised_cancel_gate_and_make_no_directory_calls() {
     for (mode, marked, with_directory) in [
@@ -589,13 +860,9 @@ async fn nonregistering_roles_keep_a_supervised_cancel_gate_and_make_no_director
         };
         let cancel = CancellationToken::new();
         let mut supervisor = Supervisor::new(cancel.child_token());
-        tokio::time::timeout(
-            BOUND,
-            module.start_directory_presence(&mut supervisor, mode),
-        )
-        .await
-        .expect("presence startup is bounded")
-        .expect("the cancel gate needs no legacy address or directory");
+        module
+            .start_directory_presence(&mut supervisor, mode)
+            .expect("the cancel gate needs no legacy address or directory");
         assert_eq!(
             *directory.journal.lock().expect("directory journal"),
             [],
@@ -752,6 +1019,7 @@ async fn the_broker_preserves_storage_precedence_and_reports_cluster_health() {
     let delivery = EventBrokerModule {
         mode: OnceLock::from(DeploymentMode::ClusterDelivery),
         client_hub: OnceLock::from(ctx.client_hub()),
+        startup: Startup::empty().into(),
         storage: standalone.storage.clone(),
         ..EventBrokerModule::default()
     };
@@ -1054,9 +1322,9 @@ async fn serve_registers_the_default_outbox_group_with_its_configured_partitions
         .expect("serve must return Ok on cancellation");
 }
 
-/// AC-11: a backend unreachable at start does not stop the process. The
-/// module initializes and serves, the reachable entry's topics are unaffected,
-/// and the unreachable entry's topics answer `Unavailable`.
+/// AC-11: a backend unreachable at start does not stop the process, and keeps
+/// the instance not ready. Of the backends themselves, only the unreachable one
+/// answers `Unavailable`.
 #[tokio::test]
 async fn an_unreachable_backend_does_not_stop_the_start_and_its_topics_are_unavailable() {
     use event_broker_sdk::backend::{BackendError, Partition, TopicPartition};
@@ -1101,6 +1369,23 @@ async fn an_unreachable_backend_does_not_stop_the_start_and_its_topics_are_unava
     assert!(
         !serve_task.is_finished(),
         "serve keeps running with one backend unreachable"
+    );
+    let health = module
+        .healthcheck(&ctx)
+        .expect("the gear reports readiness")
+        .check()
+        .await;
+    assert_eq!(
+        (
+            health.status,
+            health.message.as_deref(),
+            health.code.as_deref()
+        ),
+        (
+            HealthcheckStatus::Unhealthy,
+            Some("storage backend 'audit' has not started"),
+            Some("backend-starting")
+        )
     );
 
     let mut cfg = json!({ "mode": "standalone" });

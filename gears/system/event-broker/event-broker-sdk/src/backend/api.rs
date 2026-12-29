@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::append::{AppendRequest, Appended, Dedup};
@@ -16,6 +17,16 @@ use crate::GtsTypeId;
 use crate::api::Position;
 use crate::models::{Event, PartitionRange, TopicSegment};
 use crate::sequence::Sequence;
+
+/// How far the startup work behind [`Backend::start`] has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Phase {
+    /// The work goes on: every operation answers `Unavailable`.
+    Starting,
+    /// The operations can answer.
+    Started,
+}
 
 /// The trait every storage backend plugin implements.
 ///
@@ -88,6 +99,16 @@ pub trait Backend: Send + Sync {
     /// its own keeps the default.
     async fn start(&self) -> Result<(), BackendError> {
         Ok(())
+    }
+
+    /// Watches how far the startup work behind [`start`](Self::start) has
+    /// come. [`Phase::Started`] is published once, after the operations can
+    /// answer, and never taken back: not by [`stop`](Self::stop), and not
+    /// while the medium is unreachable. The signal stays open for as long as
+    /// the backend lives, or closes at `Started`. A backend without startup
+    /// work keeps the default.
+    fn phase(&self) -> watch::Receiver<Phase> {
+        watch::channel(Phase::Started).1
     }
 
     /// Stops this instance's own work and returns once it has ended: in good

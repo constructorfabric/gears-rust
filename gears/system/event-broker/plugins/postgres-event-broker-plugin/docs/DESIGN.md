@@ -206,14 +206,13 @@ The plugin talks to PostgreSQL through `sqlx` directly, following the cluster ge
 - **`LISTEN` connection.** A `PgListener` on its own connection outside the pools, held in `LISTEN evbk__head`. An entry holds at most `pools.main + 1` connections in a delivery process, and `pools.main + 1 + pools.background + detacher.concurrency` where the maintenance runs.
 - **Notifier.** Under `head_notify: after_commit` (§2.3), one worker borrows a main-pool connection for each send.
 - **Names.** Each kind of connection sets its `application_name`, so `pg_stat_activity` tells them apart: `evbk-main`, `evbk-background`, `evbk-listen`, `evbk-detacher`. `try_recv` returning `Ok(None)` means sqlx reconnected and notifications may be lost: the watch emits every subscribed partition's current head again (§4.7). An error reconnects with jittered exponential backoff, 1 s to 30 s.
-- **Startup task.** `build` validates the settings and connects nothing. `start` starts one task and returns at once; it never fails because the database is unreachable (feature 0007 §2.7). The task, retrying with backoff until it succeeds or the backend is stopped:
+- **Startup task.** `build` validates the settings and connects nothing. `start` starts one task and returns at once; it never fails because the database is unreachable (feature 0007 §2.7). Until its checks and migrations are done, `phase` is `Starting`, every operation returns `Unavailable`, and an instance with this entry is not ready and serves no request (feature 0007 §2.7). The task, retrying with backoff until it succeeds or the backend is stopped:
   1. connects the pool, checks `server_version_num >= 140000` and `transaction_isolation = read committed`;
   2. `CREATE SCHEMA IF NOT EXISTS {schema}`;
   3. runs the embedded migrations (`sqlx::migrate!`, §3.2);
   4. connects the `LISTEN` connection, and under `head_notify: after_commit` starts the notifier;
   5. where the role runs it, makes the background pool and starts the maintenance workers (§4.9).
 - **PgBouncer.** A transaction-mode pooler cannot be detected from a client: it would silently detach the `LISTEN` session. As in the cluster gear's PostgreSQL plugin, the operator declares it with `pgbouncer_transaction_mode: true`, and `build` refuses that with `InvalidConfig`.
-  Until it completes, every operation returns `Unavailable` and readiness reports the entry as not ready.
 - **Stop.** `stop` ends the startup task, the listener and the maintenance workers and waits for them, then closes the pool; every operation after it is `Unavailable`. Both waits give up once the gear's deadline is cancelled. The tasks run on a `TaskTracker` per instance, so `stop` waits for what the startup task started too. A worker's pass still running at `stop` is dropped after `toolkit-taskward`'s stop grace; its transaction rolls back, and a detach cut off there is finished by the next start (§4.9).
 
 ### 3.2 Migrations
@@ -658,7 +657,7 @@ A message names the operation and the SQLSTATE, or the kind of driver failure, a
 - **The registry can briefly show a deleted segment.** Each job writes its partition's registry entry after its commit, and the rescan replaces every entry from a snapshot taken before; a replace from older data can land after one from newer data. Usually that only makes the registry lag, showing less room than exists. After reconcile deletes a row (cross-check C4), a rescan from before that delete shows the deleted segment again until its next pass; an append can then run out of room unwarned, gets `23514`, and offers the extender itself.
 - **A stray detached table can block the extender.** An attached table with no row in the extender's way is adopted at once (§4.9). A detached one above the floor (cross-check C8b, reported only) is not: every extender run fails with `42P07`, the partition ends stuck and is retried every 30 s, and its appends fail once its room runs out. Only an operator can tell whether such a table holds events worth keeping; once it is dropped or renamed, the next retry succeeds.
 - **A gap in the middle stays.** The extender adds segments only past the last one. A row missing below other live rows (cross-check C4 between them, C10) is reported and left stuck, not repaired.
-- **No metrics.** The plugin exports none, and the backend interface has no readiness signal it can feed: stuck partitions are visible in the logs only.
+- **No metrics.** The plugin exports none, and the backend interface has a startup signal (`phase`) but no health signal after it: stuck partitions are visible in the logs only.
 
 ## 8. Open Questions
 

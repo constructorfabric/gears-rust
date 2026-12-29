@@ -18,7 +18,7 @@ macro_rules! scenarios {
     };
 }
 
-pub const SCENARIOS: [(&str, Scenario); 29] = scenarios!(
+pub const SCENARIOS: [(&str, Scenario); 30] = scenarios!(
     provision_compare_and_set,
     provision_with_a_held_claim_never_creates,
     provision_reports_the_held_partition_count,
@@ -46,6 +46,7 @@ pub const SCENARIOS: [(&str, Scenario); 29] = scenarios!(
     appended_events_survive_a_rebuild,
     tail_read_sees_another_instance,
     start_succeeds_with_the_medium_unreachable,
+    an_answering_backend_has_started,
     stop_ends_the_workers,
     stop_is_harmless_unstarted_and_repeated,
 );

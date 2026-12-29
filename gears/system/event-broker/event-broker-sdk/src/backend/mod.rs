@@ -19,7 +19,7 @@ mod watch;
 #[cfg(test)]
 mod provision_tests;
 
-pub use api::{Backend, Provider};
+pub use api::{Backend, Phase, Provider};
 pub use append::{AppendRequest, Appended, Dedup, Fence, Flush, Head, KeyedEvent};
 pub use build::{BuildContext, Role};
 pub use error::BackendError;

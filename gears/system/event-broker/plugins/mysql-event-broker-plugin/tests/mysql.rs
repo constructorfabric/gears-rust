@@ -21,8 +21,8 @@ use common::Engine;
 use event_broker_sdk::backend::support::partition_for;
 use event_broker_sdk::backend::{
     AppendRequest, Appended, Backend, BackendError, Fence, FenceKey, FenceSeq, Flush, Head,
-    KeyedEvent, LogClaim, LogId, Partition, Provisioning, Replacing, Retention, TopicPartition,
-    TopicSpec, Wait,
+    KeyedEvent, LogClaim, LogId, Partition, Phase, Provisioning, Replacing, Retention,
+    TopicPartition, TopicSpec, Wait,
 };
 use event_broker_sdk::models::Event;
 use event_broker_sdk::{GtsInstanceId, GtsTypeId, Position, Sequence};
@@ -70,6 +70,7 @@ on_both!(
     a_server_that_does_not_flush_every_commit_is_refused_unless_allowed,
     a_clock_step_back_does_not_lower_seq_time,
     stop_closes_every_connection_even_past_its_deadline,
+    a_backend_is_started_once_its_startup_completed,
 );
 
 fn topic() -> GtsInstanceId {
@@ -1183,4 +1184,41 @@ async fn stop_closes_every_connection_even_past_its_deadline(engine: Engine) {
 
     settles(0, open).await;
     drop(stopped);
+}
+
+/// The backend turns `Started` once its operations can answer, and stays so
+/// after a stop.
+async fn a_backend_is_started_once_its_startup_completed(engine: Engine) {
+    let server = common::server(engine, "started").await;
+    let backend = common::built(
+        &server.url,
+        &common::fresh_database(),
+        serde_json::json!({}),
+    )
+    .await;
+    let mut phase = backend.phase();
+    let after_build = *phase.borrow();
+
+    backend.start().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        phase.wait_for(|phase| *phase == Phase::Started),
+    )
+    .await
+    .expect("the startup completes within a minute")
+    .expect("the backend keeps its startup signal");
+    let answered = backend
+        .resolve(
+            &TopicPartition::new(topic(), Partition::new(0)),
+            Position::Latest,
+        )
+        .await;
+    backend.stop(CancellationToken::new()).await;
+    let after_stop = *backend.phase().borrow();
+
+    assert_eq!((after_build, after_stop), (Phase::Starting, Phase::Started));
+    assert!(
+        matches!(answered, Err(BackendError::NotProvisioned { .. })),
+        "resolve: {answered:?}"
+    );
 }

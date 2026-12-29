@@ -21,7 +21,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use event_broker_sdk::backend::{
     AppendRequest, Appended, Backend, BackendError, Fence, FenceKey, FenceSeq, Flush, Head,
-    KeyedEvent, LogClaim, LogId, Partition, Provisioning, Replacing, Retention, Role,
+    KeyedEvent, LogClaim, LogId, Partition, Phase, Provisioning, Replacing, Retention, Role,
     TopicPartition, TopicSpec, Wait, Watch,
 };
 use event_broker_sdk::models::{Event, PartitionRange};
@@ -862,6 +862,59 @@ async fn stopping_one_instance_leaves_another_on_the_file_running() {
     );
     assert_eq!(sequences(running.as_ref(), &at).await, [1]);
     running.stop(CancellationToken::new()).await;
+}
+
+/// The backend turns `Started` once its operations can answer, and stays so
+/// after a stop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_is_started_once_its_startup_completed() {
+    let files = common::Files::new();
+    let backend = common::built(&files.path("events.db")).await;
+    let mut phase = backend.phase();
+    let after_build = *phase.borrow();
+
+    backend.start().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_mins(1),
+        phase.wait_for(|phase| *phase == Phase::Started),
+    )
+    .await
+    .expect("the startup completes within a minute")
+    .expect("the backend keeps its startup signal");
+    let answered = backend
+        .resolve(
+            &TopicPartition::new(common::topic("started"), Partition::new(0)),
+            Position::Latest,
+        )
+        .await;
+    backend.stop(CancellationToken::new()).await;
+    let after_stop = *backend.phase().borrow();
+
+    assert_eq!((after_build, after_stop), (Phase::Starting, Phase::Started));
+    assert!(
+        matches!(answered, Err(BackendError::NotProvisioned { .. })),
+        "resolve: {answered:?}"
+    );
+}
+
+/// `start` returns with the file still unopened, and a backend that cannot open
+/// it stays `Starting`, stopped or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_backend_whose_file_cannot_be_opened_is_not_started() {
+    let files = common::Files::new();
+    let blocker = files.path("not-a-directory");
+    std::fs::write(&blocker, b"").unwrap();
+    let backend = common::built(&blocker.join("events.db")).await;
+
+    backend.start().await.unwrap();
+    let after_start = *backend.phase().borrow();
+    backend.stop(CancellationToken::new()).await;
+    let after_stop = *backend.phase().borrow();
+
+    assert_eq!(
+        (after_start, after_stop),
+        (Phase::Starting, Phase::Starting)
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

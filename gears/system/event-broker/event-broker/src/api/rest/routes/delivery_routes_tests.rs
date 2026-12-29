@@ -1,6 +1,7 @@
-//! The `OpenAPI` operations `register_delivery_routes` declares for JOIN, seek,
-//! consumer-group create, list, read and delete, and the two stream transports,
-//! read back through a registry that records every registered `OperationSpec`.
+//! The `OpenAPI` operations `register_delivery_routes` declares for JOIN, the
+//! subscription list, read and delete, seek, consumer-group create, list, read
+//! and delete, and the two stream transports, read back through a registry that
+//! records every registered `OperationSpec`.
 
 use axum::Router;
 use axum::http::Method;
@@ -408,6 +409,127 @@ fn the_consumer_group_list_route_declares_its_full_response_list() {
                 "application/problem+json",
                 "ServiceUnavailable, retryable - the broker's database is unavailable: the \
                  consumer group list read."
+                    .to_owned()
+            ),
+            (400, "application/problem+json", "Bad Request".to_owned()),
+            (401, "application/problem+json", "Unauthorized".to_owned()),
+            (403, "application/problem+json", "Forbidden".to_owned()),
+            (404, "application/problem+json", "Not Found".to_owned()),
+            (409, "application/problem+json", "Conflict".to_owned()),
+            (
+                429,
+                "application/problem+json",
+                "Too Many Requests".to_owned()
+            ),
+            (
+                500,
+                "application/problem+json",
+                "Internal Server Error".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_subscription_list_route_declares_its_full_response_list() {
+    let registry = RecordingOpenApiRegistry::default();
+    let _router = register_delivery_routes(Router::new(), &registry);
+
+    assert_eq!(
+        declared_method_responses(&registry, &Method::GET, "/event-broker/v1/subscriptions"),
+        vec![
+            (
+                200,
+                "application/json",
+                "Page of subscriptions (may be empty)".to_owned()
+            ),
+            (
+                503,
+                "application/problem+json",
+                "ServiceUnavailable, retryable - a storage backend of the instance has not \
+                 started yet."
+                    .to_owned()
+            ),
+            (400, "application/problem+json", "Bad Request".to_owned()),
+            (401, "application/problem+json", "Unauthorized".to_owned()),
+            (403, "application/problem+json", "Forbidden".to_owned()),
+            (404, "application/problem+json", "Not Found".to_owned()),
+            (409, "application/problem+json", "Conflict".to_owned()),
+            (
+                429,
+                "application/problem+json",
+                "Too Many Requests".to_owned()
+            ),
+            (
+                500,
+                "application/problem+json",
+                "Internal Server Error".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_subscription_read_route_declares_its_full_response_list() {
+    let registry = RecordingOpenApiRegistry::default();
+    let _router = register_delivery_routes(Router::new(), &registry);
+
+    assert_eq!(
+        declared_method_responses(
+            &registry,
+            &Method::GET,
+            "/event-broker/v1/subscriptions/{id}"
+        ),
+        vec![
+            (200, "application/json", "Subscription record".to_owned()),
+            (
+                503,
+                "application/problem+json",
+                "ServiceUnavailable, retryable - a storage backend of the instance has not \
+                 started yet."
+                    .to_owned()
+            ),
+            (400, "application/problem+json", "Bad Request".to_owned()),
+            (401, "application/problem+json", "Unauthorized".to_owned()),
+            (403, "application/problem+json", "Forbidden".to_owned()),
+            (404, "application/problem+json", "Not Found".to_owned()),
+            (409, "application/problem+json", "Conflict".to_owned()),
+            (
+                429,
+                "application/problem+json",
+                "Too Many Requests".to_owned()
+            ),
+            (
+                500,
+                "application/problem+json",
+                "Internal Server Error".to_owned()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn the_leave_route_declares_its_full_response_list() {
+    let registry = RecordingOpenApiRegistry::default();
+    let _router = register_delivery_routes(Router::new(), &registry);
+
+    assert_eq!(
+        declared_method_responses(
+            &registry,
+            &Method::DELETE,
+            "/event-broker/v1/subscriptions/{id}"
+        ),
+        vec![
+            (
+                204,
+                "",
+                "Subscription removed; rebalance triggered".to_owned()
+            ),
+            (
+                503,
+                "application/problem+json",
+                "ServiceUnavailable, retryable - a storage backend of the instance has not \
+                 started yet."
                     .to_owned()
             ),
             (400, "application/problem+json", "Bad Request".to_owned()),

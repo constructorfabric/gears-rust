@@ -10,4 +10,5 @@ pub mod error;
 pub mod handlers;
 pub mod pagination;
 pub mod routes;
+pub mod startup_gate;
 pub mod state;

@@ -8,6 +8,7 @@ use toolkit_gts::{GtsInstanceId, GtsSchema};
 use crate::config::checks::{self, Deployment};
 use crate::domain::backend::{self, BackendResolver, Routing};
 use crate::domain::model::Topic;
+use crate::infra::backend::Startup;
 
 /// Every registry entry, built, and the routing that maps a topic onto one.
 ///
@@ -64,7 +65,7 @@ pub enum BuildError {
 impl Registry {
     /// Builds every entry of `deployment` through the provider serving its
     /// type. Building validates settings and connects lazily, so an
-    /// unreachable backend fails its topics' operations, never this.
+    /// unreachable backend never fails this.
     ///
     /// # Errors
     /// [`BuildError`] for the first entry whose type no provider serves or
@@ -114,6 +115,17 @@ impl Registry {
     #[must_use]
     pub fn backends(&self) -> Vec<Arc<dyn Backend>> {
         self.backends.values().cloned().collect()
+    }
+
+    /// The startup phase of every entry.
+    #[must_use]
+    pub fn startup(&self) -> Startup {
+        Startup::new(
+            self.backends
+                .iter()
+                .map(|(name, backend)| (name.clone(), backend.phase()))
+                .collect(),
+        )
     }
 
     /// Assembles a registry from backends already built. The checks prove the

@@ -2,8 +2,10 @@
 
 use std::time::Duration;
 
-use event_broker_sdk::Sequence;
-use event_broker_sdk::backend::{BackendError, Partition, Retention, TopicPartition, TopicSpec};
+use event_broker_sdk::backend::{
+    BackendError, Partition, Phase, Retention, TopicPartition, TopicSpec,
+};
+use event_broker_sdk::{Position, Sequence};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -52,6 +54,33 @@ pub async fn start_succeeds_with_the_medium_unreachable(harness: &dyn Harness) {
         matches!(read, Err(BackendError::Unavailable { .. })),
         "read: {read:?}"
     );
+    backend.stop(CancellationToken::new()).await;
+}
+
+/// `phase` agrees with the operations: a backend that is `Starting` answers
+/// `Unavailable`, and one whose operations answer turns `Started`.
+pub async fn an_answering_backend_has_started(harness: &dyn Harness) {
+    let backend = harness.build_isolated().await;
+    let unstarted = *backend.phase().borrow();
+    if unstarted == Phase::Starting {
+        let at = TopicPartition::new(topic("unstarted"), Partition::new(0));
+        let resolved = tokio::time::timeout(PROMPT, backend.resolve(&at, Position::Latest))
+            .await
+            .expect("an unstarted backend answers within 30s");
+        assert!(
+            matches!(resolved, Err(BackendError::Unavailable { .. })),
+            "resolve: {resolved:?}"
+        );
+    }
+
+    let backend = started(backend).await;
+
+    // A backend may answer before it publishes the phase.
+    let mut phase = backend.phase();
+    tokio::time::timeout(PROMPT, phase.wait_for(|phase| *phase == Phase::Started))
+        .await
+        .expect("an answering backend turns Phase::Started within 30s")
+        .expect("the phase signal stays open until Phase::Started");
     backend.stop(CancellationToken::new()).await;
 }
 

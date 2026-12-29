@@ -45,6 +45,8 @@ mod shared;
 mod startup;
 
 #[cfg(test)]
+mod backend_tests;
+#[cfg(test)]
 mod body_tests;
 #[cfg(test)]
 mod dialect_tests;

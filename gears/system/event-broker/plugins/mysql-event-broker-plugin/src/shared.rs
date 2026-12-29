@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
 
 use event_broker_sdk::GtsInstanceId;
 use event_broker_sdk::backend::support::LocalHeads;
-use event_broker_sdk::backend::{BackendError, Partition, Role};
+use event_broker_sdk::backend::{BackendError, Partition, Phase, Role};
 use sqlx::MySqlPool;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::error::{self, Operation};
@@ -48,6 +49,8 @@ pub struct Shared {
     /// The main pool: set once the startup task has connected, checked and
     /// migrated; every operation before that is `Unavailable`.
     pool: OnceLock<MySqlPool>,
+    /// `Started` from the moment `pool` is set.
+    phase: watch::Sender<Phase>,
     /// The background pool, set where the maintenance runs.
     background: OnceLock<MySqlPool>,
     /// Heads known to this process, feeding its watches and waiting reads.
@@ -74,6 +77,7 @@ impl Shared {
             settings,
             role,
             pool: OnceLock::new(),
+            phase: watch::Sender::new(Phase::Starting),
             background: OnceLock::new(),
             heads: LocalHeads::new(),
             watched: Arc::default(),
@@ -97,6 +101,8 @@ impl Shared {
             tracing::warn!(
                 "mysql event-broker backend: startup completed twice; keeping the first pool"
             );
+        } else {
+            self.phase.send_replace(Phase::Started);
         }
         if let Some(background) = background
             && self.background.set(background).is_err()
@@ -106,6 +112,11 @@ impl Shared {
             );
         }
         true
+    }
+
+    /// Watches whether startup has installed the pools.
+    pub fn phase(&self) -> watch::Receiver<Phase> {
+        self.phase.subscribe()
     }
 
     /// Records why a startup attempt failed. The text names steps, error

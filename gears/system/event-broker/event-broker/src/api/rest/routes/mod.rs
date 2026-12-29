@@ -65,6 +65,11 @@ const NOT_JSON_MEDIA_TYPE: &str = "Unsupported Media Type - the request `Content
                                    missing or is not a JSON media type (`application/json` or \
                                    an `application/<subtype>+json` type).";
 
+/// The 503 of a route whose handler has no cause of its own for one: only the
+/// gate in front of it (`startup_gate`) answers it.
+const BACKEND_NOT_STARTED: &str = "ServiceUnavailable, retryable - a storage backend of the \
+                                   instance has not started yet.";
+
 /// Adds `$filter`/`$orderby`/`limit`/`cursor` - the four list endpoints'
 /// shared query-param shape (`docs/openapi.yaml`). Not `OperationBuilderODataExt`
 /// (`with_odata_filter::<T>()`): these handlers use `OData` + a manual
@@ -657,6 +662,11 @@ pub fn register_delivery_routes(mut router: Router, openapi: &dyn OpenApiRegistr
         StatusCode::OK,
         "Page of subscriptions (may be empty)",
     )
+    .problem_response(
+        openapi,
+        StatusCode::SERVICE_UNAVAILABLE,
+        BACKEND_NOT_STARTED,
+    )
     .standard_errors(openapi)
     .register(router, openapi);
 
@@ -673,6 +683,11 @@ pub fn register_delivery_routes(mut router: Router, openapi: &dyn OpenApiRegistr
             StatusCode::OK,
             "Subscription record",
         )
+        .problem_response(
+            openapi,
+            StatusCode::SERVICE_UNAVAILABLE,
+            BACKEND_NOT_STARTED,
+        )
         .standard_errors(openapi)
         .register(router, openapi);
 
@@ -687,6 +702,11 @@ pub fn register_delivery_routes(mut router: Router, openapi: &dyn OpenApiRegistr
         .no_content_response(
             StatusCode::NO_CONTENT,
             "Subscription removed; rebalance triggered",
+        )
+        .problem_response(
+            openapi,
+            StatusCode::SERVICE_UNAVAILABLE,
+            BACKEND_NOT_STARTED,
         )
         .standard_errors(openapi)
         .register(router, openapi);
@@ -1229,7 +1249,7 @@ mod routes_tests;
 
 #[cfg(test)]
 #[path = "route_spec_recorder.rs"]
-mod route_spec_recorder;
+pub(in crate::api::rest) mod route_spec_recorder;
 
 #[cfg(test)]
 #[path = "ingest_routes_tests.rs"]
