@@ -208,6 +208,7 @@ or its comments. Count only reports from the review period. Leave the update
 date open at the end so later activity cannot hide an earlier report.
 
 ```bash
+set -eo pipefail
 repo=constructorfabric/gears-rust
 for state in failure startup_failure timed_out; do
   gh api --paginate "repos/$repo/actions/workflows/clusterfuzzlite.yml/runs?created=2026-10-01..2026-12-29&status=$state&per_page=100" \
@@ -216,9 +217,10 @@ done | while read -r run; do
   gh api "repos/$repo/actions/runs/$run/jobs" \
     --jq '[.total_count, [.jobs[].steps[]? | select(.name | startswith("Run Fuzzers")) | .conclusion], [.jobs[].steps[]? | select(.conclusion=="failure") | .name]]'
 done
-gh issue list -R "$repo" --state all --limit 1000 \
-  --search 'fuzz OR crash OR libFuzzer OR ClusterFuzzLite in:title,body,comments created:<=2026-12-29 updated:>=2026-10-01' \
-  --json number,title
+for term in fuzz crash libFuzzer ClusterFuzzLite; do
+  gh issue list -R "$repo" --state all --limit 1000 --json number,title \
+    --search "$term in:title,body,comments created:<=2026-12-29 updated:>=2026-10-01"
+done | jq -s 'add | unique_by(.number)'
 ```
 
 ## Sources
