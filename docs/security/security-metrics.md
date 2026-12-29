@@ -10,18 +10,19 @@ The public issue tracker carries the project's security-related work — hardeni
 
 The population is: issues labeled `security`, excluding the SSDLC program's own tracking items (issues labeled both `security` and `ssdlc`), and excluding pull requests. As of 2026-12-16 the repository has 158 security-labeled issues, 75 of them SSDLC tracking items, which leaves 83 issues in the population (query in the metric definitions). Issues whose title begins with `[Epic]` are work-tracking epics: Appendix A lists them, and the readings count them separately instead of in the age buckets. Appendix A is the complete population list at both readings.
 
-All four measures are computed from timestamped public records — issue creation and close timestamps, labels, comment authors and times, and the workflow files in git history — so any reading in this document can be recomputed later from the same commands (see [Measurement method](#measurement-method)).
+Record the issue numbers and labels observed when taking each reading. A later search uses current labels and can return a different population. For the two retrospective readings, use [Appendix A](#appendix-a--the-population-at-both-readings).
 
 ## Metric definitions
 
 ### Open security issues by age
 
-Exposure. The count of issues in the population that are open at the snapshot date (created at or before it and not closed before it), bucketed by whole days since creation: 0–30, 31–90, over 90. Epics are counted separately, outside the buckets. The tracker has no severity field; some issues carry a `priority: high` or `priority: medium` label. Each reading reports how many open issues carry such a label and how many carry no recorded priority signal, so the maintainers can decide whether to adopt severity classes for the backlog (a proposal this briefing makes; the decision belongs to the maintainer lead).
+Exposure. Count issues open at the end of the window (UTC) in age buckets of 0–30, 31–90 and over 90 days since creation. Start each issue open at creation and apply its `closed` and `reopened` timeline events in order through the cutoff. Epics are counted separately, outside the buckets. The tracker has no severity field; some issues carry a `priority: high` or `priority: medium` label. Each reading reports how many open issues carry such a label and how many carry no recorded priority signal, so the maintainers can decide whether to adopt severity classes for the backlog (a proposal this briefing makes; the decision belongs to the maintainer lead).
 
-Population query (the search returns the 83 issues; the snapshot rule is applied to the returned timestamps):
+Run the population query once. For the timeline query, set `n` to each issue number in turn.
 
 ```bash
-gh api 'search/issues?q=repo:constructorfabric/gears-rust+is:issue+label:security+-label:ssdlc&advanced_search=true&per_page=100'
+gh api --paginate 'search/issues?q=repo:constructorfabric/gears-rust+is:issue+label:security+-label:ssdlc&advanced_search=true&per_page=100' --jq '.items[]'
+gh api --paginate "repos/constructorfabric/gears-rust/issues/$n/timeline?per_page=100"
 ```
 
 ### Time to first maintainer response
@@ -30,32 +31,24 @@ Outcome. For the issues in the population opened during the reading's window (th
 
 An issue with no response by the snapshot is reported as pending, not as a failure — a cohort issue opened days before the snapshot has had little time to be answered. For scale: [SECURITY.md](../../SECURITY.md) sets a 48-hour acknowledgment target for private vulnerability reports; no response target is defined for the public tracker, so the readings report the distribution without a pass/fail claim.
 
-Per-issue response query:
-
-```bash
-gh api repos/constructorfabric/gears-rust/issues/<n>/timeline --paginate
-```
-
 ### CI action references pinned to a commit SHA
 
 Exposure. The count of `uses:` references in the workflow files under `.github/workflows/` that point to an external action or reusable workflow (anything that is not a local `./` path) and are not pinned to a full 40-hex commit SHA. A tag or branch reference is mutable: GitHub's own hardening guidance is to pin third-party actions to a full length commit SHA. The repository's established convention is exactly that — a commit SHA with the version as a trailing comment — and the measure counts the references that depart from it.
 
-At any revision:
+From the root of the revision being measured, list each unpinned reference with Mike Farah’s `yq` (v4):
 
 ```bash
-git grep -h -E '^[[:space:]]*-?[[:space:]]*uses:' <rev> -- .github/workflows \
-  | sed 's/.*uses:[[:space:]]*//' | grep -v '^\./' | grep -vE '@[0-9a-f]{40}( |$)' | sort
+yq -N '.jobs[] | (.uses, .steps[]?.uses) | select(. != null) |
+  select(test("^[.]/|@[0-9a-fA-F]{40}$") | not)' .github/workflows/*.y*ml
 ```
-
-At `HEAD` the same command runs without the revision argument.
 
 ### Closed issues and time to close
 
-Throughput. The issues in the population closed during the window, each with its total time open in whole days, and the median over the window's closes.
+Throughput. Count each issue with a `closed` event in the window once, even if it reopened. Sum its time open through its last close in the window, excluding closed intervals. Report whole days per issue and the median.
 
 ## Measurement method
 
-The readings were computed on 2026-12-16 from the public records, which carry their own timestamps: issue created/closed times and comment times from the REST API ([search](https://docs.github.com/en/rest/search/search?apiVersion=2022-11-28), [issue timeline](https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28)), the `author_association` field ([issue comments](https://docs.github.com/en/rest/issues/comments?apiVersion=2022-11-28)) cross-checked against the public [organization members](https://docs.github.com/en/rest/orgs/members?apiVersion=2022-11-28) endpoint, and workflow files read from git history at the last commit on `main` before each snapshot. The two readings were therefore computed retrospectively when this practice was adopted; the record is reproducible because every input is a timestamped public record. Labels are reported as observed on 2026-12-16. Response times are hours rounded to one decimal; ages and times-to-close are whole UTC days. The window membership rule for every cohort and count is stated with its measure.
+The readings use public records: issue creation, close, reopen and comment times from the REST API ([search](https://docs.github.com/en/rest/search/search?apiVersion=2022-11-28), [issue timeline](https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28)), the `author_association` field ([issue comments](https://docs.github.com/en/rest/issues/comments?apiVersion=2022-11-28)) cross-checked against the public [organization members](https://docs.github.com/en/rest/orgs/members?apiVersion=2022-11-28) endpoint, and workflow files read from git history at the last commit on `main` before each snapshot. Both retrospective readings use the labels observed on 2026-12-16. A timeline check on 2026-12-29 UTC added the December closure of #6424. Response times are hours rounded to one decimal; ages and times-to-close are whole UTC days. The window membership rule for every cohort and count is stated with its measure.
 
 ## Reading 1 — baseline, 2026-11-30
 
@@ -87,7 +80,7 @@ Trigger crossings at this reading: two issues in the over-90-day bucket (#2653 a
 
 ## Reading 2 — 2026-12-15
 
-Snapshot rule: 54 issues open at 2026-12-15; during December 1–15, 19 population issues were opened (4 of them epics) and 4 were closed. The 4 epics are counted separately: #6181, #6338, #6396, #6433.
+Snapshot rule: 54 issues open at 2026-12-15; during December 1–15, 19 population issues were opened (4 of them epics) and 5 closed. One reopened. The 4 epics are counted separately: #6181, #6338, #6396, #6433.
 
 | Measure | Reading |
 |---|---|
@@ -96,12 +89,13 @@ Snapshot rule: 54 issues open at 2026-12-15; during December 1–15, 19 populati
 | First maintainer response, December cohort (M2) | 3 of 19 responded (#6440 at 50.2 h, #6441 at 50.2 h, #6397 closed at 73.0 h; median 50.2 h) — 16 pending |
 | November cohort, carried forward | 4 of 26 responded by 2026-12-15 (#6038 at 370.8 h, #6042 at 556.3 h since the last reading) — 22 pending |
 | Unpinned CI action references (M3) | 5 — unchanged from Reading 1 |
-| Closed December 1–15 (M4) | 4 issues, median 38 days open |
+| Closed December 1–15 (M4) | 5 issues, median 38 days open |
 
 Closed December 1–15, with days open:
 
 | Issue | Opened | Closed | Days open |
 |---|---|---|---|
+| #6424 | 2026-12-10 | 2026-12-10 | 0 |
 | #6397 | 2026-12-08 | 2026-12-11 | 3 |
 | #5492 | 2026-10-26 | 2026-12-03 | 38 |
 | #5494 | 2026-10-26 | 2026-12-03 | 38 |
@@ -109,7 +103,7 @@ Closed December 1–15, with days open:
 
 Trigger crossings at this reading: three issues in the over-90-day bucket (#2656 at 194 days, #4839 and #4840 at 91 days each — #2653 closed on 2026-12-03); and five issues in the reading cohorts still open, unanswered, and older than 30 days (#5649, #5672, #5673, #5927, #5972, all opened 2026-11-03..13).
 
-The flow between the readings: 19 issues opened in December 1–15 (15 non-epic, 4 epics), 4 closed, which moves the open count from 43 to 54.
+The author closed and reopened [#6424](https://github.com/constructorfabric/gears-rust/issues/6424) on December 10. It counts as a closure and was open at the cutoff. The non-epic count rose from 43 to 54 (15 opened, 5 closed, 1 reopened).
 
 ## Improvement carried out — pin the CI action references to commit SHAs
 
@@ -117,15 +111,7 @@ Both readings returned the same five unpinned references in four workflow files 
 
 This change carries the fix: each of the five tag references listed in [#6038](https://github.com/constructorfabric/gears-rust/issues/6038) is pinned to the full commit SHA its tag resolves to, keeping the version as a trailing comment — the repository's existing convention — which preserves current behavior exactly. The pinned references are in [clusterfuzzlite.yml](../../.github/workflows/clusterfuzzlite.yml) (the build_fuzzers and run_fuzzers steps), [code-ranker.yml](../../.github/workflows/code-ranker.yml) (the reusable-workflow reference), [crlf-check.yml](../../.github/workflows/crlf-check.yml) (checkout) and [web-docs-check.yml](../../.github/workflows/web-docs-check.yml) (setup-node). Each pin was resolved on 2026-12-16 with `git ls-remote https://github.com/<owner>/<repo> <tag>` against the referenced repository (annotated tags resolve to the peeled commit; the resolution commands and results are in the pull request that adds this document). The `actions/checkout` pin uses the same commit the repository's other workflows already pin for that version.
 
-At this change the same command returns nothing:
-
-```text
-$ git grep -h -E '^[[:space:]]*-?[[:space:]]*uses:' -- .github/workflows \
-  | sed 's/.*uses:[[:space:]]*//' | grep -v '^\./' | grep -vE '@[0-9a-f]{40}( |$)' | sort
-(no output)
-```
-
-Before/after, measured with the command in the metric definition: the count of unpinned references is 5 at both readings (each taken at the last commit on `main` before the snapshot date, reproducible with the `git rev-list --before` command) and 0 at this change. Issue #6038 closes when the pull request that adds this document merges (its acceptance criterion — no workflow referencing an external action by a mutable tag — is met by the same command returning nothing); at the next reading the open count is lower by one as a result.
+The [M3 command](#ci-action-references-pinned-to-a-commit-sha) lists five unpinned references at each snapshot and none after this change. This meets the acceptance criterion for #6038.
 
 The issue's optional criterion — a CI lint that fails on an unpinned reference — is not included here; instead the measure re-runs at every monthly reading, where any count above zero is a trigger. Updating a pin later is the same `git ls-remote` resolution with the new version's SHA.
 
@@ -144,11 +130,11 @@ Proposed review triggers, for the maintainer lead to ratify or adjust, reported 
 | Reading date | Window | Open (M1) | Cohort first responses (M2) | Unpinned refs (M3) | Closed in window (M4) |
 |---|---|---|---|---|---|
 | 2026-11-30 | November | 43 | 2 of 26 (median 28.6 h) | 5 | 9 (median 17 d) |
-| 2026-12-15 | December 1–15 | 54 (+4 epics) | 3 of 19 (median 50.2 h) | 5 | 4 (median 38 d) |
+| 2026-12-15 | December 1–15 | 54 (+4 epics) | 3 of 19 (median 50.2 h) | 5 | 5 (median 38 d) |
 
 ## Appendix A — the population at both readings
 
-Complete list of the 83 issues in the population (labeled `security`, not labeled `ssdlc`, pull requests excluded), with open/close dates and age in whole days at each reading. An age of `–` means the issue was not open at that reading; a Closed cell of `–` means the issue is still open. The `[Epic]` rows are counted outside the age buckets. Labels shown omit `security`, the complexity labels and `ssdlc`. Computed 2026-12-16 from the query in the metric definitions.
+Complete list of the 83 issues in the population (labeled `security`, not labeled `ssdlc`, pull requests excluded), with open/close dates and age in whole days at each reading. An age of `–` means the issue was not open at that reading; a Closed cell of `–` means the issue was open on 2026-12-16, including #6424 after it reopened. The `[Epic]` rows are counted outside the age buckets. Labels shown omit `security`, the complexity labels and `ssdlc`. Computed 2026-12-16 from the query in the metric definitions.
 
 | Issue | Opened | Closed | Other labels | Age at Reading 1 | Age at Reading 2 |
 |---|---|---|---|---|---|
@@ -243,4 +229,4 @@ Complete list of the 83 issues in the population (labeled `security`, not labele
 - [SECURITY.md](../../SECURITY.md) — private reporting routes and the 48-hour / 7–90-day response timeline; [MAINTAINERS.md](../../MAINTAINERS.md) — the named maintainers.
 - GitHub REST documentation for the queries in this document: [search](https://docs.github.com/en/rest/search/search?apiVersion=2022-11-28), [issues and timeline](https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28), [issue comments (`author_association`)](https://docs.github.com/en/rest/issues/comments?apiVersion=2022-11-28), [organization members](https://docs.github.com/en/rest/orgs/members?apiVersion=2022-11-28); [hardening guidance for third-party actions](https://docs.github.com/en/actions/security-for-github-actions/security-guides/security-hardening-for-github-actions#using-third-party-actions).
 - Issue [#6038](https://github.com/constructorfabric/gears-rust/issues/6038#issuecomment-7391963520) and its 2026-12-03 triage comment — the item this improvement carries out.
-- The readings' inputs, with the commands in the metric definitions: search snapshot 2026-12-16 (83 issues in the population; 158 security-labeled, 75 SSDLC tracking items); timelines of the 45 cohort issues; the M3 counts taken at the last commit on `main` before each snapshot date (`git rev-list --before`); the pin resolutions from `git ls-remote` on 2026-12-16 (commands in the improvement section; the pinned commits are in the workflow files).
+- The readings' inputs, with the commands in the metric definitions: search snapshot 2026-12-16 (83 issues in the population; 158 security-labeled, 75 SSDLC tracking items); timelines of all 83 issues; the M3 counts taken at the last commit on `main` before each snapshot date (`git rev-list --before`); the pin resolutions from `git ls-remote` on 2026-12-16 (commands in the improvement section; the pinned commits are in the workflow files).
