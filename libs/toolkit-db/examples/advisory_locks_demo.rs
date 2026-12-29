@@ -14,7 +14,7 @@ async fn main() -> anyhow::Result<()> {
     let dsn = format!("sqlite://{}", db_path.display());
 
     let db = toolkit_db::connect_db(&dsn, ConnectOpts::default()).await?;
-    println!("Connected to database: {dsn}");
+    println!("Connected to the demo database");
 
     // Demo 1: Basic namespaced locking
     println!("\n=== Demo 1: Basic Namespaced Locking ===");

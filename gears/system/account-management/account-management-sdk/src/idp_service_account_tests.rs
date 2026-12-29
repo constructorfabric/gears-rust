@@ -152,4 +152,30 @@ fn summary_round_trips_through_serde() {
     assert_eq!(back.name, "ci");
     assert!(back.enabled);
     assert_eq!(back.scopes, vec!["platform.read".to_owned()]);
+    assert_eq!(back.subject_id, None);
+}
+
+#[test]
+fn summary_subject_id_round_trips_through_serde() {
+    let summary =
+        IdpServiceAccountSummary::new("svc-abc".to_owned(), "ci".to_owned(), true, Vec::new())
+            .with_subject_id(Uuid::from_u128(7));
+    let json = serde_json::to_value(&summary).expect("summary serialises");
+    assert_eq!(json["subject_id"], Uuid::from_u128(7).to_string());
+    let back: IdpServiceAccountSummary = serde_json::from_value(json).expect("summary parses");
+    assert_eq!(back.subject_id, Some(Uuid::from_u128(7)));
+}
+
+/// An adapter built before the field existed sends no `subject_id`, and
+/// a reader built before it must not meet an unexpected `null`.
+#[test]
+fn summary_without_a_subject_has_no_subject_id_key() {
+    let old_payload = r#"{"client_id":"svc-abc","name":"ci","enabled":true,"scopes":[]}"#;
+    let parsed: IdpServiceAccountSummary =
+        serde_json::from_str(old_payload).expect("a payload without the field parses");
+    assert_eq!(parsed.subject_id, None);
+    assert_eq!(
+        serde_json::to_value(&parsed).expect("summary serialises"),
+        serde_json::from_str::<serde_json::Value>(old_payload).expect("payload is JSON"),
+    );
 }

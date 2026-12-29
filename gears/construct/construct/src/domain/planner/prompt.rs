@@ -3,13 +3,14 @@ use construct_sdk::linked_schema::Owner;
 use serde_json::Value;
 use toolkit_macros::domain_model;
 
-use super::agent::AgentMessage;
+use super::agent::{AgentMessage, SCREEN_TEXT_CONFIDENCE};
 use super::catalog::Catalog;
 use crate::domain::record_intake::ReceivedRecord;
 
 const INSTRUCTIONS: &str = include_str!("instructions.md");
 const KINDS_PLACEHOLDER: &str = "{kinds}";
 const LINKS_PLACEHOLDER: &str = "{links}";
+const SCREEN_CONFIDENCE_PLACEHOLDER: &str = "{screen_confidence}";
 const NOT_BLANK: &str = "\\S";
 
 /// Why a record cannot be shown to the model.
@@ -36,7 +37,8 @@ impl UnusableRecord {
     }
 }
 
-/// The planner's instructions, with every node kind and link kind of the profile schema and the form of its values.
+/// The planner's instructions, with every node kind and link kind of the profile schema and the form of its values,
+/// and the confidence of a screen text's steps.
 ///
 /// @cpt-dod:cpt-cf-construct-dod-planner-prompt:p1
 #[must_use]
@@ -84,6 +86,10 @@ pub fn instructions(catalog: &Catalog) -> String {
     INSTRUCTIONS
         .replace(KINDS_PLACEHOLDER, &kinds)
         .replace(LINKS_PLACEHOLDER, &links)
+        .replace(
+            SCREEN_CONFIDENCE_PLACEHOLDER,
+            &SCREEN_TEXT_CONFIDENCE.to_string(),
+        )
 }
 
 /// The record and the numbered profile as the model gets them, marked as data, with no field named `id` or `*_id`.

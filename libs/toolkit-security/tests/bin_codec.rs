@@ -27,6 +27,19 @@ fn round_trips_security_ctx_binary_payload() {
     assert_eq!(decoded.token_scopes(), ctx.token_scopes());
     // bearer_token is #[serde(skip)] so not included in binary encoding
     assert!(decoded.bearer_token().is_none());
+    // An unknown expiry stays unknown.
+    assert!(decoded.expires_at().is_none());
+}
+
+#[test]
+fn decode_refuses_a_version_1_blob() {
+    // Version 1 had no `expires_at`. Refusing it outright, before the payload,
+    // is what stops a v1 peer's bytes from being read with the v2 layout.
+    let err = decode_bin(&[1, 16]).expect_err("version 1 is no longer read");
+    assert!(
+        matches!(err, SecCtxDecodeError::UnsupportedVersion(1)),
+        "expected UnsupportedVersion(1), got: {err:?}"
+    );
 }
 
 #[test]
@@ -92,10 +105,59 @@ fn the_version_byte_pins_the_field_layout() {
     expected.push(16);
     expected.extend_from_slice(&2u128.to_be_bytes()); // subject_tenant_id
     expected.push(0); // token_scopes: empty sequence
+    expected.push(0); // expires_at: Option::None (version 2)
 
     assert_eq!(
         encoded, expected,
         "v{SECCTX_BIN_VERSION} layout changed; bump SECCTX_BIN_VERSION rather than \
          editing this expectation, or an older decoder will misread the new bytes"
+    );
+}
+
+#[test]
+fn expires_at_crosses_the_codec_and_the_bearer_does_not() {
+    let expires_at = time::UtcDateTime::from_unix_timestamp(1_893_499_200).unwrap();
+    let ctx = SecurityContext::builder()
+        .subject_id(Uuid::from_u128(1))
+        .subject_type("service")
+        .subject_tenant_id(Uuid::from_u128(2))
+        .token_scopes(vec!["billing.read".to_owned()])
+        .bearer_token("never-encoded")
+        .expires_at(expires_at)
+        .build()
+        .unwrap();
+
+    let encoded = encode_bin(&ctx).unwrap();
+    let decoded = decode_bin(&encoded).unwrap();
+
+    assert_eq!(decoded.expires_at(), Some(expires_at));
+    assert_eq!(decoded.subject_type(), Some("service"));
+    assert_eq!(decoded.token_scopes(), ctx.token_scopes());
+    assert!(decoded.bearer_token().is_none());
+    assert!(
+        !encoded
+            .windows(b"never-encoded".len())
+            .any(|w| w == b"never-encoded"),
+        "the bearer must not be in the blob"
+    );
+}
+
+#[test]
+fn decode_refuses_an_expires_at_that_is_not_rfc_3339() {
+    let ctx = SecurityContext::builder()
+        .subject_id(Uuid::from_u128(1))
+        .subject_tenant_id(Uuid::from_u128(2))
+        .build()
+        .unwrap();
+    let mut blob = encode_bin(&ctx).unwrap();
+    // Replace the trailing `expires_at: None` with `Some("garbage")`.
+    assert_eq!(blob.pop(), Some(0));
+    blob.extend_from_slice(&[1, 7]);
+    blob.extend_from_slice(b"garbage");
+
+    let err = decode_bin(&blob).expect_err("not an RFC 3339 timestamp");
+    assert!(
+        matches!(err, SecCtxDecodeError::Postcard(_)),
+        "expected a postcard error, got: {err:?}"
     );
 }

@@ -14,6 +14,7 @@ use crate::domain::{
 };
 use crate::infra::{approval_kinds::Kind as ApprovalKind, storage::RepoError};
 use bss_approval::{UnitState, Verdict};
+use bss_pricing_sdk::read::TrialUnit;
 
 macro_rules! closed_set {
     ($(#[$meta:meta])* $name:ident from $domain:ident { $($variant:ident => $token:literal),+ $(,)? }) => {
@@ -153,6 +154,13 @@ closed_set!(
         Scheduled => "scheduled",
         Published => "published",
         Superseded => "superseded",
+    }
+);
+closed_set!(
+    /// The unit of a free trial's length (D-570).
+    PricingTrialUnit from TrialUnit {
+        Day => "day",
+        Hour => "hour",
     }
 );
 closed_set!(

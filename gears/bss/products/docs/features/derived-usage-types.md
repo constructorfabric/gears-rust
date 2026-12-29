@@ -35,6 +35,7 @@
   - [Five doors with their grants and audit](#five-doors-with-their-grants-and-audit)
   - [A usage SKU pins its derived version](#a-usage-sku-pins-its-derived-version)
   - [Products answers pricing's derived meter semantics](#products-answers-pricings-derived-meter-semantics)
+  - [Products answers a typed read of a stored derived declaration](#products-answers-a-typed-read-of-a-stored-derived-declaration)
 - [6. Acceptance Criteria](#6-acceptance-criteria)
 
 <!-- /toc -->
@@ -66,10 +67,10 @@ writes ask `author` on the resource `derived_usage_type`; the reads ask `sku:rea
 
 ### 1.4 References
 
-- [PRD](../PRD.md): `fr-derived-usage-type`, AC #30, AC #31 and AC #32.
+- [PRD](../PRD.md): `fr-derived-usage-type`, AC #30, AC #31, AC #32 and AC #33.
 - [DESIGN](../DESIGN.md): §3.1 (the derived usage declaration, type and pin), §3.3 (the doors and the SKU doors' derived
   codes), §3.5 (the catalog port's derived sibling and pricing's meter semantics), §3.7 (the tables).
-- [DECISIONS](../DECISIONS.md): P-D-229, P-D-230, P-D-231, P-D-232, P-D-233, P-D-251, P-D-257, P-D-261, P-D-262; pricing D-503 (amended).
+- [DECISIONS](../DECISIONS.md): P-D-229, P-D-230, P-D-231, P-D-232, P-D-233, P-D-251, P-D-257, P-D-261, P-D-262, P-D-287; pricing D-503 (amended).
 - The plan: `docs/superpowers/plans/2026-10-01-products-derived-usage-types.md` in the main checkout, rev 3, runs 1 to 4.
 
 ## 2. Actor Flows (CDSL)
@@ -279,6 +280,26 @@ one 400 METER_VERSION_UNKNOWN for an unknown code, version or tenant, 503 for a 
 meter is answered as an absent provider would; the raw-meter provider (E1a) is an extension point, not built (DESIGN §3.5;
 P-D-233).
 
+### Products answers a typed read of a stored derived declaration
+
+- [x] `p1` - **ID**: `cpt-cf-bss-products-dod-derived-declaration-read`
+
+Verified by `derived_read_tests::a_caller_of_the_tenant_reads_the_stored_version_on_sku_read`,
+`derived_read_tests::a_service_principal_of_another_tenant_reads_on_one_sku_service_read_decision`,
+`derived_read_tests::a_service_read_without_the_grant_at_the_seller_is_refused`,
+`derived_read_tests::other_callers_are_refused_before_the_pdp_or_keep_sku_read`,
+`derived_read_tests::the_named_tenant_is_pinned`,
+`derived_read_tests::a_corrupt_row_is_500_and_an_unavailable_store_or_pdp_503` and
+`derived_read_tests::the_hubs_declaration_read_is_products_after_the_gears_init`. Implementation marker in
+`products/src/infra/derived_read.rs`.
+
+The same init registers the ClientHub's `dyn DerivedUsageTypeReadV1`. `declaration(ctx, tenant, &MeterId)` answers the
+named tenant's stored version the meter names, by its exact code and version, with the declaration as the SDK reads it and
+the stored digest, or `None`. A caller of that tenant reads it on `sku:read`; a platform service subject of another tenant
+on one `sku × service_read` decision in that tenant, whose scope must hold it. Both PDP refusals are 403 on `sku`; any other
+caller of another tenant is 403 on `derived_usage_type` before the PDP is asked, and a nil subject 401; the PDP's or the
+store's failure is 503, and a stored row that does not read the data-loss 500 (DESIGN §3.5; P-D-287).
+
 ## 6. Acceptance Criteria
 
 Each criterion below corresponds to exactly one DoD above and cites [PRD §9](../PRD.md#9-acceptance-criteria).
@@ -290,3 +311,4 @@ Each criterion below corresponds to exactly one DoD above and cites [PRD §9](..
 | `cpt-cf-bss-products-dod-derived-usage-type-doors` | AC #28, #30; `cpt-cf-bss-products-fr-derived-usage-type` | Given an author with `author` on `derived_usage_type`, when the cloudlet is created and a second version added, then both read back with their meter ids and version 1 is unchanged, each write has its audit row, a replayed key answers the first receipt, another tenant reads nothing, and a caller with only `sku:read` reads and cannot write. |
 | `cpt-cf-bss-products-dod-derived-usage-type-pin` | AC #31; `cpt-cf-bss-products-fr-derived-usage-type` | Given the tenant's derived type with versions 1 and 2 and a catalog configured or not, when a usage SKU is created on version 1 with its output unit, published and then changed, then the catalog is never asked; an unknown version or another unit is refused at draft save; the draft may move to version 2 before its first publish; after it, a change to version 2, to or from a GTS ref, or one that drops the ref is refused at submit (400) and at apply (409). A published raw meter may move onto the identity wrapper of that meter, in the same unit (P-D-251). |
 | `cpt-cf-bss-products-dod-derived-meter-semantics` | AC #32; `cpt-cf-bss-products-fr-derived-usage-type` | Given the cloudlet type, a published usage SKU on its version 1 and pricing beside the registry with no other meter provider, when a usage entry names the meter, its output unit and its accrual, and a price, a plan revision and a sale follow, then the sale is accepted through pricing's gates; another unit or accrual is METER_POLICY_MISMATCH, a raw meter is unconfigured, another tenant's type is unknown, and a store outage is 503 at the entry create. |
+| `cpt-cf-bss-products-dod-derived-declaration-read` | AC #33; `cpt-cf-bss-products-fr-derived-usage-type` | Given the cloudlet type with versions 1 and 2 in a seller's tenant, when a caller of that tenant, and a platform service subject of another tenant granted `sku:service_read` at the seller, read version 1 through the ClientHub, then both receive version 1's declaration and stored digest, and an unknown version is none; a principal whose grant does not reach the seller is 403, a user of another tenant is 403 before the PDP is asked, and an unreachable PDP or store is 503. |

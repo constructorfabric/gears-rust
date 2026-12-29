@@ -12,7 +12,7 @@ pub mod dsn;
 pub(crate) mod path;
 pub mod pragmas;
 
-pub use dsn::{extract_sqlite_pragmas, is_memory_dsn};
+pub use dsn::{extract_sqlite_pragmas, is_memory_dsn, sqlite_file_dsn};
 
 /// Disables connection expiry, whatever the pool configuration asks for.
 ///

@@ -142,6 +142,8 @@ pub mod telemetry;
 
 pub mod backends;
 pub mod clients_config;
+#[doc(hidden)]
+pub mod exposed_rest;
 pub mod gts_publication;
 pub mod lifecycle;
 pub mod plugins;

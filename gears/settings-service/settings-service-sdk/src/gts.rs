@@ -9,9 +9,9 @@
 //! the values that reach `NotFound.ctx.resource_type` and its
 //! siblings. They are the discriminator the [`crate::SettingsError`] projection
 //! uses to tell two otherwise identical `NotFound` outcomes apart: a setting
-//! that was never declared, and a secret-backed setting whose credential is not
-//! configured at any scope. A consumer that conflates the two hands a
-//! placeholder to its backend believing it to be a credential.
+//! that was never declared, and a secret-backed setting whose stored credential
+//! is gone from the store. A consumer that conflates the two takes a lost
+//! credential for a setting that does not exist.
 
 /// The abstract base every setting key derives from, as a wire string.
 ///
@@ -220,6 +220,99 @@ pub fn setting_type_base_v2_schema() -> serde_json::Value {
 
 submit_type_schema!(SETTING_TYPE_BASE_V2, || setting_type_base_v2_schema()
     .to_string());
+
+/// The activation signal subject: the `subject_type` of `cache_invalidate` and
+/// of the filtered `change_notification`. A signal describes a tenant's
+/// settings, not one key, so the subject is a control-plane type of this gear.
+/// The gear publishes its schema with its manifest.
+pub const ACTIVATION_SUBJECT_TYPE: &str = toolkit_gts::gts_id!("cf.core.settings.activation.v1~");
+
+// @cpt-begin:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-1
+/// The schema published under [`ACTIVATION_SUBJECT_TYPE`]: a control-plane
+/// type naming the entity a signal is about. The body is `id`-only; the
+/// registry needs the type identifier known, because a signal's `subject_type`
+/// names it. The same document in every build of the gear, so its publication
+/// is always a repeat.
+#[must_use]
+pub fn activation_subject_type_schema() -> serde_json::Value {
+    serde_json::json!({
+        "$id": format!("gts://{ACTIVATION_SUBJECT_TYPE}"),
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "description": "Subject type of the Settings Service activation signals: a signal describes a tenant's settings, not one key.",
+        "type": "object",
+        "properties": { "id": { "type": "string" } },
+        "required": ["id"]
+    })
+}
+
+// Published with the gear's manifest, as the `setting_type` base is: the
+// runtime admits the manifest before any application `init`, so the subject
+// type exists before the broker resolves and the event type that names it
+// registers. Gear init calls nothing and never waits.
+submit_type_schema!(ACTIVATION_SUBJECT_TYPE, || activation_subject_type_schema()
+    .to_string());
+// @cpt-end:cpt-cf-settings-service-flow-replica-coherence-lifecycle:p1:inst-rc-lifecycle-1
+
+/// The topic the replicas' `cache_invalidate` broadcasts travel on: an instance
+/// of the broker's topic base. Only this service's own replicas read it.
+pub const CACHE_TOPIC_ID: &str =
+    toolkit_gts::gts_id!("cf.core.events.topic.v1~cf.core.settings.cache.v1");
+
+/// The event type of the `cache_invalidate` broadcast: a derived schema of the
+/// broker's event base. The body and its schemas live in the gear.
+pub const CACHE_INVALIDATE_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.cache_invalidate.v1~");
+
+/// The topic the filtered `change_notification` of consumer activation travels
+/// on: an instance of the broker's topic base. A consuming gear joins it with
+/// one interest per subscription tenant.
+pub const ACTIVATION_TOPIC_ID: &str =
+    toolkit_gts::gts_id!("cf.core.events.topic.v1~cf.core.settings.activation.v1");
+
+/// The event type of the filtered `change_notification`: a derived schema of
+/// the broker's event base. It names the tenant, the subscriber and the keys
+/// with their `change_ref`, never a value.
+pub const CHANGE_NOTIFICATION_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.change_notification.v1~");
+
+/// The topic the gear's domain events travel on — what happened to values,
+/// declarations and secrets: an instance of the broker's topic base. Any gear
+/// granted `consume` on it may read them; the bodies are in
+/// [`crate::events`].
+pub const EVENTS_TOPIC_ID: &str =
+    toolkit_gts::gts_id!("cf.core.events.topic.v1~cf.core.settings.events.v1");
+
+/// A value was stored. Body: [`crate::events::ValueChanged`].
+pub const VALUE_CHANGED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.value_changed.v1~");
+
+/// A value change was rejected. Body: [`crate::events::ValueChangeFailed`].
+pub const VALUE_CHANGE_FAILED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.value_change_failed.v1~");
+
+/// A gear's declaration was stored by its reconcile. Body:
+/// [`crate::events::DeclarationChanged`].
+pub const DECLARATION_REGISTERED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.declaration_registered.v1~");
+
+/// A contributed declaration's descriptive metadata changed in place. Body:
+/// [`crate::events::DeclarationChanged`].
+pub const DECLARATION_UPDATED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.declaration_updated.v1~");
+
+/// A declaration left resolution. Body: [`crate::events::DeclarationChanged`].
+pub const DECLARATION_RETIRED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.declaration_retired.v1~");
+
+/// A retired declaration is live again. Body:
+/// [`crate::events::DeclarationChanged`].
+pub const DECLARATION_REACTIVATED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.declaration_reactivated.v1~");
+
+/// A secret's plaintext was resolved through the machine-only reader path.
+/// Body: [`crate::events::SecretUsed`].
+pub const SECRET_USED_EVENT_TYPE: &str =
+    toolkit_gts::gts_id!("cf.core.events.event.v1~cf.core.settings.secret_used.v1~");
 
 /// A setting declaration — the record of what a setting *is*.
 pub const DECLARATION_SCHEMA: &str = toolkit_gts::gts_id!("cf.core.settings.declaration.v1~");

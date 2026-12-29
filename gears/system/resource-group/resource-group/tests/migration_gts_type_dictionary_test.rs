@@ -54,7 +54,10 @@ mod tempdir {
 /// connection to it with foreign keys enforced.
 async fn at_initial_schema() -> Fixture {
     let dir = tempdir::new();
-    let dsn = format!("sqlite://{}?mode=rwc", dir.0.join("rg.db").display());
+    let dsn = format!(
+        "{}?mode=rwc",
+        toolkit_db::sqlite_file_dsn(&dir.0.join("rg.db")).expect("SQLite test path is UTF-8")
+    );
     let db = connect_db(
         &dsn,
         ConnectOpts {
@@ -301,8 +304,10 @@ async fn oversized_resource_id_refuses_upgrade_before_any_ddl() {
 #[tokio::test]
 async fn conflicting_or_oversized_group_paths_refuse_the_rename_atomically() {
     for (extra_id, error) in [
+        // Targets of the `rg.type.v1~` -> `rg.group.v1~` rename, which the
+        // later move to `v2~` never reaches.
         (
-            resource_group_sdk::TENANT_GROUP_TYPE_ID.to_owned(),
+            "gts.cf.core.rg.group.v1~cf.core.rg.tenant.v1~".to_owned(),
             "already exists",
         ),
         (
@@ -328,16 +333,51 @@ async fn conflicting_or_oversized_group_paths_refuse_the_rename_atomically() {
     }
 }
 
+/// A clash in the move to `v2~` refuses that migration as a whole: no group
+/// type is moved, and the earlier rename it builds on stays applied.
+#[tokio::test]
+async fn a_conflicting_v2_path_refuses_the_move_atomically() {
+    let f = at_initial_schema().await;
+    seed_hierarchy(&f.raw).await;
+    run(
+        &f.raw,
+        "INSERT INTO gts_type (schema_id) VALUES ('gts.cf.core.rg.group.v2~cf.test.rg.dept.v1~')",
+    )
+    .await;
+    let err = upgrade(&f.db).await.expect_err("conflicting v2 path");
+    assert!(err.to_string().contains("already exists"), "{err}");
+    assert_eq!(
+        rows(
+            &f.raw,
+            "SELECT schema_id FROM gts_type WHERE schema_id LIKE 'gts.cf.core.rg.group.v2~%'"
+        )
+        .await,
+        vec![vec!["gts.cf.core.rg.group.v2~cf.test.rg.dept.v1~"]],
+        "only the clashing row is under v2"
+    );
+    assert_eq!(
+        rows(
+            &f.raw,
+            "SELECT schema_id FROM gts_type WHERE schema_id LIKE 'gts.cf.core.rg.group.v1~%'"
+        )
+        .await
+        .len(),
+        3,
+        "the earlier rename stays applied"
+    );
+}
+
 #[tokio::test]
 async fn an_existing_hierarchy_keeps_every_row_and_dictionary_key() {
     let f = at_initial_schema().await;
     seed_hierarchy(&f.raw).await;
     let mut expected = snapshot(&f.raw).await;
-    // Dictionary rows ordered by sparse key. Only the group schema IDs change.
+    // Dictionary rows ordered by sparse key. Only the group schema IDs change,
+    // ending under the v2 base after every migration has run.
     let dictionary = &mut expected[3];
     dictionary[0][1] = resource_group_sdk::TENANT_GROUP_TYPE_ID.into();
-    dictionary[1][1] = "gts.cf.core.rg.group.v1~cf.test.rg.dept.v1~".into();
-    dictionary[3][1] = "gts.cf.core.rg.group.v1~cf.core.rg.tenant.v1~cf.test.rg.retired.v1~".into();
+    dictionary[1][1] = "gts.cf.core.rg.group.v2~cf.test.rg.dept.v1~".into();
+    dictionary[3][1] = "gts.cf.core.rg.group.v2~cf.core.rg.tenant.v1~cf.test.rg.retired.v1~".into();
     upgrade(&f.db).await.expect("upgrade");
     assert!(
         !columns(&f.raw, "resource_group")
@@ -364,7 +404,7 @@ async fn an_existing_hierarchy_keeps_every_row_and_dictionary_key() {
         )
         .await,
         vec![vec![
-            "gts.cf.core.rg.group.v1~cf.core.rg.tenant.v1~cf.test.rg.retired.v1~"
+            "gts.cf.core.rg.group.v2~cf.core.rg.tenant.v1~cf.test.rg.retired.v1~"
         ]],
         "a dictionary row nothing references is kept"
     );

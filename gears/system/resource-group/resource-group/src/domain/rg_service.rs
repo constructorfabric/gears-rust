@@ -1,6 +1,6 @@
 // Created: 2026-04-16 by Constructor Tech
 // @cpt-dod:cpt-cf-resource-group-dod-integration-auth-read-service:p1
-//! Unified service adapter implementing `ResourceGroupClient` for `ClientHub` registration.
+//! Unified service adapter implementing `ResourceGroupApi` for `ClientHub` registration.
 //!
 //! Delegates to `GroupService` and `MembershipService` to satisfy the full SDK
 //! trait contract. RG type definitions live in the types registry.
@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use resource_group_sdk::ResourceGroupClient;
+use resource_group_sdk::ResourceGroupApi;
 use resource_group_sdk::models::{
     CreateGroupRequest, ResourceGroup, ResourceGroupMembership, ResourceGroupWithDepth,
     UpdateGroupRequest,
@@ -22,7 +22,7 @@ use crate::domain::group_service::GroupService;
 use crate::domain::membership_service::MembershipService;
 use crate::domain::repo::{GroupRepositoryTrait, MembershipRepositoryTrait};
 
-/// Unified adapter registered with `ClientHub` as `dyn ResourceGroupClient`.
+/// Unified adapter registered with `ClientHub` as `dyn ResourceGroupApi`.
 #[allow(unknown_lints, de0309_must_have_domain_model)]
 #[allow(clippy::struct_field_names)]
 pub struct RgService<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> {
@@ -45,7 +45,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> RgService<GR, MR> 
 }
 
 #[async_trait]
-impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> ResourceGroupClient
+impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> ResourceGroupApi
     for RgService<GR, MR>
 {
     // -- Group lifecycle --

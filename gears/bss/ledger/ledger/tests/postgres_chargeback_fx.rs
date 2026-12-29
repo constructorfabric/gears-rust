@@ -18,6 +18,9 @@
 //!   @ 1.10 (132.00 USD); an AR_RECLASS dispute reclasses it `opened`, then a `lost`
 //!   write-off clears AR to (0, 0) and books DISPUTE_LOSS_EXPENSE at the 132.00 USD
 //!   carried cost basis; no FX line.
+//! - `a_loss_crosses_the_threshold_at_the_rate_its_position_locked`: the dual-control
+//!   gate values a `lost` at the rate the payment / invoice locked, not at the tenant's
+//!   current quote.
 //!
 //! Ignored by default; run with `-- --ignored`.
 
@@ -35,12 +38,17 @@
 use std::sync::Arc;
 
 use bss_ledger::config::{FxConfig, RecognitionConfig};
+use bss_ledger::domain::approval::ApprovalKind;
+use bss_ledger::domain::approval::intent::{ApprovalIntent, ChargebackLossIntent};
+use bss_ledger::domain::approval::policy::OperationFacts;
+use bss_ledger::domain::error::DomainError;
 use bss_ledger::domain::instant::to_naive_date;
 use bss_ledger::domain::invoice::builder::{InvoiceItem, PostedInvoice};
 use bss_ledger::domain::model::{AccountRow, CurrencyScaleRow};
 use bss_ledger::domain::payment::chargeback::{DisputePhase, FundsAtOpen};
 use bss_ledger::domain::payment::settlement::SettlementInput;
 use bss_ledger::domain::ports::metrics::NoopLedgerMetrics;
+use bss_ledger::infra::approval::service::{ApprovalExecutor, ApprovalService};
 use bss_ledger::infra::events::publisher::LedgerEventPublisher;
 use bss_ledger::infra::fx::rate_locker::RateLocker;
 use bss_ledger::infra::fx::rate_source::RateSource;
@@ -580,4 +588,180 @@ async fn ar_reclass_lost_writes_off_at_carried_basis_no_fx() {
         Some(0),
         "a write-off realizes no FX (carry-forward at the carried basis)"
     );
+}
+
+/// The gate only opens the approval here; nothing is approved.
+struct NoExecutor;
+
+#[async_trait::async_trait]
+impl ApprovalExecutor for NoExecutor {
+    async fn execute(
+        &self,
+        _ctx: &SecurityContext,
+        _scope: &AccessScope,
+        _intent: &ApprovalIntent,
+    ) -> Result<(), DomainError> {
+        unimplemented!("no approval is approved in this test")
+    }
+}
+
+/// Over real posted positions: a payment settled and an invoice posted at 1.10, both
+/// disputed. Whatever quote the tenant stores later, 900.00 EUR of either is 990.00 USD
+/// (under the 1000.00 threshold) and 950.00 EUR is 1045.00 USD (over it).
+#[tokio::test]
+#[ignore = "requires Docker (testcontainers)"]
+async fn a_loss_crosses_the_threshold_at_the_rate_its_position_locked() {
+    let (_c, _raw, provider, chart, period_id) = setup(Decimal::new(110, 2)).await;
+    let ctx = SecurityContext::builder()
+        .subject_id(Uuid::now_v7())
+        .subject_tenant_id(chart.tenant)
+        .build()
+        .unwrap();
+    let scope = AccessScope::for_tenant(chart.tenant);
+    let cfg = fx_config();
+    SettlementService::new(
+        provider.clone(),
+        Arc::new(LedgerEventPublisher::noop()),
+        Arc::new(NoopLedgerMetrics),
+    )
+    .with_fx(rate_locker(&provider, &cfg))
+    .settle(
+        &ctx,
+        &scope,
+        SettlementInput {
+            tenant_id: chart.tenant,
+            payer_tenant_id: chart.payer,
+            payment_id: "PAY-GATE".to_owned(),
+            gross: eur(100_000),
+            fee: eur(0),
+            effective_at: None,
+        },
+    )
+    .await
+    .expect("cross-currency settle must post");
+    InvoicePostService::new(
+        provider.clone(),
+        Arc::new(LedgerEventPublisher::noop()),
+        Arc::new(NoopLedgerMetrics),
+        RecognitionConfig::default(),
+        cfg,
+    )
+    .post_invoice(
+        &ctx,
+        &scope,
+        &PostedInvoice {
+            invoice_id: "INV-GATE".to_owned(),
+            payer_tenant_id: chart.payer,
+            resource_tenant_id: None,
+            seller_tenant_id: chart.tenant,
+            effective_at: to_naive_date(OffsetDateTime::now_utc()),
+            due_date: None,
+            period_id,
+            items: vec![InvoiceItem {
+                amount_ex_tax: eur(100_000),
+                deferred: eur(0),
+                revenue_stream: "subscription".to_owned(),
+                catalog_class: Some(AccountClass::Revenue),
+                contract_class: None,
+                gl_code: None,
+                recognition: None,
+                invoice_item_ref: None,
+                sku_or_plan_ref: None,
+                price_id: None,
+                pricing_snapshot_ref: None,
+            }],
+            tax: vec![],
+            posted_by_actor_id: chart.tenant,
+            correlation_id: chart.tenant,
+        },
+        true,
+    )
+    .await
+    .expect("cross-currency invoice must post");
+    let disputes = [
+        ("D-CASH", FundsAtOpen::Withheld, None),
+        ("D-AR", FundsAtOpen::NotMoved, Some("INV-GATE".to_owned())),
+    ];
+    for (dispute, funds_at_open, invoice_id) in disputes.clone() {
+        ChargebackService::new(
+            provider.clone(),
+            Arc::new(LedgerEventPublisher::noop()),
+            Arc::new(NoopLedgerMetrics),
+        )
+        .record_phase(
+            &ctx,
+            &scope,
+            ChargebackRequest {
+                tenant_id: chart.tenant,
+                payer_tenant_id: chart.payer,
+                payment_id: "PAY-GATE".to_owned(),
+                dispute_id: dispute.to_owned(),
+                invoice_id,
+                cycle: 1,
+                phase: DisputePhase::Opened,
+                funds_at_open,
+                disputed_amount: eur(95_000),
+                effective_at: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{dispute} opens: {e:?}"));
+    }
+
+    let approvals = ApprovalService::new(
+        provider.clone(),
+        Arc::new(NoExecutor),
+        Arc::new(NoopLedgerMetrics),
+    );
+    let held = async |dispute: &str, invoice_id: Option<String>, amount: PostedMoney| {
+        approvals
+            .gate(
+                &ctx,
+                &scope,
+                ApprovalIntent::ChargebackLoss(ChargebackLossIntent {
+                    tenant_id: chart.tenant,
+                    payer_tenant_id: chart.payer,
+                    payment_id: "PAY-GATE".to_owned(),
+                    dispute_id: dispute.to_owned(),
+                    invoice_id,
+                    cycle: 1,
+                    funds_at_open: "withheld".to_owned(),
+                    disputed_amount: amount.clone(),
+                }),
+                OperationFacts {
+                    kind: ApprovalKind::ChargebackLoss,
+                    amount: Some(amount),
+                    effective_at: None,
+                    has_outstanding_balance: false,
+                },
+                "chargeback-loss".to_owned(),
+            )
+            .await
+            .unwrap()
+            .is_some()
+    };
+    for quote in [Decimal::new(9, 7), Decimal::new(1000, 0)] {
+        FxRepo::new(provider.clone())
+            .upsert_rate(&NewFxRate {
+                tenant_id: chart.tenant,
+                base_currency: "EUR".to_owned(),
+                quote_currency: "USD".to_owned(),
+                provider: "ecb".to_owned(),
+                rate: quote,
+                as_of: OffsetDateTime::now_utc(),
+                fallback_order: 0,
+            })
+            .await
+            .unwrap();
+        for (dispute, _, invoice_id) in disputes.clone() {
+            assert!(
+                held(dispute, invoice_id.clone(), eur(95_000)).await,
+                "{dispute}: 1045.00 USD at the locked rate (quote {quote})"
+            );
+            assert!(
+                !held(dispute, invoice_id, eur(90_000)).await,
+                "{dispute}: 990.00 USD at the locked rate (quote {quote})"
+            );
+        }
+    }
 }

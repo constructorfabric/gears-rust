@@ -19,15 +19,17 @@ struct Directory {
     entered_retry: Notify,
     release_retry: Notify,
     block_retry: bool,
-    hang_reads: bool,
     events: Mutex<Vec<&'static str>>,
     sent: Mutex<Vec<RegisterInstanceInfo>>,
-    instance_id: String,
 }
 
 #[async_trait]
 impl DirectoryClient for Directory {
-    async fn register_instance(&self, info: RegisterInstanceInfo) -> anyhow::Result<()> {
+    async fn register_with_lease(
+        &self,
+        info: RegisterInstanceInfo,
+    ) -> anyhow::Result<crate::directory::RegisterAck> {
+        let session_id = info.session_id;
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         if attempt == 0 {
             anyhow::bail!("directory temporarily unavailable");
@@ -39,26 +41,28 @@ impl DirectoryClient for Directory {
         self.sent.lock().push(info);
         self.events.lock().push("registered");
         self.accepted.notify_one();
-        Ok(())
+        Ok(crate::directory::RegisterAck {
+            lease: crate::directory::RegistrationLease {
+                session_id,
+                generation: 1,
+                lease_id: session_id,
+            },
+            lease_ttl: None,
+        })
     }
 
-    async fn deregister_instance(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn deregister_instance(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+    ) -> anyhow::Result<()> {
         self.events.lock().push("deregistered");
         Ok(())
     }
 
-    async fn list_instances(&self, gear: &str) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
-        if self.hang_reads {
-            std::future::pending::<()>().await;
-        }
-        Ok(vec![
-            ServiceInstanceInfo::new(gear, &self.instance_id)
-                .with_version(Some("1.2.3".to_owned()))
-                .with_grpc_services(vec![(
-                    "test.Registry".to_owned(),
-                    ServiceEndpoint::new("http://grpc:9000"),
-                )]),
-        ])
+    async fn list_instances(&self, _: &str) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
+        panic!("REST registration must not borrow another session's metadata");
     }
 
     async fn list_all_instances(&self) -> anyhow::Result<Vec<ServiceInstanceInfo>> {
@@ -70,14 +74,19 @@ impl DirectoryClient for Directory {
     async fn resolve_rest_service(&self, _gear: &str) -> anyhow::Result<ServiceEndpoint> {
         anyhow::bail!("unused")
     }
-    async fn send_heartbeat(&self, _gear: &str, _instance: &str) -> anyhow::Result<()> {
+    async fn heartbeat(
+        &self,
+        _gear: &str,
+        _instance: &str,
+        _lease: crate::directory::RegistrationLease,
+        _reported: Option<crate::directory::ReportedState>,
+    ) -> anyhow::Result<()> {
         panic!("registration retries must not introduce a heartbeat owner")
     }
 }
 
-fn setup(mut directory: Directory) -> (Arc<RestAdvertiser>, Arc<Directory>) {
+fn setup(directory: Directory) -> (Arc<RestAdvertiser>, Arc<Directory>) {
     let instance = uuid::Uuid::new_v4();
-    directory.instance_id = instance.to_string();
     let directory = Arc::new(directory);
     let advertiser = Arc::new(RestAdvertiser::new(
         instance,
@@ -91,11 +100,7 @@ fn setup(mut directory: Directory) -> (Arc<RestAdvertiser>, Arc<Directory>) {
         ReportedStateSource::Dependencies(Arc::new(DependencyChecker::new())),
         Duration::from_secs(5),
     );
-    advertiser.enable(
-        presence,
-        directory.clone(),
-        "http://registry:8080".to_owned(),
-    );
+    advertiser.enable(presence, "http://registry:8080".to_owned());
     (advertiser, directory)
 }
 
@@ -112,8 +117,7 @@ async fn transient_failure_retries_before_a_later_startup_phase() {
     assert_eq!(directory.attempts.load(Ordering::SeqCst), 2);
     let sent = directory.sent.lock().clone();
     assert_eq!(sent.len(), 1);
-    assert_eq!(sent[0].version.as_deref(), Some("1.2.3"));
-    assert_eq!(sent[0].grpc_services[0].0, "test.Registry");
+    assert!(sent[0].grpc_services.is_empty());
     assert_eq!(
         sent[0].rest_endpoint.as_ref().unwrap().uri,
         "http://registry:8080"
@@ -149,20 +153,6 @@ async fn deregistration_waits_for_an_inflight_retry_then_prevents_more_writes() 
     advertiser.advertise("registry").await;
     tokio::time::advance(Duration::from_secs(30)).await;
     assert_eq!(*directory.events.lock(), ["registered", "deregistered"]);
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_hung_directory_read_does_not_hold_startup_or_shutdown() {
-    let (advertiser, _) = setup(Directory {
-        hang_reads: true,
-        ..Directory::default()
-    });
-    tokio::time::timeout(Duration::from_secs(10), advertiser.advertise("registry"))
-        .await
-        .expect("the initial registration attempt must be bounded");
-    tokio::time::timeout(Duration::from_secs(10), advertiser.deregister_all())
-        .await
-        .expect("shutdown must cancel retrying advertisement");
 }
 
 #[derive(Default)]
@@ -243,10 +233,7 @@ async fn a_directory_added_after_early_startup_can_register_the_providers() {
         .run_directory_register_phase(&entries)
         .await
         .unwrap();
-    let directory = Arc::new(Directory {
-        instance_id: instance.to_string(),
-        ..Directory::default()
-    });
+    let directory = Arc::new(Directory::default());
     hub.register::<dyn DirectoryClient>(directory.clone());
     runtime
         .run_directory_register_phase(&entries)

@@ -47,6 +47,11 @@ logging:
     max_backups: 3
     max_size_mb: 1000
   # api_gateway section
+  # Keys are log target prefixes: `<key>` and every `<key>::…` below it. A
+  # hyphen also matches an underscore, so `api-gateway` selects the
+  # `api_gateway` crate. The shared server-side HTTP layers log as
+  # `toolkit_http_middleware`; that section has no file of its own, so its
+  # file output follows `default`.
   api-gateway:
     console_level: info
     file: "logs/api.log"
@@ -54,6 +59,8 @@ logging:
     max_age_days: 28
     max_backups: 3
     max_size_mb: 10000
+  toolkit_http_middleware:
+    console_level: info
 
 # Per-gear configurations moved under gears section
 gears:

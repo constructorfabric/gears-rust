@@ -339,7 +339,6 @@ async fn approve_by_a_second_actor_executes_and_marks_approved() {
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     );
     let ctx = ctx_for(approver, tenant);
 
@@ -379,7 +378,6 @@ async fn self_approval_is_forbidden_and_does_not_execute() {
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     );
     // The approver IS the preparer.
     let ctx = ctx_for(preparer, tenant);
@@ -431,7 +429,6 @@ async fn approve_across_a_tenant_boundary_is_not_found_and_does_not_execute() {
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     );
 
     // Attacker in tenant B, with tenant B's scope, targets tenant A's approval id.
@@ -481,7 +478,6 @@ async fn reject_marks_rejected_without_executing() {
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     );
     let ctx = ctx_for(approver, tenant);
 
@@ -525,7 +521,6 @@ async fn an_expired_pending_is_not_actionable() {
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     );
     let ctx = ctx_for(approver, tenant);
 
@@ -572,7 +567,6 @@ fn service(provider: &DBProvider<DbError>, exec: &RecordingExecutor) -> Approval
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     )
 }
 
@@ -923,7 +917,6 @@ async fn reject_cannot_win_after_approve_latches_approving() {
         provider.clone(),
         Arc::new(exec.clone()),
         Arc::new(NoopLedgerMetrics),
-        bss_ledger::config::FxConfig::default(),
     );
 
     // Spawn approve: it latches PENDING→APPROVING (own txn, committed), then blocks

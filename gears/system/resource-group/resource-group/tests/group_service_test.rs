@@ -231,7 +231,7 @@ async fn group_create_nonexistent_type() {
         .create_group(
             &ctx,
             CreateGroupRequest::new(
-                gts_id!("cf.core.rg.group.v1~x.test.nonexistent.type.v1~").to_owned(),
+                gts_id!("cf.core.rg.group.v2~x.test.nonexistent.type.v1~").to_owned(),
                 "Ghost".to_owned(),
             ),
             tenant_id,
@@ -437,7 +437,7 @@ async fn create_self_parenting_type(
 ) -> common::ResourceGroupType {
     let code = format!(
         "{}x.test.{}.i{}.v1~",
-        gts_id!("cf.core.rg.group.v1~"),
+        gts_id!("cf.core.rg.group.v2~"),
         suffix.to_ascii_lowercase(),
         Uuid::now_v7().as_simple()
     );
@@ -759,7 +759,7 @@ async fn group_move_child_to_root() {
     // Create a type that can be both root and child
     let root_type = common::create_root_type(&type_svc, "org").await;
     let child_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.flexible.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.flexible.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     let _flexible_type = type_svc
@@ -884,7 +884,7 @@ async fn group_move_max_width_exceeded() {
 
     let root_type = common::create_root_type(&type_svc, "org").await;
     let child_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.flex.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.flex.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     type_svc
@@ -1445,7 +1445,7 @@ async fn group_move_max_depth_exceeded() {
     let child_type = common::create_child_type(&type_svc, "dept", &[&root_type.code], &[]).await;
     // sub_type allows child_type as parent, can also be root
     let sub_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.sub.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.sub.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     type_svc
@@ -1477,7 +1477,7 @@ async fn group_move_max_depth_exceeded() {
         common::create_root_group(&group_svc, &ctx, &sub_code, "Standalone", tenant_id).await;
     // sub needs a type that allows sub_code as parent -- create another type for that
     let subsub_code = format!(
-        "{GTS_ID_PREFIX}cf.core.rg.group.v1~x.test.subsub.i{}.v1~",
+        "{GTS_ID_PREFIX}cf.core.rg.group.v2~x.test.subsub.i{}.v1~",
         Uuid::now_v7().as_simple()
     );
     type_svc
@@ -2025,7 +2025,7 @@ async fn create_adr_types(
     let course_type = common::create_root_type(type_svc, "adrcourse").await;
 
     let suffix_t = format!("adrtenant{}", uuid::Uuid::now_v7().as_simple());
-    let tenant_code = format!("{}x.test._.{suffix_t}.v1~", gts_id!("cf.core.rg.group.v1~"));
+    let tenant_code = format!("{}x.test._.{suffix_t}.v1~", gts_id!("cf.core.rg.group.v2~"));
 
     // Tenant type: create first without self-reference, then update
     type_svc
@@ -2487,7 +2487,7 @@ async fn create_tenant_sub_type(
 }
 
 /// Vendor-specific tenant-type prefix used by the configurable-tenant-type tests.
-const CUSTOM_TENANT_GROUP_TYPE_ID: &str = gts_id!("cf.core.rg.group.v1~acme.core._.tenant.v1~");
+const CUSTOM_TENANT_GROUP_TYPE_ID: &str = gts_id!("cf.core.rg.group.v2~acme.core._.tenant.v1~");
 
 /// Create a root-capable RG type whose code starts with `prefix`.
 async fn create_root_type_with_prefix(
@@ -2989,6 +2989,97 @@ async fn hierarchy_filters_by_type_in_list() {
     assert_eq!(ids(anc), vec![a.id]);
 }
 
+/// A hierarchy read either applies every predicate of its filter or refuses the
+/// filter; it never returns rows the filter excludes.
+#[tokio::test]
+async fn hierarchy_filters_are_applied_or_refused() {
+    let db = common::test_db().await;
+    let type_svc = common::make_type_service(db.clone());
+    let group_svc = common::make_group_service(db.clone());
+    let tenant_id = Uuid::now_v7();
+    let ctx = common::make_ctx(tenant_id);
+
+    let org = common::create_root_type(&type_svc, "forg").await;
+    let dept = common::create_child_type(&type_svc, "fdept", &[&org.code], &[]).await;
+    let team = common::create_child_type(&type_svc, "fteam", &[&dept.code], &[]).await;
+    let a = common::create_root_group(&group_svc, &ctx, &org.code, "A", tenant_id).await;
+    let b = common::create_child_group(&group_svc, &ctx, &dept.code, a.id, "B", tenant_id).await;
+    let c = common::create_child_group(&group_svc, &ctx, &team.code, b.id, "C", tenant_id).await;
+
+    // `ne` is served on both fields. Rows come ordered by depth.
+    for (filter, descendants_of_a, ancestors_of_c) in [
+        (
+            format!("type ne '{}'", dept.code),
+            vec![a.id, c.id],
+            vec![a.id, c.id],
+        ),
+        (
+            "hierarchy/depth ne 0".to_owned(),
+            vec![b.id, c.id],
+            vec![a.id, b.id],
+        ),
+        (
+            format!("hierarchy/depth ne 0 and type ne '{}'", dept.code),
+            vec![c.id],
+            vec![a.id],
+        ),
+    ] {
+        let query = filter_query(&filter);
+        let ids = |page: Page<ResourceGroupWithDepth>| -> Vec<Uuid> {
+            page.items.into_iter().map(|g| g.id).collect()
+        };
+        let desc = group_svc
+            .get_group_descendants(&ctx, a.id, &query)
+            .await
+            .unwrap_or_else(|e| panic!("descendants of `{filter}`: {e}"));
+        assert_eq!(ids(desc), descendants_of_a, "descendants of `{filter}`");
+        let anc = group_svc
+            .get_group_ancestors(&ctx, c.id, &query)
+            .await
+            .unwrap_or_else(|e| panic!("ancestors of `{filter}`: {e}"));
+        assert_eq!(ids(anc), ancestors_of_c, "ancestors of `{filter}`");
+    }
+
+    for filter in [
+        "hierarchy/depth eq 0 or hierarchy/depth eq 1".to_owned(),
+        "hierarchy/depth in (0, 1)".to_owned(),
+        "not (hierarchy/depth eq 0)".to_owned(),
+        "hierarchy/depth eq 1.5".to_owned(),
+        "hierarchy/depth le 3000000000".to_owned(),
+        format!("type eq '{}' or type eq '{}'", dept.code, team.code),
+        format!(
+            "hierarchy/depth ge 0 and (type eq '{}' or type eq '{}')",
+            dept.code, team.code
+        ),
+        format!("startswith(type, '{}')", dept.code),
+    ] {
+        let query = filter_query(&filter);
+        for (route, result) in [
+            (
+                "descendants",
+                group_svc.get_group_descendants(&ctx, a.id, &query).await,
+            ),
+            (
+                "ancestors",
+                group_svc.get_group_ancestors(&ctx, c.id, &query).await,
+            ),
+            (
+                "unscoped descendants",
+                group_svc.get_group_descendants_unscoped(a.id, &query).await,
+            ),
+            (
+                "unscoped ancestors",
+                group_svc.get_group_ancestors_unscoped(c.id, &query).await,
+            ),
+        ] {
+            assert!(
+                matches!(result, Err(DomainError::Validation { .. })),
+                "{route} must refuse `{filter}`, got {result:?}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn list_groups_filters_by_a_single_type() {
     let db = common::test_db().await;
@@ -3088,7 +3179,7 @@ async fn list_groups_filters_an_unknown_type_to_an_empty_page() {
     let page = group_svc
         .list_groups(
             &ctx,
-            &filter_query("type eq 'gts.cf.core.rg.group.v1~x.test._.absent.v1~'"),
+            &filter_query("type eq 'gts.cf.core.rg.group.v2~x.test._.absent.v1~'"),
         )
         .await
         .expect("an unknown type is not a registry question");
@@ -3315,6 +3406,25 @@ impl GroupRepositoryTrait for ParentFlippingGroupRepo {
             .await
     }
 
+    async fn list_tenant_groups_of_type<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+        type_code: &str,
+    ) -> Result<Vec<(Uuid, Option<Uuid>)>, DomainError> {
+        self.inner
+            .list_tenant_groups_of_type(db, tenant_id, type_code)
+            .await
+    }
+
+    async fn list_tenant_group_types<C: DBRunner>(
+        &self,
+        db: &C,
+        tenant_id: Uuid,
+    ) -> Result<Vec<String>, DomainError> {
+        self.inner.list_tenant_group_types(db, tenant_id).await
+    }
+
     async fn list_groups<C: DBRunner>(
         &self,
         db: &C,
@@ -3520,6 +3630,12 @@ impl RgMetricsPort for EscalationRecorder {
         self.isolation_escalations.fetch_add(1, Ordering::SeqCst);
     }
     fn metadata_validation_duration(&self, _operation: Operation, _seconds: f64) {}
+    fn membership_guard_outcome(
+        &self,
+        _guard: &str,
+        _outcome: resource_group::domain::metrics::GuardOutcome,
+    ) {
+    }
 }
 
 #[tokio::test]

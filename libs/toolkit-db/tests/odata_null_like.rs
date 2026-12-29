@@ -359,6 +359,16 @@ mod execution {
             typed("not (parent eq null) and contains(name,'_')").await,
             vec!["a_b".to_owned()]
         );
+
+        // The longest chain the parser accepts. `SQLite` refuses it as a plain chain,
+        // because that is deeper than its limit of 1000 levels.
+        let chain: &'static str = (0..1000)
+            .map(|i| format!("id eq {} or ", i + 1_000_000))
+            .chain(["name eq 'plain'".to_owned()])
+            .collect::<String>()
+            .leak();
+        assert_eq!(typed(chain).await, vec!["plain".to_owned()]);
+        assert_eq!(legacy(chain).await, vec!["plain".to_owned()]);
         Ok(())
     }
 

@@ -740,6 +740,7 @@ mod tests {
         let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
         let start_barrier = Arc::new(tokio::sync::Barrier::new(10));
         let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
         let mut handles = Vec::new();
         for _ in 0..10 {
@@ -748,11 +749,13 @@ mod tests {
             let barrier = Arc::clone(&start_barrier);
             let rx = Arc::clone(&release_rx);
             let done = done_tx.clone();
+            let entered_signal = entered_tx.clone();
             handles.push(tokio::spawn(async move {
                 barrier.wait().await;
                 let result = b
                     .call(HOST, || async {
                         entered.fetch_add(1, Ordering::AcqRel);
+                        let _entered = entered_signal.send(());
                         let rx = rx.lock().await.take();
                         if let Some(rx) = rx {
                             drop(rx.await);
@@ -764,6 +767,7 @@ mod tests {
             }));
         }
         drop(done_tx);
+        drop(entered_tx);
 
         let loser_results = tokio::time::timeout(Duration::from_secs(10), async {
             let mut results = Vec::new();
@@ -775,6 +779,13 @@ mod tests {
         .await
         .expect("nine callers should return while the probe is held open");
 
+        // The nine rejections can be reported before the winner has run its
+        // closure (it announces the state change first, or is simply not
+        // scheduled yet), so wait for it to enter before counting.
+        tokio::time::timeout(Duration::from_secs(10), entered_rx.recv())
+            .await
+            .expect("the winning caller should enter its probe closure")
+            .expect("entered channel should stay open while a caller holds a sender");
         assert_eq!(
             probe_entered.load(Ordering::Acquire),
             1,
@@ -790,6 +801,11 @@ mod tests {
         for handle in handles {
             handle.await.expect("task should not panic");
         }
+        assert_eq!(
+            probe_entered.load(Ordering::Acquire),
+            1,
+            "no second probe may run once the first has finished"
+        );
         assert_eq!(b.state_for_host(HOST), Some(State::Closed));
     }
 }

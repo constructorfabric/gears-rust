@@ -1030,6 +1030,140 @@ async fn a_per_unit_item_is_red_until_its_sku_has_a_unit() {
     }
 }
 
+/// A published-ready setup fee: a one-time SKU with its approved entry in `book`.
+async fn setup_fee(f: &Fixture, catalog: &Catalog, book: Uuid) -> (Uuid, Uuid) {
+    let sku = catalog.sku(SkuType::OneTime);
+    let priced = entry(f, book, sku, "one_time", None).await;
+    approved(f, priced, "2020-01-01").await;
+    (sku, priced)
+}
+/// Add an item through its door and answer its id.
+async fn add_item(f: &Fixture, rev: Uuid, sku: Uuid, entry: Uuid, key: &str) -> Uuid {
+    let path = format!("/plan-revisions/{rev}/items");
+    let body = json!({"sku_id": sku, "price_book_entry_id": entry});
+    let (s, b, _) = f.call("POST", &path, body, None, Some(key)).await;
+    assert_eq!(s, 201, "{b}");
+    id_of(&b["id"])
+}
+async fn copy_of(f: &Fixture, plan: Uuid, key: &str) -> Uuid {
+    let path = format!("/plans/{plan}/revisions");
+    let (s, b, _) = f.call("POST", &path, json!({}), None, Some(key)).await;
+    assert_eq!(s, 201, "{b}");
+    id_of(&b["id"])
+}
+/// The revision is red for its one-time item alone, at the checks door and at submit, now and with
+/// a later sale date, and no unit is written.
+async fn assert_trial_refused(f: &Fixture, rev: Uuid, fee: Uuid) {
+    let read = checks(f, rev).await;
+    assert_eq!(red_codes(&read), ["TRIAL_ONE_TIME_ITEM"], "{read}");
+    let subjects = &checks_red_rows(&read)[0]["subjects"];
+    assert_eq!(subjects.as_array().unwrap().len(), 1, "{subjects}");
+    assert_eq!(subjects[0]["price_book_entry_id"], fee.to_string());
+    let before = units(f).await.len();
+    let later = time::OffsetDateTime::now_utc().date() + time::Duration::days(3);
+    for from in [json!(later.to_string()), Value::Null] {
+        let (s, b) = patch_revision(f, rev, json!({"available_from": from})).await;
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = submit(f, &f.ctx, rev, &format!("red-{}", Uuid::new_v4())).await;
+        assert_eq!(s, 400, "{b}");
+        assert_eq!(refused_codes(&b), ["TRIAL_ONE_TIME_ITEM"], "{b}");
+        assert!(text(&b).contains("checks.TRIAL_ONE_TIME_ITEM"), "{b}");
+    }
+    assert_eq!(units(f).await.len(), before, "no unit is written");
+}
+
+/// D-570: a one-time charge falls due at activation, inside the free period, so no revision is
+/// published with both. The draft takes them in either order, and either one may go.
+#[tokio::test]
+async fn a_trial_and_a_one_time_item_are_not_published_together() {
+    let trial = json!({"trial": {"unit": "day", "count": 14}});
+    let (f, catalog) = setup().await;
+    policy(&f, 0).await;
+
+    // The trial first, then the item; without the item the trial is sold.
+    let g = green(&f, &catalog, "first").await;
+    let eur = id_of(&revision(&f, g.revision).await["book_id"]);
+    let (fee, priced) = setup_fee(&f, &catalog, eur).await;
+    let (s, b) = patch_revision(&f, g.revision, trial.clone()).await;
+    assert_eq!(s, 200, "{b}");
+    let added = add_item(&f, g.revision, fee, priced, "fee").await;
+    assert_trial_refused(&f, g.revision, priced).await;
+    let (s, b, _) = f
+        .call(
+            "DELETE",
+            &format!("/plan-items/{added}"),
+            json!({}),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(s, 204, "{b}");
+    let (s, b) = submit(&f, &f.ctx, g.revision, "trial").await;
+    assert_eq!((s, &b["applied"]), (201, &json!(true)), "{b}");
+
+    // A copy keeps the trial, so the item is refused in the next revision too.
+    let next = copy_of(&f, g.plan, "next").await;
+    add_item(&f, next, fee, priced, "fee-next").await;
+    assert_trial_refused(&f, next, priced).await;
+
+    // The item first, then the trial; without the trial the item is sold, as before D-570.
+    let other = green(&f, &catalog, "second").await;
+    let eur = id_of(&revision(&f, other.revision).await["book_id"]);
+    let (fee, priced) = setup_fee(&f, &catalog, eur).await;
+    add_item(&f, other.revision, fee, priced, "fee-first").await;
+    let (s, b) = patch_revision(&f, other.revision, trial).await;
+    assert_eq!(s, 200, "{b}");
+    assert_trial_refused(&f, other.revision, priced).await;
+    let (s, b) = patch_revision(&f, other.revision, json!({"trial": null})).await;
+    assert_eq!(s, 200, "{b}");
+    let (s, b) = submit(&f, &f.ctx, other.revision, "fee").await;
+    assert_eq!((s, &b["applied"]), (201, &json!(true)), "{b}");
+}
+
+/// D-570: the apply judges the pair again. No door changes an entry's charge kind, so the row is
+/// rewritten under the pending unit.
+#[tokio::test]
+async fn the_apply_refuses_a_trial_with_a_one_time_item() {
+    let (f, catalog) = setup().await;
+    policy(&f, 1).await;
+    let g = green(&f, &catalog, "pro").await;
+    let eur = id_of(&revision(&f, g.revision).await["book_id"]);
+    let sku = catalog.sku(SkuType::Recurring);
+    let priced = entry(&f, eur, sku, "recurring", Some("month")).await;
+    approved(&f, priced, "2020-01-01").await;
+    item(&f, g.revision, sku, Some(priced), "paid").await;
+    let trial = json!({"trial": {"unit": "hour", "count": 72}});
+    let (s, b) = patch_revision(&f, g.revision, trial).await;
+    assert_eq!(s, 200, "{b}");
+    let (s, receipt) = submit(&f, &f.ctx, g.revision, "submit").await;
+    assert_eq!(s, 201, "{receipt}");
+
+    raw(
+        &f,
+        "UPDATE pricing_price_book_entry SET charge_kind = 'one_time', period = NULL \
+         WHERE charge_kind = 'recurring'",
+    )
+    .await;
+    catalog.put(sku, SkuType::OneTime, Lifecycle::Published, None);
+    catalog.unit(sku, Some("setup"));
+    let (s, b) = vote(
+        &f,
+        &f.user(),
+        &receipt["unit"]["id"],
+        "approve",
+        json!({"generation": 1}),
+        "approve",
+    )
+    .await;
+    assert_eq!(s, 409, "{b}");
+    assert!(text(&b).contains("APPLY_REFUSED"), "{b}");
+    assert!(
+        text(&b).contains("REVISION_CHECKS_RED: TRIAL_ONE_TIME_ITEM"),
+        "{b}"
+    );
+    assert_eq!(revision(&f, g.revision).await["state"], "pending");
+}
+
 /// The `plan-revision-unit` definition of done (AC #15): an approved repricing reaches the
 /// published revision through its book with no new revision, and a rejected revision is never
 /// published.

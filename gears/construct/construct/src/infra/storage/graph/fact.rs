@@ -1,3 +1,4 @@
+use construct_sdk::gts::RECORD_BASE_TYPE;
 use construct_sdk::linked_schema::{LEARNED, LEARNED_MAX, OWNER, Schema, SchemaPrefix};
 use graph_storage_sdk::models::{NodeSpec, NodeView};
 use serde_json::{Map, Number, Value, json};
@@ -7,7 +8,10 @@ use time::{OffsetDateTime, UtcOffset};
 use crate::domain::error::DomainError;
 use crate::domain::plan::{Change, NodeKey, Origin, Plan, Property, Step};
 use crate::domain::profile::{Category, Fact};
-use crate::domain::profile_read::{LearnedFrom, OriginKind, StoredFact};
+use crate::domain::profile_read::{
+    LearnedFrom, OLDER_PLACE_MESSAGE_LIMIT, OlderPlace, OriginKind, SourceRecord, Sources,
+    StoredFact,
+};
 
 /// What each source puts in a fact's origin: who produced it, how, and the
 /// model when an agent did.
@@ -72,11 +76,11 @@ fn origin(plan: &Plan, step: &Step, now: OffsetDateTime) -> Result<Value, Domain
         Origin::Administrator { administrator } => {
             (administrator.to_string(), METHOD_ADMIN, None, now)
         }
-        // A subject's plan and retention's only remove facts, so they never
+        // A subject's plan, retention's and a connector's forget only remove facts, so they never
         // store one.
-        Origin::Subject { .. } | Origin::Retention => {
+        Origin::Subject { .. } | Origin::Retention | Origin::Forget { .. } => {
             return Err(DomainError::internal(
-                "a subject's own plan or retention's stores no fact; it only removes",
+                "a subject's own plan, retention's or a forget stores no fact; it only removes",
             ));
         }
     };
@@ -106,9 +110,9 @@ fn single(properties: &[Property]) -> Result<&Property, DomainError> {
     }
 }
 
-/// A message as a node remembers it: at most the 500 characters its schema takes.
+/// A message as a node remembers it: at most the characters its schema takes.
 fn clipped(message: &str) -> String {
-    message.chars().take(500).collect()
+    message.chars().take(OLDER_PLACE_MESSAGE_LIMIT).collect()
 }
 
 /// Where a plan's origin says a write was learned: the tool, and the message or record when there is one.
@@ -121,22 +125,27 @@ fn learned_from(plan: &Plan) -> LearnedFrom {
         } => LearnedFrom {
             tool: connector.clone(),
             message: Some(clipped(provenance)),
+            record: source_of(plan),
         },
         Origin::Agent { .. } => LearnedFrom {
             tool: METHOD_MCP.to_owned(),
             message: None,
+            record: None,
         },
         Origin::Reviewer { .. } => LearnedFrom {
             tool: METHOD_REVIEW.to_owned(),
             message: None,
+            record: None,
         },
         Origin::Administrator { .. } => LearnedFrom {
             tool: METHOD_ADMIN.to_owned(),
             message: None,
+            record: None,
         },
-        Origin::Subject { .. } | Origin::Retention => LearnedFrom {
+        Origin::Subject { .. } | Origin::Retention | Origin::Forget { .. } => LearnedFrom {
             tool: "construct".to_owned(),
             message: None,
+            record: None,
         },
     }
 }
@@ -156,6 +165,7 @@ pub(super) fn learned_of(payload: &Map<String, Value>) -> Vec<LearnedFrom> {
                             .get("message")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
+                        record: item.get(RECORD).and_then(record_from),
                     })
                 })
                 .collect()
@@ -225,25 +235,8 @@ pub fn fact_node(
         .then(|| stored.and_then(|node| node.payload.as_ref()?.as_object().map(learned_of)))
         .flatten()
         .unwrap_or_default();
-    learned.push(learned_from(plan));
-    let skip = learned.len().saturating_sub(LEARNED_MAX);
-    payload.insert(
-        LEARNED.to_owned(),
-        Value::Array(
-            learned
-                .iter()
-                .skip(skip)
-                .map(|place| {
-                    let mut item = Map::new();
-                    item.insert("tool".to_owned(), json!(place.tool));
-                    if let Some(message) = &place.message {
-                        item.insert("message".to_owned(), json!(message));
-                    }
-                    Value::Object(item)
-                })
-                .collect(),
-        ),
-    );
+    add_learned(&mut learned, learned_from(plan));
+    put_learned(&mut payload, &learned);
     if let Some(record) = record_of(plan) {
         payload.insert(RECORD.to_owned(), record);
     }
@@ -257,25 +250,184 @@ pub fn fact_node(
     // @cpt-end:cpt-cf-construct-algo-profile-writer-write:p1:inst-write-fact
 }
 
-/// The record a plan came from, as a node or link payload holds it.
-#[must_use]
-pub fn record_of(plan: &Plan) -> Option<Value> {
-    if let Origin::Connector {
+/// The record a plan came from, none for a write by a person.
+fn source_of(plan: &Plan) -> Option<SourceRecord> {
+    let Origin::Connector {
         connector,
         provenance,
         version,
         ..
     } = &plan.origin
-    {
-        // The record's schema takes 500 characters of the connector and the version, and the 1024 intake takes of the
-        // provenance, which is kept whole: the record's identity uses all of it.
-        return Some(json!({
-            "connector": clipped(connector),
-            "provenance": provenance,
-            "version": clipped(version),
-        }));
+    else {
+        return None;
+    };
+    // The record's schema takes 500 characters of the connector and the version, and the 1024 intake takes of the
+    // provenance, which is kept whole: the record's identity uses all of it.
+    Some(SourceRecord {
+        connector: clipped(connector),
+        provenance: provenance.clone(),
+        version: clipped(version),
+    })
+}
+
+/// `learned` with `place` in it, the newest last. A list longer than a node keeps drops the oldest place that is not
+/// a person's mark, and the oldest mark only when it holds nothing else.
+fn add_learned(learned: &mut Vec<LearnedFrom>, place: LearnedFrom) {
+    learned.push(place);
+    while learned.len() > LEARNED_MAX {
+        let oldest = learned
+            .iter()
+            .position(|place| !is_person_mark(place))
+            .unwrap_or(0);
+        learned.remove(oldest);
     }
-    None
+}
+
+/// Writes `learned` into `payload`.
+fn put_learned(payload: &mut Map<String, Value>, learned: &[LearnedFrom]) {
+    payload.insert(
+        LEARNED.to_owned(),
+        Value::Array(
+            learned
+                .iter()
+                .map(|place| {
+                    let mut item = Map::new();
+                    item.insert("tool".to_owned(), json!(place.tool));
+                    if let Some(message) = &place.message {
+                        item.insert("message".to_owned(), json!(message));
+                    }
+                    if let Some(record) = &place.record {
+                        item.insert(RECORD.to_owned(), record_value(record));
+                    }
+                    Value::Object(item)
+                })
+                .collect(),
+        ),
+    );
+}
+
+fn record_value(record: &SourceRecord) -> Value {
+    json!({
+        "connector": record.connector,
+        "provenance": record.provenance,
+        "version": record.version,
+    })
+}
+
+fn record_from(value: &Value) -> Option<SourceRecord> {
+    Some(SourceRecord {
+        connector: value.get("connector")?.as_str()?.to_owned(),
+        provenance: value.get("provenance")?.as_str()?.to_owned(),
+        version: value.get("version")?.as_str()?.to_owned(),
+    })
+}
+
+/// Whether `place` is a person's mark: a write by an agent acting for the person, a reviewer or an administrator.
+fn is_person_mark(place: &LearnedFrom) -> bool {
+    [METHOD_MCP, METHOD_REVIEW, METHOD_ADMIN].contains(&place.tool.as_str())
+}
+
+/// The records a node came from, the one that wrote its value and whether it carries a person's mark, as its payload
+/// says: the records its places name, and the record of its last write, which is all a node from before places named
+/// records has.
+pub(super) fn sources_of(payload: &Map<String, Value>) -> Sources {
+    let learned = learned_of(payload);
+    let value_from = payload.get(RECORD).and_then(record_from);
+    let mut records: Vec<SourceRecord> = Vec::new();
+    for record in learned
+        .iter()
+        .filter_map(|place| place.record.clone())
+        .chain(value_from.clone())
+    {
+        if !records.contains(&record) {
+            records.push(record);
+        }
+    }
+    Sources {
+        records,
+        older: learned.iter().filter_map(older_place).collect(),
+        value_from,
+        person_mark: learned.iter().any(is_person_mark),
+    }
+}
+
+/// `place` as a place a connector taught a node before places named records; none for a place that names its record
+/// or that a person wrote.
+fn older_place(place: &LearnedFrom) -> Option<OlderPlace> {
+    if place.record.is_some() || is_person_mark(place) {
+        return None;
+    }
+    Some(OlderPlace {
+        connector: place.tool.clone(),
+        message: place.message.clone()?,
+    })
+}
+
+/// The stored node `node` with the plan's record added to the places it was learned and nothing else changed; none
+/// when the plan has no record, the node no payload, or the node names the record already.
+#[must_use]
+pub fn restated_node(plan: &Plan, node: &NodeView) -> Option<NodeSpec> {
+    let record = source_of(plan)?;
+    let mut payload = node.payload.as_ref()?.as_object()?.clone();
+    if sources_of(&payload).records.contains(&record) {
+        return None;
+    }
+    let mut learned = learned_of(&payload);
+    add_learned(&mut learned, learned_from(plan));
+    put_learned(&mut payload, &learned);
+    Some(rewritten(node, payload))
+}
+
+/// The stored node `node` without `records` and nothing else changed: without the places they were learned, those
+/// from before places named records included, and without the record of its last write when that is one of them;
+/// none when it has no payload or names none of them.
+#[must_use]
+pub fn forgotten_node(node: &NodeView, records: &[SourceRecord]) -> Option<NodeSpec> {
+    let mut payload = node.payload.as_ref()?.as_object()?.clone();
+    let forgotten = |place: &LearnedFrom| match &place.record {
+        Some(record) => records.contains(record),
+        None => {
+            older_place(place).is_some_and(|older| records.iter().any(|record| older.is_of(record)))
+        }
+    };
+    let mut learned = learned_of(&payload);
+    let before = learned.len();
+    learned.retain(|place| !forgotten(place));
+    let last = payload
+        .get(RECORD)
+        .and_then(record_from)
+        .is_some_and(|record| records.contains(&record));
+    if learned.len() == before && !last {
+        return None;
+    }
+    put_learned(&mut payload, &learned);
+    if last {
+        payload.remove(RECORD);
+    }
+    Some(rewritten(node, payload))
+}
+
+/// The stored node `node` with `payload` in place of its own, written where it stands.
+fn rewritten(node: &NodeView, payload: Map<String, Value>) -> NodeSpec {
+    NodeSpec {
+        node_key: node.node_key.clone(),
+        type_id: node.type_id.clone(),
+        name: node.name.clone(),
+        payload: Some(Value::Object(payload)),
+        expected_version: None,
+    }
+}
+
+/// The record a link's payload names, none for a link a person made.
+#[must_use]
+pub fn link_record(payload: &Value) -> Option<SourceRecord> {
+    payload.get(RECORD).and_then(record_from)
+}
+
+/// The record a plan came from, as a node or link payload holds it.
+#[must_use]
+pub fn record_of(plan: &Plan) -> Option<Value> {
+    source_of(plan).as_ref().map(record_value)
 }
 
 /// The payload of the edge a link step stores: its fields, its origin and the record.
@@ -355,6 +507,8 @@ fn origin_kind(payload: &Map<String, Value>) -> Option<OriginKind> {
         Some(METHOD_MCP) => Some(OriginKind::Agent),
         Some(METHOD_REVIEW) => Some(OriginKind::Reviewer),
         Some(METHOD_ADMIN) => Some(OriginKind::Administrator),
+        // A record's method is its type, and a forgotten record leaves the node without its `record`.
+        Some(method) if method.starts_with(RECORD_BASE_TYPE) => Some(OriginKind::Connector),
         _ => None,
     }
 }
@@ -397,6 +551,7 @@ pub fn stored_fact_of(schema: &Schema, node: &NodeView) -> Result<StoredFact, Do
         value,
         owner,
         learned: learned_of(payload),
+        sources: sources_of(payload),
         origin,
         stored_at: node.envelope.created_at,
         produced_at,

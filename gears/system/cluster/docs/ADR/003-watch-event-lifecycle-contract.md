@@ -72,6 +72,7 @@ Chosen option: **Option 2** (union type `CacheWatchEvent`) with a terminal `Clos
 ```rust
 enum CacheWatchEvent {
     Event(CacheEvent),
+    ChangedWithValue { key: String, entry: CacheEntry },
     Lagged { dropped: u64 },
     Reset,
     Closed(ClusterError),
@@ -85,6 +86,9 @@ impl CacheWatch {
 The consumer contract:
 
 - `Event(CacheEvent)`: a real cache mutation. Consumer calls `cache.get(key)` if the value is needed.
+- `ChangedWithValue { key, entry }`: the committed entry for a mutation under the value prefix of an opt-in
+  in-process watch. Producers limit the value to 4096 bytes. Consumers order this event against their local state
+  before applying it and use the key-only read path when the provider omits the entry.
 - `Lagged { dropped }`: the watcher fell behind and `dropped` events were discarded. Consumer MUST treat all watched keys as potentially stale and re-read. `dropped: 0` means "unknown count, at least one" (for providers that cannot count).
 - `Reset`: the subscription was re-established (reconnect, compaction, provider restart). Consumer MUST re-read all keys in the watch scope.
 - `Closed(err)`: the stream ended with a terminal error. `CacheWatch` is no longer usable; consumer must call `watch()` again to continue observing.
@@ -96,6 +100,7 @@ The same union shape applies to `LeaderWatchEvent`. Both watches yield events of
 ```rust
 enum CacheWatchEvent {
     Event(CacheEvent),
+    ChangedWithValue { key: String, entry: CacheEntry },
     Lagged { dropped: u64 },
     Reset,
     Closed(ClusterError),
@@ -142,9 +147,13 @@ A `Closed(ConnectionLost)` on a `LeaderWatch` or `CacheWatch` is a subscription 
 
 ### Lightweight notifications: events carry no value payload
 
-`CacheEvent` carries only the key and the event kind (`Changed`, `Deleted`, `Expired`) — no value. Consumers call `cache.get(key)` for the current value when they need it. This is the contract twin of `Lagged` / `Reset`: consumers must re-read after any non-`Event` variant anyway, so events deliberately carry no value to avoid ever exposing a value that is older than the consumer's last `get()`.
+`CacheEvent` carries only the key and the event kind (`Changed`, `Deleted`, `Expired`) — no value. Consumers call `cache.get(key)` for the current value when they need it. This is the contract twin of `Lagged` / `Reset`: consumers must re-read after any non-`Event` variant anyway, so standard watch events carry no value to avoid ever exposing a value that is older than the consumer's last `get()`.
 
-Why no value:
+The in-process backend's opt-in value watch supports consumers that can order entries already held locally,
+such as the [Directory's lease feed](../../../../../docs/arch/toolkit-oop/ADR/0011-cpt-cf-adr-directory-persistence-and-replication.md).
+This keeps ordinary cache watches and the gRPC event shape key-only.
+
+Why standard watches carry only keys:
 
 - **Stale-value avoidance is structural, not advisory**. If `Event` carried a value, consumers would be tempted to use it directly — and after a `Lagged`/`Reset` interrupted the stream, that value could be stale. Removing the value field makes "always re-read" the only path.
 - **Maps cleanly to every backend**. Redis keyspace notifications carry no value (only the key). Postgres `NOTIFY` has an 8KB payload limit that values frequently exceed. K8s watch returns the full object but consumers re-`get` anyway for consistency. Removing the value is the lowest-common-denominator that all backends support uniformly.
@@ -305,7 +314,7 @@ This decision directly addresses the following requirements and design elements:
 - `cpt-cf-clst-nfr-watch-delivery` — At-most-once with per-key ordering and lifecycle signals (`Lagged`/`Reset`/`Closed`).
 - `cpt-cf-clst-fr-watch-auto-restart` — SDK-shipped opt-in `*Watch::auto_restart(RetryPolicy)` combinator over the `*WatchEvent` contract.
 - `cpt-cf-clst-principle-watch-union-shape` (DESIGN §2.1) — Union shape across both watches.
-- `cpt-cf-clst-principle-lightweight-notifications` (DESIGN §2.1) — Cache events carry no value payload.
+- `cpt-cf-clst-principle-lightweight-notifications` (DESIGN §2.1) — Standard cache events carry no value payload.
 - DESIGN §3.9 Watch Event Shape — Three enum definitions consistent with this ADR.
 - DESIGN §3.13 Interactions & Sequences — Shutdown sequence (`Status(Lost) → Closed(Shutdown)` two-step for leaders).
 - `cpt-cf-clst-seq-shutdown` (DESIGN §3.13) — Concrete shutdown sequence diagram realizing this ADR's terminal-event ordering.

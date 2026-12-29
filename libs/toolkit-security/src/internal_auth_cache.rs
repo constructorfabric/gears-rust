@@ -497,15 +497,21 @@ impl<A: InternalAuthenticator> CachingInternalAuthenticator<A> {
     /// parameterized on the "current" instant used for the lookup / miss
     /// phases.
     ///
-    /// Split out so a test can drive a deterministic TTL-expiry check (e.g.
-    /// `now + ttl + 1ms`) instead of a real `tokio::time::sleep` — this
+    /// Split out so a test can drive a TTL-expiry check with an injected
+    /// lookup instant instead of a real `tokio::time::sleep` — this
     /// crate's `Instant`-based cache cannot be virtualized by
     /// `tokio::time::pause`. `authenticate` is simply the
     /// `Instant::now()`-sampling production wrapper.
     ///
-    /// The instant used to timestamp a freshly-stored entry is still
-    /// re-sampled internally *after* the backend round-trip (never derived
-    /// from `now`) so a slow backend call never erodes the effective TTL.
+    /// `now` sets only the lookup time. A freshly-stored entry is stamped
+    /// with an instant re-sampled internally *after* the backend round-trip
+    /// (never derived from `now`) so a slow backend call never erodes the
+    /// effective TTL. A test therefore cannot place its checks relative to
+    /// its own `t0`: it samples `Instant::now()` before and after the storing
+    /// call, which bounds the expiry to `[before + ttl, after + ttl]`, and
+    /// checks just below the lower bound and at the upper one. Here `ttl` is
+    /// the configured ttl for an accepted non-JWT token (a JWT's `exp`
+    /// can shorten it) and `NEGATIVE_CACHE_TTL` for a rejection.
     ///
     /// cancel-safe: dropping this future early loses only a would-be cache
     /// insert or single-flight slot — the lock and its `inflight` entry are
@@ -952,19 +958,28 @@ mod tests {
         // Deterministic via `authenticate_at`, not a real sleep: this crate's
         // cache samples `Instant::now()` internally, which `tokio::time::pause`
         // cannot virtualize, so a real-time sleep would be both wall-clock
-        // dependent and slow.
-        let cached =
-            CachingInternalAuthenticator::new(CountingAuth::new(), Duration::from_millis(20))
-                .unwrap();
-        let t0 = Instant::now();
+        // dependent and slow. The entry is stamped with real time between
+        // `before` and `after`, so its expiry lies in
+        // `[before + ttl, after + ttl]` however slow the run.
+        let ttl = Duration::from_millis(20);
+        let cached = CachingInternalAuthenticator::new(CountingAuth::new(), ttl).unwrap();
 
-        cached.authenticate_at("tok", t0).await.unwrap();
+        let before = Instant::now();
+        cached.authenticate_at("tok", before).await.unwrap();
+        let after = Instant::now();
         assert_eq!(cached.inner.calls(), 1);
 
         cached
-            .authenticate_at("tok", t0 + Duration::from_millis(21))
+            .authenticate_at("tok", before + ttl.saturating_sub(Duration::from_millis(1)))
             .await
             .unwrap();
+        assert_eq!(
+            cached.inner.calls(),
+            1,
+            "an entry must be served for the whole ttl"
+        );
+
+        cached.authenticate_at("tok", after + ttl).await.unwrap();
         assert_eq!(
             cached.inner.calls(),
             2,
@@ -1002,13 +1017,25 @@ mod tests {
         let cached =
             CachingInternalAuthenticator::new(CountingAuth::new(), Duration::from_mins(1)).unwrap();
         cached.inner.set_mode(Mode::Invalid);
-        let t0 = Instant::now();
 
-        let err = cached.authenticate("bad").await.unwrap_err();
+        // Injected instants rather than real time or a sleep: this cache keys
+        // off `std::time::Instant`, which `tokio::time::pause` cannot
+        // virtualize. The rejection is stamped with real time between
+        // `before` and `after`, so it expires within
+        // `[before + NEGATIVE_CACHE_TTL, after + NEGATIVE_CACHE_TTL]`.
+        let before = Instant::now();
+        let err = cached.authenticate_at("bad", before).await.unwrap_err();
+        let after = Instant::now();
         assert!(matches!(err, InternalAuthNError::InvalidToken));
         // A second rejection within the negative-cache window is served
         // without a second backend call.
-        let err = cached.authenticate("bad").await.unwrap_err();
+        let err = cached
+            .authenticate_at(
+                "bad",
+                before + NEGATIVE_CACHE_TTL.saturating_sub(Duration::from_millis(1)),
+            )
+            .await
+            .unwrap_err();
         assert!(matches!(err, InternalAuthNError::InvalidToken));
         assert_eq!(
             cached.inner.calls(),
@@ -1016,13 +1043,11 @@ mod tests {
             "a cached rejection must not re-hit the backend"
         );
 
-        // Step past the negative-cache window with the injected instant rather
-        // than a real sleep: this cache keys off `std::time::Instant`, which
-        // `tokio::time::pause` cannot virtualize, so a sleep here would burn a
-        // real second and still drift on a loaded runner.
+        // Past the short negative window but well inside the one-minute
+        // positive ttl, so a rejection cached for the positive ttl fails here.
         cached.inner.set_mode(Mode::Succeed);
         let identity = cached
-            .authenticate_at("bad", t0 + NEGATIVE_CACHE_TTL + Duration::from_millis(1))
+            .authenticate_at("bad", after + NEGATIVE_CACHE_TTL)
             .await
             .unwrap();
         assert_eq!(
@@ -1210,28 +1235,33 @@ mod tests {
     #[test]
     fn clamped_expiry_uses_jwt_remaining_life_when_shorter_than_ttl() {
         let now = Instant::now();
-        let exp = (SystemTime::now() + Duration::from_secs(2))
+        let exp = (SystemTime::now() + Duration::from_mins(1))
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
+        let exp_at = UNIX_EPOCH + Duration::from_secs(exp);
         let payload =
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!(r#"{{"exp":{exp}}}"#));
         let token = format!("h.{payload}.s");
+
+        // `clamped_expiry` reads the wall clock between these two samples, so
+        // the remaining life it adds to `now` lies between `exp_at` minus each
+        // of them, however long the run stalls.
+        let wall_before = SystemTime::now();
         let expiry = clamped_expiry(&token, now, Duration::from_mins(5));
+        let wall_after = SystemTime::now();
+        let longest = exp_at.duration_since(wall_before).unwrap_or_default();
+        let shortest = exp_at.duration_since(wall_after).unwrap_or_default();
 
         // Bounded from both sides. An upper bound alone holds for any value
         // below the ttl, `now` included, so a clamp that collapsed to zero --
         // disabling positive caching entirely -- would still pass.
-        //
-        // The lower bound is `now`, not `now + 1s`: `exp` is whole seconds, so
-        // truncation leaves anywhere from just over 1s to a full 2s of life,
-        // and a tighter bound would fail on scheduling delay alone.
         assert!(
-            expiry > now,
-            "a token with life left must produce a non-zero cache lifetime"
+            expiry >= now + shortest,
+            "a token with life left must keep all of it as cache lifetime"
         );
         assert!(
-            expiry <= now + Duration::from_secs(2),
+            expiry <= now + longest,
             "a JWT with less remaining life than the configured ttl must clamp to the JWT's expiry"
         );
     }

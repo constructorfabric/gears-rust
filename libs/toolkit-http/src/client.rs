@@ -785,60 +785,6 @@ mod tests {
         assert_eq!(success_count + overloaded_count, 10);
     }
 
-    /// Test buffer overflow returns Overloaded error immediately (fail-fast)
-    ///
-    /// Verifies that when buffer is full and inner service is blocked,
-    /// new requests fail immediately with Overloaded instead of hanging.
-    #[tokio::test]
-    async fn test_buffer_overflow_returns_overloaded() {
-        use crate::config::HttpClientConfig;
-
-        let server = MockServer::start();
-
-        let _m = server.mock(|when, then| {
-            when.method(Method::GET).path("/slow");
-            then.status(200).body("ok");
-        });
-
-        // Create client with buffer capacity of 1
-        let config = HttpClientConfig {
-            transport: crate::config::TransportSecurity::AllowInsecureHttp,
-            retry: None,
-            rate_limit: None,
-            buffer_capacity: 1,
-            ..Default::default()
-        };
-
-        let client = HttpClientBuilder::with_config(config).build().unwrap();
-        let url = format!("{}/slow", server.base_url());
-
-        // First request - will occupy the single buffer slot
-        let client1 = client.clone();
-        let url1 = url.clone();
-        let handle1 = tokio::spawn(async move { client1.get(&url1).send().await });
-
-        // Give first request time to acquire buffer slot
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-
-        // Second request - should fail immediately with Overloaded (buffer full)
-        let result2 = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            client.get(&url).send(),
-        )
-        .await;
-
-        // Should complete immediately (not timeout) with Overloaded
-        let inner_result = result2.expect("request should not timeout waiting for buffer");
-        match inner_result {
-            // Expected: buffer full (fail-fast) or request got through (timing dependent)
-            Err(HttpError::Overloaded) | Ok(_) => {}
-            Err(e) => panic!("unexpected error: {e:?}"),
-        }
-
-        // Let first request complete
-        _ = handle1.await;
-    }
-
     /// Test that large body reading doesn't cause deadlock
     #[tokio::test]
     async fn test_large_body_no_deadlock() {

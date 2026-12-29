@@ -49,7 +49,9 @@ use bss_orders_sdk::commercial::{
 };
 use bss_orders_sdk::gate_report::GateReport;
 use bss_pricing_sdk::Digest;
-use bss_pricing_sdk::acceptance::{self, AcceptanceReceipt, CommercialReason, NewSaleQuery, Term};
+use bss_pricing_sdk::acceptance::{
+    self, AcceptanceReceipt, AcceptedTrial, CommercialReason, NewSaleQuery, Term,
+};
 use bss_pricing_sdk::digest::{billing_terms_digest, request_digest, selected_bindings_digest};
 use bss_pricing_sdk::read::{BindingSelection, ResolvedBindings};
 use bss_pricing_sdk::terms::{BillingAnchor, BillingCycle, BillingTerms, TermsSource, Timezone};
@@ -853,6 +855,8 @@ fn line_request(
         billing_terms,
         resolved_bindings_digest,
         hold_policy_version,
+        // An order line has no choice of a trial yet, so a trial plan is sold without its trial.
+        trial: false,
     };
     let accepted = query
         .selections
@@ -1248,7 +1252,8 @@ pub fn version_capacity(persisted: impl IntoIterator<Item = usize>) -> GuardVerd
 ///
 /// # Errors
 /// [`CommercialReason::ResolutionChanged`] when the bindings are another revision's, do not cover
-/// the selections or digest differently.
+/// the selections or digest differently; [`CommercialReason::TrialNotOffered`] when the query takes
+/// a trial that `resolved` does not offer.
 pub fn deterministic_receipt(
     query: NewSaleQuery,
     resolved: &ResolvedBindings,
@@ -1276,16 +1281,18 @@ pub fn deterministic_receipt(
                 .ok_or(changed)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let trial = AcceptedTrial::taken(query.trial, resolved.trial)?;
     Ok(AcceptanceReceipt {
         acceptance_id,
         request_digest: request_digest(&query),
-        terms_digest: bss_pricing_sdk::digest::terms_digest(&query, &bindings),
+        terms_digest: bss_pricing_sdk::digest::terms_digest(&query, &bindings, trial),
         accepted_at,
         hold_until: accepted_at + time::Duration::seconds(i64::from(hold_seconds)),
         bindings,
         query,
         // The development double has no plan name to freeze.
         plan_label: None,
+        trial,
     })
 }
 

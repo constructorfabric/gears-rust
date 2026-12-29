@@ -325,8 +325,8 @@ pub struct BookListFilter {
 
 /// The collation `q` folds case through on Postgres: ICU's root locale, which folds Unicode
 /// whatever the database's own locale is (a `C` database's `lower()` folds ASCII only), as
-/// products' SKU list folds it (P-D-210). A deployment's Postgres must be built with ICU.
-pub const PG_FOLD_COLLATION: &str = "und-x-icu";
+/// products' SKU list folds it (P-D-210). The BSS gears' one constant for it.
+pub use bss_approval::search::PG_FOLD_COLLATION;
 
 /// `q` over the code and the name, folded the same way on both sides.
 fn text_condition(text: &str, backend: sea_orm::DbBackend) -> Condition {

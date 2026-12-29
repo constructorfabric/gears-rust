@@ -79,7 +79,8 @@ async fn create_active_child(
         tenant_type_uuid: tenant_type_uuid(),
         depth,
     };
-    h.repo
+    let inserted = h
+        .repo
         .insert_provisioning(&allow_all(), &new)
         .await
         .expect("insert_provisioning");
@@ -95,7 +96,13 @@ async fn create_active_child(
         &ancestor_chain,
     );
     h.repo
-        .activate_tenant(&allow_all(), tenant_id, &closure_rows, None)
+        .activate_tenant(
+            &allow_all(),
+            tenant_id,
+            inserted.created_at,
+            &closure_rows,
+            None,
+        )
         .await
         .expect("activate_tenant");
 }
@@ -371,6 +378,7 @@ async fn set_status_flip_rewrites_closure_descendant_status() {
         .set_status(
             &allow_all(),
             mid,
+            false,
             TenantStatus::Suspended,
             time::OffsetDateTime::now_utc(),
         )
@@ -414,6 +422,7 @@ async fn set_status_flip_rewrites_closure_descendant_status() {
         .set_status(
             &allow_all(),
             mid,
+            false,
             TenantStatus::Active,
             time::OffsetDateTime::now_utc(),
         )
@@ -639,7 +648,7 @@ async fn hard_delete_one_cleans_tenant_and_closure_rows() {
 
     let outcome = h
         .repo
-        .hard_delete_one(&allow_all(), leaf, worker_id)
+        .hard_delete_one(&allow_all(), leaf, worker_id, false)
         .await
         .expect("hard_delete_one");
     assert_eq!(outcome, HardDeleteOutcome::Cleaned);
@@ -717,7 +726,7 @@ async fn hard_delete_one_rejects_lost_claim() {
     let stale_worker = Uuid::new_v4();
     let outcome = h
         .repo
-        .hard_delete_one(&allow_all(), leaf, stale_worker)
+        .hard_delete_one(&allow_all(), leaf, stale_worker, false)
         .await
         .expect("hard_delete_one");
     assert_eq!(outcome, HardDeleteOutcome::NotEligible);
@@ -735,4 +744,56 @@ async fn hard_delete_one_rejects_lost_claim() {
             .is_empty(),
         "lost-claim refusal must NOT delete closure rows"
     );
+}
+
+// An erasure that commits after the retention pipeline checked the name
+// (and so delivered no `TenantErased`) must not be torn down with the
+// row: the teardown defers, and only a run that delivered the event may
+// remove the tenant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hard_delete_one_defers_an_erasure_it_did_not_deliver() {
+    let h = setup_sqlite().await.expect("sqlite");
+    let root = Uuid::new_v4();
+    let leaf = Uuid::new_v4();
+    seed_root_directly(&h, root).await;
+    create_active_child(&h, leaf, root, "Jane Example", false, 1).await;
+    let now = OffsetDateTime::now_utc();
+    h.repo
+        .schedule_deletion(
+            &allow_all(),
+            leaf,
+            Uuid::nil(),
+            now,
+            Some(Duration::from_secs(1)),
+        )
+        .await
+        .expect("schedule_deletion");
+    let worker_id = Uuid::new_v4();
+    stamp_retention_claim(&h.provider, leaf, worker_id, now)
+        .await
+        .expect("stamp retention claim");
+    // The erasure lands while the pipeline runs its hooks.
+    h.repo
+        .erase_tenant_name(&allow_all(), leaf, now)
+        .await
+        .expect("erase");
+
+    let outcome = h
+        .repo
+        .hard_delete_one(&allow_all(), leaf, worker_id, false)
+        .await
+        .expect("hard_delete_one");
+    assert_eq!(outcome, HardDeleteOutcome::CascadeRetryable);
+    assert!(
+        fetch_tenant(&h.provider, leaf).await.unwrap().is_some(),
+        "the erased tenant must survive until TenantErased is delivered"
+    );
+
+    let outcome = h
+        .repo
+        .hard_delete_one(&allow_all(), leaf, worker_id, true)
+        .await
+        .expect("hard_delete_one");
+    assert_eq!(outcome, HardDeleteOutcome::Cleaned);
+    assert!(fetch_tenant(&h.provider, leaf).await.unwrap().is_none());
 }

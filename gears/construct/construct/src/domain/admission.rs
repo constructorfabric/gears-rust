@@ -291,7 +291,8 @@ fn broken_rule(plan: &Plan, rules: &AdmissionRules) -> Option<DropReason> {
 
 /// A model's step meets the floor only with a confidence it gave; a step
 /// without one, or with one that is not a number, does not.
-fn meets_floor(step: &Step, floor: f32) -> bool {
+#[must_use]
+pub fn meets_floor(step: &Step, floor: f32) -> bool {
     step.confidence
         .is_some_and(|confidence| confidence.is_finite() && confidence >= floor)
 }

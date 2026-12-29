@@ -3,8 +3,9 @@ use crate::api::rest::{
     self, ApiState, TxError, closed_sets::ProductsReferenceState, governance as g,
     references as service,
 };
-use crate::authz::{self, actions, labels, resource_types};
+use crate::authz::{self, actions, resource_types};
 use crate::domain::{error::DomainError, references::RefKind};
+use crate::infra::sku_service_read;
 use crate::infra::storage::{RepoError, RepoRefusal, repo};
 use async_trait::async_trait;
 use authz_resolver_sdk::PolicyEnforcer;
@@ -104,39 +105,23 @@ impl LocalReferenceRegistry {
     /// The scope of a read of SKU heads, [`ReferenceRegistryV1::sku_for_write`] and
     /// [`ReferenceRegistryV1::skus_for_write`], the reads pricing's fulfilment check makes.
     ///
-    /// **The service read (P-D-283).** A platform service subject ([`authz::is_service_subject`])
-    /// whose tenant is not `tenant` passes the owner check and is judged by the PDP, once, on
-    /// `sku × service_read` with `tenant` as the decision's context tenant, `RootOnly`, `tenant`
-    /// the single target ([`authz::access_scope_in`]). The scope must hold `tenant`, else 403; the
-    /// read then filters by that scope and `tenant`, as every read does. Nothing is trusted
-    /// in-process on this path: the subject type only chooses the question, and a role that names
-    /// only `read` does not reach it. A nil tenant, subject or subject tenant is refused before the
-    /// PDP. Every other caller goes through [`Self::scope`] on `read`: another tenant's is 403
-    /// `REFERENCE_OWNER_MISMATCH`, and pricing's system actor keeps its trust in its own tenant.
+    /// **The service read (P-D-283).** A platform service subject of another tenant
+    /// ([`authz::takes_service_read`]) passes the owner check and is judged by the PDP, once, on
+    /// `sku × service_read` in `tenant` ([`sku_service_read::scope`], the gate the typed
+    /// declaration read shares, P-D-287). The scope must hold `tenant`, else 403 on `sku`; the read
+    /// then filters by that scope and `tenant`, as every read does. Every other caller goes
+    /// through [`Self::scope`] on `read`: another tenant's, and a nil tenant, subject or subject
+    /// tenant, is 403 `REFERENCE_OWNER_MISMATCH` before the PDP, and pricing's system actor keeps
+    /// its trust in its own tenant.
     async fn sku_read_scope(
         &self,
         ctx: &SecurityContext,
         tenant: Uuid,
     ) -> Result<AccessScope, CanonicalError> {
-        if tenant == ctx.subject_tenant_id() || !authz::is_service_subject(ctx) {
-            return Ok(self.scope(ctx, tenant, actions::READ).await?.0);
+        if authz::takes_service_read(ctx, tenant) {
+            return sku_service_read::scope(&self.enforcer, ctx, tenant).await;
         }
-        if tenant.is_nil() || ctx.subject_id().is_nil() || ctx.subject_tenant_id().is_nil() {
-            return Err(Self::another_tenant(ctx));
-        }
-        authz::access_scope_in(
-            &self.enforcer,
-            ctx,
-            &resource_types::SKU,
-            actions::SERVICE_READ,
-            tenant,
-        )
-        .await
-        .map_err(|e| {
-            rest::authz_error_to_canonical(e, |reason| {
-                crate::infra::error_mapping::permission_denied(labels::SKU, reason)
-            })
-        })
+        Ok(self.scope(ctx, tenant, actions::READ).await?.0)
     }
     async fn change(
         &self,

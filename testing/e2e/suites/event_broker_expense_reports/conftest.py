@@ -21,6 +21,10 @@ collects this suite skips the Compose tests instead of building the image under
 pytest.ini's 10 s timeout. `test_manual_demo_text.py` uses no fixture and needs
 no Docker; it always runs.
 
+The tests in `processes/` use nothing from this file: their own conftest.py
+starts the example's binaries without Docker, and skips unless `EBXR_BIN_DIR`
+is set.
+
 Set `EBXR_E2E_FAIL_UP=1` to make the start fail (the api's command exits at
 once): the teardown then runs on a failed `up`, which is how the suite's
 negative control proves it leaves no container or volume behind. Set

@@ -31,10 +31,12 @@ const SUSPEND_PATH: &str = "/account-management/v1/tenants/{tenant_id}/suspend";
 /// Unsuspend sub-resource path. Same fallback rationale as
 /// [`SUSPEND_PATH`].
 const UNSUSPEND_PATH: &str = "/account-management/v1/tenants/{tenant_id}/unsuspend";
+/// Erase sub-resource path. Same fallback rationale as [`SUSPEND_PATH`].
+const ERASE_PATH: &str = "/account-management/v1/tenants/{tenant_id}/erase";
 
 #[allow(
     clippy::too_many_lines,
-    reason = "seven OperationBuilder chains in linear sequence"
+    reason = "eight OperationBuilder chains in linear sequence"
 )]
 pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiRegistry) -> Router {
     // POST /account-management/v1/tenants
@@ -144,8 +146,10 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
             "Soft-delete a tenant. Flips `status=deleted` and stamps `deleted_at` to arm \
              the retention sweep; the row is hard-deleted by the background reaper once \
              the retention window elapses. Preconditions: the tenant has no non-deleted \
-             children (`tenant_has_children`), no resources owned in resource-group \
-             (`tenant_has_resources`), and is not the platform root \
+             children (`tenant_has_children`), owns nothing that blocks deletion \
+             (`tenant_has_resources`; answered by the tenant's resource groups whose type \
+             blocks deletion and by every registered tenant-lifecycle hook), and is \
+             not the platform root \
              (`root_tenant_cannot_delete`). Returns 204 No Content on success; the \
              caller can re-read the post-delete projection (status=`deleted`, \
              `deleted_at` set) via `GET /tenants/{tenant_id}`.",
@@ -177,7 +181,9 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
             "Flip the target tenant's `status` from `active` to `suspended`. Idempotent: a \
              second call on an already-suspended row returns 200 with the same projection \
              and does NOT bump `updated_at` (the service short-circuits on same-to-same \
-             inside the SERIALIZABLE write). AIP-136 specifies the colon-method shape \
+             inside the SERIALIZABLE write). The status of a managed tenant is its parent's to \
+             change: without `update` on the parent the answer is 403. AIP-136 specifies the \
+             colon-method shape \
              `POST /tenants/{tenant_id}:suspend`, but axum 0.8.x pins `matchit = \"=0.8.4\"` \
              which cannot split `{param}:suffix` in a single segment; this endpoint uses \
              the in-tree sub-resource fallback until axum bumps matchit (PR \
@@ -207,7 +213,8 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
         .summary("Unsuspend a suspended tenant")
         .description(
             "Flip the target tenant's `status` from `suspended` back to `active`. Idempotent \
-             on already-active rows (same short-circuit as `suspend_tenant`). Sub-resource \
+             on already-active rows (same short-circuit as `suspend_tenant`), and allowed to the \
+             same callers. Sub-resource \
              fallback for the AIP-136 colon-method -- same axum/matchit constraint as the \
              `suspend` endpoint.",
         )
@@ -226,6 +233,39 @@ pub(super) fn register_tenants_routes(mut router: Router, openapi: &dyn OpenApiR
             openapi,
             http::StatusCode::SERVICE_UNAVAILABLE,
             "PDP / DB transport failure",
+        )
+        .register(router, openapi);
+
+    // POST /account-management/v1/tenants/{tenant_id}/erase
+    router = OperationBuilder::post(ERASE_PATH)
+        .operation_id("account_management.erase_tenant")
+        .summary("Erase the name of a deleted tenant")
+        .description(
+            "Erase a soft-deleted tenant's name under its account's deletion: AM replaces \
+             `name` with the tenant id, then tells the gears that keep a copy of the name to \
+             drop it. `status`, `deleted_at` and the retention timer are unchanged. The \
+             tenant is still hard-deleted when its retention window ends, but only after \
+             every hook has taken `TenantErased` once more; a hook that keeps failing holds \
+             the hard delete back, as a failing cleanup hook does for any tenant. \
+             Only a `deleted` tenant can be erased (`failed_precondition` otherwise, the \
+             root tenant included), and only until its hard delete removes it (`not_found` \
+             after that), so an account's deletion erases its tenants within their retention \
+             window. A deletion alone never erases. Idempotent: a second call writes \
+             nothing and tells the other gears again, so a 503 is retried with the same \
+             call. Sub-resource fallback for the AIP-136 colon-method -- same axum/matchit \
+             constraint as the `suspend` endpoint.",
+        )
+        .tag(API_TAG)
+        .authenticated()
+        .no_license_required()
+        .path_param("tenant_id", "Tenant UUID")
+        .handler(handlers::erase_tenant)
+        .json_response_with_schema::<dto::TenantDto>(openapi, http::StatusCode::OK, "Erased tenant")
+        .standard_errors(openapi)
+        .problem_response(
+            openapi,
+            http::StatusCode::SERVICE_UNAVAILABLE,
+            "PDP / DB transport failure, or a gear that keeps the name could not drop it yet",
         )
         .register(router, openapi);
 

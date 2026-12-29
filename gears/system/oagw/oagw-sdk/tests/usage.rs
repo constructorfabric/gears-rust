@@ -671,7 +671,7 @@ async fn sse_via_gateway_client() -> TestResult {
 /// Ping/Pong frames are filtered transparently — recv skips them.
 ///
 /// Preconditions: stream contains Ping, Pong, Text, Close frames.
-/// Expected: recv() yields only the Text frame, then None after Close.
+/// Expected: recv_data() yields only the Text frame, then None after Close.
 #[tokio::test]
 async fn websocket_stream_filters_ping_pong() -> TestResult {
     // -- precondition: in-memory stream with control frames --------------------
@@ -688,11 +688,11 @@ async fn websocket_stream_filters_ping_pong() -> TestResult {
     let mut ws: WebSocketStream = (sink, receiver).into();
 
     // -- verify: only Text frame is yielded ------------------------------------
-    let msg = ws.recv().await.expect("stream ended")?;
+    let msg = ws.recv_data().await.expect("stream ended")?;
     assert_eq!(msg, WebSocketMessage::Text("data".into()));
 
     // -- verify: Close terminates the stream -----------------------------------
-    assert!(ws.recv().await.is_none());
+    assert!(ws.recv_data().await.is_none());
 
     Ok(())
 }
@@ -700,7 +700,7 @@ async fn websocket_stream_filters_ping_pong() -> TestResult {
 /// Close frame terminates recv — returns None.
 ///
 /// Preconditions: stream contains only a Close frame.
-/// Expected: first recv() returns None immediately.
+/// Expected: first recv_data() returns None immediately.
 #[tokio::test]
 async fn websocket_stream_close_terminates() {
     let sink: WebSocketSink = Box::pin(
@@ -712,7 +712,7 @@ async fn websocket_stream_close_terminates() {
 
     let mut ws: WebSocketStream = (sink, receiver).into();
 
-    assert!(ws.recv().await.is_none());
+    assert!(ws.recv_data().await.is_none());
 }
 
 /// JSON serialization round-trip via the `Json<T>` codec.
@@ -832,11 +832,11 @@ async fn websocket_stream_split() -> TestResult {
     assert_eq!(sent_msg, WebSocketMessage::Text("sent".into()));
 
     // -- verify: receive via receiver half -------------------------------------
-    let received = stream_receiver.recv().await.expect("stream ended")?;
+    let received = stream_receiver.recv_data().await.expect("stream ended")?;
     assert_eq!(received, WebSocketMessage::Text("received".into()));
 
     // -- verify: close terminates ----------------------------------------------
-    assert!(stream_receiver.recv().await.is_none());
+    assert!(stream_receiver.recv_data().await.is_none());
 
     Ok(())
 }
@@ -1020,4 +1020,55 @@ async fn body_bytes_to_stream() -> TestResult {
     assert_eq!(chunk.as_ref(), b"streamed");
     assert!(stream.next().await.is_none());
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// WebSocket session through proxy_request (README example, compiled)
+// ---------------------------------------------------------------------------
+
+/// The README's in-process WebSocket example, compiled here so it stays
+/// valid. Returns the first server event, or the upstream's refusal status.
+#[allow(dead_code)]
+async fn realtime_session_example(
+    gw: &dyn ServiceGatewayClientV1,
+    ctx: SecurityContext,
+) -> Result<Result<Option<String>, http::StatusCode>, Box<dyn std::error::Error>> {
+    use oagw_sdk::ws::{WebSocketHandshake, WebSocketUpgradeError};
+
+    let (mut req, handshake) = WebSocketHandshake::request(
+        "/openai/v1/realtime?model=gpt-realtime".parse()?,
+        &[], // offered subprotocols
+    )?;
+    // Forwarded only with a passthrough rule for it on the upstream.
+    req.headers_mut()
+        .insert("openai-beta", http::HeaderValue::from_static("realtime=v1"));
+
+    let resp = gw.proxy_request(ctx, req).await?;
+    let ws = match handshake.into_stream(resp) {
+        Ok(ws) => ws,
+        // The upstream refused: its own status, headers and body (at most
+        // 64 KiB by default; `BodyTruncated` in the extensions when cut).
+        Err(WebSocketUpgradeError::NotSwitchingProtocols { response }) => {
+            return Ok(Err(response.status()));
+        }
+        Err(e) => return Err(e.into()),
+    };
+
+    let (mut tx, mut rx) = ws.split(); // the halves may live in different tasks
+    tx.send(&WebSocketMessage::Text(
+        r#"{"type":"session.update"}"#.into(),
+    ))
+    .await?;
+    while let Some(msg) = rx.recv_message().await {
+        if let WebSocketMessage::Text(event) = msg? {
+            // Done while the session is open: start the close handshake.
+            tx.send(&WebSocketMessage::Close(None)).await?;
+            return Ok(Ok(Some(event)));
+        }
+        // Binary, Ping and Pong are skipped here. So is the upstream's
+        // Close (its code and reason are in the frame): the codec answers it
+        // on the next read, so do not send another one, and the loop ends
+        // once the upstream closes the connection.
+    }
+    Ok(Ok(None))
 }

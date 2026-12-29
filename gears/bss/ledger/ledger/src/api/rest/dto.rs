@@ -24,6 +24,7 @@ use crate::domain::error::DomainError;
 use crate::domain::instant::rfc3339;
 use crate::domain::invoice::aging::AgingBucket;
 use crate::domain::invoice::builder::{InvoiceItem, PostedInvoice, TaxBreakdown};
+use crate::domain::invoice::mapping::check_item_class;
 use crate::domain::recognition::input::{RecognitionInput, RecognitionTiming};
 use time::OffsetDateTime;
 
@@ -219,10 +220,11 @@ pub struct InvoiceItemDto {
     /// The ex-tax line amount in major units (`>= 0`).
     pub amount_ex_tax: MoneyDto,
     pub revenue_stream: String,
-    /// Catalog-supplied GL class (the default mapping); a known `AccountClass`
-    /// literal (e.g. `"REVENUE"`). `None` ⇒ no Catalog mapping.
+    /// Catalog-supplied GL class (the default mapping). `"REVENUE"` is the only class
+    /// an item may name; any other is a 400. `None` ⇒ no Catalog mapping.
     pub catalog_class: Option<String>,
-    /// Contract-supplied GL class override; wins over `catalog_class`.
+    /// Contract-supplied GL class override; wins over `catalog_class`. The same rule:
+    /// `"REVENUE"` or `None`.
     pub contract_class: Option<String>,
     pub gl_code: Option<String>,
     /// Optional ASC 606 recognition spec (Slice 4). `None` ⇒ the item is fully
@@ -242,9 +244,9 @@ impl InvoiceItemDto {
     /// optional `recognition` block into a [`RecognitionInput`].
     ///
     /// # Errors
-    /// [`DomainError::InvalidRequest`] when a class literal does not parse, or
-    /// when the `recognition` block carries an invalid timing (see
-    /// [`RecognitionInputDto::into_domain`]).
+    /// [`DomainError::InvalidRequest`] when a class literal does not parse or is not
+    /// a class an item may name, or when the `recognition` block carries an invalid
+    /// timing (see [`RecognitionInputDto::into_domain`]).
     fn into_domain(self) -> Result<InvoiceItem, DomainError> {
         // Validate (never round) the wire money; the currency code and scale are
         // screened by the same parse so no malformed code reaches a persisted
@@ -260,8 +262,8 @@ impl InvoiceItemDto {
                 canonical_decimal(amount_ex_tax.amount())
             )));
         }
-        let catalog_class = parse_opt_account_class("catalog_class", self.catalog_class)?;
-        let contract_class = parse_opt_account_class("contract_class", self.contract_class)?;
+        let catalog_class = parse_opt_item_class("catalog_class", self.catalog_class)?;
+        let contract_class = parse_opt_item_class("contract_class", self.contract_class)?;
         let recognition = self
             .recognition
             .map(RecognitionInputDto::into_domain)
@@ -463,8 +465,8 @@ impl PostInvoiceRequestDto {
     ///
     /// # Errors
     /// [`DomainError::InvalidRequest`] when an item's `catalog_class` /
-    /// `contract_class` literal does not parse to a known [`AccountClass`], or
-    /// when the items/tax carry more than one currency (mixed-currency invoice).
+    /// `contract_class` literal does not parse to a known [`AccountClass`] or is not
+    /// a class an item may name, or when the items/tax carry more than one currency (mixed-currency invoice).
     pub fn into_domain(self, posted_by_actor_id: Uuid) -> Result<PostedInvoice, DomainError> {
         let items = self
             .items
@@ -559,9 +561,10 @@ impl ReversalRequestDto {
 }
 
 /// The `POST /journal-entries/{entryId}/mapping-corrections` request body: a
-/// strict reversal of the mis-mapped original immediately followed by a
-/// corrected re-post (`corrected_items` re-mapped to the right accounts). The
-/// original is the `{entryId}` path id; the tenant is the caller's auth context.
+/// strict reversal of the mis-mapped original together with a corrected re-post
+/// (`corrected_items` re-mapped to the right accounts). The original is the
+/// `{entryId}` path id and must hold a `SUSPENSE` line that waits for its mapping;
+/// the tenant is the caller's auth context.
 #[derive(Debug, Clone)]
 #[toolkit_macros::api_dto(request)]
 pub struct MappingCorrectionRequestDto {
@@ -571,7 +574,9 @@ pub struct MappingCorrectionRequestDto {
     pub period_id: Option<String>,
     /// GL effective date; `None` ⇒ today (UTC).
     pub effective_at: Option<NaiveDate>,
-    /// The corrected ex-tax lines, re-mapped to the right accounts.
+    /// The corrected ex-tax lines, re-mapped to the right accounts. They replace the
+    /// original's `REVENUE` and `SUSPENSE` lines and must add up to the same total;
+    /// its receivable, tax and contract-liability lines stay as posted.
     pub corrected_items: Vec<InvoiceItemDto>,
 }
 
@@ -581,7 +586,7 @@ impl MappingCorrectionRequestDto {
     ///
     /// # Errors
     /// [`DomainError::InvalidRequest`] when an item's class literal does not
-    /// parse.
+    /// parse or is not a class an item may name.
     pub fn corrected_items_into_domain(&self) -> Result<Vec<InvoiceItem>, DomainError> {
         // The audit `reason` is persisted on the secured-audit record; cap the
         // unbounded free text at the boundary (this is the DTO's only lowering
@@ -847,18 +852,21 @@ impl From<crate::infra::storage::entity::audit_pack_export::Model> for AuditPack
     }
 }
 
-/// Parse an optional `AccountClass` literal carried on a request, mapping a bad
-/// literal to [`DomainError::InvalidRequest`] (⇒ HTTP 400). `field` names the
-/// offending field for the diagnostic.
-fn parse_opt_account_class(
+/// Parse the optional class of an invoice item, mapping a bad literal, or a class an
+/// item may not name ([`check_item_class`]), to [`DomainError::InvalidRequest`]
+/// (⇒ HTTP 400). `field` names the offending field for the diagnostic.
+fn parse_opt_item_class(
     field: &str,
     value: Option<String>,
 ) -> Result<Option<AccountClass>, DomainError> {
     match value {
         None => Ok(None),
-        Some(literal) => AccountClass::from_str(&literal)
-            .map(Some)
-            .map_err(|e| DomainError::InvalidRequest(format!("invalid {field}: {e}"))),
+        Some(literal) => {
+            let class = AccountClass::from_str(&literal)
+                .map_err(|e| DomainError::InvalidRequest(format!("invalid {field}: {e}")))?;
+            check_item_class(class)?;
+            Ok(Some(class))
+        }
     }
 }
 

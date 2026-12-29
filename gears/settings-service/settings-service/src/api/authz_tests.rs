@@ -714,6 +714,13 @@ fn read_and_access_routes(s: &Surface) -> Vec<Route> {
             None,
         ),
         route(
+            "GET:/settings-service/v1/settings/{key}/activation",
+            format!("{setting}/activation"),
+            None,
+            &[P::ValueRead],
+            None,
+        ),
+        route(
             "GET:/settings-service/v1/search",
             "/settings-service/v1/search?q=proxy",
             None,

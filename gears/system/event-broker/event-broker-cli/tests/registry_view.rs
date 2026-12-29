@@ -557,3 +557,47 @@ fn the_registry_table_forms() {
     assert_eq!(lookup_mock.calls(), 1);
     assert_eq!(broker_types.calls(), 1);
 }
+
+/// A registry throttled behind a gateway, a plain 429 with no `Retry-After`:
+/// the run ends as unavailable (exit 8) and the error names no broker
+/// resource and no retry hint the registry never gave.
+#[test]
+fn type_list_registry_throttled_exits_8_without_a_broker_resource() {
+    let server = MockServer::start();
+    let entities = server.mock(|when, then| {
+        when.method("GET")
+            .path(REGISTRY_PATH)
+            .header("authorization", BEARER);
+        then.status(429).body("rate limited");
+    });
+    let registry = server.base_url();
+
+    let out = run(
+        &[
+            "--broker",
+            UNREACHED_BROKER,
+            "--registry",
+            &registry,
+            "-o",
+            "json",
+            "type",
+            "list",
+            "--source",
+            "registry",
+        ],
+        &valid_env(),
+    );
+
+    assert_eq!(out.status.code(), Some(8));
+    assert_eq!(text(&out.stdout), "");
+    assert_eq!(
+        text(&out.stderr),
+        concat!(
+            r#"{"error":{"category":"resource_exhausted","status":429,"code":null,"#,
+            r#""detail":"the provider is throttling requests","resource_type":null,"#,
+            r#""resource_name":null}}"#,
+            "\n"
+        )
+    );
+    assert!(entities.calls() >= 1);
+}

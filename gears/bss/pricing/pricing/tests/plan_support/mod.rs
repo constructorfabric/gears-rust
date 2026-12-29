@@ -61,6 +61,8 @@ pub struct Entry {
 pub struct Catalog {
     pub skus: Mutex<BTreeMap<Uuid, Entry>>,
     pub down: AtomicBool,
+    /// Fail only a selected dated read, so a basket can observe a later outage.
+    pub unavailable_version: Mutex<Option<Uuid>>,
     pub contended: AtomicBool,
     /// Every `sku_for_write` call, answered or not.
     pub reads: AtomicUsize,
@@ -99,6 +101,21 @@ pub struct Catalog {
     /// Who each `sku_for_write` call was made as: subject id, subject type and the tenant asked
     /// for, in call order.
     pub sku_readers: Mutex<Vec<Caller>>,
+    /// Opt-in: SKUs whose head Products no longer serves (`sku_for_write` is Products' 404) while
+    /// their dated versions still read. Empty (the default) serves every declared SKU's head.
+    pub absent_heads: Mutex<std::collections::BTreeSet<Uuid>>,
+    /// Opt-in: SKUs whose head read fails as Products not answering (503), while every other
+    /// read answers. Empty (the default) fails none.
+    pub unavailable_heads: Mutex<std::collections::BTreeSet<Uuid>>,
+    /// A malformed head fails both the batch containing it and its individual read.
+    pub corrupt_head: Mutex<Option<Uuid>>,
+    /// Every `skus_for_write` (batch) call, answered or not. Each id it reads is also counted in
+    /// `reads`, as the trait's default reads them one by one.
+    pub batch_reads: AtomicUsize,
+    /// Opt-in: SKUs Products answers as retiring (`retire_pending`). Empty by default.
+    pub retiring: Mutex<std::collections::BTreeSet<Uuid>>,
+    /// Opt-in: SKUs Products answers as not sellable. Empty by default.
+    pub unsellable: Mutex<std::collections::BTreeSet<Uuid>>,
 }
 impl Catalog {
     /// Arm the dated reads (see `versions`) and add one published version of a declared SKU.
@@ -424,8 +441,17 @@ impl ReferenceRegistryV1 for Catalog {
             tenant,
         ));
         self.read_denied(ctx, tenant, true)?;
-        if self.down.load(Ordering::SeqCst) {
+        if self.down.load(Ordering::SeqCst) || self.unavailable_heads.lock().unwrap().contains(&id)
+        {
             return Err(Self::unavailable());
+        }
+        if *self.corrupt_head.lock().unwrap() == Some(id) {
+            return Err(CanonicalError::internal("invalid SKU head").create());
+        }
+        if self.absent_heads.lock().unwrap().contains(&id) {
+            return Err(SkuResource::not_found("SKU not found")
+                .with_resource("sku")
+                .create());
         }
         let Some(entry) = self.skus.lock().unwrap().get(&id).cloned() else {
             return Err(SkuResource::not_found("SKU not found")
@@ -440,7 +466,7 @@ impl ReferenceRegistryV1 for Catalog {
             r#type: entry.r#type,
             category_id: Some(Uuid::nil()),
             description: String::new(),
-            sellable: true,
+            sellable: !self.unsellable.lock().unwrap().contains(&id),
             lifecycle: entry.lifecycle,
             revision: 1,
             published_version: 1,
@@ -451,7 +477,7 @@ impl ReferenceRegistryV1 for Catalog {
             usage_type_ref: entry.meter,
             unit: entry.unit,
             type_change_pending: false,
-            retire_pending: false,
+            retire_pending: self.retiring.lock().unwrap().contains(&id),
             lifecycle_next: None,
             pending_unit_id: None,
             approved_by_unit_id: None,
@@ -461,6 +487,28 @@ impl ReferenceRegistryV1 for Catalog {
             archived_at: None,
             archived_by: None,
         })
+    }
+    async fn skus_for_write(
+        &self,
+        ctx: &SecurityContext,
+        tenant: Uuid,
+        ids: &[Uuid],
+    ) -> Result<Vec<Sku>, CanonicalError> {
+        self.batch_reads.fetch_add(1, Ordering::SeqCst);
+        // The trait's default: each distinct id once, a 404 left out, any other error the call's.
+        let mut seen = std::collections::BTreeSet::new();
+        let mut found = Vec::new();
+        for id in ids {
+            if !seen.insert(*id) {
+                continue;
+            }
+            match self.sku_for_write(ctx, tenant, *id).await {
+                Ok(sku) => found.push(sku),
+                Err(error) if error.status_code() == 404 => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(found)
     }
     async fn sku_version_as_of(
         &self,
@@ -476,7 +524,8 @@ impl ReferenceRegistryV1 for Catalog {
             tenant,
         ));
         self.read_denied(ctx, tenant, false)?;
-        if self.down.load(Ordering::SeqCst) {
+        if self.down.load(Ordering::SeqCst) || *self.unavailable_version.lock().unwrap() == Some(id)
+        {
             return Err(Self::unavailable());
         }
         let versions = self.versions.lock().unwrap();

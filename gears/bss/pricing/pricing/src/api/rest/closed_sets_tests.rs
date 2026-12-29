@@ -109,6 +109,19 @@ fn each_set_carries_its_stored_tokens_on_the_wire() {
     assert_eq!(tokens!(PricingResolveSource), ["entry", "sku", "tenant"]);
 }
 
+/// D-570: a trial is counted in days or in hours.
+#[test]
+fn a_trial_unit_is_day_or_hour() {
+    assert_eq!(
+        round_trips(
+            PricingTrialUnit::ALL,
+            PricingTrialUnit::as_str,
+            PricingTrialUnit::stored,
+        ),
+        ["day", "hour"]
+    );
+}
+
 /// D-522: a reference op's reason is `book_archived`, the token a release op's work stores.
 #[test]
 fn a_reference_op_reason_is_book_archived() {

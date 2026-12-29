@@ -3,9 +3,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use mini_chat_sdk::{MiniChatAuditPluginClientV1, MiniChatAuditPluginSpecV1};
 use toolkit::client_hub::{ClientHub, ClientScope};
-use toolkit::plugins::{ChoosePluginError, GtsPluginSelector, choose_plugin_instance};
+use toolkit::plugins::{ChoosePluginError, GtsPluginSelector, choose_registered_plugin_instance};
+use toolkit_security::PlatformSecurityContext;
 use tracing::warn;
-use types_registry_sdk::{InstanceQuery, TypesRegistryClient};
+use types_registry_sdk::{
+    GtsIdPattern, ListEntitiesRequest, PlatformTypesRegistryApi, PlatformTypesRegistryApiExt,
+};
+
+use super::plugin_discovery::{DISCOVERY_BUDGET, listed_for_vendor, logged_cause};
 
 /// Outcome of an instance lookup that must not be cached by the selector.
 enum ResolveError {
@@ -136,12 +141,20 @@ impl AuditGateway {
     /// - `Err(e)` — transient failure, including an instance that is
     ///   registered in types-registry but whose client is not (yet) in
     ///   `ClientHub`; caller should retry.
+    // cancel-safe: dropping the future mid-discovery releases the selector's
+    // lock with nothing cached; dropped mid-reset, it can leave the stale id,
+    // which the next call checks against the hub again. The warned flag only
+    // decides whether a warning is logged.
     pub(crate) async fn get_plugin(
         &self,
     ) -> Result<Option<Arc<dyn MiniChatAuditPluginClientV1>>, anyhow::Error> {
         let instance_id = match self
             .selector
-            .get_or_init(|| self.resolve_audit_plugin())
+            .get_or_init_with_timeout(
+                DISCOVERY_BUDGET,
+                || self.resolve_audit_plugin(),
+                |message| ResolveError::Failed(anyhow::anyhow!(message)),
+            )
             .await
         {
             Ok(id) => id,
@@ -181,18 +194,39 @@ impl AuditGateway {
             InstanceLookup::Fixed(lookup) => return lookup().ok_or(ResolveError::NoPlugin),
         }
 
-        let registry = self.hub.get::<dyn TypesRegistryClient>()?;
-        let plugin_type_id = MiniChatAuditPluginSpecV1::gts_type_id().clone();
+        // Plugin discovery serves no caller: it reads on the platform plane.
+        let registry = self.hub.get::<dyn PlatformTypesRegistryApi>()?;
+        let pattern = GtsIdPattern::try_new(MiniChatAuditPluginSpecV1::gts_type_id().as_ref())?;
         let instances = registry
-            .list_instances(InstanceQuery::new().with_pattern(format!("{plugin_type_id}*")))
-            .await?;
+            .list_instances(
+                &PlatformSecurityContext::outbound_marker(),
+                ListEntitiesRequest::matching(pattern),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("audit plugin discovery: {}", logged_cause(&e)))?;
+        let listed = || {
+            instances
+                .iter()
+                .map(|instance| (instance.id.as_ref(), instance.content.as_ref()))
+        };
 
-        match choose_plugin_instance::<MiniChatAuditPluginSpecV1>(
-            &self.vendor,
-            instances.iter().map(|e| (e.id.as_ref(), &e.object)),
-        ) {
+        // A shared registry lists other hosts' instances: only an instance
+        // whose client is bound in this process is a candidate.
+        match choose_registered_plugin_instance::<
+            MiniChatAuditPluginSpecV1,
+            dyn MiniChatAuditPluginClientV1,
+        >(&self.hub, &self.vendor, listed())
+        {
             Ok(gts_id) => Ok(gts_id),
-            Err(ChoosePluginError::PluginNotFound { .. }) => Err(ResolveError::NoPlugin),
+            Err(ChoosePluginError::PluginNotFound { .. }) => {
+                match listed_for_vendor::<MiniChatAuditPluginSpecV1>(&self.vendor, listed()) {
+                    // Listed for the vendor but not bound here (yet): retry.
+                    Some(gts_id) => Err(ResolveError::Failed(anyhow::anyhow!(
+                        "audit plugin instance '{gts_id}' has no client in this process yet"
+                    ))),
+                    None => Err(ResolveError::NoPlugin),
+                }
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -302,137 +336,181 @@ mod tests {
         assert!(gateway.get_plugin().await.unwrap().is_some());
     }
 
-    /// Types-registry that lists no instances and counts `list_instances` calls.
-    #[derive(Default)]
-    struct EmptyRegistry {
-        list_calls: AtomicU32,
+    use std::time::Duration;
+
+    use toolkit_canonical_errors::CanonicalError;
+    use types_registry_sdk::testing_platform::{Call, Fault, MockTypesRegistry};
+
+    /// A registry listing one audit plugin instance per `(suffix, vendor,
+    /// priority)`, installed in `hub`; the instance ids in that order.
+    fn registry_with(
+        hub: &ClientHub,
+        instances: &[(&str, &str, i16)],
+    ) -> (Arc<MockTypesRegistry>, Vec<String>) {
+        let registry = Arc::new(MockTypesRegistry::new());
+        let mut ids = Vec::new();
+        for (suffix, vendor, priority) in instances {
+            let (id, document) =
+                toolkit::gts::PluginV1::<MiniChatAuditPluginSpecV1>::build_registration(
+                    suffix, *vendor, *priority,
+                )
+                .expect("a plugin instance");
+            registry.seed(id.as_ref(), document);
+            ids.push(id.as_ref().to_owned());
+        }
+        registry.install(hub);
+        (registry, ids)
     }
 
-    fn unused() -> toolkit_canonical_errors::CanonicalError {
-        toolkit_canonical_errors::CanonicalError::internal("not used by AuditGateway").create()
+    fn bind(hub: &ClientHub, instance_id: &str) -> Arc<dyn MiniChatAuditPluginClientV1> {
+        let plugin: Arc<dyn MiniChatAuditPluginClientV1> = Arc::new(NoopPlugin);
+        hub.register_scoped::<dyn MiniChatAuditPluginClientV1>(
+            ClientScope::gts_id(instance_id),
+            Arc::clone(&plugin),
+        );
+        plugin
     }
 
-    #[async_trait]
-    impl TypesRegistryClient for EmptyRegistry {
-        async fn register(
-            &self,
-            _: Vec<serde_json::Value>,
-        ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-        {
-            Err(unused())
+    #[tokio::test]
+    async fn the_plugin_is_discovered_on_the_platform_plane() {
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(&hub, &[("acme.test._.audit.v1", "acme", 10)]);
+        bind(&hub, &ids[0]);
+        let gateway = AuditGateway::new(hub, "acme".to_owned());
+
+        assert!(gateway.get_plugin().await.unwrap().is_some());
+
+        assert!(registry.platform_calls(Call::List) > 0);
+        assert!(
+            registry.caller_contexts(Call::List).is_empty(),
+            "discovery serves no caller"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_instance_without_a_client_in_this_process_is_not_chosen() {
+        // The preferred instance is another host's: only the bound one serves.
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(
+            &hub,
+            &[
+                ("acme.test._.elsewhere.v1", "acme", 0),
+                ("acme.test._.here.v1", "acme", 50),
+            ],
+        );
+        let here = bind(&hub, &ids[1]);
+        let gateway = AuditGateway::new(hub, "acme".to_owned());
+
+        let chosen = gateway
+            .get_plugin()
+            .await
+            .unwrap()
+            .expect("the bound plugin");
+        assert!(Arc::ptr_eq(&chosen, &here));
+
+        let lists = registry.platform_calls(Call::List);
+        let again = gateway
+            .get_plugin()
+            .await
+            .unwrap()
+            .expect("the bound plugin");
+        assert!(Arc::ptr_eq(&again, &here));
+        assert_eq!(
+            registry.platform_calls(Call::List),
+            lists,
+            "the choice is cached"
+        );
+    }
+
+    #[toolkit_canonical_errors::resource_error(toolkit_gts::gts_id!("cf.core.types_registry.entity.v1~"))]
+    struct RegistryError;
+
+    #[tokio::test]
+    async fn a_refusal_of_the_platform_is_retried_without_the_registry_text() {
+        for refusal in [
+            CanonicalError::unauthenticated()
+                .with_reason("TOKEN_EXPIRED")
+                .create(),
+            RegistryError::permission_denied()
+                .with_reason("NOT_PLATFORM")
+                .create(),
+        ] {
+            let mut problem = toolkit_canonical_errors::Problem::from(refusal);
+            "token tok-123 expired".clone_into(&mut problem.detail);
+            let refusal = CanonicalError::try_from(problem).expect("still canonical");
+            let hub = Arc::new(ClientHub::new());
+            let (registry, ids) = registry_with(&hub, &[("acme.test._.audit.v1", "acme", 10)]);
+            bind(&hub, &ids[0]);
+            registry.inject(Fault::on(Call::List).first(1).fail(refusal));
+            let gateway = AuditGateway::new(hub, "acme".to_owned());
+
+            // The handler logs this error on every attempt.
+            let error = gateway.get_plugin().await.err().expect("a refusal");
+            assert!(!format!("{error:#}").contains("tok-123"), "{error:#}");
+            assert!(gateway.get_plugin().await.unwrap().is_some(), "retried");
         }
-        async fn register_type_schemas(
-            &self,
-            _: Vec<serde_json::Value>,
-        ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-        {
-            Err(unused())
-        }
-        async fn get_type_schema(
-            &self,
-            _: &str,
-        ) -> Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError>
-        {
-            Err(unused())
-        }
-        async fn get_type_schema_by_uuid(
-            &self,
-            _: uuid::Uuid,
-        ) -> Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError>
-        {
-            Err(unused())
-        }
-        async fn get_type_schemas(
-            &self,
-            _: Vec<String>,
-        ) -> std::collections::HashMap<
-            String,
-            Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError>,
-        > {
-            std::collections::HashMap::new()
-        }
-        async fn get_type_schemas_by_uuid(
-            &self,
-            _: Vec<uuid::Uuid>,
-        ) -> std::collections::HashMap<
-            uuid::Uuid,
-            Result<types_registry_sdk::GtsTypeSchema, toolkit_canonical_errors::CanonicalError>,
-        > {
-            std::collections::HashMap::new()
-        }
-        async fn list_type_schemas(
-            &self,
-            _: types_registry_sdk::TypeSchemaQuery,
-        ) -> Result<Vec<types_registry_sdk::GtsTypeSchema>, toolkit_canonical_errors::CanonicalError>
-        {
-            Err(unused())
-        }
-        async fn register_instances(
-            &self,
-            _: Vec<serde_json::Value>,
-        ) -> Result<Vec<types_registry_sdk::RegisterResult>, toolkit_canonical_errors::CanonicalError>
-        {
-            Err(unused())
-        }
-        async fn get_instance(
-            &self,
-            _: &str,
-        ) -> Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError>
-        {
-            Err(unused())
-        }
-        async fn get_instance_by_uuid(
-            &self,
-            _: uuid::Uuid,
-        ) -> Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError>
-        {
-            Err(unused())
-        }
-        async fn get_instances(
-            &self,
-            _: Vec<String>,
-        ) -> std::collections::HashMap<
-            String,
-            Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError>,
-        > {
-            std::collections::HashMap::new()
-        }
-        async fn get_instances_by_uuid(
-            &self,
-            _: Vec<uuid::Uuid>,
-        ) -> std::collections::HashMap<
-            uuid::Uuid,
-            Result<types_registry_sdk::GtsInstance, toolkit_canonical_errors::CanonicalError>,
-        > {
-            std::collections::HashMap::new()
-        }
-        async fn list_instances(
-            &self,
-            _: InstanceQuery,
-        ) -> Result<Vec<types_registry_sdk::GtsInstance>, toolkit_canonical_errors::CanonicalError>
-        {
-            self.list_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Vec::new())
-        }
+    }
+
+    #[tokio::test]
+    async fn a_listed_instance_without_a_client_is_an_error_and_re_resolved() {
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(&hub, &[("acme.test._.late.v1", "acme", 10)]);
+        let gateway = AuditGateway::new(Arc::clone(&hub), "acme".to_owned());
+
+        assert!(gateway.get_plugin().await.is_err());
+        assert!(gateway.get_plugin().await.is_err());
+        assert_eq!(registry.platform_calls(Call::List), 2, "not cached");
+
+        bind(&hub, &ids[0]);
+        assert!(gateway.get_plugin().await.unwrap().is_some());
     }
 
     #[tokio::test]
     async fn registry_without_instances_yields_no_plugin_and_is_not_cached() {
         let hub = Arc::new(ClientHub::new());
-        let registry = Arc::new(EmptyRegistry::default());
-        hub.register::<dyn TypesRegistryClient>(
-            Arc::clone(&registry) as Arc<dyn TypesRegistryClient>
-        );
+        let (registry, _) = registry_with(&hub, &[("other.test._.audit.v1", "other", 10)]);
         let gateway = AuditGateway::new(hub, "acme".to_owned());
 
         // PluginNotFound maps to Ok(None), not an error.
         assert!(gateway.get_plugin().await.unwrap().is_none());
         assert!(gateway.get_plugin().await.unwrap().is_none());
         assert_eq!(
-            registry.list_calls.load(Ordering::SeqCst),
+            registry.platform_calls(Call::List),
             2,
             "no-plugin must be re-resolved"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_listing_is_an_error_and_not_cached() {
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(&hub, &[("acme.test._.audit.v1", "acme", 10)]);
+        bind(&hub, &ids[0]);
+        registry.inject(
+            Fault::on(Call::List)
+                .first(1)
+                .fail(CanonicalError::service_unavailable().create()),
+        );
+        let gateway = AuditGateway::new(hub, "acme".to_owned());
+
+        assert!(gateway.get_plugin().await.is_err());
+        assert!(gateway.get_plugin().await.unwrap().is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn discovery_that_does_not_finish_in_its_budget_is_an_error() {
+        let hub = Arc::new(ClientHub::new());
+        let (registry, ids) = registry_with(&hub, &[("acme.test._.audit.v1", "acme", 10)]);
+        bind(&hub, &ids[0]);
+        registry.inject(
+            Fault::on(Call::List)
+                .first(1)
+                .delay(DISCOVERY_BUDGET + Duration::from_secs(1)),
+        );
+        let gateway = AuditGateway::new(hub, "acme".to_owned());
+
+        assert!(gateway.get_plugin().await.is_err());
+        assert!(gateway.get_plugin().await.unwrap().is_some());
     }
 
     #[tokio::test]

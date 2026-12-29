@@ -621,6 +621,35 @@ pub async fn check_summary_model(
     }
 }
 
+/// How long the advisory summary model check may take: a cold policy
+/// plugin discovery, then the plugin's catalog read.
+pub const SUMMARY_MODEL_CHECK_BUDGET: std::time::Duration = std::time::Duration::from_mins(1);
+
+/// Run [`check_summary_model`] in the background. The check is advisory and,
+/// on a cold start, resolving the model discovers the policy plugin through
+/// the types registry: startup must not wait on it. It ends after
+/// [`SUMMARY_MODEL_CHECK_BUDGET`] at the latest; the gear's stop aborts it.
+pub fn spawn_summary_model_check(
+    resolver: Arc<dyn crate::domain::repos::ModelResolver>,
+    config: crate::config::background::ThreadSummaryWorkerConfig,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if tokio::time::timeout(
+            SUMMARY_MODEL_CHECK_BUDGET,
+            check_summary_model(resolver.as_ref(), &config),
+        )
+        .await
+        .is_err()
+        {
+            warn!(
+                model = %summary_model_id(&config),
+                budget = ?SUMMARY_MODEL_CHECK_BUDGET,
+                "thread summary model check timed out"
+            );
+        }
+    })
+}
+
 /// Result of the summary commit transaction.
 enum CommitOutcome {
     Committed(crate::domain::repos::Wake),
@@ -1108,6 +1137,92 @@ mod tests {
             check_summary_model(&resolver, &config).await,
             "disabled: nothing to check"
         );
+    }
+
+    /// A model resolver whose catalog lookup never answers, as with a
+    /// stalled plugin discovery; signals when the lookup starts.
+    #[derive(Default)]
+    struct StalledResolver {
+        started: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl crate::domain::repos::ModelResolver for StalledResolver {
+        async fn resolve_model(
+            &self,
+            _: uuid::Uuid,
+            _: Option<String>,
+        ) -> Result<crate::domain::models::ResolvedModel, crate::domain::error::DomainError>
+        {
+            self.started.notify_one();
+            std::future::pending().await
+        }
+        async fn resolve_chat_model(
+            &self,
+            _: uuid::Uuid,
+            _: &str,
+        ) -> Result<crate::domain::models::ResolvedModel, crate::domain::error::DomainError>
+        {
+            std::future::pending().await
+        }
+        async fn list_visible_models(
+            &self,
+            _: uuid::Uuid,
+        ) -> Result<Vec<crate::domain::models::ResolvedModel>, crate::domain::error::DomainError>
+        {
+            std::future::pending().await
+        }
+        async fn get_visible_model(
+            &self,
+            _: uuid::Uuid,
+            _: &str,
+        ) -> Result<crate::domain::models::ResolvedModel, crate::domain::error::DomainError>
+        {
+            std::future::pending().await
+        }
+        async fn get_kill_switches(
+            &self,
+            _: uuid::Uuid,
+        ) -> Result<mini_chat_sdk::KillSwitches, crate::domain::error::DomainError> {
+            std::future::pending().await
+        }
+    }
+
+    // The startup check is advisory: it must not hold startup while the
+    // catalog lookup (a plugin discovery on a cold start) is slow.
+    #[tokio::test]
+    async fn the_summary_model_check_runs_off_the_startup_path() {
+        let resolver = Arc::new(StalledResolver::default());
+        let config = crate::config::background::ThreadSummaryWorkerConfig::default();
+
+        let check = spawn_summary_model_check(
+            Arc::clone(&resolver) as Arc<dyn crate::domain::repos::ModelResolver>,
+            config,
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            resolver.started.notified(),
+        )
+        .await
+        .expect("the check is in flight while startup goes on");
+        assert!(!check.is_finished());
+        check.abort();
+    }
+
+    // A check that never answers ends on its own budget.
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_summary_model_check_ends_on_its_budget() {
+        let resolver = Arc::new(StalledResolver::default());
+        let started = tokio::time::Instant::now();
+
+        spawn_summary_model_check(
+            Arc::clone(&resolver) as Arc<dyn crate::domain::repos::ModelResolver>,
+            crate::config::background::ThreadSummaryWorkerConfig::default(),
+        )
+        .await
+        .expect("the check task does not panic");
+
+        assert_eq!(started.elapsed(), SUMMARY_MODEL_CHECK_BUDGET);
     }
 
     #[tokio::test]

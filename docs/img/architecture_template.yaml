@@ -85,16 +85,16 @@ svg_status_styles:
     stroke: "#9e9e9e"
     dasharray: "3 3"
   "In design":
-    fill: "url(#mx-gradient-f5f5f5-1-b3b3b3-1-s-0)"
+    fill: "url(#gradient-light-dark_f5f5f5_1a1a1a_-1-light-dark_b3b3b3_535353_-1-s-0)"
     stroke: "#bababa"
   "Design ready":
-    fill: "url(#mx-gradient-dae8fc-1-7ea6e0-1-s-0)"
+    fill: "url(#gradient-light-dark_dae8fc_1d293b_-1-light-dark_7ea6e0_436697_-1-s-0)"
     stroke: "#98b9e7"
   "In development":
-    fill: "url(#mx-gradient-ffcd28-1-ffa500-1-s-0)"
+    fill: "url(#gradient-light-dark_ffcd28_6a3f00_-1-light-dark_ffa500_a05300_-1-s-0)"
     stroke: "#d79b00"
   "Mature":
-    fill: "url(#mx-gradient-f0f0f0-1-00cc00-1-s-0)"
+    fill: "url(#gradient-light-dark_f0f0f0_1f1f1f_-1-light-dark_00cc00_00a200_-1-s-0)"
     stroke: "#2e842e"
 
 # ---------------------------------------------------------------------------
@@ -135,17 +135,20 @@ gear_mappings:
   "API (OData)": { issue_id: null, status_override: "Mature" }
   "API gateway": { issue_id: null, status_override: "Mature" }
   "Application manager": { issue_id: 4316 }
+  "Approvals": { issue_id: 2879 }
   "Architecture lints": { issue_id: null, status_override: "In development" }
   "Async jobs": { issue_id: 2900 }
   "Audit": { issue_id: 2903 }
   "Auth resolver": { issue_id: 3103 }
   "Authorization": { issue_id: null, status_override: "Mature" }
+  "Background workers": { issue_id: 6356 }
   "Billing": { issue_id: 2871 }
   "Billing ledger": { issue_id: 4116 }
   "Calendar": { issue_id: 4342 }
   "Canonical errors": { issue_id: 2882 }
   "CEP collector": { issue_id: 4317 }
   "Chat engine": { issue_id: 2887 }
+  "Cluster primitives": { issue_id: 3338 }
   "Code & spec validators": { issue_id: null, status_override: "In development" }
   "Code coverage": { issue_id: null, status_override: "In development" }
   "Construct": { issue_id: 4385 }
@@ -153,7 +156,7 @@ gear_mappings:
   "Contracts mgmnt": { issue_id: 4311 }
   "Credential store": { issue_id: 2542 }
   "DB (secure ORM)": { issue_id: null, status_override: "Mature" }
-  "Declarartive workflows": { issue_id: 2904 }
+  "Declararive workflows": { issue_id: 2904 }
   "DNS Manager": { issue_id: 4299 }
   "Emails storage": { issue_id: 2873 }
   "Events broker": { issue_id: 2890 }
@@ -170,6 +173,7 @@ gear_mappings:
   "Infrastructure monitoring": { issue_id: 4326 }
   "Invoicing": { issue_id: 4308 }
   "License enforcement": { issue_id: 4288 }
+  "License Keys": { issue_id: 6327 }
   "License Manager": { issue_id: 3341 }
   "Lincense resolver": { issue_id: 2907 }
   "LLM gateway": { issue_id: 2892 }
@@ -180,6 +184,7 @@ gear_mappings:
   "Macros": { issue_id: null, status_override: "Mature" }
   "Markeplace": { issue_id: 4315 }
   "MCP registry": { issue_id: 4329 }
+  "MFA support": { issue_id: 2600 }
   "Models registry": { issue_id: 2894 }
   "Models rounter": { issue_id: null }
   "Notification service": { issue_id: 2874 }
@@ -193,9 +198,9 @@ gear_mappings:
   "Prompts registry": { issue_id: 4328 }
   "Python FaaS": { issue_id: 2897 }
   "Quota Enforcer": { issue_id: 3305 }
-  "Quota Manager": { issue_id: 3306 }
   "RAG / Search index": { issue_id: 4327 }
   "Rating": { issue_id: 4302 }
+  "Rego policies evaluation": { issue_id: 6354 }
   "Resource groups": { issue_id: 2902 }
   "Serverless Gateway": { issue_id: 2885 }
   "Service catalog": { issue_id: 4298 }
@@ -217,4 +222,5 @@ gear_mappings:
   "URL crawler": { issue_id: 2599 }
   "Usage collector": { issue_id: 2889 }
   "User tasks": { issue_id: 4296 }
+  "Wasm Runtime": { issue_id: 5832 }
   "Web-search gw": { issue_id: 2896 }

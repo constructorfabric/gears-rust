@@ -93,6 +93,9 @@ async def test_service_account_lifecycle_round_trip(
             "the submitted name must be echoed verbatim — it is the only "
             "contractual bridge from a name to an opaque client id"
         )
+        assert entry["subject_id"] == creds["subject_id"], (
+            "the listing must report the subject id that roles are assigned to"
+        )
         assert entry["enabled"] is True
         assert entry["scopes"], "provider-reported scopes must be surfaced"
         assert secret not in r.text, "a listing must never carry a secret"
