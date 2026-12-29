@@ -629,7 +629,7 @@ Running tasks are in neither set. Re-entry happens at most once per claim with a
 **Child limit** (PRD §5.9 Child Concurrency Limit, ADR-0019). A parent with a child limit has a counter row in `te_tenant_concurrency_slots`: dimension `parent_children`, `scope_id` = the parent's task ID, shard 0 only (never sharded), `limit_value` = the current `max_active_children`, `used` = its **active** children (`queued`, `claimed`, or `running`). Claims do not read this row and do not change it: a claim moves a task from `queued` to `claimed`, and both are active.
 
 - **Create**: the effective limit is the request's `max_active_children`, else the type trait, else none; it must be between 1 and `max_active_children_cap`, else `400`. A parent with a limit inserts its counter row in its create transaction and stores the value in `te_task_state.max_active_children`. A child created under a parent that has a limit gets `parent_limited = true`. Only such children ever touch the row, so children of other parents pay nothing.
-- **Gate into `queued`**: every transition of a `parent_limited` child whose target is `queued` (create, scheduled timer, unblock, wait resume, resume from pause, manual retry) includes the counter row in its plan and reserves a place with the guarded `UPDATE … SET used = used + 1 WHERE … AND used + 1 <= limit_value`. On 0 rows the transition first tells "no room" from "no row": if the counter row is missing — reconciliation deleted it after the parent ended with no live children (*Row lifetime*), and a child is now retried by hand — it inserts the row again from the parent's stored `max_active_children` with `used = 1` (insert-if-absent, so two retried children do not both insert) and the child becomes `queued`. Otherwise the limit is full and the child goes to `blocked` with `held_reason = parent_limit` instead: no queue timeout, no `newTask`, counted in `tenant_deferred`, never refused. The pause check comes first: a paused child goes to `paused` and takes no place. A release without delay keeps the child active, so it changes nothing.
+- **Gate into `queued`**: every transition of a `parent_limited` child whose target is `queued` (create, scheduled timer, unblock, wait resume, resume from pause, manual retry) includes the counter row in its plan and reserves a place with the guarded `UPDATE … SET used = used + 1 WHERE … AND used + 1 <= limit_value`. On 0 rows the transition first tells "no room" from "no row": if the counter row is missing — reconciliation deleted it after the parent ended with no live children (*Row lifetime*), and a child is now retried by hand — it inserts the row again from the parent's stored `max_active_children` with `used = 1` (insert-if-absent, so two retried children do not both insert) and the child becomes `queued`. Only the child whose insert created the row takes that place: a child whose insert-if-absent inserted nothing runs the guarded `+1` again on the row that now exists and gets a place or goes to `blocked` as below. Otherwise the limit is full and the child goes to `blocked` with `held_reason = parent_limit` instead: no queue timeout, no `newTask`, counted in `tenant_deferred`, never refused. The pause check comes first: a paused child goes to `paused` and takes no place. A release without delay keeps the child active, so it changes nothing.
 - **Leaving the active set**: every transition of a `parent_limited` child from an active state to any other state (claim excepted: park, pause of a `queued` child, retry or lease-expiry requeue to `scheduled`, release with delay, every terminal transition) applies `used = used − 1` on the row. If a held sibling may exist (plain read on `ix_te_task_state_parent_held`), the same transaction inserts a `child_admit` timer for the parent, without locking the parent row (§4.6 Cascades, *Child admit*).
 - **Change** (`PUT /tasks/{id}/child-limit`, PRD §5.9): body `max_active_children` (1 to `max_active_children_cap`) and, for the worker path, `lease_token`. The API path needs `update`; the PDP gets `created_by` and `owner_id` and the constraints go into the guarded update, as for `pause` (§3.1 Task pause). The worker path is fenced like every worker write and needs `claim`. One transaction locks the counter row, then the parent row (counters first, §3.7), sets `limit_value` and `max_active_children`, and writes a `childLimitChanged` history row with the actor and the old and new values (history only, not published to the Event Broker). A raise inserts a `child_admit` timer. A lower value takes nothing away: the guard admits no child until `used` is below it. A parent without a counter row (created without a limit) answers `400`. A parent that has ended answers `400`.
 - **Row lifetime**: the row stays while any child of the parent is live, also after the parent ends (`propagate_cancel = false`). Counter reconciliation (§3.7) recounts `used` from the active `parent_limited` children and deletes the row of an ended parent with no live children. The row can come back: a manual retry of a finished child recreates it (*Gate into `queued`*), so a held child never waits on a row that does not exist.
@@ -3211,7 +3211,8 @@ procTimers (×N workers, per shard held by this instance):
     begin transaction:
       reload timer (row deleted by the owning transition, e.g. claim or pause → skip); verify claimed_by = token and claim_until not expired
       load task (across domains if needed)
-      if task is terminal, or timer.expected_state_code is set and differs from task state_code → mark timer completed and skip
+      if task is terminal (except a cascade or child_admit timer: those serve the task's children), or
+         timer.expected_state_code is set and differs from task state_code → mark timer completed and skip
       match timer.timer_type_code:                 # only durable absolute-deadline timers live here
         queue_timeout    → h = read te_queue_holds row of t.queue                                     # §3.7 te_queue_holds
                            d = timer.created_at + queue timeout + (H(h, now) − timer.held_base_ms)   # deadline without held time
@@ -3224,7 +3225,7 @@ procTimers (×N workers, per shard held by this instance):
         wait_timeout     → mark member timed_out; resolve the group per WaitConditionService (§3.2) — resume, keep waiting
                            (`any` with members left), or fail: finalize(t, timed_out, route = dlq_or_failed, extra = [waitTimedOut])
         cancel_grace     → finalize(t, superseded_by ? superseded : forcibly_cancelled)
-        cascade / children_check → §4.6 Cascades
+        cascade / children_check / child_admit → §4.6 Cascades
       mark timer completed or delete timer
       commit
 
@@ -3407,7 +3408,8 @@ finalize(t, result_code, route = none, guard = default_guard(t), extra = []) -> 
      queue_id = the queue's DLQ; else state failed. Otherwise the state follows from the code (PRD §5.12 pairing).
   4. Progress: if this node holds a buffered progress entry for t under t's lease token, flush it now, before
      the terminal event. Entries on other nodes are dropped at their next flush by the lease guard.
-  5. Live-only rows: delete t's te_timers (except a cascade timer created in this transaction), its
+  5. Live-only rows: delete t's te_timers (except a cascade timer created in this transaction and a child_admit
+     timer, which serves the children that outlive t), its
      te_wait_conditions (armed or parked), and its te_dependencies rows as successor after copying them
      into te_task_results.predecessors.
   6. Identity: apply the te_dedup row lifetime (§3.7 te_dedup): active → delete; active_or_succeeded →
@@ -3490,19 +3492,19 @@ child_admit timer fires for parent P (timer wheel):
     UPDATE counter SET used = used + len(held)                             # room was checked under the row lock
     for each held child, in ascending task_id:                             # lock order for task rows (§3.7)
       if child.paused_at IS NOT NULL:                                      # pause check first (§3.1 Task pause)
-        guarded update state = blocked AND held_reason = parent_limit → paused, held_reason = NULL;
+        guarded update state = blocked AND held_reason = parent_limit AND paused_at IS NOT NULL → paused, held_reason = NULL;
         stays in tenant_deferred; no queue timeout, no newTask; takes NO place
       else:
         guarded update state = blocked AND held_reason = parent_limit AND paused_at IS NULL → queued, held_reason = NULL;
         backlog hand-over tenant_deferred → queue_tenant; set queue timeout; enqueue newTask
     settle: used −= children that went to paused, and children whose guard matched 0 rows (cancelled, paused,
-            or changed meanwhile); the timer is re-armed while room and held children remain, so the places
+            resumed, or changed meanwhile; such a child keeps its held state for a later round); the timer is re-armed while room and held children remain, so the places
             freed by paused children go to the next held ones
     re-arm the timer if room and held children remain, else DELETE it
   COMMIT
 ```
 
-- A child that leaves the active set while no timer is pending inserts one; a lost insert is covered by the maintenance loop, which every `children_check_sweep_secs` re-checks parents whose `parent_children` row has room and that have held children.
+- A child that leaves the active set while no timer is pending inserts one; a lost insert is covered by the maintenance loop, which every `children_check_sweep_secs` re-checks parents whose `parent_children` row has room and that have held children, also parents that have ended (their row stays while children are live, §3.1 Child limit, *Row lifetime*). `finalize()` of a parent keeps its `child_admit` timer for the same reason (§4.6 Terminal Transition, step 5).
 
 #### Blob Compression
 

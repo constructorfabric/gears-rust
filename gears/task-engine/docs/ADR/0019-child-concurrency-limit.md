@@ -33,7 +33,7 @@ How can one parent limit its active children without making claims slower or cha
 ## Decision Drivers
 
 * Claims and their indexes must not change, and a claim must not read past children it may not take.
-* The limit is a hard upper bound, also under concurrent claims, completions, and limit changes.
+* The limit is a hard upper bound on admission, also under concurrent claims, completions, and limit changes: no child becomes active while the active count is at or above the current limit. Lowering the limit stops no child that is already active; those drain.
 * Creating a child must never fail because of the limit, and no task is taken from its worker.
 * The lock order stays as it is: counters first, then task rows, parent before children (DESIGN §3.7).
 
@@ -52,7 +52,7 @@ The limit can be added only when the parent is created (request field or type tr
 ### Consequences
 
 * The claim path does not change: claims read only `queued` rows, and a held child is `blocked`.
-* Queued children of a limited parent use places of the limit while they wait in the queue, so a parent may have fewer than N children running when the queue is busy. The limit never lets more than N run.
+* Queued children of a limited parent use places of the limit while they wait in the queue, so a parent may have fewer than N children running when the queue is busy. The limit never lets a child in while N or more are active.
 * Letting a held child in takes up to one timer tick after a place frees. The maintenance loop re-checks parents with held children, so a lost timer cannot strand them.
 * A held child counts toward the deferred limit as `blocked`; engine moves into `blocked` are never refused.
 * A parent created without a limit cannot get one later. A client that may need one sets a high value at creation and lowers it later.
@@ -61,7 +61,7 @@ The limit can be added only when the parent is created (request field or type tr
 
 Tests MUST check that:
 
-* a parent with limit N never has more than N children in `queued`, `claimed`, or `running`, also under concurrent claims, completions, and limit changes;
+* a parent with limit N never has more than N children in `queued`, `claimed`, or `running`, also under concurrent claims and completions; after the limit is lowered, no child becomes active while the active count is at or above the new limit, and the children already active are not stopped;
 * extra children wait as `blocked` (`parent_limit`) and become `queued` in priority, then age order;
 * creating a child never fails because of the limit;
 * lowering the limit takes no task from its worker; raising it lets held children in within the timer-accuracy bound;
