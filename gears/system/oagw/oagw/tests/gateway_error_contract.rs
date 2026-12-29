@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use credstore_sdk::test_util::MockCredStoreClient;
-use credstore_sdk::{CredStoreClientV1, CredStoreError, GetSecretResponse, SecretRef};
+use credstore_sdk::{
+    CredStoreClientV2, Credential, CredentialPatch, CredentialWrite, PutOutcome, PutPrecondition,
+    Secret, SecretListItem, SecretRef, TenantId, Validator, WritePrecondition,
+};
 use oagw::test_support::{AppHarness, MockBody, MockGuard, MockResponse, TestResponse};
 use oagw_sdk::reason::unavailable::{
     REQUEST_MAY_HAVE_BEEN_SENT, REQUEST_NOT_SENT, UPSTREAM_DISABLED,
@@ -22,6 +25,8 @@ use oagw_sdk::reason::unavailable::{
 use oagw_sdk::{HTTP_PROTOCOL_ID, ServiceGatewayError};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt as _;
+use toolkit_canonical_errors::CanonicalError;
+use toolkit_odata::{ODataQuery, Page};
 use toolkit_security::SecurityContext;
 
 const SERVICE_UNAVAILABLE: &str =
@@ -225,16 +230,84 @@ struct RemovableSecrets {
 }
 
 #[async_trait]
-impl CredStoreClientV1 for RemovableSecrets {
-    async fn get(
+impl CredStoreClientV2 for RemovableSecrets {
+    async fn get_record(
         &self,
         ctx: &SecurityContext,
         key: &SecretRef,
-    ) -> Result<Option<GetSecretResponse>, CredStoreError> {
+    ) -> Result<Option<Credential>, CanonicalError> {
         if self.gone.load(Ordering::SeqCst) {
             return Ok(None);
         }
-        self.inner.get(ctx, key).await
+        self.inner.get_record(ctx, key).await
+    }
+
+    async fn get_secret(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        if self.gone.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.inner.get_secret(ctx, key).await
+    }
+
+    async fn get_secret_within(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+        bound: TenantId,
+    ) -> Result<Option<Secret>, CanonicalError> {
+        if self.gone.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        self.inner.get_secret_within(ctx, key, bound).await
+    }
+
+    async fn put(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+        write: CredentialWrite,
+        precondition: PutPrecondition,
+    ) -> Result<PutOutcome, CanonicalError> {
+        self.inner.put(ctx, key, write, precondition).await
+    }
+
+    async fn patch(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+        patch: CredentialPatch,
+        precondition: WritePrecondition,
+    ) -> Result<Validator, CanonicalError> {
+        self.inner.patch(ctx, key, patch, precondition).await
+    }
+
+    async fn delete(
+        &self,
+        ctx: &SecurityContext,
+        key: &SecretRef,
+        precondition: WritePrecondition,
+    ) -> Result<(), CanonicalError> {
+        self.inner.delete(ctx, key, precondition).await
+    }
+
+    async fn list(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<Credential>, CanonicalError> {
+        self.inner.list(ctx, query).await
+    }
+
+    async fn list_secrets(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Page<SecretListItem>, CanonicalError> {
+        self.inner.list_secrets(ctx, query).await
     }
 }
 

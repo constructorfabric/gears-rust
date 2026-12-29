@@ -476,8 +476,11 @@ pub enum EventBrokerError {
     #[error("partition key too long: {bytes} bytes (max {max})")]
     PartitionKeyTooLong { bytes: usize, max: usize },
 
-    #[error("subscription recovery exhausted ({attempts} consecutive re-JOIN failures)")]
+    #[error("subscription recovery exhausted after {attempts} failures in a row")]
     SubscriptionRecoveryExhausted {
+        /// The failures of the budget that was spent: the first JOIN's, or the re-JOINs'
+        /// since the first JOIN was answered or the last stream opened. When a stream open
+        /// itself reports this error, the re-JOINs' failures so far.
         attempts: u32,
         detail: String,
         /// The last JOIN, SEEK or stream-open error that spent the budget; `None`

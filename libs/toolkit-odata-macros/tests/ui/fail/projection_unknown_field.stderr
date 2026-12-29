@@ -1,0 +1,18 @@
+error[E0599]: no associated function or constant named `nmae` found for struct `UserFields` in the current scope
+  --> tests/ui/fail/projection_unknown_field.rs:16:5
+   |
+ 7 | / toolkit_odata::selectable_fields! {
+ 8 | |     struct UserFields of User {
+ 9 | |         name: String = "name" => name;
+10 | |     }
+11 | | }
+   | |_- associated function or constant `nmae` not found for this struct
+...
+16 |       nmae: String,
+   |       ^^^^ associated function or constant not found in `UserFields`
+   |
+help: there is an associated function `name` with a similar name
+   |
+16 -     nmae: String,
+16 +     name: String,
+   |

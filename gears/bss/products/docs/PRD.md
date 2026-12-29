@@ -261,8 +261,9 @@ CPU, for example), as versioned data with one evaluator that Rating calls (P-D-2
   change of the ref is refused (to another version, to or from a raw ref, or by dropping it). A new formula is
   sold through a new usage SKU (P-D-232).
 - The registry answers pricing's meter semantics for a derived meter (E1b): the version's output unit, a sum over the
-  granules, the accrual `derived-v1:<digest>` and the stored digest, read in the caller's tenant under the SKU read grant;
-  a version off the meter id, or a meter the tenant does not hold, is refused. Any other meter is a raw one, answered as
+  granules, the accrual `derived-v1:<digest>` and the stored digest, read in the catalog named by `resolve_in`.
+  This requires `sku:read` locally or `sku:service_read` there for a platform service subject from another tenant (P-D-285).
+  A version off the meter id, or a meter the tenant does not hold, is refused. Any other meter is a raw one, answered as
   if no provider were registered until the raw-meter provider exists (P-D-233).
 
 **Rationale**: owner decision of 2026-10-01 (P-D-229; rating T-D-39); the declaration, grammar and evaluator (P-D-230);

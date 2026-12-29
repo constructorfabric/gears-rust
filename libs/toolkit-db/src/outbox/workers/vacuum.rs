@@ -58,8 +58,9 @@ pub struct VacuumReport {
     pub drain_errors: u32,
 }
 
-/// The outgoing rows of one committed chunk. The chunk does not lock the rows it
-/// selects, so a parallel pass can select the same ones; only one deletes them.
+/// The outgoing rows of one committed chunk. On Postgres and `MySQL` the chunk does
+/// not lock the rows it selects, so a parallel pass can select the same ones; only
+/// one deletes them.
 #[derive(Default)]
 struct Chunk {
     selected: usize,
@@ -73,7 +74,7 @@ struct Chunk {
 /// bumped `toolkit_outbox_vacuum_counter` since the last vacuum.
 ///
 /// Each sweep snapshots all dirty partitions, drains each one
-/// (delete chunks until `deleted < batch_size`), decrements
+/// (delete chunks until `selected < batch_size`), decrements
 /// the counter by the snapshot value, then idles until poked.
 /// Partitions dirtied during the sweep are picked up in the next cycle.
 ///
@@ -343,6 +344,15 @@ impl VacuumTask {
     ) -> Result<Chunk, OutboxError> {
         let txn = db.begin_tx().await?;
 
+        if let Some(take_write_lock) = &vacuum_sql.take_write_lock {
+            txn.execute_raw(Statement::from_sql_and_values(
+                store.backend(),
+                take_write_lock,
+                [partition_id.into()],
+            ))
+            .await?;
+        }
+
         let limit = batch_limit;
 
         let rows = txn
@@ -370,7 +380,6 @@ impl VacuumTask {
             }
         }
 
-        // DELETE outgoing rows by ID.
         let delete_sql = store.build_delete_outgoing_batch(outgoing_ids.len());
         let values: Vec<sea_orm::Value> = outgoing_ids.iter().map(|&id| id.into()).collect();
         let deleted = txn
@@ -382,7 +391,6 @@ impl VacuumTask {
             .await?
             .rows_affected();
 
-        // DELETE body rows by ID.
         if !body_ids.is_empty() {
             let delete_sql = store.build_delete_body_batch(body_ids.len());
             let values: Vec<sea_orm::Value> = body_ids.iter().map(|&id| id.into()).collect();
@@ -440,5 +448,154 @@ mod tests {
             custom_tuning.batch_size as usize, 500,
             "VacuumTask should use the configured batch_size (500)",
         );
+    }
+
+    /// How long a chunk that must wait for the write lock is watched before the
+    /// lock is released.
+    #[cfg(feature = "sqlite")]
+    const STILL_WAITING: std::time::Duration = std::time::Duration::from_millis(300);
+
+    /// Migrates `db` and gives it one partition with one processed message, `seq` 1.
+    #[cfg(feature = "sqlite")]
+    async fn outbox_with_one_processed_message(db: &Db) -> (crate::outbox::Outbox, i64) {
+        crate::migration_runner::run_migrations_for_testing(db, crate::outbox::outbox_migrations())
+            .await
+            .expect("migrations");
+        let outbox = crate::outbox::Outbox::new(crate::outbox::types::OutboxConfig::default());
+        outbox
+            .register_queue(db, "q", 1)
+            .await
+            .expect("register the queue");
+        let partition_id = outbox.all_partition_ids()[0];
+        db.sea_internal()
+            .execute_unprepared(&format!(
+                "INSERT INTO toolkit_outbox_body (id, payload, payload_type) \
+                 VALUES (1, x'00', 't'); \
+                 INSERT INTO toolkit_outbox_outgoing (partition_id, body_id, seq) \
+                 VALUES ({partition_id}, 1, 1)"
+            ))
+            .await
+            .expect("a processed message");
+        (outbox, partition_id)
+    }
+
+    #[cfg(feature = "sqlite")]
+    async fn hold_write_lock(holder: &Db) -> sea_orm::DatabaseTransaction {
+        crate::tx_begin::begin(
+            &holder.sea_internal(),
+            None,
+            None,
+            crate::tx_begin::SqliteBeginMode::Immediate,
+        )
+        .await
+        .expect("take the write lock")
+    }
+
+    /// While another connection holds the write lock of a `SQLite` file, a chunk waits without
+    /// reading a processed message, and gives up when `busy_timeout` runs out. Once the lock is
+    /// released, a chunk deletes the message.
+    ///
+    /// The lock stays held for the whole first chunk, so the outcome does not depend on timing.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_chunk_waits_for_the_sqlite_write_lock_before_it_reads() {
+        use std::sync::Mutex;
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let dsn = format!(
+            "sqlite://{}?mode=rwc&busy_timeout=500",
+            dir.path().join("outbox.sqlite3").display()
+        );
+        // The statements on processed messages, as SeaORM reports them once each has run.
+        let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&statements);
+        let db = crate::connect_db_with_metric_callback(
+            &dsn,
+            crate::ConnectOpts::default(),
+            move |info: &sea_orm::metric::Info<'_>| {
+                if info.statement.sql.contains("toolkit_outbox_outgoing") {
+                    recorded
+                        .lock()
+                        .expect("the statements")
+                        .push(info.statement.sql.clone());
+                }
+            },
+        )
+        .await
+        .expect("connect");
+        let (outbox, partition_id) = outbox_with_one_processed_message(&db).await;
+        let store = OutboxStore::new(outbox.statements());
+        let holder = crate::connect_db(&dsn, crate::ConnectOpts::default())
+            .await
+            .expect("connect the holder");
+        let delete_chunk =
+            || VacuumTask::delete_chunk(&db, &store, store.vacuum_cleanup(), partition_id, 1, 10);
+
+        let held = hold_write_lock(&holder).await;
+        statements.lock().expect("the statements").clear();
+        let behind_writer = delete_chunk().await;
+        assert_eq!(
+            *statements.lock().expect("the statements"),
+            Vec::<String>::new(),
+            "the chunk read processed messages while another connection held the write lock"
+        );
+        let Err(OutboxError::Database(refused)) = behind_writer else {
+            panic!("a chunk behind a held write lock ends with a database error");
+        };
+        assert!(
+            crate::contention::is_retryable_contention(sea_orm::DbBackend::Sqlite, &refused),
+            "{refused}"
+        );
+        held.rollback().await.expect("release the write lock");
+
+        let chunk = delete_chunk().await.expect("a chunk with the lock free");
+        assert_eq!((chunk.selected, chunk.deleted), (1, 1));
+        assert!(
+            !statements.lock().expect("the statements").is_empty(),
+            "the callback reports the statements of a chunk"
+        );
+    }
+
+    /// A chunk that starts behind another connection's write deletes its message once that
+    /// write ends within `busy_timeout`, here the default 5 s.
+    ///
+    /// `SQLite` does not report when a connection starts to wait, so `STILL_WAITING` is no
+    /// condition for the chunk: it succeeds for any window well below 5 s, also when it has not
+    /// reached its first statement yet. The window only gives a chunk that does not wait the
+    /// time to fail.
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn a_chunk_succeeds_when_the_sqlite_write_lock_is_released_within_busy_timeout() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let dsn = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("outbox.sqlite3").display()
+        );
+        let db = crate::connect_db(&dsn, crate::ConnectOpts::default())
+            .await
+            .expect("connect");
+        let (outbox, partition_id) = outbox_with_one_processed_message(&db).await;
+        let store = OutboxStore::new(outbox.statements());
+        let holder = crate::connect_db(&dsn, crate::ConnectOpts::default())
+            .await
+            .expect("connect the holder");
+
+        let held = hold_write_lock(&holder).await;
+        let mut chunk = std::pin::pin!(VacuumTask::delete_chunk(
+            &db,
+            &store,
+            store.vacuum_cleanup(),
+            partition_id,
+            1,
+            10,
+        ));
+        if let Ok(ended) = tokio::time::timeout(STILL_WAITING, &mut chunk).await {
+            let ended = ended.map(|chunk| chunk.deleted);
+            panic!("the chunk ended while another connection held the write lock: {ended:?}");
+        }
+        held.rollback().await.expect("release the write lock");
+
+        let chunk = chunk.await.expect("the write lock was released in time");
+        assert_eq!((chunk.selected, chunk.deleted), (1, 1));
     }
 }

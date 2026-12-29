@@ -1,4 +1,4 @@
-//! Write wrapper over [`credstore_sdk::CredStoreClientV1`].
+//! Write wrapper over [`credstore_sdk::CredStoreClientV2`].
 //!
 //! The plugin's system [`SecurityContext`] is baked in at construction so call
 //! sites cannot accidentally pass an AM-forwarded ctx to mutation paths
@@ -8,38 +8,45 @@
 use std::sync::Arc;
 
 use credstore_sdk::{
-    CredStoreClientV1, CredStoreError, SecretRef, SecretValue, SharingMode, WritePrecondition,
+    CredStoreClientV2, CredStoreError, CredentialWrite, Fallback, PutPrecondition, SecretRef,
+    SecretType, SecretValue, SecretWrite, SharingMode, WritePrecondition,
 };
 use toolkit_macros::domain_model;
 use toolkit_security::SecurityContext;
 
-/// Ctx-baked-in write wrapper over [`CredStoreClientV1`].
+/// Ctx-baked-in write wrapper over [`CredStoreClientV2`].
 #[domain_model]
 #[derive(Clone)]
 pub struct CredStoreWriter {
-    inner: Arc<dyn CredStoreClientV1>,
+    inner: Arc<dyn CredStoreClientV2>,
     system_ctx: Arc<SecurityContext>,
 }
 
 impl CredStoreWriter {
-    /// Wrap a [`CredStoreClientV1`] with the plugin-owned system ctx.
+    /// Wrap a [`CredStoreClientV2`] with the plugin-owned system ctx.
     #[must_use]
-    pub fn new(inner: Arc<dyn CredStoreClientV1>, system_ctx: Arc<SecurityContext>) -> Self {
+    pub fn new(inner: Arc<dyn CredStoreClientV2>, system_ctx: Arc<SecurityContext>) -> Self {
         Self { inner, system_ctx }
     }
 
     /// Create or replace one secret.
     ///
-    /// The credstore contract splits these: `create` is the only
-    /// preconditionless write, and `put` never creates — a missing target
-    /// fails its precondition with [`CredStoreError::Conflict`]. So
-    /// create-or-replace is `create` first, falling back to a
-    /// [`WritePrecondition::Exists`] overwrite when the reference already
-    /// exists. `Exists` is the documented opt-out for exactly this shape:
-    /// a provisioning writer that owns its references and whose new value
-    /// is not derived from the stored one, so there is no version to carry.
+    /// A `put` guarded by [`PutPrecondition::Exists`] never creates: a missing
+    /// target fails the precondition with
+    /// [`CredStoreError::PreconditionFailed`]. So create-or-replace is a
+    /// [`PutPrecondition::CreateOnly`] attempt first (with `secret_type` set
+    /// to `generic`, since a create must name a type), falling back to a
+    /// [`PutPrecondition::Exists`] overwrite (which must not repeat the
+    /// type, since `put` treats a replace's `secret_type` as an immutability
+    /// check against the stored type) when the reference already exists.
+    /// `Exists` is the documented opt-out for exactly this shape: a
+    /// provisioning writer that owns its references and whose new value is
+    /// not derived from the stored one, so there is no validator to carry.
     /// Concurrent writers to one reference therefore race last-writer-wins,
-    /// which is the pre-existing behaviour of this path.
+    /// which is the pre-existing behaviour of this path. If the record is
+    /// deleted between the two steps, the `Exists` overwrite fails with
+    /// [`CredStoreError::PreconditionFailed`], which is returned as is (no
+    /// retry loop).
     ///
     /// # Errors
     ///
@@ -54,23 +61,34 @@ impl CredStoreWriter {
         // `SecretValue` is a non-Clone newtype over the raw bytes, so keep a
         // copy to rebuild it for the overwrite leg instead of cloning.
         let bytes = value.as_bytes().to_vec();
+        let create = CredentialWrite {
+            secret_type: Some(SecretType::generic().into()),
+            sharing,
+            fallback: Fallback::Inherit,
+            expires_at: None,
+            secret: SecretWrite::Set(value),
+        };
         match self
             .inner
-            .create(&self.system_ctx, key, value, sharing)
+            .put(&self.system_ctx, key, create, PutPrecondition::CreateOnly)
             .await
+            .map_err(CredStoreError::from)
         {
-            Ok(()) => Ok(()),
+            Ok(_) => Ok(()),
             // Already present: fall through to the explicit overwrite.
-            Err(CredStoreError::Conflict) => {
+            Err(CredStoreError::AlreadyExists) => {
+                let replace = CredentialWrite {
+                    secret_type: None,
+                    sharing,
+                    fallback: Fallback::Inherit,
+                    expires_at: None,
+                    secret: SecretWrite::Set(SecretValue::new(bytes)),
+                };
                 self.inner
-                    .put(
-                        &self.system_ctx,
-                        key,
-                        SecretValue::new(bytes),
-                        sharing,
-                        WritePrecondition::Exists,
-                    )
+                    .put(&self.system_ctx, key, replace, PutPrecondition::Exists)
                     .await
+                    .map(|_| ())
+                    .map_err(CredStoreError::from)
             }
             Err(e) => Err(e),
         }
@@ -91,6 +109,7 @@ impl CredStoreWriter {
             .inner
             .delete(&self.system_ctx, key, WritePrecondition::Exists)
             .await
+            .map_err(CredStoreError::from)
         {
             Ok(()) | Err(CredStoreError::NotFound) => Ok(()),
             Err(e) => Err(e),

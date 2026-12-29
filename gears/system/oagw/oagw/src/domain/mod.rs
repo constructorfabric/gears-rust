@@ -32,8 +32,6 @@ pub(crate) mod route_matching;
 pub(crate) mod services;
 /// SSRF guard that filters outbound IP addresses.
 pub(crate) mod ssrf;
-/// Rules over a caller's tenant chain.
-pub(crate) mod tenant_chain;
 pub(crate) mod type_catalog;
 pub(crate) mod type_provisioning;
 
