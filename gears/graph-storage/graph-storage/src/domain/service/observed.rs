@@ -20,7 +20,7 @@ use graph_storage_sdk::models::{
 use super::GraphServices;
 use crate::domain::authz::Call;
 use crate::domain::error::DomainError;
-use crate::domain::metrics::{Cut, Observation, Operation, outcome};
+use crate::domain::metrics::{ABANDONED, Cut, GraphMetrics, Observation, Operation, outcome};
 
 /// What an answer says about its size and its cut.
 struct Shape {
@@ -49,6 +49,33 @@ impl Shape {
     }
 }
 
+/// Records an operation as [`ABANDONED`] unless it is disarmed first.
+///
+/// A caller that stops waiting drops the operation's future, and nothing
+/// after its last `await` runs -- so without this the slowest operations, the
+/// ones a gateway gave up on, are exactly the ones no histogram shows.
+struct UnlessAnswered<'a> {
+    metrics: &'a dyn GraphMetrics,
+    op: Operation,
+    carried: Option<u64>,
+    started: Instant,
+    answered: bool,
+}
+
+impl Drop for UnlessAnswered<'_> {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.metrics.record(&Observation {
+                operation: self.op,
+                outcome: ABANDONED,
+                elapsed: self.started.elapsed(),
+                items: self.carried,
+                cut: None,
+            });
+        }
+    }
+}
+
 impl GraphServices {
     /// Run `operation`, record it, answer its result.
     async fn observed<T>(
@@ -58,9 +85,17 @@ impl GraphServices {
         operation: impl Future<Output = Result<T, DomainError>>,
         shape: impl FnOnce(&T) -> Shape,
     ) -> Result<T, DomainError> {
-        let started = Instant::now();
+        let carried = carried.map(|count| count as u64);
+        let mut guard = UnlessAnswered {
+            metrics: self.metrics.as_ref(),
+            op,
+            carried,
+            started: Instant::now(),
+            answered: false,
+        };
         let result = operation.await;
-        let elapsed = started.elapsed();
+        guard.answered = true;
+        let elapsed = guard.started.elapsed();
         let answered = result.as_ref().map_or(Shape::NONE, shape);
         self.metrics.record(&Observation {
             operation: op,
@@ -68,7 +103,7 @@ impl GraphServices {
             elapsed,
             // What the request carried, when it says; otherwise what the
             // answer returned.
-            items: carried.map(|count| count as u64).or(answered.items),
+            items: carried.or(answered.items),
             cut: answered.cut,
         });
         result

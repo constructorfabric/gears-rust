@@ -2959,9 +2959,9 @@ job categories (`graph-analytics` DESIGN § Error Model).
 - for `202` jobs — cancellation and result publication compete through a single persisted terminal-state transition, so exactly one of them wins.
 
 **Found while building the prototype: the deadline is in force, the token is a
-seam.** Every request opens with an absolute budget (`deadline_interactive` by
-default) and that budget is what actually stops long work — traversal hops,
-provider calls and evolution scans all check it. The `CancellationToken` beside
+seam.** Every request opens with an absolute budget (`deadline_interactive`, or
+its class's own deadline, below) and that budget is what actually stops long
+work — traversal hops, provider calls and evolution scans all check it. The `CancellationToken` beside
 it in `StoreCtx` is threaded through the same call sites and polled by them, but
 in this build nothing signals it: no caller-supplied cancellation and no
 connection-lifecycle source is wired to it, and the only thing that fires it is
@@ -2985,8 +2985,9 @@ interactive one, so a deployment that sets neither behaves as before. The class
 is decided where the clock starts (`authorize_any`), from the action being
 authorized. One deadline did not fit both kinds of work: an embedded ingest of
 thousands of nodes on a slow disk outlasted ten seconds and failed with
-`deadline_exceeded`, and raising the one deadline
-for it raised it for every read too.
+`deadline_exceeded`, and raising the one deadline for it raised it for every
+read too. A deadline past the gateway's own 30 s ceiling serves in-process
+callers only: a REST caller is answered by the gateway first.
 
 **Expired idempotency receipts.** **Status, found while building the prototype: specified, not built.** No cleanup runs (`idempotency_retention_days` exists as a key and is read by nothing) and no compact tombstone is written; a receipt lives until the source epoch changes (§ Capacity and Admission Contract, the note under the table; #4874). As specified: retention deletes the recorded response, not the guarantee: a compact tombstone (tenant, producer, key, request hash, committed revision) outlives the full record. A retry whose key matches only a tombstone is answered with `IDEMPOTENCY_KEY_EXPIRED` (`failed_precondition`) — the caller must reconcile and issue a new logical request. Absence of a full response record never by itself grants permission to re-execute an uncertain key.
 
@@ -3049,7 +3050,7 @@ row prescribes — a hybrid search whose query cannot be embedded fails
 
 ### Telemetry and Audit Contract
 
-**Status, found while building the prototype.** The audit record and its `ingest_audit` table are not built, and the counters of `fr-observability` are not emitted; the content prohibition below is the rule the shipped logging is written to.
+**Status, found while building the prototype.** The audit record and its `ingest_audit` table are not built, and `fr-observability` is emitted in part: operation duration, items and cuts, payload sizes and pool occupancy (README § Metrics), without arm timings, frontier sizes or a counter per admission limit; the content prohibition below is the rule the shipped logging is written to.
 
 Telemetry is deny-by-default for content. Prohibited in logs, spans, metrics, and error attributes — raw or truncated: search/query text, node and edge payloads, chunk and snippet text, composed embedding input, embedding vectors, schema instances, provider request/response bodies, credentials and authorization headers. Permitted: counts, byte sizes, durations, bounded backend/stage/outcome enums, graph revision, and opaque correlation identifiers. Tenant, node, type, scope, and idempotency identifiers never appear in metric labels; they may appear in access-controlled logs and traces only as digests.
 
@@ -3142,6 +3143,8 @@ Every bound the gear enforces is a named configuration key with a safe default a
 | Edge listing page size, and its default | `edge_list_max_page` | 200 | 1 – 1,000 | Admission; sized against `response_max_bytes` at startup as the projection page is |
 | Rows a listing count counts exactly | `projection_count_max` | 10,000 | 1 – 1,000,000 | Store; past it the count is the ceiling with `capped` |
 | Interactive statement deadline | `deadline_interactive` | 10 s | 1 – 60 s | DB `statement_timeout` + cancellation token |
+| Write deadline | `deadline_write_secs` | the interactive one | 1 – 3,600 s | Request budget, checked between steps |
+| Administration deadline | `deadline_admin_secs` | the interactive one | 1 – 3,600 s | Request budget, checked between steps |
 | Per-tenant concurrent ingest batches | `tenant_max_ingest` | 4 | 1 – 64 | Admission |
 | Per-tenant concurrent queries | `tenant_max_queries` | 32 | 1 – 1,024 | Admission |
 | Cumulative hydrated payload bytes in one response | `response_max_payload_bytes` | 16 MiB | 256 KiB – 128 MiB | Domain, before hydration |

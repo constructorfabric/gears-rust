@@ -95,7 +95,7 @@ impl Gear for GraphStorage {
         self.pool_gauges.get_or_init(|| {
             crate::infra::pool_metrics::PoolGauges::new(
                 &db,
-                &opentelemetry::global::meter("graph-storage"),
+                &opentelemetry::global::meter(crate::infra::metrics::METER_NAME),
             )
         });
 
@@ -106,6 +106,7 @@ impl Gear for GraphStorage {
         let provider = select_embedding_provider(&cfg).await?;
         let embedding = resolve_embedding_space(&db, provider, &cfg).await?;
 
+        let meter = GraphStorageMeter::from_global(cfg.payload_max_bytes);
         let background = Background {
             store: Arc::clone(&store) as _,
             fenced: Arc::new(FencedTenants::default()),
@@ -114,7 +115,7 @@ impl Gear for GraphStorage {
             GraphServices::new(cfg, store, engine, enforcer, embedding)
                 .with_tenant_directory(Arc::new(HubTenantDirectory::new(ctx.client_hub())))
                 .with_fenced_tenants(Arc::clone(&background.fenced))
-                .with_metrics(Arc::new(GraphStorageMeter::from_global())),
+                .with_metrics(Arc::new(meter)),
         );
         // Both before anything is registered: `serve` needs the two, and a
         // gear that came up with one of them would serve requests while its

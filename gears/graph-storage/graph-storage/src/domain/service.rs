@@ -793,7 +793,9 @@ impl GraphServices {
             .authorize(call, &authz::node_resource(), authz::actions::WRITE)
             .await?;
         admission::normalize_ingest(&mut request);
-        admission::admit_ingest(&self.config, &request)?;
+        admission::admit_ingest(&self.config, &request, &mut |element, bytes| {
+            self.metrics.payload(element, bytes);
+        })?;
 
         let store_ctx = Self::store_ctx(&auth, None);
         let records = self.validate_batch(&store_ctx, &request).await?;

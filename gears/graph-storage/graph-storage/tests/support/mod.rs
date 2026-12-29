@@ -156,6 +156,29 @@ impl AuthZResolverApi for ReadOnly {
     }
 }
 
+/// A PDP that never answers, so an operation stays in flight until its caller
+/// drops it.
+pub struct NeverAnswers;
+
+#[async_trait]
+impl AuthZResolverApi for NeverAnswers {
+    async fn evaluate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        _request: EvaluationRequest,
+    ) -> Result<EvaluationResponse, CanonicalError> {
+        std::future::pending().await
+    }
+
+    async fn evaluate_batch(
+        &self,
+        ctx: PlatformSecurityContext,
+        req: authz_resolver_sdk::EvaluationBatchRequest,
+    ) -> Result<authz_resolver_sdk::EvaluationBatchResponse, CanonicalError> {
+        authz_resolver_sdk::test_support::evaluate_batch_sequentially(self, ctx, req).await
+    }
+}
+
 /// A PDP that denies. The gear must answer `permission_denied` from the
 /// service rather than reaching the store at all.
 struct DenyEverything;

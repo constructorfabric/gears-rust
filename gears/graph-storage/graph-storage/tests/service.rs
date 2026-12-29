@@ -1143,21 +1143,96 @@ async fn no_new_work_starts_after_the_budget_is_spent() {
     );
 }
 
+/// Keeps what the service hands its metrics port.
+#[derive(Default)]
+struct Recorder(
+    std::sync::Mutex<Vec<graph_storage::domain::metrics::Observation>>,
+    std::sync::Mutex<Vec<(graph_storage::domain::metrics::Element, u64)>>,
+);
+
+impl graph_storage::domain::metrics::GraphMetrics for Recorder {
+    fn record(&self, observation: &graph_storage::domain::metrics::Observation) {
+        self.0.lock().expect("not poisoned").push(*observation);
+    }
+
+    fn payload(&self, element: graph_storage::domain::metrics::Element, bytes: u64) {
+        self.1.lock().expect("not poisoned").push((element, bytes));
+    }
+}
+
+/// An operation its caller stopped waiting for is recorded, once, as
+/// abandoned -- and one that answered is not recorded a second time.
+///
+/// The policy never answers, so the operation is certainly in flight when its
+/// future is dropped, as the router drops a handler past the gateway timeout.
+#[tokio::test]
+async fn an_operation_its_caller_dropped_is_observed_as_abandoned() {
+    use graph_storage::domain::metrics::{ABANDONED, GraphMetrics, Operation};
+
+    let recorder = Arc::new(Recorder::default());
+    let harness = Harness::metered(
+        Arc::new(support::NeverAnswers),
+        Arc::clone(&recorder) as Arc<dyn GraphMetrics>,
+    );
+    let ctx = harness.ctx();
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        harness.services.revision(&ctx),
+    )
+    .await;
+    assert!(waited.is_err(), "the policy never answers");
+
+    let seen = recorder.0.lock().expect("not poisoned").clone();
+    assert_eq!(seen.len(), 1, "recorded once: {seen:?}");
+    assert_eq!(
+        (seen[0].operation, seen[0].outcome),
+        (Operation::Revision, ABANDONED)
+    );
+    assert!(seen[0].elapsed >= std::time::Duration::from_millis(20));
+}
+
+/// The size of a payload is recorded whether it is written or refused, so the
+/// one past `payload_max_bytes` can be read off the histogram.
+#[tokio::test]
+async fn a_refused_payloads_size_is_observed() {
+    use graph_storage::domain::metrics::{Element, GraphMetrics, Operation};
+
+    let recorder = Arc::new(Recorder::default());
+    let harness = Harness::metered(
+        Arc::new(support::AllowInOwnTenant),
+        Arc::clone(&recorder) as Arc<dyn GraphMetrics>,
+    );
+    let ctx = harness.ctx();
+    let ceiling = GraphStorageConfig::default().payload_max_bytes as usize;
+    let mut node = conformance::node("wide", "wide");
+    let payload = serde_json::json!({ "text": "x".repeat(ceiling) });
+    let bytes = serde_json::to_vec(&payload).expect("serializes").len() as u64;
+    node.payload = Some(payload);
+
+    harness
+        .services
+        .ingest(&ctx, conformance::batch(vec![node], Vec::new()))
+        .await
+        .expect_err("past payload_max_bytes is refused");
+
+    assert_eq!(
+        *recorder.1.lock().expect("not poisoned"),
+        vec![(Element::Node, bytes)]
+    );
+    let seen = recorder.0.lock().expect("not poisoned").clone();
+    assert_eq!(
+        (seen[0].operation, seen[0].outcome),
+        (Operation::Ingest, "limit_exceeded")
+    );
+}
+
 /// Every operation is observed with its outcome, its items and its cut.
 ///
 /// A recorder in place of the meter: what the service hands the port is the
 /// contract, and the OpenTelemetry adapter's own test covers the rest.
 #[tokio::test]
 async fn each_operation_is_observed_with_its_outcome_items_and_cut() {
-    use graph_storage::domain::metrics::{Cut, GraphMetrics, Observation, Operation};
-
-    #[derive(Default)]
-    struct Recorder(std::sync::Mutex<Vec<Observation>>);
-    impl GraphMetrics for Recorder {
-        fn record(&self, observation: &Observation) {
-            self.0.lock().expect("not poisoned").push(*observation);
-        }
-    }
+    use graph_storage::domain::metrics::{Cut, GraphMetrics, Operation};
 
     let recorder = Arc::new(Recorder::default());
     let harness = Harness::metered(

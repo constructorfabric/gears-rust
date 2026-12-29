@@ -37,6 +37,7 @@ use graph_storage_sdk::models::{
 
 use crate::config::GraphStorageConfig;
 use crate::domain::error::DomainError;
+use crate::domain::metrics::Element;
 
 /// How many values `edge_discriminators` may carry. Every one is a bind
 /// parameter of the edge scan on every hop, and `PostgreSQL` accepts at most
@@ -141,7 +142,14 @@ pub fn normalize_ingest(request: &mut IngestRequest) {
     }
 }
 
-pub fn admit_ingest(cfg: &GraphStorageConfig, request: &IngestRequest) -> Result<(), DomainError> {
+///
+/// `on_payload` is told the serialized size of each payload as it is measured,
+/// the one that breaks the ceiling included.
+pub fn admit_ingest(
+    cfg: &GraphStorageConfig,
+    request: &IngestRequest,
+    on_payload: &mut dyn FnMut(Element, u64),
+) -> Result<(), DomainError> {
     let IngestRequest {
         nodes,
         edges,
@@ -195,8 +203,9 @@ pub fn admit_ingest(cfg: &GraphStorageConfig, request: &IngestRequest) -> Result
             admit_identifier(cfg, &format!("node[{index}] name"), name)?;
         }
         if let Some(payload) = payload {
-            let bytes = serde_json::to_vec(payload).map_or(usize::MAX, |v| v.len());
-            if bytes > cfg.payload_max_bytes as usize {
+            let bytes = json_bytes(payload);
+            on_payload(Element::Node, bytes);
+            if bytes > u64::from(cfg.payload_max_bytes) {
                 return Err(exceeded(format!(
                     "node[{index}] payload is {bytes} bytes; payload_max_bytes is {}",
                     cfg.payload_max_bytes
@@ -220,8 +229,9 @@ pub fn admit_ingest(cfg: &GraphStorageConfig, request: &IngestRequest) -> Result
             admit_identifier(cfg, &format!("edge[{index}] discriminator"), discriminator)?;
         }
         if let Some(payload) = payload {
-            let bytes = serde_json::to_vec(payload).map_or(usize::MAX, |v| v.len());
-            if bytes > cfg.payload_max_bytes as usize {
+            let bytes = json_bytes(payload);
+            on_payload(Element::Edge, bytes);
+            if bytes > u64::from(cfg.payload_max_bytes) {
                 return Err(exceeded(format!(
                     "edge[{index}] payload is {bytes} bytes; payload_max_bytes is {}",
                     cfg.payload_max_bytes
@@ -1046,13 +1056,14 @@ mod tests {
         let fits = "a".repeat(cfg.identifier_max_bytes as usize);
         let over = "a".repeat(cfg.identifier_max_bytes as usize + 1);
 
-        admit_ingest(&cfg, &batch(fits.clone(), fits.clone())).expect("at the ceiling is admitted");
+        admit_ingest(&cfg, &batch(fits.clone(), fits.clone()), &mut |_, _| {})
+            .expect("at the ceiling is admitted");
 
         for (attribute, value, named) in [
             (over.clone(), fits.clone(), "replace_scope.attribute"),
             (fits, over, "replace_scope.value"),
         ] {
-            let refused = admit_ingest(&cfg, &batch(attribute, value))
+            let refused = admit_ingest(&cfg, &batch(attribute, value), &mut |_, _| {})
                 .expect_err("a key the database will index is not unbounded");
             assert!(
                 refused.to_string().contains(named),
@@ -1087,7 +1098,7 @@ mod tests {
             }),
             idempotency_key: None,
         };
-        let refused = admit_ingest(&cfg, &request)
+        let refused = admit_ingest(&cfg, &request, &mut |_, _| {})
             .expect_err("the scope fills the budget, so the node does not fit after it");
         assert!(
             refused.to_string().contains("ingest_max_bytes"),
@@ -1244,7 +1255,11 @@ mod tests {
         };
 
         let admitted = [
-            admit_ingest(&cfg, &ingest(vec![node(&fits)], vec![edge(&fits)])),
+            admit_ingest(
+                &cfg,
+                &ingest(vec![node(&fits)], vec![edge(&fits)]),
+                &mut |_, _| {},
+            ),
             admit_type_query(&cfg, &type_query(Some(&fits), Some(&fits))),
             admit_projection(
                 &cfg,
@@ -1271,11 +1286,11 @@ mod tests {
         let refused = [
             (
                 "node[0] type_id",
-                admit_ingest(&cfg, &ingest(vec![node(&over)], Vec::new())),
+                admit_ingest(&cfg, &ingest(vec![node(&over)], Vec::new()), &mut |_, _| {}),
             ),
             (
                 "edge[0] type_id",
-                admit_ingest(&cfg, &ingest(Vec::new(), vec![edge(&over)])),
+                admit_ingest(&cfg, &ingest(Vec::new(), vec![edge(&over)]), &mut |_, _| {}),
             ),
             (
                 "cursor",

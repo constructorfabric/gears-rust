@@ -30,6 +30,9 @@ graph-storage:
   config:
     traversal_hop: auto         # auto (default) | two_query; `pgq` is refused
     embedding_dimension: 384    # fixed at migration time
+    # deadline_interactive_secs: 10  # reads
+    # deadline_write_secs: 60        # writes; defaults to the interactive deadline
+    # deadline_admin_secs: 60        # administration; the same default
     embedding_provider: onnx    # fake | onnx | remote
     # onnx (feature `onnx`)
     embedding_model_path: /app/models/minilm/model.onnx
@@ -51,10 +54,11 @@ as failed, default 60).
 The pool is the platform's per-gear database pool (`database.pool`:
 `max_conns`, `acquire_timeout`, ...). Every store call holds one pooled
 connection while its statement runs, and a write holds one for its whole
-transaction: an ingest, a scope replacement, a purge batch. A read takes its
-snapshot by revision, not by holding a connection, so a traversal's hops
-acquire one at a time. The background holds one more while an offboarding
-step runs. Advisory locks use a session of their own, outside the pool.
+transaction: an ingest, a scope replacement, a purge. A read is several
+statements and takes a connection for each in turn, not one for the whole
+read, so a traversal's hops acquire one at a time. The background holds one
+more while an offboarding step runs. Advisory locks use a session of their
+own, outside the pool.
 
 So a replica needs about one connection per graph call it serves at once,
 plus one for the background: `max_conns` of 8 serves seven concurrent calls.
@@ -86,11 +90,16 @@ projections, counts, search, traversal — records:
 
 | metric | kind | labels | what |
 | ------ | ---- | ------ | ---- |
-| `graph_storage_operation_duration_seconds` | histogram | `operation`, `outcome` | latency; `outcome` is `ok` or the failure's class (`invalid_argument`, `limit_exceeded`, `conflict`, `not_found`, `deadline_exceeded`, `internal`, …) |
+| `graph_storage_operation_duration_seconds` | histogram | `operation`, `outcome` | latency; `outcome` is `ok` or the failure's class (`invalid_argument`, `limit_exceeded`, `conflict`, `not_found`, `deadline_exceeded`, `internal`, …), or `abandoned` when the caller stopped waiting before the answer |
 | `graph_storage_operation_items` | histogram | `operation` | items an operation carried (an ingest's nodes and edges, a registration's types) or returned (page rows, walked nodes, search hits, adjacency) |
+| `graph_storage_write_payload_bytes` | histogram | `element` (`node`, `edge`) | serialized size of each payload an ingest carried, the refused one included |
+| `graph_storage_payload_max_bytes` | gauge | — | the configured ceiling, to read the histogram against |
 | `graph_storage_truncated_total` | counter | `operation`, `reason` | answers a bound cut short: `node_budget`, `edge_scan_cap`, `frontier_cap`, `response_bytes`, `adjacency` |
 
-There is no tenant or type label: both grow with the data.
+The connection pool has two gauges of its own (§ Sizing the connection pool).
+
+There is no tenant or type label: both grow with the data, and DESIGN
+§ Telemetry and Audit Contract keeps them out of metric labels.
 
 ## Features
 
@@ -301,7 +310,8 @@ beyond per-request bounds (per-tenant and global concurrency, queues, reserved
 connections, aggregate response bounds); deletion monotonicity across a
 restore (the deletion ledger); the analytics topology role and metric annotation; the
 index-activation lifecycle and per-path index DDL; the re-embedding lifecycle
-that opens a new embedding epoch; observability counters; the retained
+that opens a new embedding epoch; the rest of `fr-observability` (search arm timings, frontier
+sizes, acquire wait, a counter per admission limit); the retained
 type-revision history; runtime plugin registration and selection (the built-in
 store, engine and embedding provider are constructed directly, and no
 independently developed implementation can reach the service yet; #4873).

@@ -12,10 +12,12 @@
 use std::time::Duration;
 
 use graph_storage_sdk::models::TruncationReason;
+use toolkit_macros::domain_model;
 
 use crate::domain::error::DomainError;
 
 /// The public operations the service measures.
+#[domain_model]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
     RegisterTypes,
@@ -65,6 +67,7 @@ impl Operation {
 
 /// Which bound cut an answer short: a traversal's reason, or a node read's
 /// adjacency ceiling.
+#[domain_model]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Cut {
     Traversal(TruncationReason),
@@ -82,11 +85,37 @@ impl Cut {
     }
 }
 
-/// One finished operation.
+/// The `outcome` label of an operation whose caller stopped waiting: its
+/// future was dropped before it answered, as the router does with a handler
+/// past the gateway's own timeout. Distinct from `cancelled`, which is an
+/// answer.
+pub const ABANDONED: &str = "abandoned";
+
+/// Which kind of element a written payload belongs to.
+#[domain_model]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Element {
+    Node,
+    Edge,
+}
+
+impl Element {
+    /// The `element` label.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Edge => "edge",
+        }
+    }
+}
+
+/// One operation that ended: answered, or abandoned by its caller.
+#[domain_model]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Observation {
     pub operation: Operation,
-    /// `ok`, or the class of the failure ([`outcome`]).
+    /// `ok`, the class of the failure ([`outcome`]), or [`ABANDONED`].
     pub outcome: &'static str,
     pub elapsed: Duration,
     /// Items the request carried (an ingest's nodes and edges, a
@@ -99,13 +128,21 @@ pub struct Observation {
 /// Where observations go.
 pub trait GraphMetrics: Send + Sync {
     fn record(&self, observation: &Observation);
+
+    /// The serialized size of one payload an ingest carried, recorded as
+    /// admission measures it -- before the ceiling is applied, so the size
+    /// that was refused is recorded too.
+    fn payload(&self, element: Element, bytes: u64);
 }
 
 /// Records nothing: a service nobody wired a meter into.
+#[domain_model]
 pub struct NoMetrics;
 
 impl GraphMetrics for NoMetrics {
     fn record(&self, _: &Observation) {}
+
+    fn payload(&self, _: Element, _: u64) {}
 }
 
 /// The `outcome` label of a result: `ok`, or the failure's class. Classes,

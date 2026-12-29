@@ -26,7 +26,7 @@ pub struct PoolGauges {
 
 impl PoolGauges {
     /// Gauges over `db`'s pool, on `meter` -- the gear's own,
-    /// `opentelemetry::global::meter("graph-storage")`. A handle with no
+    /// [`METER_NAME`](crate::infra::metrics::METER_NAME) from the global provider. A handle with no
     /// pool behind it observes nothing.
     #[must_use]
     pub fn new(db: &Arc<Db>, meter: &Meter) -> Self {
@@ -68,7 +68,6 @@ fn by_state(stats: Option<PoolStats>) -> Vec<(u64, &'static str)> {
 }
 
 #[cfg(test)]
-#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use opentelemetry::metrics::MeterProvider as _;
@@ -105,7 +104,7 @@ mod tests {
         let provider = SdkMeterProvider::builder()
             .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
-        let _gauges = PoolGauges::new(&db, &provider.meter("graph-storage"));
+        let _gauges = PoolGauges::new(&db, &provider.meter(crate::infra::metrics::METER_NAME));
         provider.force_flush().expect("flushes");
 
         let metrics = exporter.get_finished_metrics().expect("exported");
