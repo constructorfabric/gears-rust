@@ -23,7 +23,12 @@ Anyone who suspects an incident tells the incident lead, or the backup if the le
 ## First hour
 
 1. **Contain.** Revoke or rotate the affected token or secret. Suspend the affected account's access. Disable the affected workflow or take the runner offline.
-2. **Stop the spread.** Stop any release in progress. Preserve the affected Git tag names and target SHAs, GitHub release and asset IDs, asset checksums and supporting evidence. Then remove or quarantine the affected Git tags and release assets. Yank affected crate versions (`cargo yank --version <v> <crate>`). Record each affected image and chart digest, then delete the corresponding GHCR package version.
+2. **Stop the spread.**
+   - **Release workflow:** cancel any run in progress and disable the [release workflow](../../.github/workflows/release-plz.yml). It runs on every push to `main`. If the tag of a published version is missing, it can create the tag again and publish the image and chart again, even when the crate is yanked. Enable it again only when no manifest on `main` names an affected version.
+   - **Evidence:** before you remove anything, save a copy of each affected artifact with its tag name and commit, release and asset IDs, checksums and digest.
+   - **GitHub releases and Git tags:** if there is a release, set it to draft, which hides it and its assets. Then delete the tag.
+   - **Crates:** yank the affected versions (`cargo yank --version <v> <crate>`).
+   - **Images and charts:** delete every GHCR package version that belongs to the image or chart, including the untagged ones. An image has separate versions for its platform, its attestations and its signature.
 3. **Preserve evidence.** Export the relevant organization audit log entries and workflow run logs before they expire or are deleted, and keep them with the digests from step 2.
 4. **Record.** Open the incident record (see [below](#incident-record)) with the time of detection and every action taken.
 
