@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gts::GtsId;
-use toolkit_db::DBProvider;
+use toolkit_db::legacy::DBProvider;
 use toolkit_db::secure::AccessScope;
 use toolkit_macros::domain_model;
 use uuid::Uuid;

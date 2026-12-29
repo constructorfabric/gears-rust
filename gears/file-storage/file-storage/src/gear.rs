@@ -8,7 +8,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sea_orm_migration::MigrationTrait;
 use toolkit::api::OpenApiRegistry;
 use toolkit::{DatabaseCapability, Gear, GearCtx, RestApiCapability};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use tracing::{debug, info};
 
 use crate::api::rest::routes;

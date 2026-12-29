@@ -2,6 +2,8 @@ use crate::sequence::Sequence;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+#[cfg(feature = "db")]
+use toolkit_db::legacy::DbExt;
 use toolkit_gts::gts_id;
 
 use tokio::sync::RwLock;

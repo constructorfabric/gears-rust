@@ -33,7 +33,7 @@ use std::collections::HashSet;
 
 use sea_orm::{ActiveValue::Set, ColumnTrait, Condition, EntityTrait};
 use toolkit_db::secure::{AccessScope, DbConn, SecureEntityExt, SecureInsertExt};
-use toolkit_db::{DBProvider, DbError};
+use toolkit_db::{DbError, legacy::DBProvider};
 use uuid::Uuid;
 
 use crate::domain::model::RepoError;

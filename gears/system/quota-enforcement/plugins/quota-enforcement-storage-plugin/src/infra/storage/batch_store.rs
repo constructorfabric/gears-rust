@@ -54,6 +54,7 @@ use quota_enforcement_sdk::{
     Retention, StorageError, TransitionOutcome, conditions_hold,
 };
 use time::OffsetDateTime;
+use toolkit_db::legacy::DbExt;
 use toolkit_db::secure::DBRunner;
 use toolkit_security::AccessScope;
 use uuid::Uuid;

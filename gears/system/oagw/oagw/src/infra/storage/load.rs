@@ -11,9 +11,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use oagw_sdk::Revision;
 use sea_orm::{ColumnTrait, Condition, DbBackend, EntityTrait, QueryFilter};
+use toolkit_db::legacy::TxConfig;
 use toolkit_db::secure::{
     AccessScope, DBRunner, ScopableEntity, ScopeError, Scoped, SecureEntityExt, SecureUpdateMany,
-    TxAccessMode, TxConfig, TxIsolationLevel, max_bind_params_for,
+    TxAccessMode, TxIsolationLevel, max_bind_params_for,
 };
 use uuid::Uuid;
 

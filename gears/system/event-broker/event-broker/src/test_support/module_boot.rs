@@ -46,7 +46,7 @@ pub async fn module_ctx(
     mode: &str,
     hub: Arc<ClientHub>,
     extra: &serde_json::Value,
-    db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
 ) -> GearCtx {
     hub.register::<dyn types_registry_sdk::PlatformTypesRegistryApi>(Arc::new(
         types_registry_sdk::testing_platform::MockTypesRegistry::new(),

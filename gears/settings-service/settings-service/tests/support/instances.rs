@@ -785,14 +785,14 @@ pub fn ident(subscriber: &str, n: u128, key: &str) -> Ident {
 /// order an index walk visits rows of equal index keys.
 pub struct LockBench {
     pub pg: PgFixture,
-    pub db: toolkit_db::DBProvider<toolkit_db::DbError>,
+    pub db: toolkit_db::legacy::DBProvider<toolkit_db::DbError>,
 }
 
 impl LockBench {
     pub async fn new(suite: &str) -> Option<Self> {
         let pg = pg_fixture(suite).await?;
         let url = format!("{}?options={BENCH_PLANNER}", pg.url);
-        let db = toolkit_db::DBProvider::new(
+        let db = toolkit_db::legacy::DBProvider::new(
             toolkit_db::connect_db(&url, super::platform::pool())
                 .await
                 .expect("the toolkit connects with the bench's planner settings"),

@@ -32,7 +32,7 @@ use toolkit::client_hub::ClientHub;
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::odata::LimitCfg;
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use toolkit_security::{PlatformSecurityContext, SecurityContext, pep_properties};
 use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;

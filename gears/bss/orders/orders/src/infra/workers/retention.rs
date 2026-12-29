@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 use toolkit_db::Db;
+use toolkit_db::legacy::DbExt;
 
 use super::metrics::WorkerMetrics;
 use super::{WorkerError, WorkerSettings};

@@ -482,7 +482,7 @@ async fn the_hubs_meter_semantics_is_products_dispatcher_after_the_gears_init() 
         hub.clone(),
         tokio_util::sync::CancellationToken::new(),
     )
-    .with_db(toolkit_db::DBProvider::new(db));
+    .with_db(toolkit_db::legacy::DBProvider::new(db));
     // Without the admitted manifest init refuses before it provides anything.
     let refused = crate::gear::BssProductsGear::default()
         .init(&ctx)

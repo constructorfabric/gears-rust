@@ -13,7 +13,7 @@ use tenant_resolver_sdk::{
 use tokio_util::sync::CancellationToken;
 use toolkit::gts_publication::GtsPublicationCapability;
 use toolkit::{ClientHub, ConfigProvider, Gear, GearCtx};
-use toolkit_db::{ConnectOpts, DBProvider, connect_db};
+use toolkit_db::{ConnectOpts, connect_db, legacy::DBProvider};
 use toolkit_security::SecurityContext;
 use types_registry_sdk::testing_platform::{Call, MockTypesRegistry};
 use uuid::Uuid;
