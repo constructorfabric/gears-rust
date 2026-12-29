@@ -142,10 +142,9 @@ fn assert_not_a_value_type(answer: &crate::test_support::Answer) {
 
 #[tokio::test]
 async fn a_value_type_id_that_is_no_type_id_is_refused_400_on_value_type_id() {
-    // Over the types registry's own test client, which refuses such an id
-    // as an invalid argument: the adapter the gear runs is what answers
+    // Over the adapter the gear reads the registry through: it is what answers
     // here, and the answer is the unknown type, not a failure of the lookup.
-    let h = RestHarness::with_registry(crate::test_support::registry_client()).await;
+    let h = RestHarness::with_registry(crate::test_support::registry_types()).await;
     for id in crate::test_support::NOT_TYPE_IDS {
         let answer = create_typed(&h, "proxy_enabled", id, json!(true)).await;
         assert_eq!(answer.status, 400, "{}", answer.body);
@@ -1290,4 +1289,125 @@ async fn an_update_a_retire_and_a_revive_take_no_mutation_lock_even_with_the_key
         0,
         "no lifecycle change asked for the key's lock"
     );
+}
+
+// ── An answer that cannot be rendered ────────────────────────────────────────
+
+/// How the registry fails the read of a type's traits, and the status that is
+/// the answer to it.
+fn registry_failures() -> [(toolkit_canonical_errors::CanonicalError, u16); 3] {
+    use crate::domain::error::DomainError;
+    [
+        (
+            DomainError::Unavailable {
+                detail: "down".to_owned(),
+            }
+            .into(),
+            503,
+        ),
+        (DomainError::Unauthorized { resource: "type" }.into(), 403),
+        (
+            DomainError::Unauthenticated {
+                dependency: "types registry",
+            }
+            .into(),
+            401,
+        ),
+    ]
+}
+
+/// Fail the next read of a type's traits, and only that one.
+fn fail_the_next_rendering(h: &RestHarness, error: toolkit_canonical_errors::CanonicalError) {
+    use types_registry_sdk::testing_platform::{Call, Fault};
+    h.types.inject(Fault::on(Call::BatchGet).nth(1).fail(error));
+}
+
+#[tokio::test]
+async fn a_create_whose_answer_cannot_be_rendered_leaves_nothing_behind() {
+    // The answer carries the traits of the value type. A registry that refuses
+    // the caller or does not answer must not report a failure of a change that
+    // was made: the change is rolled back with it.
+    for (error, status) in registry_failures() {
+        let h = RestHarness::new().await;
+        fail_the_next_rendering(&h, error);
+        let body = create_body(&h, "proxy_enabled");
+        let answer = h
+            .send(
+                "POST",
+                DECLARATIONS,
+                Some(body.clone()),
+                None,
+                h.inner.tree.root,
+            )
+            .await;
+        assert_eq!(answer.status, status, "{}", answer.body);
+
+        let (_, listed) = h.get(DECLARATIONS, h.inner.tree.root).await;
+        assert_eq!(listed["items"], json!([]), "nothing was created");
+        let again = h
+            .send("POST", DECLARATIONS, Some(body), None, h.inner.tree.root)
+            .await;
+        assert_eq!(again.status, 201, "{}", again.body);
+    }
+}
+
+#[tokio::test]
+async fn an_update_or_a_retirement_whose_answer_cannot_be_rendered_changes_nothing() {
+    for (method, patch) in [
+        ("PATCH", Some(json!({ "description": "changed" }))),
+        ("DELETE", None),
+    ] {
+        for (error, status) in registry_failures() {
+            let h = RestHarness::new().await;
+            let (id, tag) = create(&h, "proxy_enabled").await;
+            let uri = format!("{DECLARATIONS}/{id}");
+            let (_, before) = h.get(&uri, h.inner.tree.root).await;
+
+            fail_the_next_rendering(&h, error);
+            let answer = h
+                .send(method, &uri, patch.clone(), Some(&tag), h.inner.tree.root)
+                .await;
+            assert_eq!(answer.status, status, "{method}: {}", answer.body);
+
+            let (_, after) = h.get(&uri, h.inner.tree.root).await;
+            assert_eq!(after, before, "{method} left the declaration as it was");
+            let again = h
+                .send(method, &uri, patch.clone(), Some(&tag), h.inner.tree.root)
+                .await;
+            assert!(
+                again.status.is_success(),
+                "{method} with the same tag: {}",
+                again.body
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_declaration_read_the_registry_fails_is_that_failure_and_not_a_type_without_traits() {
+    for (error, status) in registry_failures() {
+        let h = RestHarness::new().await;
+        let (id, _) = create(&h, "proxy_enabled").await;
+        for uri in [DECLARATIONS.to_owned(), format!("{DECLARATIONS}/{id}")] {
+            fail_the_next_rendering(&h, error.clone());
+            let (answered, body) = h.get(&uri, h.inner.tree.root).await;
+            assert_eq!(answered, status, "{uri}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_reads_the_registry_as_its_caller() {
+    use types_registry_sdk::testing_platform::Call;
+    let h = RestHarness::new().await;
+    let (id, _) = create(&h, "proxy_enabled").await;
+    h.get(&format!("{DECLARATIONS}/{id}"), h.inner.tree.a).await;
+    let tenants: Vec<_> = h
+        .types
+        .caller_contexts(Call::BatchGet)
+        .iter()
+        .map(toolkit_security::SecurityContext::subject_tenant_id)
+        .collect();
+    assert_eq!(tenants, [h.inner.tree.root, h.inner.tree.a]);
+    assert_eq!(h.types.platform_calls(Call::BatchGet), 0);
 }

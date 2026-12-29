@@ -30,6 +30,7 @@ use crate::domain::error::DomainError;
 use crate::domain::ports::{NoMetrics, StepUpOperation};
 use crate::domain::resolution::{ScopeTarget, scope_class};
 use crate::domain::stepup::USER_SUBJECT_TYPE;
+use crate::domain::validation::TypeReader;
 use crate::domain::value::ValueRepository;
 use crate::domain::writes::{Change, ValueWriter, WriteActor};
 use crate::infra::storage::activation_repo::ActivationRepo;
@@ -615,7 +616,7 @@ async fn a_revert_of_a_secret_override_hashes_the_fallback_fetched_once_and_audi
         let cached = h
             .base
             .resolver
-            .resolve(&conn, &key, ScopeTarget::Tenant(a))
+            .resolve(TypeReader::Service, &conn, &key, ScopeTarget::Tenant(a))
             .await
             .expect("warms the cache")
             .fallback
@@ -647,7 +648,7 @@ async fn a_revert_of_a_secret_override_hashes_the_fallback_fetched_once_and_audi
         let still = h
             .base
             .resolver
-            .resolve(&conn, &key, ScopeTarget::Tenant(a))
+            .resolve(TypeReader::Service, &conn, &key, ScopeTarget::Tenant(a))
             .await
             .expect("answered from the cache")
             .fallback

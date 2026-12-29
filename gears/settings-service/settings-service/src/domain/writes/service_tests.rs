@@ -26,6 +26,7 @@ use crate::domain::ports::{
 };
 use crate::domain::resolution::{ScopeTarget, TenantHierarchy, scope_class};
 use crate::domain::stepup::{StepUpRefusal, StepUpVerifier, USER_SUBJECT_TYPE};
+use crate::domain::validation::TypeReader;
 use crate::domain::value::ValueRepository;
 use crate::infra::storage::access_repo::AccessRepo;
 use crate::infra::storage::declaration_repo::DeclarationRepo;
@@ -1988,6 +1989,7 @@ async fn the_impact_walk_asks_the_resolver_and_the_database_a_fixed_number_of_ti
     let validated = h
         .writer
         .validate(
+            TypeReader::Service,
             &conn,
             &declaration,
             ScopeTarget::Tenant(t.a),
@@ -2045,6 +2047,7 @@ async fn a_walk_the_resolver_never_answers_is_cut_by_the_time_budget() {
     let validated = h
         .writer
         .validate(
+            TypeReader::Service,
             &conn,
             &declaration,
             ScopeTarget::Platform,
@@ -2085,6 +2088,7 @@ async fn validate_skips_the_impact_walk_when_the_caller_says_so() {
     let report = h
         .writer
         .validate(
+            TypeReader::Service,
             &conn,
             &declaration,
             ScopeTarget::Platform,
@@ -2100,6 +2104,7 @@ async fn validate_skips_the_impact_walk_when_the_caller_says_so() {
     let carried = h
         .writer
         .validate(
+            TypeReader::Service,
             &conn,
             &declaration,
             ScopeTarget::Platform,

@@ -17,6 +17,7 @@ use toolkit_security::AccessScope;
 use crate::domain::error::DomainError;
 use crate::domain::metric_labels::ReadSource;
 use crate::domain::resolution::{EffectiveValue, ScopeTarget, TenantHierarchy, scope_class};
+use crate::domain::validation::TypeReader;
 use settings_service_sdk::SettingKey;
 
 use crate::test_support::{ResolutionHarness as Harness, SECRET};
@@ -410,7 +411,7 @@ async fn a_bulk_read_shares_one_ancestry_and_answers_every_key() {
     let keys = vec![h.key("good"), h.key("ghost"), h.key("retired")];
     let outcomes = h
         .resolver
-        .resolve_bulk(&conn, &keys, tenant(h.tree.b))
+        .resolve_bulk(TypeReader::Service, &conn, &keys, tenant(h.tree.b))
         .await
         .expect("the root is known");
 
@@ -679,11 +680,11 @@ async fn a_key_stale_after_a_category_rename_is_absent_exactly_as_one_never_decl
     let conn = h.db.conn().expect("connection");
     let stale_outcome = h
         .resolver
-        .resolve(&conn, &stale, ScopeTarget::Tenant(t.a))
+        .resolve(TypeReader::Service, &conn, &stale, ScopeTarget::Tenant(t.a))
         .await;
     let never_outcome = h
         .resolver
-        .resolve(&conn, &never, ScopeTarget::Tenant(t.a))
+        .resolve(TypeReader::Service, &conn, &never, ScopeTarget::Tenant(t.a))
         .await;
     assert!(
         matches!(&stale_outcome, Err(DomainError::NotFound { resource }) if *resource == "declaration"),
@@ -936,7 +937,12 @@ async fn the_bulk_read_carries_the_same_fallback_as_the_single_read() {
     let conn = h.db.conn().expect("connection");
     let bulk = h
         .resolver
-        .resolve_bulk(&conn, &[h.key("strict"), h.key("other")], tenant(t.b))
+        .resolve_bulk(
+            TypeReader::Service,
+            &conn,
+            &[h.key("strict"), h.key("other")],
+            tenant(t.b),
+        )
         .await
         .expect("the root is known");
     let by_key: std::collections::HashMap<String, Arc<EffectiveValue>> = bulk
@@ -1012,6 +1018,7 @@ async fn a_subtree_is_resolved_in_one_pass_under_the_same_fallthrough_as_a_read(
         let read = h
             .resolver
             .resolve(
+                TypeReader::Service,
                 &conn,
                 &h.key("strict"),
                 ScopeTarget::Tenant(value.tenant_id),
@@ -1255,7 +1262,7 @@ async fn a_browse_batch_reads_the_values_once_whatever_its_size() {
     recorder.clear();
     let outcomes = h
         .resolver
-        .resolve_declarations(&conn, &declarations, tenant(b))
+        .resolve_declarations(TypeReader::Service, &conn, &declarations, tenant(b))
         .await;
     assert_eq!(value_reads(&recorder), 1, "one value read for the batch");
     assert_eq!(h.hierarchy.chain_calls(), 1, "one chain for the batch");
@@ -1292,7 +1299,7 @@ async fn a_batch_whose_chain_cannot_be_read_fails_each_miss_and_serves_the_cache
     h.hierarchy.set_unavailable(true);
     let mut outcomes = h
         .resolver
-        .resolve_declarations(&conn, &declarations, tenant(b))
+        .resolve_declarations(TypeReader::Service, &conn, &declarations, tenant(b))
         .await;
     let first_cold = declarations
         .iter()
@@ -1316,27 +1323,68 @@ struct CountingValidator {
 impl crate::domain::validation::TypeValidator for CountingValidator {
     async fn ensure_value_type(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
     ) -> Result<Result<(), crate::domain::validation::ValueTypeRefusal>, DomainError> {
-        self.inner.ensure_value_type(value_type_id).await
+        self.inner.ensure_value_type(reader, value_type_id).await
     }
 
     async fn validate_value(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
         value: &Value,
     ) -> Result<crate::domain::validation::ValidationResult, DomainError> {
-        self.inner.validate_value(value_type_id, value).await
+        self.inner
+            .validate_value(reader, value_type_id, value)
+            .await
     }
 
     async fn resolve_traits(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
     ) -> Result<crate::domain::validation::TraitSet, DomainError> {
         self.traits
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.resolve_traits(value_type_id).await
+        self.inner.resolve_traits(reader, value_type_id).await
     }
+}
+
+/// A resolver over the harness's database with a cache and a source of value
+/// types of its own, and the count of what it asked that source.
+fn counted(
+    h: &Harness,
+    source: crate::test_support::FakeSource,
+) -> (
+    crate::domain::resolution::ValueResolver<
+        crate::infra::storage::declaration_repo::DeclarationRepo,
+        crate::infra::storage::value_repo::ValueRepo,
+        crate::infra::storage::access_repo::AccessRepo,
+    >,
+    Arc<CountingValidator>,
+) {
+    let counting = Arc::new(CountingValidator {
+        inner: crate::infra::type_validator::GtsTypeValidator::new(source),
+        traits: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let resolver = crate::domain::resolution::ValueResolver::new(
+        crate::infra::storage::declaration_repo::DeclarationRepo,
+        crate::infra::storage::value_repo::ValueRepo,
+        crate::infra::storage::access_repo::AccessRepo,
+        Arc::clone(&h.hierarchy) as Arc<dyn TenantHierarchy>,
+        Arc::new(crate::test_support::FixedScope(h.tree.root)),
+        Arc::clone(&counting) as Arc<dyn crate::domain::validation::TypeValidator>,
+        Arc::new(crate::domain::resolution::EffectiveCache::new(
+            Duration::from_secs(30),
+        )),
+    );
+    (resolver, counting)
+}
+
+/// How many times a counted source was asked for a type's traits.
+fn asked(counting: &CountingValidator) -> usize {
+    counting.traits.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 async fn declarations_of(
@@ -1395,7 +1443,7 @@ async fn a_batch_resolves_exactly_as_the_single_reads_do() {
     let conn = h.db.conn().expect("connection");
     let bulk = h
         .resolver
-        .resolve_declarations(&conn, &declarations, tenant(b))
+        .resolve_declarations(TypeReader::Service, &conn, &declarations, tenant(b))
         .await;
     for (declaration, outcome) in declarations.iter().zip(bulk) {
         let name = declaration.leaf_slug.as_str();
@@ -1428,7 +1476,7 @@ async fn global_and_local_misses_resolve_without_the_chain() {
     h.hierarchy.set_unavailable(true);
     let outcomes = h
         .resolver
-        .resolve_declarations(&conn, &declarations, tenant(b))
+        .resolve_declarations(TypeReader::Service, &conn, &declarations, tenant(b))
         .await;
     assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
     assert_eq!(h.hierarchy.chain_calls(), 0, "no chain for them");
@@ -1437,7 +1485,7 @@ async fn global_and_local_misses_resolve_without_the_chain() {
     let mixed = declarations_of(&h, &[global, local, cascading]).await;
     let outcomes = h
         .resolver
-        .resolve_declarations(&conn, &mixed, tenant(b))
+        .resolve_declarations(TypeReader::Service, &conn, &mixed, tenant(b))
         .await;
     for (declaration, outcome) in mixed.iter().zip(outcomes) {
         if declaration.scope_class == scope_class::CASCADING {
@@ -1463,13 +1511,13 @@ async fn a_second_identical_batch_is_served_from_the_cache() {
     let conn = h.db.conn().expect("connection");
     let first = h
         .resolver
-        .resolve_declarations(&conn, &declarations, tenant(b))
+        .resolve_declarations(TypeReader::Service, &conn, &declarations, tenant(b))
         .await;
     assert!(first.iter().all(Result::is_ok));
     recorder.clear();
     let second = h
         .resolver
-        .resolve_declarations(&conn, &declarations, tenant(b))
+        .resolve_declarations(TypeReader::Service, &conn, &declarations, tenant(b))
         .await;
     assert!(second.iter().all(Result::is_ok));
     assert_eq!(value_reads(&recorder), 0, "the batch populated the cache");
@@ -1498,30 +1546,97 @@ async fn a_batch_asks_the_registry_once_per_distinct_value_type() {
             .await,
         );
     }
-    let counting = Arc::new(CountingValidator {
-        inner: crate::infra::type_validator::GtsTypeValidator::new(
-            crate::test_support::resolution_catalogue(),
-        ),
-        traits: std::sync::atomic::AtomicUsize::new(0),
-    });
-    let resolver = crate::domain::resolution::ValueResolver::new(
-        crate::infra::storage::declaration_repo::DeclarationRepo,
-        crate::infra::storage::value_repo::ValueRepo,
-        crate::infra::storage::access_repo::AccessRepo,
-        Arc::clone(&h.hierarchy) as Arc<dyn TenantHierarchy>,
-        Arc::new(crate::test_support::FixedScope(h.tree.root)),
-        Arc::clone(&counting) as Arc<dyn crate::domain::validation::TypeValidator>,
-        Arc::new(crate::domain::resolution::EffectiveCache::new(
-            Duration::from_secs(30),
-        )),
+    let (resolver, counting) = counted(&h, crate::test_support::resolution_catalogue());
+    let declarations = declarations_of(&h, &ids).await;
+    let conn = h.db.conn().expect("connection");
+    let outcomes = resolver
+        .resolve_declarations(TypeReader::Service, &conn, &declarations, tenant(b))
+        .await;
+    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
+    assert_eq!(counting.traits.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_value_served_with_what_one_caller_may_see_is_kept_for_nobody_else() {
+    // The cache answers every caller of the process. A type of the platform is
+    // the same to all of them; one a tenant owns, or one this caller was not
+    // shown, is not: the value is resolved again for the next caller, under
+    // that caller's own read of the type.
+    const TENANTS_OWN: &str = "gts.acme.demo.values.tenants_own.v1~";
+    const UNKNOWN: &str = "gts.acme.demo.values.never_registered.v1~";
+    let h = Harness::new().await;
+    let source = || {
+        crate::test_support::resolution_catalogue().with_tenant_type(
+            TENANTS_OWN,
+            json!({
+                "$id": format!("gts://{TENANTS_OWN}"),
+                "type": "string",
+                "x-gts-traits": { "multiline": true }
+            }),
+        )
+    };
+    let conn = h.db.conn().expect("connection");
+    for (name, value_type, traits, lookups) in [
+        ("shared", crate::test_support::TEXT, json!({}), 1),
+        ("owned", TENANTS_OWN, json!({ "multiline": true }), 2),
+        ("unseen", UNKNOWN, json!({}), 2),
+    ] {
+        h.declare_typed(
+            name,
+            scope_class::CASCADING,
+            json!("t"),
+            value_type,
+            "public",
+        )
+        .await;
+        let (resolver, counting) = counted(&h, source());
+        for caller in [h.tree.a, h.tree.b] {
+            let ctx = crate::test_support::context_for(caller);
+            let read = resolver
+                .resolve(
+                    TypeReader::Caller(&ctx),
+                    &conn,
+                    &h.key(name),
+                    tenant(h.tree.b),
+                )
+                .await
+                .expect("resolves");
+            assert_eq!(read.traits, traits, "{name}");
+        }
+        assert_eq!(asked(&counting), lookups, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_batch_waits_for_a_registry_that_is_down_once_per_value_type() {
+    let h = Harness::new().await;
+    let mut ids = Vec::new();
+    for i in 0..3 {
+        ids.push(
+            h.declare(&format!("flag{i}"), scope_class::CASCADING, json!(true))
+                .await,
+        );
+    }
+    let (resolver, counting) = counted(
+        &h,
+        crate::test_support::FakeSource {
+            unavailable: true,
+            ..crate::test_support::resolution_catalogue()
+        },
     );
     let declarations = declarations_of(&h, &ids).await;
     let conn = h.db.conn().expect("connection");
     let outcomes = resolver
-        .resolve_declarations(&conn, &declarations, tenant(b))
+        .resolve_declarations(TypeReader::Service, &conn, &declarations, tenant(h.tree.b))
         .await;
-    assert!(outcomes.iter().all(Result::is_ok), "{outcomes:?}");
-    assert_eq!(counting.traits.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(outcomes.len(), 3);
+    assert!(
+        outcomes
+            .iter()
+            .all(|outcome| matches!(outcome, Err(DomainError::Unavailable { .. }))),
+        "{outcomes:?}"
+    );
+    assert_eq!(asked(&counting), 1);
 }
 
 // ---- The reader boundary's report: the resolver reports, the reader records.
@@ -1540,7 +1655,12 @@ async fn a_reader_resolve_reports_a_cache_hit_as_the_cache_source() {
 
     let read = h
         .resolver
-        .resolve_for_reader(&conn, &h.key("strict"), tenant(h.tree.b))
+        .resolve_for_reader(
+            TypeReader::Service,
+            &conn,
+            &h.key("strict"),
+            tenant(h.tree.b),
+        )
         .await
         .expect("resolves");
 
@@ -1559,7 +1679,12 @@ async fn a_reader_resolve_reports_a_resolving_miss_with_a_non_zero_span() {
 
     let read = h
         .resolver
-        .resolve_for_reader(&conn, &h.key("strict"), tenant(h.tree.b))
+        .resolve_for_reader(
+            TypeReader::Service,
+            &conn,
+            &h.key("strict"),
+            tenant(h.tree.b),
+        )
         .await
         .expect("resolves");
 
@@ -1582,14 +1707,19 @@ async fn a_reader_resolve_passes_an_error_through_unchanged() {
 
     let err = h
         .resolver
-        .resolve_for_reader(&conn, &h.key("ghost"), tenant(h.tree.b))
+        .resolve_for_reader(
+            TypeReader::Service,
+            &conn,
+            &h.key("ghost"),
+            tenant(h.tree.b),
+        )
         .await
         .expect_err("not found");
     assert!(matches!(err, DomainError::NotFound { .. }), "{err:?}");
 
     let err = h
         .resolver
-        .resolve_for_reader(&conn, &h.key("gone"), tenant(h.tree.b))
+        .resolve_for_reader(TypeReader::Service, &conn, &h.key("gone"), tenant(h.tree.b))
         .await
         .expect_err("retired");
     assert!(matches!(err, DomainError::Retired { .. }), "{err:?}");
@@ -1597,7 +1727,12 @@ async fn a_reader_resolve_passes_an_error_through_unchanged() {
     h.hierarchy.set_unavailable(true);
     let err = h
         .resolver
-        .resolve_for_reader(&conn, &h.key("strict"), tenant(h.tree.b))
+        .resolve_for_reader(
+            TypeReader::Service,
+            &conn,
+            &h.key("strict"),
+            tenant(h.tree.b),
+        )
         .await
         .expect_err("unavailable");
     assert!(matches!(err, DomainError::Unavailable { .. }), "{err:?}");
@@ -1617,7 +1752,7 @@ async fn a_bulk_reader_resolve_reports_each_key_and_fails_the_request_without_th
 
     let reports = h
         .resolver
-        .resolve_bulk_for_reader(&conn, &keys, tenant(h.tree.b))
+        .resolve_bulk_for_reader(TypeReader::Service, &conn, &keys, tenant(h.tree.b))
         .await
         .expect("served");
 
@@ -1633,7 +1768,7 @@ async fn a_bulk_reader_resolve_reports_each_key_and_fails_the_request_without_th
     h.platform.go_down();
     let err = h
         .resolver
-        .resolve_bulk_for_reader(&conn, &keys, tenant(h.tree.b))
+        .resolve_bulk_for_reader(TypeReader::Service, &conn, &keys, tenant(h.tree.b))
         .await
         .expect_err("no key can be resolved without the root");
     assert!(matches!(err, DomainError::Unavailable { .. }), "{err:?}");
@@ -1650,7 +1785,12 @@ async fn a_plain_resolve_reports_nothing_for_a_reader_to_record() {
     let conn = h.db.conn().expect("connection");
     let value: Arc<EffectiveValue> = h
         .resolver
-        .resolve(&conn, &h.key("strict"), tenant(h.tree.b))
+        .resolve(
+            TypeReader::Service,
+            &conn,
+            &h.key("strict"),
+            tenant(h.tree.b),
+        )
         .await
         .expect("resolves");
     assert_eq!(value.value, json!(false));

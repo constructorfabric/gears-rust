@@ -42,7 +42,7 @@ use crate::domain::stepup::StepUpRefusal;
 use crate::domain::stepup::{
     StepUpSubject, StepUpVerifier, is_interactive_subject, unverified_payload,
 };
-use crate::domain::validation::{FieldViolation, TypeValidator};
+use crate::domain::validation::{FieldViolation, TypeReader, TypeValidator};
 use crate::domain::value::{StoredValue, ValueDraft, ValueRepository};
 use crate::log_text::LogSafe;
 
@@ -74,6 +74,12 @@ impl WriteActor {
     #[must_use]
     pub fn subject(&self) -> String {
         self.ctx.subject_id().to_string()
+    }
+
+    /// The caller, as the one a value type is read for.
+    #[must_use]
+    pub const fn reader(&self) -> TypeReader<'_> {
+        TypeReader::Caller(&self.ctx)
     }
 
     /// The tenant the caller acts from, recorded beside the subject so the
@@ -473,7 +479,11 @@ where
     ///
     /// A setting declared by a call names a separate value type, which cannot
     /// change under the declaration, and is not looked up again here.
-    async fn secret_boundary_holds(&self, declaration: &Declaration) -> Result<(), DomainError> {
+    async fn secret_boundary_holds(
+        &self,
+        reader: TypeReader<'_>,
+        declaration: &Declaration,
+    ) -> Result<(), DomainError> {
         let declared_by_type =
             SettingKey::parse(&declaration.key).is_ok_and(|key| key.is_declared_by_type());
         if !declared_by_type {
@@ -481,7 +491,7 @@ where
         }
         let traits = self
             .validator
-            .resolve_traits(&declaration.value_type_id)
+            .resolve_traits(reader, &declaration.value_type_id)
             .await?;
         if traits.secret == declaration.has_secret_trait {
             return Ok(());
@@ -757,7 +767,8 @@ where
                 // have left the secret side since — a restart falls inside a
                 // token's life — and a reference is filed under no setting
                 // whose type no longer agrees with its row.
-                self.secret_boundary_holds(declaration).await?;
+                self.secret_boundary_holds(actor.reader(), declaration)
+                    .await?;
                 // Validated and stored when it was staged; the store leg is
                 // skipped and the reference goes on to the commit as any
                 // secret's would, the token's row consumed there.
@@ -779,11 +790,12 @@ where
         // declared by its own type the row is checked against that type
         // first: a declaration the type no longer agrees with is not a rule
         // to store a credential by.
-        self.secret_boundary_holds(declaration).await?;
+        self.secret_boundary_holds(actor.reader(), declaration)
+            .await?;
         // A secret is still a typed value: validated like any other, before
         // anything is stored anywhere.
         self.validator
-            .validate_value(&declaration.value_type_id, &value)
+            .validate_value(actor.reader(), &declaration.value_type_id, &value)
             .await?
             .into_result()?;
         // @cpt-end:cpt-cf-settings-service-flow-secret-values-set:p1:inst-sv-set-2
@@ -1354,6 +1366,7 @@ where
     /// [`DomainError`] when the resolver or the walk cannot answer.
     pub async fn validate<C: DBRunner>(
         &self,
+        reader: TypeReader<'_>,
         conn: &C,
         declaration: &Declaration,
         target: ScopeTarget,
@@ -1363,7 +1376,7 @@ where
         // @cpt-begin:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-5
         let violations = self
             .validator
-            .validate_value(&declaration.value_type_id, value)
+            .validate_value(reader, &declaration.value_type_id, value)
             .await?
             .violations;
         // @cpt-end:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-5
@@ -1371,7 +1384,7 @@ where
         let key = SettingKey::parse(&declaration.key).map_err(|e| DomainError::Internal {
             diagnostic: format!("stored key `{}` does not parse: {e}", declaration.key),
         })?;
-        let effective = self.resolver.resolve(conn, &key, target).await?;
+        let effective = self.resolver.resolve(reader, conn, &key, target).await?;
         // @cpt-end:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-6
         // @cpt-begin:cpt-cf-settings-service-flow-value-writes-validate:p1:inst-vw-val-7
         let impact = match page {

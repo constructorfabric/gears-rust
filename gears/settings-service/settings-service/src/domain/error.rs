@@ -82,6 +82,16 @@ pub enum DomainError {
         resource: &'static str,
     },
 
+    /// A dependency did not accept the caller's credential. Renders as `401`.
+    ///
+    /// Distinct from [`DomainError::StepUpRequired`], which carries a challenge
+    /// a person can answer: here the request's own credential is the problem.
+    #[error("the {dependency} did not accept the caller's credential")]
+    Unauthenticated {
+        /// The dependency that refused, safe for the wire.
+        dependency: &'static str,
+    },
+
     /// No such resource. Renders as `404`.
     /// The declaration exists and is retired: a positive fact, distinct from
     /// not-found, so a consumer still reading the key during its own upgrade
@@ -196,6 +206,7 @@ impl DomainError {
             Self::PreconditionFailed { .. } => "precondition_failed".to_owned(),
             Self::Conflict { .. } => "conflict".to_owned(),
             Self::Unauthorized { .. } => "not_authorized".to_owned(),
+            Self::Unauthenticated { .. } => "unauthenticated".to_owned(),
             Self::Retired { .. } => "retired".to_owned(),
             Self::StepUpRequired { .. } => "step_up_required".to_owned(),
             Self::NotFound { .. } => "not_found".to_owned(),

@@ -21,10 +21,11 @@ use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMete
 use sea_orm_migration::MigratorTrait;
 use serde_json::Value;
 use settings_service_sdk::SettingKey;
+use toolkit::client_hub::ClientHub;
 use toolkit_db::migration_runner::run_migrations_for_testing;
 use toolkit_db::test_support::QueryRecorder;
 use toolkit_db::{ConnectOpts, Db, DbError, connect_db, legacy::DBProvider};
-use types_registry_sdk::{GtsTypeId, GtsTypeSchema};
+use types_registry_sdk::testing_platform::MockTypesRegistry;
 use uuid::Uuid;
 
 use crate::audit::{AuditRecord, AuditSink};
@@ -38,7 +39,9 @@ use crate::domain::metric_labels::{
 use crate::domain::platform_scope::PlatformScope;
 use crate::domain::ports::StepUpOperation;
 use crate::domain::resolution::{Subtree, TenantHierarchy};
-use crate::infra::type_validator::SchemaSource;
+use crate::domain::validation::TypeReader;
+use crate::infra::registry_types::RegistryTypes;
+use crate::infra::type_validator::{RegisteredType, SchemaSource};
 
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -60,9 +63,15 @@ use crate::infra::type_validator::GtsTypeValidator;
 /// A registry standing in for the value-type catalogue.
 #[derive(Default)]
 pub struct FakeSource {
-    pub schemas: HashMap<String, GtsTypeSchema>,
+    /// The document each type was authored with, by type id.
+    pub schemas: HashMap<String, Value>,
     pub instances: HashSet<String>,
+    /// The types that belong to a tenant and not to the platform.
+    pub tenant_owned: HashSet<String>,
     pub unavailable: bool,
+    /// How many more type lookups are answered before the registry goes down,
+    /// where a test scripts it; no limit otherwise.
+    pub lookups_left: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// How many times a type schema was asked for.
     pub schema_lookups: std::sync::atomic::AtomicUsize,
     /// How many times instances were looked up, whatever the batch size.
@@ -84,26 +93,78 @@ impl FakeSource {
     }
 
     pub fn with_type(mut self, id: &str, schema: Value) -> Self {
-        let schema = GtsTypeSchema::try_new(GtsTypeId::new(id), schema, None, None)
-            .expect("fixture schema is a valid root type");
         self.schemas.insert(id.to_owned(), schema);
         self
     }
 
+    /// As [`Self::with_type`], of a type some tenant owns.
+    pub fn with_tenant_type(mut self, id: &str, schema: Value) -> Self {
+        self.tenant_owned.insert(id.to_owned());
+        self.with_type(id, schema)
+    }
+
     /// A type derived from one this source already holds: the parent is the
     /// id minus its last segment, as the registry chains a derived type.
-    pub fn with_derived_type(mut self, id: &str, schema: Value) -> Self {
-        let parent = GtsTypeSchema::derive_parent_type_id(id).expect("a derived type id");
-        let parent = self
-            .schemas
-            .get(parent.as_ref())
-            .cloned()
-            .expect("the parent is registered first");
-        let schema =
-            GtsTypeSchema::try_new(GtsTypeId::new(id), schema, None, Some(Arc::new(parent)))
-                .expect("fixture schema is a valid derived type");
-        self.schemas.insert(id.to_owned(), schema);
-        self
+    pub fn with_derived_type(self, id: &str, schema: Value) -> Self {
+        let parent = Self::chain(id).nth(1).expect("a derived type id");
+        assert!(
+            self.schemas.contains_key(parent),
+            "the parent is registered first"
+        );
+        self.with_type(id, schema)
+    }
+
+    /// The type and every type it derives from, the type first.
+    fn chain(id: &str) -> impl Iterator<Item = &str> {
+        id.rmatch_indices('~').map(|(end, _)| &id[..=end])
+    }
+
+    /// A document with every type it refers to written out in place, as the
+    /// registry materializes it.
+    fn resolved(&self, document: &Value) -> Value {
+        match document {
+            Value::Object(fields) => {
+                if let Some(target) = fields
+                    .get("$ref")
+                    .and_then(Value::as_str)
+                    .and_then(|target| target.strip_prefix("gts://"))
+                {
+                    let mut target = self.resolved(&self.schemas[target]);
+                    if let Some(target) = target.as_object_mut() {
+                        target.remove("$id");
+                    }
+                    return target;
+                }
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), self.resolved(value)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into()
+            }
+            Value::Array(items) => items.iter().map(|item| self.resolved(item)).collect(),
+            other => other.clone(),
+        }
+    }
+
+    /// What the registry answers of a type: its documents, the traits of the
+    /// chain merged with the nearest level's winning.
+    fn registered(&self, id: &str) -> Option<RegisteredType> {
+        let own = self.schemas.get(id)?;
+        let authored: Vec<Value> = Self::chain(id)
+            .map(|level| self.schemas[level].clone())
+            .collect();
+        let mut traits = serde_json::Map::new();
+        for level in authored.iter().rev() {
+            if let Some(Value::Object(stated)) = level.get("x-gts-traits") {
+                traits.extend(stated.clone());
+            }
+        }
+        Some(RegisteredType {
+            authored,
+            resolved_schema: self.resolved(own),
+            effective_traits: traits.into(),
+            tenant_owned: self.tenant_owned.contains(id),
+        })
     }
 
     pub fn with_instance(mut self, id: &str) -> Self {
@@ -114,19 +175,32 @@ impl FakeSource {
 
 #[async_trait]
 impl SchemaSource for FakeSource {
-    async fn type_schema(&self, type_id: &str) -> Result<Option<GtsTypeSchema>, DomainError> {
+    async fn type_schema(
+        &self,
+        _reader: TypeReader<'_>,
+        type_id: &str,
+    ) -> Result<Option<RegisteredType>, DomainError> {
         self.schema_lookups
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.unavailable {
+        let spent = self.lookups_left.as_ref().is_some_and(|left| {
+            left.fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |left| left.checked_sub(1),
+            )
+            .is_err()
+        });
+        if self.unavailable || spent {
             return Err(DomainError::Unavailable {
                 detail: "registry down".to_owned(),
             });
         }
-        Ok(self.schemas.get(type_id).cloned())
+        Ok(self.registered(type_id))
     }
 
     async fn resolve_instances(
         &self,
+        _reader: TypeReader<'_>,
         instance_ids: &[&str],
     ) -> Result<HashMap<String, String>, DomainError> {
         self.instance_lookups
@@ -271,6 +345,8 @@ impl PlatformScope for SwitchableScope {
 pub struct RecordingRegistrar {
     pub registered: Mutex<Vec<(String, String)>>,
     pub fail: bool,
+    /// The vendor the registry's policy admits no new type of, if any.
+    pub not_admitted: Mutex<Option<&'static str>>,
 }
 
 #[async_trait]
@@ -287,6 +363,17 @@ impl SettingTypeRegistrar for RecordingRegistrar {
         }
         let mut registered = self.registered.lock().expect("registrar lock");
         let key = key.to_string();
+        // As the registry's policy does: it decides on a new type alone.
+        if let Some(vendor) = *self.not_admitted.lock().expect("policy lock")
+            && key.contains(&format!("~{vendor}."))
+            && !registered.iter().any(|(k, _)| *k == key)
+        {
+            return Err(DomainError::Validation {
+                field: "vendor".to_owned(),
+                code: crate::field::VENDOR_NOT_ADMITTED,
+                message: format!("no new setting under `{key}`"),
+            });
+        }
         // The real registrar answers an already-registered key by comparing
         // the type it holds with the one asked for (`confirm_same_type`).
         if let Some((_, held)) = registered.iter().find(|(k, _)| *k == key)
@@ -770,8 +857,8 @@ pub const DECLARED_SETTING: &str =
 /// A value type a module registered in its own namespace.
 pub const MODULE_TYPE: &str = "gts.acme.demo.values.retry_limit.v1~";
 
-/// A module's type whose schema refers to another type by `gts://` outside
-/// its own parent chain: registered, and not buildable into a validator.
+/// A module's type whose schema takes a property's shape from another type by
+/// `gts://`, outside its own parent chain.
 pub const REFERRING_TYPE: &str = "gts.acme.demo.values.wrapper.v1~";
 
 /// The schema of [`REFERRING_TYPE`].
@@ -783,6 +870,19 @@ pub fn referring_type_schema() -> Value {
     })
 }
 
+/// A module's type whose schema does not build into a validator: registered,
+/// and no value of it can be checked.
+pub const UNBUILDABLE_TYPE: &str = "gts.acme.demo.values.unbuildable.v1~";
+
+/// The schema of [`UNBUILDABLE_TYPE`]: `pattern` is no regular expression.
+pub fn unbuildable_type_schema(pattern: &str) -> Value {
+    json!({
+        "$id": format!("gts://{UNBUILDABLE_TYPE}"),
+        "type": "object",
+        "properties": { "inner": { "type": "string", "pattern": pattern } }
+    })
+}
+
 /// Ids that are not GTS type ids: a bare word, and an instance id — a type id
 /// names its type up to a trailing `~`, and neither ends in one.
 pub const NOT_TYPE_IDS: [&str; 2] = [
@@ -790,20 +890,26 @@ pub const NOT_TYPE_IDS: [&str; 2] = [
     "gts.acme.demo.values.retry_limit.v1~acme.demo.values.default.v1",
 ];
 
-/// The types registry's own test client, holding the boolean catalogue type.
-/// It answers an id that is not a type id as the registry does — a refusal of
-/// the argument, where [`FakeSource`] only knows presence and absence.
-pub fn registry_client() -> Arc<dyn types_registry_sdk::TypesRegistryClient> {
-    let boolean = GtsTypeSchema::try_new(
-        GtsTypeId::new(BOOL),
-        json!({ "$id": format!("gts://{BOOL}"), "type": "boolean" }),
-        None,
-        None,
-    )
-    .expect("fixture schema is a valid root type");
-    Arc::new(
-        types_registry_sdk::testing::MockTypesRegistryClient::new().with_type_schemas([boolean]),
-    )
+/// A hub holding both of the registry's contracts, answered by `registry`.
+pub fn hub_over(registry: &Arc<MockTypesRegistry>) -> Arc<ClientHub> {
+    let hub = Arc::new(ClientHub::new());
+    registry.install(&hub);
+    hub
+}
+
+/// The adapter the gear reads the registry through, over the registry's own
+/// test double holding the boolean catalogue type.
+pub fn registry_types() -> RegistryTypes {
+    let registry = Arc::new(MockTypesRegistry::new());
+    registry.seed(
+        BOOL,
+        json!({
+            "$id": format!("gts://{BOOL}"),
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "type": "boolean"
+        }),
+    );
+    RegistryTypes::new(hub_over(&registry))
 }
 
 /// The catalogue the resolution tests run over, and beside it what the real
@@ -881,6 +987,9 @@ pub struct ResolutionHarness {
     /// The platform scope the resolver asks for the root tenant, which a test
     /// can take down.
     pub platform: Arc<SwitchableScope>,
+    /// How many more value types the resolver is told of before the registry
+    /// it asks goes down: no limit until a test sets one.
+    pub type_lookups_left: Arc<std::sync::atomic::AtomicUsize>,
     category_id: Uuid,
 }
 
@@ -920,13 +1029,17 @@ impl ResolutionHarness {
         let hierarchy = Arc::new(tree.hierarchy());
         let cache = Arc::new(EffectiveCache::new(ttl));
         let platform = Arc::new(SwitchableScope::new(tree.root));
+        let type_lookups_left = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
         let resolver = Arc::new(ValueResolver::new(
             DeclarationRepo,
             ValueRepo,
             AccessRepo,
             Arc::clone(&hierarchy) as Arc<dyn crate::domain::resolution::TenantHierarchy>,
             Arc::clone(&platform) as Arc<dyn PlatformScope>,
-            Arc::new(GtsTypeValidator::new(resolution_catalogue())),
+            Arc::new(GtsTypeValidator::new(FakeSource {
+                lookups_left: Some(Arc::clone(&type_lookups_left)),
+                ..resolution_catalogue()
+            })),
             Arc::clone(&cache),
         ));
         let conn = db.conn().expect("connection");
@@ -952,6 +1065,7 @@ impl ResolutionHarness {
             cache,
             resolver,
             platform,
+            type_lookups_left,
             category_id: category.id,
         }
     }
@@ -1449,7 +1563,9 @@ impl ResolutionHarness {
         target: ScopeTarget,
     ) -> Result<Arc<crate::domain::resolution::EffectiveValue>, DomainError> {
         let conn = self.db.conn().expect("connection");
-        self.resolver.resolve(&conn, &self.key(name), target).await
+        self.resolver
+            .resolve(TypeReader::Service, &conn, &self.key(name), target)
+            .await
     }
 }
 
@@ -2170,6 +2286,10 @@ pub struct RestHarness {
     pub published: Arc<RecordingPublisher>,
     /// The setting types the declaration admin registered.
     pub registrar: Arc<RecordingRegistrar>,
+    /// The registry an answer about a declaration reads the traits of its type
+    /// from — not the catalogue the admin judges a type by, so a test can fail
+    /// the rendering alone.
+    pub types: Arc<MockTypesRegistry>,
 
     /// The raw view of the database, on a harness built with
     /// [`RestHarness::probed`].
@@ -2233,11 +2353,11 @@ impl RestHarness {
         .await
     }
 
-    /// The same surface whose declaration admin asks a types registry client
+    /// The same surface whose declaration admin asks the types registry
     /// about a value type, so the adapter over the registry is part of what a
     /// request exercises — as it is in the gear — and not the hand-built
     /// catalogue standing in for both.
-    pub async fn with_registry(registry: Arc<dyn types_registry_sdk::TypesRegistryClient>) -> Self {
+    pub async fn with_registry(registry: RegistryTypes) -> Self {
         Self::build_with(
             Arc::new(AllowAll),
             Arc::new(FixedStepUp::verified()),
@@ -2514,14 +2634,13 @@ impl RestHarness {
             Arc::clone(&inner.db),
             Arc::clone(&enforcer),
         );
-        // The declaration surface. The types registry is the SDK's own mock:
-        // the reads only ask it for a type's traits, and an answer it does not
-        // have degrades to an empty trait set rather than failing the read.
-        let types: Arc<dyn types_registry_sdk::TypesRegistryClient> =
-            Arc::new(types_registry_sdk::testing::MockTypesRegistryClient::new());
+        // The declaration surface. The types registry is the SDK's own double:
+        // an answer only asks it for a type's traits, and a type it does not
+        // have degrades to an empty trait set rather than failing the answer.
+        let types = Arc::new(MockTypesRegistry::new());
         let declarations = Arc::new(crate::domain::declaration::DeclarationService::new(
             crate::infra::storage::declaration_repo::DeclarationRepo,
-            Arc::clone(&types),
+            Arc::new(RegistryTypes::new(hub_over(&types))),
         ));
         let step_up_for_writes = Arc::clone(&step_up);
         let registrar = Arc::new(RecordingRegistrar::default());
@@ -2579,6 +2698,7 @@ impl RestHarness {
             secrets,
             published,
             registrar,
+            types,
             probe,
             security,
             openapi,

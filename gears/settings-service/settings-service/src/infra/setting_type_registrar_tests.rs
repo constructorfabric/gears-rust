@@ -38,167 +38,262 @@ fn a_setting_type_carries_no_default() {
     assert!(schema["properties"]["payload"].get("default").is_none());
 }
 
-mod already_registered {
-    //! What "already registered" means: the same type, or a conflict.
+mod registration {
+    //! What the registry holds after a registration, and what one is refused
+    //! for: the held type and a concurrent writer's are never overwritten with
+    //! another value type.
 
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use async_trait::async_trait;
     use serde_json::{Value, json};
     use settings_service_sdk::SettingKey;
-    use settings_service_sdk::gts::SETTING_TYPE_BASE;
+    use settings_service_sdk::catalogue::{BOOL_FLAG, STRING};
     use toolkit_canonical_errors::CanonicalError;
-    use types_registry_sdk::{GtsTypeId, GtsTypeSchema, RegisterResult};
+    use types_registry_sdk::AdmissionFailureReason as Reason;
+    use types_registry_sdk::testing_platform::{
+        Call, Fault, MockTypesRegistry, ProtocolFault, Seed,
+    };
 
-    use super::super::{TypeSchemaRegistry, TypesRegistryRegistrar, setting_type_schema};
-    use crate::domain::contribution::SettingTypeRegistrar;
+    use super::super::{TypesRegistryRegistrar, setting_type_schema};
+    use crate::domain::contribution::SettingTypeRegistrar as _;
     use crate::domain::error::DomainError;
-
-    const BOOL: &str = "gts.cf.core.settings.type_bool_flag.v1~";
-    const PORT: &str = "gts.cf.core.settings.type_port.v1~";
-
-    /// A registry that already holds a schema for every key and says so.
-    struct Holding {
-        held: Option<GtsTypeSchema>,
-    }
-
-    #[async_trait]
-    impl TypeSchemaRegistry for Holding {
-        async fn register(&self, _schema: Value) -> Result<Vec<RegisterResult>, CanonicalError> {
-            Ok(vec![RegisterResult::Err {
-                gts_id: None,
-                error: CanonicalError::from(DomainError::Conflict {
-                    detail: "already registered".to_owned(),
-                }),
-            }])
-        }
-
-        async fn registered(&self, _type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-            self.held
-                .clone()
-                .ok_or_else(|| CanonicalError::from(DomainError::NotFound { resource: "type" }))
-        }
-    }
+    use crate::test_support::hub_over;
 
     fn key() -> SettingKey {
         SettingKey::compose("acme", "network", "enable_proxy").expect("key")
     }
 
-    fn holding(value_type_id: &str) -> Holding {
-        let key = key();
-        let base = GtsTypeSchema::try_new(
-            GtsTypeId::new(SETTING_TYPE_BASE),
-            json!({ "$id": format!("gts://{SETTING_TYPE_BASE}"), "type": "object" }),
-            None,
-            None,
-        )
-        .expect("the base is a valid root type");
-        Holding {
-            held: Some(
-                GtsTypeSchema::try_new(
-                    GtsTypeId::new(&key.to_string()),
-                    setting_type_schema(&key, value_type_id),
-                    None,
-                    Some(Arc::new(base)),
-                )
-                .expect("a valid derived type schema"),
-            ),
+    /// A registry holding what this gear publishes: the bases and the
+    /// catalogue.
+    fn registry() -> Arc<MockTypesRegistry> {
+        let registry = Arc::new(MockTypesRegistry::new());
+        registry.seed_inventory();
+        registry
+    }
+
+    /// The same document as registered now, but for its description: what an
+    /// earlier build of this gear may have written.
+    fn earlier(value_type_id: &str) -> Value {
+        let mut schema = setting_type_schema(&key(), value_type_id);
+        schema["description"] = json!("An earlier wording.");
+        schema
+    }
+
+    async fn register(registry: &Arc<MockTypesRegistry>) -> Result<(), DomainError> {
+        TypesRegistryRegistrar::new(hub_over(registry))
+            .register_setting_type(&key(), BOOL_FLAG)
+            .await
+    }
+
+    fn assert_conflict(outcome: &Result<(), DomainError>, mentions: &[&str]) {
+        match outcome {
+            Err(DomainError::Conflict { detail }) => {
+                for text in mentions {
+                    assert!(detail.contains(text), "`{text}` in: {detail}");
+                }
+            }
+            other => panic!("expected the conflict, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn the_same_type_registered_already_is_idempotent_success() {
-        let registrar = TypesRegistryRegistrar::new(holding(BOOL));
-        registrar
-            .register_setting_type(&key(), BOOL)
-            .await
-            .expect("a retry reuses the type");
+    async fn a_new_type_is_created_and_a_retry_writes_nothing() {
+        // The retry is a declaration whose insert failed after its type was
+        // registered: the type is there, and is reused.
+        let registry = registry();
+        register(&registry).await.expect("registered");
+        let wanted = setting_type_schema(&key(), BOOL_FLAG);
+        assert_eq!(registry.content(key().as_str()), Some(wanted.clone()));
+        let submitted = registry.registered();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0].expected_resource_version, None);
+        assert_eq!(registry.platform_calls(Call::Register), 1);
+
+        register(&registry).await.expect("a retry reuses the type");
+        assert_eq!(registry.registered().len(), 1, "nothing written again");
     }
 
     #[tokio::test]
-    async fn a_type_registered_for_another_value_type_is_a_conflict_not_success() {
-        // The schema at `gts://K` says the payload conforms to one value type;
-        // a declaration about to be inserted names another. Accepting that as
-        // idempotent success would persist the drift with no sign.
-        let registrar = TypesRegistryRegistrar::new(holding(PORT));
-        let err = registrar
-            .register_setting_type(&key(), BOOL)
-            .await
-            .expect_err("drift is refused");
-        assert!(
-            matches!(&err, DomainError::Conflict { detail }
-                if detail.contains(PORT) && detail.contains(BOOL)),
-            "{err:?}"
+    async fn a_type_held_for_another_value_type_is_a_conflict_and_is_left_as_it_is() {
+        // The schema at the key says the payload conforms to one value type; a
+        // declaration about to be inserted names another. Accepting that, or
+        // replacing the document, would leave the registered type and the
+        // declaration disagreeing with no sign.
+        let registry = registry();
+        let held = setting_type_schema(&key(), STRING);
+        registry.seed(key().as_str(), held.clone());
+        assert_conflict(&register(&registry).await, &[STRING, BOOL_FLAG]);
+        assert_eq!(registry.content(key().as_str()), Some(held));
+        assert_eq!(registry.calls(Call::Register), 0, "nothing was submitted");
+    }
+
+    #[tokio::test]
+    async fn a_type_deleted_from_the_registry_is_a_conflict() {
+        let registry = registry();
+        registry.seed_entity(
+            Seed::new(key().as_str(), setting_type_schema(&key(), BOOL_FLAG)).deleted(),
         );
+        assert_conflict(&register(&registry).await, &["deleted"]);
+        assert_eq!(registry.calls(Call::Register), 0);
     }
 
     #[tokio::test]
-    async fn a_registry_that_cannot_show_what_it_holds_is_unavailable() {
-        let registrar = TypesRegistryRegistrar::new(Holding { held: None });
-        let err = registrar
-            .register_setting_type(&key(), BOOL)
-            .await
-            .expect_err("nothing to compare against");
-        assert!(matches!(err, DomainError::Unavailable { .. }), "{err:?}");
+    async fn an_earlier_document_of_the_same_value_type_is_updated_from_the_version_read() {
+        let registry = registry();
+        registry.seed_entity(Seed::new(key().as_str(), earlier(BOOL_FLAG)).version(7));
+        register(&registry).await.expect("updated");
+        assert_eq!(
+            registry.content(key().as_str()),
+            Some(setting_type_schema(&key(), BOOL_FLAG))
+        );
+        let submitted = registry.registered();
+        assert_eq!(submitted.len(), 1);
+        assert_eq!(submitted[0].expected_resource_version, Some(7));
     }
 
-    /// A registry that answers the registration with the given results.
-    struct Answering(Vec<RegisterResult>);
-
-    #[async_trait]
-    impl TypeSchemaRegistry for Answering {
-        async fn register(&self, _schema: Value) -> Result<Vec<RegisterResult>, CanonicalError> {
-            Ok(self.0.clone())
-        }
-
-        async fn registered(&self, _type_id: &str) -> Result<GtsTypeSchema, CanonicalError> {
-            unreachable!("only an already-exists answer reads back")
+    #[tokio::test]
+    async fn a_concurrent_writer_of_another_value_type_wins_and_is_not_overwritten() {
+        // The other writer lands between the read and the write, both when the
+        // key was free and when it held an earlier document of the same type.
+        for held in [None, Some(earlier(BOOL_FLAG))] {
+            let registry = registry();
+            if let Some(held) = held {
+                registry.seed(key().as_str(), held);
+            }
+            let theirs = setting_type_schema(&key(), STRING);
+            registry.race_next_submit(key().as_str(), theirs.clone());
+            assert_conflict(&register(&registry).await, &[STRING, BOOL_FLAG]);
+            assert_eq!(registry.content(key().as_str()), Some(theirs));
+            assert_eq!(registry.registered().len(), 1, "no second attempt");
         }
     }
 
     #[tokio::test]
-    async fn an_answer_that_is_not_one_ok_for_this_key_is_not_success() {
-        // One schema goes out, so one result comes back, and an `Ok` counts
-        // only for the setting's own key. Anything else is not a registration
-        // the declaration can be inserted against.
-        let own = key().to_string();
-        for (label, answer) in [
-            ("empty", vec![]),
-            (
-                "another id",
-                vec![RegisterResult::Ok {
-                    gts_id: "gts.cf.core.settings.setting_type.v1~acme.settings.network.other.v1~"
-                        .to_owned(),
-                }],
-            ),
-            (
-                "two results",
-                vec![
-                    RegisterResult::Ok {
-                        gts_id: own.clone(),
-                    },
-                    RegisterResult::Ok {
-                        gts_id: own.clone(),
-                    },
-                ],
-            ),
+    async fn a_concurrent_writer_of_the_same_type_is_the_success_of_both() {
+        let registry = registry();
+        registry.race_next_submit(key().as_str(), setting_type_schema(&key(), BOOL_FLAG));
+        register(&registry).await.expect("the type is registered");
+        assert_eq!(registry.registered().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_missing_dependency_may_pass_and_a_refused_document_is_a_fault() {
+        for (reason, unavailable) in [
+            (Reason::DependencyNotFound, true),
+            (Reason::DependencyDeleted, true),
+            (Reason::InvalidSchema, false),
+            (Reason::IncompatibleWithBaseline, false),
         ] {
-            let err = TypesRegistryRegistrar::new(Answering(answer))
-                .register_setting_type(&key(), BOOL)
-                .await
-                .expect_err(label);
+            let registry = registry();
+            registry.reject(key().as_str(), reason.clone());
+            let failed = register(&registry).await.expect_err("not admitted");
+            match (&failed, unavailable) {
+                (DomainError::Unavailable { .. }, true) | (DomainError::Internal { .. }, false) => {
+                }
+                _ => panic!("{reason:?}: {failed:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registry_that_cannot_be_read_or_written_is_unavailable() {
+        for call in [Call::BatchGet, Call::Register] {
+            let registry = registry();
+            registry.inject(Fault::on(call).fail(CanonicalError::service_unavailable().create()));
+            let failed = register(&registry).await.expect_err("down");
             assert!(
-                matches!(err, DomainError::Internal { .. }),
-                "{label}: {err:?}"
+                matches!(failed, DomainError::Unavailable { .. }),
+                "{call:?}: {failed:?}"
             );
         }
+    }
 
-        // The one `Ok` for this key, spelled bare or as a `gts://` URI.
-        for gts_id in [own.clone(), format!("gts://{own}")] {
-            TypesRegistryRegistrar::new(Answering(vec![RegisterResult::Ok { gts_id }]))
-                .register_setting_type(&key(), BOOL)
-                .await
-                .expect("registered");
+    /// The registry's refusal of a vendor its policy does not name, as it goes
+    /// over the wire.
+    fn vendor_refused() -> CanonicalError {
+        #[toolkit_canonical_errors::resource_error(gts::gts_id!("cf.core.types_registry.entity.v1~"))]
+        struct Entity;
+        Entity::failed_precondition()
+            .with_resource(key().to_string())
+            .with_precondition_violation(
+                "<default>",
+                "vendor `acme` is not allowed",
+                types_registry_sdk::precondition::REGISTRATION_POLICY_ALLOWED_VENDORS,
+            )
+            .create()
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn a_vendor_the_policy_does_not_admit_is_refused_and_never_an_outage() {
+        // A retry of the same request is refused again until the operator
+        // opens the region: the caller is told which field, the operator's log
+        // what the policy said.
+        let registry = registry();
+        registry.inject(Fault::on(Call::Register).fail(vendor_refused()));
+        match register(&registry).await {
+            Err(DomainError::Validation {
+                field,
+                code,
+                message,
+            }) => {
+                assert_eq!(field, "vendor");
+                assert_eq!(code, crate::field::VENDOR_NOT_ADMITTED);
+                assert!(message.contains("registration_policy"), "{message}");
+            }
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+        assert_eq!(registry.calls(Call::Register), 1, "not tried again");
+        assert!(logs_contain("vendor `acme` is not allowed"));
+        assert!(logs_contain("REGISTRATION_POLICY_ALLOWED_VENDORS"));
+    }
+
+    #[tokio::test]
+    async fn an_operation_that_does_not_decide_the_type_is_never_a_registration() {
+        for fault in [
+            ProtocolFault::DropOperationItems,
+            ProtocolFault::PreviewSuccesses,
+            ProtocolFault::MisnumberPolls,
+        ] {
+            let registry = registry();
+            registry.protocol_fault(fault);
+            assert!(register(&registry).await.is_err(), "{fault:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_registration_is_bounded_whichever_step_does_not_answer() {
+        // The registrar runs inside the transaction that inserts the
+        // declaration: one bound holds over the reads, the write and the polls
+        // together.
+        let hour = Duration::from_secs(3600);
+        let stalled = |call| {
+            let registry = registry();
+            registry.inject(Fault::on(call).delay(hour));
+            registry
+        };
+        let undecided = {
+            let registry = Arc::new(MockTypesRegistry::new().completing_after(u32::MAX));
+            registry.seed_inventory();
+            registry
+        };
+        for registry in [
+            stalled(Call::BatchGet),
+            stalled(Call::Register),
+            stalled(Call::GetOperation),
+            undecided,
+        ] {
+            let started = tokio::time::Instant::now();
+            let outcome = TypesRegistryRegistrar::new(hub_over(&registry))
+                .with_timeout(Duration::from_secs(3))
+                .register_setting_type(&key(), BOOL_FLAG)
+                .await;
+            assert!(
+                matches!(outcome, Err(DomainError::Unavailable { .. })),
+                "{outcome:?}"
+            );
+            assert!(started.elapsed() <= Duration::from_secs(3));
         }
     }
 }

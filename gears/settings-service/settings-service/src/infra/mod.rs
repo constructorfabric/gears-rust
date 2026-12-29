@@ -21,6 +21,7 @@ pub mod process_published_settings;
 pub mod published_settings;
 pub mod read_metrics;
 pub mod reader_client;
+pub mod registry_types;
 pub mod sdk_error_mapping;
 pub mod secret_manager;
 pub mod security_metrics;

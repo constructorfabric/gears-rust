@@ -19,9 +19,12 @@ use uuid::Uuid;
 use crate::api::authz::{Permission, PermissionEnforcer};
 use crate::api::rest::declaration_dto::DeclarationDto;
 use crate::api::rest::page_dto::PageDto;
-use crate::domain::declaration::{DeclarationRepository, DeclarationService};
+use crate::domain::declaration::{
+    Created, DeclarationRepository, DeclarationService, RenderedDeclaration,
+};
 use crate::domain::error::DomainError;
 use crate::domain::ports::SecurityMetrics;
+use crate::domain::validation::TypeReader;
 
 /// The concrete service the routes carry.
 pub type ConcreteDeclarationService =
@@ -63,7 +66,7 @@ pub async fn get_declaration<R: DeclarationRepository>(
     // declaration outside the caller's domain, so this handler cannot leak an
     // existence signal by handling the two cases differently -- it receives one
     // error for both.
-    let declaration = svc.get(&conn, &scope, id).await?;
+    let declaration = svc.get(TypeReader::Caller(&ctx), &conn, &scope, id).await?;
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-read:p1:inst-decl-read-7
 
     // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-read:p1:inst-decl-read-9
@@ -111,7 +114,9 @@ pub async fn list_declarations<R: DeclarationRepository>(
     })?;
 
     // @cpt-begin:cpt-cf-settings-service-flow-setting-declarations-read:p1:inst-decl-read-9
-    let page = svc.list(&conn, &scope, &query).await?;
+    let page = svc
+        .list(TypeReader::Caller(&ctx), &conn, &scope, &query)
+        .await?;
     Ok(Json(PageDto::counted(page, DeclarationDto::from)))
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-read:p1:inst-decl-read-9
 }
@@ -172,13 +177,22 @@ pub async fn create_declaration(
     let request_id = actor.request_id.clone();
     let actor_subject = actor.subject();
     let admin_for_tx = Arc::clone(&admin);
+    // The answer is rendered before the commit: it reads the value type's
+    // traits, and a registry that refuses or cannot answer must roll the
+    // change back, not report a failure of a change that stands.
     let outcome = db
         .db()
-        .transaction_ref_mapped::<_, crate::domain::declaration::Created, DomainError>(move |tx| {
-            Box::pin(async move { admin_for_tx.create(tx, &scope, request, &actor).await })
+        .transaction_ref_mapped::<_, (Created, RenderedDeclaration), DomainError>(move |tx| {
+            Box::pin(async move {
+                let created = admin_for_tx.create(tx, &scope, request, &actor).await?;
+                let rendered = svc
+                    .render_one(actor.reader(), created.declaration.clone())
+                    .await?;
+                Ok((created, rendered))
+            })
         })
         .await;
-    let created = match outcome {
+    let (created, rendered) = match outcome {
         Ok(created) => created,
         Err(err @ DomainError::StepUpRequired { .. }) => {
             return Ok(crate::api::rest::value_handlers::step_up_challenge(err));
@@ -197,7 +211,6 @@ pub async fn create_declaration(
         "/settings-service/v1/declarations/{}",
         created.declaration.id
     );
-    let rendered = svc.render_one(created.declaration).await;
     let dto = crate::api::rest::declaration_dto::CreatedDeclarationDto {
         declaration: DeclarationDto::from(rendered),
         reactivated: created.reactivated,
@@ -266,17 +279,20 @@ pub async fn update_declaration(
     // @cpt-end:cpt-cf-settings-service-flow-setting-declarations-update:p1:inst-decl-update-1
     let request_id = actor.request_id.clone();
     let admin_for_tx = Arc::clone(&admin);
+    // The answer is rendered before the commit: it reads the value type's
+    // traits, and a registry that refuses or cannot answer must roll the
+    // change back, not report a failure of a change that stands.
     let outcome = db
         .db()
-        .transaction_ref_mapped::<_, (crate::domain::declaration::Declaration, bool), DomainError>(
-            move |tx| {
-                Box::pin(async move {
-                    admin_for_tx
-                        .update_change(tx, &scope, id, if_match.as_deref(), &body, &actor)
-                        .await
-                })
-            },
-        )
+        .transaction_ref_mapped::<_, (RenderedDeclaration, bool), DomainError>(move |tx| {
+            Box::pin(async move {
+                let (updated, reclassified) = admin_for_tx
+                    .update_change(tx, &scope, id, if_match.as_deref(), &body, &actor)
+                    .await?;
+                let rendered = svc.render_one(actor.reader(), updated).await?;
+                Ok((rendered, reclassified))
+            })
+        })
         .await;
     let (updated, reclassified) = match outcome {
         Ok(updated) => updated,
@@ -289,9 +305,9 @@ pub async fn update_declaration(
     // in-transaction eviction and the commit could have re-populated the entry
     // under the old classification.
     admin
-        .after_update(&updated.key, reclassified, &request_id)
+        .after_update(&updated.declaration.key, reclassified, &request_id)
         .await;
-    let dto = DeclarationDto::from(svc.render_one(updated).await);
+    let dto = DeclarationDto::from(updated);
     let etag = dto.etag.clone();
     Ok((
         [(axum::http::header::ETAG, super::etag_header(&etag))],
@@ -341,17 +357,20 @@ pub async fn retire_declaration(
     let request_id = actor.request_id.clone();
     let actor_subject = actor.subject();
     let admin_for_tx = Arc::clone(&admin);
+    // The answer is rendered before the commit: it reads the value type's
+    // traits, and a registry that refuses or cannot answer must roll the
+    // change back, not report a failure of a change that stands.
     let outcome = db
         .db()
-        .transaction_ref_mapped::<_, (crate::domain::declaration::Declaration, bool), DomainError>(
-            move |tx| {
-                Box::pin(async move {
-                    admin_for_tx
-                        .retire_change(tx, &scope, id, if_match.as_deref(), &actor)
-                        .await
-                })
-            },
-        )
+        .transaction_ref_mapped::<_, (RenderedDeclaration, bool), DomainError>(move |tx| {
+            Box::pin(async move {
+                let (retired, changed) = admin_for_tx
+                    .retire_change(tx, &scope, id, if_match.as_deref(), &actor)
+                    .await?;
+                let rendered = svc.render_one(actor.reader(), retired).await?;
+                Ok((rendered, changed))
+            })
+        })
         .await;
     let (retired, changed) = match outcome {
         Ok(retired) => retired,
@@ -363,9 +382,14 @@ pub async fn retire_declaration(
     // Evicted again now the status is durable: a reader between the in-transaction
     // eviction and the commit could have re-populated the entry.
     admin
-        .after_retire(&retired.key, changed, &request_id, &actor_subject)
+        .after_retire(
+            &retired.declaration.key,
+            changed,
+            &request_id,
+            &actor_subject,
+        )
         .await;
-    let dto = DeclarationDto::from(svc.render_one(retired).await);
+    let dto = DeclarationDto::from(retired);
     let etag = dto.etag.clone();
     Ok((
         [(axum::http::header::ETAG, super::etag_header(&etag))],

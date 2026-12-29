@@ -17,8 +17,24 @@ pub mod guards;
 use async_trait::async_trait;
 use serde_json::Value;
 use toolkit_macros::domain_model;
+use toolkit_security::SecurityContext;
 
 use crate::domain::error::DomainError;
+
+/// Whom a type is read for.
+///
+/// A registry read made while serving a request is made as its caller, so the
+/// registry decides what that caller may see, and its refusal is the caller's
+/// answer. Work nobody asked for — a start-up pass, a background task — reads
+/// as the service.
+#[domain_model]
+#[derive(Debug, Clone, Copy)]
+pub enum TypeReader<'a> {
+    /// The caller of the request being served.
+    Caller(&'a SecurityContext),
+    /// This service, on its own behalf.
+    Service,
+}
 
 /// One field-level fault a value was rejected for.
 ///
@@ -58,10 +74,27 @@ impl ValidationResult {
         Self::default()
     }
 
+    /// A value refused for one fault.
+    #[must_use]
+    pub fn refused(violation: FieldViolation) -> Self {
+        Self {
+            violations: vec![violation],
+        }
+    }
+
     /// Whether the value was accepted.
     #[must_use]
     pub fn is_accepted(&self) -> bool {
         self.violations.is_empty()
+    }
+
+    /// The first fault as the detail a `needs_review` flag carries, or `None`
+    /// when the value was accepted.
+    #[must_use]
+    pub fn review_detail(&self) -> Option<String> {
+        self.violations
+            .first()
+            .map(|first| format!("{} — {}", first.field, first.message))
     }
 
     /// The result as an error for callers that refuse on any fault.
@@ -109,6 +142,9 @@ pub struct TraitSet {
     /// The merged `x-gts-traits` object as the registry returned it, for
     /// rendering metadata that names traits this gear does not interpret.
     pub raw: Value,
+    /// Whether the type belongs to a tenant: what one caller was answered with
+    /// is then not kept for every other.
+    pub tenant_owned: bool,
 }
 
 /// A trait that is present on a type but not of the type the vocabulary gives
@@ -191,6 +227,15 @@ impl TraitSet {
         Ok(())
     }
 
+    /// Whether a trait of the set is a rule about each string of a value.
+    #[must_use]
+    pub const fn is_leaf_bound(&self) -> bool {
+        self.cron_dialect.is_some()
+            || self.regex
+            || self.dynamic_enum_source.is_some()
+            || self.entity_reference.is_some()
+    }
+
     /// Read the interpreted traits off a merged `x-gts-traits` object.
     ///
     /// # Errors
@@ -224,6 +269,7 @@ impl TraitSet {
             entity_reference: text("entity_reference")?,
             regex: flag("regex")?,
             raw,
+            tenant_owned: false,
         })
     }
 }
@@ -302,6 +348,7 @@ pub trait TypeValidator: Send + Sync {
     /// build it — a parent it no longer has, a stored schema it refuses.
     async fn ensure_value_type(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
     ) -> Result<Result<(), ValueTypeRefusal>, DomainError>;
 
@@ -318,6 +365,7 @@ pub trait TypeValidator: Send + Sync {
     /// not a valid JSON Schema.
     async fn validate_value(
         &self,
+        reader: TypeReader<'_>,
         value_type_id: &str,
         value: &Value,
     ) -> Result<ValidationResult, DomainError>;
@@ -328,9 +376,62 @@ pub trait TypeValidator: Send + Sync {
     /// [`DomainError::Validation`] on `value_type_id` when the type is not
     /// registered — callers treat this as fail-closed, never as an empty set;
     /// [`DomainError::Unavailable`] when the registry cannot be reached.
-    async fn resolve_traits(&self, value_type_id: &str) -> Result<TraitSet, DomainError>;
+    /// [`DomainError::Unauthorized`] or [`DomainError::Unauthenticated`] when it
+    /// refuses the caller the type is read for, here and in the two above.
+    async fn resolve_traits(
+        &self,
+        reader: TypeReader<'_>,
+        value_type_id: &str,
+    ) -> Result<TraitSet, DomainError>;
+
+    /// Validate several values against one type: one result per value, in
+    /// order. An implementation reads the type once, not once per value — the
+    /// values a declaration retained are re-validated inside its transaction.
+    ///
+    /// # Errors
+    /// As [`Self::validate_value`].
+    async fn validate_values(
+        &self,
+        reader: TypeReader<'_>,
+        value_type_id: &str,
+        values: &[&Value],
+    ) -> Result<Vec<ValidationResult>, DomainError> {
+        let mut results = Vec::with_capacity(values.len());
+        for value in values {
+            results.push(self.validate_value(reader, value_type_id, value).await?);
+        }
+        Ok(results)
+    }
 }
 
 #[cfg(test)]
 #[path = "validation_tests.rs"]
 mod validation_tests;
+
+/// [`TypeValidator::validate_values`] with its contract held: exactly one
+/// result per value. A result that is missing would read as a value nothing
+/// was wrong with.
+///
+/// # Errors
+/// As [`TypeValidator::validate_values`]; [`DomainError::Internal`] when the
+/// answer is not one result per value.
+pub async fn validate_each(
+    validator: &dyn TypeValidator,
+    reader: TypeReader<'_>,
+    value_type_id: &str,
+    values: &[&Value],
+) -> Result<Vec<ValidationResult>, DomainError> {
+    let results = validator
+        .validate_values(reader, value_type_id, values)
+        .await?;
+    if results.len() != values.len() {
+        return Err(DomainError::Internal {
+            diagnostic: format!(
+                "the validator answered {} results for {} values of `{value_type_id}`",
+                results.len(),
+                values.len()
+            ),
+        });
+    }
+    Ok(results)
+}

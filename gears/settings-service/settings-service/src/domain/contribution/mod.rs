@@ -43,6 +43,10 @@ pub mod reason {
     pub const CLASSIFICATION_CONFLICT: &str = "classification_conflict";
     /// `anonymous_exposable` was asked for on a `secret` or `pii` setting.
     pub const EXPOSABLE_NOT_SENSITIVE: &str = "exposable_not_sensitive";
+    /// The registration policy of the deployment's types registry admits no new
+    /// setting of the key's vendor. The item waits for the operator, not for
+    /// another start.
+    pub const VENDOR_NOT_ADMITTED: &str = "vendor_not_admitted";
     /// The value type changed at the same major.
     pub const VALUE_TYPE_CHANGED: &str = "value_type_changed";
     /// The setting would cross the secret boundary: a secret's values are
@@ -102,7 +106,9 @@ pub trait SettingTypeRegistrar: Send + Sync {
     ///
     /// # Errors
     /// [`DomainError::Unavailable`] when the registry cannot be reached or the
-    /// base is absent; [`DomainError::Internal`] on any other refusal. An
+    /// base is absent; [`DomainError::Validation`] on `vendor` when the
+    /// registry's policy admits no setting of the key's vendor;
+    /// [`DomainError::Internal`] on any other refusal. An
     /// already-registered type is success when it narrows its payload to the
     /// same `value_type_id`, and [`DomainError::Conflict`] when it names
     /// another: the registered identity and the value shape must not drift.
