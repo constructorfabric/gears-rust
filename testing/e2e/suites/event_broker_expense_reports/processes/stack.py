@@ -19,7 +19,8 @@ from pathlib import Path
 
 import httpx
 
-from ...event_broker.topology import _Child, replace_once
+from lib.processes import Child, replace_once
+
 from .identity_provider import IdentityProvider, WorkerClient
 
 BINARIES = ("flight-control", "cf-gears-event-broker-server", "expense-pdp-oop", "reports-oop")
@@ -114,7 +115,7 @@ class Stack:
         }
         self.tenants = [worker.tenant for worker in self._workers]
         self._unused_tenants = list(self.tenants)
-        self._children: dict[str, _Child] = {}
+        self._children: dict[str, Child] = {}
         self._servers: list[str] = []
         self._used_ports: set[int] = set()
         self._flight_control_name = ""
@@ -698,12 +699,12 @@ class Stack:
 
     def _spawn(
         self, name: str, binary: str, config: str, args: list[str], env: dict[str, str]
-    ) -> _Child:
+    ) -> Child:
         home = self._home(name)
         config_path = home / "config.yaml"
         config_path.write_text(config, encoding="utf-8")
         executable = (self._binaries / binary).resolve(strict=True)
-        child = _Child(executable, config_path, home / "output.log", args, env)
+        child = Child(executable, config_path, home / "output.log", args, env)
         self._children[name] = child
         return child
 

@@ -3,14 +3,10 @@
 from __future__ import annotations
 
 import base64
-import ctypes
 import json
 import os
 import re
 import secrets
-import signal
-import subprocess
-import sys
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -18,6 +14,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
+
+from lib.processes import Child, replace_once
 
 _ROOT = Path(__file__).resolve().parents[4]
 BROKER_CONFIG = _ROOT / "config" / "event-broker-standalone.yaml"
@@ -54,8 +52,6 @@ _REQUIRED_PLUGINS = tuple(
 REGISTRY_PATH = "/types-registry/v2/platform/entities"
 STARTUP_TIMEOUT = 30.0
 PEER_CALL_TIMEOUT = 3.0
-SHUTDOWN_TIMEOUT = 5.0
-KILL_TIMEOUT = 3.0
 RECHECK = 0.05
 
 
@@ -85,12 +81,6 @@ def _credential_forms(secret: str) -> tuple[str, str]:
     return secret, base64.b64encode(secret.encode()).decode().rstrip("=")
 
 
-def replace_once(text: str, old: str, new: str) -> str:
-    if text.count(old) != 1:
-        raise ValueError(f"expected one configuration anchor: {old.splitlines()[0]}")
-    return text.replace(old, new, 1)
-
-
 def entity_id(document: dict) -> str:
     if "id" in document:
         return document["id"]
@@ -107,96 +97,6 @@ def registry_entity(document: dict) -> dict:
         "ownership": "global",
         "content": document,
     }
-
-
-def _process_executable(pid: int) -> Path:
-    if sys.platform == "darwin":
-        buffer = ctypes.create_string_buffer(4096)
-        if ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, buffer, len(buffer)) <= 0:
-            raise ProcessLookupError(f"cannot read executable for child {pid}")
-        return Path(os.fsdecode(buffer.value))
-    return Path(os.readlink(f"/proc/{pid}/exe"))
-
-
-class _Child:
-    def __init__(self, binary: Path, config: Path, log: Path, args: list[str], env: dict[str, str]):
-        self.binary = binary
-        self.log = log
-        self.started = time.monotonic()
-        argv = [str(binary), "--config", str(config), *args]
-        child_env = {
-            name: os.environ[name]
-            for name in ("PATH", "SystemRoot", "TMPDIR", "TEMP", "TMP")
-            if name in os.environ
-        }
-        with log.open("xb") as stream:
-            self.proc = subprocess.Popen(
-                argv, cwd=config.parent, env={**child_env, **env}, stdout=stream,
-                stderr=subprocess.STDOUT, start_new_session=os.name == "posix",
-            )
-        print(f"started pid={self.proc.pid} argv={argv!r} log={log}", flush=True)
-
-    @property
-    def pid(self) -> int:
-        return self.proc.pid
-
-    def owns_process(self) -> bool:
-        if self.proc.poll() is not None:
-            return False
-        if os.name != "posix":
-            return True
-        try:
-            group = os.getpgid(self.pid)
-            executable = _process_executable(self.pid)
-        except (FileNotFoundError, ProcessLookupError):
-            if self.proc.poll() is not None:
-                return False
-            raise RuntimeError(f"cannot verify child identity for pid={self.pid}") from None
-        if group != self.pid or executable != self.binary:
-            raise RuntimeError(f"unexpected process group or executable for child pid={self.pid}")
-        return True
-
-    def require_live(self) -> None:
-        if not self.owns_process():
-            raise RuntimeError(f"{self.binary.name} pid={self.pid} exited {self.proc.returncode}")
-
-    def _signal(self, signum: int) -> None:
-        if not self.owns_process():
-            return
-        try:
-            if os.name == "posix":
-                os.killpg(self.pid, signum)
-            elif signum == signal.SIGTERM:
-                self.proc.terminate()
-            else:
-                self.proc.kill()
-        except ProcessLookupError:
-            pass
-
-    def wait(self, timeout: float) -> int:
-        return self.proc.wait(timeout=timeout)
-
-    def stop(self, force: bool = False) -> None:
-        started = time.monotonic()
-        running = self.proc.poll() is None
-        kill = getattr(signal, "SIGKILL", signal.SIGTERM)
-        self._signal(kill if force else signal.SIGTERM)
-        try:
-            status = self.wait(KILL_TIMEOUT if force else SHUTDOWN_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            self._signal(kill)
-            status = self.wait(KILL_TIMEOUT)
-            raise RuntimeError(
-                f"child pid={self.pid} needed forced shutdown (exit={status})"
-            ) from None
-        finally:
-            print(
-                f"cleanup pid={self.pid} exe={self.binary} status={self.proc.returncode} "
-                f"elapsed={time.monotonic() - started:.3f}s",
-                flush=True,
-            )
-        if os.name == "posix" and running and not force and status != 0:
-            raise RuntimeError(f"child pid={self.pid} exited {status} during graceful shutdown")
 
 
 def _loopback(url: str) -> str:
@@ -314,8 +214,8 @@ class FlightControlBrokerEnv:
             UNKNOWN_TOKEN,
             *(entry["token"] for entry in core["gears"]["static-authn-plugin"]["config"]["tokens"]),
         )
-        self._broker: _Child | None = None
-        self._core: _Child | None = None
+        self._broker: Child | None = None
+        self._core: Child | None = None
         self._attempt = 0
 
     @property
@@ -378,7 +278,7 @@ class FlightControlBrokerEnv:
             }}}}
         path = self.core_home / "config.yaml"
         _write_config(path, json.dumps(config, indent=2))
-        self._core = _Child(
+        self._core = Child(
             self._binaries[1], path, self.core_home / "core.log", ["run"], {},
         )
         self._wait_for_core()
@@ -599,7 +499,7 @@ class FlightControlBrokerEnv:
         self._core.require_live()
         self._attempt += 1
         args = ["--e2e-flight-control", "run"] if self._fixture_auth else ["run"]
-        self._broker = _Child(
+        self._broker = Child(
             self._binaries[0], self.broker_home / "config.yaml",
             self.broker_home / f"broker-{self._attempt}.log", args,
             {
