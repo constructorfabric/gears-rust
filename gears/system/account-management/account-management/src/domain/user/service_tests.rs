@@ -1554,6 +1554,13 @@ mod cleanup {
         ) -> Result<(), CanonicalError> {
             unreachable!()
         }
+        async fn delete_group_cascade(
+            &self,
+            _ctx: &SecurityContext,
+            _id: Uuid,
+        ) -> Result<(), CanonicalError> {
+            unreachable!()
+        }
         async fn get_group_descendants(
             &self,
             _ctx: &SecurityContext,

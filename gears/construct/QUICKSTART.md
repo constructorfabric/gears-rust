@@ -6,7 +6,7 @@ Record intake for connectors and the profile read for applications and agents. A
 
 **Features:**
 - One authenticated route, `POST /construct/v1/records?tenant=<tenant id>`, with one permission check (`gts.cf.connectors.core.record.v1~` / `send`) for the named tenant
-- The record is checked against its GTS type and every type it derives from, through the types registry. The connector record types ship in the SDK and are registered when the types registry starts
+- The record is checked against its GTS type and every type it derives from, through the types registry. The connector record types ship in the SDK, and the gear publishes them to the types registry before it starts
 - A repeat of a received record identity (tenant, connector, provenance, version) changes nothing; the identity is kept only once processing took the record
 - Records are refused when the connector is off, or when personalization is off or an erasure is under way for the record's subject
 - Errors are RFC 9457 Problem responses
@@ -18,7 +18,7 @@ Record intake for connectors and the profile read for applications and agents. A
 - `GET /construct/v1/subjects/{subject_id}/export`: all of a subject's data in the caller's tenant as a JSON attachment, for the data protection officer
 - `POST` and `GET /construct/v1/subjects/{subject_id}/review-requests`: the subject flags one of its facts as incorrect (`{fact_id, comment}`) and lists its requests; a fact under an open request is not served to applications and agents, and no record or agent changes it
 - `GET /construct/v1/admin/review-requests` and `POST …/admin/review-requests/{request_id}/resolution`: a reviewer lists the tenant's open requests and resolves one as `rejected` (with a `reason`), `deleted`, or `corrected` (with `property` and `value`); a correction needs `processing.run_without_sensitive_data_checks`, like record processing
-- `GET` and `POST /construct/v1/admin/subjects/{subject_id}/facts`, `PUT` and `DELETE …/facts/{fact_id}`: a tenant administrator reads a subject's facts and adds (`{property, value}`), edits (`{property, value}`, the fact's own property) or deletes one; an edit or a delete of a fact under review closes its request; an add and an edit need `processing.run_without_sensitive_data_checks`, like a correction
+- `GET` and `POST /construct/v1/admin/subjects/{subject_id}/facts`, `PUT` and `DELETE …/facts/{fact_id}`: a tenant administrator reads a subject's facts and adds (`{property, value}`, and `links`: `[{kind, to}]` from the new fact to facts the subject holds, such as `belongs_to` from a ticket to a product), edits (`{property, value}`, the fact's own property) or deletes one; an edit or a delete of a fact under review closes its request; an add and an edit need `processing.run_without_sensitive_data_checks`, like a correction
 - `POST /construct/v1/subjects/{subject_id}/erasure`: the subject erases everything Construct holds about it; `202` with personalization off and `erasure_in_progress`, which `GET …/settings` shows false once the erasure is done. Graph storage keeps tombstones until it ships a hard delete
 - Facts, review requests and record identities older than a tenant's retention period (`retention`, default: kept until deleted) are not served and are removed by a job on the cluster leader
 - A tenant the platform's tenant resolver marks deleted is removed by the same job: its rows in Construct's tables go, and graph storage's tenant offboarding removes its graph
@@ -70,7 +70,7 @@ gears:
         queue_capacity: 256
         workers: 4
         max_rounds: 8
-        max_tokens: 32000
+        max_tokens: 50000
         max_reruns: 2
         run_without_sensitive_data_checks: false  # true to process while no sensitive-data check exists
       admission:                     # all optional; the same rules for every tenant
@@ -173,4 +173,4 @@ A subject without facts answers `{"subject_id":"…","categories":[]}`; a subjec
 | The profile read answers `501` | No `processing_identity` is configured. |
 | The profile read answers `503` | Graph storage, the settings service or the policy service cannot answer. |
 | `404` on `/cf/construct/...` | The example server was started without `--features construct`. |
-| Every record is `UNKNOWN_TYPE` | The record's `type` is not one of the registered connector record types; the SDK registers the base and four derived types. |
+| Every record is `UNKNOWN_TYPE` | The record's `type` is not one of the registered connector record types; the SDK registers the base and five derived types. |

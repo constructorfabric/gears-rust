@@ -730,7 +730,7 @@ fn extract_query_allowlist(api_path: &str) -> Vec<String> {
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// Every RAG route method is registered, and the upload's indexing
@@ -832,7 +832,7 @@ mod tests {
 
     /// Scripted `create_upstream` behavior for the mock gateway.
     #[derive(Clone)]
-    enum CreateOutcome {
+    pub enum CreateOutcome {
         /// Registration succeeds (fresh upstream).
         Ok,
         /// Transient error (`service_unavailable`) → caller should defer.
@@ -845,13 +845,15 @@ mod tests {
         InvalidConfig,
         /// The upstream already exists under the given alias (restart / retry).
         AlreadyExists(String),
+        /// OAGW refuses the caller's bearer (`unauthenticated`).
+        Unauthenticated,
     }
 
     /// Configurable in-memory `ServiceGatewayClientV1` for provisioning tests.
-    struct MockGw {
+    pub struct MockGw {
         outcome: Mutex<CreateOutcome>,
         existing: Mutex<Vec<oagw_sdk::Upstream>>,
-        create_calls: AtomicU32,
+        pub create_calls: AtomicU32,
         list_calls: AtomicU32,
         route_calls: AtomicU32,
         fail_route: AtomicBool,
@@ -859,7 +861,7 @@ mod tests {
     }
 
     impl MockGw {
-        fn new(outcome: CreateOutcome, existing: Vec<oagw_sdk::Upstream>) -> Arc<Self> {
+        pub fn new(outcome: CreateOutcome, existing: Vec<oagw_sdk::Upstream>) -> Arc<Self> {
             Arc::new(Self {
                 outcome: Mutex::new(outcome),
                 existing: Mutex::new(existing),
@@ -951,6 +953,9 @@ mod tests {
                     .create()),
                 CreateOutcome::InvalidConfig => Err(TestUpstreamScope::invalid_argument()
                     .with_format("upstream request rejected as invalid")
+                    .create()),
+                CreateOutcome::Unauthenticated => Err(CanonicalError::unauthenticated()
+                    .with_reason("BEARER_REJECTED")
                     .create()),
                 CreateOutcome::AlreadyExists(alias) => {
                     Err(TestUpstreamScope::already_exists("upstream already exists")
@@ -1064,7 +1069,7 @@ mod tests {
         SecurityContext::anonymous()
     }
 
-    fn provider(host: &str) -> ProviderEntry {
+    pub fn provider(host: &str) -> ProviderEntry {
         ProviderEntry {
             kind: crate::infra::llm::providers::ProviderKind::OpenAiResponses,
             upstream_alias: None,

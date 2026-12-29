@@ -12,6 +12,15 @@ async fn replay_and_conflicts() {
 }
 
 #[tokio::test]
+async fn the_trial_is_frozen_only_when_taken() {
+    let (db, _, _, dsn) = plan_support::entry_support::test_db().await;
+    seam_parity_support::the_trial_is_frozen_only_when_taken(
+        seam_parity_support::fixture(db, dsn).await,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn authorization_denial() {
     let (db, _, _, dsn) = plan_support::entry_support::test_db().await;
     seam_parity_support::authorization_denial(seam_parity_support::fixture(db, dsn).await).await;

@@ -9,7 +9,10 @@
 //! A taskward worker never exits on an error. The [`Bulkhead`] records each
 //! consecutive failure and raises a backoff floor - here 50ms, doubling, capped
 //! at 400ms - below which the worker does not run again. The first success
-//! resets it.
+//! resets it. With `ErrorPolicy::Retry`, set on this worker, a failed pass
+//! runs again as soon as its backoff has passed, counted from its end and at
+//! least 1 ms; under the default, `ErrorPolicy::Idle`, it also waits for the
+//! next wakeup.
 //!
 //! A panic is a separate decision, set by [`PanicPolicy`]:
 //!
@@ -28,7 +31,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use toolkit_taskward::{
-    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, Directive, PanicPolicy,
+    BackoffConfig, Bulkhead, BulkheadConfig, ConcurrencyLimit, Directive, ErrorPolicy, PanicPolicy,
     WorkerAction, WorkerBuilder, WorkerListener, poker,
 };
 
@@ -126,14 +129,15 @@ async fn main() {
         );
     }));
 
-    println!("-- billing API down for 5 attempts, retry tick every 10ms --");
+    println!("-- billing API down for 5 attempts, ErrorPolicy::Retry --");
     let started = Instant::now();
     let cancel = CancellationToken::new();
-    // The tick is the retry trigger; the bulkhead decides when a retry is allowed.
+    // The tick wakes the worker; a failed pass runs again after its backoff without waiting for it.
     let (tick, _poker) = poker(Duration::from_millis(10), cancel.clone());
     let worker = WorkerBuilder::new("usage-reporter", cancel.clone())
         .notifier(tick)
         .bulkhead(backoff_bulkhead("usage-reporter"))
+        .on_error(ErrorPolicy::Retry)
         .listener(PrintFailures::new(started))
         .build(ReportUsage {
             outage: 5,

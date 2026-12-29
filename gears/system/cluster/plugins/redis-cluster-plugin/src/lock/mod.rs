@@ -970,6 +970,7 @@ impl RedisLockBuilder {
         let outcome = match run_preflight(
             &pool,
             PreflightRequest {
+                require_notification_acl_check: false,
                 topology_hint: config.topology,
                 url_topology,
                 durability_hint: config.durability,

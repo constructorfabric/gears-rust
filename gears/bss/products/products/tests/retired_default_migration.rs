@@ -57,7 +57,10 @@ impl Lite {
     }
 
     fn dsn(&self) -> String {
-        format!("sqlite://{}?mode=rwc", self.path.display())
+        format!(
+            "{}?mode=rwc",
+            toolkit_db::sqlite_file_dsn(&self.path).expect("SQLite test path is UTF-8")
+        )
     }
 
     async fn pool(&self) -> toolkit_db::Db {

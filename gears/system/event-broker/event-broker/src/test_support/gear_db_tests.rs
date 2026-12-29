@@ -14,10 +14,17 @@ use crate::test_support::EventBrokerHarness;
 use crate::test_support::module_boot::migrated_gear_db;
 
 /// The database file a `SQLite` DSN (`sqlite://<path>?<params>`) names, with
-/// its `-wal` and `-shm` companions.
+/// its `-wal` and `-shm` companions. The path is decoded back from the escapes
+/// `toolkit_db::sqlite_file_dsn` writes for `?`, `#` and `%` (`%25` last, so a
+/// literal `%23` in the path stays `%23`).
 fn database_files(dsn: &str) -> [PathBuf; 3] {
     let rest = dsn.strip_prefix("sqlite://").expect("a SQLite DSN");
-    let path = Path::new(rest.split_once('?').map_or(rest, |(path, _)| path));
+    let encoded = rest.split_once('?').map_or(rest, |(path, _)| path);
+    let decoded = encoded
+        .replace("%3F", "?")
+        .replace("%23", "#")
+        .replace("%25", "%");
+    let path = Path::new(&decoded);
     let companion = |suffix: &str| {
         let mut name = OsString::from(path);
         name.push(suffix);

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use resource_group_sdk::api::ResourceGroupReadHierarchy;
+use resource_group_sdk::api::PlatformResourceGroupReadApi;
 use resource_group_sdk::models::{ResourceGroup, ResourceGroupMembership, ResourceGroupWithDepth};
 use serde_json::json;
 use tenant_resolver_sdk::{TenantResolverPluginClient, TenantResolverPluginSpecV1};
@@ -14,7 +14,7 @@ use toolkit::gts::PluginV1;
 use toolkit::gts_publication::{GtsManifest, GtsPublicationCapability as _};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_odata::{ODataQuery, Page};
-use toolkit_security::SecurityContext;
+use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
 use super::RgTrPlugin;
@@ -36,10 +36,10 @@ fn backend_published(hub: &ClientHub, id: &str) -> bool {
 struct Unreachable;
 
 #[async_trait]
-impl ResourceGroupReadHierarchy for Unreachable {
+impl PlatformResourceGroupReadApi for Unreachable {
     async fn get_group_descendants(
         &self,
-        _: &SecurityContext,
+        _: &PlatformSecurityContext,
         _: Uuid,
         _: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
@@ -47,7 +47,7 @@ impl ResourceGroupReadHierarchy for Unreachable {
     }
     async fn get_group_ancestors(
         &self,
-        _: &SecurityContext,
+        _: &PlatformSecurityContext,
         _: Uuid,
         _: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
@@ -55,21 +55,21 @@ impl ResourceGroupReadHierarchy for Unreachable {
     }
     async fn list_groups(
         &self,
-        _: &SecurityContext,
+        _: &PlatformSecurityContext,
         _: &ODataQuery,
     ) -> Result<Page<ResourceGroup>, CanonicalError> {
         Err(CanonicalError::service_unavailable().create())
     }
     async fn get_group(
         &self,
-        _: &SecurityContext,
+        _: &PlatformSecurityContext,
         _: Uuid,
     ) -> Result<ResourceGroup, CanonicalError> {
         Err(CanonicalError::service_unavailable().create())
     }
     async fn list_memberships(
         &self,
-        _: &SecurityContext,
+        _: &PlatformSecurityContext,
         _: &ODataQuery,
     ) -> Result<Page<ResourceGroupMembership>, CanonicalError> {
         Err(CanonicalError::service_unavailable().create())
@@ -83,8 +83,8 @@ fn config() -> Config {
 }
 
 fn ctx(hub: &Arc<ClientHub>) -> GearCtx {
-    let rg: Arc<dyn ResourceGroupReadHierarchy> = Arc::new(Unreachable);
-    hub.register::<dyn ResourceGroupReadHierarchy>(rg);
+    let rg: Arc<dyn PlatformResourceGroupReadApi> = Arc::new(Unreachable);
+    hub.register::<dyn PlatformResourceGroupReadApi>(rg);
     GearCtx::new(
         RgTrPlugin::MODULE_NAME,
         Uuid::new_v4(),

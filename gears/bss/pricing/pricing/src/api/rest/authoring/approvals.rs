@@ -1100,6 +1100,9 @@ pub struct UnitListRequest {
     pub impact: bool,
     pub approve_scope: AccessScope,
     pub submit_scope: AccessScope,
+    /// The database the page is read from: it spells the inbox's snapshot search
+    /// ([`approval_repo::UnitListFilter::text`]).
+    pub backend: sea_orm::DbBackend,
 }
 /// `GET /approval-units`: one page in submission order (D-458), oldest or newest first (D-470),
 /// each unit with every generation's decisions, whether the caller `ctx` may approve it (D-471)
@@ -1119,12 +1122,19 @@ pub async fn read_unit_page(
     request: &UnitListRequest,
 ) -> Result<PricingApprovalUnitList, DoorError> {
     let (tenant, reader) = (ctx.subject_tenant_id(), ctx.subject_id());
-    let page = approval_repo::page_units(tx, scope, tenant, &request.filter, &request.page)
-        .await
-        .map_err(|e| match e {
-            approval_repo::UnitListError::Query(e) => DoorError::Api(e.into()),
-            approval_repo::UnitListError::Repo(e) => DoorError::Repo(e),
-        })?;
+    let page = approval_repo::page_units(
+        tx,
+        request.backend,
+        scope,
+        tenant,
+        &request.filter,
+        &request.page,
+    )
+    .await
+    .map_err(|e| match e {
+        approval_repo::UnitListError::Query(e) => DoorError::Api(e.into()),
+        approval_repo::UnitListError::Repo(e) => DoorError::Repo(e),
+    })?;
     let ids: Vec<Uuid> = page.items.iter().map(|u| u.id).collect();
     // The items are read whatever the impact: whether the reader may approve judges their
     // authors (D-471). Without the impact, their authors alone are read (the phase 9 review's
@@ -1200,6 +1210,7 @@ pub async fn read_unit_page(
 /// a corrupt row (500), as on every unit door.
 pub async fn count_units(
     tx: &impl DBRunner,
+    backend: sea_orm::DbBackend,
     scope: &AccessScope,
     tenant: Uuid,
     filter: &approval_repo::UnitListFilter,
@@ -1207,7 +1218,7 @@ pub async fn count_units(
     let mut by_state = PricingApprovalUnitStateCounts::default();
     let mut by_kind = PricingApprovalUnitKindCounts::default();
     let mut total = 0_u64;
-    for row in approval_repo::count_units(tx, scope, tenant, filter).await? {
+    for row in approval_repo::count_units(tx, backend, scope, tenant, filter).await? {
         *match row.state {
             UnitState::Pending => &mut by_state.pending,
             UnitState::Approved => &mut by_state.approved,

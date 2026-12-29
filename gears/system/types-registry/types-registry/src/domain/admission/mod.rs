@@ -211,9 +211,12 @@ pub trait OperationDispatch: Send + Sync {
     /// The payload carries the UUID and nothing else — candidate content must
     /// never enter an outbox or dead-letter payload (SPEC T21).
     ///
-    /// The wake must be fired only *after* the acceptance transaction commits;
-    /// acceptance holds it across the commit and fires it, or drops it unfired on
-    /// rollback. The dispatch parks nothing across the commit boundary.
+    /// The wake fires at the acceptance transaction's commit: on the [`DbTx`]
+    /// path the transaction collects it and fires it after it commits, so the
+    /// returned handle's `fire` is then a spent no-op. On a connection the
+    /// caller fires it by hand after the commit. Dropping the handle unfired
+    /// on rollback settles nothing either way. The dispatch parks nothing
+    /// across the commit boundary.
     ///
     /// # Errors
     /// [`OutboxError`] if the transport cannot enqueue; acceptance turns it into a

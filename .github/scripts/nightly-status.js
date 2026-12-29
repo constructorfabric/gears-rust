@@ -9,6 +9,7 @@ const WORKFLOWS = [
   { file: 'clippy-nightly.yml', label: 'Clippy (full feature matrix)' },
   { file: 'macos-windows-tests.yml', label: 'macOS and Windows tests' },
   { file: 'shear-nightly.yml', label: 'Unused deps (cargo-shear)' },
+  { file: 'construct-eval-nightly.yml', label: 'Construct planner eval' },
 ];
 const TITLE = 'Nightly status';
 const NIGHTS = 14;

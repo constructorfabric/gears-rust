@@ -452,6 +452,25 @@ pub fn build_cursor_for_model<E: EntityTrait>(
 
 /* ---------- Expr (AST) -> Condition ---------- */
 
+/// Joins conditions with OR (`any`) or AND as a balanced tree.
+///
+/// `sea-query` renders a list of conditions as a chain that is as deep as the list is
+/// long. That needs stack for each condition, and `SQLite` refuses an expression deeper
+/// than 1000 levels.
+pub(super) fn join_balanced(any: bool, mut parts: Vec<Condition>) -> Condition {
+    let base = if any {
+        Condition::any()
+    } else {
+        Condition::all()
+    };
+    if parts.len() <= 2 {
+        return parts.into_iter().fold(base, Condition::add);
+    }
+    let right = parts.split_off(parts.len().div_ceil(2));
+    base.add(join_balanced(any, parts))
+        .add(join_balanced(any, right))
+}
+
 /// Convert an `OData` filter expression AST to a `SeaORM` Condition.
 ///
 /// # Errors
@@ -463,24 +482,44 @@ pub fn expr_to_condition<E: EntityTrait>(
 where
     E::Column: ColumnTrait + Copy,
 {
-    use core::CompareOperator as Op;
     use core::Expr as X;
 
-    Ok(match expr {
-        X::And(a, b) => {
-            let left = expr_to_condition::<E>(a, fmap)?;
-            let right = expr_to_condition::<E>(b, fmap)?;
-            Condition::all().add(left).add(right) // AND
-        }
-        X::Or(a, b) => {
-            let left = expr_to_condition::<E>(a, fmap)?;
-            let right = expr_to_condition::<E>(b, fmap)?;
-            Condition::any().add(left).add(right) // OR
-        }
+    let (first, rest) = expr.split_chain();
+    let mut condition = match first {
         X::Not(x) => {
             let inner = expr_to_condition::<E>(x, fmap)?;
             Condition::all().add(inner).not()
         }
+        predicate => predicate_to_condition::<E>(predicate, fmap)?,
+    };
+
+    // Operands joined by the same operator become one balanced condition, which is the
+    // first operand of the next operator.
+    for run in rest.chunk_by(|(a, _), (b, _)| a == b) {
+        let any = run[0].0 == core::LogicalOperator::Or;
+        let mut parts = vec![condition];
+        for (_, operand) in run {
+            parts.push(expr_to_condition::<E>(operand, fmap)?);
+        }
+        condition = join_balanced(any, parts);
+    }
+    Ok(condition)
+}
+
+/// Converts an expression without logical operators. It is a function of its own, so
+/// its large stack frame is not repeated for each nested level.
+fn predicate_to_condition<E: EntityTrait>(
+    expr: &core::Expr,
+    fmap: &FieldMap<E>,
+) -> ODataBuildResult<Condition>
+where
+    E::Column: ColumnTrait + Copy,
+{
+    use core::CompareOperator as Op;
+    use core::Expr as X;
+
+    Ok(match expr {
+        X::And(..) | X::Or(..) | X::Not(_) => return expr_to_condition::<E>(expr, fmap),
 
         // Identifier op Value
         X::Compare(lhs, op, rhs) => {

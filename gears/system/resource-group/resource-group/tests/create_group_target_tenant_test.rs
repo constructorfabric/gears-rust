@@ -625,7 +625,7 @@ async fn empty_scope_cannot_create_memberships() {
         .create_type_unscoped(CreateTypeRequest {
             code: format!(
                 "{}x.test.emptygroup.i{}.v1~",
-                toolkit_gts::gts_id!("cf.core.rg.group.v1~"),
+                toolkit_gts::gts_id!("cf.core.rg.group.v2~"),
                 Uuid::now_v7().as_simple()
             ),
             can_be_root: true,
@@ -656,6 +656,7 @@ async fn empty_scope_cannot_create_memberships() {
             Arc::new(GroupRepository),
             common::make_types_catalog(),
             Arc::new(MembershipRepository),
+            Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
         );
         let added = memberships
             .add_membership(&ctx, group.id, &member_type.code, "new")
@@ -700,7 +701,7 @@ async fn empty_scope_lists_succeed_and_still_validate_user_filters() {
         .create_type_unscoped(CreateTypeRequest {
             code: format!(
                 "{}x.test.emptylistgroup.i{}.v1~",
-                toolkit_gts::gts_id!("cf.core.rg.group.v1~"),
+                toolkit_gts::gts_id!("cf.core.rg.group.v2~"),
                 Uuid::now_v7().as_simple()
             ),
             can_be_root: true,
@@ -733,6 +734,7 @@ async fn empty_scope_lists_succeed_and_still_validate_user_filters() {
             Arc::new(GroupRepository),
             common::make_types_catalog(),
             Arc::new(MembershipRepository),
+            Arc::new(resource_group::domain::membership_guard::AdmitAllMembershipGuards),
         );
         // The seeded membership matches the user filter, so only the empty
         // scope can hide it.

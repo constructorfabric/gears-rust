@@ -30,7 +30,10 @@ impl MigrationTrait for Migration {
     }
 }
 
-async fn rename_group_prefix(
+/// Rename every dictionary entry under `old` to the same suffix under `new`,
+/// keeping its key, so the groups and memberships that reference it follow.
+/// Refuses before writing when a target exists already or would be too long.
+pub(super) async fn rename_group_prefix(
     manager: &SchemaManager<'_>,
     old: &'static str,
     new: &'static str,

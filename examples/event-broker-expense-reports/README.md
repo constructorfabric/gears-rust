@@ -81,6 +81,29 @@ cluster --DSN--> postgres (database cluster)
 keycloak --JDBC store--> postgres (database keycloak)
 ```
 
+### AuthN for the reports service
+
+The Compose image and process tests build `reports-oop` with `oidc-authn`, the default
+feature. This links the resolver and OIDC plugin into the binary. The reports gear
+consumes `AuthNResolverApi` in both roles. After client wiring, the API installs the
+listener's bearer authenticator if one is missing. The worker uses the client to
+validate each tenant's first token. It still obtains and refreshes tokens directly
+at the configured issuer.
+
+To use a remote resolver, build from the workspace root with
+`cargo build -p reports --bin reports-oop --no-default-features`. In both service
+configurations, remove the local `gears.authn-resolver` and `gears.oidc-authn-plugin`
+blocks. Configure the remote resolver to serve its internal REST API and trust
+the same issuer, audience and claim mappings. Keep the worker's issuer and CA
+settings. The reports process presents its `oop_http.internal_auth` credential
+to the resolver, and the SDK requires HTTPS by default.
+
+For the demo's shared-secret environment, set
+`gears.reports.clients.consumes.authn-resolver.endpoint` to a trusted HTTPS URL
+alongside the existing registry and PDP endpoints. In deployments with trusted
+Directory registration, omit the override to discover `authn-resolver` and gate
+readiness on its registration.
+
 ## Run it
 
 The stack lives in `deploy/compose/`; run its commands from there.
@@ -161,8 +184,7 @@ examples/event-broker-expense-reports/
       demo/                  # the auto and manual demos that drive this stack
     docker/                  # event-broker-expense-reports.Dockerfile and event-broker-expense-reports.Dockerfile.dockerignore (the one image)
   testing/
-    process-tests/           # the example's processes together on loopback, no Docker
-    test-idp/                # HTTPS OIDC provider double for those tests and the worker sign-in tests
+    test-idp/                # HTTPS OIDC provider double for the worker sign-in tests
 ```
 
 `reports/reports-sdk` holds only the events other gears consume. A full gear SDK also carries what other gears call, an API trait for the reports service and its REST client; the example leaves them out to keep the reading short.
@@ -256,10 +278,6 @@ Occasional warnings that are expected:
   reconciler` warning right after a report commit: a failed commit dropped a
   combined wake here. Harmless in this example: no row was committed and
   nothing waits.
-- The submit timing `WARNING: ... p95 ... is above ... ms` line: expected on
-  today's event broker until its ingest outbox pacing changes
-  (constructorfabric/gears-rust#6222); the measurement lines around it appear
-  in every run of the latency test.
 - A failed feed open logs `feed closed; consumers stopped, groups deleted`
   without a preceding `feed opened`: the close path cleans up what the open
   had already built.
@@ -309,6 +327,7 @@ Every log line the reports service emits:
 | `page file not served: the api cannot read it` (error) | the page file could not be read; the caller gets 500 |
 | `worker start failed; trying again` (warn) | a worker tenant's setup failed; it retries |
 | `worker service token refused by the identity provider` (warn) | Keycloak refused a client-credentials token request |
+| `worker sign-in failed` (warn) | Check `kind`. A rejected token or identity mismatch gives `not-accepted`. Pending discovery, a resolver outage or a resolver deadline gives `authn-unavailable`. Other resolver errors give `authn-failed`. An IdP transport failure or the overall sign-in timeout gives `unreachable`. An unusable IdP response or a failure to build the token provider or broker client gives `invalid-response`. |
 | `worker joined its group` | a tenant's consumer joined its group |
 | `worker ready: every tenant consumer joined` | the worker reports itself ready |
 | `partitions reassigned` | a tenant's consumer reads a different partition set now |

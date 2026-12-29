@@ -269,29 +269,37 @@ async fn a_dead_letter_record_over_the_payload_limit_is_a_dead_letter_outbox_err
         .build();
     let mut record = dead_letter_record(14);
     record.payload = serde_json::json!({ "blob": "x".repeat(70_000) });
-    let size = DeadLetterEnvelope::from_record(record.clone())
-        .to_vec()
-        .expect("envelope serializes")
-        .len();
+    let mut envelope = DeadLetterEnvelope::from_record(record.clone());
 
     let err = helper
         .enqueue(&conn, record)
         .await
         .expect_err("an oversized envelope should fail");
 
+    let Some(&OutboxError::PayloadTooLarge { size, max: 65_536 }) =
+        first_in_chain::<OutboxError>(&err)
+    else {
+        panic!("expected a PayloadTooLarge OutboxError in the chain of {err:?}");
+    };
+    // `enqueue` stamps `parked_at` itself, and a time is written with 0, 3, 6
+    // or 9 fraction digits, so the record has one of these four sizes.
+    let sizes = [
+        "2026-01-02T03:04:05Z",
+        "2026-01-02T03:04:05.123Z",
+        "2026-01-02T03:04:05.123456Z",
+        "2026-01-02T03:04:05.123456789Z",
+    ]
+    .map(|parked_at| {
+        envelope.parked_at = parked_at.parse().expect("timestamp parses");
+        envelope.to_vec().expect("envelope serializes").len()
+    });
+    assert!(sizes.contains(&size), "size {size} is not one of {sizes:?}");
     assert_eq!(
         (err.kind(), err.to_string()),
         (
             "Outbox",
             format!("dead-letter outbox: payload size {size} exceeds maximum 65536")
         )
-    );
-    let Some(outbox) = first_in_chain::<OutboxError>(&err) else {
-        panic!("expected an OutboxError in the chain of {err:?}");
-    };
-    assert!(
-        matches!(outbox, OutboxError::PayloadTooLarge { size: s, max: 65_536 } if *s == size),
-        "{outbox:?}"
     );
     handle.stop().await;
 }

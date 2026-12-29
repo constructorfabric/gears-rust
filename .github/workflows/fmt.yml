@@ -59,3 +59,11 @@ jobs:
 
       - name: cargo fmt (check)
         run: make fmt
+
+      - name: Hint that the git hooks catch this
+        if: failure() && github.event_name == 'pull_request'
+        uses: ./.github/actions/hooks-hint
+        with:
+          check: cargo fmt
+          hook: pre-commit
+          reproduce: make fmt

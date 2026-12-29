@@ -13,7 +13,7 @@ use crate::domain::ssrf::{SsrfGuard, SsrfPolicy};
 
 use super::*;
 use crate::domain::test_support::{
-    MockCredStoreClient, MockTenantResolverClient, UnavailableStorage, allow_all_enforcer,
+    MockCredStoreClient, MockTenantResolverClient, UnavailableStorage, allow_all_enforcer, cs_error,
 };
 use crate::infra::storage::{InMemoryRouteRepo, InMemoryUpstreamRepo};
 use oagw_sdk::HTTP_PROTOCOL_ID;
@@ -3058,32 +3058,37 @@ async fn bind_maps_not_found_error_to_secret_ref_not_accessible() {
 /// the credential store's error quotes it.
 #[tokio::test]
 #[tracing_test::traced_test]
-async fn secret_ref_check_maps_a_credstore_outage_to_internal() {
-    use credstore_sdk::CredStoreError;
-    type MakeError = fn() -> CredStoreError;
+async fn secret_ref_check_tells_an_outage_a_secret_not_served_and_a_bad_reference_apart() {
+    use toolkit_canonical_errors::CanonicalError;
+    type MakeError = fn() -> CanonicalError;
+    enum Expected {
+        Outage,
+        NotAccessible,
+        Refused,
+    }
 
-    let cases: [(MakeError, bool); 5] = [
+    let cases: [(MakeError, Expected); 6] = [
         (
-            || CredStoreError::Internal("store failed reading my-key".into()),
-            true,
+            || cs_error::unavailable("my-key: backend down", None),
+            Expected::Outage,
         ),
         (
-            || CredStoreError::ServiceUnavailable {
-                detail: "my-key: backend down".into(),
-                retry_after: None,
-            },
-            true,
+            || cs_error::unavailable("no storage plugin registered", None),
+            Expected::Outage,
         ),
-        (|| CredStoreError::NoPluginAvailable, true),
-        (|| CredStoreError::AccessDenied, false),
+        (cs_error::permission_denied, Expected::NotAccessible),
+        (cs_error::secret_expired, Expected::NotAccessible),
+        // A stored value that is lost: permanent for this secret only.
         (
-            || CredStoreError::InvalidSecretRef {
-                reason: "my-key is malformed".into(),
-            },
-            false,
+            || cs_error::internal("store failed reading my-key"),
+            Expected::NotAccessible,
+        ),
+        (
+            || cs_error::invalid_ref("my-key is malformed"),
+            Expected::Refused,
         ),
     ];
-    for (error, outage) in cases {
+    for (error, expected) in cases {
         let svc = ControlPlaneServiceImpl::new(
             Arc::new(InMemoryUpstreamRepo::new()),
             Arc::new(InMemoryRouteRepo::new()),
@@ -3099,21 +3104,29 @@ async fn secret_ref_check_maps_a_credstore_outage_to_internal() {
             .create_upstream(&test_ctx(Uuid::new_v4()), req)
             .await
             .unwrap_err();
-        if outage {
-            assert!(matches!(err, DomainError::Internal { .. }), "{err:?}");
-        } else {
-            match &err {
-                DomainError::Validation { field, reason, .. } => {
-                    assert_eq!(*field, "auth.config.secret_ref");
-                    assert_eq!(*reason, oagw_sdk::field::VALIDATION);
-                }
-                other => panic!("expected a validation error, got {other:?}"),
+        let text = match (&expected, &err) {
+            (Expected::Outage, DomainError::Internal { message }) => message,
+            (
+                Expected::NotAccessible,
+                DomainError::SecretRefNotAccessible { field, detail, .. },
+            ) => {
+                assert_eq!(*field, "auth.config.secret_ref");
+                detail
             }
-        }
-        let text = match &err {
-            DomainError::Internal { message } => message,
-            DomainError::Validation { detail, .. } => detail,
-            other => panic!("unexpected {other:?}"),
+            (
+                Expected::Refused,
+                DomainError::Validation {
+                    field,
+                    reason,
+                    detail,
+                    ..
+                },
+            ) => {
+                assert_eq!(*field, "auth.config.secret_ref");
+                assert_eq!(*reason, oagw_sdk::field::VALIDATION);
+                detail
+            }
+            (_, other) => panic!("unexpected {other:?}"),
         };
         assert!(!text.contains("my-key"), "{text}");
     }
@@ -3131,7 +3144,7 @@ async fn malformed_secret_ref_is_rejected_before_the_credstore_is_asked() {
         Arc::new(MockTenantResolverClient::single_tenant()),
         allow_all_enforcer(),
         Arc::new(crate::domain::test_support::ErroringCredStore(|| {
-            credstore_sdk::CredStoreError::NoPluginAvailable
+            cs_error::unavailable("no storage plugin registered", None)
         })),
         Arc::new(SsrfGuard::disabled()),
         None,

@@ -24,13 +24,10 @@ use crate::infra::chain_cache::ChainCache;
 use crate::infra::credstore::CredStoreSecretRefSource;
 use crate::infra::types_registry::TypesRegistrySchemaSource;
 
-// `credstore` joins `deps` at the credstore v2 switch (gears/credstore/v2/plan.md);
-// until then the V2 client is looked up lazily and writes that bind a new
-// `secret_ref` fail closed.
 #[toolkit::consumes(contract = types_registry_sdk::TypesRegistryApi, from = "types-registry")]
 #[toolkit::gear(
     name = "model-registry",
-    deps = [authz_resolver, tenant_resolver, types_registry],
+    deps = [authz_resolver, tenant_resolver, types_registry, credstore],
     capabilities = [rest, db]
 )]
 pub struct ModelRegistryGear {

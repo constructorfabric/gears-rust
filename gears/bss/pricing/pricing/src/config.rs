@@ -6,6 +6,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 #[derive(Debug, Clone, Default, serde::Deserialize)]
 #[serde(default)]
 pub struct BssPricingConfig {
+    /// Resource limits shared by assessment and admission.
+    pub commercial_reads: CommercialReads,
     /// Versioned duration observed when issuing an acceptance.
     pub seller_hold_policy: SellerHoldPolicy,
     /// Posting scales, by code, of the currency codes this deployment prices in that have no ISO
@@ -36,3 +38,22 @@ const DAY: NonZeroU32 = match NonZeroU32::new(86_400) {
     Some(value) => value,
     None => unreachable!(),
 };
+
+/// Deployment limits for the commercial read path (D-568).
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CommercialReads {
+    /// Cumulative wall time spent waiting on Products during one assessment.
+    pub products_timeout_ms: NonZeroU32,
+    /// Keep this at or below the configured resolver `batch.max_items`.
+    pub pdp_batch_size: std::num::NonZeroUsize,
+}
+
+impl Default for CommercialReads {
+    fn default() -> Self {
+        Self {
+            products_timeout_ms: NonZeroU32::new(250).unwrap_or(NonZeroU32::MIN),
+            pdp_batch_size: std::num::NonZeroUsize::new(100).unwrap_or(std::num::NonZeroUsize::MIN),
+        }
+    }
+}

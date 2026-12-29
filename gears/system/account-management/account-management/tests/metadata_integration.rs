@@ -99,7 +99,8 @@ async fn create_active_child(
         tenant_type_uuid: Uuid::from_u128(0xAA),
         depth,
     };
-    h.repo
+    let inserted = h
+        .repo
         .insert_provisioning(&allow_all(), &new)
         .await
         .expect("insert_provisioning");
@@ -115,7 +116,13 @@ async fn create_active_child(
         &ancestor_chain,
     );
     h.repo
-        .activate_tenant(&allow_all(), tenant_id, &closure_rows, None)
+        .activate_tenant(
+            &allow_all(),
+            tenant_id,
+            inserted.created_at,
+            &closure_rows,
+            None,
+        )
         .await
         .expect("activate_tenant");
 }
@@ -483,7 +490,7 @@ async fn hard_delete_cascades_metadata_rows_for_target_tenant_only() {
     // branch on `tenant_metadata` inside the same TX as the tenant-row
     // delete.
     h.repo
-        .hard_delete_one(&allow_all(), target, worker)
+        .hard_delete_one(&allow_all(), target, worker, false)
         .await
         .expect("hard_delete_one");
 

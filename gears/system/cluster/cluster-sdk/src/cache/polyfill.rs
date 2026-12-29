@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cache::backend::ClusterCacheBackend;
-use crate::cache::types::CacheEvent;
-use crate::cache::watch::{CacheWatch, CacheWatchEvent, CacheWatchSender};
+use crate::cache::types::{CacheEntry, CacheEvent};
+use crate::cache::watch::{CacheWatch, CacheWatchEvent, CacheWatchSender, MAX_WATCH_VALUE_BYTES};
 use crate::error::{ClusterError, ProviderErrorKind};
 
 /// In-flight buffer for the synthesized watch. Generous so a burst of diffs in
@@ -81,6 +81,29 @@ impl PollingPrefixWatch {
         prefix: &str,
         interval: Duration,
     ) -> CacheWatch {
+        Self::spawn_inner(cache, prefix, None, interval)
+    }
+
+    /// Like [`spawn`](Self::spawn), attaching small current entries to changes
+    /// under `value_prefix`. The diff uses the same reads as the key-only watch
+    /// and also detects a replacement whose version was reused if its retained
+    /// value differs. Prefixes use the same key space as the supplied cache.
+    #[must_use]
+    pub fn spawn_with_values(
+        cache: Arc<dyn ClusterCacheBackend>,
+        prefix: &str,
+        value_prefix: &str,
+        interval: Duration,
+    ) -> CacheWatch {
+        Self::spawn_inner(cache, prefix, Some(value_prefix), interval)
+    }
+
+    fn spawn_inner(
+        cache: Arc<dyn ClusterCacheBackend>,
+        prefix: &str,
+        value_prefix: Option<&str>,
+        interval: Duration,
+    ) -> CacheWatch {
         let (sender, watch) = CacheWatch::channel(POLL_BUFFER);
         if interval.is_zero() {
             tokio::spawn(async move {
@@ -96,7 +119,8 @@ impl PollingPrefixWatch {
             });
         } else {
             let prefix = prefix.to_owned();
-            tokio::spawn(poll_loop(cache, prefix, interval, sender));
+            let value_prefix = value_prefix.map(str::to_owned);
+            tokio::spawn(poll_loop(cache, prefix, value_prefix, interval, sender));
         }
         watch
     }
@@ -107,6 +131,7 @@ impl PollingPrefixWatch {
 async fn poll_loop(
     cache: Arc<dyn ClusterCacheBackend>,
     prefix: String,
+    value_prefix: Option<String>,
     interval: Duration,
     sender: CacheWatchSender,
 ) {
@@ -114,8 +139,7 @@ async fn poll_loop(
     // If a slow snapshot (large keyspace × N+1 round-trips) overruns the
     // interval, pace the next tick rather than firing a catch-up burst.
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // key -> last observed version.
-    let mut previous: HashMap<String, u64> = HashMap::new();
+    let mut previous: HashMap<String, ObservedEntry> = HashMap::new();
     loop {
         ticker.tick().await;
         // Stop if the consumer dropped the watch. Checked every tick — not only
@@ -124,7 +148,7 @@ async fn poll_loop(
         if sender.is_closed() {
             return;
         }
-        let current = match snapshot(&cache, &prefix).await {
+        let current = match snapshot(&cache, &prefix, value_prefix.as_deref()).await {
             Ok(snapshot) => snapshot,
             Err(err) => {
                 // Surface a terminal error and stop, like a closed native watch.
@@ -132,17 +156,22 @@ async fn poll_loop(
                 return;
             }
         };
-        // New or version-bumped keys → Changed.
-        for (key, version) in &current {
-            if previous.get(key) != Some(version)
-                && sender
-                    .send(CacheWatchEvent::Event(CacheEvent::Changed {
-                        key: key.clone(),
-                    }))
-                    .await
-                    .is_err()
-            {
-                return;
+        for (key, entry) in &current {
+            if previous.get(key) != Some(entry) {
+                let key = key.clone();
+                let event = match &entry.value {
+                    Some(value) => CacheWatchEvent::ChangedWithValue {
+                        key,
+                        entry: CacheEntry {
+                            value: value.clone(),
+                            version: entry.version,
+                        },
+                    },
+                    None => CacheWatchEvent::Event(CacheEvent::Changed { key }),
+                };
+                if sender.send(event).await.is_err() {
+                    return;
+                }
             }
         }
         // Keys that disappeared since the previous listing → Deleted.
@@ -166,14 +195,22 @@ async fn poll_loop(
 /// task fan-out so a large keyspace does not exhaust the thread pool.
 const SNAPSHOT_CONCURRENCY: usize = 32;
 
-/// Lists the keys under `prefix` and reads each key's current version
+#[derive(PartialEq, Eq)]
+struct ObservedEntry {
+    version: u64,
+    // Preserve only selected small values for diffing and event delivery.
+    value: Option<Vec<u8>>,
+}
+
+/// Lists the keys under `prefix` and reads each key's current entry
 /// concurrently, bounded to [`SNAPSHOT_CONCURRENCY`] in-flight gets at a time.
 /// A key that vanishes between the scan and its `get` is simply omitted from
 /// the snapshot.
 async fn snapshot(
     cache: &Arc<dyn ClusterCacheBackend>,
     prefix: &str,
-) -> Result<HashMap<String, u64>, ClusterError> {
+    value_prefix: Option<&str>,
+) -> Result<HashMap<String, ObservedEntry>, ClusterError> {
     let keys = cache.scan_prefix(prefix).await?;
     let sem = Arc::new(tokio::sync::Semaphore::new(SNAPSHOT_CONCURRENCY));
     let handles: Vec<_> = keys
@@ -181,18 +218,23 @@ async fn snapshot(
         .map(|key| {
             let cache = Arc::clone(cache);
             let sem = Arc::clone(&sem);
+            let wants_value = value_prefix.is_some_and(|prefix| key.starts_with(prefix));
             tokio::spawn(async move {
                 let _permit = sem.acquire_owned().await;
-                let result = cache.get(&key).await;
-                result.map(|opt| (key, opt.map(|e| e.version)))
+                let entry = cache.get(&key).await?.map(|entry| ObservedEntry {
+                    version: entry.version,
+                    value: (wants_value && entry.value.len() <= MAX_WATCH_VALUE_BYTES)
+                        .then_some(entry.value),
+                });
+                Ok::<_, ClusterError>((key, entry))
             })
         })
         .collect();
     let mut snapshot = HashMap::with_capacity(handles.len());
     for handle in handles {
         match handle.await {
-            Ok(Ok((key, Some(version)))) => {
-                snapshot.insert(key, version);
+            Ok(Ok((key, Some(entry)))) => {
+                snapshot.insert(key, entry);
             }
             Ok(Ok((_, None))) => {}
             Ok(Err(err)) => return Err(err),

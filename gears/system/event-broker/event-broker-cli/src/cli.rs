@@ -18,7 +18,9 @@ use crate::transport::{CallLog, RawBrokerUrl};
 
 /// eventctl: command-line client for the Event Broker.
 #[derive(Debug, Parser)]
-#[command(name = "eventctl", version)]
+// `bin_name` keeps usage text the same on every platform: without it, clap
+// takes argv[0] and prints `eventctl.exe` on Windows.
+#[command(name = "eventctl", bin_name = "eventctl", version)]
 pub struct Cli {
     #[command(flatten)]
     pub global: GlobalArgs,

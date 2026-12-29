@@ -52,9 +52,11 @@ pub struct Notifier {
 
 impl Notifier {
     /// Collect one page of mail. Returns how many completions were delivered,
-    /// or the failure that stopped it. A failure must reach the worker loop:
-    /// swallowing it would clear the backoff, so a database outage would be a
-    /// failing query and a warning every 100ms with no escalation at all.
+    /// or the failure that stopped it. A failure must reach the worker loop,
+    /// which runs the pass again after about 100 ms, doubling up to 30 s. A
+    /// swallowed one would count as a pass without mail: in a database outage
+    /// the notifier would then query and warn at its normal pace, 100 ms
+    /// widening to 2 s, for as long as a caller waits.
     ///
     /// Not cancel-safe at the claim boundary: `claim_trace_mail_alone` commits
     /// the delivered stamp before the in-process `deliver`, so dropping this
