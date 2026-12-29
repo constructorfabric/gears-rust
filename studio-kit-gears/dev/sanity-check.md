@@ -28,7 +28,7 @@ only `<WORKTREE_PATH>` with the current worktree's absolute path. Every agent mu
 told explicitly: **read-only except where a scenario says otherwise; never run a git
 command that mutates state (checkout/branch/commit/stash/reset) in a shared worktree
 without first confirming no other session is using it.** Collect results into the
-result table in [Reporting](#reporting) below.
+run's report, in the table that [Reporting](#reporting) below gives as a template.
 
 **Isolation note (confirmed, not hypothetical — see PR #5326's history)**: Scenarios 4-7
 involve checking out a branch/commit or making a reversible edit, so dispatch them with
