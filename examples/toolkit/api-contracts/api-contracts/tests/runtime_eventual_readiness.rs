@@ -219,6 +219,8 @@ async fn consumer_resolves_provider_through_runtime_phases() {
     let dir: Arc<dyn DirectoryClient> = Arc::new(ManagerDirectoryClient::new(gear_mgr));
     let hub = Arc::new(ClientHub::new());
     hub.register::<dyn DirectoryClient>(dir);
+    #[cfg(feature = "grpc-server")]
+    with_local_authn(&hub);
 
     let cancel = CancellationToken::new();
     let runtime = HostRuntime::new(
@@ -289,4 +291,13 @@ async fn consumer_resolves_provider_through_runtime_phases() {
     }
 
     tokio::time::timeout(Duration::from_secs(5), run).await.ok();
+}
+
+/// With `grpc-server`, the linked `api-contracts-grpc` gear consumes
+/// `AuthNResolverApi`. A local resolver keeps readiness independent of the directory.
+#[cfg(feature = "grpc-server")]
+fn with_local_authn(hub: &ClientHub) {
+    hub.register::<dyn authn_resolver_sdk::AuthNResolverApi>(Arc::new(
+        authn_resolver_sdk::testing::MockAuthNResolver::new(),
+    ));
 }

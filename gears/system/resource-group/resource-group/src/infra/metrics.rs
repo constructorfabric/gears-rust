@@ -15,7 +15,7 @@
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram, Meter};
 
-use crate::domain::metrics::{Operation, Outcome, RgMetricsPort};
+use crate::domain::metrics::{GuardOutcome, Operation, Outcome, RgMetricsPort};
 
 /// Meter / instrumentation scope name.
 pub(crate) const METER_NAME: &str = "resource-group";
@@ -26,6 +26,7 @@ const RG_SUBTREE_NODES: &str = "rg_subtree_nodes";
 const RG_CLOSURE_ROWS_WRITTEN: &str = "rg_closure_rows_written";
 const RG_ISOLATION_ESCALATION: &str = "rg_isolation_escalation_total";
 const RG_METADATA_VALIDATION_DURATION: &str = "rg_metadata_validation_duration_seconds";
+pub(crate) const RG_MEMBERSHIP_GUARD_OUTCOMES: &str = "rg_membership_guard_outcomes_total";
 
 /// OpenTelemetry-backed metrics handle for resource-group.
 pub struct RgMetricsMeter {
@@ -34,6 +35,7 @@ pub struct RgMetricsMeter {
     closure_rows_written: Histogram<u64>,
     isolation_escalation: Counter<u64>,
     metadata_validation_duration: Histogram<f64>,
+    membership_guard_outcomes: Counter<u64>,
 }
 
 impl std::fmt::Debug for RgMetricsMeter {
@@ -82,6 +84,13 @@ impl RgMetricsMeter {
                      transaction.",
                 )
                 .build(),
+            membership_guard_outcomes: meter
+                .u64_counter(RG_MEMBERSHIP_GUARD_OUTCOMES)
+                .with_description(
+                    "Answers of membership guards to membership additions, by guard \
+                     instance and outcome.",
+                )
+                .build(),
         }
     }
 
@@ -121,6 +130,16 @@ impl RgMetricsPort for RgMetricsMeter {
     fn metadata_validation_duration(&self, operation: Operation, seconds: f64) {
         self.metadata_validation_duration
             .record(seconds, &[KeyValue::new("operation", operation.as_str())]);
+    }
+
+    fn membership_guard_outcome(&self, guard: &str, outcome: GuardOutcome) {
+        self.membership_guard_outcomes.add(
+            1,
+            &[
+                KeyValue::new("guard", guard.to_owned()),
+                KeyValue::new("outcome", outcome.as_str()),
+            ],
+        );
     }
 }
 

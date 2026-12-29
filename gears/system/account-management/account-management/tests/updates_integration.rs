@@ -1,6 +1,7 @@
 //! Integration tests for the `TenantRepoImpl` update paths in
 //! `repo_impl/updates.rs` — `update_tenant_mutable`, `set_status`,
-//! `schedule_deletion`, and `load_ancestor_chain_through_parent`.
+//! `erase_tenant_name`, `schedule_deletion`, and
+//! `load_ancestor_chain_through_parent`.
 //!
 //! `lifecycle_integration.rs` covers the happy status-flip / soft-delete
 //! paths; this suite targets the **guard and edge branches** those
@@ -150,6 +151,154 @@ async fn update_tenant_mutable_renames() {
 }
 
 // =====================================================================
+// erase_tenant_name
+// =====================================================================
+
+#[tokio::test]
+async fn erase_tenant_name_not_found() {
+    let h = setup_sqlite().await.expect("setup");
+    let err = h
+        .repo
+        .erase_tenant_name(&allow_all(), Uuid::new_v4(), now())
+        .await
+        .expect_err("missing tenant must error");
+    assert!(matches!(err, DomainError::NotFound { .. }), "got {err:?}");
+}
+
+#[tokio::test]
+async fn erase_tenant_name_rejects_every_status_but_deleted() {
+    let h = setup_sqlite().await.expect("setup");
+    let root = Uuid::new_v4();
+    insert_tenant(&h.provider, root, None, "root", ACTIVE, false, 0)
+        .await
+        .expect("seed root");
+    let suspended = Uuid::new_v4();
+    insert_tenant(
+        &h.provider,
+        suspended,
+        Some(root),
+        "susp",
+        SUSPENDED,
+        false,
+        1,
+    )
+    .await
+    .expect("seed suspended");
+    let provisioning = Uuid::new_v4();
+    insert_provisioning_tenant(
+        &h.provider,
+        provisioning,
+        Some(root),
+        "prov",
+        1,
+        now(),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("seed provisioning");
+
+    for (id, name) in [(root, "root"), (suspended, "susp"), (provisioning, "prov")] {
+        let err = h
+            .repo
+            .erase_tenant_name(&allow_all(), id, now())
+            .await
+            .expect_err("only a deleted tenant can be erased");
+        assert!(
+            matches!(err, DomainError::Conflict { .. }),
+            "{name}: got {err:?}"
+        );
+        let row = fetch_tenant(&h.provider, id).await.unwrap().unwrap();
+        assert_eq!(row.name, name, "{name}: the name is untouched");
+    }
+}
+
+#[tokio::test]
+async fn erase_tenant_name_replaces_the_name_with_the_id_and_nothing_else() {
+    let h = setup_sqlite().await.expect("setup");
+    let id = Uuid::new_v4();
+    let deleted_at = now() - time::Duration::hours(5);
+    insert_deleted_tenant(
+        &h.provider,
+        id,
+        None,
+        "Jane Doe Consulting",
+        0,
+        deleted_at,
+        Some(120),
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("seed tombstone");
+    let before = fetch_tenant(&h.provider, id).await.unwrap().unwrap();
+    let erased_at = before.updated_at + time::Duration::seconds(1);
+
+    let out = h
+        .repo
+        .erase_tenant_name(&allow_all(), id, erased_at)
+        .await
+        .expect("erase");
+
+    assert_eq!(out.name, id.to_string());
+    assert_eq!(out.status, TenantStatus::Deleted);
+    let after = fetch_tenant(&h.provider, id).await.unwrap().unwrap();
+    assert_eq!(after.name, id.to_string());
+    assert_eq!(after.status, DELETED);
+    assert_eq!(after.updated_at, erased_at);
+    assert_eq!(
+        after.deleted_at.map(OffsetDateTime::unix_timestamp),
+        Some(deleted_at.unix_timestamp()),
+        "the deletion instant is kept"
+    );
+    assert_eq!(
+        after.retention_window_secs,
+        Some(120),
+        "the retention window is kept"
+    );
+}
+
+#[tokio::test]
+async fn erase_tenant_name_on_an_erased_tenant_is_a_noop() {
+    let h = setup_sqlite().await.expect("setup");
+    let id = Uuid::new_v4();
+    insert_deleted_tenant(
+        &h.provider,
+        id,
+        None,
+        "name",
+        0,
+        now(),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("seed tombstone");
+    h.repo
+        .erase_tenant_name(&allow_all(), id, now())
+        .await
+        .expect("first erase");
+    let before = fetch_tenant(&h.provider, id).await.unwrap().unwrap();
+
+    let out = h
+        .repo
+        .erase_tenant_name(&allow_all(), id, now() + time::Duration::hours(1))
+        .await
+        .expect("second erase");
+
+    assert_eq!(out.name, id.to_string());
+    let after = fetch_tenant(&h.provider, id).await.unwrap().unwrap();
+    assert_eq!(
+        before.updated_at, after.updated_at,
+        "a second erasure must not bump updated_at"
+    );
+}
+
+// =====================================================================
 // set_status
 // =====================================================================
 
@@ -164,7 +313,7 @@ async fn set_status_rejects_inadmissible_targets() {
     for target in [TenantStatus::Deleted, TenantStatus::Provisioning] {
         let err = h
             .repo
-            .set_status(&allow_all(), id, target, now())
+            .set_status(&allow_all(), id, false, target, now())
             .await
             .expect_err("inadmissible target");
         assert!(
@@ -179,7 +328,13 @@ async fn set_status_not_found() {
     let h = setup_sqlite().await.expect("setup");
     let err = h
         .repo
-        .set_status(&allow_all(), Uuid::new_v4(), TenantStatus::Suspended, now())
+        .set_status(
+            &allow_all(),
+            Uuid::new_v4(),
+            false,
+            TenantStatus::Suspended,
+            now(),
+        )
         .await
         .expect_err("missing");
     assert!(matches!(err, DomainError::NotFound { .. }), "got {err:?}");
@@ -220,14 +375,14 @@ async fn set_status_rejects_deleted_and_provisioning_current_state() {
 
     let e1 = h
         .repo
-        .set_status(&allow_all(), del, TenantStatus::Active, now())
+        .set_status(&allow_all(), del, false, TenantStatus::Active, now())
         .await
         .expect_err("deleted is terminal");
     assert!(matches!(e1, DomainError::Conflict { .. }), "got {e1:?}");
 
     let e2 = h
         .repo
-        .set_status(&allow_all(), prov, TenantStatus::Active, now())
+        .set_status(&allow_all(), prov, false, TenantStatus::Active, now())
         .await
         .expect_err("provisioning not transitionable");
     assert!(matches!(e2, DomainError::Conflict { .. }), "got {e2:?}");
@@ -244,7 +399,7 @@ async fn set_status_same_to_same_is_noop() {
 
     let out = h
         .repo
-        .set_status(&allow_all(), id, TenantStatus::Active, now())
+        .set_status(&allow_all(), id, false, TenantStatus::Active, now())
         .await
         .expect("same-to-same");
     assert_eq!(out.status, TenantStatus::Active);
@@ -253,6 +408,43 @@ async fn set_status_same_to_same_is_noop() {
         before.updated_at, after.updated_at,
         "no-op must not bump updated_at"
     );
+}
+
+/// The caller was authorized for the mode it read, and a conversion was committed since.
+#[tokio::test]
+async fn set_status_refuses_a_tenant_whose_mode_was_converted_meanwhile() {
+    for self_managed in [false, true] {
+        let h = setup_sqlite().await.expect("setup");
+        let id = Uuid::new_v4();
+        insert_tenant(&h.provider, id, None, "t", ACTIVE, self_managed, 0)
+            .await
+            .expect("seed");
+        insert_closure(&h.provider, id, id, 0, ACTIVE)
+            .await
+            .expect("closure self-row");
+
+        for target in [TenantStatus::Suspended, TenantStatus::Active] {
+            let err = h
+                .repo
+                .set_status(&allow_all(), id, !self_managed, target, now())
+                .await
+                .expect_err("authorized for the other mode");
+            assert!(matches!(err, DomainError::Aborted { .. }), "got {err:?}");
+        }
+        let row = fetch_tenant(&h.provider, id).await.unwrap().unwrap();
+        assert_eq!(row.status, ACTIVE, "nothing is written");
+
+        h.repo
+            .set_status(
+                &allow_all(),
+                id,
+                self_managed,
+                TenantStatus::Suspended,
+                now(),
+            )
+            .await
+            .expect("authorized for the mode the tenant has");
+    }
 }
 
 #[tokio::test]
@@ -268,7 +460,7 @@ async fn set_status_fails_when_closure_self_row_missing() {
 
     let err = h
         .repo
-        .set_status(&allow_all(), id, TenantStatus::Suspended, now())
+        .set_status(&allow_all(), id, false, TenantStatus::Suspended, now())
         .await
         .expect_err("missing self-row must fail the tx");
     assert!(matches!(err, DomainError::Internal { .. }), "got {err:?}");

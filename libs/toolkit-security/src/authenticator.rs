@@ -3,7 +3,7 @@
 //! [`BearerAuthenticator`] decouples the HTTP/gRPC transport layers from the
 //! concrete `AuthN` Resolver client. The transport only needs to hand a raw
 //! bearer token to an implementation and receive a reconstructed
-//! [`SecurityContext`] back. The concrete `AuthNResolverClient` adapter is
+//! [`SecurityContext`] back. The concrete `AuthNResolverApi` adapter is
 //! injected at the gear/bootstrap layer so neither `toolkit-http` nor
 //! `toolkit-transport-grpc` need to depend on the full `ToolKit` framework.
 //!
@@ -45,7 +45,7 @@ pub enum AuthNError {
 ///
 /// Implementations perform a full validation on every call — there is no
 /// trusted-peer fast path (zero-trust; see `cpt-cf-adr-two-plane-auth`). The transport layer
-/// stays generic over this trait; the concrete `AuthNResolverClient` adapter
+/// stays generic over this trait; the concrete `AuthNResolverApi` adapter
 /// is supplied at the gear/bootstrap layer.
 ///
 /// The returned future is `Send` so the trait can be used from Axum/Tower
@@ -91,7 +91,7 @@ impl<A: BearerAuthenticator> ErasedBearer for A {
 
 /// Injectable, object-safe tenant-plane authenticator.
 ///
-/// Wraps a concrete [`BearerAuthenticator`] (e.g. an `AuthNResolverClient`
+/// Wraps a concrete [`BearerAuthenticator`] (e.g. an `AuthNResolverApi`
 /// adapter) so it can be stored behind an `Arc` and registered in a
 /// `ClientHub` / handed to the `OoP` HTTP runtime. Lives in `toolkit-security`
 /// (a leaf crate, always available) so any gear can register the bridge without

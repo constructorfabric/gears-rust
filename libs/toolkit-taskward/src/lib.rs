@@ -40,18 +40,23 @@
 //!
 //! | Item | Role |
 //! |---|---|
-//! | [`WorkerAction`], [`Directive`] | One pass of work, and what happens next: `Proceed` (more to do), `Idle` (wait for a wakeup), `Sleep(d)` (wait up to `d`) |
+//! | [`WorkerAction`], [`Directive`] | One pass of work, and what happens next: `Proceed` (more to do), `Idle` (wait for a wakeup), `Sleep(d)` (wait up to `d`), `Backoff(d)` (wait all of `d`, whatever wakes it) |
 //! | [`WorkerBuilder`], [`WorkerTask`] | Assemble a worker from an action and its policies; `run()` is the loop |
 //! | [`poker`], [`Signal`], `Arc<Notify>` | Wakeup sources: a timer, a set of subjects, a bare event |
 //! | [`PacingConfig`] | Delay between back-to-back passes while the action returns `Proceed` |
 //! | [`Bulkhead`], [`ConcurrencyLimit`], [`BackoffConfig`] | A permit per pass from a shared pool, and an error backoff floor |
 //! | [`PanicPolicy`] | Whether a panicking pass ends the worker or counts as one more failure |
+//! | [`ErrorPolicy`] | What a failed pass does after its backoff: wait for a wakeup, or run again |
 //! | [`TaskSet`], [`stop_deadline`], [`DEFAULT_STOP_GRACE`] | Named tasks under one token, joined on shutdown; the bound on a pass still running at cancellation |
 //! | [`WorkerListener`], [`TracingListener`] | Lifecycle hooks for metrics and logs |
 //!
 //! A worker starts idle: its first pass runs on its first wakeup, not at
-//! spawn. A worker with no notifier never runs. After an error it also goes
-//! idle, so the retry needs a wakeup too - usually a timer.
+//! spawn. A worker with no notifier never runs. After an error it waits out
+//! its bulkhead backoff. Under `ErrorPolicy::Retry` it waits the whole
+//! backoff, at least 1 ms, from the end of the failed pass, then runs it
+//! again. By default it waits out what is left of the backoff from the start
+//! of the failed pass, then waits for its next wakeup. A wakeup that comes
+//! during `Backoff(d)` does not end it; the worker serves it afterwards.
 //!
 //! # Example
 //!
@@ -111,5 +116,7 @@ pub use listener::{TracingListener, WorkerListener};
 pub use pacing::PacingConfig;
 pub use poker::poker;
 pub use signal::Signal;
-pub use task::{DEFAULT_STOP_GRACE, PanicPolicy, WorkerBuilder, WorkerTask, stop_deadline};
+pub use task::{
+    DEFAULT_STOP_GRACE, ErrorPolicy, PanicPolicy, WorkerBuilder, WorkerTask, stop_deadline,
+};
 pub use task_set::TaskSet;

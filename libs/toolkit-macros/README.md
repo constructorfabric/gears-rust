@@ -20,6 +20,10 @@ use toolkit_macros::{gear, lifecycle, grpc_client};
 
 Attribute macro for declaring a ToolKit gear and registering it via `inventory`.
 
+The arguments are parsed and validated by
+[`cf-gears-toolkit-macro-model`](../toolkit-macro-model/README.md) (`gear::GearDecl`);
+this crate generates the registration from the result. Source tools read the same model.
+
 Parameters:
 
 - **`name = "..."`** (required)

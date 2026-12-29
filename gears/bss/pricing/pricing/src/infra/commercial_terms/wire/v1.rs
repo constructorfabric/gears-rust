@@ -127,6 +127,15 @@ pub(super) struct NewSaleQuery {
 
     #[serde(with = "scalars::integer")]
     pub hold_policy_version: u64,
+
+    /// The buyer takes the trial (D-570). Present, as `true`, only when it does: a sale without a
+    /// trial has no such member, and any other value is corrupt.
+    #[serde(
+        default,
+        skip_serializing_if = "std::ops::Not::not",
+        with = "scalars::chosen"
+    )]
+    pub trial: bool,
 }
 impl From<a::NewSaleQuery> for NewSaleQuery {
     fn from(v: a::NewSaleQuery) -> Self {
@@ -145,6 +154,7 @@ impl From<a::NewSaleQuery> for NewSaleQuery {
             billing_terms: v.billing_terms.into(),
             resolved_bindings_digest: v.resolved_bindings_digest,
             hold_policy_version: v.hold_policy_version,
+            trial: v.trial,
         }
     }
 }
@@ -165,6 +175,7 @@ impl From<NewSaleQuery> for a::NewSaleQuery {
             billing_terms: v.billing_terms.into(),
             resolved_bindings_digest: v.resolved_bindings_digest,
             hold_policy_version: v.hold_policy_version,
+            trial: v.trial,
         }
     }
 }
@@ -192,6 +203,60 @@ impl From<AcceptedPlanLabel> for a::AcceptedPlanLabel {
             code: v.code,
             name: v.name,
             revision_no: v.revision_no,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TrialKind {
+    FreePeriod,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum TrialUnit {
+    Day,
+    Hour,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AcceptedTrial {
+    pub kind: TrialKind,
+    pub unit: TrialUnit,
+    /// The length as issued. Zero is no trial, so it is corrupt. The longest length is a rule for
+    /// the author ([`crate::domain::trial::offer`]) and is not asked again here: a build from before
+    /// wider limits has to read the receipts issued after them.
+    #[serde(
+        serialize_with = "scalars::integer::serialize",
+        deserialize_with = "scalars::positive"
+    )]
+    pub count: u32,
+}
+impl From<a::AcceptedTrial> for AcceptedTrial {
+    fn from(v: a::AcceptedTrial) -> Self {
+        Self {
+            kind: match v.kind {
+                a::TrialKind::FreePeriod => TrialKind::FreePeriod,
+            },
+            unit: match v.unit {
+                r::TrialUnit::Day => TrialUnit::Day,
+                r::TrialUnit::Hour => TrialUnit::Hour,
+            },
+            count: v.count,
+        }
+    }
+}
+impl From<AcceptedTrial> for a::AcceptedTrial {
+    fn from(v: AcceptedTrial) -> Self {
+        Self {
+            kind: match v.kind {
+                TrialKind::FreePeriod => a::TrialKind::FreePeriod,
+            },
+            unit: match v.unit {
+                TrialUnit::Day => r::TrialUnit::Day,
+                TrialUnit::Hour => r::TrialUnit::Hour,
+            },
+            count: v.count,
         }
     }
 }
@@ -226,6 +291,14 @@ pub(super) struct AcceptanceReceipt {
         deserialize_with = "scalars::present"
     )]
     pub plan_label: Option<AcceptedPlanLabel>,
+
+    /// The trial the buyer took (D-570). Absent without one. An explicit null is corrupt.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "scalars::present"
+    )]
+    pub trial: Option<AcceptedTrial>,
 }
 impl From<a::AcceptanceReceipt> for AcceptanceReceipt {
     fn from(v: a::AcceptanceReceipt) -> Self {
@@ -238,12 +311,25 @@ impl From<a::AcceptanceReceipt> for AcceptanceReceipt {
             hold_until: v.hold_until,
             bindings: v.bindings.into_iter().map(Into::into).collect(),
             plan_label: v.plan_label.map(Into::into),
+            trial: v.trial.map(Into::into),
         }
     }
 }
+/// A stored acceptance that parses and holds no acceptance pricing issued.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ReceiptError {
+    #[error(transparent)]
+    Price(#[from] PriceSpecError),
+    /// The buyer's choice and the frozen trial are stored together or not at all (D-570).
+    #[error("acceptance {0}: query.trial and trial disagree")]
+    HalfTrial(Uuid),
+}
 impl TryFrom<AcceptanceReceipt> for a::AcceptanceReceipt {
-    type Error = PriceSpecError;
+    type Error = ReceiptError;
     fn try_from(v: AcceptanceReceipt) -> Result<Self, Self::Error> {
+        if v.query.trial != v.trial.is_some() {
+            return Err(ReceiptError::HalfTrial(v.acceptance_id));
+        }
         Ok(Self {
             acceptance_id: v.acceptance_id,
             request_digest: v.request_digest,
@@ -257,6 +343,7 @@ impl TryFrom<AcceptanceReceipt> for a::AcceptanceReceipt {
                 .map(TryInto::try_into)
                 .collect::<Result<_, _>>()?,
             plan_label: v.plan_label.map(Into::into),
+            trial: v.trial.map(Into::into),
         })
     }
 }

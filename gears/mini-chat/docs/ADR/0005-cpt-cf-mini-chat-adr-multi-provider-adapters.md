@@ -57,21 +57,23 @@ Each catalog model names its `provider_id`, which points at a `providers.<id>` e
 **OAGW provisioning.** When the gear starts, it obtains an S2S token from `authn_resolver` (client credentials). It then registers an OAGW upstream and route for every provider entry:
 
 * During gear initialization, `upstream_alias` defaults to the host when it is not configured, so the alias is always passed to OAGW. The upstream is created, or reused when it already exists, under that alias. The provider resolver is built at initialization from these entries and routes by that alias. Registration runs on a copy of the entries: the alias OAGW returns is written into the copy, and the resolver does not see it.
-* A deterministically misconfigured entry fails startup.
+* A deterministic provider error or credential rejection detected at startup fails the boot.
 * An entry whose credstore secret is not yet readable is retried by a background reconcile loop.
 
 Requests are sent through the in-process OAGW client (`ServiceGatewayClientV1`, `proxy_request`) to `{alias}{api_path}`.
 
 **Storage dispatch.** A file-storage dispatcher and a vector-store dispatcher pick the file and vector-store implementation by the provider's `storage_kind`. For chats whose model is served by an `anthropic_messages` provider, uploaded images also get a secondary copy in the Anthropic Files API (`attachments.secondary_*` columns). Documents get no copy, and an image larger than `thumbnail.max_decode_bytes` gets no copy (its bytes are not kept in memory).
 
-The gear therefore declares `deps = [types_registry, authn_resolver, authz_resolver, oagw]` and `capabilities = [db, rest, stateful]`.
+The gear declares `deps = [types_registry, authz_resolver, oagw]` and `capabilities = [db, rest, stateful]`.
+It consumes `AuthNResolverApi` through `#[toolkit::consumes]` so the product can supply a local or remote resolver.
+If the initial exchange times out or AuthN is unavailable, the background reconciliation loop retries provisioning.
 
 ### Consequences
 
 * Good, because new vendors are added by an adapter and a config entry, not a new service.
 * Good, because OAGW routes cannot drift from Mini Chat config: the gear owns them.
 * Good, because credentials stay in OAGW and credstore; Mini Chat only holds references.
-* Bad, because the gear now depends on `authn_resolver` (S2S) and `types_registry` at startup, and a misconfigured provider fails the boot.
+* Bad, because a deferred configuration error may surface only after startup. A credential rejection stops the background loop. A deterministic OAGW error stops retries for the affected provider. Both are logged and require correcting the configuration and restarting the gear.
 * Bad, because adapter behaviour differs by vendor. In particular, Anthropic does not get native `file_search` (see `cpt-cf-mini-chat-adr-document-retrieval-scope`), and the Chat Completions and vLLM adapters drop built-in tools while their surcharges and quotas still apply.
 * Neutral, because `llm_provider` stays a library inside the gear (`cpt-cf-mini-chat-adr-llm-provider-as-library`); only its adapter set grew.
 

@@ -15,7 +15,7 @@
 //!
 //! @cpt-dod:cpt-cf-bss-pricing-dod-plan-clone:p1
 use super::{
-    AuthoringState, configuration,
+    AuthoringState,
     dto::{
         self, PlanReading, PricingPlanApprovalProgress, PricingPlanChecksDto, PricingPlanClone,
         PricingPlanCreate, PricingPlanDto, PricingPlanList, PricingPlanPatch,
@@ -29,6 +29,7 @@ use crate::{
         book::Book,
         plan::{self, PlanContext, ReferenceState, RevisionState},
         price::PriceState,
+        trial,
     },
     infra::{
         events::TxOutbox,
@@ -47,6 +48,7 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use bss_pricing_sdk::read::TrialOffer;
 use bss_products_sdk::models::Sku;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -184,6 +186,7 @@ async fn revision_read(
             book_id: m.book_id,
             state: dto.state.into(),
             available_from: m.available_from,
+            trial: plan_revisions::stored_trial(&m)?,
         },
         today,
     );
@@ -397,6 +400,8 @@ pub(super) async fn create(
             book_id: input.book_id,
             state: RevisionState::Draft.as_str().into(),
             available_from,
+            trial_unit: None,
+            trial_count: None,
             pending_unit_id: None,
             approved_by_unit_id: None,
             published_at: None,
@@ -653,6 +658,8 @@ async fn copy_in(
             book_id: source.book_id,
             state: RevisionState::Draft.as_str().into(),
             available_from: source.available_from,
+            trial_unit: source.trial_unit.clone(),
+            trial_count: source.trial_count,
             pending_unit_id: None,
             approved_by_unit_id: None,
             published_at: None,
@@ -728,7 +735,7 @@ async fn copy_items(
 
 /// `POST /plans/{id}/clone`: a new plan (its own code and name) whose draft rev 1 copies the
 /// source plan's PUBLISHED revision — the one in effect: a due scheduled revision is switched
-/// first (D-451) — book, sale date and items, under D-413, then drive the
+/// first (D-451) — book, sale date, trial (D-570) and items, under D-413, then drive the
 /// attach ops of its items best-effort and answer 201 with the new plan. The body's
 /// `available_from` overrides the copied sale date, and null clears it (D-463). Nothing of the
 /// source's approval is copied: no decision, no `approved_by_unit_id` or `published_at`, no pin;
@@ -859,6 +866,8 @@ async fn clone_in(
             book_id: published.book_id,
             state: RevisionState::Draft.as_str().into(),
             available_from: available_from.unwrap_or(published.available_from),
+            trial_unit: published.trial_unit.clone(),
+            trial_count: published.trial_count,
             pending_unit_id: None,
             approved_by_unit_id: None,
             published_at: None,
@@ -1035,16 +1044,37 @@ async fn unschedule_in(
     )
     .await
 }
-/// `PATCH /plan-revisions/{id}`: the book and the sale date of an unlocked draft of the caller,
-/// at the version the caller read. A book change remaps every item whose entry has a twin in the
+/// The trial a PATCH body authors (D-570).
+/// # Errors
+/// 400 `TRIAL_UNIT_INVALID` on `trial.unit` or `TRIAL_COUNT_INVALID` on `trial.count`.
+fn judge_trial(input: &dto::PricingPlanTrialInput) -> Result<TrialOffer, CanonicalError> {
+    trial::offer(&input.unit, input.count).map_err(|refusal| {
+        if refusal.code == "TRIAL_UNIT_INVALID" {
+            support::invalid_because(
+                "trial.unit",
+                refusal.code,
+                "a trial is counted in day or hour",
+            )
+        } else {
+            support::invalid_because(
+                "trial.count",
+                refusal.code,
+                "a trial is 1 to 365 days or 1 to 72 hours",
+            )
+        }
+    })
+}
+/// `PATCH /plan-revisions/{id}`: the book, the sale date and the trial (D-570) of an unlocked draft
+/// of the caller, at the version the caller read. A trial left out stays, and null removes it.
+/// A book change remaps every item whose entry has a twin in the
 /// new book (the same SKU, charge kind, period, model and policy digest, plus equal dimension key,
 /// D-502); an unmatched item keeps its old
 /// entry, which the checks then show foreign (`ITEM_BOOK_FOREIGN`).
 /// A named book is one the caller's `price_book` read admits (`books`, D-456).
 /// # Errors
 /// 404; 409 `REVISION_NOT_DRAFT`; 403 `NOT_DRAFT_AUTHOR`; 409 `STALE_REVISION`; 400
-/// `DATE_INVALID`; 404 for a book the tenant does not hold; 403 `PRICE_BOOK_READ_REQUIRED` for
-/// one the caller may not read.
+/// `DATE_INVALID`, `TRIAL_UNIT_INVALID` or `TRIAL_COUNT_INVALID`; 404 for a book the tenant does not
+/// hold; 403 `PRICE_BOOK_READ_REQUIRED` for one the caller may not read.
 pub(super) async fn patch_revision(
     tx: &impl DBRunner,
     (scope, books): (&AccessScope, Option<&AccessScope>),
@@ -1063,6 +1093,12 @@ pub(super) async fn patch_revision(
     let mut next = m.clone();
     if let Some(from) = input.available_from {
         next.available_from = support::date(from, "available_from")?;
+    }
+    if let Some(input) = input.trial {
+        let offer = input.map(|input| judge_trial(&input)).transpose()?;
+        next.trial_unit = offer.map(|offer| trial::token(offer.unit).to_owned());
+        // At most 365, so the signed column holds it.
+        next.trial_count = offer.map(|offer| offer.count.cast_signed());
     }
     let mut items = plan_item_repo::for_revision(tx, &children, tenant, id).await?;
     if let Some(book) = input.book_id {
@@ -1212,6 +1248,7 @@ pub(super) async fn checks(
     let today = today();
     let conn = state.db.conn().map_err(DoorError::from)?;
     let mut context = stored_context(&conn, &scope, tenant, id, today).await?;
+    context.defaults = shown_defaults(state, tenant).await;
     // @cpt-begin:cpt-cf-bss-pricing-flow-plans:p1:inst-plans-flow-3
     context.skus = fresh_skus(&state.hub, &ctx, context.items.iter().map(|i| i.sku_id)).await?;
     let body = checks_dto(&context, today);
@@ -1241,7 +1278,9 @@ pub(super) async fn checks_batch(
             .flat_map(|context| context.items.iter().map(|item| item.sku_id))
             .collect();
         let found = fresh_skus(&state.hub, &ctx, named).await?;
+        let defaults = shown_defaults(state, tenant).await;
         for context in contexts.values_mut() {
+            context.defaults.clone_from(&defaults);
             let wanted: BTreeSet<Uuid> = context.items.iter().map(|item| item.sku_id).collect();
             context.skus = found
                 .iter()
@@ -1312,8 +1351,18 @@ pub async fn fresh_skus(
 fn corrupt(what: String) -> DoorError {
     RepoError::CorruptRow(what).into()
 }
-/// Everything the checks read from storage, with no SKU yet: the checks door and the
-/// `plan_revision` subject build the checks' context through this one function. The plan's
+/// The tenant's GL code and tax category for the checks' information row (D-557). The row is not
+/// a rule, so settings that cannot be read leave it without values instead of failing the read.
+async fn shown_defaults(state: &AuthoringState, tenant: Uuid) -> Option<plan::Defaults> {
+    let settings = state.tenant_settings(tenant).await.ok()?;
+    Some(plan::Defaults {
+        gl: settings.defaults.default_gl,
+        tax_category: settings.defaults.default_tax_category,
+    })
+}
+/// Everything the checks read from storage, with no SKU and no tenant default yet: the checks
+/// door and the `plan_revision` subject build the checks' context through this one function. The
+/// plan's
 /// revisions are read as they read on `today` (D-447), so the published revision whose SKUs a
 /// deprecated SKU may be carried from is the one in effect, before the job persists a due switch
 /// as after it.
@@ -1332,10 +1381,10 @@ pub async fn stored_context(
         .ok_or_else(|| support::missing_what("plan_revision").into())
 }
 /// The checks' stored context for every revision among `ids` the caller's scope admits, each
-/// built from the same reads as [`stored_context`] (D-482). Eleven statements whatever the number
-/// of revisions and entries, once any revision is held: the revisions, their plans, their items,
-/// the entries, the prices, the books, the dimensions, the plans' revisions, the in-effect items,
-/// the policy and the settings. An id the tenant does not hold, or the scope does not admit, is
+/// built from the same reads as [`stored_context`] (D-482): each kind of row is read once for the
+/// whole set, so the statements are the same whatever the number of revisions and entries, once
+/// any revision is held. The tenant settings are not storage's to read: a caller outside a
+/// transaction adds them (D-557). An id the tenant does not hold, or the scope does not admit, is
 /// absent. The caller's scope is used only to admit the revisions; the rest is the tenant's, as
 /// the single read's is.
 ///
@@ -1412,11 +1461,6 @@ pub async fn stored_contexts(
     let quorum = approval_repo::read_policy(tx, &children, tenant)
         .await?
         .quorum_for(plan::KIND_PLAN_REVISION);
-    let settings = configuration::settings(tx, &children, tenant).await?;
-    let defaults = plan::Defaults {
-        gl: settings.default_gl,
-        tax_category: settings.default_tax_category,
-    };
     let loaded = Loaded {
         plans: &plans,
         items_of: &items_of,
@@ -1427,7 +1471,6 @@ pub async fn stored_contexts(
         published_skus: &published_skus,
         dimension_values: &dimension_values,
         quorum,
-        defaults: &defaults,
     };
     let mut out = BTreeMap::new();
     for revision in revisions {
@@ -1446,7 +1489,6 @@ struct Loaded<'a> {
     published_skus: &'a BTreeMap<Uuid, Vec<Uuid>>,
     dimension_values: &'a [(String, Vec<String>)],
     quorum: u32,
-    defaults: &'a plan::Defaults,
 }
 fn assemble(
     revision: &plan_revision::Model,
@@ -1481,6 +1523,7 @@ fn assemble(
             book_id: revision.book_id,
             state,
             available_from: revision.available_from,
+            trial: plan_revisions::stored_trial(revision)?,
         },
         items: rows.items,
         skus: Vec::new(),
@@ -1489,7 +1532,7 @@ fn assemble(
         dimension_values: loaded.dimension_values.to_vec(),
         published_sku_ids,
         quorum: loaded.quorum,
-        defaults: loaded.defaults.clone(),
+        defaults: None,
     })
 }
 fn named_entries(items_of: &BTreeMap<Uuid, Vec<plan_item::Model>>) -> Vec<Uuid> {

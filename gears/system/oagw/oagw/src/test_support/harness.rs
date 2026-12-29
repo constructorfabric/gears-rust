@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use authz_resolver_sdk::AuthZResolverApi;
-use credstore_sdk::CredStoreClientV1;
+use credstore_sdk::CredStoreClientV2;
 use oagw_sdk::api::ServiceGatewayClientV1;
 use toolkit::client_hub::ClientHub;
 use toolkit_security::SecurityContext;
@@ -76,7 +76,8 @@ pub struct AppHarnessBuilder {
     skip_upstream_tls_verify: bool,
     websocket_idle_timeout: Option<Duration>,
     websocket_close_timeout: Option<Duration>,
-    credstore: Option<Arc<dyn CredStoreClientV1>>,
+    websocket_rejection_body_limit: Option<usize>,
+    credstore: Option<Arc<dyn CredStoreClientV2>>,
     tenant_resolver: Option<MockTenantResolverClient>,
     metrics: Option<Arc<dyn crate::domain::ports::OagwMetricsPort>>,
     transform_plugins: Vec<(String, Arc<dyn crate::domain::plugin::TransformPlugin>)>,
@@ -88,7 +89,7 @@ pub struct AppHarnessBuilder {
 impl AppHarnessBuilder {
     /// Resolve secrets through `credstore` (e.g. a `MockCredStoreClient`
     /// the test keeps) instead of a store built from [`Self::with_credentials`].
-    pub fn with_credstore(mut self, credstore: Arc<dyn CredStoreClientV1>) -> Self {
+    pub fn with_credstore(mut self, credstore: Arc<dyn CredStoreClientV2>) -> Self {
         self.credstore = Some(credstore);
         self
     }
@@ -172,6 +173,12 @@ impl AppHarnessBuilder {
         self
     }
 
+    /// Override the relayed body limit of a refused WebSocket upgrade.
+    pub fn with_websocket_rejection_body_limit(mut self, bytes: usize) -> Self {
+        self.websocket_rejection_body_limit = Some(bytes);
+        self
+    }
+
     /// Override the SSE streaming idle timeout.
     pub fn with_streaming_idle_timeout(mut self, timeout: Duration) -> Self {
         self.streaming_idle_timeout = Some(timeout);
@@ -216,6 +223,9 @@ impl AppHarnessBuilder {
         }
         if let Some(timeout) = self.websocket_close_timeout {
             dp_builder = dp_builder.with_websocket_close_timeout(timeout);
+        }
+        if let Some(bytes) = self.websocket_rejection_body_limit {
+            dp_builder = dp_builder.with_websocket_rejection_body_limit(bytes);
         }
         if let Some(metrics) = self.metrics {
             dp_builder = dp_builder.with_metrics(metrics);

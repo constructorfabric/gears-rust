@@ -55,6 +55,7 @@ fn the_default_schema_has_the_kinds_of_the_linked_profile() {
             "decision",
             "question",
             "metric",
+            "fact",
             "ticket",
             "source"
         ]
@@ -132,6 +133,10 @@ fn the_links_of_the_story_are_there() {
         ("decided_by", "decision", "person"),
         ("asked_by", "question", "person"),
         ("tracked_in", "commitment", "ticket"),
+        ("belongs_to", "ticket", "product"),
+        ("belongs_to", "ticket", "project"),
+        ("belongs_to", "source", "product"),
+        ("belongs_to", "activity", "product"),
         ("came_from", "commitment", "source"),
         ("came_from", "decision", "source"),
         ("learned_from", "project", "source"),
@@ -265,6 +270,18 @@ fn a_node_holds_the_object_of_its_fields_in_one_property_named_like_its_kind() {
 }
 
 #[test]
+fn a_project_holds_the_date_it_is_due() {
+    let project = node_validator("project");
+    let mut valid = json!({
+        "project": { "name": "Atlas", "due": "2026-12-31" },
+        "origin": { "produced_by": { "subject_id": "x" }, "method": "m", "produced_at": "2026-11-26T10:00:00Z" },
+    });
+    assert!(project.is_valid(&node(&valid)));
+    valid["project"]["due"] = json!("next Friday");
+    assert!(!project.is_valid(&node(&valid)));
+}
+
+#[test]
 fn a_node_of_an_entry_kind_names_its_owner() {
     let commitment = node_validator("commitment");
     let valid = json!({
@@ -348,4 +365,16 @@ fn a_node_type_id_names_its_kind_whatever_the_person() {
         None,
         "a type of the four categories is no person's kind"
     );
+}
+
+#[test]
+fn a_fact_is_a_labelled_entry_of_the_person_only() {
+    let schema = default_schema();
+    let fact = schema.node("fact").expect("a fact kind");
+
+    assert_eq!(fact.key, "label");
+    assert!(!fact.reference && !fact.single);
+    assert_eq!(fact.owner, Owner::Kinds(vec!["me"]));
+    let fields: Vec<&str> = fact.properties.iter().map(|field| field.name).collect();
+    assert_eq!(fields, ["label", "value"]);
 }

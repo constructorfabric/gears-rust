@@ -22,6 +22,7 @@ use toolkit_odata::Page;
 use toolkit_security::SecurityContext;
 use uuid::Uuid;
 
+use crate::audit::AuditOperation;
 use crate::domain::ports::ActorNameMetrics;
 
 /// The most AM lookups one page runs at once.
@@ -255,6 +256,18 @@ pub struct ActorRef {
     /// Whether the caller may not see the actor: it reads [`ActorName::Masked`] and is
     /// never looked up.
     pub masked: bool,
+    /// The record's operation. The actor of an `activation` record is a gear's
+    /// subject id — UUID-shaped, but no user id — so it reads
+    /// [`ActorName::Module`], with no name, and is never looked up.
+    pub operation: AuditOperation,
+}
+
+impl ActorRef {
+    /// Whether the actor may be a user id to look up: unmasked, and not the
+    /// gear subject of an `activation` record.
+    fn may_be_user(&self) -> bool {
+        !self.masked && self.operation != AuditOperation::Activation
+    }
 }
 
 /// What a history record reads for its actor's name, as the resolver decides
@@ -269,7 +282,9 @@ pub enum ActorName {
     /// The caller may not see the actor, for the PII entitlement or the upward
     /// disclosure boundary. It is never looked up, whatever it is.
     Masked,
-    /// The actor is not a user id: a module, whose name is the actor itself.
+    /// The actor is not a user id: a module, whose name is the actor itself, or
+    /// the gear subject of an `activation` record, which is never looked up
+    /// whatever its shape.
     Module,
     /// A user whose record names no tenant it acted from, so no tenant is asked.
     NotRecorded,
@@ -350,10 +365,12 @@ impl ActorNameResolver {
     /// The name of each actor of a page, in input order, and report the pass once.
     ///
     /// The mask decides first: a masked actor reads [`ActorName::Masked`] whatever
-    /// it is. Then the actor's shape: the nil id reads [`ActorName::System`], a
-    /// text that is no user id [`ActorName::Module`]. A user without a recorded
-    /// tenant reads [`ActorName::NotRecorded`]; any other reads what the lookup
-    /// learned of it in the tenant it acted from.
+    /// it is. Then the record's operation: the gear subject of an `activation`
+    /// record reads [`ActorName::Module`] and is never looked up. Then the
+    /// actor's shape: the nil id reads [`ActorName::System`], a text that is no
+    /// user id [`ActorName::Module`]. A user without a recorded tenant reads
+    /// [`ActorName::NotRecorded`]; any other reads what the lookup learned of
+    /// it in the tenant it acted from.
     pub async fn names_for_page(
         &self,
         ctx: &SecurityContext,
@@ -367,6 +384,8 @@ impl ActorNameResolver {
             .map(|a| {
                 if a.masked {
                     ActorName::Masked
+                } else if a.operation == AuditOperation::Activation {
+                    ActorName::Module
                 } else {
                     match (Uuid::parse_str(&a.actor), a.actor_tenant_id) {
                         (Err(_), _) => ActorName::Module,
@@ -395,9 +414,11 @@ impl ActorNameResolver {
     ) -> (Outcome, &'static str) {
         // @cpt-begin:cpt-cf-settings-service-algo-audit-store-actor-names:p2:inst-as-names-1
         // An actor is asked for in the tenant it acted from. A record without
-        // one, written before the tenant was recorded, is asked nowhere.
+        // one, written before the tenant was recorded, is asked nowhere. The
+        // gear subject of an `activation` record is no user id and is never
+        // asked for.
         let mut asked: BTreeSet<Asked> = BTreeSet::new();
-        for record in actors_in.iter().filter(|r| !r.masked) {
+        for record in actors_in.iter().filter(|r| r.may_be_user()) {
             if let Some(tenant) = record.actor_tenant_id
                 && let Ok(actor) = Uuid::parse_str(&record.actor)
                 && !actor.is_nil()

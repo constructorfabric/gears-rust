@@ -9,6 +9,103 @@ date: 2026-06-02
 
 **ID**: `cpt-cf-binding-adr-projection-server-gen`
 
+## Combined declaration and route exposure
+
+The rules under [Decision Outcome](#decision-outcome) describe the separate
+projection API. The combined form (#6467, #6850) adds the following rules. It
+is opt-in and leaves standalone projections as they are.
+
+1. **Authoring.** Keep a standalone projection or write the signature once
+   with optional `rest(...)` on `#[toolkit::contract]`. The macro removes REST
+   attributes from the base and emits the same two layers. This revisits the
+   source syntax discussed in [ADR-0005](0005-cpt-cf-binding-adr-single-trait-unified.md).
+   Adding inline HTTP metadata edits the SDK source. Authors who need an
+   independently maintained projection can continue to use separate files.
+2. **Server ownership.** One registrar owns the entire REST projection.
+   Generated is the default. With `server = manual` the gear owns all handlers
+   and OpenAPI registration. Both modes retain the HTTP binding and generated
+   client. A gear can expose multiple contracts with different modes.
+3. **Mounting routes.** Add `expose = [rest]` to `#[toolkit::provides]` to
+   have the host call the projection's registrar. A registrar adds routes and
+   their OpenAPI operations to the host. ToolKit generates it for a generated
+   server. For a custom server the provider supplies it for the whole
+   projection. Automatic mounting changes neither handler ownership nor the
+   generated clients. It introduces no per-method hooks.
+   Without `expose`, existing manual registration stays in effect.
+   `transports = [local, rest]` alone never publishes an endpoint.
+
+See [Resource Group provider example](../DESIGN.md#resource-group-provider-example)
+for a gear that combines the two modes on one listener.
+
+Keep existing per-method `#[server_manual]` users on the legacy path during
+migration. Reject mixed ownership in the new form. Unsupported generated
+methods fail compilation. A per-operation callback API would add a second
+handler interface and still leave authors responsible for response semantics.
+Splitting a published trait just to gain generation can also break external
+implementations. Prefer a custom registrar in that case.
+
+See the [SDK example](0004-cpt-cf-binding-adr-consumer-wiring.md#one-invoice-contract-from-sdk-to-provider)
+and [registration and compatibility rules](../DESIGN.md#contract-authoring-and-publication).
+The extension changes REST authoring and registration. The accepted gRPC
+decision and existing standalone syntax remain in force.
+
+**Where the registrar comes from.** With the SDK's `rest-server` feature a
+generated server in the combined form implements `toolkit::api::RestRegistrar`
+for `dyn Contract`, so exposure does not depend on module paths or re-exports.
+`expose = [rest]` on a contract without it fails to compile and names both
+remedies. A `server = manual` or standalone projection passes a function
+instead: `rest_registrar = path::to::register`.
+
+**What exposure leaves alone.** Hand-written `RestApiCapability` code runs on
+the same router as before, so its layers cover the same routes. Only a
+collision with an exposed contract stops the host. `server = manual` rejects
+visibility and authentication markers, which only a generated route applies.
+Standalone projections keep accepting them beside `#[server_manual]`.
+
+### OData compatibility
+
+**Decide per operation which queries the service supports.** Preserve the
+published parameters, field restrictions, permissions and actual responses.
+The SDK describes filtering, ordering, selection and paging independently.
+The generated client encodes these options in either server mode. Generated
+handlers use the shared HTTP extractor and register the operation's OpenAPI
+metadata. The gear still owns authorization and expression evaluation.
+
+Accepting `$select` alone proves nothing about the response. Resource Group
+can return complete rows even when the caller supplies it. Model Registry
+can return partial rows. For operations that actually select fields, offer
+[consumer-defined result types](0004-cpt-cf-binding-adr-consumer-wiring.md#typed-field-selection)
+alongside the full SDK method. Reuse the public response mapping for both
+paths. Never infer selectable fields from database columns or filter metadata.
+
+The first generator PR must exercise the [OData compatibility matrix](../DESIGN.md#odata-compatibility-matrix).
+Keep the existing registrar for the whole REST projection until its HTTP
+behavior, client decoding and OpenAPI match. This adds no third server mode.
+
+### Compatibility boundary
+
+**Preserve the client even when the provider owns HTTP.** A custom server
+still needs the request encoding, response framing and retry policy in its
+SDK. For example, the v1 payments feed must request multipart data and
+report a failed open. Dropping its framing would silently select SSE.
+Keep the framing on the HTTP projection and the fallible open on the base.
+The combined syntax must express both without putting HTTP types on the
+base trait. Streaming handlers remain custom.
+
+**Preserve the wire contract when generating a route.** License Enforcement
+needs a typed list query with both OData and an additional subtree flag.
+Use the same filter and ordering metadata, pagination aliases, validation
+and authorization as the existing routes. Treat failure to reproduce any
+of these as a reason to keep the existing projection until it can migrate.
+
+**Migrate independently.** Add the new form alongside the old one.
+Move a working SDK in a separate change once both client and server pass
+the [compatibility checks](../DESIGN.md#rest-compatibility-checks).
+If a change cannot land compatibly, include the affected repository users
+in the same PR. Preserve public consumers outside the repository through
+compatible exports or the existing API. A repository-wide edit alone cannot
+protect external users.
+
 ## Table of Contents
 
 1. [Context and Problem Statement](#context-and-problem-statement)
@@ -177,8 +274,8 @@ produces the client's URL template and method verb drives the `OperationBuilder`
 
 ### Before / After
 
-> Target state. The `#[rest(...)]` attributes below are not implemented yet;
-> see [Implementation status (PoC)](#implementation-status-poc).
+> Illustrative. For the names and defaults the macro uses today, see
+> [Implementation status](#implementation-status-poc).
 
 **Before (current state):**
 
@@ -243,10 +340,9 @@ pub trait BillingApiRest: BillingApi {
 
 ### Metadata resolution for generated `OperationBuilder` calls
 
-> Target state. Doc-comment→`summary`/`description`, `<module>.<method>`
-> operation IDs, and the `#[rest(...)]` overrides in this table are deferred —
-> see [Implementation status (PoC)](#implementation-status-poc) for what the
-> macro resolves today.
+> Original design. As built, doc comments are used only with `openapi_docs`,
+> operation IDs default to `<trait_snake>_<method>`, and there is no
+> `license` override; see [Implementation status](#implementation-status-poc).
 
 | `OperationBuilder` field | Source (in priority order) |
 |--------------------------|----------------------------|
@@ -384,14 +480,31 @@ Server-side generation is on `main`. What it actually builds (the macro crate is
   (ADR-0007 §3). The signature / no-extra-method direction *is* enforced at compile time and
   feature-independently — by the delegating default methods, rather than by the separate `const _`
   witness blocks the DESIGN sketched.
-* **Not yet implemented** (follow-up): doc-comment → `summary`/`description` extraction,
-  `#[rest(...)]` grouped attributes (`status`, `tag`, `license`), and streaming-handler generation
+* **Documentation settings are implemented for both forms** (`rest_config.rs`). They are opt-in, so
+  a projection without them publishes the same document as before:
+
+  | Projection | Method `#[rest(...)]` |
+  |---|---|
+  | `openapi_docs`: the first two doc paragraphs are the summary and description | `summary = ".."`, `description = ".."` |
+  | `errors(400, 500)`; `standard_errors` when absent. `error_set(name, 400, 409)` | `errors(404)` or `errors(name)` |
+  | `tag = ".."`, `params(id = "..")` | the same keys, for one method |
+  | `operation_id_prefix = ".."`; default ID `<trait_snake>_<method>` | `operation_id = ".."` |
+  | | `status = 201`, `response = ".."`, `request = ".."` |
+  | | `odata(filter = F, orderby = F, select, limit = "..", cursor = "..", params(..))` |
+
+  `odata(...)` decodes the query struct next to the shared `OData` extractor, documents only the
+  listed options and, with `select`, narrows the response.
+* **The combined form is implemented** (`combined.rs`): `#[toolkit::contract(.., rest(..))]` emits
+  the base and the same projection the standalone macro does.
+* **Not yet implemented** (follow-up): a `license` setting, and streaming-handler generation
   (for SSE and `multipart/mixed` alike — the client and IR sides of both are done).
-  `operation_id`/`tag` currently use a generated default (`<trait_snake>_<method>`) rather than
-  `<module>.<method>`.
 
 ### Confirmation
 
+* Compatibility: `testing/rest-contract-parity` generates a combined-form twin of each of the six
+  migration targets from its SDK source and compares requests, attempt counts, errors and the
+  OpenAPI document with the published projection. Its `odata_matrix.rs` covers the OData matrix.
+  Exposure and collision checks run through both hosts in `libs/toolkit/tests/exposed_rest.rs`.
 * Codegen tests: `libs/toolkit-contract/tests/rest_server_codegen.rs` exercises path and query
   binding end to end through the generated client and server, and checks visibility and security
   requirements only as OpenAPI metadata. It does not test enforcement: its harness inserts an

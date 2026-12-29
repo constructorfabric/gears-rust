@@ -232,6 +232,81 @@ async fn an_administrator_lists_adds_edits_and_deletes_a_subjects_facts() {
 }
 
 #[tokio::test]
+async fn an_add_takes_links_to_held_facts_and_an_edit_or_a_bad_link_is_refused() {
+    let tenant = Tenant::new();
+    let project = tenant.skill();
+    let ticket =
+        |links: Value| json!({ "property": "ticket", "value": { "id": "ATL-1" }, "links": links });
+
+    let linked = send(
+        tenant.admin(),
+        Method::POST,
+        &tenant.facts(),
+        Some(ticket(json!([{ "kind": "belongs_to", "to": project }]))),
+    )
+    .await;
+    let unknown_link = send(
+        tenant.admin(),
+        Method::POST,
+        &tenant.facts(),
+        Some(ticket(json!([{ "kind": "no_such_link", "to": project }]))),
+    )
+    .await;
+    let missing_target = send(
+        tenant.admin(),
+        Method::POST,
+        &tenant.facts(),
+        Some(ticket(
+            json!([{ "kind": "belongs_to", "to": "construct:t:nothing" }]),
+        )),
+    )
+    .await;
+    let stray_field = send(
+        tenant.admin(),
+        Method::POST,
+        &tenant.facts(),
+        Some(ticket(
+            json!([{ "kind": "belongs_to", "to": project, "role": "x" }]),
+        )),
+    )
+    .await;
+    let on_edit = send(
+        tenant.admin(),
+        Method::PUT,
+        &tenant.fact(&project),
+        Some(json!({
+            "property": "project",
+            "value": { "name": "Go" },
+            "links": [{ "kind": "belongs_to", "to": project }]
+        })),
+    )
+    .await;
+
+    assert_eq!(linked.status, StatusCode::CREATED, "{}", linked.body);
+    assert_eq!(linked.body["entity_kind"], json!("ticket"));
+    let stored = tenant.profile.live();
+    assert!(
+        stored
+            .iter()
+            .any(|fact| fact.node_key.0 == linked.body["fact_id"].as_str().unwrap_or_default()),
+        "the ticket is stored"
+    );
+    for refused in [&unknown_link, &missing_target, &stray_field, &on_edit] {
+        assert!(
+            refused.status.is_client_error(),
+            "{} {}",
+            refused.status,
+            refused.body
+        );
+    }
+    assert_eq!(
+        tenant.profile.live().len(),
+        stored.len(),
+        "a refused request stores nothing"
+    );
+}
+
+#[tokio::test]
 async fn a_caller_without_the_permission_gets_403_and_a_fact_the_subject_lacks_404() {
     let tenant = Tenant::new();
     let denied = || tenant.routes(Arc::new(DenyResolver), ON);

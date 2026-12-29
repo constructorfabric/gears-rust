@@ -25,12 +25,10 @@ struct AdvertiserState {
 }
 
 /// Where this advertiser registers: the presence manager that renews the
-/// records, the directory (for reading existing metadata and for deregister),
-/// and the REST endpoint to advertise.
+/// records and the REST endpoint to advertise.
 #[derive(Clone)]
 struct Target {
     presence: Arc<PresenceManager>,
-    directory: Arc<dyn crate::DirectoryClient>,
     endpoint: String,
 }
 
@@ -45,18 +43,9 @@ impl RestAdvertiser {
         }
     }
 
-    pub(super) fn enable(
-        &self,
-        presence: Arc<PresenceManager>,
-        directory: Arc<dyn crate::DirectoryClient>,
-        endpoint: String,
-    ) {
+    pub(super) fn enable(&self, presence: Arc<PresenceManager>, endpoint: String) {
         if !self.cancel.is_cancelled() {
-            self.state.lock().target = Some(Target {
-                presence,
-                directory,
-                endpoint,
-            });
+            self.state.lock().target = Some(Target { presence, endpoint });
         }
     }
 
@@ -74,7 +63,7 @@ impl RestAdvertiser {
             if self.cancel.is_cancelled() || state.providers.contains(&gear) {
                 return;
             }
-            // Deregister uncertain writes too: the server may have accepted them.
+            // Track each attempt so shutdown can await it and close the owned lease.
             state.providers.push(gear);
             let (first, done) = tokio::sync::oneshot::channel();
             let instance_id = self.instance_id.clone();
@@ -122,6 +111,7 @@ impl RestAdvertiser {
                     tracing::warn!(gear, %error, "directory-register: registration attempt failed");
                     if error.is::<cf_system_sdks::directory::DirectoryInvalidArgument>()
                         || error.is::<cf_system_sdks::directory::DirectoryPermissionDenied>()
+                        || error.is::<cf_system_sdks::directory::DirectoryLeaseConflict>()
                     {
                         return;
                     }
@@ -143,38 +133,12 @@ impl RestAdvertiser {
         gear: &'static str,
         cancel: &CancellationToken,
     ) -> anyhow::Result<()> {
-        let dir = &target.directory;
         let endpoint = &target.endpoint;
-        // Preserve gRPC metadata for the same (gear, instance_id).
-        // Empty labels preserve stored labels atomically; read-modify-write
-        // could overwrite concurrent label changes.
-        let (grpc_services, version) = match dir.list_instances(gear).await {
-            Ok(insts) => insts
-                .into_iter()
-                .find(|i| i.instance_id == instance_id)
-                .map(|i| (i.grpc_services, i.version))
-                .unwrap_or_default(),
-            Err(e) => {
-                // Warn before falling back to registration without prior metadata.
-                tracing::warn!(
-                    gear,
-                    error = %e,
-                    "directory-register: failed to read existing registration; \
-                     re-registering with empty grpc_services/version"
-                );
-                (Vec::new(), None)
-            }
-        };
-        // grpc-hub publishes OpenAPI separately; omit labels to preserve them.
         if cancel.is_cancelled() {
             return Ok(());
         }
-        let mut info = crate::RegisterInstanceInfo::new(gear, instance_id)
-            .with_grpc_services(grpc_services)
+        let info = crate::RegisterInstanceInfo::new(gear, instance_id)
             .with_rest_endpoint(crate::ServiceEndpoint::new(endpoint.clone()));
-        if let Some(version) = version {
-            info = info.with_version(version);
-        }
         // Register through the presence manager, which tracks the record and
         // owns its lease renewal from here on; this advertiser never heartbeats.
         target.presence.register(info).await?;
@@ -206,14 +170,9 @@ impl RestAdvertiser {
             return;
         };
         for gear in gears {
-            // Stop the presence manager renewing this record before removing it,
-            // so its renewal loop cannot re-register it after deregistration.
-            target.presence.untrack(gear, &self.instance_id);
             match tokio::time::timeout(
                 Self::ATTEMPT_TIMEOUT,
-                target
-                    .directory
-                    .deregister_instance(gear, &self.instance_id),
+                target.presence.deregister(gear, &self.instance_id),
             )
             .await
             {

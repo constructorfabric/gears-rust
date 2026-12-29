@@ -88,8 +88,10 @@ fn a_cursor_round_trips_and_anything_else_is_refused() {
     };
     let issued = [
         (
-            at(1_764_756_672_123_456_789),
-            "2025-12-03T10:11:12.123456789Z_0193a1b2-0000-7000-8000-000000000001",
+            // Nine digits, but a whole number of 100 ns ticks: `SystemTime` on
+            // Windows cannot hold a finer instant, so `...789` would be issued as `...700`.
+            at(1_764_756_672_123_456_700),
+            "2025-12-03T10:11:12.123456700Z_0193a1b2-0000-7000-8000-000000000001",
         ),
         (
             at(1_764_756_672_120_000_000),

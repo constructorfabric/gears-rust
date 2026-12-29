@@ -1,8 +1,7 @@
 //! The deadline-armed TTL sweeper (DESIGN.md §6.2).
 //!
-//! Read-path expiry is authoritative — an entry past its `expiresAt` reads as absent
-//! whether or not it still exists (§6.2) — so the sweeper is only reclamation: it
-//! deletes expired objects so they do not accumulate. It is a min-heap keyed by
+//! Reads fence expiry on demand (§6.2). The sweeper reclaims expired objects in
+//! the background and produces expiry notifications for watchers. It is a min-heap keyed by
 //! deadline, fed by the shared watcher (every write carries an `expiresAt`) and by
 //! the startup scan; when the earliest deadline passes it issues a **guarded**
 //! delete, and a `404`/`409` (already gone, or revived) is dropped, never retried.
@@ -216,7 +215,7 @@ pub(super) async fn run_sweeper(
                     // A batch of keys expiring together must not hold `K8sCache::stop`
                     // open for the whole batch of read+delete round trips: bail on
                     // cancel before each one. Dropping the un-swept keys is harmless —
-                    // read-path expiry already hides them and a later instance re-arms.
+                    // reads can fence them on demand and a later instance re-arms.
                     if shutdown.is_cancelled() {
                         return;
                     }
@@ -288,7 +287,7 @@ pub(super) async fn run_interval_sweeper(
 /// One fixed-interval sweep pass: paginate the cache selector and guarded-delete every
 /// entry past its `expiresAt`. Checks `shutdown` before each page and each delete, so a
 /// pass spanning many pages cannot hold `K8sCache::stop` open for its whole duration.
-async fn interval_sweep_pass(
+pub(super) async fn interval_sweep_pass(
     runtime: &CacheRuntime,
     selector: &str,
     shutdown: &CancellationToken,
@@ -318,18 +317,13 @@ async fn interval_sweep_pass(
             if !is_expired(entry.spec.expires_at.as_deref(), now) {
                 continue;
             }
-            let Some(name) = entry.metadata.name.as_deref() else {
+            if runtime.owned_key(entry).is_none() {
                 continue;
-            };
+            }
             // Guarded on `resourceVersion` + `uid`, so it can never remove an entry
             // revived under the same name; a 404/409 (already gone, or revived) is the
             // expected race outcome, `Ok(false)`, not an error.
-            let _swept = runtime
-                .timed(
-                    "interval sweep entry",
-                    crate::guarded::delete(&api, name, &entry.metadata),
-                )
-                .await;
+            let _swept = runtime.fence_expiry(entry).await;
         }
         continue_token = list.metadata.continue_.filter(|t| !t.is_empty());
         if continue_token.is_none() {
@@ -354,18 +348,8 @@ async fn sweep_key(runtime: &CacheRuntime, key: &str) -> SweepOutcome {
             if !is_expired(entry.spec.expires_at.as_deref(), Timestamp::now()) {
                 return SweepOutcome::Done; // overwritten to a later deadline
             }
-            let api = runtime.api();
-            let name = runtime.object_name(key);
-            // A 404/409 (already gone, or revived) comes back as Ok(false); a real
-            // delete fault is dropped — the sweeper is reclamation, not correctness
-            // (§6.2). Bounded by `request_timeout` so a stalled delete can't hold
-            // `K8sCache::stop` open forever.
-            let _swept = runtime
-                .timed(
-                    "sweep cache entry",
-                    crate::guarded::delete(&api, &name, &entry.metadata),
-                )
-                .await;
+            // The common expiry fence checks clock health before deletion.
+            let _swept = runtime.fence_expiry(&entry).await;
             SweepOutcome::Done
         }
         Ok(None) => SweepOutcome::Done, // already gone: nothing to reclaim

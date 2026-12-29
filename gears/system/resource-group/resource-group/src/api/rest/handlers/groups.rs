@@ -31,7 +31,7 @@ pub async fn list_groups(
     // Actor sends request to RG REST endpoint with JWT bearer token (any RG
     // REST endpoint terminates here once routed by axum).
     // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-2
-    // API Gateway: authenticate JWT via AuthNResolverClient → SecurityContext
+    // API Gateway: authenticate JWT via AuthNResolverApi → SecurityContext
     // {subject_id, subject_tenant_id} (extracted as Extension below).
     Extension(ctx): Extension<SecurityContext>,
     // @cpt-end:cpt-cf-resource-group-flow-integration-auth-jwt-request:p1:inst-jwt-2
@@ -51,7 +51,7 @@ pub async fn list_groups(
     // RG Gateway delegates to GroupService.list_groups, which (jwt-3..9):
     //   3) calls PolicyEnforcer.access_scope(ctx, RG_GROUP_RESOURCE, action)
     //   4) PolicyEnforcer → AuthZResolverApi.evaluate(ctx, EvaluationRequest) -> Result<_, CanonicalError>
-    //   5) AuthZ plugin internally calls ResourceGroupReadHierarchy.list_group_depth
+    //   5) AuthZ plugin internally calls PlatformResourceGroupReadApi.list_group_depth
     //      via ClientHub for tenant hierarchy resolution (in-process bypass)
     //   6) AuthZ plugin produces constraints (e.g., owner_tenant_id IN (...))
     //   7) PolicyEnforcer compiles constraints → AccessScope

@@ -87,6 +87,7 @@ pub use sea_orm_migration;
 // Core gears
 pub mod advisory_locks;
 pub mod config;
+mod config_error;
 pub mod contention;
 pub mod manager;
 pub mod migration_runner;
@@ -116,8 +117,11 @@ mod tx_begin_live_tests;
 
 // Re-export important types from new gears
 pub use config::{DbConnConfig, GlobalDatabaseConfig, PoolCfg};
+pub use config_error::{from_value_redacted, redact_config_error};
 pub use manager::DbManager;
-pub use options::redact_credentials_in_dsn;
+pub use options::{redact_credentials_in_dsn, redact_dsn_for_dump};
+#[cfg(feature = "sqlite")]
+pub use sqlite::sqlite_file_dsn;
 
 // Re-export secure database types for convenience
 pub use secure::{DEFAULT_TX_RETRY_ATTEMPTS, Db, DbConn, DbTx};
@@ -209,6 +213,7 @@ pub type Result<T> = std::result::Result<T, DbError>;
 /// Typed error for the DB handle and helpers.
 #[derive(Debug, Error)]
 pub enum DbError {
+    /// Holds a description of the problem, never the DSN: it may carry a password.
     #[error("Unknown DSN: {0}")]
     UnknownDsn(String),
 
@@ -396,7 +401,7 @@ impl DbHandle {
         } else if s.starts_with("sqlite:") || s.starts_with("sqlite://") {
             Ok(DbEngine::Sqlite)
         } else {
-            Err(DbError::UnknownDsn(dsn.to_owned()))
+            Err(options::unknown_dsn(dsn))
         }
     }
 

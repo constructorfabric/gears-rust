@@ -1129,7 +1129,7 @@ fn line_record_to_view(r: LineRecord) -> Result<LineView, CanonicalError> {
 }
 
 /// Map a read-back [`EntryRecord`] (header + lines) into an SDK [`EntryView`].
-fn entry_record_to_view(r: EntryRecord) -> Result<EntryView, CanonicalError> {
+pub(crate) fn entry_record_to_view(r: EntryRecord) -> Result<EntryView, CanonicalError> {
     let lines = r
         .lines
         .into_iter()

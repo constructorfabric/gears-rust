@@ -22,7 +22,7 @@ oidc-authn = ["dep:oidc-authn-plugin"]
 
 [dependencies]
 github_mirror = { package = "cf-gears-github-mirror", path = "../github-mirror" }
-authn-resolver-sdk = { package = "cf-gears-authn-resolver-sdk", path = "../../system/authn-resolver/authn-resolver-sdk" }
+authn-resolver-sdk = { workspace = true }
 
 api-gateway = { workspace = true }
 types-registry = { workspace = true }
@@ -56,5 +56,7 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+# `MockAuthNResolver` for the tests of `Runtime::authenticate`.
+authn-resolver-sdk = { workspace = true, features = ["test-util"] }
 httpmock = { workspace = true }
 tempfile = { workspace = true }

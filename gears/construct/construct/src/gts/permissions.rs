@@ -16,7 +16,8 @@
 //!
 //! [`AuthzPermissionV1`]: toolkit_gts::AuthzPermissionV1
 
-use toolkit_gts::{AuthzPermissionV1, gts_instance};
+use toolkit_gts::AuthzPermissionV1;
+use toolkit_gts::local::gts_instance;
 
 use crate::domain::admin_facts;
 use crate::domain::erasure;
@@ -35,6 +36,15 @@ gts_instance! {
         resource_type: RECORD_RESOURCE.name().to_owned(),
         action: record_intake::actions::SEND.to_owned(),
         display_name: "Send records".to_owned(),
+    }
+}
+
+gts_instance! {
+    AuthzPermissionV1 {
+        id: gts_id!("cf.toolkit.authz.permission.v1~cf.construct._.record_forget.v1"),
+        resource_type: RECORD_RESOURCE.name().to_owned(),
+        action: record_intake::actions::FORGET.to_owned(),
+        display_name: "Forget sent records".to_owned(),
     }
 }
 

@@ -1,5 +1,5 @@
 //! Layer 3 — cache integration scenarios (docs/TESTING.md §4.2), `RD-CACHE-001`
-//! through `RD-CACHE-010`.
+//! through `RD-CACHE-013`.
 //!
 //! These mirror the Layer 2 conformance scenarios but assert on the **actual
 //! Redis keyspace** rather than only through the backend trait. That is the whole
@@ -29,8 +29,11 @@ use std::time::Duration;
 
 use cluster_sdk::cache::{PutRequest, Ttl};
 use cluster_sdk::{ClusterCacheBackend, ClusterError};
-use fred::interfaces::{HashesInterface, KeysInterface};
-use redis_cluster_plugin::{RedisClusterHandle, RedisClusterPlugin};
+use fred::interfaces::{
+    ClientLike, ConfigInterface, HashesInterface, KeysInterface, LuaInterface, ServerInterface,
+};
+use fred::types::{ClusterHash, CustomCommand, Value};
+use redis_cluster_plugin::{RedisClusterHandle, RedisClusterPlugin, ScriptSpec, load_catalog};
 use serde_json::json;
 
 /// The value every scenario writes when the bytes themselves do not matter.
@@ -762,4 +765,351 @@ fn raw_url(client: &fred::clients::Client) -> String {
         .cloned()
         .expect("a centralized client has exactly one host");
     format!("redis://{}:{}", server.host, server.port)
+}
+
+/// `RD-CACHE-011` — each successful conditional write and its WAIT use the
+/// same Redis socket, including a write performed by the NOSCRIPT fallback.
+#[tokio::test]
+async fn rd_cache_011_conditional_writes_wait_on_the_script_connection() {
+    // WAIT 0 exposes the socket choice without making the fixture need a replica.
+    let (_container, handle, cache, raw, _) =
+        fixture(json!({ "pool_size": 4, "wait_replicas": 0 })).await;
+    raw.config_set("slowlog-log-slower-than", 0)
+        .await
+        .expect("record every Redis command");
+
+    let req = PutRequest {
+        key: "waited",
+        value: VALUE,
+        ttl: Ttl::Indefinite,
+    };
+    cache.put_if_absent(req).await.unwrap().unwrap();
+    // A conflicting write must not send WAIT.
+    assert!(cache.put_if_absent(req).await.unwrap().is_none());
+    cache
+        .compare_and_swap("waited", 1, b"v2", Ttl::Indefinite)
+        .await
+        .unwrap();
+    assert!(
+        !cache
+            .compare_and_delete("waited", b"conflict")
+            .await
+            .unwrap()
+    );
+    assert!(cache.compare_and_delete("waited", b"v2").await.unwrap());
+    raw.script_flush(false).await.unwrap();
+    cache
+        .put_if_absent(PutRequest {
+            key: "waited",
+            value: VALUE,
+            ttl: Ttl::Indefinite,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    cache
+        .compare_and_swap_value("waited", VALUE, b"v3", Ttl::Indefinite)
+        .await
+        .unwrap();
+
+    // SLOWLOG entries contain the peer address (including ephemeral port).
+    let entries: Vec<Vec<Value>> = raw
+        .custom(
+            CustomCommand::new_static("SLOWLOG GET", ClusterHash::Random, false),
+            vec![128],
+        )
+        .await
+        .expect("read Redis command history");
+    handle.stop().await;
+
+    let mut last_script = None;
+    let mut waited_scripts = Vec::new();
+    for entry in entries.iter().rev() {
+        let [_, _, _, Value::Array(args), peer, ..] = entry.as_slice() else {
+            panic!("expected command arguments and a peer address in SLOWLOG: {entry:?}");
+        };
+        let command = args[0]
+            .as_str()
+            .expect("Redis command name")
+            .to_ascii_uppercase();
+        match command.as_str() {
+            "EVALSHA" | "EVAL" => last_script = Some((command, peer)),
+            "WAIT" => {
+                let (script, script_peer) = last_script.take().expect("WAIT follows a script");
+                assert!(peer.as_str().is_some_and(|peer| !peer.is_empty()));
+                assert_eq!(
+                    peer, script_peer,
+                    "{script} and WAIT must use the same socket"
+                );
+                waited_scripts.push(script);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        waited_scripts,
+        ["EVALSHA", "EVALSHA", "EVALSHA", "EVAL", "EVAL"]
+    );
+}
+
+/// RD-CACHE-012: explicit shard selection routes script commands and keyless
+/// WAIT to the primary that owns the write's key.
+#[tokio::test]
+async fn rd_cache_012_conditional_writes_wait_on_the_key_primary() {
+    use fred::types::config::{Options, Server};
+
+    static PROBE: &[ScriptSpec] = &[ScriptSpec {
+        name: "shard_probe",
+        source: "return 'pinned script load'",
+    }];
+
+    let (_container, cluster_config, ports) = common::start_redis_cluster().await;
+    let cluster = common::raw_client(&cluster_config.url).await;
+    let mut primaries = Vec::new();
+    for port in ports {
+        primaries.push(common::raw_client(&format!("redis://127.0.0.1:{port}")).await);
+    }
+
+    let target = primaries.last().expect("the fixture has primaries");
+    let target_host = target.client_config().server.hosts()[0].clone();
+    let pinned = cluster.with_options(&Options {
+        cluster_node: Some(Server::new("127.0.0.1", target_host.port)),
+        ..Options::default()
+    });
+    let probe = load_catalog(&pinned, PROBE)
+        .await
+        .expect("SCRIPT LOAD works on a pinned client");
+    let sha = probe.sha(PROBE[0].name).expect("the probe was loaded");
+    for raw in &primaries {
+        let exists: Vec<bool> = raw
+            .script_exists(sha)
+            .await
+            .expect("inspect the script cache");
+        assert_eq!(exists, [raw.id() == target.id()]);
+    }
+
+    let config = common::cluster_config_json(&cluster_config.url, json!({ "wait_replicas": 0 }));
+    let handle = RedisClusterPlugin::builder(config)
+        .build_and_start()
+        .await
+        .expect("the plugin starts against a 3-primary cluster");
+    let cache = handle.cache();
+    for raw in &primaries {
+        raw.script_flush(false)
+            .await
+            .expect("cold script cache on each shard");
+    }
+    for index in 0..12 {
+        let key = format!("cluster-wait:{index}");
+        let req = PutRequest {
+            key: &key,
+            value: VALUE,
+            ttl: Ttl::Indefinite,
+        };
+        assert!(cache.put_if_absent(req).await.unwrap().is_some());
+        assert!(cache.put_if_absent(req).await.unwrap().is_none());
+    }
+    handle.stop().await;
+
+    let mut writes = 0;
+    for raw in &primaries {
+        let fallbacks = common::command_calls(raw, "eval").await;
+        assert_eq!(
+            fallbacks, 1,
+            "the first write on each primary loads the script"
+        );
+        let keys: u64 = raw.dbsize().await.expect("inspect the primary's key count");
+        let waited = common::command_calls(raw, "wait").await;
+        assert_eq!(keys, waited, "WAIT must stay on the written primary");
+        writes += waited;
+    }
+    assert_eq!(writes, 12, "one WAIT for each successful write");
+}
+
+async fn redis_time_ms(raw: &fred::clients::Client) -> u64 {
+    let (seconds, micros): (u64, u64) = raw
+        .custom(
+            CustomCommand::new_static("TIME", ClusterHash::Random, false),
+            Vec::<Value>::new(),
+        )
+        .await
+        .unwrap();
+    seconds * 1_000 + micros.div_euclid(1_000)
+}
+
+async fn wait_for_paused_writes(raw: &fred::clients::Client, count: usize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let clients: String = raw
+                .custom(
+                    CustomCommand::new_static("CLIENT LIST", ClusterHash::Random, false),
+                    Vec::<Value>::new(),
+                )
+                .await
+                .unwrap();
+            let blocked = clients
+                .lines()
+                .filter(|line| {
+                    line.split_whitespace().any(|field| {
+                        field
+                            .strip_prefix("flags=")
+                            .is_some_and(|flags| flags.contains('b'))
+                    })
+                })
+                .count();
+            if blocked >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("Redis queued the writes during CLIENT PAUSE");
+}
+
+#[tokio::test]
+async fn deadline_guarded_cas_rejects_a_queued_script_after_cutoff() {
+    let (_container, handle, cache, raw, _) = fixture(json!({
+        "value_watch_notifications": true,
+    }))
+    .await;
+    let key = "lease/queued";
+    let ttl = Ttl::Of(Duration::from_secs(60));
+    cache
+        .put(PutRequest {
+            key,
+            value: VALUE,
+            ttl,
+        })
+        .await
+        .unwrap();
+    let mut watch = cache
+        .watch_prefix_with_values("lease/", "lease/")
+        .await
+        .unwrap();
+
+    // Redis queues write scripts during CLIENT PAUSE. The key stays live after
+    // the logical cutoff, so only TIME inside the eventual script can reject.
+    let cutoff = redis_time_ms(&raw).await + 500;
+    let _: () = raw
+        .custom(
+            CustomCommand::new_static("CLIENT PAUSE", ClusterHash::Random, false),
+            vec![Value::from(1_500), Value::from("WRITE")],
+        )
+        .await
+        .unwrap();
+    assert!(redis_time_ms(&raw).await < cutoff);
+    let expired = cache
+        .compare_and_swap_value_before(key, VALUE, b"too late", ttl, cutoff)
+        .await
+        .unwrap_err();
+    assert!(redis_time_ms(&raw).await >= cutoff);
+    assert!(
+        matches!(expired, ClusterError::CasConflict { current: Some(entry), .. }
+        if entry.value == VALUE && entry.version == 1)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), watch.recv())
+            .await
+            .is_err()
+    );
+
+    let published = cache
+        .compare_and_swap_value_before(
+            key,
+            VALUE,
+            b"renewed",
+            ttl,
+            redis_time_ms(&raw).await + 10_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(published.version, 2);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), watch.recv()).await.unwrap(),
+        Some(cluster_sdk::CacheWatchEvent::ChangedWithValue { key: changed, entry })
+            if changed == key && entry == published
+    ));
+    assert!(matches!(
+        cache.compare_and_swap_value_before(key, VALUE, b"stale", ttl, redis_time_ms(&raw).await + 10_000).await,
+        Err(ClusterError::CasConflict { current: Some(entry), .. }) if entry == published
+    ));
+    handle.stop().await;
+}
+
+#[tokio::test]
+async fn queued_deadline_cas_cannot_overwrite_a_replacement() {
+    let (_container, handle, cache, raw, prefix) =
+        fixture(json!({ "pool_size": 4, "value_watch_notifications": true })).await;
+    let key = "lease/replaced";
+    cache
+        .put(PutRequest {
+            key,
+            value: VALUE,
+            ttl: Ttl::Indefinite,
+        })
+        .await
+        .unwrap();
+    let mut watch = cache
+        .watch_prefix_with_values("lease/", "lease/")
+        .await
+        .unwrap();
+    let cutoff = redis_time_ms(&raw).await + 20_000;
+    let _: () = raw
+        .custom(
+            CustomCommand::new_static("CLIENT PAUSE", ClusterHash::Random, false),
+            vec![Value::from(5_000), Value::from("WRITE")],
+        )
+        .await
+        .unwrap();
+    let replacement = tokio::spawn({
+        let cache = cache.clone();
+        async move {
+            cache
+                .compare_and_swap_value_with_notification(
+                    key,
+                    VALUE,
+                    b"successor",
+                    Ttl::Of(Duration::from_secs(60)),
+                )
+                .await
+        }
+    });
+    wait_for_paused_writes(&raw, 1).await;
+    let renewal = tokio::spawn({
+        let cache = cache.clone();
+        async move {
+            cache
+                .compare_and_swap_value_before(key, VALUE, b"stale", Ttl::Indefinite, cutoff)
+                .await
+        }
+    });
+    wait_for_paused_writes(&raw, 2).await;
+    let _: () = raw
+        .custom(
+            CustomCommand::new_static("CLIENT UNPAUSE", ClusterHash::Random, false),
+            Vec::<Value>::new(),
+        )
+        .await
+        .unwrap();
+
+    let successor = replacement.await.unwrap().unwrap();
+    assert_eq!(successor.version, 2);
+    assert!(matches!(
+        renewal.await.unwrap(),
+        Err(ClusterError::CasConflict { current: Some(entry), .. }) if entry == successor
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), watch.recv()).await.unwrap(),
+        Some(cluster_sdk::CacheWatchEvent::ChangedWithValue { key: changed, entry })
+            if changed == key && entry == successor
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), watch.recv())
+            .await
+            .is_err()
+    );
+    let remaining_ms: i64 = raw.pttl(entry_key(&prefix, key)).await.unwrap();
+    assert!((50_000..=60_000).contains(&remaining_ms));
+    handle.stop().await;
 }

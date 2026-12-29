@@ -150,12 +150,30 @@ impl AcceptanceFixture {
 
 impl AcceptanceFixture {
     pub fn service(&self, policy: SellerHoldPolicy) -> Arc<CommercialTermsService> {
-        Arc::new(CommercialTermsService::new(
-            self.fixture.state.clone(),
-            Arc::new(p::entry_support::enforcer_for(self.ctx.subject_tenant_id())),
-            self.clock.clone(),
-            policy,
-        ))
+        Arc::new(
+            CommercialTermsService::new(
+                self.fixture.state.clone(),
+                Arc::new(p::entry_support::enforcer_for(self.ctx.subject_tenant_id())),
+                self.clock.clone(),
+                policy,
+            )
+            .with_read_limits(test_limits()),
+        )
+    }
+    /// [`Self::service`] under `enforcer`, with the default hold policy.
+    pub fn service_with(
+        &self,
+        enforcer: authz_resolver_sdk::PolicyEnforcer,
+    ) -> Arc<CommercialTermsService> {
+        Arc::new(
+            CommercialTermsService::new(
+                self.fixture.state.clone(),
+                Arc::new(enforcer),
+                self.clock.clone(),
+                SellerHoldPolicy::default(),
+            )
+            .with_read_limits(test_limits()),
+        )
     }
     pub async fn counts(&self) -> (i64, i64, i64) {
         use sea_orm::{ConnectionTrait, Database, Statement};
@@ -253,6 +271,18 @@ impl bss_pricing_sdk::meter_semantics::UsageMeterSemanticsV1 for MeterHook {
         }
         self.provider.resolve(ctx, meter).await
     }
+    async fn resolve_in(
+        &self,
+        ctx: &SecurityContext,
+        tenant: uuid::Uuid,
+        meter: bss_pricing_sdk::terms::MeterRef,
+    ) -> Result<
+        bss_pricing_sdk::meter_semantics::MeterSemantics,
+        toolkit_canonical_errors::CanonicalError,
+    > {
+        self.provider.tenants.lock().unwrap().push(tenant);
+        self.resolve(ctx, meter).await
+    }
 }
 
 pub async fn schedule_replacement(f: &AcceptanceFixture) -> (uuid::Uuid, uuid::Uuid) {
@@ -331,4 +361,13 @@ pub async fn schedule_replacement(f: &AcceptanceFixture) -> (uuid::Uuid, uuid::U
         .await
         .unwrap();
     (id, new_entry)
+}
+
+/// Integration suites exercise real database and task scheduling. Budget semantics
+/// are covered independently using a paused Tokio clock.
+fn test_limits() -> bss_pricing::config::CommercialReads {
+    bss_pricing::config::CommercialReads {
+        products_timeout_ms: std::num::NonZeroU32::new(30_000).unwrap(),
+        ..Default::default()
+    }
 }

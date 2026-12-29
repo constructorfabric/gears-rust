@@ -236,6 +236,16 @@ pub enum DeletionEvent {
     /// A deleted tenant is gone from Construct's tables and from graph
     /// storage, and Construct no longer keeps it among its tenants.
     TenantExited { tenant_id: Uuid },
+    /// A connector forgot records it sent for the subject: how many facts went, stayed without the records, and
+    /// stayed under review.
+    RecordsForgotten {
+        tenant_id: Uuid,
+        subject_id: Uuid,
+        connector: Uuid,
+        removed: usize,
+        kept: usize,
+        under_review: usize,
+    },
 }
 
 /// Where Deletion's events go: the structured log until the Audit gear

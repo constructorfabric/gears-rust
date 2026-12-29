@@ -6,9 +6,15 @@
 //! and waits for its admission before any application `init`. `init`
 //! registers nothing for it.
 
+mod broker;
 mod permissions;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 #[path = "permissions_tests.rs"]
 mod permissions_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+#[path = "broker_tests.rs"]
+mod broker_tests;

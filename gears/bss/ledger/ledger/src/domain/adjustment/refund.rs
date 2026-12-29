@@ -99,6 +99,15 @@ impl RefundPhase {
         }
     }
 
+    /// The phases that finish a refund. A refund takes exactly one of them (design,
+    /// Refund Phase State Machine): each is reached only from `initiated`.
+    pub const TERMINAL: [Self; 4] = [
+        Self::Confirmed,
+        Self::Rejected,
+        Self::Voided,
+        Self::UnknownFinal,
+    ];
+
     /// Parse a stored wire literal back into a phase — the inverse of
     /// [`Self::as_str`]. Used to rebuild a refund from its dual-control intent
     /// snapshot on approve.
@@ -426,6 +435,46 @@ pub fn validate_shape(req: &RefundRequest) -> Result<(), DomainError> {
         ));
     }
     Ok(())
+}
+
+/// Check a later phase against the refund its `initiated` phase recorded. A later phase
+/// finishes that refund, so its payment, amount, pattern, invoice, payer, two-stage flag
+/// and direction must be the recorded ones. The `relates_to_refund_id` link may be left
+/// out, but not changed. `refund_id` is each phase's own record id and is not compared.
+///
+/// # Errors
+/// [`DomainError::InvalidRequest`] naming every field that disagrees.
+pub fn check_matches_stage1(
+    req: &RefundRequest,
+    recorded: &RefundRequest,
+) -> Result<(), DomainError> {
+    let link_agrees = req.relates_to_refund_id.is_none()
+        || req.relates_to_refund_id == recorded.relates_to_refund_id;
+    let differs: Vec<&str> = [
+        ("payment_id", req.payment_id == recorded.payment_id),
+        ("amount", req.amount == recorded.amount),
+        ("pattern", req.pattern == recorded.pattern),
+        ("invoice_id", req.invoice_id == recorded.invoice_id),
+        (
+            "payer_tenant_id",
+            req.payer_tenant_id == recorded.payer_tenant_id,
+        ),
+        ("two_stage", req.two_stage == recorded.two_stage),
+        ("direction", req.direction == recorded.direction),
+        ("relates_to_refund_id", link_agrees),
+    ]
+    .into_iter()
+    .filter_map(|(field, agrees)| (!agrees).then_some(field))
+    .collect();
+    if differs.is_empty() {
+        return Ok(());
+    }
+    Err(DomainError::InvalidRequest(format!(
+        "refund phase {} for psp_refund_id {} does not match its initiated phase: {}",
+        req.phase.as_str(),
+        req.psp_refund_id,
+        differs.join(", ")
+    )))
 }
 
 /// Build the balanced two-leg plan for one refund stage (design §4.4). Pure — no

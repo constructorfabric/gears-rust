@@ -5,8 +5,9 @@
 #   `gears/<gear>/...`, `gears/*/<gear>/...`, or `libs/<gear>/...` — it runs a
 #   scoped Makefile fast path;
 # - both executable gear scopes under `gears/` and library scopes under `libs/`
-#   run `make gear-ci GEAR=<gear>` (fmt + clippy + test, no extra tools)
-#   so the Makefile limits scoped work to that gear and its dependency graph;
+#   run `make gear-ci GEAR=<gear>` (fmt + clippy + test) without the per-feature
+#   clippy pass, so no extra tool is needed, and the Makefile limits scoped work
+#   to that gear and its dependency graph;
 # - if the diff touches multiple supported scopes, workspace files, docs, CI, or any
 #   non-gear path, this workflow intentionally does not run tests and leaves a summary
 #   note that full CI should be run without `GEAR=...`.
@@ -126,7 +127,11 @@ jobs:
               if not gear_pkg:
                   raise RuntimeError(f"Unable to resolve package metadata for scope {scope_rel}")
 
-              cmd = f"make GEAR={gear} gear-ci"
+              # Scope to every package under the gear's directory: the default
+              # GEAR_NAME_REGEXP matches only <gear> and <gear>-sdk, which would
+              # skip plugins nested in the gear (e.g. account-management/plugins/*).
+              # The clippy-features jobs of ci.yml run the per-feature pass on the same pull request.
+              cmd = f"make GEAR={gear} GEAR_PKG_DIRS={scope_rel} GEAR_NAME_REGEXP='.*' CLIPPY_HACK_SELECT= gear-ci"
 
               return scope_kind, gear, gear_pkg, cmd
 
@@ -225,7 +230,7 @@ jobs:
           github.actor != 'dependabot[bot]' &&
           !github.event.pull_request.head.repo.fork
         continue-on-error: true  # a bad key or missing install must never fail the job
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.GEARS_CI_APP_CLIENT_ID }}
           private-key: ${{ secrets.GEARS_CI_APP_PRIVATE_KEY }}
@@ -253,7 +258,7 @@ jobs:
           repo-token: ${{ steps.app.outputs.token || github.token }}
 
       - name: Install Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           token: ${{ steps.app.outputs.token || github.token }}
           go-version: '1.21.x'
@@ -266,9 +271,33 @@ jobs:
 
       - name: Install cargo tools
         if: runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-hack, nextest, cargo-llvm-cov
+
+      # cargo-gears resolves GEAR=<gear> to -p flags in gears.mk; without it
+      # GEAR_PKGS is empty and fmt/clippy silently check the whole workspace.
+      # The version comes from CARGO_GEARS_VERSION in .gears-dna/gears.mk, so
+      # there is one place to bump it.
+      - name: Read the cargo-gears version from gears.mk
+        if: runner.environment == 'github-hosted'
+        id: cargo-gears-version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^CARGO_GEARS_VERSION[[:space:]]*?=[[:space:]]*//p' .gears-dna/gears.mk)
+          if [[ -z "$version" ]]; then
+            echo "::error file=.gears-dna/gears.mk::CARGO_GEARS_VERSION not found"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # The repo's own action restores the executable ci.yml builds on main
+      # instead of compiling cargo-gears on every run.
+      - name: Install cargo-gears
+        if: runner.environment == 'github-hosted'
+        uses: ./.github/actions/cargo-gears
+        with:
+          version: ${{ steps.cargo-gears-version.outputs.version }}
 
       # This workflow never runs on a push to main, so it only reads the
       # shared build cache.

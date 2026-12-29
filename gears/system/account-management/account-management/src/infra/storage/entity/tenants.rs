@@ -70,8 +70,9 @@ pub struct Model {
     #[sea_orm(nullable)]
     pub retention_window_secs: Option<i64>,
     /// Hard-delete worker claim. A non-NULL value means a worker
-    /// (retention sweep OR provisioning reaper) atomically claimed the
-    /// row before processing it.
+    /// (retention sweep, provisioning reaper, or the compensation of a
+    /// failed creation or bootstrap) atomically claimed the row before
+    /// processing it.
     #[sea_orm(nullable)]
     pub claimed_by: Option<Uuid>,
     /// Claim timestamp. Stale-claim TTL evaluates against this column

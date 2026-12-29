@@ -18,6 +18,7 @@ use super::{
         validate_entry_kind,
     },
 };
+use bss_pricing_sdk::read::TrialOffer;
 use bss_products_sdk::models::{Lifecycle, Sku, SkuType};
 use std::collections::{BTreeMap, BTreeSet};
 use time::{Date, OffsetDateTime};
@@ -72,6 +73,8 @@ pub struct Revision {
     pub book_id: Uuid,
     pub state: RevisionState,
     pub available_from: Option<Date>,
+    /// The free trial the revision offers (D-570).
+    pub trial: Option<TrialOffer>,
 }
 /// An item's Products reference: its state and the receipt a reserve answered, if any.
 #[toolkit_macros::domain_model]
@@ -158,7 +161,8 @@ pub struct PlanContext {
     /// clone, which is a new plan.
     pub published_sku_ids: Vec<Uuid>,
     pub quorum: u32,
-    pub defaults: Defaults,
+    /// `None` when the tenant settings could not be read: the row that shows them names no value.
+    pub defaults: Option<Defaults>,
 }
 /// An item a check row is about (D-466): the item, its SKU and the entry it names. The wire names
 /// (`item_id`, ...) are the DTO's, `PricingPlanCheckSubject`; the domain names the aggregates (the
@@ -865,6 +869,35 @@ fn structure_rows(ctx: &PlanContext, t: &Tally) -> Vec<Check> {
         ),
     ]
 }
+/// The row of a revision that offers a free trial (D-570), absent without one: a one-time charge
+/// falls due at activation, inside the free period, so it would never be charged. It reads the
+/// entry's charge kind alone, which never changes.
+fn trial_row(ctx: &PlanContext) -> Option<Check> {
+    // @cpt-begin:cpt-cf-bss-pricing-algo-plans-revision-checks:p1:inst-plans-revision-checks-2
+    ctx.revision.trial?;
+    let mut once = Found::default();
+    for item in &ctx.items {
+        if entry(ctx, item.price_book_entry_id)
+            .is_some_and(|e| e.charge_kind == ChargeKind::OneTime)
+        {
+            once.add(
+                format!(
+                    "{} - charged once, inside the free trial",
+                    name_of(ctx, item)
+                ),
+                &[item.id],
+            );
+        }
+    }
+    Some(found_row(
+        ctx,
+        "TRIAL_ONE_TIME_ITEM",
+        "No item is charged once while the plan offers a free trial",
+        &once,
+        "ok",
+    ))
+    // @cpt-end:cpt-cf-bss-pricing-algo-plans-revision-checks:p1:inst-plans-revision-checks-2
+}
 fn sku_rows(ctx: &PlanContext, t: &Tally) -> Vec<Check> {
     vec![
         found_row(
@@ -898,12 +931,17 @@ fn sku_rows(ctx: &PlanContext, t: &Tally) -> Vec<Check> {
     ]
 }
 fn info_rows(ctx: &PlanContext) -> Vec<Check> {
-    let d = &ctx.defaults;
-    let descriptors = format!(
-        "invoice line: entry override -> SKU -> tenant default; GL: SKU -> {}; tax {}",
-        d.gl.as_deref().unwrap_or("none"),
-        d.tax_category.as_deref().unwrap_or("none")
-    );
+    // Unread settings are not shown as "none": that would say the tenant set no default.
+    let descriptors = match &ctx.defaults {
+        Some(d) => format!(
+            "invoice line: entry override -> SKU -> tenant default; GL: SKU -> {}; tax {}",
+            d.gl.as_deref().unwrap_or("none"),
+            d.tax_category.as_deref().unwrap_or("none")
+        ),
+        None => "invoice line: entry override -> SKU -> tenant default; GL: SKU -> tenant \
+                 default; tax: SKU -> tenant default"
+            .to_owned(),
+    };
     let approval = if ctx.quorum == 0 {
         "publishes directly - no second person".to_owned()
     } else {
@@ -936,6 +974,7 @@ pub fn checks(ctx: &PlanContext, today: Date) -> Vec<Check> {
     let mut out = plan_rows(ctx, sale);
     out.extend(entry_rows(ctx, &t, sale));
     out.extend(structure_rows(ctx, &t));
+    out.extend(trial_row(ctx));
     out.extend(sku_rows(ctx, &t));
     out.extend(info_rows(ctx));
     out

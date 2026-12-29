@@ -571,9 +571,9 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
     ) -> Result<Page<ResourceGroup>, DomainError> {
         // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3
         // IF request has JWT bearer token — the SecurityContext arrives here
-        // already authenticated by the API Gateway / AuthNResolverClient.
+        // already authenticated by the API Gateway / AuthNResolverApi.
         // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3a
-        // Authenticate via AuthNResolverClient → SecurityContext (performed
+        // Authenticate via AuthNResolverApi → SecurityContext (performed
         // upstream by the API Gateway; `ctx` carries the resulting subject).
         // @cpt-end:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3a
         // @cpt-begin:cpt-cf-resource-group-algo-integration-auth-auth-mode-decision:p1:inst-auth-decide-3b
@@ -972,16 +972,19 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
 
     // -- Unscoped reads (for integration read service, bypasses AuthZ) --
     //
-    // These methods are exposed via `ResourceGroupReadHierarchy` trait
-    // (registered in ClientHub as `dyn ResourceGroupReadHierarchy`).
+    // These methods are exposed via `PlatformResourceGroupReadApi` trait
+    // (registered in ClientHub as `dyn PlatformResourceGroupReadApi`).
     // They use `AccessScope::allow_all()` — no tenant WHERE clause.
     //
     // This is by design (DESIGN §3.6): the AuthZ plugin is the primary
     // consumer of these reads. It cannot evaluate itself (circular dep),
     // so the in-process ClientHub path skips AuthZ entirely.
     //
-    // SECURITY: do NOT expose these methods via REST handlers.
-    // REST uses the scoped variants (`get_group_descendants` / `get_group_ancestors`).
+    // SECURITY: never reach these from a tenant-plane REST handler; the
+    // tenant routes use the scoped variants (`get_group_descendants` /
+    // `get_group_ancestors`). The only REST path to them is
+    // `/resource-group/v1/platform/...` through `RgReadService`, whose routes
+    // are `platform_authenticated` (internal credential, never a tenant bearer).
 
     /// Get descendants without `AuthZ` enforcement (private API, no tenant scoping).
     pub async fn get_group_descendants_unscoped(
@@ -998,7 +1001,7 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
 
     /// Get ancestors without `AuthZ` enforcement (private API, no tenant scoping).
     ///
-    /// Used by `ResourceGroupReadHierarchy` consumers (e.g., tenant-resolver plugin)
+    /// Used by `PlatformResourceGroupReadApi` consumers (e.g., tenant-resolver plugin)
     /// that need full ancestor visibility regardless of the caller's tenant scope.
     pub async fn get_group_ancestors_unscoped(
         &self,
@@ -1014,7 +1017,7 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
 
     /// List groups without `AuthZ` enforcement (private API, no tenant scoping).
     ///
-    /// Used by `ResourceGroupReadHierarchy::list_groups` consumers (e.g.,
+    /// Used by `PlatformResourceGroupReadApi::list_groups` consumers (e.g.,
     /// the tenant-resolver RG plugin's batch `get_tenants` path) which need
     /// to resolve groups by id/type predicates regardless of the caller's
     /// tenant scope. Mirrors the pattern of `get_group_*_unscoped`.
@@ -1029,9 +1032,10 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
 
     /// Get a single group by id without `AuthZ` enforcement.
     ///
-    /// **Internal API** — never expose this through a REST handler. Backs
-    /// `ResourceGroupReadHierarchy::get_group`. Mirrors the pattern of the
-    /// other `*_unscoped` methods.
+    /// **Internal API** — reachable only through
+    /// `PlatformResourceGroupReadApi::get_group` (platform plane); never call it
+    /// from a tenant-plane REST handler. Mirrors the pattern of the other
+    /// `*_unscoped` methods.
     pub async fn get_group_unscoped(&self, group_id: Uuid) -> Result<ResourceGroup, DomainError> {
         let conn = self.db.conn()?;
         let scope = toolkit_security::AccessScope::allow_all();
@@ -1039,6 +1043,123 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
             .find_by_id(&conn, &scope, group_id)
             .await?
             .ok_or_else(|| DomainError::group_not_found(group_id))
+    }
+
+    /// Delete every group of type `type_code` owned by `tenant_id` without
+    /// `AuthZ` enforcement, returning the number of group rows removed.
+    ///
+    /// **Internal API** — never expose this through a REST handler. Backs
+    /// `ResourceGroupTenantCleanup::delete_tenant_groups`, whose callers run
+    /// tenant hard-delete cleanup for a tenant that is already soft-deleted,
+    /// which must not depend on how a deployment's PDP treats a deleted tenant
+    /// (see that trait's docs).
+    ///
+    /// The type is matched through RG's local `gts_type` dictionary, not the
+    /// types registry: the dictionary holds every type a stored group has ever
+    /// referenced, so cleanup works for a type the registry has since deleted,
+    /// and a type no group ever used matches nothing.
+    ///
+    /// Only the roots of the matching set are addressed — a matching group
+    /// whose parent is absent or not itself in the set. Each root is removed
+    /// with the same force cascade `delete_group(force = true)` uses (its
+    /// subtree, memberships and closure rows) in its own SERIALIZABLE
+    /// transaction, so a failure part-way leaves the already-removed roots
+    /// gone and a retry picks up the rest. A root that vanished concurrently
+    /// counts as already gone. The returned count covers every row removed,
+    /// descendants included.
+    ///
+    /// # Errors
+    ///
+    /// A database error when listing or deleting fails.
+    pub(crate) async fn delete_tenant_groups_unscoped(
+        &self,
+        tenant_id: Uuid,
+        type_code: &str,
+    ) -> Result<u64, DomainError> {
+        let started = std::time::Instant::now();
+        let conn = self.db.conn()?;
+
+        // The whole matching set is read in one query: it is bounded by one
+        // tenant's groups of one type, and the root narrowing below needs
+        // every member's id at once.
+        let groups = self
+            .group_repo
+            .list_tenant_groups_of_type(&conn, tenant_id, type_code)
+            .await?;
+
+        // A member whose parent is also a member goes with that parent's
+        // cascade; deleting it separately would only find it gone.
+        let member_ids: std::collections::HashSet<Uuid> =
+            groups.iter().map(|(id, _)| *id).collect();
+        let roots: Vec<Uuid> = groups
+            .iter()
+            .filter(|(_, parent)| parent.is_none_or(|p| !member_ids.contains(&p)))
+            .map(|(id, _)| *id)
+            .collect();
+
+        let db = self.db.db();
+        let mut removed: u64 = 0;
+        for root_id in roots {
+            let group_repo = self.group_repo.clone();
+            let result = db
+                .transaction_with_retry(TxConfig::serializable(), DomainError::db_err, |tx| {
+                    let group_repo = group_repo.clone();
+                    Box::pin(async move {
+                        Self::delete_group_inner(
+                            &*group_repo,
+                            tx,
+                            &AccessScope::allow_all(),
+                            root_id,
+                            true,
+                        )
+                        .await
+                    })
+                })
+                .await;
+            match result {
+                Ok(subtree_count) => {
+                    let subtree_count = subtree_count.unwrap_or(0);
+                    self.metrics
+                        .subtree_nodes(Operation::ForceDelete, subtree_count);
+                    removed = removed.saturating_add(subtree_count);
+                }
+                // Removed concurrently (another cleanup run, or a manual force
+                // delete) between the listing and this transaction.
+                Err(DomainError::GroupNotFound { .. }) => {}
+                Err(e) => {
+                    let failed = Err(e);
+                    self.record_op(Operation::ForceDelete, started, &failed);
+                    return failed;
+                }
+            }
+        }
+        debug!(%tenant_id, type_code, removed, "tenant groups deleted (unscoped)");
+        let done = Ok(removed);
+        self.record_op(Operation::ForceDelete, started, &done);
+        done
+    }
+
+    /// The GTS type identifiers of every group `tenant_id` owns, each once,
+    /// without `AuthZ` enforcement.
+    ///
+    /// **Internal API** — never expose this through a REST handler. Backs
+    /// `ResourceGroupTenantOwnership::has_blocking_groups`, whose answer must
+    /// not depend on any caller (see that trait's docs).
+    ///
+    /// Read through RG's local `gts_type` dictionary, so a type the registry
+    /// has since deleted is still named; the caller decides what it means.
+    ///
+    /// # Errors
+    ///
+    /// A database error when the read fails.
+    pub(crate) async fn tenant_group_types_unscoped(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<Vec<String>, DomainError> {
+        let conn = self.db.conn()?;
+        self.group_repo
+            .list_tenant_group_types(&conn, tenant_id)
+            .await
     }
 
     // -- Transaction-inner implementations --
@@ -1673,16 +1794,15 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
                 .ok_or_else(|| DomainError::group_not_found(group_id))?;
 
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-4a
-            let children = Self::get_direct_children(tx, group_id).await?;
+            let children = group_repo.count_children(tx, group_id).await?;
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-4a
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-4b
             let has_memberships = group_repo.has_memberships(tx, group_id).await?;
             // @cpt-end:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-4b
             // @cpt-begin:cpt-cf-resource-group-flow-entity-hier-delete-group:p1:inst-delete-group-4c
-            if !children.is_empty() {
+            if children > 0 {
                 return Err(DomainError::conflict_active_references(format!(
-                    "Cannot delete group '{group_id}': has {} child group(s). Use force=true to cascade.",
-                    children.len()
+                    "Cannot delete group '{group_id}': has {children} child group(s). Use force=true to cascade."
                 )));
             }
 
@@ -1883,24 +2003,6 @@ impl<GR: GroupRepositoryTrait> GroupService<GR> {
         }
 
         Ok(subtree_count)
-    }
-
-    /// Get direct children of a group.
-    async fn get_direct_children(
-        conn: &impl DBRunner,
-        parent_id: Uuid,
-    ) -> Result<Vec<crate::infra::storage::entity::resource_group::Model>, DomainError> {
-        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-        use toolkit_db::secure::SecureEntityExt;
-
-        let scope = toolkit_security::AccessScope::allow_all();
-        crate::infra::storage::entity::resource_group::Entity::find()
-            .filter(crate::infra::storage::entity::resource_group::Column::ParentId.eq(parent_id))
-            .secure()
-            .scope_with(&scope)
-            .all(conn)
-            .await
-            .map_err(|e| DomainError::database(e.to_string()))
     }
 
     /// The definition of an existing group's type: its exact registry entry,

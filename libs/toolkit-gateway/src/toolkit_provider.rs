@@ -155,6 +155,10 @@ impl GatewayProvider for ToolKitGatewayProvider {
     /// gear re-validates and owns its own routing — and converging mixed
     /// versions exactly would require a spec per instance, which the discovery
     /// snapshot does not carry.
+    fn update_directory_routes(&self, routes: Vec<crate::DirectoryRoute>) {
+        self.registry.update_directory_routes(routes);
+    }
+
     async fn apply_snapshot<'a>(
         &self,
         instances: Vec<InstanceSpec<'a>>,
