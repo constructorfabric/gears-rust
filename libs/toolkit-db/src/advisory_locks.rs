@@ -1299,6 +1299,32 @@ impl DbLockGuard {
         &self.namespaced_key
     }
 
+    /// Whether the lock can still be held: `false` once the lock session it was taken on has
+    /// reconnected, because the server dropped every advisory lock of the old connection.
+    ///
+    /// A long-lived holder asks this before it relies on the lock again. `true` is not a proof
+    /// that the session is alive right now (a dead connection is only noticed at its next use);
+    /// `false` is final: drop the guard and acquire the lock again. A file lock has no session
+    /// and is always current.
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        match &self.inner {
+            None | Some(GuardInner::File { .. }) => true,
+            #[cfg(feature = "pg")]
+            Some(GuardInner::Postgres {
+                session,
+                generation,
+                ..
+            }) => session.generation.load(Ordering::Acquire) == *generation,
+            #[cfg(feature = "mysql")]
+            Some(GuardInner::MySql {
+                session,
+                generation,
+                ..
+            }) => session.generation.load(Ordering::Acquire) == *generation,
+        }
+    }
+
     /// Deterministically release the lock (preferred path).
     ///
     /// # Errors
@@ -2214,6 +2240,23 @@ mod tests {
         let c = LockManager::file(0xdead_beef);
         assert_ne!(a.instance_id(), c.instance_id());
         assert_eq!(a.database_scope(), c.database_scope());
+    }
+
+    #[tokio::test]
+    async fn a_file_lock_is_always_current() -> Result<()> {
+        let lock_manager = LockManager::file(0x77);
+        let key = format!(
+            "test_current_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        // A file lock has no session that could reconnect under it.
+        let guard = lock_manager.lock("gear", &key).await?;
+        assert!(guard.is_current());
+        guard.release().await?;
+        Ok(())
     }
 
     #[tokio::test]
