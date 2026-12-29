@@ -410,6 +410,28 @@ fn link_learned(payload: Option<&serde_json::Value>) -> Vec<LearnedFrom> {
 /// @cpt-dod:cpt-cf-construct-dod-profile-reader-stored:p1
 #[async_trait]
 impl StoredProfiles for GraphProfileSource {
+    async fn unshown(&self, ctx: &SecurityContext, key: SubjectKey) -> Result<usize, DomainError> {
+        let subject = subject_in_context(ctx, key)?;
+        let schema = self.schemas.schema(key).await?;
+        let stored = read_stored(
+            self.client.as_ref(),
+            self.version.as_ref(),
+            self.generations.as_ref(),
+            self.timeout,
+            ctx,
+            &subject,
+            &schema,
+        )
+        .await?;
+        let listed = &stored.root.removals;
+        Ok(stored
+            .facts
+            .iter()
+            .filter(|node| !listed.contains(node.node_key.as_str()))
+            .filter(|node| of_removed_kind(&schema, node))
+            .count())
+    }
+
     async fn links(
         &self,
         ctx: &SecurityContext,
