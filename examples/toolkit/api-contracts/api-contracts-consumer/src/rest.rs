@@ -59,6 +59,9 @@ pub fn register_routes(
         .standard_errors(openapi)
         .register(router, openapi);
 
+    #[cfg(feature = "oop_remote_authn")]
+    let router = whoami(router, openapi);
+
     OperationBuilder::get("/api-contracts-consumer/v1/status")
         .operation_id("api_contracts_consumer.status")
         .summary("Round-trip a value through the cluster cache")
@@ -75,6 +78,29 @@ pub fn register_routes(
             }
         })
         .json_response(StatusCode::OK, "cluster round trip")
+        .standard_errors(openapi)
+        .register(router, openapi)
+}
+
+/// `GET /api-contracts-consumer/v1/whoami` (feature `oop_remote_authn`, exposed): the
+/// subject and tenant of this worker's own `SecurityContext`, with no downstream call,
+/// so a test sees what the worker's authenticator decided.
+#[cfg(feature = "oop_remote_authn")]
+fn whoami(router: Router, openapi: &dyn OpenApiRegistry) -> Router {
+    OperationBuilder::get("/api-contracts-consumer/v1/whoami")
+        .operation_id("api_contracts_consumer.whoami")
+        .summary("The authenticated subject and tenant")
+        .tag(API_TAG)
+        .authenticated()
+        .exposed()
+        .no_license_required()
+        .handler(|Extension(ctx): Extension<SecurityContext>| async move {
+            Ok::<_, toolkit_canonical_errors::CanonicalError>(Json(serde_json::json!({
+                "subject_id": ctx.subject_id(),
+                "subject_tenant_id": ctx.subject_tenant_id(),
+            })))
+        })
+        .json_response(StatusCode::OK, "the authenticated subject and tenant")
         .standard_errors(openapi)
         .register(router, openapi)
 }

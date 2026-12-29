@@ -1,6 +1,7 @@
 //! The eighteen grantable Products permissions, registered as GTS instances. A derived usage type
 //! has one, `author` (P-D-231): its reads are `sku:read` (O-3). `sku:service_read` is a service
-//! principal's SKU read in another tenant through the in-process registry (P-D-283).
+//! principal's read in another tenant through the in-process registry, of SKU heads (P-D-283) and
+//! of a stored derived usage declaration (P-D-287).
 #![allow(unknown_lints)]
 #![allow(de0901_gts_string_pattern)]
 use crate::authz::{actions, labels};

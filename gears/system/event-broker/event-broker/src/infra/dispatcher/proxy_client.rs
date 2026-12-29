@@ -21,6 +21,8 @@ use toolkit_http_proxy::{ProtocolPolicy, ProxyClient, Target, Transport, full_bo
 /// `413` instead.
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
+    #[error("directory endpoint expired before dispatch")]
+    ExpiredEndpoint,
     /// Peer-address resolution (literal parse or `tokio::net::lookup_host`)
     /// failed for `addr`.
     #[error("failed to resolve forwarding address {addr}: {source}")]
@@ -115,6 +117,7 @@ async fn resolve_peer_addr(host_port: &str) -> Result<std::net::SocketAddr, Prox
 /// bare `host:port` address proceeds exactly as before.
 pub async fn proxy(
     addr: &str,
+    valid_until: Option<std::time::Instant>,
     client: &ProxyClient,
     req: Request,
     max_body_bytes: usize,
@@ -176,6 +179,9 @@ pub async fn proxy(
         .trim_end_matches(']');
     let target =
         Target::new(peer_addr, host, Transport::Plain).with_policy(ProtocolPolicy::Http1Only);
+    if valid_until.is_some_and(|cutoff| std::time::Instant::now() >= cutoff) {
+        return Err(ProxyError::ExpiredEndpoint);
+    }
     let resp = client
         .send(&target, outbound)
         .await

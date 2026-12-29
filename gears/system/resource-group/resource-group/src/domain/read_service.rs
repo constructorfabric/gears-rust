@@ -4,23 +4,24 @@
 //! Integration read service for external consumers (e.g., `AuthZ` plugin).
 //!
 //! Provides a thin adapter over `GroupService` implementing the SDK
-//! `ResourceGroupReadHierarchy` trait.
+//! `PlatformResourceGroupReadApi` contract, in process and behind the
+//! platform-plane REST routes.
 
 // @cpt-dod:cpt-cf-resource-group-dod-integration-auth-read-service:p1
 // @cpt-flow:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1
 // @cpt-flow:cpt-cf-resource-group-flow-integration-auth-plugin-read:p1
 // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-1
-// Integration read request arrives via ResourceGroupReadHierarchy trait
+// Integration read request arrives via PlatformResourceGroupReadApi contract
 // @cpt-end:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-1
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use resource_group_sdk::ResourceGroupReadHierarchy;
+use resource_group_sdk::PlatformResourceGroupReadApi;
 use resource_group_sdk::models::{ResourceGroup, ResourceGroupMembership, ResourceGroupWithDepth};
 use toolkit_canonical_errors::CanonicalError;
 use toolkit_odata::{ODataQuery, Page};
-use toolkit_security::SecurityContext;
+use toolkit_security::PlatformSecurityContext;
 use uuid::Uuid;
 
 use crate::domain::group_service::GroupService;
@@ -33,7 +34,7 @@ use crate::domain::repo::{GroupRepositoryTrait, MembershipRepositoryTrait};
 /// methods which use `AccessScope::allow_all()`. This is by design
 /// (see DESIGN §3.6): `AuthZ` plugin is the caller, and it cannot evaluate
 /// itself (circular dependency). The in-process `ClientHub` path therefore
-/// skips `AuthZ`.
+/// skips `AuthZ`, and its REST routes accept only the platform plane.
 #[allow(unknown_lints, de0309_must_have_domain_model)]
 pub struct RgReadService<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> {
     group_service: Arc<GroupService<GR>>,
@@ -57,7 +58,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> RgReadService<GR, 
 // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-2
 // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-plugin-read:p1:inst-plugin-read-1
 // RG Gear resolves configured provider from gear config; AuthZ plugin
-// resolves `dyn ResourceGroupReadHierarchy` from `ClientHub` (registered in
+// resolves `dyn PlatformResourceGroupReadApi` from `ClientHub` (registered in
 // `gear.rs::init`). The provider trait registered here is the routing point.
 // @cpt-end:cpt-cf-resource-group-flow-integration-auth-plugin-read:p1:inst-plugin-read-1
 // @cpt-end:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-2
@@ -67,25 +68,25 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> RgReadService<GR, 
 // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-4
 // IF vendor-specific provider configured — currently no vendor provider is
 // wired in this monolith; vendor selection would replace the registered
-// `dyn ResourceGroupReadHierarchy` implementation at gear init. The
+// `dyn PlatformResourceGroupReadApi` implementation at gear init. The
 // fallthrough is the built-in `RgReadService` below.
 // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-4a
 // Resolve plugin instance by configured vendor via types-registry (scoped by
 // GTS instance ID) — performed at gear init when vendor config is present.
 // @cpt-end:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-4a
 // @cpt-begin:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-4b
-// Delegate to ResourceGroupReadPluginClient with SecurityContext passthrough —
-// the SecurityContext threaded into trait methods (`_ctx` below) is the
+// Delegate to ResourceGroupReadPluginClient with context passthrough — the
+// `PlatformSecurityContext` threaded into trait methods (`_ctx` below) is the
 // passthrough vehicle when a vendor implementation is plugged in.
 // @cpt-end:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-4b
 // @cpt-end:cpt-cf-resource-group-flow-integration-auth-plugin-routing:p1:inst-plugin-4
 #[async_trait]
-impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> ResourceGroupReadHierarchy
+impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> PlatformResourceGroupReadApi
     for RgReadService<GR, MR>
 {
     async fn get_group_descendants(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
@@ -114,7 +115,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> ResourceGroupReadH
 
     async fn get_group_ancestors(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         group_id: Uuid,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupWithDepth>, CanonicalError> {
@@ -130,7 +131,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> ResourceGroupReadH
 
     async fn list_groups(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroup>, CanonicalError> {
         // Bypass AuthZ — same rationale as the hierarchy reads above.
@@ -145,7 +146,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> ResourceGroupReadH
 
     async fn get_group(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         id: Uuid,
     ) -> Result<ResourceGroup, CanonicalError> {
         // Bypass AuthZ — an in-process PDP consumes this for scope-existence
@@ -159,7 +160,7 @@ impl<GR: GroupRepositoryTrait, MR: MembershipRepositoryTrait> ResourceGroupReadH
 
     async fn list_memberships(
         &self,
-        _ctx: &SecurityContext,
+        _ctx: &PlatformSecurityContext,
         query: &ODataQuery,
     ) -> Result<Page<ResourceGroupMembership>, CanonicalError> {
         // Bypass AuthZ — an in-process PDP resolves a subject's group

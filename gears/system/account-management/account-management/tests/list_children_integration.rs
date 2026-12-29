@@ -262,6 +262,42 @@ async fn list_children_explicit_status_filter_returns_deleted() {
     );
 }
 
+/// The default is dropped wherever in the filter `status` stands, and kept when it is absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_children_finds_status_anywhere_in_a_chain() {
+    let h = setup_sqlite().await.expect("harness");
+    let root = Uuid::from_u128(ROOT_ID);
+    seed_root(&h, root).await;
+
+    let active = Uuid::from_u128(0x201);
+    let deleted = Uuid::from_u128(0x202);
+    let type_a = Uuid::from_u128(0xAA);
+    seed_tenant_at(&h, active, root, ACTIVE, false, type_a, ts_at(1)).await;
+    seed_tenant_at(&h, deleted, root, DELETED, false, type_a, ts_at(2)).await;
+
+    let mine = format!("tenant_type_uuid eq {type_a}");
+    let not_barrier = "self_managed eq false";
+    let status = "status eq 'deleted'";
+    for (filter, expected) in [
+        (format!("{status} and {mine} and {not_barrier}"), deleted),
+        (format!("{mine} and {status} and {not_barrier}"), deleted),
+        (format!("{mine} and {not_barrier} and {status}"), deleted),
+        (format!("{mine} and ({not_barrier} and {status})"), deleted),
+        (format!("name eq 'none' or {status}"), deleted),
+        (format!("{mine} and {not_barrier}"), active),
+        (format!("name eq 'none' or {mine}"), active),
+    ] {
+        let parsed = toolkit_odata::parse_filter_string(&filter).expect("valid syntax");
+        let query = ODataQuery::default().with_filter(parsed.into_expr());
+        let page = h
+            .repo
+            .list_children(&allow_all(), root, &query)
+            .await
+            .expect("list");
+        assert_eq!(ids_of(&page.items), vec![expected], "{filter}");
+    }
+}
+
 // ---- grouped direct-child counts ------------------------------------
 
 /// `count_children_grouped` powers the public `child_count` field. It

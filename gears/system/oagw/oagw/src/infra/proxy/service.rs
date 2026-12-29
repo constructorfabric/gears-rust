@@ -93,6 +93,8 @@ pub struct DataPlaneServiceImpl {
     websocket_idle_timeout: Duration,
     /// Bound on announcing Close 1001 and half-closing each leg at teardown.
     websocket_close_timeout: Duration,
+    /// Largest relayed body of an upstream's non-101 answer to an upgrade.
+    websocket_rejection_body_limit: usize,
     /// Idle timeout for SSE streaming connections (no data from upstream).
     streaming_idle_timeout: Duration,
     /// Operational metrics port (OTel-backed in production).
@@ -140,6 +142,8 @@ impl DataPlaneServiceImpl {
             request_retry_buffer: REQUEST_RETRY_BUFFER,
             websocket_idle_timeout: Duration::from_secs(300),
             websocket_close_timeout: Duration::from_secs(5),
+            websocket_rejection_body_limit:
+                crate::config::DEFAULT_WEBSOCKET_REJECTION_BODY_LIMIT_BYTES,
             streaming_idle_timeout: Duration::from_secs(300),
             metrics,
         }
@@ -212,6 +216,14 @@ impl DataPlaneServiceImpl {
     #[must_use]
     pub fn with_websocket_close_timeout(mut self, timeout: Duration) -> Self {
         self.websocket_close_timeout = timeout;
+        self
+    }
+
+    /// Override the largest relayed body of an upstream's non-101 answer to a
+    /// WebSocket upgrade (`websocket_rejection_body_limit_bytes`).
+    #[must_use]
+    pub fn with_websocket_rejection_body_limit(mut self, bytes: usize) -> Self {
+        self.websocket_rejection_body_limit = bytes;
         self
     }
 
@@ -1857,14 +1869,9 @@ impl DataPlaneServiceImpl {
             }
             UpgradeOutcome::Rejected(resp) => {
                 permit.answered(resp.status());
-                return Err(DomainError::ProtocolError {
-                    detail: format!(
-                        "upstream rejected WebSocket upgrade with status {}",
-                        resp.status()
-                    ),
-                    instance: instance_uri.to_string(),
-                    dispatch: Dispatch::MaybeSent,
-                });
+                return self
+                    .upgrade_refused(resp, deadline, pipeline, instance_uri)
+                    .await;
             }
         };
         let status = response.status();
@@ -1892,7 +1899,9 @@ impl DataPlaneServiceImpl {
             .await;
         headers::sanitize_response_headers_for_upgrade(&mut resp_headers);
 
-        // Build the 101 response with the upstream tunnel stashed in extensions.
+        // Build the 101 response, then start the session: the gateway owns it
+        // (metrics, idle timeout, stop) from here on, whether or not the
+        // caller takes it from the extensions.
         let mut resp = http::Response::builder()
             .status(http::StatusCode::SWITCHING_PROTOCOLS)
             .body(Body::Empty)
@@ -1900,19 +1909,94 @@ impl DataPlaneServiceImpl {
                 message: format!("failed to build WebSocket upgrade response: {e}"),
             })?;
         *resp.headers_mut() = resp_headers;
-        resp.extensions_mut()
-            .insert(super::websocket::WebSocketBridgeHandle::new(
-                super::websocket::WebSocketBridgeIo {
-                    io: hyper_util::rt::TokioIo::new(io),
-                    leftover: Bytes::new(),
-                    idle_timeout: self.websocket_idle_timeout,
-                    close_timeout: self.websocket_close_timeout,
-                    stopped: self.stream_shutdown.subscribe(),
-                    metrics: Some(self.metrics.clone()),
-                    host: pipeline.host.to_string(),
-                },
-            ));
+        // hyper's `Upgraded` already replays bytes read past the 101 head.
+        let slot = super::websocket::start_relay(
+            hyper_util::rt::TokioIo::new(io),
+            Bytes::new(),
+            super::websocket::RelaySettings {
+                idle_timeout: self.websocket_idle_timeout,
+                close_timeout: self.websocket_close_timeout,
+                stopped: self.stream_shutdown.subscribe(),
+                metrics: Some(self.metrics.clone()),
+                host: pipeline.host.to_string(),
+            },
+        );
+        let extensions = resp.extensions_mut();
+        extensions.insert(slot);
+        extensions.insert(oagw_sdk::api::ErrorSource::Upstream);
         Ok(resp)
+    }
+
+    /// The upstream answered a WebSocket upgrade without switching protocols.
+    ///
+    /// Its answer goes to the caller like a non-2xx answer to an HTTP call:
+    /// the upstream status, its headers after the response pipeline (guards,
+    /// transforms, header rules) and a body of at most
+    /// `websocket_rejection_body_limit` bytes, with
+    /// [`oagw_sdk::api::ErrorSource::Upstream`]. A longer body, or one that fails or outlasts
+    /// the request deadline while it is read, is cut and marked with
+    /// [`oagw_sdk::BodyTruncated`]. `Content-Length` states what is relayed.
+    async fn upgrade_refused(
+        &self,
+        resp: http::Response<toolkit_http_proxy::ResponseBody>,
+        deadline: tokio::time::Instant,
+        pipeline: &ResponsePipelineCtx<'_>,
+        instance_uri: &str,
+    ) -> Result<http::Response<Body>, DomainError> {
+        let limit = self.websocket_rejection_body_limit;
+        let (parts, body) = resp.into_parts();
+        let status = parts.status;
+        let mut resp_headers = parts.headers;
+        // Upstreams must never be able to forge gateway-internal headers
+        // (`x-oagw-error-source`, `x-oagw-body-truncated`).
+        headers::strip_internal_headers(&mut resp_headers);
+
+        let (body, truncated) = read_bounded_body(body, limit, deadline).await;
+
+        execute_guard_responses(
+            &self.guard_registry,
+            &pipeline.guard_bindings,
+            status,
+            &resp_headers,
+            pipeline.method,
+            pipeline.path_suffix,
+            instance_uri,
+            pipeline.ctx,
+        )
+        .await?;
+        self.apply_response_pipeline(pipeline, status, &mut resp_headers)
+            .await;
+        headers::sanitize_response_headers(&mut resp_headers);
+        // A 204 carries no `Content-Length` (RFC 9110 §8.6), and a 304's
+        // would describe the selected representation, not this empty body:
+        // neither gets the synthetic length, and neither has a body.
+        let (body, truncated) = if matches!(
+            status,
+            http::StatusCode::NO_CONTENT | http::StatusCode::NOT_MODIFIED
+        ) {
+            resp_headers.remove(http::header::CONTENT_LENGTH);
+            (Bytes::new(), false)
+        } else {
+            resp_headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+            (body, truncated)
+        };
+
+        let mut out = http::Response::builder()
+            .status(status)
+            .body(Body::Bytes(body))
+            .map_err(|e| DomainError::DownstreamError {
+                detail: format!("failed to build response: {e}"),
+                instance: instance_uri.to_string(),
+                dispatch: Dispatch::MaybeSent,
+            })?;
+        *out.headers_mut() = resp_headers;
+        out.extensions_mut()
+            .insert(oagw_sdk::api::ErrorSource::Upstream);
+        if truncated {
+            out.extensions_mut()
+                .insert(oagw_sdk::BodyTruncated::new(limit));
+        }
+        Ok(out)
     }
 
     /// Forward a request through the engine and run the response pipeline.
@@ -2876,6 +2960,44 @@ fn domain_error_type_name(err: &DomainError) -> &'static str {
         DomainError::PluginInUse { .. } => "PluginInUse",
         DomainError::Forbidden { .. } => "Forbidden",
     }
+}
+
+/// Read at most `limit` bytes of `body`, by `deadline`. Returns the bytes and
+/// whether the body was cut: longer than `limit`, failed, or not finished by
+/// `deadline`. Never holds more than `limit` bytes.
+async fn read_bounded_body<B>(
+    body: B,
+    limit: usize,
+    deadline: tokio::time::Instant,
+) -> (Bytes, bool)
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    use http_body_util::BodyExt as _;
+
+    let mut body = body;
+    let mut out = bytes::BytesMut::new();
+    let read = tokio::time::timeout_at(deadline, async {
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else {
+                return true;
+            };
+            let Ok(data) = frame.into_data() else {
+                // Trailers: nothing to relay.
+                continue;
+            };
+            let room = limit - out.len();
+            if data.len() > room {
+                out.extend_from_slice(&data[..room]);
+                return true;
+            }
+            out.extend_from_slice(&data);
+        }
+        false
+    })
+    .await;
+    let truncated = read.unwrap_or(true);
+    (out.freeze(), truncated)
 }
 
 /// Build the final proxy response: extract error source, sanitize headers,

@@ -22,6 +22,8 @@
 
 #![forbid(unsafe_code)]
 
+toolkit_gts::declare_gts_inventory!();
+
 pub mod api;
 pub mod gts;
 pub mod linked_schema;

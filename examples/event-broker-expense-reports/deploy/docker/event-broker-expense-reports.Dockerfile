@@ -22,7 +22,7 @@ COPY examples/event-broker-expense-reports/ui/src ./src
 RUN npm run build
 
 # The five binaries. `--no-default-features` drops flight-control's default
-# `static-authn`, which accepts any bearer; flight-control and the broker are
+# `static-authn`, which accepts any bearer; flight-control, the broker and reports are
 # built with the OIDC plugin instead.
 FROM rust:1.98.1-bookworm@sha256:93ce27a88655056a51dbdd8f5f2d7ddc071c7b0070fb288a37b5a285fc83971e AS builder
 
@@ -44,7 +44,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=event-broker-expense-reports-target,target=/build/target,sharing=locked \
     set -eux; \
-    cargo build --locked --release -p cf-gears-flight-control -p cf-gears-cluster -p cf-gears-event-broker-server -p expense-pdp -p reports --bin flight-control --bin cluster-oop --bin cf-gears-event-broker-server --bin expense-pdp-oop --bin reports-oop --no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn; \
+    cargo build --locked --release -p cf-gears-flight-control -p cf-gears-cluster -p cf-gears-event-broker-server -p expense-pdp -p reports --bin flight-control --bin cluster-oop --bin cf-gears-event-broker-server --bin expense-pdp-oop --bin reports-oop --no-default-features --features cf-gears-flight-control/oidc-authn,cf-gears-event-broker-server/oidc-authn,reports/oidc-authn; \
     mkdir /out; \
     cp target/release/flight-control target/release/cluster-oop \
        target/release/cf-gears-event-broker-server \

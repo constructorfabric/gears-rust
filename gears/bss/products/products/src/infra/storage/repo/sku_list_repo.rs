@@ -240,8 +240,8 @@ fn set_condition(backend: DbBackend, set: &SetFilter) -> Condition {
 
 /// The collation `q` folds case through on Postgres: ICU's root locale, which folds Unicode
 /// whatever the database's own locale is (a `C` database's `lower()` folds ASCII only). A
-/// deployment's Postgres must be built with ICU (P-D-210).
-pub const PG_FOLD_COLLATION: &str = "und-x-icu";
+/// deployment's Postgres must be built with ICU (P-D-210). The BSS gears' one constant for it.
+pub use bss_approval::search::PG_FOLD_COLLATION;
 
 /// `lower(expr)`, folded through [`PG_FOLD_COLLATION`] on Postgres and through the database's own
 /// `lower()` (ASCII only) on `SQLite`.

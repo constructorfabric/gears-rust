@@ -444,12 +444,17 @@ async fn pg_cache_008_blocked_acquire_succeeds_once_connection_frees() {
 /// `PG-CACHE-008b`: pool exhaustion that outlasts `pool_acquire_timeout_ms`
 /// surfaces as `Provider { kind: Timeout }` (the timeout-exceeded error path the
 /// happy-path scenario above does not cover). Same single-connection,
-/// checked-out setup, but a short acquire timeout the blocked op cannot beat.
+/// checked-out setup; the blocked op waits out the whole acquire timeout.
+///
+/// The timeout is 5s, not a short one: `build_and_start` opens the pool and
+/// runs its startup queries under the same `pool_acquire_timeout_ms`, and a
+/// short value made startup itself time out on slow CI runners (#6711). The
+/// test holds the only connection, so the op still cannot beat the timeout.
 #[tokio::test]
 async fn pg_cache_008b_pool_exhaustion_times_out_as_provider_timeout() {
     let (_container, config) = common::start_postgres_with(json!({
         "pool_max_size": 1,
-        "pool_acquire_timeout_ms": 250,
+        "pool_acquire_timeout_ms": 5_000,
     }))
     .await;
     let handle = PostgresClusterPlugin::builder(config)
@@ -464,7 +469,7 @@ async fn pg_cache_008b_pool_exhaustion_times_out_as_provider_timeout() {
         .await
         .expect("checking out the only pool connection succeeds");
 
-    // No connection can be obtained within 250ms → sqlx `PoolTimedOut` →
+    // No connection can be obtained within 5s → sqlx `PoolTimedOut` →
     // `Provider { Timeout }` (DESIGN.md §9).
     let result = cache
         .put(PutRequest {
@@ -836,5 +841,133 @@ async fn pg_cache_011_lease_records_land_in_the_reserved_keyspace() {
         .expect("the waiter takes the released lock through the scoped watch");
     acquired.release().await.expect("the waiter releases");
 
+    handle.stop().await;
+}
+
+async fn pg_clock_millis(pool: &sqlx::PgPool) -> u64 {
+    let now: i64 =
+        sqlx::query_scalar("SELECT floor(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    u64::try_from(now).unwrap()
+}
+
+async fn wait_for_row_lock(pool: &sqlx::PgPool, lock_pid: i32, cutoff: u64) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_stat_activity
+                               WHERE $1 = ANY(pg_blocking_pids(pid)))",
+            )
+            .bind(lock_pid)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked {
+                assert!(pg_clock_millis(pool).await < cutoff);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("guarded CAS waits on the existing row lock");
+}
+
+#[tokio::test]
+async fn deadline_guarded_cas_checks_clock_and_identity_after_row_lock() {
+    let (_container, config) = common::start_postgres().await;
+    let pool = common::raw_pool(&config.connection_string).await;
+    let handle = PostgresClusterPlugin::builder(config)
+        .build_and_start()
+        .await
+        .unwrap();
+    let cache = handle.cache();
+    let key = "deadline";
+    let mut watch = cache.watch(key).await.unwrap();
+    cache
+        .put(PutRequest {
+            key,
+            value: b"old",
+            ttl: Ttl::Indefinite,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), watch.recv()).await.unwrap(),
+        Some(cluster_sdk::CacheWatchEvent::Event(cluster_sdk::CacheEvent::Changed { key: changed }))
+            if changed == key
+    ));
+
+    for replace_owner in [false, true] {
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("SELECT key FROM public.cluster_cache WHERE key = $1 FOR UPDATE")
+            .bind(key)
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+        let lock_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+        let cutoff = pg_clock_millis(&pool).await + if replace_owner { 10_000 } else { 1_000 };
+        let renewal = tokio::spawn({
+            let cache = cache.clone();
+            async move {
+                cache
+                    .compare_and_swap_value_before(key, b"old", b"renewed", Ttl::Indefinite, cutoff)
+                    .await
+            }
+        });
+        wait_for_row_lock(&pool, lock_pid, cutoff).await;
+        if replace_owner {
+            sqlx::query(
+                "UPDATE public.cluster_cache SET value = $2, version = version + 1 WHERE key = $1",
+            )
+            .bind(key)
+            .bind(b"successor".as_slice())
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        } else {
+            // The cache's transaction began before the cutoff and already waits
+            // on this row. Release the row lock only after the cutoff passes.
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+        }
+        lock.commit().await.unwrap();
+        let expected = if replace_owner {
+            (b"successor".as_slice(), 2)
+        } else {
+            (b"old".as_slice(), 1)
+        };
+        let outcome = renewal.await.unwrap();
+        assert!(matches!(outcome,
+            Err(ClusterError::CasConflict { current: Some(entry), .. })
+                if (entry.value.as_slice(), entry.version) == expected
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), watch.recv())
+                .await
+                .is_err()
+        );
+    }
+
+    let published = cache
+        .compare_and_swap_value_before(
+            key,
+            b"successor",
+            b"renewed",
+            Ttl::Indefinite,
+            pg_clock_millis(&pool).await + 10_000,
+        )
+        .await
+        .unwrap();
+    assert_eq!(published.version, 3);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(3), watch.recv()).await.unwrap(),
+        Some(cluster_sdk::CacheWatchEvent::Event(cluster_sdk::CacheEvent::Changed { key: changed }))
+            if changed == key
+    ));
     handle.stop().await;
 }

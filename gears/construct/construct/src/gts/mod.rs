@@ -1,5 +1,6 @@
-//! Construct's link-time GTS content: its permissions. They reach the types
-//! registry through the process-wide `toolkit-gts` inventory, so the gear's
+//! Construct's GTS content: its permissions. They are collected in this
+//! crate's GTS inventory, and the gear publishes them with the record types of
+//! `construct-sdk` (`gts_publication(...)`) before any application `init`, so
 //! `init` registers nothing itself.
 
 mod permissions;

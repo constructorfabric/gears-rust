@@ -39,3 +39,22 @@ fn every_route_whose_handler_meets_a_retired_declaration_declares_410() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_batch_route_declares_the_deadline_its_lock_waits_are_capped_by() {
+    // A batch caps each change's wait for its key's lock by what is left of
+    // `REQUEST_DEADLINE`. The gateway holds the route to the deadline the
+    // route declares, so the two stay one figure whatever the gateway's own
+    // default is configured to; a route that declared none would be cut by
+    // that default instead.
+    let h = crate::test_support::RestHarness::new().await;
+    let batch = h
+        .openapi
+        .operation_specs
+        .get("POST:/settings-service/v1/settings/batch")
+        .expect("the batch is registered");
+    assert_eq!(
+        batch.request_timeout,
+        toolkit::api::RouteTimeout::Custom(crate::infra::value_writes::REQUEST_DEADLINE)
+    );
+}

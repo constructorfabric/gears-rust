@@ -84,8 +84,11 @@ pub struct PostgresClusterConfig {
     /// sqlx connection string. Supports `${VAR}` / `${VAR:-default}` env-var
     /// expansion (e.g. `postgres://user:${DB_PASSWORD}@db:5432/gears`) via
     /// `toolkit_utils::var_expand`, the same mechanism `libs/toolkit-db` uses
-    /// for DB passwords/DSNs. A credstore-backed (`secret_ref`) resolution
-    /// path is deferred to a future iteration (DESIGN.md §12).
+    /// for DB passwords/DSNs. The expanded value is inserted as is, so a
+    /// password placed in the URL must already be percent-encoded. To pass a
+    /// raw password, leave it out of the URL and set `PGPASSWORD`, which sqlx
+    /// reads when the URL has none. A credstore-backed (`secret_ref`)
+    /// resolution path is deferred to a future iteration (DESIGN.md §12).
     #[expand_vars]
     pub connection_string: String,
 

@@ -407,9 +407,11 @@ impl ReadinessState {
     /// registry, so repeated probe traffic does not re-run checks; dependency and
     /// draining state are read live so transitions take effect immediately.
     pub async fn evaluate(&self) -> ReadinessReport {
+        // Read before the report: checks register before startup completes, so `true`
+        // means the report covers them all.
+        let startup_complete = self.is_startup_complete();
         let health = self.health_report().await;
         let draining = self.deps.is_draining();
-        let startup_complete = self.is_startup_complete();
         let unresolved_deps: Vec<String> = self.deps.unresolved_deps();
         let failed_children = self.deps.failed_children();
 

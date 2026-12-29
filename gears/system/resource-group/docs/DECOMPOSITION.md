@@ -42,8 +42,8 @@ The Resource Group DESIGN is decomposed into seven features organized around the
 - **Depends On**: None
 
 - **Scope**:
-  - SDK crate (`resource-group-sdk`): `models.rs` (ResourceGroup, ResourceGroupWithDepth, ResourceGroupMembership, Page, PageInfo, GtsTypePath), `api.rs` (ResourceGroupClient, ResourceGroupReadHierarchy traits), `error.rs` (ResourceGroupError taxonomy)
-  - Gear scaffold: `#[toolkit::gear]` annotated gear, ClientHub registration for `dyn ResourceGroupClient` and `dyn ResourceGroupReadHierarchy`
+  - SDK crate (`resource-group-sdk`): `models.rs` (ResourceGroup, ResourceGroupWithDepth, ResourceGroupMembership, Page, PageInfo, GtsTypePath), `api.rs` (ResourceGroupClient, PlatformResourceGroupReadApi traits), `error.rs` (ResourceGroupError taxonomy)
+  - Gear scaffold: `#[toolkit::gear]` annotated gear, ClientHub registration for `dyn ResourceGroupClient` and `dyn PlatformResourceGroupReadApi`
   - Persistence adapter: SeaORM entities for the three group, membership and closure tables, plus database migrations preserving numeric GTS type keys
   - Error mapping: DomainError to Problem (RFC-9457) mapping for validation, not-found, failed-precondition, conflict, authentication, dependency and internal error categories
   - REST infrastructure: OperationBuilder wiring, OData `$filter` parsing, cursor-based pagination helpers
@@ -161,7 +161,7 @@ The Resource Group DESIGN is decomposed into seven features organized around the
 - **Out of scope**:
   - Membership operations (feature 4)
   - Integration read service and plugin gateway routing (feature 5)
-  - MTLS and JWT authentication mode routing (feature 5)
+  - Tenant-plane (JWT) and platform-plane authentication (feature 5)
   - Tenant scope ownership-graph enforcement (feature 5)
 
 - **Requirements Covered**:
@@ -274,19 +274,19 @@ The Resource Group DESIGN is decomposed into seven features organized around the
 
 - [x] `p1` - **ID**: `cpt-cf-resource-group-feature-integration-auth`
 
-- **Purpose**: Expose the integration read service for external consumers (AuthZ plugin via `ResourceGroupReadHierarchy`), implement JWT authentication with full AuthZ evaluation (and, deferred to `p2`, the future MTLS hierarchy-only bypass for the microservice split), enforce tenant scope for ownership-graph profile writes, and configure plugin gateway routing for vendor-specific provider support.
+- **Purpose**: Expose the integration read service for external consumers (AuthZ plugin via `PlatformResourceGroupReadApi`), implement JWT authentication with full AuthZ evaluation on the tenant plane and internal-credential authentication without AuthZ evaluation on the read-only platform plane, enforce tenant scope for ownership-graph profile writes, and configure plugin gateway routing for vendor-specific provider support.
 
 - **Depends On**: `cpt-cf-resource-group-feature-entity-hierarchy`, `cpt-cf-resource-group-feature-membership`
 
 - **Scope**:
-  - Integration read service: expose `ResourceGroupReadHierarchy` via ClientHub for AuthZ plugin consumption, returning hierarchy data without policy or SQL semantics
+  - Integration read service: expose `PlatformResourceGroupReadApi` via ClientHub for AuthZ plugin consumption, returning hierarchy data without policy or SQL semantics
   - Plugin gateway routing: built-in provider (local persistence path) vs vendor-specific provider (resolve plugin instance by configured vendor, delegate to `ResourceGroupReadPluginClient`) with SecurityContext passthrough
-  - JWT authentication: standard AuthZ evaluation via `PolicyEnforcer.access_scope()` on all REST endpoints, `AccessScope` applied via SecureORM for tenant-scoped queries
-  - MTLS authentication _(p2 — deferred, not implemented yet)_: client certificate verification against trusted CA bundle, endpoint allowlist (only `GET /groups/{group_id}/hierarchy`), AuthZ bypass for trusted system principals, system SecurityContext creation
-  - MTLS configuration _(p2 — deferred, not implemented yet)_: `ca_cert`, `allowed_clients` (by certificate CN), `allowed_endpoints` (method + path pairs)
+  - JWT authentication: standard AuthZ evaluation via `PolicyEnforcer.access_scope()` on all tenant-plane REST endpoints, `AccessScope` applied via SecureORM for tenant-scoped queries
+  - Platform-plane authentication: the routes under `/resource-group/v1/platform` serve the `PlatformResourceGroupReadApi` reads, admit only the platform internal credential (`X-ToolKit-Internal-Token`) and bypass AuthZ evaluation; a tenant bearer is refused on them, and the internal credential is refused on every tenant route
+  - Platform-plane admission is all-or-nothing: any workload holding the internal credential may call every platform read. A certificate-bound credential is a deployment option of the platform plane, not a separate path
   - Tenant scope enforcement for ownership-graph profile: parent-child edges and membership writes validated for tenant-hierarchy compatibility, platform-admin provisioning exception for cross-tenant management, tenant-scoped reads via `SecurityContext.subject_tenant_id`
   - Barrier as data: `metadata.self_managed` stored in group metadata JSONB without enforcement by RG, returned in API responses within `metadata` object for consumption by Tenant Resolver and AuthZ
-  - In-process vs out-of-process: ClientHub direct call (monolith, no MTLS needed) — current `p1`; MTLS-authenticated remote call (microservices) — `p2`, deferred / not implemented yet
+  - In-process vs out-of-process: ClientHub direct call in a single process (no network credential); the generated `PlatformResourceGroupReadApiRestClient` over the platform-plane routes from another process
   - SecurityContext propagation: `ctx` passed through gateway to selected provider without policy interpretation
 
 - **Out of scope**:
@@ -299,7 +299,7 @@ The Resource Group DESIGN is decomposed into seven features organized around the
 
   - [x] `p1` - `cpt-cf-resource-group-fr-integration-read-port`
   - [x] `p1` - `cpt-cf-resource-group-fr-jwt-auth`
-  - [ ] `p2` - `cpt-cf-resource-group-fr-dual-auth-modes` _(deferred, not implemented yet)_
+  - [x] `p2` - `cpt-cf-resource-group-fr-dual-auth-modes`
   - [x] `p1` - `cpt-cf-resource-group-fr-tenant-scope-ownership-graph`
 
 - **Design Principles Covered**:
@@ -320,15 +320,20 @@ The Resource Group DESIGN is decomposed into seven features organized around the
   - [x] `p1` - `cpt-cf-resource-group-component-integration-read-service`
 
 - **API**:
-  - GET /api/resource-group/v1/groups/{group_id}/hierarchy (JWT; additionally over MTLS — `p2`, deferred / not implemented yet)
-  - All other endpoints (JWT only; MTLS path returns 403 — `p2`, deferred / not implemented yet)
+  - Tenant plane: every public `/resource-group/v1` endpoint (JWT only; the internal credential returns 401)
+  - Platform plane (internal credential only; a tenant bearer returns 401; not exposed at the gateway):
+    - GET /resource-group/v1/platform/groups
+    - GET /resource-group/v1/platform/groups/{group_id}
+    - GET /resource-group/v1/platform/groups/{group_id}/descendants
+    - GET /resource-group/v1/platform/groups/{group_id}/ancestors
+    - GET /resource-group/v1/platform/memberships
 
 - **Sequences**:
 
   - `cpt-cf-resource-group-seq-authz-rg-sql-split`
   - `cpt-cf-resource-group-seq-e2e-authz-flow`
   - `cpt-cf-resource-group-seq-auth-modes`
-  - `cpt-cf-resource-group-seq-mtls-authz-read` _(p2 — deferred, not implemented yet)_
+  - `cpt-cf-resource-group-seq-mtls-authz-read`
   - `cpt-cf-resource-group-seq-jwt-rg-request`
 
 ---

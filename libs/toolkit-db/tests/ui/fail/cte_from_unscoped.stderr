@@ -1,11 +1,15 @@
-error[E0599]: no method named `with_ctes` found for struct `SecureSelect<test_entity::Entity, Unscoped>` in the current scope
+error[E0308]: mismatched types
   --> tests/ui/fail/cte_from_unscoped.rs:36:46
    |
-36 |     let _cte_query = Entity::find().secure().with_ctes();
-   |                                              ^^^^^^^^^
+36 |     let _cte_query = SecureSelect::with_ctes(Entity::find().secure());
+   |                      ----------------------- ^^^^^^^^^^^^^^^^^^^^^^^ expected `SecureSelect<_, Scoped>`, found `SecureSelect<Entity, Unscoped>`
+   |                      |
+   |                      arguments to this function are incorrect
    |
-help: there is a method `white` with a similar name
+   = note: expected struct `SecureSelect<_, toolkit_db::secure::Scoped>`
+              found struct `SecureSelect<test_entity::Entity, Unscoped>`
+note: method defined here
+  --> src/secure/cte.rs
    |
-36 -     let _cte_query = Entity::find().secure().with_ctes();
-36 +     let _cte_query = Entity::find().secure().white();
-   |
+   |     pub fn with_ctes(self) -> SecureCteSelect<E> {
+   |            ^^^^^^^^^

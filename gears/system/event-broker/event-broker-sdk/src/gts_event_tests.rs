@@ -703,52 +703,36 @@ fn decode_gives_a_typed_view_and_leaves_the_raw_event() {
     );
 }
 
-/// A `#[gts_type_schema]` payload's generated deserializer requires every non-generic
-/// field and ignores `#[serde(default)]`: `null` reads as `None`, an absent field fails.
-/// The worked example's schema requires `coupon_code`, so the broker refuses such an
-/// event before a consumer reads it.
+/// A `#[gts_type_schema]` payload's generated deserializer reads an optional field as
+/// `None` when it is `null` or absent. The worked example's schema still requires
+/// `coupon_code`, so the broker refuses an event that omits it before a consumer reads it.
 #[test]
-fn a_macro_payload_reads_every_field_as_present() {
-    let typed = published_with_data(json!({
+fn a_macro_payload_reads_an_optional_field_as_none() {
+    let present = published_with_data(json!({
         "order_id": ORDER_ID,
         "total_cents": 4299,
         "currency": "EUR",
         "coupon_code": null,
-    }))
-    .decode::<OrderPlacedV1>()
-    .unwrap();
-    let Some(payload) = typed.data() else {
-        panic!("a null optional field decodes with its data");
-    };
-    assert_eq!(
-        (
-            payload.order_id,
-            payload.total_cents,
-            payload.currency.as_str(),
-            payload.coupon_code.as_deref()
-        ),
-        (ORDER_ID, 4299, "EUR", None)
-    );
-
+    }));
     let absent = published_with_data(
         json!({ "order_id": ORDER_ID, "total_cents": 4299, "currency": "EUR" }),
-    )
-    .decode::<OrderPlacedV1>();
-
-    let Err(err) = absent else {
-        panic!("an absent optional field must not decode");
-    };
-    let EventBrokerError::Decode {
-        event_type: type_id,
-        category,
-    } = &err
-    else {
-        panic!("expected a decode error, got {err:?}");
-    };
-    assert_eq!(
-        (type_id.as_str(), *category),
-        (EVENT_TYPE, DecodeCategory::Data)
     );
+
+    for raw in [present, absent] {
+        let typed = raw.decode::<OrderPlacedV1>().unwrap();
+        let Some(payload) = typed.data() else {
+            panic!("an optional field left null or absent decodes with its data");
+        };
+        assert_eq!(
+            (
+                payload.order_id,
+                payload.total_cents,
+                payload.currency.as_str(),
+                payload.coupon_code.as_deref()
+            ),
+            (ORDER_ID, 4299, "EUR", None)
+        );
+    }
 }
 
 /// The macro omits an absent generic slot, so the typed body has no `data` key.

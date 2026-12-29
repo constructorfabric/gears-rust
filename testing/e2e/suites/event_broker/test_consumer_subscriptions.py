@@ -29,6 +29,7 @@ from .conftest import (
     EVENT_TYPE_4P,
     EVENT_TYPE_SEL_PREFIX_PATTERN,
     EVENT_TYPE_STREAM,
+    EVENT_TYPE_STRICT,
     EVENT_TYPE_SUBJECT_SELECTOR,
     EVENT_TYPE_LONGPOLL,
     SUBJECT_TYPE,
@@ -36,6 +37,7 @@ from .conftest import (
     TOPIC_4P,
     TOPIC_SEL_PREFIX,
     TOPIC_STREAM,
+    TOPIC_STRICT,
     TOPIC_SUBJECT_SELECTOR,
     TOPIC_LONGPOLL,
     TOKEN_PRINCIPAL_A,
@@ -1712,6 +1714,102 @@ async def test_third_join_triggers_rebalance(api):
             }
         for label, observation in liveness.items():
             assert observation.result()[0] == "heartbeat", label
+
+
+async def test_a_join_on_another_topic_advances_the_version_and_moves_no_partition(api):
+    """scenario: consumer/subscriptions/1.11-positive-second-join-triggers-rebalance.md
+
+    The variant where the second member's topic is not the first member's: the group
+    rebalances, and the first member's stream goes on with the same partition.
+    """
+    first_interest = {
+        "topic": TOPIC_STRICT,
+        "subject_tenant": DEFAULT_TENANT_ID,
+        "ownership_filter": "entire_tenant",
+        "types": [EVENT_TYPE_STRICT],
+    }
+    second_interest = {
+        "topic": TOPIC_LONGPOLL,
+        "subject_tenant": DEFAULT_TENANT_ID,
+        "ownership_filter": "entire_tenant",
+        "types": [EVENT_TYPE_LONGPOLL],
+    }
+    async with api() as client, AsyncExitStack() as streams:
+        created = await client.post("/consumer-groups")
+        assert created.status_code == 201, created.text
+        group_id = created.json()["id"]
+
+        first = await client.post(
+            "/subscriptions",
+            json={
+                "consumer_group": group_id,
+                "client_agent": "consumer-a",
+                "interests": [first_interest],
+            },
+        )
+        assert (first.status_code, first.headers["content-type"]) == (
+            201, "application/json",
+        ), first.text
+        first_id = _created_subscription_id(first)
+        assert first.json() == {
+            "id": first_id,
+            "consumer_group": group_id,
+            "client_agent": "consumer-a",
+            "interests": [{
+                **first_interest, "barrier_mode": "respect", "filter": None, "unmatched_types": [],
+            }],
+            "assigned": [{"topic": TOPIC_STRICT, "partition": 0}],
+            "topology_version": 1,
+            "created_at": _subscription_created_at(first.json()),
+        }
+        seek = await client.post(
+            f"/subscriptions/{first_id}:seek",
+            json={
+                "topology_version": 1,
+                "positions": {TOPIC_STRICT: [{"partition": 0, "value": "earliest"}]},
+            },
+        )
+        assert (seek.status_code, seek.headers["content-type"]) == (
+            200, "application/json",
+        ), seek.text
+        # TOPIC_STRICT never stores an event, so its position is 0 throughout.
+        assert seek.json() == {"positions": {TOPIC_STRICT: [{"partition": 0, "value": 0}]}}
+        reader = await streams.enter_async_context(_member_stream(api, first_id, "sse"))
+        assert await reader.next_frame(timeout=5) == ("topology", {
+            "kind": "topology",
+            "topology_version": 1,
+            "assigned": [{"topic": TOPIC_STRICT, "partition": 0, "offset": 0, "last_examined": 0}],
+        })
+
+        second = await client.post(
+            "/subscriptions",
+            json={
+                "consumer_group": group_id,
+                "client_agent": "consumer-b",
+                "interests": [second_interest],
+            },
+        )
+        assert (second.status_code, second.headers["content-type"]) == (
+            201, "application/json",
+        ), second.text
+        second_id = _created_subscription_id(second)
+        assert second_id != first_id
+        assert second.json() == {
+            "id": second_id,
+            "consumer_group": group_id,
+            "client_agent": "consumer-b",
+            "interests": [{
+                **second_interest, "barrier_mode": "respect", "filter": None, "unmatched_types": [],
+            }],
+            "assigned": [{"topic": TOPIC_LONGPOLL, "partition": 0}],
+            "topology_version": 2,
+            "created_at": _subscription_created_at(second.json()),
+        }
+        assert await reader.await_kind("topology", timeout=5) == {
+            "kind": "topology",
+            "topology_version": 2,
+            "assigned": [{"topic": TOPIC_STRICT, "partition": 0, "offset": 0, "last_examined": 0}],
+        }
 
 
 @SKIP_LIMITS

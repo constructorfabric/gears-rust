@@ -1,0 +1,48 @@
+{
+  "$id": "gts://gts.cf.core.settings.setting_type.v2~cf.bss.pricing.invoice_line_templates.v1~",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Invoice line templates",
+  "description": "The invoice line text of a SKU when neither its price book entry nor the SKU carries a template: an entry's own template wins, then the SKU's. One text per SKU type. A text may use the placeholders {sku}, {sku_code}, {unit}, {plan}, {period} and {dimension}.",
+  "allOf": [
+    {
+      "$ref": "gts://gts.cf.core.settings.setting_type.v2~"
+    }
+  ],
+  "properties": {
+    "value": {
+      "type": "object",
+      "properties": {
+        "recurring": {
+          "description": "The line text of a recurring SKU. Absent or empty means no default.",
+          "type": "string",
+          "maxLength": 2000,
+          "pattern": "^(?:[^{}\\x00]|\\{(?:sku|sku_code|unit|plan|period|dimension)\\})*$"
+        },
+        "usage": {
+          "description": "The line text of a usage SKU. Absent or empty means no default.",
+          "type": "string",
+          "maxLength": 2000,
+          "pattern": "^(?:[^{}\\x00]|\\{(?:sku|sku_code|unit|plan|period|dimension)\\})*$"
+        },
+        "one_time": {
+          "description": "The line text of a one-time SKU. Absent or empty means no default.",
+          "type": "string",
+          "maxLength": 2000,
+          "pattern": "^(?:[^{}\\x00]|\\{(?:sku|sku_code|unit|plan|period|dimension)\\})*$"
+        },
+        "bundle": {
+          "description": "The line text of a bundle SKU. Absent or empty means no default.",
+          "type": "string",
+          "maxLength": 2000,
+          "pattern": "^(?:[^{}\\x00]|\\{(?:sku|sku_code|unit|plan|period|dimension)\\})*$"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "x-gts-traits": {
+    "scope_class": "local",
+    "data_classification": "public",
+    "requires_step_up": true
+  }
+}

@@ -14,7 +14,7 @@ The `cf-gears-mini-chat-sdk` crate provides:
 - **Audit models** (`audit_models.rs`) — `TurnAuditEvent`, `TurnMutationAuditEvent` (aliases `TurnRetryAuditEvent`, `TurnEditAuditEvent`), `TurnDeleteAuditEvent`, their event-type enums, and `PolicyDecisions`, `QuotaDecision`, `LicenseDecision`, `AuditUsageTokens`, `LatencyMs`, `ToolCalls`, `AttachmentMetadata`, `AttachmentKind`, `QuotaScope`, `RequesterType`
 - **Error types** (`error.rs`) — `MiniChatModelPolicyPluginError`, `MiniChatAuditPluginError`, `PublishError`
 
-A plugin is a gear that depends on this crate. In `init()` it registers a GTS instance of its spec in types-registry and its client in ClientHub under that instance id (see `mini-chat/src/infra/plugins/static_audit/gear.rs`); mini-chat selects the instance by the configured `vendor`. The mini-chat crate ships static implementations of both plugin specs (`MiniChatModelPolicyPluginSpecV1`, `MiniChatAuditPluginSpecV1`) in `mini-chat/src/infra/plugins/`.
+A plugin is a gear that depends on this crate. It publishes a GTS instance of its spec through `gts_publication(entities = ...)`, which the runtime admits before any application `init`, and in `init()` binds its client in ClientHub under the admitted instance id with `toolkit::plugins::bind_plugin_instances` (see `mini-chat/src/infra/plugins/static_audit/gear.rs`). The mini-chat gear publishes both specs (this crate's GTS collector) and selects, by the configured `vendor`, among the listed instances whose client is bound in its process. The mini-chat crate ships static implementations of both plugin specs (`MiniChatModelPolicyPluginSpecV1`, `MiniChatAuditPluginSpecV1`) in `mini-chat/src/infra/plugins/`.
 
 ## Usage
 

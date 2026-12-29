@@ -79,6 +79,10 @@
 #![forbid(unsafe_code)]
 #![deny(rust_2018_idioms)]
 
+// Lets in-crate integration tests reuse the external Redis fixtures.
+#[cfg(all(test, feature = "integration"))]
+extern crate self as redis_cluster_plugin;
+
 mod cache;
 mod config;
 mod connect;

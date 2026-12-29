@@ -1,82 +1,15 @@
 //! Resolve the client address once per request and hand it to handlers as a
 //! [`ClientIp`] extension, so they need not trust forwarding headers.
+//!
+//! The resolution is the shared one IP-keyed throttling uses
+//! ([`toolkit_http_middleware::client_ip::resolve`]); the extension type is
+//! `toolkit`'s, so this layer stays in the gateway.
 
-use std::net::{IpAddr, SocketAddr};
-
-use axum::extract::{ConnectInfo, Request, State};
-use axum::http::HeaderMap;
+use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
 use toolkit::http::ClientIp;
-
-/// The client address, or `None` when neither a trusted forwarding header nor
-/// the peer address gives one.
-///
-/// Client-supplied forwarding headers (`X-Forwarded-For` / `X-Real-IP`) are
-/// only honored when the gateway sits behind a known number of trusted reverse
-/// proxies, given by `trusted_proxy_hops`:
-///
-/// - `0` (the default): the headers are fully client-controlled and are
-///   ignored. The peer address from `ConnectInfo` is used, so a caller cannot
-///   spoof or rotate the address.
-/// - `n >= 1`: the address is the `X-Forwarded-For` entry `n` positions from
-///   the right — the value appended by the outermost trusted proxy, which an
-///   untrusted client cannot forge (any spoofed entries it prepends only shift
-///   this index further right). When `X-Forwarded-For` is absent or too short,
-///   or that entry is not an IP address, the immediate (trusted) proxy's
-///   `X-Real-IP` is used, then the peer address.
-///
-/// A proxy may append its entry as a separate `X-Forwarded-For` field line
-/// rather than to the client's line, so the entries of every line are read,
-/// in order. An entry that is not valid UTF-8 is unparseable but keeps its
-/// position. More than one `X-Real-IP` line is ambiguous (the client may have
-/// sent one of them) and is ignored, as is a non-UTF-8 one.
-pub(crate) fn resolve(req: &Request, trusted_proxy_hops: usize) -> Option<IpAddr> {
-    if trusted_proxy_hops == 0 {
-        return peer_ip(req);
-    }
-    let headers = req.headers();
-    let entries = forwarded_for(headers);
-    if let Some(idx) = entries.len().checked_sub(trusted_proxy_hops)
-        && let Some(Some(ip)) = entries.get(idx)
-    {
-        return Some(*ip);
-    }
-    real_ip(headers).or_else(|| peer_ip(req))
-}
-
-/// Every `X-Forwarded-For` entry across all field lines, left to right;
-/// `None` for an entry that is not an IP address.
-fn forwarded_for(headers: &HeaderMap) -> Vec<Option<IpAddr>> {
-    headers
-        .get_all("x-forwarded-for")
-        .iter()
-        // Split bytes: `,` never occurs inside a multi-byte UTF-8 sequence.
-        .flat_map(|line| line.as_bytes().split(|b| *b == b','))
-        .map(<[u8]>::trim_ascii)
-        .filter(|entry| !entry.is_empty())
-        .map(parse_ip)
-        .collect()
-}
-
-/// The single `X-Real-IP` line, when it is an IP address.
-fn real_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    let mut lines = headers.get_all("x-real-ip").iter();
-    match (lines.next(), lines.next()) {
-        (Some(line), None) => parse_ip(line.as_bytes().trim_ascii()),
-        _ => None,
-    }
-}
-
-fn parse_ip(entry: &[u8]) -> Option<IpAddr> {
-    std::str::from_utf8(entry).ok()?.parse().ok()
-}
-
-fn peer_ip(req: &Request) -> Option<IpAddr> {
-    req.extensions()
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip())
-}
+use toolkit_http_middleware::client_ip::resolve;
 
 /// Insert the [`ClientIp`] extension when the address is known. Any value
 /// already present is replaced, so only this resolution reaches handlers.
@@ -102,9 +35,11 @@ mod tests {
     use super::*;
     use axum::Router;
     use axum::body::Body;
+    use axum::extract::ConnectInfo;
     use axum::http::HeaderValue;
     use axum::middleware::from_fn_with_state;
     use axum::routing::get;
+    use std::net::SocketAddr;
     use tower::ServiceExt;
 
     /// What a handler behind the middleware sees.

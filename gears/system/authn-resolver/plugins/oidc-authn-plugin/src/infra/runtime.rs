@@ -92,6 +92,8 @@ fn build_oidc_authn_plugin_with_url_policy(
     }
     let discovery = Arc::new(discovery);
 
+    let s2s_token_cache_ttl = Duration::from_secs(plugin_config.s2s.token_cache_ttl_secs);
+    let s2s_token_cache_max_entries = plugin_config.s2s.token_cache_max_entries;
     let mut token_client = TokenClient::new(
         http_client.clone(),
         Arc::clone(&discovery),
@@ -131,5 +133,7 @@ fn build_oidc_authn_plugin_with_url_policy(
     .claim_mapper_config(plugin_config.claim_mapper)
     .s2s_claim_mapper_config(plugin_config.s2s_claim_mapper)
     .claim_mapper_options(plugin_config.claim_mapper_options)
+    .authenticate_result_cache_ttl(plugin_config.authenticate_result_cache_ttl)
+    .s2s_token_cache(s2s_token_cache_ttl, s2s_token_cache_max_entries)
     .build(jwks_provider, token_exchanger, metrics))
 }

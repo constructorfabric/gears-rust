@@ -1,4 +1,6 @@
 //! The group journal: the sweep's classification and a recorded entry.
+//! The tests lock files and change directory modes through Unix APIs.
+#![cfg(unix)]
 
 use std::fs::OpenOptions;
 use std::os::unix::fs::PermissionsExt;
@@ -45,7 +47,6 @@ fn touch(dir: &Path, name: &str, age: Option<Duration>) {
 }
 
 #[test]
-#[cfg(unix)]
 fn a_young_tmp_file_is_skipped_by_the_sweep() {
     let dir = TempDir::new().expect("the temp dir is created");
     let journal_dir = journal_dir(&dir);
@@ -65,7 +66,6 @@ fn a_young_tmp_file_is_skipped_by_the_sweep() {
 }
 
 #[test]
-#[cfg(unix)]
 fn an_unlocked_tmp_file_older_than_60_s_is_reported_dead() {
     let dir = TempDir::new().expect("the temp dir is created");
     let journal_dir = journal_dir(&dir);
@@ -89,7 +89,6 @@ fn an_unlocked_tmp_file_older_than_60_s_is_reported_dead() {
 }
 
 #[test]
-#[cfg(unix)]
 fn a_locked_file_is_reported_alive() {
     let dir = TempDir::new().expect("the temp dir is created");
     let journal_dir = journal_dir(&dir);
@@ -115,7 +114,6 @@ fn a_locked_file_is_reported_alive() {
 }
 
 #[test]
-#[cfg(unix)]
 fn a_record_creates_a_locked_renamed_entry() {
     let dir = TempDir::new().expect("the temp dir is created");
     let groups = EphemeralGroups::new(dir.path(), KEY);
@@ -135,7 +133,6 @@ fn a_record_creates_a_locked_renamed_entry() {
 }
 
 #[test]
-#[cfg(unix)]
 fn a_creator_failure_reports_and_leaves_nothing() {
     let dir = TempDir::new().expect("the temp dir is created");
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))

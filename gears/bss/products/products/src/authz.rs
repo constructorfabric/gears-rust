@@ -11,7 +11,7 @@ pub mod labels {
     pub const CATEGORY: &str = gts_id!("cf.bss.products.category.v1~");
     pub const APPROVAL_UNIT: &str = gts_id!("cf.bss.products.approval_unit.v1~");
     /// A derived usage type (P-D-231): its writes ask `author` here; its reads ask `sku:read`
-    /// (O-3).
+    /// (O-3), and a service principal's read in another tenant `sku:service_read` (P-D-287).
     pub const DERIVED_USAGE_TYPE: &str = gts_id!("cf.bss.products.derived_usage_type.v1~");
     pub const ALL: &[&str] = &[SKU, CATEGORY, APPROVAL_UNIT, DERIVED_USAGE_TYPE];
 }
@@ -23,8 +23,9 @@ pub mod actions {
     pub const APPROVE: &str = "approve";
     pub const SETTINGS: &str = "settings";
     pub const REFERENCE: &str = "reference";
-    /// A platform service principal's read of SKU heads through the in-process registry, in a
-    /// tenant other than its own, with that tenant as the decision's context tenant (P-D-283).
+    /// A platform service principal's in-process read in a tenant other than its own, with that
+    /// tenant as the decision's context tenant: SKU heads through the registry (P-D-283) and a
+    /// stored derived usage declaration (P-D-287), both on `sku`.
     pub const SERVICE_READ: &str = "service_read";
     pub const ALL: &[&str] = &[
         READ,
@@ -49,6 +50,20 @@ pub const SERVICE_SUBJECT_TYPES: [&str; 2] = [
 pub fn is_service_subject(ctx: &SecurityContext) -> bool {
     ctx.subject_type()
         .is_some_and(|t| SERVICE_SUBJECT_TYPES.contains(&t))
+}
+/// Whether a read in `tenant` by `ctx` takes the SKU service read path (P-D-283, P-D-287): the
+/// caller is an identified platform service subject ([`is_service_subject`]) homed in another
+/// tenant, and the read names a tenant. Every other caller keeps its read's own gate: a caller of
+/// `tenant` its `sku:read` there, and any other caller, a nil tenant, subject or subject tenant
+/// included, that read's own refusal. The one question of every read that offers the path, so the
+/// reads agree on who takes it; the path itself is `infra::sku_service_read::scope`.
+#[must_use]
+pub fn takes_service_read(ctx: &SecurityContext, tenant: Uuid) -> bool {
+    is_service_subject(ctx)
+        && !tenant.is_nil()
+        && !ctx.subject_id().is_nil()
+        && !ctx.subject_tenant_id().is_nil()
+        && ctx.subject_tenant_id() != tenant
 }
 /// Every resource is scoped by its owning tenant and optional row identity.
 pub const SUPPORTED_PROPERTIES: &[&str] =

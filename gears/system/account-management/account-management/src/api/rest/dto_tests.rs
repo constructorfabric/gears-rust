@@ -22,14 +22,15 @@ use toolkit_gts::gts_id;
 use uuid::Uuid;
 
 use account_management_sdk::{
-    IdpUser, MetadataEntry, Tenant, TenantAncestor, TenantId, TenantNode, TenantStatus,
+    IdpServiceAccountSummary, IdpUser, MetadataEntry, Tenant, TenantAncestor, TenantId, TenantNode,
+    TenantStatus,
 };
 use gts::GtsTypeId;
 
 use toolkit_security::SecurityContext;
 
 use super::{
-    MeDto, NewUserPasswordDto, PutTenantMetadataDto, ResolvedTenantMetadataDto,
+    MeDto, NewUserPasswordDto, PutTenantMetadataDto, ResolvedTenantMetadataDto, ServiceAccountDto,
     TenantCreateRequestDto, TenantDto, TenantMetadataEntryDto, TenantUpdateRequestDto,
     UserCreateRequestDto, UserDto, UserUpdateRequestDto,
 };
@@ -1145,6 +1146,50 @@ fn me_dto_omits_subject_type_when_absent() {
             "subject_tenant_id": "44444444-4444-4444-4444-444444444444",
         }),
         "absent subject_type serialises with no `subject_type` key",
+    );
+}
+
+fn sample_service_account() -> IdpServiceAccountSummary {
+    IdpServiceAccountSummary::new(
+        "svc-abc".to_owned(),
+        "ci".to_owned(),
+        true,
+        vec!["platform.read".to_owned()],
+    )
+}
+
+#[test]
+fn service_account_dto_carries_the_subject_id() {
+    let dto =
+        ServiceAccountDto::from(sample_service_account().with_subject_id(sample_subject_id()));
+    let json: Value = serde_json::to_value(&dto).unwrap();
+
+    assert_eq!(
+        json,
+        json!({
+            "client_id": "svc-abc",
+            "name": "ci",
+            "enabled": true,
+            "scopes": ["platform.read"],
+            "subject_id": "33333333-3333-3333-3333-333333333333",
+        }),
+    );
+}
+
+#[test]
+fn service_account_dto_omits_the_subject_id_when_absent() {
+    let dto = ServiceAccountDto::from(sample_service_account());
+    let json: Value = serde_json::to_value(&dto).unwrap();
+
+    assert_eq!(
+        json,
+        json!({
+            "client_id": "svc-abc",
+            "name": "ci",
+            "enabled": true,
+            "scopes": ["platform.read"],
+        }),
+        "an account without a subject has no `subject_id` key, not a `null`",
     );
 }
 

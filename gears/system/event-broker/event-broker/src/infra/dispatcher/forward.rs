@@ -163,8 +163,15 @@ pub async fn forward(
             CanonicalError::service_unavailable().create()
         })?;
 
+    if endpoint
+        .route_valid_until
+        .is_some_and(|cutoff| std::time::Instant::now() >= cutoff)
+    {
+        return Err(CanonicalError::service_unavailable().create());
+    }
     proxy_client::proxy(
         &endpoint.uri,
+        endpoint.route_valid_until,
         &state.client,
         req,
         state.max_request_body_bytes,

@@ -6,11 +6,13 @@
 //! `tenant_id` + `user_type` attributes on the client's service-account
 //! user instead of installing per-client protocol mappers.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use account_management_sdk::idp_service_account::{
-    IdpProvisionServiceAccountRequest, IdpServiceAccountCredentials,
+    IdpProvisionServiceAccountRequest, IdpServiceAccountCredentials, IdpServiceAccountSummary,
 };
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -25,7 +27,8 @@ use crate::domain::kc::client::KcAdminClient;
 use crate::domain::kc::factory::KeycloakAdminClientFactory;
 use crate::domain::kc::transport::truncate_2kb;
 use crate::domain::kc_provisioning::{
-    PROVISIONING_TENANT_ID_ATTR, ambiguous_from_kc_error, encode_component,
+    PROVISIONING_TENANT_ID_ATTR, ambiguous_from_kc_error, attach_default_client_scope,
+    encode_component, kc_json, list_client_scopes,
 };
 use crate::domain::ports::metrics::{
     FailureMetricsPort, FailureVariant, PluginOp, SaOp, SaOpMetricsPort,
@@ -35,12 +38,18 @@ use crate::domain::ports::purge::TenantAccountPurgeHook;
 /// Prefix of the Keycloak `clientId` of every service-account client created by this plugin.
 pub const SP_CLIENT_ID_PREFIX: &str = "svc";
 const NAME_MAX_LEN: usize = 40;
-/// Page size for the owned-client walk in [`ServiceAccountFacade::list_owned_reps`].
-///
-/// Sized well above any realistic `per_tenant_quota` so the common case is a
-/// single round trip, while still bounding one response body. It is NOT a
-/// result cap — the walk pages to exhaustion.
+/// Page size of the client and user searches, see
+/// [`ServiceAccountFacade::search_page`]. It bounds one response body and is
+/// NOT a result cap — the walks page to exhaustion.
 const SA_LIST_PAGE_SIZE: usize = 100;
+/// How often [`ServiceAccountFacade::purge_tenant_accounts_impl`] searches for
+/// clients to delete before it gives up. Two passes are normal: one that
+/// deletes and one that finds nothing.
+const SA_PURGE_MAX_PASSES: usize = 10;
+/// Prefix Keycloak puts before the client id to name a service-account user.
+const KC_SA_USERNAME_PREFIX: &str = "service-account-";
+/// How many accounts that the user search did not settle are read at a time.
+const SA_SUBJECT_READ_CONCURRENCY: usize = 4;
 const SA_TENANT_ID_ATTR: &str = "tenant_id";
 const SA_USER_TYPE_ATTR: &str = "user_type";
 
@@ -67,34 +76,7 @@ pub fn validate_name(name: &str) -> Result<(), PluginError> {
     }
 }
 
-/// Decode a Keycloak JSON response body, mapping a non-2xx status →
-/// [`PluginError::KcRest`] (truncated + redacted body) and a decode failure →
-/// [`PluginError::KcRest`] carrying the serde message. Shared by the read
-/// helpers (`resolve_scopes` / `list_owned_reps` / `lookup_client` / `sa_user`)
-/// so the non-2xx + decode shape cannot drift between them.
-fn kc_json<T: DeserializeOwned>(
-    method: &'static str,
-    path_template: &'static str,
-    status: u16,
-    body: &str,
-) -> Result<T, PluginError> {
-    if !(200..=299).contains(&status) {
-        return Err(PluginError::KcRest {
-            method,
-            path_template: path_template.into(),
-            status: KcStatusKind::Http(status),
-            body_first_2kb: redact_secrets(&truncate_2kb(body)),
-        });
-    }
-    serde_json::from_str(body).map_err(|e| PluginError::KcRest {
-        method,
-        path_template: path_template.into(),
-        status: KcStatusKind::Http(status),
-        body_first_2kb: format!("json decode: {e}"),
-    })
-}
-
-// Field subset of Keycloak's `ClientRepresentation`, decoded by `kc_json` above.
+// Field subset of Keycloak's `ClientRepresentation`, decoded by `kc_json`.
 #[allow(unknown_lints, de0101_no_serde_in_contract)]
 #[domain_model]
 #[derive(Deserialize)]
@@ -104,8 +86,34 @@ struct SaClientRep {
     client_id: String,
     #[serde(default)]
     enabled: bool,
+    #[serde(rename = "serviceAccountsEnabled", default)]
+    service_accounts_enabled: Option<bool>,
     #[serde(rename = "defaultClientScopes", default)]
     default_client_scopes: Vec<String>,
+    #[serde(default)]
+    attributes: Option<Value>,
+}
+
+impl SaClientRep {
+    /// Keycloak deletes the service-account user when service accounts are
+    /// switched off, and answers a read of it with 400. It always reports the
+    /// flag; if it is missing, the subject is looked up and a refusal fails
+    /// the listing.
+    fn has_subject(&self) -> bool {
+        self.service_accounts_enabled != Some(false)
+    }
+}
+
+// Field subset of Keycloak's `UserRepresentation`; same as `SaClientRep`. The
+// id stays text: users of a federated store have ids that are not UUIDs, and
+// one of them must not make the whole page undecodable.
+#[allow(unknown_lints, de0101_no_serde_in_contract)]
+#[domain_model]
+#[derive(Deserialize)]
+struct SaUserRep {
+    id: String,
+    #[serde(default)]
+    username: String,
     #[serde(default)]
     attributes: Option<Value>,
 }
@@ -116,15 +124,6 @@ struct SaClientRep {
 #[derive(Deserialize)]
 struct SecretRep {
     value: SecretString,
-}
-
-// Field subset of Keycloak's `ClientScopeRepresentation`; same as `SaClientRep`.
-#[allow(unknown_lints, de0101_no_serde_in_contract)]
-#[domain_model]
-#[derive(Deserialize)]
-struct ScopeRep {
-    id: Uuid,
-    name: String,
 }
 
 /// Return true when a KC attribute is exactly the expected scalar value.
@@ -171,6 +170,32 @@ fn owner_matches(rep: &SaClientRep, tenant_id: Uuid) -> bool {
     };
     let target = tenant_id.to_string();
     attr_value_matches(attrs.get(PROVISIONING_TENANT_ID_ATTR), &target)
+}
+
+/// Whether the managed attributes of `user` say that it is the user of a
+/// service account of `tenant_id`.
+///
+/// `user_type` is compared by value here, unlike in
+/// [`ServiceAccountFacade::sa_user`]: human users of the tenant carry the same
+/// `tenant_id` and a `user_type` of their own. An account with another type
+/// value is not lost, only read through its client.
+fn is_service_account_of(user: &SaUserRep, tenant_id: Uuid) -> bool {
+    let Some(Value::Object(attrs)) = user.attributes.as_ref() else {
+        return false;
+    };
+    attr_value_matches(attrs.get(SA_TENANT_ID_ATTR), &tenant_id.to_string())
+        && attr_value_matches(attrs.get(SA_USER_TYPE_ATTR), SUBJECT_SERVICE_TYPE)
+}
+
+/// Whether Keycloak answered with 409.
+fn is_conflict(e: &PluginError) -> bool {
+    matches!(
+        e,
+        PluginError::KcRest {
+            status: KcStatusKind::Http(409),
+            ..
+        }
+    )
 }
 
 /// Keycloak-backed service-account operations (create / list / rotate / revoke / purge).
@@ -324,23 +349,17 @@ impl ServiceAccountFacade {
             .await
             .map_err(|e| ambiguous_from_kc_error(AmbiguousStage::KcSaAttrSet, e))?;
 
-        for (scope_name, scope_uuid) in &resolved_scopes {
-            let scope_name = scope_name.clone();
+        for (_, scope_uuid) in &resolved_scopes {
             let scope_uuid = *scope_uuid;
             self.kc_factory
-                .with_reactive_401_bootstrap(|bootstrap| {
-                    let client_id = client_id.clone();
-                    let scope_name = scope_name.clone();
-                    async move {
-                        self.attach_scope_by_uuid(
-                            &bootstrap,
-                            &client_id,
-                            client_uuid,
-                            scope_uuid,
-                            &scope_name,
-                        )
-                        .await
-                    }
+                .with_reactive_401_bootstrap(|bootstrap| async move {
+                    attach_default_client_scope(
+                        &bootstrap,
+                        &self.admin_base(),
+                        client_uuid,
+                        scope_uuid,
+                    )
+                    .await
                 })
                 .await
                 .map_err(|e| ambiguous_from_kc_error(AmbiguousStage::KcClientScopeAttach, e))?;
@@ -379,12 +398,7 @@ impl ServiceAccountFacade {
         bootstrap: &KcAdminClient,
         scope_names: &[String],
     ) -> Result<Vec<(String, Uuid)>, PluginError> {
-        let path_template = "/admin/realms/{realm}/client-scopes";
-        let list_url = format!("{}/client-scopes", self.admin_base());
-        let (status, body) = bootstrap
-            .raw_request("GET", &list_url, None, path_template)
-            .await?;
-        let scopes: Vec<ScopeRep> = kc_json("GET", path_template, status, &body)?;
+        let scopes = list_client_scopes(bootstrap, &self.admin_base()).await?;
         let mut resolved = Vec::with_capacity(scope_names.len());
         for name in scope_names {
             let uuid = scopes
@@ -403,6 +417,37 @@ impl ServiceAccountFacade {
         Ok(resolved)
     }
 
+    /// One page of a Keycloak admin search; `url` carries the query without
+    /// the paging. Only an EMPTY page means that there are no more rows.
+    ///
+    /// Keycloak selects the rows of a page first and loads them afterwards. A
+    /// row that is deleted in between is left out, so a page can be shorter
+    /// than [`SA_LIST_PAGE_SIZE`] although more rows follow.
+    ///
+    /// Advance `first` by the number of rows received, not by the page size:
+    /// the rows behind a deleted one move up by one. Should a left-out row
+    /// still count, the next page overlaps this one instead of skipping a row,
+    /// so a walk must expect to see a row twice.
+    async fn search_page<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        path_template: &'static str,
+        first: usize,
+    ) -> Result<Vec<T>, PluginError> {
+        let url = format!("{url}&first={first}&max={SA_LIST_PAGE_SIZE}");
+        self.kc_factory
+            .with_reactive_401_bootstrap(|bootstrap| {
+                let url = url.clone();
+                async move {
+                    let (status, body) = bootstrap
+                        .raw_request("GET", &url, None, path_template)
+                        .await?;
+                    kc_json("GET", path_template, status, &body)
+                }
+            })
+            .await
+    }
+
     /// Prefix query + ownership filter — the tenant's owned SP clients.
     /// Shared by quota / list / purge so the filter cannot drift.
     ///
@@ -412,52 +457,45 @@ impl ServiceAccountFacade {
     /// under-count and let a tenant exceed its cap, `list` would hide
     /// accounts, and — worst — the tenant-deprovision purge would leave live
     /// `client_credentials` credentials behind a torn-down tenant with no
-    /// error raised. Walking to exhaustion is what makes "every owned client"
-    /// literally true.
+    /// error raised.
+    ///
+    /// # What a caller can rely on
+    ///
+    /// No client is returned twice, and a walk during which no client of the
+    /// tenant is deleted returns every one. Offset paging cannot promise more:
+    /// a client deleted on a page that was already read moves the later rows
+    /// up, and one row per deletion can be missed. The next walk sees it. The
+    /// listing and the best-effort quota live with that; the purge does not,
+    /// see [`Self::purge_tenant_accounts_impl`].
     async fn list_owned_reps(&self, tenant_id: Uuid) -> Result<Vec<SaClientRep>, PluginError> {
         let prefix = format!("{SP_CLIENT_ID_PREFIX}-{tenant_id}-");
+        // `search=true` is KC's INFIX match, not exact-prefix — it widens
+        // the result set rather than narrowing it. Ownership is enforced
+        // client-side below via `starts_with(prefix)` + `owner_matches`.
+        //
+        // Paging therefore counts SERVER-side rows (pre-filter), which is
+        // why the walk below keys on the raw page length and not on how many
+        // rows survived the filter.
+        let url = format!(
+            "{}/clients?clientId={}&search=true",
+            self.admin_base(),
+            encode_component(&prefix),
+        );
         let mut owned = Vec::new();
+        let mut seen = HashSet::new();
         let mut first = 0usize;
         loop {
-            // `search=true` is KC's INFIX match, not exact-prefix — it widens
-            // the result set rather than narrowing it. Ownership is enforced
-            // client-side below via `starts_with(prefix)` + `owner_matches`.
-            //
-            // Paging therefore counts SERVER-side rows (pre-filter), which is
-            // why the loop termination below keys on the raw page length and
-            // not on how many survived the filter.
-            let url = format!(
-                "{}/clients?clientId={}&search=true&first={first}&max={SA_LIST_PAGE_SIZE}",
-                self.admin_base(),
-                encode_component(&prefix),
-            );
             let page: Vec<SaClientRep> = self
-                .kc_factory
-                .with_reactive_401_bootstrap(|bootstrap| {
-                    let url = url.clone();
-                    async move {
-                        let (status, body) = bootstrap
-                            .raw_request("GET", &url, None, "/admin/realms/{realm}/clients")
-                            .await?;
-                        kc_json("GET", "/admin/realms/{realm}/clients", status, &body)
-                    }
-                })
+                .search_page(&url, "/admin/realms/{realm}/clients", first)
                 .await?;
-            let page_len = page.len();
-            owned.extend(
-                page.into_iter()
-                    .filter(|r| r.client_id.starts_with(&prefix) && owner_matches(r, tenant_id)),
-            );
-            // A short page means the server had nothing more to give. A full
-            // page might be the last one, in which case the next request
-            // returns empty and ends the loop — one extra round trip, versus
-            // silently dropping accounts.
-            if page_len < SA_LIST_PAGE_SIZE {
-                break;
+            if page.is_empty() {
+                return Ok(owned);
             }
-            first += page_len;
+            first += page.len();
+            owned.extend(page.into_iter().filter(|r| {
+                r.client_id.starts_with(&prefix) && owner_matches(r, tenant_id) && seen.insert(r.id)
+            }));
         }
-        Ok(owned)
     }
 
     /// Count `svc-<tenant>-` clients; reject at the configured quota with
@@ -683,50 +721,6 @@ impl ServiceAccountFacade {
             });
         }
         Ok(user_id)
-    }
-
-    /// Attach a pre-resolved scope uuid as a client default scope.
-    async fn attach_scope_by_uuid(
-        &self,
-        bootstrap: &KcAdminClient,
-        client_id: &str,
-        client_uuid: Uuid,
-        scope_uuid: Uuid,
-        scope_name: &str,
-    ) -> Result<(), PluginError> {
-        let put_url = format!(
-            "{}/clients/{client_uuid}/default-client-scopes/{scope_uuid}",
-            self.admin_base(),
-        );
-        let (status, body) = bootstrap
-            .raw_request(
-                "PUT",
-                &put_url,
-                None,
-                "/admin/realms/{realm}/clients/{uuid}/default-client-scopes/{scope}",
-            )
-            .await
-            .map_err(|e| ambiguous_from_kc_error(AmbiguousStage::KcClientScopeAttach, e))?;
-        // Without this carve-out the wrapper would never see a 401.
-        if status == 401 {
-            return Err(PluginError::KcRest {
-                method: "PUT",
-                path_template: "/admin/realms/{realm}/clients/{uuid}/default-client-scopes/{scope}"
-                    .into(),
-                status: KcStatusKind::Http(401),
-                body_first_2kb: redact_secrets(&truncate_2kb(&body)),
-            });
-        }
-        if !(200..=299).contains(&status) {
-            return Err(PluginError::AmbiguousCreated {
-                stage: AmbiguousStage::KcClientScopeAttach,
-                detail: format!(
-                    "client '{client_id}': kc:PUT /admin/realms/{{realm}}/clients/{{uuid}}/default-client-scopes/{scope_name} -> {status}: {}",
-                    redact_secrets(&truncate_2kb(&body))
-                ),
-            });
-        }
-        Ok(())
     }
 
     /// `GET` or `POST` `.../clients/{uuid}/client-secret` → wrapped secret value.
@@ -1051,10 +1045,7 @@ impl ServiceAccountFacade {
         &self,
         ctx: &SecurityContext,
         tenant_id: Uuid,
-    ) -> Result<
-        Vec<account_management_sdk::idp_service_account::IdpServiceAccountSummary>,
-        PluginError,
-    > {
+    ) -> Result<Vec<IdpServiceAccountSummary>, PluginError> {
         let started = std::time::Instant::now();
         let result = self.list_impl(ctx, tenant_id).await;
         let elapsed = started.elapsed().as_secs_f64();
@@ -1066,51 +1057,196 @@ impl ServiceAccountFacade {
         &self,
         _ctx: &SecurityContext,
         tenant_id: Uuid,
-    ) -> Result<
-        Vec<account_management_sdk::idp_service_account::IdpServiceAccountSummary>,
-        PluginError,
-    > {
-        // Same derivation `list_owned_reps` filters on, reused here to recover
-        // the caller-supplied name from each owned client id.
-        let prefix = format!("{SP_CLIENT_ID_PREFIX}-{tenant_id}-");
-        Ok(self
-            .list_owned_reps(tenant_id)
-            .await?
-            .into_iter()
-            .map(|r| {
-                // The contract requires the caller-supplied `name` verbatim on
-                // every entry: it is the only bridge from a name a caller
-                // submitted back to an adapter-assigned client id, and the
-                // whole ambiguous-create reconciliation path depends on it.
-                // This adapter derives the client id as
-                // `svc-<tenant_id>-<name>` (see `build_client_id`), so it can
-                // invert its own construction — callers must not, which is why
-                // the contract makes the adapter report it.
-                let name = r
-                    .client_id
-                    .strip_prefix(&prefix)
-                    .unwrap_or(&r.client_id)
-                    .to_owned();
-                account_management_sdk::idp_service_account::IdpServiceAccountSummary::new(
-                    r.client_id,
-                    name,
-                    r.enabled,
-                    r.default_client_scopes,
-                )
-            })
-            .collect())
+    ) -> Result<Vec<IdpServiceAccountSummary>, PluginError> {
+        let reps = self.list_owned_reps(tenant_id).await?;
+        let subjects = self.search_subjects(tenant_id, &reps).await?;
+        // `buffered`, not `buffer_unordered`: the listing keeps the
+        // provider's order.
+        stream::iter(reps.into_iter().map(|rep| {
+            let found = subjects.get(&rep.id).copied();
+            self.listing_entry(tenant_id, rep, found)
+        }))
+        .buffered(SA_SUBJECT_READ_CONCURRENCY)
+        .try_filter_map(|entry| async move { Ok(entry) })
+        .try_collect()
+        .await
     }
 
-    async fn purge_tenant_accounts_impl(&self, tenant_id: Uuid) -> Result<usize, PluginError> {
-        let mut deleted_count = 0usize;
-        for rep in self.list_owned_reps(tenant_id).await? {
-            match self.delete_client_by_uuid(&rep.client_id, rep.id).await {
-                Ok(()) => deleted_count += 1,
-                Err(PluginError::SaNotFound { .. }) => {}
-                Err(e) => return Err(e),
+    /// Subject ids of the accounts in `reps`, keyed by client uuid, read a
+    /// page of users at a time.
+    ///
+    /// The result can be incomplete: an account is missing when its user has
+    /// no managed attributes (half-created), was deleted, or was skipped
+    /// because users changed between two pages. The caller reads those through
+    /// their client.
+    ///
+    /// A match by user name alone is not accepted. Callers of the user
+    /// operations choose user names, and roles are granted to the id returned
+    /// here, so the managed attributes, which callers do not control, must
+    /// also name a service account of this tenant.
+    async fn search_subjects(
+        &self,
+        tenant_id: Uuid,
+        reps: &[SaClientRep],
+    ) -> Result<HashMap<Uuid, Uuid>, PluginError> {
+        // Keycloak stores user names in lower case.
+        let mut wanted: HashMap<String, Uuid> = reps
+            .iter()
+            .filter(|rep| rep.has_subject())
+            .map(|rep| {
+                let username = format!("{KC_SA_USERNAME_PREFIX}{}", rep.client_id);
+                (username.to_lowercase(), rep.id)
+            })
+            .collect();
+        let mut subjects = HashMap::with_capacity(wanted.len());
+        // `username` is an infix match. `q` keeps out users that other tenants
+        // named after this tenant's accounts, which would add pages.
+        let url = format!(
+            "{}/users?username={}&q={}",
+            self.admin_base(),
+            encode_component(&format!(
+                "{KC_SA_USERNAME_PREFIX}{SP_CLIENT_ID_PREFIX}-{tenant_id}-"
+            )),
+            encode_component(&format!("{SA_TENANT_ID_ATTR}:{tenant_id}")),
+        );
+        let mut first = 0usize;
+        while !wanted.is_empty() {
+            let page: Vec<SaUserRep> = self
+                .search_page(&url, "/admin/realms/{realm}/users", first)
+                .await?;
+            if page.is_empty() {
+                break;
+            }
+            first += page.len();
+            for user in page {
+                if is_service_account_of(&user, tenant_id)
+                    && let Ok(subject_id) = user.id.parse()
+                    && let Some(client_uuid) = wanted.remove(&user.username)
+                {
+                    subjects.insert(client_uuid, subject_id);
+                }
             }
         }
-        Ok(deleted_count)
+        Ok(subjects)
+    }
+
+    /// Turn an owned client into its listing entry, or `None` when the client
+    /// was deleted after the search that found it. `found` is the subject from
+    /// [`Self::search_subjects`]; without it the subject is read through the
+    /// client.
+    ///
+    /// An account whose user was deleted and whose user name was then taken by
+    /// another user is listed without a subject: it has none, and it must stay
+    /// visible to be revoked. Keycloak tries to create the missing user on the
+    /// read and answers 409. It gives the same answer when two reads create
+    /// the user at the same time, and then the account does have a subject. So
+    /// only a second 409 counts.
+    ///
+    /// Any other failed subject read is an error, never an entry without a
+    /// subject: that would tell the caller the account has none. The
+    /// managed-attrs flag of [`Self::sa_user`] is ignored on purpose, because
+    /// a half-created account has a subject and must stay visible to be
+    /// revoked.
+    async fn listing_entry(
+        &self,
+        tenant_id: Uuid,
+        rep: SaClientRep,
+        found: Option<Uuid>,
+    ) -> Result<Option<IdpServiceAccountSummary>, PluginError> {
+        let subject_id = if found.is_some() || !rep.has_subject() {
+            found
+        } else {
+            let client_uuid = rep.id;
+            let read_user = || {
+                self.kc_factory
+                    .with_reactive_401_bootstrap(|bootstrap| async move {
+                        self.sa_user(&bootstrap, client_uuid, tenant_id).await
+                    })
+            };
+            let mut read = read_user().await;
+            if read.as_ref().is_err_and(is_conflict) {
+                read = read_user().await;
+            }
+            match read {
+                Ok((subject_id, _)) => Some(subject_id),
+                Err(PluginError::SaNotFound { .. }) => return Ok(None),
+                Err(e) if is_conflict(&e) => {
+                    tracing::warn!(
+                        target: "keycloak_idp_plugin.service_account",
+                        client_id = %rep.client_id,
+                        "service account has no user and another user has its user name; \
+                         listed without a subject, recover with revoke + create"
+                    );
+                    None
+                }
+                Err(e) => {
+                    // The error names no client, and one unreadable account
+                    // fails the whole listing.
+                    tracing::warn!(
+                        target: "keycloak_idp_plugin.service_account",
+                        client_id = %rep.client_id,
+                        "subject of a listed service account could not be read"
+                    );
+                    return Err(e);
+                }
+            }
+        };
+
+        // The contract requires the caller-supplied `name` verbatim on
+        // every entry: it is the only bridge from a name a caller
+        // submitted back to an adapter-assigned client id, and the
+        // whole ambiguous-create reconciliation path depends on it.
+        // This adapter derives the client id as
+        // `svc-<tenant_id>-<name>` (see `build_client_id`), so it can
+        // invert its own construction — callers must not, which is why
+        // the contract makes the adapter report it.
+        let prefix = format!("{SP_CLIENT_ID_PREFIX}-{tenant_id}-");
+        let name = rep
+            .client_id
+            .strip_prefix(&prefix)
+            .unwrap_or(&rep.client_id)
+            .to_owned();
+        let summary = IdpServiceAccountSummary::new(
+            rep.client_id,
+            name,
+            rep.enabled,
+            rep.default_client_scopes,
+        );
+        Ok(Some(match subject_id {
+            Some(subject_id) => summary.with_subject_id(subject_id),
+            None => summary,
+        }))
+    }
+
+    /// Delete the tenant's clients until a whole walk finds none.
+    ///
+    /// One walk is not enough: it can miss a client while others are deleted
+    /// (see [`Self::list_owned_reps`]), for example by a second purge of the
+    /// same tenant, and a missed client is a credential that outlives its
+    /// tenant. If clients are still found after [`SA_PURGE_MAX_PASSES`], the
+    /// outcome is uncertain and the deprovision caller retries.
+    async fn purge_tenant_accounts_impl(&self, tenant_id: Uuid) -> Result<usize, PluginError> {
+        let mut deleted_count = 0usize;
+        for _ in 0..SA_PURGE_MAX_PASSES {
+            let reps = self.list_owned_reps(tenant_id).await?;
+            if reps.is_empty() {
+                return Ok(deleted_count);
+            }
+            for rep in reps {
+                match self.delete_client_by_uuid(&rep.client_id, rep.id).await {
+                    Ok(()) => deleted_count += 1,
+                    Err(PluginError::SaNotFound { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(PluginError::AmbiguousCreated {
+            stage: AmbiguousStage::KcClientDelete,
+            detail: format!(
+                "tenant {tenant_id}: service-account clients are still found after \
+                 {SA_PURGE_MAX_PASSES} delete passes"
+            ),
+        })
     }
 }
 

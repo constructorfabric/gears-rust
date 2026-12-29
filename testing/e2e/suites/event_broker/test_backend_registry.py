@@ -1,7 +1,8 @@
 """The backend registry and routing (feature 0005 §2.1-§2.4): S1, S2 and S8.
 
 Each test boots its OWN private server, like `test_backend_outage.py`, with
-the committed config's `backends` and `backend_routing` replaced. The entries
+the committed config's `backends` and `backend_routing` replaced; one refused
+configuration breaks a rule of the `streaming` block instead. The entries
 are in-process media (memory, SQLite) or an address nothing listens on, so
 these run whatever `EB_E2E_BACKEND` the suite was started with.
 """
@@ -105,50 +106,72 @@ _REFUSED = [
     pytest.param(
         f'      backends:\n        main: {{ type: "gts.cf.core.events.backend.v1~cf.e2e.unknown.backend.v1~" }}\n'
         f'      backend_routing:\n        "{TOPIC_BASE}": main\n\n',
-        "which no provider linked into this build serves",
-        "C1",
+        [
+            "which no provider linked into this build serves",
+            "feature 0005 section 2.4, C1",
+        ],
         id="C1-unknown-backend-type",
     ),
     pytest.param(
         f'      backends:\n        main: {{ type: "{MEMORY_BACKEND}" }}\n'
         f'      backend_routing:\n        "{TOPIC_BASE}": main\n        "{AUDIT_TOPIC}": archive\n\n',
-        f"the route for '{AUDIT_TOPIC}' names no registry entry",
-        "C3",
+        [
+            f"the route for '{AUDIT_TOPIC}' names no registry entry",
+            "feature 0005 section 2.4, C3",
+        ],
         id="C3-route-to-absent-entry",
     ),
     pytest.param(
         f'      backends:\n        main: {{ type: "{MEMORY_BACKEND}" }}\n'
         f'      backend_routing:\n        "{AUDIT_TOPIC}": main\n\n',
-        f"there is no route for `{TOPIC_BASE}`",
-        "C4",
+        [
+            f"there is no route for `{TOPIC_BASE}`",
+            "feature 0005 section 2.4, C4",
+        ],
         id="C4-missing-instance-less-route",
     ),
     pytest.param(
         f'      backends:\n        main: {{ type: "{MEMORY_BACKEND}" }}\n'
         f'        spare: {{ type: "{MEMORY_BACKEND}", store: "spare" }}\n'
         f'      backend_routing:\n        "{TOPIC_BASE}": main\n\n',
-        "entry 'spare' is named by no route",
-        "C5",
+        [
+            "entry 'spare' is named by no route",
+            "feature 0005 section 2.4, C5",
+        ],
         id="C5-unreferenced-entry",
+    ),
+    pytest.param(
+        "      streaming:\n"
+        "        authz_scope_ttl_secs: 4\n"
+        "        authz_eval_deadline_secs: 1\n"
+        f'      backends:\n        main: {{ type: "{MEMORY_BACKEND}" }}\n'
+        f'      backend_routing:\n        "{TOPIC_BASE}": main\n\n',
+        [
+            "streaming: authz_scope_ttl_secs is 4 and authz_eval_deadline_secs is 1; in "
+            "standalone and cluster_delivery modes authz_scope_ttl_secs must be greater than "
+            "2 x authz_eval_deadline_secs + 2, so a stream's consume scope is refreshed ahead "
+            "of its expiry",
+        ],
+        id="scope-ttl-too-short",
     ),
 ]
 
 
-@pytest.mark.parametrize(("backends", "message", "rule"), _REFUSED)
+@pytest.mark.parametrize(("blocks", "messages"), _REFUSED)
 @pytest.mark.timeout(60, func_only=True)
 def test_a_configuration_breaking_a_startup_rule_refuses_to_start(
-    tmp_path, backends, message, rule,
+    tmp_path, blocks, messages,
 ):
     """S1: the process stops before serving, and its log names the rule."""
-    with _env(tmp_path, backends, refusal=True) as env:
+    with _env(tmp_path, blocks, refusal=True) as env:
         try:
             exit_code = env.wait_for_broker_exit(REFUSAL_TIMEOUT_S)
         except subprocess.TimeoutExpired:
-            pytest.fail(f"the worker kept running with a configuration breaking {rule}")
+            pytest.fail(f"the worker kept running instead of refusing with {messages}")
         log = env.log()
-    assert exit_code != 0, log[-2000:]
-    assert message in log, log[-2000:]
-    assert f"feature 0005 section 2.4, {rule}" in log, log[-2000:]
+    assert exit_code == 1, log[-2000:]
+    for message in messages:
+        assert message in log, f"{message!r} is not in the log: {log[-2000:]}"
 
 
 # ── S2: two backends, each topic stored by its own ────────────────────────

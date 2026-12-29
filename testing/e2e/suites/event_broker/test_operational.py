@@ -31,6 +31,7 @@ import asyncio
 import time
 from datetime import datetime, timezone
 
+import httpx
 import pytest
 
 from .conftest import (
@@ -134,3 +135,25 @@ async def test_published_event_reaches_open_stream_within_bound(api, test_env):
             elapsed = received_at - acknowledged_at
             assert elapsed < DELIVERY_BOUND, f"delivery took {elapsed:.6f}s"
             print(f"ack-to-event: {elapsed:.9f}s ({acknowledged_at=:.9f}, {received_at=:.9f})")
+
+
+@pytest.mark.timeout(5, func_only=True)
+async def test_health_names_the_broker_readiness_check(test_env):
+    """``/health`` of a ready broker lists its own readiness check as healthy."""
+    async with httpx.AsyncClient(base_url=test_env.base_url, trust_env=False) as client:
+        health = await client.get("/health")
+    assert (health.status_code, health.headers["content-type"]) == (200, "application/json")
+    latency_ms = health.json()["components"][0]["latency_ms"]
+    assert type(latency_ms) is int
+    assert health.json() == {
+        "status": "healthy",
+        "components": [
+            {
+                "gear": "event-broker",
+                "check": "event-broker-readiness",
+                "status": "healthy",
+                "message": None,
+                "latency_ms": latency_ms,
+            }
+        ],
+    }

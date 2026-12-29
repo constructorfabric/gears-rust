@@ -65,6 +65,12 @@ impl ScopedCacheBackend {
                             CacheWatchEvent::Event(inner_event) => {
                                 CacheWatchEvent::Event(strip_event(&prefix, inner_event))
                             }
+                            CacheWatchEvent::ChangedWithValue { key, entry } => {
+                                CacheWatchEvent::ChangedWithValue {
+                                    key: scope::strip(&prefix, &key).to_owned(),
+                                    entry,
+                                }
+                            }
                             // Lifecycle signals carry no key — forward unchanged.
                             other => other,
                         };
@@ -262,6 +268,46 @@ impl ClusterCacheBackend for ScopedCacheBackend {
             .await
     }
 
+    async fn compare_and_swap_value_with_notification(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+    ) -> Result<CacheEntry, ClusterError> {
+        self.inner
+            .compare_and_swap_value_with_notification(
+                &scope::apply(&self.prefix, key),
+                expected_value,
+                new_value,
+                ttl,
+            )
+            .await
+    }
+
+    fn deadline_clock_trusted(&self) -> bool {
+        self.inner.deadline_clock_trusted()
+    }
+
+    async fn compare_and_swap_value_before(
+        &self,
+        key: &str,
+        expected_value: &[u8],
+        new_value: &[u8],
+        ttl: Ttl,
+        deadline_unix_ms: u64,
+    ) -> Result<CacheEntry, ClusterError> {
+        self.inner
+            .compare_and_swap_value_before(
+                &scope::apply(&self.prefix, key),
+                expected_value,
+                new_value,
+                ttl,
+                deadline_unix_ms,
+            )
+            .await
+    }
+
     async fn compare_and_delete(
         &self,
         key: &str,
@@ -281,6 +327,21 @@ impl ClusterCacheBackend for ScopedCacheBackend {
         let inner = self
             .inner
             .watch_prefix(&scope::apply(&self.prefix, prefix))
+            .await?;
+        Ok(Self::strip_watch(self.prefix.clone(), inner))
+    }
+
+    async fn watch_prefix_with_values(
+        &self,
+        prefix: &str,
+        value_prefix: &str,
+    ) -> Result<CacheWatch, ClusterError> {
+        let inner = self
+            .inner
+            .watch_prefix_with_values(
+                &scope::apply(&self.prefix, prefix),
+                &scope::apply(&self.prefix, value_prefix),
+            )
             .await?;
         Ok(Self::strip_watch(self.prefix.clone(), inner))
     }

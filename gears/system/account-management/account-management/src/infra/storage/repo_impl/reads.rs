@@ -214,10 +214,6 @@ const TENANT_LISTING_LIMIT_CFG: LimitCfg = LimitCfg {
 /// supplied a `status` predicate; if not, the repo ANDs the AM-default
 /// `status IN (Active, Suspended)` hidden-AND so soft-deleted rows
 /// stay invisible by default.
-#[allow(
-    clippy::match_same_arms,
-    reason = "And/Or and Compare arms share the same recursive body but are deliberately kept on separate match arms for AST-semantic clarity — boolean composition (`And` / `Or`) and a leaf-comparison (`Compare`) are semantically distinct flows of the filter walker, and forcing them into one OR-pattern would obscure that"
-)]
 fn filter_references_field(expr: &ast::Expr, field: &str) -> bool {
     match expr {
         // Exact-match leaf: production filter columns (declared by
@@ -228,8 +224,10 @@ fn filter_references_field(expr: &ast::Expr, field: &str) -> bool {
         // the SDK surface (e.g. `tenant_type/name`), this leaf check
         // becomes a `name == field || name.starts_with(&format!("{field}/"))`.
         ast::Expr::Identifier(name) => name == field,
-        ast::Expr::And(l, r) | ast::Expr::Or(l, r) => {
-            filter_references_field(l, field) || filter_references_field(r, field)
+        ast::Expr::And(..) | ast::Expr::Or(..) => {
+            let (first, rest) = expr.split_chain();
+            filter_references_field(first, field)
+                || rest.iter().any(|(_, e)| filter_references_field(e, field))
         }
         ast::Expr::Compare(l, _, r) => {
             filter_references_field(l, field) || filter_references_field(r, field)

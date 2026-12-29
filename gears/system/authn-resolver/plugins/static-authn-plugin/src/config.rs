@@ -7,19 +7,26 @@ use uuid::Uuid;
 use toolkit_security::constants::{DEFAULT_SUBJECT_ID, DEFAULT_TENANT_ID};
 
 /// Plugin configuration.
+///
+/// `mode` has no default, in configuration or in code: a missing section or
+/// a missing `mode` fails `init`, and there is no [`Default`], so no code path
+/// (such as `config_or_default`) can fall back to accepting every token.
 #[derive(Debug, Clone, Deserialize, toolkit_macros::ExpandVars)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct StaticAuthNPluginConfig {
     /// Vendor name for GTS instance registration.
+    #[serde(default = "default_vendor")]
     pub vendor: String,
 
     /// Plugin priority (lower = higher priority).
+    #[serde(default = "default_priority")]
     pub priority: i16,
 
-    /// Authentication mode.
+    /// Authentication mode. Required.
     pub mode: AuthNMode,
 
     /// Default identity returned in `accept_all` mode.
+    #[serde(default)]
     pub default_identity: IdentityConfig,
 
     /// Static token-to-identity mappings for `static_tokens` mode.
@@ -27,18 +34,30 @@ pub struct StaticAuthNPluginConfig {
     /// Secret fields expand `${NAME}` / `${NAME:-default}` from the environment
     /// at init (see the README); a literal `${NAME}` must come from a variable.
     #[expand_vars]
+    #[serde(default)]
     pub tokens: Vec<TokenMapping>,
 
     /// S2S credential-to-identity mappings for `exchange_client_credentials`.
     #[expand_vars]
+    #[serde(default)]
     pub s2s_credentials: Vec<S2sCredentialMapping>,
 }
 
-impl Default for StaticAuthNPluginConfig {
-    fn default() -> Self {
+fn default_vendor() -> String {
+    "constructorfabric".to_owned()
+}
+
+const fn default_priority() -> i16 {
+    100
+}
+
+#[cfg(test)]
+impl StaticAuthNPluginConfig {
+    /// `accept_all` with the default identity: an explicit choice for tests.
+    pub(crate) fn accept_all() -> Self {
         Self {
-            vendor: "constructorfabric".to_owned(),
-            priority: 100,
+            vendor: default_vendor(),
+            priority: default_priority(),
             mode: AuthNMode::AcceptAll,
             default_identity: IdentityConfig::default(),
             tokens: Vec::new(),
@@ -60,19 +79,18 @@ pub struct StaticAuthNPluginInstanceProbe {
 
 impl Default for StaticAuthNPluginInstanceProbe {
     fn default() -> Self {
-        let StaticAuthNPluginConfig {
-            vendor, priority, ..
-        } = StaticAuthNPluginConfig::default();
-        Self { vendor, priority }
+        Self {
+            vendor: default_vendor(),
+            priority: default_priority(),
+        }
     }
 }
 
-/// Authentication mode.
-#[derive(Debug, Clone, Deserialize, Default)]
+/// Authentication mode. Configuration must name it; there is no default.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthNMode {
     /// Accept any non-empty token and return the default identity.
-    #[default]
     AcceptAll,
     /// Map specific tokens to specific identities.
     StaticTokens,
@@ -132,11 +150,9 @@ pub struct S2sCredentialMapping {
     /// When omitted, uses the default identity (`DEFAULT_SUBJECT_ID` / `DEFAULT_TENANT_ID`).
     #[serde(default)]
     pub identity: IdentityConfig,
-    /// Bearer token to attach to the `SecurityContext` after a successful S2S exchange.
-    /// When `None`, no token is set on the resulting context (redacted in `Debug` output).
-    #[serde(default)]
+    /// Nonempty bearer issued for this service after a successful exchange.
     #[expand_vars]
-    pub bearer_token: Option<SecretString>,
+    pub bearer_token: SecretString,
 }
 
 impl std::fmt::Debug for S2sCredentialMapping {
@@ -145,10 +161,7 @@ impl std::fmt::Debug for S2sCredentialMapping {
             .field("client_id", &self.client_id)
             .field("client_secret", &"[REDACTED]")
             .field("identity", &self.identity)
-            .field(
-                "bearer_token",
-                &self.bearer_token.as_ref().map_or("None", |_| "[REDACTED]"),
-            )
+            .field("bearer_token", &"[REDACTED]")
             .finish()
     }
 }

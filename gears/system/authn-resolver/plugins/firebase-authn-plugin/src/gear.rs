@@ -3,16 +3,17 @@ use crate::config::{FirebaseAuthnPluginConfig, FirebaseAuthnPluginInstanceProbe}
 use crate::firebase::{AllowedIdentity, FirebaseVerifier, Refusal};
 use async_trait::async_trait;
 use authn_resolver_sdk::{
-    AuthNResolverError, AuthNResolverPluginClient, AuthNResolverPluginSpecV1, AuthenticationResult,
-    ClientCredentialsRequest,
+    AuthNResolverPluginBackend, AuthNResolverPluginSpecV1, AuthenticationOutcome,
+    AuthenticationRequest, AuthenticationResult, CachePolicy, ClientCredentialsOutcome,
+    ClientCredentialsRequest, Rejection, RejectionReason, WireSecurityContext,
 };
-use secrecy::SecretString;
 use std::sync::{Arc, OnceLock};
 use toolkit::gts_publication::GtsPublicationInputs;
 use toolkit::plugins::bind_plugin_instances;
 use toolkit::{Gear, GearCtx};
+use toolkit_canonical_errors::{CanonicalError, resource_error};
 use toolkit_gts::PluginV1;
-use toolkit_security::SecurityContext;
+use toolkit_security::PlatformSecurityContext;
 use tracing::{debug, warn};
 use types_registry_sdk::GtsId;
 use uuid::Uuid;
@@ -21,7 +22,7 @@ use uuid::Uuid;
 pub const PLUGIN_SUFFIX: &str = "cf.builtin.firebase_authn.plugin.v1";
 
 /// The Firebase `AuthN` plugin gear. Registers one scoped
-/// [`AuthNResolverPluginClient`] after the runtime admits its configured instance.
+/// [`AuthNResolverPluginBackend`] after the runtime admits its configured instance.
 #[toolkit::gear(
     name = "firebase-authn-plugin",
     gts_publication(entities = Self::plugin_instance),
@@ -69,7 +70,7 @@ impl Gear for FirebaseAuthnPlugin {
         self.service
             .set(service.clone())
             .map_err(|_| anyhow::anyhow!("Firebase plugin already initialized"))?;
-        let api: Arc<dyn AuthNResolverPluginClient> = service;
+        let api: Arc<dyn AuthNResolverPluginBackend> = service;
         bind_plugin_instances::<AuthNResolverPluginSpecV1, _>(
             &ctx.client_hub(),
             manifest.documents(),
@@ -94,71 +95,106 @@ impl FirebaseService {
     }
 }
 
+/// Error scope of this plugin's own failures.
+#[resource_error(toolkit_gts::gts_id!("cf.core.authn_resolver.firebase.v1~"))]
+struct FirebaseAuthN;
+
 /// One answer per kind of refusal, and the reason only in the log: the caller
-/// learns 401 or 503, never how close the token came.
-fn refusal_to_error(refusal: &Refusal) -> AuthNResolverError {
+/// learns rejected (invalid or expired) or unavailable, never how close the
+/// token came.
+fn refusal_to_outcome(refusal: &Refusal) -> Result<AuthenticationOutcome, CanonicalError> {
     match refusal {
         Refusal::CryptoUnavailable(cause) => {
             warn!(%cause, "Firebase crypto backend unavailable; answering 503");
-            AuthNResolverError::ServiceUnavailable("crypto backend unavailable".to_owned())
+            Err(CanonicalError::service_unavailable()
+                .with_detail("crypto backend unavailable")
+                .create())
         }
         Refusal::KeysUnavailable(cause) => {
             warn!(%cause, "Firebase signing keys unavailable; answering 503");
-            AuthNResolverError::ServiceUnavailable("Firebase signing keys unavailable".to_owned())
+            Err(CanonicalError::service_unavailable()
+                .with_detail("Firebase signing keys unavailable")
+                .create())
+        }
+        Refusal::Expired => {
+            log_token_refusal(refusal);
+            Ok(rejected(RejectionReason::Expired))
         }
         Refusal::NotAValidToken(_) | Refusal::IdentityNotAllowed { .. } => {
             log_token_refusal(refusal);
-            AuthNResolverError::Unauthorized("Firebase identity not permitted".to_owned())
+            Ok(rejected(RejectionReason::Invalid))
         }
     }
+}
+
+fn rejected(reason: RejectionReason) -> AuthenticationOutcome {
+    AuthenticationOutcome::Rejected(Rejection::new(reason))
 }
 
 /// The log carries the uid at most, never the token or the address.
 fn log_token_refusal(refusal: &Refusal) {
     match refusal {
-        Refusal::NotAValidToken(reason) => debug!(%reason, "Firebase token refused"),
-        Refusal::IdentityNotAllowed { uid, .. } => {
-            debug!(%uid, "Firebase identity not on the allowlist");
-        }
+        Refusal::NotAValidToken(reason) => log_invalid_token(reason),
+        Refusal::Expired => debug!("Firebase token expired"),
+        Refusal::IdentityNotAllowed { uid, .. } => log_identity_not_allowed(uid),
         Refusal::KeysUnavailable(_) | Refusal::CryptoUnavailable(_) => {}
     }
 }
 
+fn log_invalid_token(reason: &str) {
+    debug!(%reason, "Firebase token refused");
+}
+
+fn log_identity_not_allowed(uid: &str) {
+    debug!(%uid, "Firebase identity not on the allowlist");
+}
+
 #[async_trait]
-impl AuthNResolverPluginClient for FirebaseService {
-    async fn authenticate(&self, token: &str) -> Result<AuthenticationResult, AuthNResolverError> {
-        let uid = self
+impl AuthNResolverPluginBackend for FirebaseService {
+    /// Every call verifies the token (a local check against cached keys), so
+    /// the result is not reusable (`NoStore`); `expires_at` is the verified `exp`.
+    async fn authenticate(
+        &self,
+        _ctx: PlatformSecurityContext,
+        req: AuthenticationRequest,
+    ) -> Result<AuthenticationOutcome, CanonicalError> {
+        let verified = match self
             .verifier
-            .verify_identity(token)
+            .verify_identity(req.bearer_token.expose_secret())
             .await
-            .map_err(|refusal| refusal_to_error(&refusal))?;
-        let identity = self
+        {
+            Ok(verified) => verified,
+            Err(refusal) => return refusal_to_outcome(&refusal),
+        };
+        let Some(identity) = self
             .config
             .identities
             .iter()
-            .find(|identity| identity.uid == uid)
-            .ok_or_else(|| {
-                AuthNResolverError::Unauthorized("Firebase identity not permitted".to_owned())
-            })?;
-        let subject = self.subject_id(&uid);
-        let security_context = SecurityContext::builder()
-            .subject_id(subject)
-            .subject_tenant_id(identity.tenant_id)
-            .subject_type("user")
-            .token_scopes(identity.token_scopes.clone())
-            .bearer_token(SecretString::from(token.to_owned()))
-            .build()
-            .map_err(|error| AuthNResolverError::Internal(error.to_string()))?;
-        Ok(AuthenticationResult { security_context })
+            .find(|identity| identity.uid == verified.uid)
+        else {
+            return Ok(rejected(RejectionReason::Invalid));
+        };
+        let wire = WireSecurityContext::new(
+            self.subject_id(&verified.uid),
+            identity.tenant_id,
+            identity.token_scopes.clone(),
+        )
+        .with_subject_type("user")
+        .with_expires_at(verified.expires_at);
+        Ok(AuthenticationOutcome::Authenticated(
+            AuthenticationResult::new(wire, CachePolicy::NoStore),
+        ))
     }
 
     async fn exchange_client_credentials(
         &self,
-        _: &ClientCredentialsRequest,
-    ) -> Result<AuthenticationResult, AuthNResolverError> {
-        Err(AuthNResolverError::TokenAcquisitionFailed(
-            "Firebase user sign-in required".to_owned(),
-        ))
+        _ctx: PlatformSecurityContext,
+        _req: ClientCredentialsRequest,
+    ) -> Result<ClientCredentialsOutcome, CanonicalError> {
+        Err(FirebaseAuthN::unimplemented(
+            "the Firebase plugin does not exchange client credentials",
+        )
+        .create())
     }
 }
 
@@ -167,12 +203,38 @@ impl AuthNResolverPluginClient for FirebaseService {
 mod tests {
     use super::*;
     use crate::config::IdentityMapping;
+    use authn_resolver_sdk::ClientCredentialsRequest;
+    use secrecy::SecretString;
+
+    fn marker() -> PlatformSecurityContext {
+        PlatformSecurityContext::outbound_marker()
+    }
+
+    async fn authenticate(
+        service: &FirebaseService,
+        token: &str,
+    ) -> Result<AuthenticationOutcome, CanonicalError> {
+        AuthNResolverPluginBackend::authenticate(
+            service,
+            marker(),
+            AuthenticationRequest::new(token),
+        )
+        .await
+    }
+
+    fn reason(outcome: &Result<AuthenticationOutcome, CanonicalError>) -> Option<RejectionReason> {
+        match outcome {
+            Ok(AuthenticationOutcome::Rejected(rejection)) => Some(rejection.reason),
+            _ => None,
+        }
+    }
+
     #[test]
     fn local_crypto_failure_returns_service_unavailable() {
         let refusal = Refusal::CryptoUnavailable("backend failed".to_owned());
         assert!(matches!(
-            refusal_to_error(&refusal),
-            AuthNResolverError::ServiceUnavailable(_)
+            refusal_to_outcome(&refusal),
+            Err(CanonicalError::ServiceUnavailable { .. })
         ));
     }
 
@@ -208,17 +270,21 @@ mod tests {
             let token = crate::firebase::tests::signed_claims(
                 serde_json::json!({"sub": format!("account-{id}"), "email": format!("account-{id}@example.test"), "tenant_id": Uuid::nil(), "scopes": ["*"]}),
             );
-            let result = service.authenticate(&token).await.unwrap();
+            let Ok(AuthenticationOutcome::Authenticated(result)) =
+                authenticate(&service, &token).await
+            else {
+                panic!("the configured identity is authenticated");
+            };
+            assert_eq!(result.cache, CachePolicy::NoStore);
+            assert!(result.security_context.expires_at.is_some());
+            let ctx = result
+                .security_context(&SecretString::from(token.clone()))
+                .unwrap();
+            assert_eq!(ctx.subject_tenant_id(), Uuid::from_u128(id));
+            assert_eq!(ctx.token_scopes(), &[format!("scope:{id}")]);
+            assert_eq!(ctx.subject_type(), Some("user"));
             assert_eq!(
-                result.security_context.subject_tenant_id(),
-                Uuid::from_u128(id)
-            );
-            assert_eq!(
-                result.security_context.token_scopes(),
-                &[format!("scope:{id}")]
-            );
-            assert_eq!(
-                result.security_context.subject_id(),
+                ctx.subject_id(),
                 Uuid::new_v5(
                     &Uuid::NAMESPACE_URL,
                     format!("firebase://firebase-authn-test/account-{id}").as_bytes()
@@ -247,18 +313,43 @@ mod tests {
         assert_ne!(service.subject_id("uid-a"), service.subject_id("uid-b"));
     }
 
-    /// A key outage is the platform's problem and answers 503; anything about
-    /// the token answers 401.
     #[tokio::test]
-    async fn a_key_outage_is_503_and_a_refused_token_is_401() {
+    #[tracing_test::traced_test]
+    async fn a_refusal_log_carries_nothing_from_the_token() {
+        use base64::Engine as _;
+        const SENTINEL: &str = "SENTINEL-9d3e";
+        let b64 = |v: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+        };
+        let token = format!(
+            "{}.{}.sig",
+            b64(serde_json::json!({"alg": SENTINEL, "kid": SENTINEL})),
+            b64(serde_json::json!({}))
+        );
+        let service = service(crate::firebase::with_test_keys(
+            crate::firebase::tests::PROJECT.to_owned(),
+            crate::firebase::tests::admins(),
+            crate::firebase::tests::signing_keys(),
+        ));
+
+        assert_eq!(
+            reason(&authenticate(&service, &token).await),
+            Some(RejectionReason::Invalid)
+        );
+        assert!(logs_contain("Firebase token refused"));
+        assert!(!logs_contain(SENTINEL));
+    }
+
+    #[tokio::test]
+    async fn a_key_outage_is_unavailable_and_a_refused_token_is_rejected() {
         let token = crate::firebase::tests::signed_claims(serde_json::json!({}));
         let outage = service(FirebaseVerifier::without_http(
             crate::firebase::tests::PROJECT.to_owned(),
             Vec::new(),
         ));
         assert!(matches!(
-            outage.authenticate(&token).await,
-            Err(AuthNResolverError::ServiceUnavailable(_))
+            authenticate(&outage, &token).await,
+            Err(CanonicalError::ServiceUnavailable { .. })
         ));
 
         let stranger = service(crate::firebase::with_test_keys(
@@ -266,14 +357,51 @@ mod tests {
             Vec::new(),
             crate::firebase::tests::signing_keys(),
         ));
-        assert!(matches!(
-            stranger.authenticate(&token).await,
-            Err(AuthNResolverError::Unauthorized(_))
+        assert_eq!(
+            reason(&authenticate(&stranger, &token).await),
+            Some(RejectionReason::Invalid)
+        );
+        assert_eq!(
+            reason(&authenticate(&stranger, "not-a-token").await),
+            Some(RejectionReason::Invalid)
+        );
+    }
+
+    /// An expired token is told apart from a forged one.
+    #[tokio::test]
+    async fn an_expired_token_is_rejected_as_expired() {
+        let admitted = service(crate::firebase::with_test_keys(
+            crate::firebase::tests::PROJECT.to_owned(),
+            crate::firebase::tests::admins(),
+            crate::firebase::tests::signing_keys(),
         ));
-        assert!(matches!(
-            stranger.authenticate("not-a-token").await,
-            Err(AuthNResolverError::Unauthorized(_))
+        let now = chrono::Utc::now().timestamp();
+        let expired = crate::firebase::tests::signed_claims(
+            serde_json::json!({"iat": now - 100, "exp": now - 1}),
+        );
+        assert_eq!(
+            reason(&authenticate(&admitted, &expired).await),
+            Some(RejectionReason::Expired)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_exchange_is_unimplemented() {
+        let svc = service(FirebaseVerifier::without_http(
+            crate::firebase::tests::PROJECT.to_owned(),
+            Vec::new(),
         ));
+        let err = AuthNResolverPluginBackend::exchange_client_credentials(
+            &svc,
+            marker(),
+            ClientCredentialsRequest::new("c", "s"),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, CanonicalError::Unimplemented { .. }),
+            "{err:?}"
+        );
     }
 }
 

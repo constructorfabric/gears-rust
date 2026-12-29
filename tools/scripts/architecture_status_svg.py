@@ -488,6 +488,9 @@ def restyle_circle(attrs: str, style: Dict[str, str]) -> str:
     attrs = re.sub(r'\s*fill="[^"]*"', "", attrs)
     attrs = re.sub(r'\s*stroke="[^"]*"', "", attrs)
     attrs = re.sub(r'\s*stroke-dasharray="[^"]*"', "", attrs)
+    # Newer drawio exports add an inline style="fill: light-dark(...)" that
+    # overrides the presentation attributes, so it must go too.
+    attrs = re.sub(r'\s*style="[^"]*"', "", attrs)
 
     style_str = f' fill="{fill}" stroke="{stroke}"'
     if dasharray:
@@ -682,6 +685,31 @@ def _github_excluded(title: str, excl: Dict[str, Any]) -> bool:
     return any(pat.search(title) for pat in excl["github_patterns"])
 
 
+def _resolve_gradient_refs(
+    styles: Dict[str, Dict[str, str]], svg: str
+) -> Dict[str, Dict[str, str]]:
+    """Point ``url(#...)`` fills at the template's actual gradient ids.
+
+    drawio regenerates the random part of gradient ids on every export
+    (``drawio-svg-<random>-gradient-<colors>``), so match on the stable
+    ``gradient-<colors>`` suffix instead of the full id."""
+    ids = re.findall(r'<linearGradient\b[^>]*\bid="([^"]+)"', svg)
+    resolved: Dict[str, Dict[str, str]] = {}
+    for status, style in styles.items():
+        style = dict(style)
+        m = re.fullmatch(r"url\(#(.+)\)", style.get("fill", ""))
+        if m and m.group(1) not in ids:
+            suffix = m.group(1).split("gradient-", 1)[-1]
+            match = next((i for i in ids if i.endswith("gradient-" + suffix)), None)
+            if match:
+                style["fill"] = f"url(#{match})"
+            else:
+                print(f"[warn] gradient {m.group(1)!r} for status {status!r} "
+                      "not found in template", file=sys.stderr)
+        resolved[status] = style
+    return resolved
+
+
 def render(
     config: Dict[str, Any],
     template_svg: str,
@@ -696,6 +724,7 @@ def render(
     section_map: Dict[str, str] = config.get("section_map") or {}
     excl = _compile_exclusions(config)
 
+    styles = _resolve_gradient_refs(styles, template_svg)
     blocks = parse_gear_blocks(template_svg)
     sections = parse_sections(template_svg)
     all_names = [name for block in blocks for name in block.names]
