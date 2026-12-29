@@ -61,12 +61,10 @@ P7–P9 cost somebody **every working day**.
 
 - Artifact exclusions explain why a check is skipped. A condition in prose can go unnoticed.
 - Copies of the same prompt can drift apart across tools.
-
-
 - `cfs` stopped with an unclear error on an uninitialised `guidelines/DNA` —
   which is why PR #5326 has to add `ensure-dna.py`.
 
-None of this was found by a check. It was found by looking.
+A repository check should flag these gaps.
 
 ---
 

@@ -47,6 +47,7 @@ one under "What this changes for `gears-rust`" in section 4 say it in files.
 - [7. What success looks like](#7-what-success-looks-like)
 - [8. Assumptions and constraints](#8-assumptions-and-constraints)
 - [9. Risks](#9-risks)
+- [Sources](#sources)
 
 ---
 
@@ -167,8 +168,9 @@ One level down the split is already disciplined: a gear's facts are divided betw
 `#[toolkit::gear]` attribute and its `gear.gdl` descriptor, and Gearbox rejects a descriptor that
 repeats the attribute. The rule exists and holds for a gear. It is the product that has no owner.
 
-The remaining conventions include workflows, lint, audit, toolchain and test configuration,
-the repository layout, the platform guidelines and the documents under each gear.
+The second is a long list that belongs to none of the five mechanisms. It includes the workflows,
+lint, audit, toolchain and test configuration, the repository layout, the platform guidelines
+and the documents under each gear.
 
 ## 4. Vision
 
@@ -417,6 +419,7 @@ Three different things therefore arrive in one list, and only the third is a dec
 | the project does not accept the rule | a decision, and a permanent one | nothing; it is an exception, declared as one |
 
 The tool cannot tell them apart by looking, so it has to be told. A suppression carries a reason,
+and the first two kinds also carry what closes them.
 The [artifact rules](../../../.cf-studio/config/artifacts.toml) give reasons for exclusions.
 Some also say when to revisit them. For example, register API key after its PRD and DESIGN exist.
 That instruction lives in prose. A check needs a separate field for the event it can observe,
@@ -533,7 +536,7 @@ Setup answers P1 bootstrap, P2 CI reproduction, P3 SDLC reproduction and P9 port
 answers P5 conformance signal and P7 gear completeness. The update loop answers P4 staying current.
 The declaration answers P6 all or nothing. Two answers carry a condition. P2 and P9 wait until the
 conventions live where a pin can select them. P8 version alignment stays with Gearbox, because
-composition is Gearbox’s. It resolves a local catalogue. Checking exact versions in a registry
+composition is Gearbox's. It resolves a local catalogue. Checking exact versions in a registry
 during generation is a separate step. Publishing a tested set for other products remains open.
 
 **In scope** are the three responsibilities above, and with them the declaration of the conventions
