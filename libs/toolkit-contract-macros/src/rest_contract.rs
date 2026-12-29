@@ -1733,13 +1733,7 @@ fn response_registration(method: &RestMethodModel) -> TokenStream {
         Some(204) => quote! { ::axum::http::StatusCode::NO_CONTENT },
         _ => quote! { ::axum::http::StatusCode::OK },
     };
-    let served = method.result_types.as_ref().map(|(ok_ty, _)| {
-        method
-            .rest
-            .response_type
-            .as_ref()
-            .map_or_else(|| ok_ty.clone(), |wire| served_type(ok_ty, wire))
-    });
+    let served = served_ok_type(method);
     // A bare scalar is no `ResponseApiDto`; the builder has components for them.
     let scalar = served.as_ref().and_then(scalar_openapi_type);
     if let Some((openapi_type, required)) = scalar {
@@ -1792,12 +1786,19 @@ fn response_conversion(method: &RestMethodModel) -> TokenStream {
     }
 }
 
-/// Whether the method returns a `Page<T>`, whose items `$select` narrows.
-fn returns_page(method: &RestMethodModel) -> bool {
-    method
-        .result_types
-        .as_ref()
-        .is_some_and(|(ok, _)| type_path_ends_with(ok, "Page"))
+/// The type the route sends: the `Ok` type of the method, after its
+/// `#[rest(response_type = ..)]` if it has one.
+fn served_ok_type(method: &RestMethodModel) -> Option<Type> {
+    let (ok_ty, _) = method.result_types.as_ref()?;
+    Some(match &method.rest.response_type {
+        Some(wire) => served_type(ok_ty, wire),
+        None => ok_ty.clone(),
+    })
+}
+
+/// Whether the route sends a `Page<T>`, whose items `$select` narrows.
+fn serves_page(method: &RestMethodModel) -> bool {
+    served_ok_type(method).is_some_and(|served| type_path_ends_with(&served, "Page"))
 }
 
 /// `limit`, `cursor` and, for a query struct, its own parameters, in the order
@@ -2103,7 +2104,7 @@ fn generate_unary_handler(method: &RestMethodModel, support: &TokenStream) -> To
             .map(|__value| (::axum::http::StatusCode::CREATED, ::axum::Json(__value)))
         },
         _ if select => {
-            let render = if returns_page(method) {
+            let render = if serves_page(method) {
                 quote! { selected_page_response }
             } else {
                 quote! { selected_response }

@@ -242,6 +242,28 @@ fn a_response_type_is_sent_and_documented_but_not_decoded() {
     assert!(unset.contains(". await . map (:: axum :: Json)"), "{unset}");
 }
 
+/// `$select` follows the type that is sent, not the one the method returns.
+#[test]
+fn a_response_type_that_is_a_page_has_its_items_selected() {
+    let out = generated(
+        quote!(base_path = "/v1"),
+        parse_quote! {
+            #[get("/users")]
+            #[rest(response_type = toolkit_odata::Page<UserDto>, odata(select))]
+            async fn list(&self, ctx: SecurityContext, query: &ODataQuery) -> Result<UserList, Error>;
+        },
+    );
+    for expected in [
+        // The wrapper is converted as a whole.
+        ". map (< toolkit_odata :: Page < UserDto > as :: std :: convert :: From < _ >> :: from)",
+        ". json_response_with_schema :: < toolkit_odata :: Page < UserDto > > (",
+        "selected_page_response",
+    ] {
+        assert!(out.contains(expected), "missing {expected} in {out}");
+    }
+    assert!(!out.contains("selected_response"), "{out}");
+}
+
 #[test]
 fn a_response_type_needs_a_response_body() {
     let e = error_of(

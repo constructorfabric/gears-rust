@@ -391,11 +391,27 @@ struct Case {
     body: Option<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct Response {
     status: u16,
     headers: BTreeMap<String, String>,
     body: String,
+}
+
+/// JSON bodies are equal by value: the order of their keys depends on whether
+/// the build turns on `preserve_order` of `serde_json`. All else is exact.
+impl PartialEq for Response {
+    fn eq(&self, other: &Self) -> bool {
+        let json = |response: &Self| -> Option<Value> {
+            let media_type = response.headers.get("content-type")?;
+            let text = media_type.contains("json").then_some(&response.body)?;
+            serde_json::from_str(text).ok()
+        };
+        self.status == other.status
+            && self.headers == other.headers
+            && (self.body == other.body
+                || json(self).is_some_and(|value| Some(value) == json(other)))
+    }
 }
 
 impl Case {
@@ -905,6 +921,39 @@ fn a_missing_recording_fails_and_is_not_written() {
         .join("tests/fixtures/multi_process")
         .join(missing);
     assert!(!path.exists(), "{} was written", path.display());
+}
+
+#[test]
+fn responses_are_equal_up_to_the_key_order_of_json() {
+    let response = |status, media_type: &str, body: &str| Response {
+        status,
+        headers: BTreeMap::from([("content-type".to_owned(), media_type.to_owned())]),
+        body: body.to_owned(),
+    };
+    let json = |body| response(200, "application/json", body);
+
+    let (a, b) = (
+        r#"{"a":[{"b":1,"c":null}],"d":2}"#,
+        r#"{"d":2,"a":[{"c":null,"b":1}]}"#,
+    );
+    assert_eq!(json(a), json(b));
+    assert_ne!(json(a), response(201, "application/json", b));
+    assert_ne!(json(a), response(200, "application/problem+json", b));
+    assert_ne!(
+        response(200, "text/plain", a),
+        response(200, "text/plain", b)
+    );
+
+    for (a, b) in [
+        ("[1,2]", "[2,1]"),
+        (r#"{"a":null}"#, "{}"),
+        (r#"{"a":1}"#, r#"{"a":"1"}"#),
+        // Not JSON, or empty.
+        (r#"{"a":1,"b":2"#, r#"{"b":2,"a":1"#),
+        ("", "null"),
+    ] {
+        assert_ne!(json(a), json(b));
+    }
 }
 
 fn assert_responses(actual: &BTreeMap<String, Response>) {

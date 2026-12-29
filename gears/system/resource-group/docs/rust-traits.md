@@ -115,7 +115,9 @@ With the SDK's `rest-client` feature, `ResourceGroupApiRestClient` and
 declared `server = manual`: the gear registers all twelve of its routes.
 `register_resource_group_api_rest_routes` and its `_with` form remain for other
 hosts and register the cascade deletion only; the gear does not use them.
-The clients repeat a failed read; a write is sent once.
+The clients repeat a read only after a transient failure, and make at most
+`RetryConfig::max_attempts` attempts, the first one included. A write is sent
+once.
 
 A list method's `&ODataQuery` is sent as `$filter`, `$orderby`, `$select`,
 `limit` and `cursor` (the `Serialize` impl in `toolkit-odata`). A filter AST is

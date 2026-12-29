@@ -46,6 +46,38 @@ pub struct Note {
 
 impl toolkit::api::api_dto::ResponseApiDto for Note {}
 
+/// A page of notes in a type of the contract's own, not spelled `Page`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Shelf(pub Page<Note>);
+
+/// What the route sends for a note of a [`Shelf`].
+#[derive(Debug, Clone, Serialize, utoipa::ToSchema)]
+pub struct ShelfNote {
+    /// Key.
+    pub id: u64,
+    /// Its JSON key is capitalized.
+    #[serde(rename = "Title")]
+    pub title: String,
+    /// Who wrote it.
+    pub author: Author,
+    /// Made by the conversion; the contract does not have it.
+    pub label: String,
+}
+
+impl toolkit::api::api_dto::ResponseApiDto for ShelfNote {}
+
+impl From<Shelf> for Page<ShelfNote> {
+    fn from(shelf: Shelf) -> Self {
+        shelf.0.map_items(|note| ShelfNote {
+            id: note.id,
+            title: note.title,
+            author: note.author,
+            label: format!("#{}", note.id),
+        })
+    }
+}
+
 #[derive(ODataFilterable)]
 #[allow(dead_code)]
 struct NoteQuery {
@@ -97,6 +129,16 @@ pub trait NotesApi: Send + Sync {
         id: u64,
         query: &ODataQuery,
     ) -> Result<Note, CanonicalError>;
+
+    /// The notes of a shelf, sent as a page.
+    #[idempotency(SafeRead)]
+    #[get("/shelf")]
+    #[rest(response_type = Page<ShelfNote>, odata(select))]
+    async fn shelf(
+        &self,
+        ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Shelf, CanonicalError>;
 }
 
 /// Answers with fixed notes and keeps the queries it got.
@@ -165,6 +207,15 @@ impl NotesApi for Notes {
     ) -> Result<Note, CanonicalError> {
         self.0.lock().push(query.clone());
         Ok(note(id))
+    }
+
+    async fn shelf(
+        &self,
+        _ctx: &SecurityContext,
+        query: &ODataQuery,
+    ) -> Result<Shelf, CanonicalError> {
+        self.0.lock().push(query.clone());
+        Ok(Shelf(page()))
     }
 }
 
@@ -243,6 +294,34 @@ async fn select_narrows_one_object() {
     assert_eq!(
         body,
         json!({ "id": 7, "author": { "email": "ann@example.com" } })
+    );
+}
+
+/// The contract returns a type that is not a `Page`, and the route sends it as
+/// one: `$select` narrows the items and keeps the envelope.
+#[tokio::test]
+async fn select_narrows_a_page_made_by_the_response_type() {
+    let server = server();
+    let (status, body) = server.get("/notes/v1/shelf?$select=id,label").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "items": [{ "id": 2, "label": "#2" }, { "id": 1, "label": "#1" }],
+            "page_info": { "next_cursor": "next", "prev_cursor": null, "limit": 2 },
+        })
+    );
+
+    // Complete without `$select`, and still the contract's type for a client.
+    let (_, body) = server.get("/notes/v1/shelf").await;
+    assert_eq!(body["items"][0]["label"], "#2");
+    let shelf: Shelf = serde_json::from_value(body).unwrap();
+    assert_eq!(shelf, Shelf(page()));
+
+    let ok = &server.openapi["paths"]["/notes/v1/shelf"]["get"]["responses"]["200"];
+    assert_eq!(
+        ok["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/Page_ShelfNote"
     );
 }
 
