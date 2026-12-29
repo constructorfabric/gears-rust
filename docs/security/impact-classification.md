@@ -64,7 +64,7 @@ Decision rules:
 
 ## Classification tables
 
-The tables record the inventory as of 2026-12-16. Use the current
+The tables record the inventory as of 2026-12-29. Use the current
 [CODEOWNERS](../../.github/CODEOWNERS) rules for ownership.
 Components without a specific entry are assigned by this document to the gears-rust maintainers
 team (@constructorfabric/gears-rust-maintainers), which acts as the platform's default owner.
@@ -163,6 +163,7 @@ Where a rationale summarizes a crate's manifest description, the linked manifest
 | Toolkit SDK | [`libs/toolkit-sdk`](../../libs/toolkit-sdk) | library · interface | Medium | @MikeFalcon77 | Client-side SDK: security-context scoping and typed OData query building for gear clients ([README](../../libs/toolkit-sdk/README.md)). |
 | System SDKs | [`libs/system-sdks`](../../libs/system-sdks), [`sdks/directory`](../../libs/system-sdks/sdks/directory) | library · interface | Medium | @MikeFalcon77 | Collection crate for the system gears' SDKs ([README](../../libs/system-sdks/README.md)). |
 | Toolkit Contract | [`libs/toolkit-contract`](../../libs/toolkit-contract), `libs/toolkit-contract-macros`, `libs/toolkit-contract-protogen`, `libs/toolkit-contract-macros-tests` | library · interface | Medium | @MikeFalcon77 | Contract definitions, transport bindings and generated-client runtime support for gear interfaces ([README](../../libs/toolkit-contract/README.md)). |
+| Toolkit macro model | [`libs/toolkit-macro-model`](../../libs/toolkit-macro-model) | library | Medium | @MikeFalcon77 | Typed models of the gear and contract attributes; the Toolkit macros and the Toolkit Contract macros parse their input with them ([README](../../libs/toolkit-macro-model/README.md)). Takes the higher class of those two rows. |
 | Toolkit Gateway | [`libs/toolkit-gateway`](../../libs/toolkit-gateway) | library · interface | Medium | @MikeFalcon77 | The gateway-provider abstraction for ToolKit OoP edge routing ([README](../../libs/toolkit-gateway/README.md), [docs/arch/toolkit-oop/ADR/0003](../arch/toolkit-oop/ADR/0003-cpt-cf-adr-gateway-abstraction.md)). |
 | Toolkit transport gRPC | [`libs/toolkit-transport-grpc`](../../libs/toolkit-transport-grpc) | library · interface | Medium | @MikeFalcon77 | gRPC transport helpers between gears ([README](../../libs/toolkit-transport-grpc/README.md)). |
 | Toolkit HTTP | [`libs/toolkit-http`](../../libs/toolkit-http) | library | Medium | @MikeFalcon77 | HTTP client library ([README](../../libs/toolkit-http/README.md)). |
@@ -201,9 +202,10 @@ Internal code with no production data path; classified for completeness.
 
 | Component | Paths | Kind | Class | Owner | Rationale |
 |---|---|---|---|---|---|
-| Toolkit examples | [`examples/toolkit/users-info`](../../examples/toolkit/users-info), [`examples/oop-gears/calculator`](../../examples/oop-gears/calculator), [`examples/oop-gears/calculator-gateway`](../../examples/oop-gears/calculator-gateway), [`examples/event-broker-expense-reports`](../../examples/event-broker-expense-reports), [`examples/cf-gears-fips-probe`](../../examples/cf-gears-fips-probe) | example | Low | @constructorfabric/gears-rust-maintainers | Reference implementations and the FIPS linkage probe; under `publish = false` per [RELEASING.md](../RELEASING.md#what-gets-published). |
+| Toolkit examples | [`examples/toolkit/users-info`](../../examples/toolkit/users-info), [`examples/toolkit/model-registry-select`](../../examples/toolkit/model-registry-select), [`examples/oop-gears/calculator`](../../examples/oop-gears/calculator), [`examples/oop-gears/calculator-gateway`](../../examples/oop-gears/calculator-gateway), [`examples/event-broker-expense-reports`](../../examples/event-broker-expense-reports), [`examples/cf-gears-fips-probe`](../../examples/cf-gears-fips-probe) | example | Low | @constructorfabric/gears-rust-maintainers | Reference implementations and the FIPS linkage probe; under `publish = false` per [RELEASING.md](../RELEASING.md#what-gets-published). |
 | Repo tools | [`tools/gts-analyze`](../../tools/gts-analyze), [`tools/xtask`](../../tools/xtask), `tools/fuzz` | tool | Low | @constructorfabric/gears-rust-maintainers | Analysis CLI, task runner and fuzz harness; `tools/fuzz` is excluded from the workspace ([workspace manifest](../../Cargo.toml)). |
 | E2E harness | [`testing/e2e/test-flight-control`](../../testing/e2e/test-flight-control) | test harness | Low | @constructorfabric/gears-rust-maintainers | End-to-end test harness for Flight Control ([workspace members](../../Cargo.toml)). |
+| REST contract parity | [`testing/rest-contract-parity`](../../testing/rest-contract-parity) | test harness | Low | @constructorfabric/gears-rust-maintainers | Compares REST projections declared with `#[toolkit::contract(rest(...))]` with the standalone ones they replace; `publish = false` ([manifest](../../testing/rest-contract-parity/Cargo.toml)). |
 
 ### Specified but not shipped
 
