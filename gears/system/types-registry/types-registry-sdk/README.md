@@ -19,7 +19,8 @@ matching, and an operation item's failure with `AdmissionFailure::from_canonical
 identifier and Registry Reference resolution (`resolve_type_uuid`, `resolve_type_id`,
 `resolve_instance_uuid`, `resolve_instance_id` and their plural forms) and
 complete listings (`list_type_schemas`, `list_instances`). The platform extension also
-reconciles explicit documents with `reconcile_entities_and_await`. Import the extension
+reconciles explicit documents with `reconcile_entities_and_await`, and submits one request
+without re-reading or overwriting with `register_entities_and_await`. Import the extension
 trait to call them; with both imported, choose one by UFCS.
 
 ### Both APIs over REST (`rest-client`)

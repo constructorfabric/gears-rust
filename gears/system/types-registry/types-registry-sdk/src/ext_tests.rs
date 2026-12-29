@@ -13,7 +13,7 @@ use crate::contract::PlatformTypesRegistryApi;
 use crate::models::{
     CandidateStatus, EntityKind, FieldSelection, IdempotencyKey, ListEntitiesRequest,
     OperationStatus, PageRequest, Projection, PublisherContext, ReadOptions,
-    RegisterEntitiesRequest, RegisterItem, RegistrationOperation,
+    RegisterEntitiesRequest, RegisterItem,
 };
 use crate::testing_platform::{Call, Fault, MockTypesRegistry, ProtocolFault};
 
@@ -69,38 +69,21 @@ fn key(k: &str) -> IdempotencyKey {
     IdempotencyKey::new(k).expect("valid key")
 }
 
-/// Reconciliation's submit-and-poll step under a budget from now.
-async fn submit_and_await<A: PlatformTypesRegistryApi + ?Sized>(
-    api: &A,
-    key: IdempotencyKey,
-    request: RegisterEntitiesRequest,
-    budget: Duration,
-    cancel: &CancellationToken,
-) -> Result<RegistrationOperation, CanonicalError> {
-    let deadline =
-        crate::reconciliation::submit::deadline_after(tokio::time::Instant::now(), budget)?;
-    crate::reconciliation::submit::await_registration(api, &ctx(), key, request, deadline, cancel)
-        .await
-        .map_or_else(
-            |stop| Err(stop.into_error()),
-            |answer| answer.map_err(crate::reconciliation::submit::Failure::into_error),
-        )
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_consumer_round_trips_submit_poll_and_read_through_the_trait() {
     let api: Arc<dyn PlatformTypesRegistryApi> =
         Arc::new(MockTypesRegistry::new().completing_after(3));
 
-    let operation = submit_and_await(
-        &*api,
-        key("k"),
-        register_one(TYPE, schema(TYPE)),
-        Duration::from_secs(30),
-        &CancellationToken::new(),
-    )
-    .await
-    .expect("completes");
+    let operation = api
+        .register_entities_and_await(
+            &ctx(),
+            key("k"),
+            register_one(TYPE, schema(TYPE)),
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("completes");
 
     assert_eq!(operation.status, OperationStatus::Completed);
     assert_eq!(
@@ -127,15 +110,16 @@ async fn a_consumer_round_trips_submit_poll_and_read_through_the_trait() {
 async fn an_operation_nothing_drains_fails_on_its_deadline_naming_the_operation() {
     let fake = Arc::new(MockTypesRegistry::new().completing_after(u32::MAX));
 
-    let error = submit_and_await(
-        &*fake,
-        key("k"),
-        register_one(TYPE, schema(TYPE)),
-        Duration::from_secs(5),
-        &CancellationToken::new(),
-    )
-    .await
-    .expect_err("never completes");
+    let error = fake
+        .register_entities_and_await(
+            &ctx(),
+            key("k"),
+            register_one(TYPE, schema(TYPE)),
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("never completes");
 
     assert!(
         matches!(error, CanonicalError::DeadlineExceeded { .. }),
@@ -153,15 +137,16 @@ async fn an_operation_nothing_drains_fails_on_its_deadline_naming_the_operation(
 async fn an_unrepresentable_deadline_is_refused_before_any_submit() {
     let fake = MockTypesRegistry::new();
 
-    let error = submit_and_await(
-        &fake,
-        key("k"),
-        register_one(TYPE, schema(TYPE)),
-        Duration::MAX,
-        &CancellationToken::new(),
-    )
-    .await
-    .expect_err("refused");
+    let error = fake
+        .register_entities_and_await(
+            &ctx(),
+            key("k"),
+            register_one(TYPE, schema(TYPE)),
+            Duration::MAX,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("refused");
 
     assert!(
         matches!(error, CanonicalError::InvalidArgument { .. }),
@@ -178,8 +163,8 @@ async fn cancellation_stops_waiting_without_cancelling_the_write() {
         let fake = Arc::clone(&fake);
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            submit_and_await(
-                &*fake,
+            fake.register_entities_and_await(
+                &ctx(),
                 key("k"),
                 register_one(TYPE, schema(TYPE)),
                 Duration::from_secs(3600),
@@ -198,6 +183,88 @@ async fn cancellation_stops_waiting_without_cancelling_the_write() {
         "{error:?}"
     );
     assert_eq!(fake.submissions().len(), 1, "the accepted write stands");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_create_that_loses_a_race_is_reported_and_never_overwrites() {
+    let fake = MockTypesRegistry::new();
+    let theirs = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "$id": format!("gts://{TYPE}"),
+        "type": "string"
+    });
+    fake.race_next_submit(TYPE, theirs.clone());
+
+    let operation = fake
+        .register_entities_and_await(
+            &ctx(),
+            key("k"),
+            register_one(TYPE, schema(TYPE)),
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("the operation completes");
+
+    let crate::RegistrationOutcome::Failed { error } = &operation.items[0].outcome else {
+        panic!("a lost create is a failed item: {operation:?}");
+    };
+    assert_eq!(
+        crate::AdmissionFailure::from_canonical(error).map(|f| f.reason),
+        Some(crate::AdmissionFailureReason::AlreadyExists)
+    );
+    assert_eq!(fake.content(TYPE), Some(theirs));
+    assert_eq!(fake.submissions().len(), 1, "nothing is resubmitted");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_operation_that_does_not_decide_the_submitted_item_is_a_protocol_fault() {
+    for fault in [
+        ProtocolFault::DropOperationItems,
+        ProtocolFault::PreviewSuccesses,
+    ] {
+        let fake = MockTypesRegistry::new();
+        fake.protocol_fault(fault);
+        let error = fake
+            .register_entities_and_await(
+                &ctx(),
+                key("k"),
+                register_one(TYPE, schema(TYPE)),
+                Duration::from_secs(5),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect_err("an undecided item is no answer");
+        assert!(
+            matches!(error, CanonicalError::Aborted { .. }),
+            "{fault:?}: {error:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_poll_answering_another_operation_is_a_protocol_fault_naming_the_submitted_one() {
+    let fake = MockTypesRegistry::new().completing_after(2);
+    fake.protocol_fault(ProtocolFault::MisnumberPolls);
+
+    let error = fake
+        .register_entities_and_await(
+            &ctx(),
+            key("k"),
+            register_one(TYPE, schema(TYPE)),
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("another operation's result decides nothing here");
+
+    assert!(matches!(error, CanonicalError::Aborted { .. }), "{error:?}");
+    let named = Uuid::parse_str(error.resource_name().expect("names the operation")).expect("uuid");
+    assert_eq!(fake.calls(Call::GetOperation), 1, "polling stops at once");
+    fake.get_operation(&ctx(), named)
+        .await
+        .expect("the named operation is the submitted one, not the answered one");
+    assert_eq!(fake.submissions().len(), 1, "nothing is resubmitted");
 }
 
 #[tokio::test]
@@ -625,8 +692,8 @@ async fn polls_back_off_from_the_initial_interval_to_the_cap() {
     let fake = Arc::new(MockTypesRegistry::new().completing_after(u32::MAX));
     let budget = Duration::from_secs(10);
 
-    submit_and_await(
-        &*fake,
+    fake.register_entities_and_await(
+        &ctx(),
         key("k-poll"),
         register_one(TYPE, schema(TYPE)),
         budget,
@@ -668,15 +735,16 @@ async fn a_slow_submit_spends_the_one_budget_and_the_deadline_still_names_the_op
     fake.inject(Fault::on(Call::Register).delay(Duration::from_secs(3)));
     let started = tokio::time::Instant::now();
 
-    let error = submit_and_await(
-        &*fake,
-        key("k"),
-        register_one(TYPE, schema(TYPE)),
-        Duration::from_secs(5),
-        &CancellationToken::new(),
-    )
-    .await
-    .expect_err("never completes");
+    let error = fake
+        .register_entities_and_await(
+            &ctx(),
+            key("k"),
+            register_one(TYPE, schema(TYPE)),
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("never completes");
 
     assert_eq!(
         started.elapsed(),
@@ -699,15 +767,16 @@ async fn a_submit_that_never_answers_returns_by_the_deadline() {
     fake.inject(Fault::on(Call::Register).delay(Duration::from_secs(3600)));
     let started = tokio::time::Instant::now();
 
-    let error = submit_and_await(
-        &fake,
-        key("k"),
-        register_one(TYPE, schema(TYPE)),
-        Duration::from_secs(5),
-        &CancellationToken::new(),
-    )
-    .await
-    .expect_err("times out");
+    let error = fake
+        .register_entities_and_await(
+            &ctx(),
+            key("k"),
+            register_one(TYPE, schema(TYPE)),
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("times out");
 
     assert_eq!(started.elapsed(), Duration::from_secs(5));
     assert!(matches!(error, CanonicalError::DeadlineExceeded { .. }));
@@ -720,15 +789,16 @@ async fn a_poll_that_never_answers_returns_by_the_deadline_naming_the_operation(
     fake.inject(Fault::on(Call::GetOperation).delay(Duration::from_secs(3600)));
     let started = tokio::time::Instant::now();
 
-    let error = submit_and_await(
-        &*fake,
-        key("k"),
-        register_one(TYPE, schema(TYPE)),
-        Duration::from_secs(5),
-        &CancellationToken::new(),
-    )
-    .await
-    .expect_err("times out");
+    let error = fake
+        .register_entities_and_await(
+            &ctx(),
+            key("k"),
+            register_one(TYPE, schema(TYPE)),
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("times out");
 
     assert_eq!(started.elapsed(), Duration::from_secs(5));
     assert!(matches!(error, CanonicalError::DeadlineExceeded { .. }));
@@ -744,15 +814,16 @@ async fn a_poll_that_never_answers_returns_by_the_deadline_naming_the_operation(
 async fn a_spent_budget_submits_nothing_even_to_an_instant_registry() {
     let fake = MockTypesRegistry::new();
 
-    let error = submit_and_await(
-        &fake,
-        key("k"),
-        register_one(TYPE, schema(TYPE)),
-        Duration::ZERO,
-        &CancellationToken::new(),
-    )
-    .await
-    .expect_err("no budget");
+    let error = fake
+        .register_entities_and_await(
+            &ctx(),
+            key("k"),
+            register_one(TYPE, schema(TYPE)),
+            Duration::ZERO,
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("no budget");
 
     assert!(
         matches!(error, CanonicalError::DeadlineExceeded { .. }),
