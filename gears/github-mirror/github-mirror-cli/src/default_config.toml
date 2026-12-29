@@ -33,13 +33,14 @@ file = "types_registry.db"
 
 [gears.credstore.database]
 server = "sqlite"
-file = "credstore.db"
+# Not `credstore.db`: that file of an older version holds records this one refuses.
+file = "credentials.db"
 
 [gears.credstore.config]
 vendor = "constructorfabric"
 
+# Values are written through the credstore API: the CLI stores the GitHub token itself.
 [gears.static-credstore-plugin.config]
-secrets = []
 
 [gears.github-mirror.database]
 server = "sqlite"

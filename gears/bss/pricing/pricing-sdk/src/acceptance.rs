@@ -480,6 +480,12 @@ pub trait PricingAcceptanceV1: Send + Sync {
 #[async_trait::async_trait]
 pub trait SellabilityV1: Send + Sync {
     /// `IdempotentWrite`: accept one complete order line/version durably.
+    /// The command checks the seller's collection and the plan revision before replay.
+    /// Same-tenant callers need `acceptance:create` and `plan:read`. Fresh resolution
+    /// also requires `price:read` on selected prices and Products' `sku:read`.
+    /// A platform service subject from another tenant needs `acceptance:service_create`
+    /// and `plan:service_read` at the seller. Fresh resolution requires Products'
+    /// `sku:service_read` and covers only prices selected by the authorized revision.
     async fn check(
         &self,
         ctx: &toolkit_security::SecurityContext,

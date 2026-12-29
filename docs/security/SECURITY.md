@@ -257,8 +257,8 @@ Custom architecture lints (`DE0901`, `DE0902`, via `cargo gears lint`) validate 
 Gears provide a **plugin-based credential storage gateway** for managing secrets across the platform. The architecture separates the gateway (routing, authorization) from storage backends (plugin implementations).
 
 ```
-Consumer → CredStoreClientV1 → Gateway Service → GTS Plugin Discovery
-         → CredStorePluginClientV1 (vendor backend)
+Consumer → CredStoreClientV2 → Gateway Service → GTS Plugin Discovery
+         → CredStorePluginClientV2 (vendor backend)
 ```
 
 ### Secret Material Handling
@@ -271,7 +271,7 @@ The SDK enforces secure handling of secret material at the type level:
 | **Log safety** | `Debug` and `Display` implementations on `SecretValue` emit `[REDACTED]` — secrets cannot leak through logging |
 | **Serialization safety** | `SecretValue` does not implement `Serialize`/`Deserialize` — secrets cannot be accidentally persisted or transmitted |
 | **Key validation** | `SecretRef` validates keys as `[a-zA-Z0-9_-]+` (max 255 chars, no colons) — prevents injection via key names |
-| **Anti-enumeration** | Failed lookups return `Ok(None)`, not a distinct "forbidden" error — prevents existence probing |
+| **Anti-enumeration** | A record the caller may not see reads as absent (`Ok(None)`), not as a distinct "forbidden" error — prevents existence probing |
 
 ### Scoping Model
 
@@ -283,7 +283,7 @@ Credentials are scoped along three visibility levels:
 
 ### Plugin Isolation
 
-The gateway enforces authorization via `SecurityContext`; plugins are **single-tenant-level adapters** that handle storage only. Built-in reference plugin: `static-credstore-plugin` (YAML-defined, in-memory — development/test use).
+The gateway enforces authorization via `SecurityContext`; plugins are **single-tenant-level adapters** that handle storage only. Built-in plugins: `static-credstore-plugin` (in-memory, values written through the gateway API — development/test use) and `vault-credstore-plugin` (HashiCorp Vault / OpenBao KV v2).
 
 ### Planned Encryption at Rest
 
@@ -319,7 +319,7 @@ Ancestor bind flows (descendant reusing parent upstream aliases) have separate a
 
 ### Credential Isolation
 
-Outbound authentication credentials are **never stored in OAGW configuration**. Auth configs reference secrets via `cred://` URIs, resolved through `CredStoreClientV1` under the caller's `SecurityContext`. OAuth2 client-credentials tokens are cached with keys scoped by `(tenant, subject, auth_method)`, preventing cross-tenant token reuse.
+Outbound authentication credentials are **never stored in OAGW configuration**. Auth configs reference secrets via `cred://` URIs, resolved through `CredStoreClientV2` under the caller's `SecurityContext`. OAuth2 client-credentials tokens are cached with keys scoped by `(tenant, subject, auth_method)`, preventing cross-tenant token reuse.
 
 ### Auth Plugins
 

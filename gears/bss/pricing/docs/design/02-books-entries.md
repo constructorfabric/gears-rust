@@ -69,7 +69,7 @@ they continue to read and resolve. D-503 adds meter verification, publication ga
 policy projection. E1 = E1a (raw meters, the usage collector / types registry; external) + E1b (derived meters, provided by Products since P-D-233).
 
 D-503 adds exact-version semantic validation to D-502. Pricing consumes
-`pricing-sdk::meter_semantics::UsageMeterSemanticsV1::resolve(ctx, MeterRef)` as the authorized
+`pricing-sdk::meter_semantics::UsageMeterSemanticsV1::resolve_in(ctx, tenant, MeterRef)` as the authorized
 caller, before opening a Pricing transaction. `MeterSemantics` carries the exact meter identity
 and version, canonical unit, SUM fold, accrual-policy version, source-integrated flag and provider
 evidence digest. All quantity fields and the SKU's unit and usage-type identity must agree;
@@ -83,7 +83,8 @@ formula; products P-D-229 and rating T-D-39). The port, `validate_meter_policy` 
 acceptance gates do not change.
 
 **Amended 2026-10-01 by products P-D-233: E1b is provided; E1a is still external.** Products registers the
-one provider. It answers a derived meter from its own store, in the caller's tenant: the version's output
+one provider. It reads the named tenant's store under `sku:read` locally or `sku:service_read`
+for a platform service subject from another tenant (P-D-285). It returns the version's output
 unit, SUM, `derived-v1:<stored digest hex>`, source integrated, and the stored digest. It answers every raw
 meter exactly as an absent provider does (`UNCONFIGURED_DEPENDENCY`). A derived meter is sellable; a raw
 one stays blocked at its semantic gates until E1a is delivered.
