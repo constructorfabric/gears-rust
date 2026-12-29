@@ -1687,7 +1687,7 @@ jobs:
       # per docs/security/dependency-advisories.md. Self-hosted runners do not
       # preinstall osv-scanner, so the install is not gated on the runner type.
       - name: Install osv-scanner
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: osv-scanner@2.7.1
 

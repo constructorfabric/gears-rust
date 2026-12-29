@@ -45,7 +45,7 @@ ignore = [
   # longer in the dependency graph at all. Our own proc-macro crates emit diagnostics
   # via syn::Error -> compile_error!, and sea-bae 0.2.2 dropped proc-macro-error2.
   # It is now hard-banned under [bans].deny below so it cannot silently return.
-  "RUSTSEC-2026-0459", # Update the bundled SQLite binding in the workspace lockfile. The sqlx-sqlite constraint now allows a patched libsqlite3-sys. Until the update, use only databases and WAL files controlled by the process. Remove this exception when the update lands.
+  "RUSTSEC-2026-0459", # Update the bundled SQLite binding in the workspace lockfile. The sqlx-sqlite constraint now allows a patched libsqlite3-sys. The exception assumes the process controls its SQLite databases and WAL files, including gear stores, the SQLite event-broker plugin and in-memory tests. It does not cover files supplied by another party. Tracked in #6997. Remove this exception when the update lands.
   "RUSTSEC-2026-0543", # chrono unmaintained (informational, no fix). A direct dependency of workspace crates and of sqlx, sea-orm, sea-query, schemars and others, whose public APIs take and return chrono types, so it cannot be dropped by one crate at a time. Moving the workspace to `time` or `jiff` needs a tracked migration; remove once it lands.
   "RUSTSEC-2026-0555", # chrono-tz unmaintained (informational, no fix) -- follows chrono (RUSTSEC-2026-0543); used by cf-gears-toolkit-odata and transitively by cel-core and regorus. Remove with RUSTSEC-2026-0543.
   "RUSTSEC-2026-0542", # humantime unmaintained (informational, no fix) -- marked because it wraps chrono (RUSTSEC-2026-0543); used for duration parsing by toolkit, toolkit-utils, toolkit-gateway, the OIDC AuthN plugin and the event-broker bench. Remove with RUSTSEC-2026-0543 or when those crates move to another duration parser.
@@ -54,8 +54,8 @@ ignore = [
 # Review of 2026-12-29 for the 2026-12-13 Scorecard snapshot.
 # These decisions do not suppress future findings in the workspace graph.
 # See docs/security/dependency-advisories.md for the owner and review rule.
-# RUSTSEC-2024-0436 — paste 1.0.15 unmaintained (informational, no fixed release) -- a compile-time proc-macro, so no code from it is linked into the built artifacts; enters the graph through clickhouse (a normal dependency of the clickhouse usage-collector plugin) and tokenizers (the graph-storage onnx-embedding plugin). Re-decide at the 2027-03-15 review.
-# RUSTSEC-2024-0449 — unsafe-libyaml 0.2.11 unmaintained (informational, no fixed release) -- enters the graph through serde_yaml 0.9.34+deprecated under figment (configuration loading). Re-decide at the 2027-03-15 review.
+# RUSTSEC-2024-0436 — paste 1.0.15 unmaintained (informational, no fixed release) -- a compile-time proc-macro, so no code from it is linked into the built artifacts; enters the graph through tokenizers (the graph-storage onnx-embedding plugin). Re-decide at the 2027-03-15 review.
+# RUSTSEC-2024-0449 — unsafe-libyaml 0.2.11 unmaintained (informational, no fixed release) -- enters the graph through serde_yaml 0.9.34+deprecated under figment (configuration loading) and, in tests only, through serde_yaml_ng (a dev-dependency of the k8s cluster plugin). Re-decide at the 2027-03-15 review.
 # RUSTSEC-2026-0221 — event-listener 5.4.1 unsound notice, fixed in 5.4.2 (semver-compatible) -- reached through kube -> async-broadcast and through sqlx-core; apply through the normal dependency-update flow and remove this entry when the bump merges.
 # RUSTSEC-2026-0338 — quinn-proto 0.11.16, fixed in 0.11.18 -- the lockfile entry is kept for reqwest's HTTP/3 stack and is not reached by the workspace's feature set (`cargo tree --target all -i quinn-proto` prints nothing); remove once the lockfile moves past 0.11.18.
 # RUSTSEC-2026-0339 — quinn-proto 0.11.16, fixed in 0.11.17 -- same lockfile-only reachability as RUSTSEC-2026-0338.

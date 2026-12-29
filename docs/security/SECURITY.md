@@ -653,7 +653,8 @@ Multiple automated scanners run on every pull request and/or on schedule:
 |---|---|---|
 | **[CodeQL](https://codeql.github.com/)** | Static analysis for security vulnerabilities (Actions, Python, Rust) | PRs to `main` + weekly schedule |
 | **[OpenSSF Scorecard](https://scorecard.dev/)** | Supply-chain security posture (branch protection, dependency pinning, CI/CD hardness) | Weekly + branch protection changes |
-| **[cargo-deny](https://embarkstudios.github.io/cargo-deny/)** | RustSec advisories, license compliance, source restrictions | Every CI run |
+| **[cargo-deny](https://embarkstudios.github.io/cargo-deny/)** | RustSec advisories, license compliance, source restrictions | Security job on dependency changes |
+| **[OSV-Scanner](https://google.github.io/osv-scanner/)** | Known vulnerabilities in the Python test requirements and the example UI lockfile | With cargo-deny, in the [Security job](../../.github/workflows/ci.yml) |
 | **[ClusterFuzzLite](https://google.github.io/clusterfuzzlite/)** | Crash/panic/complexity bugs via fuzzing with address sanitizer | PRs to `main`/`develop` |
 | **[Dependabot](https://docs.github.com/en/code-security/dependabot)** | Dependency alerts (including malware), security updates, version updates | Continuous (repository-level) |
 | **[Snyk](https://snyk.io/)** | Dependency vulnerability scanning | Configured at repository/organization level |
