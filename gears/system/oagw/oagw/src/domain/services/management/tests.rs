@@ -8625,6 +8625,208 @@ async fn a_write_dropped_after_its_commit_is_seen_by_the_next_lookup() {
     .await;
 }
 
+/// A repository in which another writer changes each row right after it is
+/// read by ID: the caller always writes at a revision that has just passed.
+struct WrittenAfterRead<R: ?Sized>(Arc<R>);
+
+#[async_trait]
+impl UpstreamRepository for WrittenAfterRead<dyn UpstreamRepository> {
+    async fn create(&self, upstream: Upstream) -> Result<Upstream, RepositoryError> {
+        self.0.create(upstream).await
+    }
+
+    async fn get_by_id(&self, tenant_id: Uuid, id: Uuid) -> Result<Upstream, RepositoryError> {
+        let read = self.0.get_by_id(tenant_id, id).await?;
+        self.0.update(read.clone(), None).await?;
+        Ok(read)
+    }
+
+    async fn list(
+        &self,
+        tenant_id: Uuid,
+        query: &ListQuery,
+    ) -> Result<Vec<Upstream>, RepositoryError> {
+        self.0.list(tenant_id, query).await
+    }
+
+    async fn update(
+        &self,
+        upstream: Upstream,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Upstream, RepositoryError> {
+        self.0.update(upstream, expected).await
+    }
+
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.0.delete(tenant_id, id, expected).await
+    }
+
+    async fn list_by_alias_for_tenants(
+        &self,
+        alias: &str,
+        tenant_ids: &std::collections::HashSet<Uuid>,
+        tags: Tags,
+    ) -> Result<Vec<Upstream>, RepositoryError> {
+        self.0
+            .list_by_alias_for_tenants(alias, tenant_ids, tags)
+            .await
+    }
+}
+
+#[async_trait]
+impl RouteRepository for WrittenAfterRead<dyn RouteRepository> {
+    async fn create(&self, route: Route) -> Result<Route, RepositoryError> {
+        self.0.create(route).await
+    }
+
+    async fn get_by_id(&self, tenant_id: Uuid, id: Uuid) -> Result<Route, RepositoryError> {
+        let read = self.0.get_by_id(tenant_id, id).await?;
+        self.0.update(read.clone(), None).await?;
+        Ok(read)
+    }
+
+    async fn list(
+        &self,
+        tenant_id: Uuid,
+        upstream_id: Option<Uuid>,
+        query: &ListQuery,
+    ) -> Result<Vec<Route>, RepositoryError> {
+        self.0.list(tenant_id, upstream_id, query).await
+    }
+
+    async fn find_matching_in_tenants(
+        &self,
+        tenant_chain: &[Uuid],
+        upstream_ids: &[Uuid],
+        method: &str,
+        path: &str,
+        tags: Tags,
+    ) -> Result<Route, RepositoryError> {
+        self.0
+            .find_matching_in_tenants(tenant_chain, upstream_ids, method, path, tags)
+            .await
+    }
+
+    async fn list_proxy_routes(
+        &self,
+        upstreams: &[RowKey],
+    ) -> Result<Vec<(RowKey, Vec<Route>)>, RepositoryError> {
+        self.0.list_proxy_routes(upstreams).await
+    }
+
+    async fn update(
+        &self,
+        route: Route,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<Route, RepositoryError> {
+        self.0.update(route, expected).await
+    }
+
+    async fn delete(
+        &self,
+        tenant_id: Uuid,
+        id: Uuid,
+        expected: Option<oagw_sdk::Revision>,
+    ) -> Result<(), RepositoryError> {
+        self.0.delete(tenant_id, id, expected).await
+    }
+
+    async fn delete_by_upstream(
+        &self,
+        tenant_id: Uuid,
+        upstream_id: Uuid,
+    ) -> Result<(), RepositoryError> {
+        self.0.delete_by_upstream(tenant_id, upstream_id).await
+    }
+}
+
+/// A row changed between the service's read and its write fails each
+/// conditional write, which leaves the other writer's row as it is. The
+/// service's own check passes here, so only the revision that it and the
+/// cache's write hook hand to the repository can refuse the write.
+///
+/// ADR-0018: PERS-REV-005.
+#[tokio::test]
+async fn a_row_changed_after_the_read_fails_each_conditional_write() {
+    let tenant = Uuid::new_v4();
+    let (db, recorder) = crate::infra::storage::testing::recorded_sqlite().await;
+    let stores = Stores::new(Backend::Db(db));
+    let (upstreams, routes) = (stores.upstreams.clone(), stores.routes.clone());
+    let f = CachedPlanes::over(
+        Stores {
+            upstreams: Arc::new(WrittenAfterRead(upstreams.clone())),
+            routes: Arc::new(WrittenAfterRead(routes.clone())),
+            ..stores
+        },
+        recorder,
+        Arc::new(MockTenantResolverClient::single_tenant()),
+    );
+    let ctx = test_ctx(tenant);
+    let up =
+        f.cp.create_upstream(&ctx, make_create_upstream_hostname())
+            .await
+            .unwrap();
+    let route =
+        f.cp.create_route(&ctx, make_create_route(up.id))
+            .await
+            .unwrap();
+    let assert_refused = |name: &str, id: Uuid, result: Result<(), DomainError>| {
+        assert!(
+            matches!(&result, Err(DomainError::RevisionMismatch { id: got, .. }) if *got == id),
+            "{name}: {result:?}"
+        );
+    };
+
+    for delete in [false, true] {
+        let name = if delete { "delete" } else { "update" };
+
+        let before = upstreams.get_by_id(tenant, up.id).await.unwrap();
+        let current = Precondition::from(Some(before.revision));
+        let result = if delete {
+            f.cp.delete_upstream(&ctx, up.id, current).await
+        } else {
+            let req = UpdateUpstreamRequest {
+                enabled: false,
+                precondition: current,
+                ..make_update_from_upstream(&before)
+            };
+            f.cp.update_upstream(&ctx, up.id, req).await.map(drop)
+        };
+        assert_refused(name, up.id, result);
+        let others = Upstream {
+            revision: oagw_sdk::Revision::new(before.revision.get() + 1),
+            ..before
+        };
+        let stored = upstreams.get_by_id(tenant, up.id).await.unwrap();
+        assert_eq!(stored, others, "upstream {name}");
+
+        let before = routes.get_by_id(tenant, route.id).await.unwrap();
+        let current = Precondition::from(Some(before.revision));
+        let result = if delete {
+            f.cp.delete_route(&ctx, route.id, current).await
+        } else {
+            let req = UpdateRouteRequest {
+                enabled: false,
+                precondition: current,
+                ..make_update_from_route(&before)
+            };
+            f.cp.update_route(&ctx, route.id, req).await.map(drop)
+        };
+        assert_refused(name, route.id, result);
+        let others = Route {
+            revision: oagw_sdk::Revision::new(before.revision.get() + 1),
+            ..before
+        };
+        let stored = routes.get_by_id(tenant, route.id).await.unwrap();
+        assert_eq!(stored, others, "route {name}");
+    }
+}
+
 /// Writes in an ancestor tenant, sharing changes included, change a
 /// descendant's next lookup through the cache.
 ///

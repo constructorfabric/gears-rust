@@ -262,6 +262,7 @@ Each behavior below has an ID. The test, or tests, that prove it name the ID in 
 * `PERS-REV-002`: an update or delete that expects another revision changes neither the row nor its children; one that expects the stored revision applies.
 * `PERS-REV-003`: a missing or another tenant's row is not found whatever revision the write expects.
 * `PERS-REV-004`: the reconcile raises the revision of the rows it changes only, and a revision other than 1 is no drift.
+* `PERS-REV-005`: a row changed between the service's read and its write fails a conditional update or delete, through the proxy cache's write hook too (SQLite).
 
 **Schema and migrations**
 
