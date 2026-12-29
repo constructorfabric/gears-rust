@@ -1302,7 +1302,8 @@ async fn rd_cache_017_a_redirect_loop_ends_at_the_attempt_budget() {
     let (value, ttl) = (VALUE, Ttl::Indefinite);
     let started = std::time::Instant::now();
     let refused = cache.put_if_absent(PutRequest { key, value, ttl }).await;
-    // 20, 40, 80 and 160 ms: the pauses are there, and they double.
+    // The pauses add up to 300 ms. This is a floor, not a check of each pause:
+    // it catches a missing pause and a missing doubling.
     let elapsed = started.elapsed();
     assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
     assert!(

@@ -1,7 +1,7 @@
 # Testing Strategy — Redis Cluster Plugin
 
 > **Status: implemented, with §8 as the register of what is not.** The suite is
-> **307 tests** — 219 unit, three conformance suites, and the 78 Layer 3 scenarios
+> **307 tests** — 218 unit, three conformance suites, and the 78 Layer 3 scenarios
 > of §4.2–§4.6 — running green in about ten seconds of test time via
 > `make test-integration LANE=cluster-redis`, which is wired into `ci.yml`'s `integration` job. This
 > is the test plan for `cf-redis-cluster-plugin`, paired with
@@ -366,7 +366,7 @@ actual keyspace.
 | `RD-CACHE-014` | A conditional write follows a moved slot | With `WAIT` on and eight write clients, move the key's slot after the client learned its owner, for all five conditional writes, each with a condition that holds and one that does not. Every write is refused exactly once by the old primary (a retry on another client, whose slot map is still stale, would be refused again), runs once on the new one, and is followed by one `WAIT` there, on the same socket (SLOWLOG), only if it wrote. The refusal is asserted too: without it the stale route was never hit. |
 | `RD-CACHE-015` | An ambiguous conditional write is not replayed | `CLIENT PAUSE` holds a CAS back. Killing its connection reports `ConnectionLost` and the script never runs afterwards. Letting the command time out reports `Timeout`, and the script then runs exactly once. Neither sends `WAIT`. |
 | `RD-CACHE-016` | A failed acknowledgement does not repeat the write | `wait_replicas: 1` on a cluster without replicas, and a slot that moved: the CAS runs once on the new primary, one `WAIT` follows, and the caller gets `ResourceExhausted`. |
-| `RD-CACHE-017` | A redirect loop ends at the attempt budget | Only the owner is told the slot moved, so two primaries each name the other. The write fails with `ResourceExhausted` and a message that it never executed, after five refusals and at least 300 ms of pauses in total, with no key left behind and no `WAIT`. |
+| `RD-CACHE-017` | A redirect loop ends at the attempt budget | Only the owner is told the slot moved, so two primaries each name the other. The write fails with `ResourceExhausted` and a message that it never executed, after five refusals and no sooner than 300 ms, which is what the pauses add up to, with no key left behind and no `WAIT`. |
 | `RD-CACHE-018` | The client survives an `ASK` | A half-open migration answers `ASK` for an absent key. The write uses the same budget and fails; once the migration finishes, the only write client creates the key. |
 | `RD-CACHE-019` | The write pool does not outlive the plugin | `connected_clients` on every primary: `wait_replicas` adds the write pool's connections, and the count returns to its baseline after `stop()` and after two startups that fail once both pools are open: `value_watch_notifications` on a cluster, and a durability hint the preflight contradicts. |
 
@@ -563,15 +563,15 @@ with the rest of the suite, so they cost no wall clock against the run as a whol
 
 | Layer | Trigger | Approx. duration |
 |---|---|---|
-| L1 unit tests | Every PR — `cargo test -p cf-redis-cluster-plugin --lib`, no Docker | 219 tests, sub-second |
+| L1 unit tests | Every PR — `cargo test -p cf-redis-cluster-plugin --lib`, no Docker | 218 tests, sub-second |
 | L2 conformance + L3 integration, over eight single-node shapes plus two multi-node topologies | Every PR touching Rust — `make test-integration LANE=cluster-redis`, in `ci.yml`'s `integration` job | 307 tests total in ~10 s of test time, ~35 s including the build |
 | L3 Sentinel and Cluster topologies (the last two rows of the §4.1 table) | Every PR, in the same `make test-integration LANE=cluster-redis` run | 12 tests, and **no wall-clock cost** — `nextest` overlaps their containers with the single-node ones, so the suite still finishes in about ten seconds |
 | ~~L4 fault injection and failover~~ (`RD-FAULT-001..008`) | **Never — not built**; §5 and §8 | — |
 
-The 307 are 219 unit tests, 82 Layer 3 test functions, and the three conformance
-suites (6 tests). Note that the 82 functions cover the **78** scenarios of §4.2–§4.6 (19
+The 307 are 218 unit tests, 83 Layer 3 test functions, and the three conformance
+suites (6 tests). Note that the 83 functions cover the **78** scenarios of §4.2–§4.6 (19
 `RD-CACHE-*`, 15 `RD-LOCK-*`, 16 `RD-WATCH-*`, 10 `RD-LIFE-*`, 18 `RD-SPEC-*`) and
-not 82 of them: a scenario whose halves must fail distinguishably is split across
+not 83 of them: a scenario whose halves must fail distinguishably is split across
 two functions — `RD-LIFE-006`'s silent-drop and panicking-drop halves are the
 worked example — so scenario count and test count are deliberately different
 numbers, and this is the only place either is written down.
